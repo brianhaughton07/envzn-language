@@ -1,57 +1,53 @@
-// FloatBigInt.ev — L0 of the exact decimal→float64 parser.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// A mutable, fixed-capacity unsigned big integer over base-2^32 limbs
-// (little-endian: limbs[0] is least significant). This is the substrate the
-// tier-3 correctly-rounded parse path stands on: build the significand from
-// decimal digits (mulAddSmall), scale it by powers of two (shiftLeftBits),
-// and compare/add/subtract exact values during binary long-division mantissa
-// extraction. Every operation here is a PURE integer function verifiable
-// against a Python `int` oracle — that is the whole point of isolating L0.
-//
-// Precondition on the arithmetic: all values are non-negative; subBig requires
-// self >= other; mulAddSmall requires mul >= 1 (leading zeros are never
-// introduced under that precondition, so `used` stays normalized).
-//
-// Capacity: 768 decimal digits (~2552 bits) scaled by up to ~2^1074 gives a
-// worst case well under 200 limbs (6400 bits). MAX_LIMBS = 200 is the fixed
-// ceiling; overflow past it is a can't-happen for validated inputs.
+/*
+ FloatBigInt.ev — the FloatBigInt class, the exact big integer under float parsing.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+/// A mutable unsigned big integer over 32-bit limbs, used by FloatParseResult
+/// to round a decimal string to the nearest float exactly.
+///
+/// Limbs are little-endian: limbs[0] is least significant. Values are never
+/// negative, and `used` never counts a leading zero limb.
 FINAL CLASS FloatBigInt {
 
-    /// 10^9 — the decimal limb base. Chosen so a limb times 10 still fits a
-    /// uint32 lane during multiply-add.
-    /// uint32 because that is the lane `mulAddSmall` multiplies in — 10^9
-    /// fits a uint32 with room for the times-ten step, which is why this
-    /// base was chosen.
+    // 10^9, the largest power of ten a uint32 multiplier holds.
     PRIVATE CONSTANT uint32 LIMB_BASE = 1000000000
-    /// 2^32 — the borrow base when a 32-bit lane subtraction goes negative.
+    // 2^32, borrowed when a limb subtraction goes negative.
     PRIVATE CONSTANT uint64 BORROW_BASE = 4294967296
 
+    /// The limb capacity: 768 decimal digits scaled by up to 2^1074 stays well
+    /// under 200 limbs.
     CONSTANT int32 MAX_LIMBS = 200
 
     INTERNAL uint32[] limbs
+    // The number of significant limbs; 0 means the value is zero.
     INTERNAL int32    used
 
+    /// Creates a zero value with MAX_LIMBS limbs allocated.
     INIT() {
-        // Materialize the full fixed capacity once (high-water writes extend
-        // by one each step), so every later index write is an in-range replace.
+        // Fill the whole capacity once, so every later index write replaces
+        // an existing limb.
         FOR i = 0 TO MAX_LIMBS - 1 {
             .limbs[i] = 0
         }
         .used = 0
     }
 
+    /// Whether the value is zero.
+    ///
+    /// Fails:   never.
     METHOD isZero() RETURNS boolean {
         RETURN (.used == 0)
     }
 
-    /// Set to a value that fits in 64 bits.
+    /// Sets the value to v.
+    ///
+    /// Fails:   never.
     MODIFY METHOD setSmall(uint64 v) {
         uint32 lo = v BAND 0xFFFFFFFF
         uint32 hi = (v RSHIFT 32) BAND 0xFFFFFFFF
@@ -68,10 +64,13 @@ FINAL CLASS FloatBigInt {
         .used = 2
     }
 
-    /// self := self * mul + add   (mul, add each fit in 32 bits; mul >= 1).
+    /// Multiplies the value by mul, then adds add.
+    ///
+    /// Expects: mul >= 1, so no leading zero limb appears.
+    /// Fails:   never.
     MODIFY METHOD mulAddSmall(uint32 mul, uint32 add) {
-        uint64 carry = add                  // implicit uint32→uint64 widen (no
-        uint64 m64   = mul                  // conversion-host edge — see header note)
+        uint64 carry = add
+        uint64 m64   = mul
         int32 i = 0
         WHILE (i < .used) DO {
             uint32 cur = .limbs[i]
@@ -89,7 +88,10 @@ FINAL CLASS FloatBigInt {
         }
     }
 
-    /// 10^e for e in 0..8 (fits uint32; e<=8 keeps it under 10^9 < 2^32).
+    /// Returns 10^e.
+    ///
+    /// Expects: 0 <= e <= 9, so the result fits a uint32.
+    /// Fails:   never.
     METHOD pow10Small(int32 e) RETURNS uint32 {
         uint32 p = 1
         FOR i = 1 TO e {
@@ -98,8 +100,10 @@ FINAL CLASS FloatBigInt {
         RETURN (p)
     }
 
-    /// self := self * 10^k   (k >= 0). Chunked by 10^9 per pass (the largest
-    /// power of ten a uint32 multiplier holds), then a final <10^9 remainder.
+    /// Multiplies the value by 10^k, nine decimal digits per pass.
+    ///
+    /// Expects: k >= 0.
+    /// Fails:   never.
     MODIFY METHOD mulPow10(int32 k) {
         IF (.used == 0) THEN { RETURN }
         int32 rem = k
@@ -113,13 +117,19 @@ FINAL CLASS FloatBigInt {
         }
     }
 
-    /// self := 10^k   (k >= 0). The denominator-construction path.
+    /// Sets the value to 10^k.
+    ///
+    /// Expects: k >= 0.
+    /// Fails:   never.
     MODIFY METHOD setPow10(int32 k) {
         setSmall(1)
         mulPow10(k)
     }
 
-    /// self := self * 2^n
+    /// Multiplies the value by 2^n.
+    ///
+    /// Expects: n >= 0.
+    /// Fails:   never.
     MODIFY METHOD shiftLeftBits(int32 n) {
         IF (.used == 0) THEN { RETURN }
         IF (n == 0) THEN { RETURN }
@@ -129,8 +139,8 @@ FINAL CLASS FloatBigInt {
         int32 extra = 0
         IF (bitShift != 0) THEN { extra = 1 }
         int32 newUsed = oldUsed + limbShift + extra
-        // Write top-down; every source index read is < the write frontier, so
-        // the in-place shift never clobbers a limb it still needs.
+        // Write top-down: no source index is above the write index, so the
+        // in-place shift never overwrites a limb it still needs.
         int32 dst = newUsed - 1
         WHILE (dst >= 0) DO {
             uint32 val = 0
@@ -164,14 +174,18 @@ FINAL CLASS FloatBigInt {
         }
     }
 
-    /// Append a limb as the new most-significant limb (internal builder for
-    /// cloning self into a scratch value without passing SELF).
+    /// Appends v as the new most significant limb.
+    ///
+    /// Expects: v is nonzero, or more limbs follow.
+    /// Fails:   never.
     MODIFY METHOD appendLimbHi(uint32 v) {
         .limbs[.used] = v
         .used = .used + 1
     }
 
-    /// Number of significant bits (0 for zero). floor(log2(self)) + 1.
+    /// The number of significant bits: floor(log2(value)) + 1, or 0 for zero.
+    ///
+    /// Fails:   never.
     METHOD bitLength() RETURNS int32 {
         IF (.used == 0) THEN { RETURN (0) }
         uint32 top = .limbs[.used - 1]
@@ -183,8 +197,9 @@ FINAL CLASS FloatBigInt {
         RETURN (((.used - 1) * 32) + bits)
     }
 
-    /// A fresh independent copy of self (reads own limbs, builds the copy through
-    /// its own appendLimbHi — never passes SELF).
+    /// Returns an independent copy.
+    ///
+    /// Fails:   never.
     METHOD cloneBig() RETURNS FloatBigInt {
         FloatBigInt c := CREATE FloatBigInt()
         int32 i = 0
@@ -196,7 +211,10 @@ FINAL CLASS FloatBigInt {
         RETURN (c)
     }
 
-    /// Ordering vs another big int: -1 (self < other), 0 (equal), 1 (self > other).
+    /// Compares the value with other.
+    ///
+    /// Returns: -1 when this is less than other, 0 when equal, 1 when greater.
+    /// Fails:   never.
     METHOD cmp(REFERENCE FloatBigInt other) RETURNS int32 {
         int32 ou = other.used
         IF (.used < ou) THEN { RETURN (0 - 1) }
@@ -212,7 +230,9 @@ FINAL CLASS FloatBigInt {
         RETURN (0)
     }
 
-    /// self := self + other
+    /// Adds other to the value.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addBig(REFERENCE FloatBigInt other) {
         int32 ou = other.used
         int32 maxu = .used
@@ -242,7 +262,10 @@ FINAL CLASS FloatBigInt {
         }
     }
 
-    /// self := self - other   (precondition: self >= other)
+    /// Subtracts other from the value.
+    ///
+    /// Expects: the value is at least other.
+    /// Fails:   never.
     MODIFY METHOD subBig(REFERENCE FloatBigInt other) {
         int32 ou = other.used
         uint64 borrow = 0

@@ -491,7 +491,7 @@ opaque slot                                 // unloaded until a value is stored;
 
 **(b.i) Rule.** `binary` carries exactly five operators: **direct assignment** from another octet and the **offset operators** (`+` `-` `&+` `&-`) against an octet or an integer partner, whose result conforms to whatever slot receives it — `int32 i = b + n` computes as `int32`, `binary b2 = b + n` computes as an octet and is range-checked at runtime, raising the `MathError` PANIC of I.F.ii(a.iii) on overflow above `0xFF` or underflow below `0x00`, exactly as every other checked arithmetic does; the **keyword-bitwise operators** (`BAND` `BOR` `BXOR` `BNOT` `RSHIFT` `LSHIFT`), where `BXOR` takes an octet or a `uint64` partner and no other integer width — a `uint64` word folds a byte in with `BXOR` (a hash accumulator), and any other width converts first; and the six **comparisons**, against an octet or any signed or unsigned integer. Nothing else — multiplication, division, remainder or exponentiation (`* / ~/ % ^ &*`) is `E2135`. No conversion crosses the octet boundary implicitly, in either direction: `INTO`/`AS` is the door both ways — outbound to every integer width and to `float32`/`float64`/`char8`/`char16`/`char32` is `INTO` except the fallible `AS int8`; inbound from `uint8`/`char8`/`int8` is `INTO`, from a wider integer `AS`. An octet read where a number is wanted (`int32 n = b`) is `E2139`; a number written where an octet is wanted (`binary b = u`) is `E2145`. Two shapes are not crossings and stay implicit: an integer masked by a literal bit pattern that fits an octet, landing in an integer slot (`uint64 masked = word BAND 0xFF`), and a literal beside a typed operand, which adopts that operand's type as any literal does (`c == 0x0B` beside a `char`). A `binary` **literal is written in hexadecimal or binary** — `0xC3`, `0b11000011` — never in decimal (`E2136`); a bare `0` is exempt, since `0` and `0x0` name the same bit pattern. A literal outside `0x00`..`0xFF`, in an octet slot or beside an octet operand, is `E2147`. The **shift count** is a `uint8` quantity (`E2137`); a bare literal count adopts that type as any literal adopts its slot, and the count is policed exactly as I.F.ii(c.iv) polices every integer's: an octet is eight bits wide, so a count outside `[0, 8)` that the compiler can prove is `E2130`, and one it cannot prove raises the `MathError` PANIC at runtime — never a silent `0x00`, and never the undefined behavior C leaves. An octet is never a counter or an index — a `FOR` start, bound or step, a `REPEAT` count, or an array subscript typed `binary` is `E2144`; iterate with `FOR e IN bytes` or `LOOP e IN bytes WITH INDEX i` instead. And an octet has no truth value — `IF`/`WHILE` on a bare `binary`, `NOT` on one, or a boolean-returning `RETURN` of one, is `E2149`.
 
-**(b.ii) Rule.** **Assignment** into a `char` slot takes a code point of the same width, a char literal (`'h'`, or one of the numeric escapes `'\x68'`, `'\u0068'`, `'\U0001F600'`), or a **hex** integer literal that fits the width (`char8 unit = 0xC3`, `char32 c = 0x68`); a **decimal** integer literal or a float literal is a crossing like any other integer and takes `INTO`/`AS` (`char32 c = (104 INTO char32)`; `char32 c = 104` is a compile error), because a hex literal reads as a code-unit value and a decimal one reads as a number. Beyond assignment `char` carries exactly three things: the **offset operators** (`+` `-`) against an integer partner, whose result is the code point's OWN type — a code point moved by an integer is still a code point — and is range-checked at runtime against that width's code-unit range (`char8` `0x00`..`0xFF`, `char16` `0x0000`..`0xFFFF`, `char32` `U+0000`..`U+10FFFF`), raising the `MathError` PANIC of I.F.ii(a.iii) outside it, exactly as the octet's offset does; the **distance** `c1 - c2` between two code points of the same width, which is an `int32` count and may be negative; and the six **comparisons**, which order code points and are unchanged — against another code point of the same width or an integer, never against a `number`, `decimal128`, `complex` or a `float32`/`float64`, none of which is a code point (`E2025`). It also carries the **keyword-bitwise operators** (`BAND` `BOR` `BXOR` `BNOT` `RSHIFT` `LSHIFT`), whose result is INTEGER-typed and not a code point, exactly as (e) describes for the mixed-width case — so the result lands in an integer slot with no door, and landing it in a `char` slot is the crossing that owes one. Nothing else. Errors: `char + char` (two code points do not sum), `n - c` (subtracting a code point from a number names nothing), multiplication, division, remainder, exponentiation and the wrapping trio (`* / ~/ % ^ &* &+ &-`), and unary minus, are all `E2150`. A literal beside a char operand adopts the char type as any literal does, so `'0' + d` is an offset and `c == 0x0B` is a comparison. A plain integer landing in a char slot is a crossing like any other and takes `INTO`/`AS`: `char digit = 0x30 + d` is refused (`E10096`) where `char digit = '0' + d` says what was meant. The crossing runs **both ways**: because the offset's result is the code point's own type, a code point landing in an INTEGER slot is equally a crossing — `int64 n = c` and `int64 n = c + p` are both `E10096`, and `(c + p) INTO int64` is the door. The one exception is the DISTANCE, which is an `int32` from the start and crosses nothing. And a **cross-width char conversion is the door, not a warning**: widening `char8` → `char16` → `char32` is `INTO`, narrowing back is the fallible `AS` of (d.ii), and neither is ever implicit in any position — declaration, assignment, argument or return (`E10096`). The FLOAT joined the refused comparison partners. The rule already enumerated the legal set, and a float is not in it; the float matrix measured all six operators admitted against all three code-point widths.
+**(b.ii) Rule.** **Assignment** into a `char` slot takes a code point of the same width, a char literal (`'h'`, or one of the numeric escapes `'\x68'`, `'\u0068'`, `'\U0001F600'`), or a **hex** (or binary) integer literal that fits the width (`char8 unit = 0xC3`, `char32 c = 0x68`); a **decimal** or negative integer literal or a float literal is a crossing like any other integer and takes `INTO`/`AS` (`char32 c = (104 INTO char32)`; `char32 c = 104` is a compile error, `E2183`), because a hex literal reads as a code-unit value and a decimal one reads as a number. A hex literal past the width's code-unit range is refused in every position: `char8` past `0xFF` and `char16` past `0xFFFF` are `E1027`, and `char32` past `U+10FFFF` is `E8006`. Beyond assignment `char` carries exactly three things: the **offset operators** (`+` `-`) against an integer partner, whose result is the code point's OWN type — a code point moved by an integer is still a code point — and is range-checked at runtime against that width's code-unit range (`char8` `0x00`..`0xFF`, `char16` `0x0000`..`0xFFFF`, `char32` `U+0000`..`U+10FFFF`), raising the `MathError` PANIC of I.F.ii(a.iii) outside it, exactly as the octet's offset does; the **distance** `c1 - c2` between two code points of the same width, which is an `int32` count and may be negative; and the six **comparisons**, which order code points and are unchanged — against another code point of the same width or an integer, never against a `number`, `decimal128`, `complex` or a `float32`/`float64`, none of which is a code point (`E2025`). It also carries the **keyword-bitwise operators** (`BAND` `BOR` `BXOR` `BNOT` `RSHIFT` `LSHIFT`), whose result is INTEGER-typed and not a code point, exactly as (e) describes for the mixed-width case — so the result lands in an integer slot with no door, and landing it in a `char` slot is the crossing that owes one. Nothing else. Errors: `char + char` (two code points do not sum), `n - c` (subtracting a code point from a number names nothing), multiplication, division, remainder, exponentiation and the wrapping trio (`* / ~/ % ^ &* &+ &-`), and unary minus, are all `E2150`. A literal beside a char operand adopts the char type as any literal does, so `'0' + d` is an offset and `c == 0x0B` is a comparison. A plain integer landing in a char slot is a crossing like any other and takes `INTO`/`AS`: `char digit = 0x30 + d` is refused (`E10096`) where `char digit = '0' + d` says what was meant. The crossing runs **both ways**: because the offset's result is the code point's own type, a code point landing in an INTEGER slot is equally a crossing — `int64 n = c` and `int64 n = c + p` are both `E10096`, and `(c + p) INTO int64` is the door. The one exception is the DISTANCE, which is an `int32` from the start and crosses nothing. And a **cross-width char conversion is the door, not a warning**: widening `char8` → `char16` → `char32` is `INTO`, narrowing back is the fallible `AS` of (d.ii), and neither is ever implicit in any position — declaration, assignment, argument or return (`E10096`). The FLOAT joined the refused comparison partners. The rule already enumerated the legal set, and a float is not in it; the float matrix measured all six operators admitted against all three code-point widths.
 
 **(b.iii) Rule.** `boolean` carries exactly four operators: **assignment** from another boolean plus the **logical operators** (`AND` `OR` `XOR`), **`NOT`**, and **equality** (`==` `!=`) against another boolean. Nothing else — a truth value has no magnitude, no order, and no position. **Arithmetic** is `E2152`: `+ - * / ~/ %` with a boolean operand, and unary minus on one (`^` on a boolean is `E2084` and the wrapping trio `&+ &- &*` is `E2134`, the two codes that already refuse a non-numeric operand — one refusal, stated by whichever code owns that operator). The refusal runs **both ways**, because a boolean is no more the *result* of arithmetic than an operand of it: an arithmetic value landing in a boolean slot — `boolean r = a + b` — is the crossing `E10096` refuses. **Ordering** (`< <= > >=`) is `E2118`, against anything including another boolean: `FALSE` is not *less* than `TRUE`, and the C++ lowering that says otherwise is an artifact of the backing byte. A boolean is **neither counter nor index** — an array subscript typed `boolean` is `E2144`, and a `FOR` start, bound or step is `E4014`. **No conversion crosses the boolean boundary implicitly, in either direction, and `INTO`/`AS` is not a door either**: there is no conversion operator into a `boolean` or out of one, in any position — declaration, assignment, argument or return (`E10096`, the same code and the same one door as every other arm, so the crossing is never reported two ways at two positions). The one outbound rendering is `b INTO String`, which is total and lossless and says which two words were meant. Two shapes are **not** this rule's business: a `boolean[]` is an ordinary array of ordinary elements, and `IF b` / `WHILE b` is a boolean doing the one job it exists for. On the **two axes** this rule separates: *equality* is boolean-to-boolean ONLY — `b == n` against an integer, float, code point, octet or `String` is `E2025` (a `String` partner is `E8013`'s sentence, and a class partner `E2069`'s), because `ok == 1` reads as a comparison and is the truthiness bug wearing a comparison's clothes — while *ordering* is refused even when both sides ARE booleans, since the question it asks has no answer at any partner type.
 
@@ -730,19 +730,39 @@ String s := (c INTO String)                // canonical "(0 + 2im)"
 
 *Rationale.* Recording the ship dates, backing files, and the superseded fixed-primitive design keeps the spec aligned with what actually exists in the kernel. Redefining `Math.squareRoot` to return `complex` is what lets `squareRoot(-4.0)` yield a real answer rather than fail on a negative input.
 
-**(h) Rule.** The **`UNION`** construct is a kernel-internal raw-storage primitive: a named block of typed fields that, unlike a `STRUCT`, holds exactly one at a time and carries no discriminant of its own. It lowers directly to a C++ `union`. It exists to give a value-class a tight tagged-union layout without trading the memory-safety floor. A `UNION` is legal only inside the `ENVZN` kernel — in ordinary code it is a compile error, **E6062** — declares no `INIT` and no methods, and every access goes through the enclosing value-class's tag. `UNION` is a reserved keyword. **An arm is one of three kinds**: a **value** — a scalar primitive, an enum, `UNSAFE.HANDLE`, `number`/`complex`/`decimal128`, or a `STRUCT`, `UNION` or `VALUE CLASS` whose fields are themselves values; an **owning** class or interface handle, which the enclosing value class drops by its tag; or a **`REFERENCE`**, which owns nothing and is legal only in a union with no owning arm. An array, a `SHARED` or `WEAK` arm, a `SHARED CLASS`, and a struct or value class with a heap field are refused (`E6110`). A union with an owning arm moves by its bytes and is never copied; one without is copied by its bytes. **The union never switches arms under a live owner:** an owning arm is written only into a value the same body just built (the first write on any path, outside a loop), or refilled after the same arm was moved out on that path, and the write constructs in place; `= EMPTY` releases the live arm. Any other write is `E6111`.
+**(h) Rule.** The **`UNION`** construct is a kernel-internal raw-storage primitive: a named block of typed fields that, unlike a `STRUCT`, holds exactly one at a time and carries no discriminant of its own. It lowers directly to a C++ `union`. It exists to give a value-class a tight tagged-union layout without trading the memory-safety floor. A `UNION` is legal only inside the `ENVZN` kernel — in ordinary code it is a compile error, **E6062** — declares no `INIT` and no methods, and every access goes through the enclosing value-class's tag. `UNION` is a reserved keyword. **An arm is one of three kinds**: a **value** — a scalar primitive, an enum, `UNSAFE.HANDLE`, `number`/`complex`/`decimal128`, or a `STRUCT`, `UNION` or `VALUE CLASS` whose fields are themselves values; an **owning** class or interface handle, which the enclosing value class drops by its tag; or a **`REFERENCE`**, which owns nothing and is legal only in a union with no owning arm. An array, a `SHARED` or `WEAK` arm, a `SHARED CLASS`, and a struct or value class with a heap field are refused (`E6110`). A union with an owning arm moves by its bytes and is never copied; one without is copied by its bytes. **The union never switches arms under a live owner:** an owning arm is written only into a value the same body just built (the first write on any path, outside a loop), or refilled after the same arm was moved out on that path, and the write constructs in place; `= EMPTY` releases the live arm. Any other write is `E6111`. **Each arm names the tag value that makes it live**, written after the arm as `WHEN <Enum>.<CASE>`; the tag is the enclosing value class's one field of that enum type. Every arm of a tagged union carries `WHEN`, all of them name cases of one enum, and no two name the same case. **An arm is read only where its tag is proven to name it:** inside a `MATCH` arm on the tag; inside an `IF` that tests the tag with `==`, or the `ELSE` of a `!=` test; after an `IF` whose `THEN` always leaves (by `RETURN`, `PANIC`, `UNREACHABLE!`, `BREAK` or `CONTINUE`) and so removed the values it tested; or after the same body assigned the case to the tag. The proof names the tag field itself: a method call proves nothing, whether it reads the tag or checks it. Any other read, and an arm or union that breaks the declaration rule, is `E6119`. Writes to arms are judged by `E6111` alone.
 
 *Example.*
 ```
 // inside the ENVZN kernel only:
-// the Number value-class is { NumberKind tag; UNION { int64 i; float64 f } }
-UNION NumStore { int64 i  float64 f }      // one arm live at a time; no discriminant of its own
+// the Number value-class is { NumberKind tag; NumStore store }
+UNION NumStore {                           // one arm live at a time; no discriminant of its own
+    int64   i  WHEN NumberKind.INTEGER     // each arm names the tag value that makes it live
+    uint64  u  WHEN NumberKind.UNSIGNED
+    float64 f  WHEN NumberKind.FLOAT
+}
+
+MATCH .tag {
+    WHEN INTEGER:  { RETURN (.store.i INTO int128) }     // ok: the tag is INTEGER here
+    WHEN UNSIGNED: { RETURN (.store.u INTO int128) }     // ok
+    WHEN FLOAT:    { UNREACHABLE! => "never called on a FLOAT" }
+}
+
+IF .tag == NumberKind.FLOAT THEN { RETURN (.store.f) }              // ok
+IF .tag == NumberKind.INTEGER THEN { RETURN (.store.i INTO float64) }
+RETURN (.store.u INTO float64)             // ok, by elimination: only UNSIGNED is left
 ```
 ```
 // UNION Foo { int32 a  float64 b }        // ERROR E6062 — UNION outside the kernel
+
+IF (v.tag == NumberKind.FLOAT) THEN { RETURN (status) }
+int64 iv = v.store.i                       // ERROR E6119 — v.tag may be UNSIGNED here
+
+requireKind(FormatKind.INT, "asInt()")     // a call: proves nothing
+RETURN (.value.i)                          // ERROR E6119 — .kind is not known to be INT
 ```
 
-*Rationale.* A `UNION` gives `Number` an eight-byte-plus-tag layout instead of a fat all-fields class, but the one-arm-live read is unsafe. So the language encapsulates it entirely: kernel-only, no methods, every read routed through the enclosing tag. It is the "relocate the cost inward" tiebreak of I.A made concrete — the unsafe machinery lives behind a safe value-class surface and is never exposed to a general developer.
+*Rationale.* A `UNION` gives `Number` an eight-byte-plus-tag layout instead of a fat all-fields class, but the one-arm-live read is unsafe. So the language encapsulates it entirely: kernel-only, no methods, every read routed through the enclosing tag. It is the "relocate the cost inward" tiebreak of I.A made concrete — the unsafe machinery lives behind a safe value-class surface and is never exposed to a general developer. Naming each arm's tag value is what lets the compiler check that routing: it catches a read with no test of the tag, and also a read inside a test that names the wrong case.
 
 ### Part I.D.ii — Numeric literals and their types
 
@@ -752,7 +772,7 @@ UNION NumStore { int64 i  float64 f }      // one arm live at a time; no discrim
 
 *Example.*
 ```
-printline(100 INTO String)                // context-free integer literal → int32
+printline(100 INTO String)                // context-free integer literal → int64
 printline(3.14 INTO String)               // context-free decimal literal → float64
 int8 small = 100                          // literal takes int8 — it fits
 // int8 bad = 100 + 28                       // ERROR E1027 — folds to 128, out of int8 range
@@ -863,7 +883,8 @@ METHOD greet(REFERENCE Contact person) {
 }
 METHOD pick(Widget candidate) RETURNS Widget {
     IF candidate IS NOT VALID THEN {
-        RETURN (EMPTY)
+        Widget none := EMPTY
+        RETURN (none)                              // RETURN (EMPTY) here is E2182: RETURN names a value
     }
     candidate->use()                               // analyzer carries the narrowing past the early return
     RETURN (candidate)
@@ -1723,7 +1744,7 @@ int32 rot     = value LROTATE 8                // rotate left
 
 *Rationale.* Writing the bitwise and shift operators as keywords keeps them visually distinct from the arithmetic operators and removes the precedence guesswork that the C-style symbols invite.
 
-**(c.iv) Rule.** A shift count must lie in `[0, W)`, where `W` is the **declared bit width of the shifted operand** — `int8` is 8, `int32` is 32, `uint64` is 64. Shifting significant bits *off the end* is legitimate and untouched; it is the **count** that is policed. A count the compiler can prove out of range is a compile error (`E2130`). A count it cannot prove is checked at runtime and raises a `MathError` — a `PANIC`, so it unwinds and `FINALLY`/`CLEANUP` run — rather than producing an undefined result. A count the compiler proves in range is emitted with no check at all. Separately, a **bare hex or binary literal** shifted by a count that is not a provable constant is a compile error (`E2131`). Such a literal takes the narrowest unsigned type its written width fits, so `0xFF LSHIFT sh` silently shifts at 8-bit width no matter how wide its surroundings are; the literal must be given an explicit type. A decimal literal is `int64`, so `1 LSHIFT p` is a 64-bit shift.
+**(c.iv) Rule.** A shift count must lie in `[0, W)`, where `W` is the **declared bit width of the shifted operand** — `int8` is 8, `int32` is 32, `uint64` is 64. Shifting significant bits *off the end* is legitimate and untouched; it is the **count** that is policed. A count the compiler can prove out of range is a compile error (`E2130`). A count it cannot prove is checked at runtime and raises a `MathError` — a `PANIC`, so it unwinds and `FINALLY`/`CLEANUP` run — rather than producing an undefined result. A count the compiler proves in range is emitted with no check at all. Separately, a **bare integer literal** shifted by a count that is not a provable constant, at a width narrower than the context it lands in, is a compile error (`E2131`). A hex or binary literal takes the narrowest unsigned type its written width fits, so `0xFF LSHIFT sh` silently shifts at 8-bit width no matter how wide its surroundings are. A decimal literal is `int64`, so `1 LSHIFT p` is a 64-bit shift: right in a 64-bit context, and `E2131` in a 128-bit one (`uint128 m = 1 LSHIFT sh`). Either way the literal must be given an explicit type.
 
 *Example.*
 ```
@@ -1738,6 +1759,8 @@ int64 f = e LSHIFT 40        // fine — 40 < 64
 uint32 sh = 40
 // uint64 mask = 0xFF LSHIFT sh  // ERROR E2131 — `0xFF` is uint8, so this shifts at 8-bit
                              //         width even though the target is 64-bit
+// uint128 wide = 1 LSHIFT sh    // ERROR E2131 — `1` is int64, so this shifts at 64-bit
+                             //         width even though the target is 128-bit
 uint64 byteMask = 0xFF
 uint64 ok   = byteMask LSHIFT sh  // correct — the operand is genuinely 64-bit (count checked
                              //           at runtime, since `sh` is not provably in range)
@@ -2524,6 +2547,19 @@ FOR i = 0 UNTIL n { IF ok THEN { cps[cps.length] = ' '  } }       // conditional
 
 *Rationale.* Filling a fresh array is the most common loop that writes, and its per-element cost is the length test, the capacity test and the high-water bump the grow-on-write needs only because it cannot see that the loop count and the reservation are the same `n`. The compiler can see it, so the cost moves inward (I.A) and the reader writes the plain append. The proof is deliberately narrow — same block, same `n`, one write — because a wrong one is an out-of-bounds write, and the floor is never traded for speed.
 
+**(g) Rule.** *A loop counter is at least as wide as the bound it runs to.* In a `WHILE`, a `DO … WHILE`, a `DO … UNTIL` or a C-style `FOR`, a condition that compares a fixed-width integer variable `c` with an integer bound `b` (the whole condition, or one conjunct of an `AND` chain), where the loop steps `c` by a literal (`c = c + k`, `c += k`, `c -= k`, `c++`, `c--`), is `E4115` when `b`'s type holds a value `c` cannot reach: for a counter stepped up, a larger maximum (an `int64` bound against an `int32` or `uint32` counter, an unsigned bound against a signed counter of the same width); for a counter stepped down, a smaller minimum. An integer-literal bound is judged by its value. The counted `FOR i = 0 UNTIL n` types its counter from its bounds and is exempt. A counter compared through a helper call is not seen.
+
+*Example.*
+```
+int64 n = text->length()
+int32 i = 0
+WHILE i < n DO { i += 1 }        // ERROR E4115 — i is int32; n is int64
+int64 j = 0
+WHILE j < n DO { j += 1 }        // OK — the counter is the bound's width
+```
+
+*Rationale.* Every count and extent in the language is an `int64`, so a narrower counter compared with one can reach its own maximum before it reaches the bound: the loop then PANICs on overflow, or never ends. The compiler cannot prove the bound stays small, and the fix costs nothing, so the counter is declared at the bound's width.
+
 ### Part I.H.iv — FINALLY
 
 **(a) Rule.** `FINALLY` is the optional trailing clause of a `TRY` (I.M.ii) — it is **not** a standalone method-level construct. When present it runs last on every exit path of its `TRY`: whether the `TRY`/`RECOVER` completes normally, a `RECOVER` handles a `PANIC`, or a `PANIC` unwinds through it.
@@ -2558,7 +2594,7 @@ FINALLY {
 
 **(a) Rule.** `MATCH` is the language's **destructuring** branch: exhaustive dispatch over a **closed set of alternatives**, binding whatever the alternative carries. Envzn has three closed sets, and `MATCH` is how each is taken apart. A `GROUP` (I.J.v) is a closed set of types — each `WHEN` names a member and binds the subject narrowed to it. A dev-defined `ENUM` (I.K.viii) is a closed set of cases — each `WHEN` names one case; a V1 enum case is a bare name and carries no payload, so the arm selects without binding. A `STATUS` (I.M.i) is a closed set of kinds — `FAILURE` / `PARTIAL_SUCCESS` bind the message and optional code. **`STATUS` is not a special construct here: it is the built-in instance of the enum form**, and it is the instance that carries a payload — a dev enum has no way to declare one in V1. There is no fallthrough between `WHEN` blocks.
 
-`MATCH` is **not** a multi-way branch on open-ended values. A closed set is one the compiler can enumerate — a group's members, an enum's cases, a status's kinds. An `int32`, a `char`, or a `String` is not such a set, so `MATCH` does not accept literal, list, or range patterns, implicit-subject comparisons, `IF` guards, a subjectless condition role, or a `DEFAULT` arm. Dispatch on an open-ended value is written `IF` / `ELSE IF`; dispatch on *behavior* is written with polymorphism.
+`MATCH` is **not** a multi-way branch on open-ended values. A closed set is one the compiler can enumerate — a group's members, an enum's cases, a status's kinds. An `int32`, a `char`, or a `String` is not such a set, so `MATCH` does not accept literal, list, or range patterns, implicit-subject comparisons, `IF` guards, a subjectless condition role, or a `DEFAULT` arm over those values. (The compile-time type-check form, whose arms are `WHEN IS` / `WHEN IMPLEMENTS`, keeps its optional `DEFAULT`: I.K.iii(c).) Dispatch on an open-ended value is written `IF` / `ELSE IF`; dispatch on *behavior* is written with polymorphism.
 
 *Example.*
 ```
@@ -2586,7 +2622,7 @@ MATCH status {                                  // STATUS — the built-in enum
 
 *Rationale.* What the surviving roles share is a set the compiler can **enumerate**, which is the only setting in which exhaustiveness means anything — and two of the three do something `IF` cannot: they **bind** a narrowed instance or a status message that is otherwise unreachable. The bare enum case binds nothing, and is kept for the other half of the justification: naming every case of a closed set is checkable, where an `IF` chain over the same cases is not. Value dispatch has neither property — an open-ended value can be neither enumerated nor destructured — so it earned no keyword of its own; it is an `IF` chain wearing different punctuation, and a long one is the signal to reach for polymorphism instead. Forbidding fallthrough removes the classic problem of a forgotten break carrying control into the next branch.
 
-**(a.i) Rule.**  Matching on a dev-defined `ENUM` is **retained** — an enum is a closed set and its `MATCH` is the general form of which `STATUS` is the built-in instance. Each removed form has an exact `IF` / `ELSE IF` replacement with identical lowering, and absence is handled by `IS VALID` (I.D.iv) with dereference safety enforced at the point of use by `E2080`, not by the shape of a branch. A pattern that is not a member of a closed set — a literal, a range, an implicit-subject comparison, a guard, a `DEFAULT`, or a subjectless `MATCH` — is **`E4030`** (control:match-not-closed-set), which names the `IF` / `ELSE IF` replacement. The diagnostics that policed the removed forms retire with them, and are named here by slug rather than number because a retired code must not be cited as live: `control:optional-match-incomplete`, `style:match-single-arm`, and `style:empty-when-none`. **`E4013` (duplicate `WHEN`) does *not* retire** — its fire sites police the type-narrowing and enum forms, both retained, so a repeated `WHEN NORTH:` is still unreachable code.
+**(a.i) Rule.**  Matching on a dev-defined `ENUM` is **retained** — an enum is a closed set and its `MATCH` is the general form of which `STATUS` is the built-in instance. Each removed form has an exact `IF` / `ELSE IF` replacement with identical lowering, and absence is handled by `IS VALID` (I.D.iv) with dereference safety enforced at the point of use by `E2080`, not by the shape of a branch. A pattern that is not a member of a closed set — a literal, a range, an implicit-subject comparison, a guard, a `DEFAULT` on an enum, group or status match, or a subjectless `MATCH` — is **`E4030`** (control:match-not-closed-set), which names the `IF` / `ELSE IF` replacement. The diagnostics that policed the removed forms retire with them, and are named here by slug rather than number because a retired code must not be cited as live: `control:optional-match-incomplete`, `style:match-single-arm`, and `style:empty-when-none`. **`E4013` (duplicate `WHEN`) does *not* retire** — its fire sites police the type-narrowing and enum forms, both retained, so a repeated `WHEN NORTH:` is still unreachable code.
 
 *Rationale.* One keyword had accreted six syntactic forms across two AST node shapes, with three different names for the same else-arm and two different places a binder could live. That inconsistency — not the concept of matching — was the defect source: four independent compiler bugs traced to it, including passes that silently skipped every `MATCH` body. Measured against the whole corpus the removed forms had **one** production use in 211 shipping source files, against 2,104 `IF` statements, and every form lowered to the same `if`/`else if` chain, so nothing was bought at the cost. What remains is the part that carries meaning: destructuring that binds.
 
@@ -3104,7 +3140,7 @@ IF cache->lookup(key) THEN {
 
 *Rationale.* reserved.
 
-**(d) Rule.** A reference whose safety turns on *flow* — whether a referent actually outlives a holder along every path — is beyond a shape rule. For the field-stored escaping residue the compiler adds a *flow-sensitive escape walk*: a whole-program analysis running after the intermediate representation is built and before code is emitted, the last memory-safety diagnostic in the pipeline. It classifies each field-stored reference by the lifetime of what it names: reachable from the enclosing instance, a constructor parameter, a local moved into the instance's ownership, or a local that merely dies at the method's end. Where it proves the last, it rejects the store as a dangle (`E3040`) rather than leave it to a runtime check. The same walk follows every *holder* — any object with a reference field — from the call or `CREATE` that binds it to the drops that end it, through returns, moves and fields, and across module seams by reading each dependency's method bodies. A holder proven to outlive its source is `E3040`; one it cannot decide is `E3045` or `E3046`, never `E3040`, which asserts a proof. The walk is additive: it fires only on residue the structural conditions do not already resolve, and never revokes a reference they accept.
+**(d) Rule.** A reference whose safety turns on *flow* — whether a referent actually outlives a holder along every path — is beyond a shape rule. For the field-stored escaping residue the compiler adds a *flow-sensitive escape walk*: a whole-program analysis running after the intermediate representation is built and before code is emitted, the last memory-safety diagnostic in the pipeline. It classifies each field-stored reference by the lifetime of what it names: reachable from the enclosing instance, a constructor parameter, a local moved into the instance's ownership, or a local that merely dies at the method's end. Where it proves the last, it rejects the store as a dangle (`E3040`) rather than leave it to a runtime check. The same walk follows every *holder* — any object with a reference field — from the call or `CREATE` that binds it to the drops that end it, through returns, moves and fields, and across module seams by reading each dependency's method bodies. A holder proven to outlive its source is `E3040`; one it cannot decide is `E3045` or `E3046`, never `E3040`, which asserts a proof. A method result that may hold a REFERENCE into the receiver, or into anything the receiver owns, makes the result a holder with the receiver as its referent. Where the method's body cannot be read — an interface or `ABSTRACT` method — and its declared result is a class that holds a REFERENCE, or an interface such a class implements, the result is assumed to hold a REFERENCE into the receiver and into each `REFERENCE` or `MUTABLE REFERENCE` argument. Kept in the frame, it is safe. Handed back past a frame-local receiver, it is `E3045`. A `clone()` result refers where its receiver refers, never into the receiver (I.K.iv(c)). So a clone of a local made as a class that holds no REFERENCE, through any field it owns, is under no constraint. Inside a method, returning a result whose receiver is `SELF` or a field `SELF` owns passes the obligation to the method's caller, like any holder of `SELF`. A value stored into a part of a local or a field (`copy.store.obj := v`) lives as long as that local or field. A holder is followed through every route that keeps it: each slot of a multi-value `RETURN`, a `REFERENCE` handed through `SUPER(...)` to a parent `INIT`, or through `SUPER->m(...)` to a parent method, that keeps it, up the `EXTENDS` chain and into a dependency's bodies, and a `REFERENCE` bound into a field of an object `SELF` owns (`.a.b =@ p`). A class that extends a class carrying a `REFERENCE` carries it too. A holder given a `REFERENCE` keeps the loan that `REFERENCE` has on its source for as long as the holder lives, by any of these routes, so a mutation of that source meanwhile is `E6087`. The walk is additive: it fires only on residue the structural conditions do not already resolve, and never revokes a reference they accept.
 
 *Example.*
 ```
@@ -3421,6 +3457,28 @@ props[0] := opaque[int32]->wrap(8080)            // each value a different type 
 
 *Rationale.* The two carriers answer two different questions. `UNSAFE.<NAME>` answers *"I hold one raw C handle of a known kind and want to pass it to C with a null-check for a safety margin"*; `opaque` answers *"I own a typed value whose type the static system can't otherwise track"* — whether that value is a `FOREIGN_TYPE` pointer persisted across calls or an ordinary Envzn value in a native array of mixed types. Using `opaque` for a raw OS handle would pay for a type tag and wrap/unwrap ceremony the handle does not need. Using `UNSAFE.HANDLE` for a typed FFI pointer would throw away the tag that lets the compiler rehydrate it safely at the `FOREIGN` boundary. Matching the carrier to the handle's shape keeps each escape as small and as checked as it can be — the I.A "relocate the cost inward" tiebreak applied to the FFI surface.
 
+**(e) Rule.** *An `UNSAFE.HANDLE` field is released or tested before it is overwritten.* In a `METHOD`, a write of any value but `EMPTY` into a class's own `UNSAFE.HANDLE` field must be preceded, on the method's path to it, by one of two things: a test that the field holds no handle — a test that leaves the method when it does (`IF .handle IS VALID THEN { RETURN (FAILURE(…)) }`), or a write inside `IF .handle IS NOT VALID THEN { … }` — or a statement-level call of a method of the same class that releases it, one whose last statement writes `EMPTY` into the field, or whose last statement is `IF .handle IS VALID THEN { … }` with a body that ends by writing `EMPTY` into it. A write with neither is `E3053`. Writing `EMPTY` is itself a release and is always legal, as is any write in `INIT` and `CLEANUP`. The compiler judges the method's top-level statements and the arms of its `IF`s; a write inside a loop, `MATCH`, `TRY` or other block is not judged.
+
+*Example.*
+```
+MODIFY METHOD open(REFERENCE String path) RETURNS STATUS {
+    IF .handle IS VALID THEN {
+        RETURN (FAILURE("already open"))          // OK — the open handle is kept, not lost
+    }
+    .handle = FOREIGN::ev_dir_open(path)
+    RETURN (SUCCESS)
+}
+MODIFY METHOD reopen(REFERENCE String path) {
+    close()                                       // OK — close() ends by writing EMPTY
+    .handle = FOREIGN::ev_dir_open(path)
+}
+// MODIFY METHOD attach(REFERENCE String path) {
+//     .handle = FOREIGN::ev_dir_open(path)      // ERROR E3053 — a second call loses the first handle
+// }
+```
+
+*Rationale.* An `UNSAFE.HANDLE` has no drop: Envzn never releases what it points at, so a field that is overwritten while it holds a handle loses that handle for good, and no destructor can recover it. The compiler can see the overwrite, so it refuses it rather than leave the leak to a test. Requiring the test or the release to be written where the write is keeps the handle's lifetime readable in the one method that replaces it.
+
 ### Part I.I.ix — Borrow-propagating ("mirror") reference accessors
 
 **(a) Rule.** A method's return reference-kind is normally fixed by its signature, which forces a type readable through both a const and a mutable receiver to declare two near-identical accessors. Envzn collapses that pair with a *mirror* accessor: a **non-`MODIFY` method whose primary return is a `MUTABLE REFERENCE`**. Its declared kind is a *ceiling* and the receiver's mutability a *floor*, so the reference a call yields is `min(ceiling, receiver)`. A mutable receiver gets the writable `MUTABLE REFERENCE`; a const (`REFERENCE`) receiver gets a read-only `REFERENCE`. There is no call-site marker — selection is by the receiver's mutability alone, and the one source method serves both. A `MODIFY` method returning `MUTABLE REFERENCE` is *not* a mirror (it stays mutable-only), and a method returning a plain `REFERENCE` stays read-only always.
@@ -3658,7 +3716,7 @@ int32[4] f                           // a fixed array of 4, every element 0
 
 *Rationale.* One element type per literal keeps the array homogeneous, under bounded genericity. Catching an out-of-bounds access at compile time, when it is statically knowable, moves the failure as early as possible; it defers to the runtime `IndexOutOfBoundsError` only when it cannot.
 
-**(k) Rule.** A `boolean` is an ordinary element of a native array: `boolean[]`, `boolean[N]`, `boolean[N+]` and `boolean[,]` are legal, one byte per element, never bit-packed, so `flags[i]` reads, writes and binds `REFERENCE` like any other element. What `E2083` refuses is a `boolean` type argument of a kernel collection that composes on that backing — `Array[boolean]`, `LinkedList[boolean]`, `Set[boolean]`, `Stack[boolean]`, `Queue[boolean]`, `Deque[boolean]`, `SortedList[boolean]`, `ArrayIterator[boolean]`, `BidirectionalIterator[boolean]`, and either slot of `Dictionary[K, V]` — at any depth of nesting. A collection of truth values is written as the native array, or as the collection over `uint8` with `0` and `1`.
+**(k) Rule.** A `boolean` is an ordinary element of a native array: `boolean[]`, `boolean[N]`, `boolean[N+]` and `boolean[,]` are legal, one byte per element, never bit-packed, so `flags[i]` reads, writes and binds `REFERENCE` like any other element. What `E2083` refuses is a `boolean` type argument of a kernel collection that composes on that backing — `Array[boolean]`, `LinkedList[boolean]`, `Set[boolean]`, `Stack[boolean]`, `Queue[boolean]`, `Deque[boolean]`, `SortedList[boolean]`, `ArrayIterator[boolean]`, `BidirectionalIterator[boolean]`, and the `K` or `V` slot of `Dictionary[K, V, H]` — at any depth of nesting. A collection of truth values is written as the native array, or as the collection over `uint8` with `0` and `1`.
 
 *Example.*
 ```
@@ -3666,7 +3724,7 @@ boolean[]      flags = [TRUE, FALSE, TRUE]   // a native array of booleans
 boolean[8]     seen                          // fixed extent, all FALSE
 flags[1] = TRUE                              // an element is an ordinary slot
 // Array[boolean] more                          // ERROR — E2083
-// Dictionary[String, boolean] marks            // ERROR — E2083 (either slot)
+// Dictionary[String, boolean, DefaultHasher[String]] marks   // ERROR — E2083 (either slot)
 ```
 
 *Rationale.* The refusal was written when `T[]` lowered to `std::vector`, whose `bool` specialization packs bits behind a proxy reference that no element access could treat as a slot. The native array stores a `boolean` as the byte it is everywhere else, so the reason is gone and the rule would only send the reader to `uint8[]` for a value that has no magnitude — the very confusion I.D's boolean rule exists to prevent. The kernel collections still compose on a backing that cannot hold a `boolean` argument, so there the refusal stands, and it is stated once, at the type.
@@ -4309,7 +4367,7 @@ SINGLETON CLASS Cache {
 
 *Rationale.* A singleton is the rare "one-of, and it acts" case; the five diagnostics keep it from drifting into a stateful object or a mere function bag. Interior state is deferred to V2+ (and when admitted must be thread-safe), which is why the V1 no-fields rule holds.
 
-**(d) Rule.** A `NAMESPACE` is a stateless host of free functions — the mirror-opposite of a `STRUCT` (which holds data and no functions): a `NAMESPACE` holds functions and only **constant** data. The two are perfectly complementary: **`NAMESPACE` + `STRUCT` ≈ `CLASS`**. All a `CLASS` adds beyond the sum of the two is **inheritance** (`EXTENDS`) and **interface implementation** (`IMPLEMENTS`), in neither of which a namespace or struct participates. `Math` (square root, gcd, the numeric functions and constants) is the canonical example; namespaces should be **common**. `NAMESPACE Name { … }` admits `METHOD` declarations at any of the three visibilities, together with `CONSTANT` data fields and constant arrays. It also admits `FOREIGN BIND CONSTANT <type> <NAME>` members: a C constant read once, by the bind mechanism of §17, into a **member of the namespace** — spelled `_ev_fbc_<NAME>` in the lowering, since the C name is a macro the preprocessor would rewrite — and qualified by the namespace at every use, `NumericLimits.INT8_MIN`. So a limit keeps the name C gave it, the preprocessor never sees it as a declaration, and the member belongs to its declarer: two namespaces binding the same C name are two members, never a redefinition. This is the one place a `FOREIGN` declaration may appear below the top of a file. The visibilities are public (the default), `PRIVATE` (callable only by sibling functions of the same namespace), and `INTERNAL` (callable anywhere in the same module). A *variable* (non-`CONSTANT`) data field is rejected (`E1107`), a `MODIFY` method is rejected (`E1108`), and an `INIT` or `CLEANUP` is a parse error (a namespace is stateless, with no instance lifecycle). Because a namespace has no instance, its members are reached with **`.`** — `Math.PI`, `Math.sqrt(x)` — and calling a namespace method with `->` is an error (`E1106`). The C++/Rust scope-resolution spelling `Math::sqrt(x)` is likewise an error (`E1109`): `::` qualifies a **module** (`ALIAS mda::TextColumn`, I.N.d.iv), never a namespace member, so the two sigils never overlap. Inside the namespace its own members are referenced bare (`PI`) or with the leading-dot self form (`.PI`), both resolving to the same in-scope member. A namespace name follows the PascalCase type-name convention (`W10026` otherwise).
+**(d) Rule.** A `NAMESPACE` is a stateless host of free functions — the mirror-opposite of a `STRUCT` (which holds data and no functions): a `NAMESPACE` holds functions and only **constant** data. The two are perfectly complementary: **`NAMESPACE` + `STRUCT` ≈ `CLASS`**. All a `CLASS` adds beyond the sum of the two is **inheritance** (`EXTENDS`) and **interface implementation** (`IMPLEMENTS`), in neither of which a namespace or struct participates. `Math` (square root, gcd, the numeric functions and constants) is the canonical example; namespaces should be **common**. `NAMESPACE Name { … }` admits `METHOD` declarations at any of the three visibilities, together with `CONSTANT` data fields and constant arrays. It also admits `FOREIGN BIND CONSTANT <type> <NAME>` members: a C constant read once, by the bind mechanism of I.N.h, into a **member of the namespace** — spelled `_ev_fbc_<NAME>` in the lowering, since the C name is a macro the preprocessor would rewrite — and qualified by the namespace at every use, `NumericLimits.INT8_MIN`. So a limit keeps the name C gave it, the preprocessor never sees it as a declaration, and the member belongs to its declarer: two namespaces binding the same C name are two members, never a redefinition. This is the one place a `FOREIGN` declaration may appear below the top of a file. The visibilities are public (the default), `PRIVATE` (callable only by sibling functions of the same namespace), and `INTERNAL` (callable anywhere in the same module). A *variable* (non-`CONSTANT`) data field is rejected (`E1107`), a `MODIFY` method is rejected (`E1108`), and an `INIT` or `CLEANUP` is a parse error (a namespace is stateless, with no instance lifecycle). Because a namespace has no instance, its members are reached with **`.`** — `Math.PI`, `Math.sqrt(x)` — and calling a namespace method with `->` is an error (`E1106`). The C++/Rust scope-resolution spelling `Math::sqrt(x)` is likewise an error (`E1109`): `::` qualifies a **module** (`ALIAS mda::TextColumn`, I.N.d.iv), never a namespace member, so the two sigils never overlap. Inside the namespace its own members are referenced bare (`PI`) or with the leading-dot self form (`.PI`), both resolving to the same in-scope member. A namespace name follows the PascalCase type-name convention (`W10026` otherwise).
 
 *Example.*
 ```
@@ -4474,7 +4532,7 @@ WHEN value IS mda::TextColumn { } ELSE { }                 // a scoped, cross-mo
 MATCH shape {
     WHEN IS Circle:  { }
     WHEN IS Square:  { }
-    DEFAULT:         { }        // compile-time type-check form: the else arm is mandatory
+    DEFAULT:         { }        // optional: every type the arms above do not name
 }
 ```
 
@@ -4590,7 +4648,7 @@ CLASS Money IMPLEMENTS Comparable[Money], Equatable[Money] {
 
 *Rationale.* Keeping the contracts independent lets a type promise equality without promising an order; requiring the type argument to be the implementing class keeps each contract closed over one type, so a `Comparable[Money]` never secretly compares against something else.
 
-**(c) Rule.** A separate reserved interface, `Cloneable`, governs deep copying. Several operations need a genuine copy of an instance: a `:=` of a class-typed value, or the `*Copy` collection methods of I.J. Envzn makes cloneability an explicit opt-in rather than a universal default — a class is cloneable only when it declares `IMPLEMENTS Cloneable` and provides a `clone()`. The implementing class names its own concrete type as the return type, and the interface-satisfaction rule accepts a return type that itself implements `Cloneable`, which yields covariant return without exposing variance modifiers. A child class inherits cloneability with the rest of its parent's interfaces, and re-declaring `IMPLEMENTS Cloneable` on it is redundant (`E2038`). A child that adds fields overrides `clone()` with its own concrete return type, so that the clone covers the child's own fields and not merely the inherited ones.
+**(c) Rule.** A separate reserved interface, `Cloneable`, governs deep copying. Several operations need a genuine copy of an instance: a `:=` of a class-typed value, or the `*Copy` collection methods of I.J. Envzn makes cloneability an explicit opt-in rather than a universal default — a class is cloneable only when it declares `IMPLEMENTS Cloneable` and provides a `clone()`. The implementing class names its own concrete type as the return type, and the interface-satisfaction rule accepts a return type that itself implements `Cloneable`, which yields covariant return without exposing variance modifiers. A child class inherits cloneability with the rest of its parent's interfaces, and re-declaring `IMPLEMENTS Cloneable` on it is redundant (`E2038`). A child that adds fields overrides `clone()` with its own concrete return type, so that the clone covers the child's own fields and not merely the inherited ones. A `clone()`, hand-written or `AUTO`, carries only the REFERENCEs that `SELF`'s REFERENCE fields hold to storage outside `SELF`. The copy may share those referents, so it lives within them. It never holds a REFERENCE into the original: into `SELF`, or into anything `SELF` owns, at any depth. Two shapes break that contract. A `clone()` that returns an object holding a REFERENCE into `SELF` or a field `SELF` owns is `E3054` at the implementation. So is one that copies a field holding a REFERENCE into another part of `SELF`, such as a holder field declared after the field it points into, which I.I.v allows inside one object. Its copy would point into the original. Where the checker cannot tell what such a field refers to, it refuses.
 
 *Example.*
 ```
@@ -4650,7 +4708,7 @@ it after insertion changes what it equals, and the entry becomes unreachable.
 
 ### Part I.K.v — Construction with INIT and SUPER
 
-**(a) Rule.** `INIT` is the constructor. Primitive fields, and `String` or `ByteBuffer` fields, are auto-initialized to their defaults before `INIT` runs, so `INIT` need not assign them, though it may override them — the two containers because they are the always-present exceptions of I.D.vii and can never be `EMPTY` (I.E.e.i). Class-typed fields are not auto-initialized: the compiler verifies that every one is assigned on every path through `INIT`, and an unassigned class field is a compile error. A class with only primitive, `String` and `ByteBuffer` fields and no `INIT` receives a generated no-argument one. Multiple `INIT` blocks are permitted, overloaded by parameter signature exactly as methods are, and `CREATE` resolves which to call from the argument types. An `INIT` parameter may not carry a default value, under the rule of I.E — an omitted argument is expressed as a second `INIT` overload.
+**(a) Rule.** `INIT` is the constructor. Primitive fields, and `String` or `ByteBuffer` fields, are auto-initialized to their defaults before `INIT` runs, so `INIT` need not assign them, though it may override them — the two containers because they are the always-present exceptions of I.D.vii and can never be `EMPTY` (I.E.e.i). Class-typed fields are not auto-initialized: the compiler verifies that every one is assigned on every path through `INIT`, and an unassigned class field is a compile error (`E2079`). This holds for a template's fields typed by a type parameter too, so the generated `clone()` of such a template is itself built by an `INIT`: the one whose parameters are exactly those fields, in field order, each assigned to its field (I.K.vi(d)). A class with only primitive, `String` and `ByteBuffer` fields and no `INIT` receives a generated no-argument one. Multiple `INIT` blocks are permitted, overloaded by parameter signature exactly as methods are, and `CREATE` resolves which to call from the argument types. An `INIT` parameter may not carry a default value, under the rule of I.E — an omitted argument is expressed as a second `INIT` overload.
 
 *Example.*
 ```
@@ -4752,7 +4810,7 @@ CLASS Square EXTENDS Shape {
 
 *Rationale.* Reimplementing a concrete method silently is a common source of bugs, so `OVERRIDE` is required to make the intent explicit. Filling an abstract slot is fulfilling a contract rather than replacing a body, so `OVERRIDE` there would misdescribe the relationship and is forbidden.
 
-**(d) Rule.** `AUTO` is a method modifier that asks the compiler to generate the body deterministically from the class structure; the developer writes the signature with `AUTO` and leaves the braces empty. `AUTO` fills the body of a method of an interface the class implements, when that method is on the compiler's synthesizable list; the signature is written exactly as the interface declares it, so the ordinary conformance check is the signature check. The V1 list is `Cloneable.clone`, `Serializable.serialize` and `Reconstructable.reconstruct` (the last two are I.P). `AUTO` on any other method is `E1180`. The generated `clone()` deep-copies every field: primitives and value types by value copy, class-typed and `Box` fields by a recursive `clone()`, collection fields by a cascading `:=`. If any field's type is not itself `Cloneable`, the generation fails at compile time with a diagnostic naming the offending field.
+**(d) Rule.** `AUTO` is a method modifier that asks the compiler to generate the body deterministically from the class structure; the developer writes the signature with `AUTO` and leaves the braces empty. `AUTO` fills the body of a method of an interface the class implements, when that method is on the compiler's synthesizable list; the signature is written exactly as the interface declares it, so the ordinary conformance check is the signature check. The V1 list is `Cloneable.clone`, `Serializable.serialize` and `Reconstructable.reconstruct` (the last two are I.P). `AUTO` on any other method is `E1180`. The generated `clone()` deep-copies every field: primitives and value types by value copy, class-typed and `Box` fields by a recursive `clone()`, collection fields by a cascading `:=`. It builds the copy through the zero-argument `INIT`, then copies each field. A template whose fields include ones typed by a type parameter builds the copy instead through the `INIT` that takes exactly those fields, with the same types, in field order, in plain mode, and assigns each one straight from its parameter at the top level of its body; each such parameter is read by that assignment alone, and is never written, rebound, redeclared or moved. That `INIT` is passed a `clone()` of each such field. If no `INIT` has that shape, or more than one does, generation fails with `E6056`, naming the `INIT` it needs; no near match is taken. If any field's type is not itself `Cloneable`, the generation fails at compile time with a diagnostic naming the offending field.
 
 *Example.*
 ```
@@ -4830,6 +4888,15 @@ Queue[int32] q := CREATE Queue[int32]()                              // the mirr
 ```
 
 *Rationale.* The two sigils are not interchangeable (I.F.i), so restricting call-site type arguments to `->` would have put the whole namespace surface — including the serialization façade `Codec.parse[T]` — out of reach of method genericity for no reason. Enforcing the qualifier at the call site (`E2114`) is what keeps the constraint binding rather than decorative: without it, `TEMPLATE: GIVEN …:` on a method would be a comment.
+
+**(g) Rule.** A `MODIFY` method should change its object: its body writes a receiver field, calls a `MODIFY` method on the receiver or through a chain of receiver-rooted fields, or hands a receiver field to a parameter that may change it. A `MODIFY` method that changes nothing draws the warning `W10098` at the method; it still compiles. A method that implements an interface method or overrides a parent-class method that is `MODIFY` is exempt: its mode is fixed by the slot it fills (I.K.vi(b), `E6094`), not chosen by its own body.
+
+*Example.*
+```
+MODIFY METHOD total() RETURNS int64 { RETURN (.a + .b) }   // WARNING W10098 — reads only; drop MODIFY
+```
+
+*Rationale.* `MODIFY` is a demand on every caller: only a mutable binding may call it. A `MODIFY` that changes nothing makes each caller hold a mutable binding for no reason, and that needless mutability spreads outward through every method that calls it.
 
 ### Part I.K.vii — Polymorphic collections
 
@@ -5365,6 +5432,41 @@ NAMESPACE Guarded {
 ```
 
 *Rationale.* Releasing on every exit path, including a `PANIC` unwind, is the whole point of a scoped critical section. No code path, ordinary or exceptional, can leave the lock held — which is the failure mode manual `lock`/`unlock` invites.
+
+**(d) Rule.** A field that a class reads or writes inside a `SYNCHRONIZED` block in any of its METHODs is guarded by the lock, and every METHOD reads and writes it only inside a `SYNCHRONIZED` block. An access outside one is `E4110`, the error that (a) gives a `Mutex[T]`'s `data`: there the type declares the guard, here the class's own use of the lock does, with no keyword. INIT and CLEANUP are exempt, because no second thread holds the object yet, or still holds it. Exempt too are a field of an `Atomic` class (b), a lock field itself, and a field no METHOD writes — assigns, or calls a method through — since it cannot change once INIT is done. The block need not name the same lock: any `SYNCHRONIZED` block counts as holding one.
+
+*Example.*
+```
+CLASS Tally {
+    PRIVATE Lock gate
+    PRIVATE int64 pos
+    INIT() {
+        .gate := CREATE Lock()
+        .pos = 0                                   // INIT is exempt
+    }
+    MODIFY METHOD advance() {
+        SYNCHRONIZED .gate { .pos = .pos + 1 }     // .pos is now guarded by the lock
+    }
+    METHOD position() RETURNS int64 {
+        RETURN (.pos)                              // ERROR E4110 — .pos is read with no lock held
+    }
+}
+```
+
+*Rationale.* `SYNCHRONIZED .gate { … }` says that a block runs under the lock, but not which fields the lock protects; a method that reads the field with no block at all looks like any other method. The class already states the missing fact by the way it uses its own lock, so the compiler reads it from there instead of asking the developer to write it twice.
+
+**(e) Rule.** A call that may block the thread — a `Channel` `send` or `receive`, a `Subscription`'s `receive`, a `RawThread` `join`, a `Future` `await`, a `WorkerPool` `awaitIdle` — written inside a `SYNCHRONIZED` block is warning `W10099`. A `ThreadCondition` `wait` is not: it releases the lock while it sleeps. The warning sees a call written in the block, not one reached through a helper method.
+
+*Example.*
+```
+SYNCHRONIZED .gate {
+    .sent = .sent + 1
+    n = .sent                                      // copy what the send needs under the lock
+}
+$? = .out->send(n)                                 // and send outside it; inside the block, W10099
+```
+
+*Rationale.* While the call waits, every other thread that needs the lock waits too, and if the thread that would unblock the call needs the same lock, nothing moves. Blocking under a lock is sometimes the design; the warning makes it a stated one.
 
 ### Part I.L.vi — `Future` and the pattern library
 
@@ -6824,6 +6926,7 @@ alias_decl     = "ALIAS" , identifier , ( "::" , identifier | "." , identifier )
 top_level_decl = class_decl
                | interface_decl
                | struct_decl
+               | union_decl              (* kernel-only, I.D.i (h) *)
                | enum_decl
                | group_decl
                | namespace_decl
@@ -6853,14 +6956,11 @@ unsigned_int   = "uint8" | "uint16" | "uint32" | "uint" | "uint64" | "uint128" |
 float_type     = "float16" | "float32" | "float" | "float64" | "double" ;
 
 (* generic / parametric types — the I.J collections: Array[T], Set[V, H], Queue[T], Box[T], … *)
-generic_type   = "Dictionary" , "[" , dict_args , "]"              (* the map type — two spellings, see NOTE *)
+generic_type   = "Dictionary" , "[" , dict_args , "]"              (* the map type: key, value, hasher (I.J) *)
                | identifier , "[" , type_arg_list , "]"           (* Array[T], Set[V,H], LinkedList[T], … *)
                | identifier , "OF" , type ;                        (* the OF constraint form: Iterator OF T, Hasher OF K (I.J) *)
-dict_args      = type , ":" , type                                 (* colon sugar: Dictionary[K : V]  — I.D.v *)
-               | type , "," , type , [ "," , type ] ;              (* full form: Dictionary[K, V] / [K, V, H]  — I.J *)
+dict_args      = type , "," , type , "," , type ;                  (* Dictionary[K, V, H]; two arguments is E2133 *)
 type_arg_list  = type , { "," , type } ;
-(* NOTE: Article I shows the map type under TWO spellings — the colon sugar Dictionary[K : V] (I.D.v)
-   and the comma list Dictionary[K, V, H] (I.J). Both are admitted here and FLAGGED for reconciliation. *)
 
 (* array + dense N-D forms (I.J.i(a–t)) *)
 array_suffix   = "[" , "]"                                         (* T[]   unbounded value- or object-array (I.J.i(a–c)) *)
@@ -6890,9 +6990,14 @@ binding_init   = assign_op , expression ;
 assign_op      = "=" | ":=" | "=@" ;      (* bind value | own (construct/clone/move) | reference (I.G) *)
 
 (* — a field carries modifiers (I.E); REFERENCE decides ownership (I.D.iv(f), I.I) *)
-field_decl     = { field_modifier } , type , identifier , [ binding_init ] ;
-field_modifier = "REFERENCE" | "MUTABLE" | "PRIVATE" | "PROTECTED"
-               | "CONSTANT" | "SHARED" | "VOLATILE" | "FINAL" ;
+field_decl     = { field_modifier } , type , identifier , [ "=" , expression ] ;
+                 (* the initializer is required on a CONSTANT field (E1081) and refused on every
+                    other field, which INIT sets (I.E(e.i)) *)
+field_modifier = "REFERENCE" | "MUTABLE" , "REFERENCE" | "PRIVATE" | "PROTECTED" | "INTERNAL"
+               | "CONSTANT" | "SHARED" | "DERIVED" ;
+                 (* SHARED only as SHARED MUTABLE REFERENCE (E1182); a STRUCT field takes no access
+                    modifier (E6030); VOLATILE is reserved (I.I.v(c.i)) and FINAL is a class and
+                    method modifier, so neither is a field modifier *)
 
 (* — a comma-shape multi-value receive declares the extra names on prior lines (I.E.c) *)
 multi_receive  = type , multi_slot , { "," , multi_slot } , ":=" , expression ;
@@ -7124,6 +7229,7 @@ primary         = literal
                 | opaque_static
                 | format_call
                 | lambda_expr
+                | identifier , "(" , [ arg_list ] , ")"    (* a call to a method of the enclosing class, f(x) *)
                 | identifier
                 | "(" , expression , ")" ;
 
@@ -7170,7 +7276,11 @@ place_suffix    = "." , identifier
                 | "[" , expression , { "," , expression } , "]" ;
 bool_expr       = expression ;      (* an expression of boolean type; a compound boolean *condition* parenthesizes per I.H.i *)
 return_stmt     = "RETURN" , [ "(" , expression , { "," , expression } , ")" ] ;
-expr_stmt       = expression ;                                           (* e.g. a method call evaluated for effect *)
+expr_stmt       = call_stmt | incdec_stmt ;                              (* a call or an increment evaluated for effect;
+                                                                            any other expression standing alone is E1032 *)
+call_stmt       = postfix_expr ;                                         (* whose last postfix_op is a call: x->m(), Ns.f(), f(x) *)
+incdec_stmt     = ( "++" | "--" ) , postfix_expr
+                | postfix_expr , ( "++" | "--" ) ;
 ```
 
 ## III.6 — Type, member, and conversion declarations  *(formalizes I.K, I.M.ii, I.D.viii)*
@@ -7250,6 +7360,9 @@ method_sig      = "METHOD" , identifier , [ "[" , name_list , "]" ] ,
 
 (* ── structs, enums, groups, namespaces (I.K.viii, ix.g; I.N) ── *)
 struct_decl     = "STRUCT" , identifier , "{" , { field_decl } , "}" ;
+union_decl      = "UNION" , identifier , "{" , { union_arm } , "}" ;   (* kernel-only, I.D.i (h) *)
+union_arm       = field_decl , [ "WHEN" , enum_value ] ;           (* WHEN optional here; E6119 requires it *)
+enum_value      = identifier , "." , identifier ;                  (* Enum.CASE *)
 enum_decl       = "ENUM" , identifier , "{" , enum_case , { sep , enum_case } , "}" ;
 enum_case       = identifier , [ "=" , expression ]                (* simple / raw-value *)
                 | identifier , "(" , labeled_slot , { "," , labeled_slot } , ")" ; (* associated-value *)
@@ -7261,7 +7374,7 @@ namespace_decl  = [ "INTERNAL" ] , "NAMESPACE" , identifier , "{" ,      (* INTE
                   { method_decl | constant_field | foreign_constant_decl } , "}" ;   (* free functions, CONSTANT data, bound C constants (I.K.ii.d) *)
 constant_field  = { "PRIVATE" | "INTERNAL" } , "CONSTANT" , type , identifier , [ "=" , expression ] ;
                                                                    (* absent = public — I.E.f *)
-foreign_constant_decl = "FOREIGN" , "BIND" , "CONSTANT" , type , identifier ;   (* §17; also legal inside namespace_decl *)
+foreign_constant_decl = "FOREIGN" , "BIND" , "CONSTANT" , type , identifier ;   (* I.N.h; also legal inside namespace_decl *)
 sep             = "," | NEWLINE ;                                  (* enum / group members: comma or newline *)
 
 (* ── conversion hosts (I.D.viii) ── *)

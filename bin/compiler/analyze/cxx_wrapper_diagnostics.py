@@ -10,51 +10,41 @@
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   Reject `_cxx*` reserved-namespace types used in shapes the
 #   underlying C++ stdlib types can't support — non-copyable wrappers
-#   appearing in containers, returned by value, or assigned across — and
-#   constrain `_cxxatomic[T]` / `Atomic[T]` to the lock-free primitive
-#   set. Also enforces the `_cxxcondvar.wait` partner-mutex rule.
+#   appearing in containers, returned by value, or assigned across.
+#   Also enforces the `_cxxcondvar.wait` partner-mutex rule.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Four diagnostics live in this module:
+#   Two diagnostics live in this module:
 #
-#     E2050 — user-facing `Atomic[T]` T must be lock-free.
 #     E2054 — `_cxx*` type-shape rejection (Optional / array / generic-arg
 #             container, by-value return on non-copyable `_cxx*`, copy on
 #             VarDecl init or AssignStmt LHS for the non-value `_cxx*`).
 #     E2058 — `_cxxcondvar.wait` / `.waitFor` first arg must be `_cxxmutex`.
-#     E2059 — `_cxxatomic[T]` T must be lock-free.
 #
 #   `_CXX_VALUE_TYPES` (`_cxxstring`) are the copyable
 #   `_cxx*` variants and are exempt from the by-value-return and
 #   copy-form rules — std::string / std::vector copy cleanly under the
-#   hood. `_CXX_ATOMIC_LOCK_FREE_TYPES` is sourced from the canonical
-#   primitive table (signed_int / unsigned_int / boolean / char / byte /
-#   binary kinds); floats are deliberately excluded as std::atomic<float>
-#   isn't lock-free on most platforms.
+#   hood.
 #
 #   `run(program, source_file)` is the public pipeline entry; it walks
 #   every class's fields, INIT/method signatures, return types and
 #   bodies, dispatching to `_walk_block` for statement-level checks.
-#   The wait-arg check, the atomic checks, and the shape checks all
+#   The wait-arg check and the shape checks
 #   read from `program.expr_types` when scope-aware (`_check_*_wait_args`)
-#   or operate purely on TypeRef structure. As of Phase 8.4 the parametric
-#   `_cxxatomic[T]` / `Atomic[T]` lowering retired — E2050 / E2059 stay in
-#   the catalog but the runtime calls are gated off in `run()`.
+#   or operate purely on TypeRef structure. Parametric `_cxxatomic[T]` /
+#   `Atomic[T]` is retired: the AtomicX classes carry the lock-free rule,
+#   so this module has no lock-free check.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   ─ Module constants
 #       _CXX_VALUE_TYPES                   — copyable `_cxx*` whitelist
-#       _CXX_ATOMIC_LOCK_FREE_TYPES        — lock-free primitive set
 #
 #   ─ TypeRef-shape helpers
 #       _is_cxx_type(t)
 #       _has_disallowed_shape(t)           — Optional / array / generic-arg
 #       _iter_method_calls(node)           — local MethodCallExpr walker
-#       _iter_type_refs(node)              — local TypeRef walker
 #
 #   ─ Per-rule checks
-#       _check_cxxatomic_lock_free(program, src)        — E2059
-#       _check_atomic_lock_free(program, src)            — E2050
 #       _check_cxxcondvar_wait_args(program, src)        — E2058
 #
 #   ─ Public entry + statement-level walk (E2054)
@@ -62,7 +52,7 @@
 #       _walk_block(stmts, c, src, scope)
 #       _check_stmt(s, c, src, scope)
 # ─────────────────────────────────────────────────────────────────────────────
-"""`_cxx*` reserved-namespace wrapper-type diagnostics (Bug #40).
+"""`_cxx*` reserved-namespace wrapper-type diagnostics.
 
 Walks the program for two violation classes that the underlying C++
 stdlib types (std::mutex, std::condition_variable, std::atomic<T>,
@@ -104,8 +94,10 @@ from compiler.analyze.control_flow_scope import (
     statement_blocks,
 )
 from compiler.common import ces
-from compiler.analyze.templates import uses as template_uses
-from compiler.common import primitives
+
+# DEAD-CANDIDATE 2026-12-03 — imported only by the retired lock-free checks below:
+# from compiler.analyze.templates import uses as template_uses
+# from compiler.common import primitives
 from compiler.common.ces import file_of, span_of
 from compiler.common.ast_nodes import (
     LambdaExpr,
@@ -117,16 +109,15 @@ from compiler.common.ast_nodes import (
     MethodCallExpr,
 )
 
-# DEAD-CANDIDATE 2026-10-09 — used only by the retired walk(s) below: IfStmt, WhileStmt, ForStmt, ForInStmt, ForEachStmt, MatchStmt, LoopIterStmt, TryStmt
 from compiler.common.primitives import CXX_RESERVED_TYPES as _CXX_RESERVED_TYPES
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program, ClassDecl
 
 
-# Phase 8.10 P6 (2026-05-26): `_CXX_VALUE_TYPES` is now empty.
-# `_cxxbytes` retired with the Phase 8.6 ByteBuffer storage migration;
-# `_cxxstring` retired with the Phase 8.10 `_EvStatus.message` →
+# `_CXX_VALUE_TYPES` is empty.
+# `_cxxbytes` retired with the ByteBuffer storage migration;
+# `_cxxstring` retired with the `_EvStatus.message` →
 # `_ValueArray<char8_t>` migration. All `_cxx*` types remaining are
 # non-copyable (`_cxxmutex` / `_cxxcondvar` / `_cxxatomic[T]` /
 # `_cxxrawthread`) and rejected by E2054 at copy / return / store
@@ -135,28 +126,46 @@ if TYPE_CHECKING:
 _CXX_VALUE_TYPES: frozenset[str] = frozenset()
 
 
-# Bug #42: T-parameter constraint for `_cxxatomic[T]`. Mirrors the C++
-# rule that std::atomic<T> is only guaranteed lock-free for the
-# fundamental integer-shape primitives plus boolean / char / byte / binary.
-# Floats are deliberately excluded — std::atomic<float> compiles but
-# isn't lock-free on most platforms (it falls back to a mutex internally),
-# and the user almost certainly wants the lock-free guarantee. String /
-# enum / struct / class are out of scope (none are lock-free).
-_CXX_ATOMIC_LOCK_FREE_TYPES: frozenset[str] = frozenset(
-    p.name
-    for p in primitives.all_active()
-    if p.kind in {"signed_int", "unsigned_int", "boolean", "char", "binary"}
-)
+# DEAD-CANDIDATE 2026-12-03 — read only by the retired lock-free checks below.
+# Remove after a clean full run:
+# # T-parameter constraint for `_cxxatomic[T]`. Mirrors the C++
+# # rule that std::atomic<T> is only guaranteed lock-free for the
+# # fundamental integer-shape primitives plus boolean / char / byte / binary.
+# # Floats are deliberately excluded — std::atomic<float> compiles but
+# # isn't lock-free on most platforms (it falls back to a mutex internally),
+# # and the user almost certainly wants the lock-free guarantee. String /
+# # enum / struct / class are out of scope (none are lock-free).
+# _CXX_ATOMIC_LOCK_FREE_TYPES: frozenset[str] = frozenset(
+#     p.name
+#     for p in primitives.all_active()
+#     if p.kind in {"signed_int", "unsigned_int", "boolean", "char", "binary"}
+# )
 
 
 def _is_cxx_type(t: "TypeRef | None") -> bool:
-    """True iff `t` names a reserved `_cxx*` type."""
+    """Does:    tests whether a type names a reserved `_cxx*` type.
+    When:    _has_disallowed_shape, _check_signature and _check_stmt.
+    Expects: t: a TypeRef, or None.
+    Returns: True when its name is in primitives.CXX_RESERVED_TYPES; False otherwise, and for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return t is not None and t.name in _CXX_RESERVED_TYPES
 
 
 def _has_disallowed_shape(t: "TypeRef") -> str | None:
-    """If `t` is a `_cxx*` type in any disallowed container shape, return
-    a short tag describing the violation. Otherwise None."""
+    """Does:    tests whether a type holds a `_cxx*` type in a disallowed container shape.
+    When:    run (fields), _check_signature (params, returns), _check_stmt (locals);
+             method_sig_diagnostics._prove_parameters, before vouching PARAM_TYPE_LEGAL.
+    Expects: t: a TypeRef, or None.
+    Returns: a short tag naming the violation: "Optional" or "array" for a `_cxx*` type so wrapped,
+             "generic argument" for a `_cxx*` type argument at any depth (`Foo[_cxxmutex]`,
+             `Box[Foo[_cxxmutex]]`).
+    Mutates: nothing.
+    Fails:   returns None for None and for an allowed shape, including a bare `_cxx*` type.
+    Errors:  never.
+    """
     if t is None:
         return None
     if _is_cxx_type(t):
@@ -180,9 +189,15 @@ def _has_disallowed_shape(t: "TypeRef") -> str | None:
 
 
 def _iter_method_calls(node):
-    """Yield every `MethodCallExpr` reachable from `node`. Generic
-    dataclass/list walk — matches the `_iter_type_refs` shape in
-    analyzer_support."""
+    """Does:    yields every `MethodCallExpr` reachable from a node, by a generic dataclass/list
+             walk that matches the `_iter_type_refs` shape in analyze/support.py.
+    When:    _check_cxxcondvar_wait_args, per class.
+    Expects: node: an AST node, a list or tuple of them, a scalar, or None.
+    Returns: a generator of the calls, outer before inner.
+    Mutates: nothing.
+    Fails:   yields nothing for None or a scalar.
+    Errors:  never.
+    """
     from dataclasses import is_dataclass, fields as dc_fields
 
     if node is None or isinstance(node, (str, int, float, bool)):
@@ -198,94 +213,122 @@ def _iter_method_calls(node):
             yield from _iter_method_calls(getattr(node, f.name))
 
 
-def _iter_type_refs(node):
-    """Yield every `TypeRef` reachable from `node` (dataclass / list /
-    tuple recursion). Mirrors `analyzer_support._iter_type_refs`."""
-    from dataclasses import is_dataclass, fields as dc_fields
-
-    if node is None or isinstance(node, (str, int, float, bool)):
-        return
-    if isinstance(node, TypeRef):
-        yield node
-    if isinstance(node, (list, tuple)):
-        for item in node:
-            yield from _iter_type_refs(item)
-        return
-    if is_dataclass(node):
-        for f in dc_fields(node):
-            yield from _iter_type_refs(getattr(node, f.name))
-
-
-def _check_cxxatomic_lock_free(program: "Program", src: str) -> None:
-    """Bug #42: every `_cxxatomic[T]` TypeRef must have T in the lock-free
-    primitive set. Fires E2059 on float32/float64/String/enum/class/struct
-    or any other T not on the whitelist. The check is reachable-anywhere:
-    field declaration, parameter, return type, generic argument, local
-    variable — every TypeRef in the program is visited.
-
-    Bug #39: skip when T is a class-level type parameter — e.g. inside
-    `CLASS Atomic[T] { _cxxatomic[T] native }`, T is a placeholder, not
-    a concrete type. The check defers to the user-facing instantiation
-    site (Atomic[T]'s own check, also in this file)."""
-    for c in program.classes:
-        type_params = set(getattr(c, "type_params", None) or ())
-        for tr in _iter_type_refs(c):
-            if tr.name != "_cxxatomic":
-                continue
-            if not tr.params:
-                # `_cxxatomic` without `[T]` — bare-name use, treated as
-                # an unparameterized type. The validator's primitive-set
-                # check already accepts the bare name (so syntactically
-                # valid), but the C++ emit `std::atomic` (no `<T>`) is
-                # ill-formed. Treat this as a missing-T variant of
-                # E2059.
-                ces.active().report_fatal(2059, src, 0, 0, at=tr)
-                continue
-            t_param = tr.params[0]
-            if t_param.name == "?":
-                continue  # unknown — let downstream paths handle
-            if t_param.name in type_params:
-                continue  # class-level type parameter; defer
-            if t_param.name not in _CXX_ATOMIC_LOCK_FREE_TYPES:
-                ces.active().report_fatal(2059, src, 0, 0, at=tr)
-
-
-def _check_atomic_lock_free(program: "Program", src: str) -> None:
-    """Bug #39: every user-facing `Atomic[T]` TypeRef must have T in the
-    lock-free primitive set. Mirrors `_check_cxxatomic_lock_free` one
-    level up — the kernel's `Atomic[T]` class wraps `_cxxatomic[T]`
-    internally, but the type-param substitution doesn't expand at the
-    Envzn-compile level, so a user writing `Atomic[String]` is never
-    seen by the `_cxxatomic` check. We catch it here with E2050.
-
-    Skip rules match the cxxatomic check: bare `Atomic` (no [T]) is
-    not flagged here (compiler symbol resolution catches it earlier);
-    `?` deferred to downstream; class-level type-params (e.g. inside
-    `CLASS Wrapper[T] { Atomic[T] inner }`) defer to wherever the
-    wrapper is itself instantiated."""
-    for c in program.classes:
-        type_params = set(getattr(c, "type_params", None) or ())
-        for tr in _iter_type_refs(c):
-            if template_uses.head(tr) != "Atomic":  # M2
-                continue
-            atomic_args = template_uses.type_args(tr)  # M3
-            if not atomic_args:
-                continue
-            t_param = atomic_args[0]
-            if t_param.name == "?":
-                continue
-            if t_param.name in type_params:
-                continue
-            if t_param.name not in _CXX_ATOMIC_LOCK_FREE_TYPES:
-                ces.active().report_fatal(2050, src, 0, 0, at=tr)
+# DEAD-CANDIDATE 2026-12-03 — the E2059 / E2050 lock-free checks: parametric _cxxatomic[T] /
+# Atomic[T] is retired, run never called them, and _iter_type_refs had no other caller.
+# Remove after a clean full run:
+# def _iter_type_refs(node):
+#     """Does:    yields every `TypeRef` reachable from a node (dataclass / list / tuple recursion);
+#              mirrors `_iter_type_refs` in analyze/support.py.
+#     When:    _check_cxxatomic_lock_free and _check_atomic_lock_free, both retired.
+#     Expects: node: an AST node, a list or tuple of them, a scalar, or None.
+#     Returns: a generator of the TypeRefs, outer before inner.
+#     Mutates: nothing.
+#     Fails:   yields nothing for None or a scalar.
+#     Errors:  never.
+#     """
+#     from dataclasses import is_dataclass, fields as dc_fields
+#
+#     if node is None or isinstance(node, (str, int, float, bool)):
+#         return
+#     if isinstance(node, TypeRef):
+#         yield node
+#     if isinstance(node, (list, tuple)):
+#         for item in node:
+#             yield from _iter_type_refs(item)
+#         return
+#     if is_dataclass(node):
+#         for f in dc_fields(node):
+#             yield from _iter_type_refs(getattr(node, f.name))
+#
+#
+# def _check_cxxatomic_lock_free(program: "Program", src: str) -> None:
+#     """Does:    requires every `_cxxatomic[T]` TypeRef to have T in the lock-free primitive set,
+#              anywhere in a class: field, parameter, return type, generic argument, local
+#              variable.
+#     When:    no caller: `_cxxatomic[T]` is retired, and run skips this check (E2059 is dead).
+#     Expects: program: the analyzed Program. src: the source file reported.
+#     Returns: nothing.
+#     Mutates: nothing.
+#     Fails:   skips an unknown argument (`?`) and a class-level type parameter (inside
+#              `CLASS Atomic[T] { _cxxatomic[T] native }`, T is a placeholder; the instantiation site
+#              is checked instead).
+#     Errors:  E2059, fatal, for a bare `_cxxatomic` or a T off the whitelist (float32, float64,
+#              String, an enum, a class, a struct). AssertionError from ces.active with no CES engine:
+#              a compiler bug, never a user error.
+#     """
+#     for c in program.classes:
+#         type_params = set(getattr(c, "type_params", None) or ())
+#         for tr in _iter_type_refs(c):
+#             if tr.name != "_cxxatomic":
+#                 continue
+#             if not tr.params:
+#                 # `_cxxatomic` without `[T]` — bare-name use, treated as
+#                 # an unparameterized type. The validator's primitive-set
+#                 # check already accepts the bare name (so syntactically
+#                 # valid), but the C++ emit `std::atomic` (no `<T>`) is
+#                 # ill-formed. Treat this as a missing-T variant of
+#                 # E2059.
+#                 ces.active().report_fatal(2059, src, 0, 0, at=tr)
+#                 continue
+#             t_param = tr.params[0]
+#             if t_param.name == "?":
+#                 continue  # unknown — let downstream paths handle
+#             if t_param.name in type_params:
+#                 continue  # class-level type parameter; defer
+#             if t_param.name not in _CXX_ATOMIC_LOCK_FREE_TYPES:
+#                 ces.active().report_fatal(2059, src, 0, 0, at=tr)
+#
+#
+# def _check_atomic_lock_free(program: "Program", src: str) -> None:
+#     """Does:    requires every user-facing `Atomic[T]` TypeRef to have T in the lock-free primitive
+#              set, one level up from _check_cxxatomic_lock_free.
+#     When:    no caller: parametric `Atomic[T]` is retired, and run skips this check (E2050 is
+#              dead).
+#     Expects: program: the analyzed Program. src: the source file reported.
+#     Returns: nothing.
+#     Mutates: nothing.
+#     Fails:   skips a bare `Atomic` (symbol resolution catches it earlier), an unknown argument
+#              (`?`), and a class-level type parameter (inside `CLASS Wrapper[T] { Atomic[T] inner }`,
+#              deferred to wherever the wrapper is instantiated).
+#     Errors:  E2050, fatal, for a T off the whitelist. AssertionError from ces.active with no CES
+#              engine: a compiler bug, never a user error.
+#
+#     The kernel's `Atomic[T]` class wraps `_cxxatomic[T]` internally, but the type-param
+#     substitution doesn't expand at the Envzn-compile level, so a user writing `Atomic[String]` is
+#     never seen by the `_cxxatomic` check. We catch it here with E2050.
+#     """
+#     for c in program.classes:
+#         type_params = set(getattr(c, "type_params", None) or ())
+#         for tr in _iter_type_refs(c):
+#             if template_uses.head(tr) != "Atomic":  # M2
+#                 continue
+#             atomic_args = template_uses.type_args(tr)  # M3
+#             if not atomic_args:
+#                 continue
+#             t_param = atomic_args[0]
+#             if t_param.name == "?":
+#                 continue
+#             if t_param.name in type_params:
+#                 continue
+#             if t_param.name not in _CXX_ATOMIC_LOCK_FREE_TYPES:
+#                 ces.active().report_fatal(2050, src, 0, 0, at=tr)
 
 
 def _check_cxxcondvar_wait_args(program: "Program", src: str) -> None:
-    """Bug #41: `_cxxcondvar.wait` / `.waitFor` first argument must be
-    `_cxxmutex`-typed (the partner mutex the caller already holds).
-    Fires E2058 when it's anything else. Skips checks when `expr_types`
-    isn't populated (single-mode compile) or when the type is unknown
-    (`TypeRef("?")`) per the analyzer-pass "permit on unknown" convention."""
+    """Does:    requires the first argument of `_cxxcondvar.wait` / `.waitFor` to be
+             `_cxxmutex`-typed, the partner mutex the caller already holds.
+    When:    run.
+    Expects: program: the analyzed Program, its expression types resolved. src: the fallback source
+             file.
+    Returns: nothing.
+    Mutates: records CXXCONDVAR_WAIT_MUTEX (through _vouch_wait) on a `wait` / `waitFor` call that
+             is not a condvar's, and on a condvar wait whose argument was judged.
+    Fails:   does nothing when expression types are not populated (a single-mode compile). A call
+             whose receiver or argument type is unknown (`?`) is owed, not judged, per the
+             analyzer-pass "permit on unknown" convention; a call with no argument is skipped.
+    Errors:  E2058, fatal, so the build fails. AssertionError from ces.active with no CES engine: a
+             compiler bug, never a user error.
+    """
     expr_types = resolved_table(program)
     if expr_types is None:
         return
@@ -310,7 +353,15 @@ def _check_cxxcondvar_wait_args(program: "Program", src: str) -> None:
 
 
 def _vouch_wait(program, call) -> None:
-    """The positive branch (Phase 9 of 11, step 4): CXXCONDVAR_WAIT_MUTEX holds."""
+    """Does:    records CXXCONDVAR_WAIT_MUTEX on a call (the positive branch).
+    When:    _check_cxxcondvar_wait_args.
+    Expects: program: the analyzed Program. call: the MethodCallExpr.
+    Returns: nothing.
+    Mutates: the program's proofs.
+    Fails:   does nothing when the program has no verdict ledger, or the ledger does not owe the
+             claim for that call.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(call):
         return
@@ -322,24 +373,31 @@ def _vouch_wait(program, call) -> None:
 
 
 def run(program: "Program", source_file: str = "", index=None) -> None:
-    """Public pipeline entry. Walks every class for E2054 (`_cxx*` shape
-    rejection) and dispatches the condvar-wait check (E2058). E2050 /
-    E2059 paths are dead post-Phase-8.4 and gated off here."""
+    """Does:    rejects `_cxx*` types in shapes their C++ types (std::mutex,
+             std::condition_variable, std::atomic<T>, std::thread) cannot take (E2054): in fields,
+             in every signature (METHOD, INIT, CONVERSIONS operator, interface METHOD) and in every
+             executable body; and checks condvar waits (E2058).
+    When:    the analyzer pipeline's `cxx_wrapper` pass (pipeline_definition), after expr_typing.
+    Expects: program: the analyzed Program. source_file: the source file, or "" for the program's
+             own. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: through _check_cxxcondvar_wait_args, CXXCONDVAR_WAIT_MUTEX proofs.
+    Fails:   does nothing when no CES engine is active.
+    Errors:  E2058 and E2054, each fatal, so the build fails.
+    """
     if ces._ces is None:
         return
     src = source_file or getattr(program, "source_file", "") or ""
 
-    # Phase 8.4 retired `_cxxatomic[T]` + parametric `Atomic[T]` — the
-    # lock-free constraint is now enforced by which AtomicX classes
-    # exist (no AtomicFloat32 / AtomicString / etc. ship). E2050 /
-    # E2059 are dead — keep the catalog entries (other diagnostics
-    # in the family may share the family slug) but skip the calls.
+    # `_cxxatomic[T]` + parametric `Atomic[T]` are retired — the
+    # lock-free constraint is enforced by which AtomicX classes
+    # exist (no AtomicFloat32 / AtomicString / etc. ship), so there
+    # is no lock-free check to call here.
     _check_cxxcondvar_wait_args(program, src)
 
-    # Signatures off the node index, bodies off `executable_bodies` (Phase 7 of
-    # 11, step 14). The class-by-class loop this replaces read METHOD and INIT
-    # signatures and bodies only: a CONVERSIONS operator's FROM parameter, return
-    # and body, a CLEANUP body and an INTERFACE signature were never checked.
+    # Signatures off the node index, bodies off `executable_bodies`, so a
+    # CONVERSIONS operator's FROM parameter, return and body, a CLEANUP body and
+    # an INTERFACE signature are checked as METHOD and INIT ones are.
     index = index_for(program, index, src)
     for entry in index.nodes_of_kind("ClassDecl"):
         for f in entry.node.fields or []:
@@ -353,63 +411,22 @@ def run(program: "Program", source_file: str = "", index=None) -> None:
         if getattr(owner, "return_name", None) and return_type is not None:
             scope[owner.return_name] = return_type
         _walk_block(body, c, src, scope)
-    # DEAD-CANDIDATE 2026-10-09 — the class-by-class loop replaced above.
-
-
-#     for c in program.classes:
-#         # Field declarations.
-#         for f in c.fields:
-#             tag = _has_disallowed_shape(f.type)
-#             if tag:
-#                 _fire_2054(f.type, src, "field", f.type)
-#
-#         # INIT and METHOD signatures + bodies.
-#         # MIXED on purpose: INITs and methods are walked together because the
-#         # `_cxx*`-shape rule applies to every signature alike. Inferred
-#         # `list[InitDecl]` from the first append, which then rejected
-#         # `c.methods` and made `m.return_name` unreachable to the checker.
-#         all_methods: list = []
-#         if c.init is not None:
-#             all_methods.append(c.init)
-#         all_methods.extend(getattr(c, "extra_inits", []) or [])
-#         all_methods.extend(c.methods)
-#         for m in all_methods:
-#             scope: dict[str, "TypeRef"] = {}
-#             for p in m.params:
-#                 if _has_disallowed_shape(p.type):
-#                     _fire_2054(p.type, src, "param", p.type)
-#                 scope[p.name] = p.type
-#
-#             # Return type — by-value `_cxx*` returns are forbidden for
-#             # the non-copyable underlying types (std::mutex,
-#             # std::condition_variable, std::atomic, std::thread).
-#             # Value-typed `_cxx*` (`_cxxstring`) ARE copyable
-#             # std::string / std::vector under the hood; returning them
-#             # by value is sound and is how the kernel `String.data()`
-#             # method bridges to the std::exception integration in Error.
-#             return_type = getattr(m, "return_type", None)
-#             if return_type is not None:
-#                 if (_is_cxx_type(return_type)
-#                         and return_type.name not in _CXX_VALUE_TYPES):
-#                     _fire_2054(return_type, src, "return", return_type)
-#                 elif _has_disallowed_shape(return_type):
-#                     _fire_2054(return_type, src, "return", return_type)
-#             for extra in (getattr(m, "extra_returns", None) or []):
-#                 if extra.type is not None:
-#                     if (_is_cxx_type(extra.type)
-#                             and extra.type.name not in _CXX_VALUE_TYPES):
-#                         _fire_2054(extra.type, src, "return", extra.type)
-#                     elif _has_disallowed_shape(extra.type):
-#                         _fire_2054(extra.type, src, "return", extra.type)
-#             if getattr(m, "return_name", None) and return_type is not None:
-#                 scope[m.return_name] = return_type
-#
-#             _walk_block(m.body, c, src, scope)
 
 
 def _check_signature(m, src: str) -> None:
-    """E2054 on one signature: its parameters (an operator's FROM parameter
-    among them) and its returns."""
+    """Does:    checks one signature for E2054: its parameters (an operator's FROM parameter among
+             them) and its returns.
+    When:    run, for each MethodDecl, InitDecl, ConversionOp and MethodSig.
+    Expects: m: the signature node. src: the fallback source file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a signature with no `_cxx*` type in it.
+    Errors:  E2054 for a parameter in a disallowed shape, or a return or extra return slot that is a
+             `_cxx*` type by value or in a disallowed shape, fatal, so the build fails.
+
+    A by-value `_cxx*` return is forbidden for the non-copyable underlying types; a value-typed
+    `_cxx*` (one in _CXX_VALUE_TYPES) would be exempt, and that set is now empty.
+    """
     for p in owner_params(m):
         if _has_disallowed_shape(p.type):
             _fire_2054(p.type, src, "param", p.type)
@@ -435,24 +452,39 @@ def _check_signature(m, src: str) -> None:
 
 
 def _walk_block(stmts, c: "ClassDecl", src: str, scope: dict) -> None:
-    """Dispatch each statement in `stmts` to `_check_stmt`."""
+    """Does:    checks each statement of a block for E2054.
+    When:    run, per executable body; _check_stmt, for nested blocks and LAMBDA bodies.
+    Expects: stmts: a statement list. c: the enclosing ClassDecl. src: the fallback source file.
+             scope: local name -> TypeRef, in scope here.
+    Returns: nothing.
+    Mutates: scope, as _check_stmt records VarDecls.
+    Fails:   never.
+    Errors:  none of its own; E2054 from _check_stmt propagates.
+    """
     for s in stmts:
         _check_stmt(s, c, src, scope)
 
 
 def _fire_2054(node, src: str, situation: str, tref) -> None:
-    """E2054 with a real location.
+    """Does:    reports E2054 with a real location: the first of the subject and the type that has a
+             line.
+    When:    run, _check_signature and _check_stmt, at every E2054 site.
+    Expects: node: the subject to underline (the TypeRef, or the statement or init for an
+             assignment). src: the fallback source file. situation: "field", "param", "return",
+             "local" or "assignment". tref: the type whose name goes in the detail.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never; a multi-line subject is reported as a point, with no node to span.
+    Errors:  E2054, fatal, so the build fails. AssertionError from ces.active with no CES engine: a
+             compiler bug, never a user error.
 
     All ten call sites reported `(src, 0, 0)` — no line, no column, no node —
     so the developer got a FILENAME and nothing else, for an error about a
     specific field / parameter / return / local. `src` is the PROGRAM
     source_file, which is EMPTY on a multi-file module, so even the filename
     was often absent. Every site had the offending node in hand the whole time.
-
-    `node` is the subject to underline (the TypeRef, or the statement for an
-    assignment); `tref` is the type whose name goes in the detail. Multi-line
-    subjects fall back to a point — a caret spanning a whole statement reads
-    worse than none. (2026-09-03.)"""
+    A caret spanning a whole statement reads worse than none.
+    """
     # FALL BACK THROUGH CANDIDATES. Not every node carries a span: an `EMPTY`
     # initialiser and some synthesised expressions report line 0, and anchoring
     # blindly on one of those puts us straight back at `:0:0`. Try the subject
@@ -480,11 +512,22 @@ def _fire_2054(node, src: str, situation: str, tref) -> None:
 
 
 def _check_stmt(s, c: "ClassDecl", src: str, scope: dict) -> None:
-    """Check a single statement for E2054 violations and recurse into
-    nested blocks. Tracks the local-name → TypeRef map in `scope` so
-    AssignStmt/SelfAssignStmt LHS types can be resolved."""
-    # A LAMBDA's statement body declares locals like any block; it was never
-    # walked (Phase 7 of 11, step 14). It sees the enclosing scope, in a copy.
+    """Does:    checks one statement for E2054 and recurses into its nested blocks and LAMBDA
+             bodies.
+    When:    _walk_block.
+    Expects: s: a statement. c: the enclosing ClassDecl, for its field types. src: the fallback
+             source file. scope: local name -> TypeRef, in scope here.
+    Returns: nothing.
+    Mutates: scope: a VarDecl records its name and type. Nested blocks, a C-style FOR and LAMBDA
+             bodies get a shallow copy, so a local declared there does not leak.
+    Fails:   does nothing for a statement with no `_cxx*` type in reach.
+    Errors:  E2054, fatal, so the build fails: a local in a disallowed shape; a `_cxx*` local with
+             an initializer; an `=` / `:=` AssignStmt or SelfAssignStmt whose target is
+             `_cxx*`-typed (each a copy or move at the C++ level). A value-typed `_cxx*` would be
+             exempt; _CXX_VALUE_TYPES is empty.
+    """
+    # A LAMBDA's statement body declares locals like any block. It sees the
+    # enclosing scope, in a copy.
     for lam_body in _lambda_bodies(s):
         _walk_block(lam_body, c, src, dict(scope))
     # VarDecl: declared type and (if present) init copies the RHS.
@@ -538,56 +581,23 @@ def _check_stmt(s, c: "ClassDecl", src: str, scope: dict) -> None:
         return
     # Every other compound statement: each block it holds, derived from its
     # fields, in its own shallow-copied scope so a local declared in one block
-    # does not leak (Phase 7 of 11, step 14). The per-kind list this replaces
-    # skipped VALUE MATCH, WHEN IMPLEMENTS, REPEAT, UNTIL, DO-WHILE, the N-D FOR,
-    # a bare block, SYNCHRONIZED, UNSAFE, CONCURRENT and PARALLEL.
+    # does not leak: VALUE MATCH, WHEN IMPLEMENTS, REPEAT, UNTIL, DO-WHILE, the
+    # N-D FOR, a bare block, SYNCHRONIZED, UNSAFE, CONCURRENT and PARALLEL alike.
     for block in statement_blocks(s):
         _walk_block(block, c, src, dict(scope))
-    # DEAD-CANDIDATE 2026-10-09 — the per-kind branches replaced above.
-    # if isinstance(s, IfStmt):
-    #     _walk_block(s.if_clause.body, c, src, dict(scope))
-    #     for clause in s.elif_clauses:
-    #         _walk_block(clause.body, c, src, dict(scope))
-    #     if s.else_body:
-    #         _walk_block(s.else_body, c, src, dict(scope))
-    #     return
-    # if isinstance(s, WhileStmt):
-    #     _walk_block(s.body, c, src, dict(scope))
-    #     return
-    # if isinstance(s, ForStmt):
-    #     # `var` is the loop counter (an integer-typed local); add it to
-    #     # the scope so the body's diagnostics see it. `_cxxmutex` cannot
-    #     # be a ForStmt counter type, so this never permits a violation.
-    #     nested = dict(scope)
-    #     _walk_block(s.body, c, src, nested)
-    #     return
-    # if isinstance(s, (ForInStmt, ForEachStmt, LoopIterStmt)):
-    #     _walk_block(s.body, c, src, dict(scope))
-    #     return
-    # if isinstance(s, CStyleForStmt):
-    #     nested = dict(scope)
-    #     if isinstance(s.init, VarDecl):
-    #         nested[s.init.name] = s.init.type
-    #     _walk_block(s.body, c, src, nested)
-    #     return
-    # if isinstance(s, MatchStmt):
-    #     for arm in s.when_clauses:
-    #         _walk_block(arm.body, c, src, dict(scope))
-    #     if s.none_body:
-    #         _walk_block(s.none_body, c, src, dict(scope))
-    #     return
-    # if isinstance(s, TryStmt):
-    #     _walk_block(s.body, c, src, dict(scope))
-    #     for handler in s.catch_clauses:
-    #         _walk_block(handler.body, c, src, dict(scope))
-    #     if s.finally_body:
-    #         _walk_block(s.finally_body, c, src, dict(scope))
-    #     return
 
 
 def _lambda_bodies(node) -> list:
-    """The statement bodies of the LAMBDAs in `node`'s expressions — not those
-    nested inside its blocks, which are reached when those statements are."""
+    """Does:    collects the statement bodies of the LAMBDAs in a statement's expressions, at any
+             depth of expression nesting.
+    When:    _check_stmt.
+    Expects: node: a statement.
+    Returns: the bodies, as lists; not those of LAMBDAs nested inside the statement's blocks, which
+             are reached when those statements are. Empty when there are none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: list = []
     stack = list(expression_children(node))
     while stack:

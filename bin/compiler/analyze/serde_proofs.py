@@ -24,7 +24,19 @@ _CODEC_METHODS = frozenset({"serialize", "reconstruct"})
 
 
 def prove_serde(program, context) -> None:
-    """Vouch for every class that declares no AUTO codec method."""
+    """Does:    vouches SERIALIZABLE_SHAPE for every class that declares no AUTO `serialize` or
+             `reconstruct`.
+    When:    the analyzer pipeline's serde_proofs pass (pipeline_definition), once the verdict
+             ledger is open; tests/test_serde_proofs.py.
+    Expects: program: the analyzed Program, carrying its verdict ledger. context: the analysis
+             context, whose node_index lists every ClassDecl.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: each such class's SERIALIZABLE_SHAPE claim is discharged.
+    Fails:   does nothing when no ledger is open; a class with an AUTO codec method stays owed,
+             since auto_codec.synthesize judged it before the ledger opened and recorded no fact of
+             success.
+    Errors:  never.
+    """
     for entry in context.node_index.nodes_of_kind("ClassDecl"):
         if not any(m.is_auto and m.name in _CODEC_METHODS for m in entry.node.methods):
             vouch(program, entry.node, owed.SERIALIZABLE_SHAPE, _RULE)

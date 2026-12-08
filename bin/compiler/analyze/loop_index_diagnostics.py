@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: MIT
 # Module:   compiler.analyze.loop_index_diagnostics
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   #67 locked rule 4: "The index is read-only. Assigning to it is a compile
+#   The rule: "The index is read-only. Assigning to it is a compile
 #   error: it is the loop's own state, and a writable copy reintroduces the
 #   off-by-one this form exists to remove."
 #
@@ -43,6 +43,15 @@ _WRITERS = ("AssignStmt", "IncDecStmt")
 
 
 def _report(st, src: str) -> None:
+    """Does:    reports a write to a LOOP index at the writing statement.
+    When:    diagnose_loop_index, for each write it finds.
+    Expects: st: the AssignStmt or IncDecStmt that writes the index. src: the program's source path,
+             used when the statement carries none.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine.
+    Errors:  E4032; the error stops the pass, so the build fails.
+    """
     if ces._ces:
         # Prefer the statement's OWN source_file: `src` is the program's
         # and comes back empty on a multi-file module, which would emit
@@ -51,7 +60,7 @@ def _report(st, src: str) -> None:
         where = getattr(st, "source_file", "") or src
         # at=st: the assignment statement itself is the offending text,
         # and it is a REAL spanned node — the protocol forbids synthetic
-        # nodes here (docs/adding-a-diagnostic.md Step 5).
+        # nodes here.
         ces._ces.report_error(
             4032,
             where,
@@ -63,14 +72,25 @@ def _report(st, src: str) -> None:
 
 
 def diagnose_loop_index(program, src: str = "", index=None) -> None:
-    """Entry point — every write to a LOOP index inside an executable body
-    (METHODs, INITs, CONVERSIONS operators, CLEANUP), at any depth.
+    """Does:    rejects every write to a `LOOP … WITH INDEX i` index inside an executable body
+             (METHODs, INITs, CONVERSIONS operators, CLEANUP), at any depth, then vouches
+             LOOP_INDEX_READONLY for every loop whose index nothing wrote.
+    When:    the analyzer pipeline's always-on group (pipeline_definition, with ctx.node_index);
+             tests/test_control_flow_reach.py.
+    Expects: program: the analyzed Program, with `verdict_ledger` when the ledger is open. src: the
+             source path. index: the node index, or None to build one through index_for.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch: LOOP_INDEX_READONLY is discharged for each
+             loop that still owes it and was not written.
+    Fails:   with no CES engine a write is found but reported nowhere. The vouching half does
+             nothing when no verdict ledger is open.
+    Errors:  E4032 at the first write, through _report; it stops the pass, so the build fails.
 
-    Phase 7 of 11, step 3: the writes come from the node index, and the banned
-    set is the `index_var` of every enclosing `LOOP … WITH INDEX` between the
-    write and its body — nested loops make BOTH indices read-only for the inner
-    body. The old walker named its own block fields and missed an IF's THEN arm
-    (`if_clause.body`), so `IF (…) { i = i + 1 }` inside the loop was accepted."""
+    The writes come from the node index, and the banned set is the `index_var` of every enclosing
+    `LOOP … WITH INDEX` between the write and its body — nested loops make BOTH indices read-only
+    for the inner body. Every block of the loop body is searched, an IF's THEN arm
+    (`if_clause.body`) included, so `IF (…) { i = i + 1 }` inside the loop is refused.
+    """
     index = index_for(program, index, src)
     written: list = []
     for entry in index.nodes_of_kind(_WRITERS):
@@ -87,7 +107,7 @@ def diagnose_loop_index(program, src: str = "", index=None) -> None:
         if name in banned:
             written.append(banned[name])
             _report(entry.node, src)
-    # The positive branch (Phase 9 of 11, step 4): a loop whose index nothing above
+    # The positive branch: a loop whose index nothing above
     # wrote — or that has none — keeps it read-only.
     from compiler.analyze.acceptance.obligations import LOOP_INDEX_READONLY
     from compiler.analyze.acceptance.proof import vouch
@@ -101,59 +121,3 @@ def diagnose_loop_index(program, src: str = "", index=None) -> None:
             continue
         if ledger.has_entry(loop) and LOOP_INDEX_READONLY.name in ledger.entry_of(loop).outstanding:
             vouch(program, loop, LOOP_INDEX_READONLY, "loop_index")
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walker this pass used before
-# the node index (compiler stage restructure, Phase 7 of 11, step 3). Replaced,
-# not merely unused: the pass now reads its statements from `ctx.node_index`
-# (common/ast_node_index) scoped by `analyze/control_flow_scope`. Kept, commented
-# out, until a clean full-suite run — then removed on Brian's call
-# (comment-out-before-delete).
-#
-#     def _walk(stmts, banned: set[str], src: str) -> None:
-#         """Walk a block, reporting any write to a name in `banned`. Nested loops
-#         extend the banned set — an inner `LOOP … WITH INDEX j` inside an outer one
-#         makes BOTH indices read-only for the inner body."""
-#         for st in stmts or ():
-#             if st is None:
-#                 continue
-#             kind = type(st).__name__
-#             if kind in _WRITERS and getattr(st, "name", None) in banned:
-#                 if ces._ces:
-#                     # Prefer the statement's OWN source_file: `src` is the program's
-#                     # and comes back empty on a multi-file module, which would emit
-#                     # `at :7:13` — a location with no file, which the CES protocol
-#                     # gate (run_diagnostic_protocol.sh) treats as unstructured.
-#                     where = getattr(st, "source_file", "") or src
-#                     # at=st: the assignment statement itself is the offending text,
-#                     # and it is a REAL spanned node — the protocol forbids synthetic
-#                     # nodes here (docs/adding-a-diagnostic.md Step 5).
-#                     ces._ces.report_error(
-#                         4032, where, getattr(st, "line", 0),
-#                         getattr(st, "col", 0), at=st,
-#                         detail=f"`{st.name}` is the LOOP index — it is the loop's own state")
-#             inner = banned
-#             # Same narrowing dance as expr_typing: bind the name to a local so mypy
-#             # can see it is a `str` by the time it reaches the set literal.
-#             _idx = getattr(st, "index_var", None) if isinstance(st, ForInStmt) else None
-#             if _idx is not None:
-#                 inner = banned | {_idx}
-#             # Recurse into every child block this statement owns, whatever it is —
-#             # IF/ELSE arms, MATCH arms, TRY/RECOVER/FINALLY, nested loops.
-#             for attr in ("body", "else_body", "then_body", "finally_body", "arms", "cases"):
-#                 child = getattr(st, attr, None)
-#                 if isinstance(child, list):
-#                     if child and not isinstance(child[0], (str, int)):
-#                         _walk(child, inner, src)
-#             for attr in ("arms", "cases"):
-#                 for arm in (getattr(st, attr, None) or ()):
-#                     _walk(getattr(arm, "body", None), inner, src)
-#
-#     def _bodies(cls):
-#         init = getattr(cls, "init", None)
-#         if init is not None:
-#             yield getattr(init, "body", None)
-#         for m in (getattr(cls, "methods", None) or ()):
-#             yield getattr(m, "body", None)
-#         for extra in (getattr(cls, "extra_inits", None) or ()):
-#             yield getattr(extra, "body", None)

@@ -5,7 +5,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# MOVED to compiler/common/fallback_census.py (Phase 4d.1, 2026-09-09): the counter has
+# MOVED to compiler/common/fallback_census.py: the counter has
 # no cxx_emit dependency, and evir/build_ir/coerce_pass.py needs it too — evir/
 # may import root modules but never cxx_emit/, so a coerce_pass import of the
 # old location would be a layering violation. This shim keeps every existing

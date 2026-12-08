@@ -34,7 +34,16 @@ _KERNEL_MODULE = "ENVZN"
 
 
 def _exported_bare_names(dep_program) -> set:
-    """Bare (non-`ns::`-qualified) type names a dep module exports."""
+    """Does:    lists the bare (not `ns::`-qualified) type names a dependency module exports.
+    When:    diagnose_unused_dependency, deciding whether a dependency is referenced by bare
+             name.
+    Expects: dep_program: the dependency's Program.
+    Returns: the names of its classes, interfaces, structs, enums and groups that hold no
+             `::`; empty when it declares none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     names: set = set()
     for kind in ("classes", "interfaces", "structs", "enums", "groups"):
         for n in getattr(dep_program, kind, None) or []:
@@ -47,11 +56,23 @@ def _exported_bare_names(dep_program) -> set:
 def diagnose_unused_dependency(
     program: "object", module_name: str, dep_programs: dict, src: str = ""
 ) -> None:
-    """Fire W10071 for every declared dependency that is never referenced.
-
-    Two run contexts: a real compile routes findings through
-    `ces._ces.report_warning`; the pass-unit harness (`ces._ces is None`)
-    RAISES a `ValueError` naming the fired codes."""
+    """Does:    warns about each declared module dependency that the module's sources never
+             reference. Lint-only advisory.
+    When:    the analyzer pipeline's `unused_dependency` lint pass (pipeline_definition, only
+             when lint passes are on); also test_lint_detectors.
+    Expects: program: the module's merged Program. module_name: this module's own name.
+             dep_programs: the dependencies' Programs by name. src: the source file to
+             anchor the warning at, or "".
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when dep_programs is empty or every dependency is used. A dependency
+             counts as used when its name appears as a TypeRef namespace or bare name, or
+             when any bare type name it exports is referenced; the kernel (`ENVZN`) and the
+             module itself are never flagged.
+    Errors:  W10071, a warning, once per unused dependency, anchored at line 0 of `src`, else
+             the program's source file, else the first class's file (the manifest has no
+             line). With no CES engine (the pass-unit harness), a ValueError naming the codes.
+    """
     if not dep_programs:
         return
     # Module-level finding: the dependency lives in the manifest (no line), so

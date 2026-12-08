@@ -5,7 +5,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# LENS_LOWERING_DESIGN.md §2.4, Phase 3 step 3. A concrete class lowers to one
+# A concrete class lowers to one
 # struct holding its whole EXTENDS chain: every field, base-first, after the tag;
 # every method of the chain, each resolved to its most-derived body; and its
 # construction as a chain of INIT calls, root first, ending in its own INIT. A
@@ -13,8 +13,8 @@
 # when it is kept as a helper. These are decisions, so they live here, beside
 # `lens.py`, for every backend to read; the emitter only renders them.
 #
-# A parent may live in another module: its IR comes from that module's sidecar
-# (X22), so `classes` is the world the caller can see, keyed by class symbol.
+# A parent may live in another module: its IR comes from that module's sidecar,
+# so `classes` is the world the caller can see, keyed by class symbol.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -146,8 +146,7 @@ def _target_init(parent: ir.IrClass, sup: ir.IrSuperInit | None) -> tuple:
 
 
 def has_free_functions(c) -> bool:
-    """Does:    decides whether class `c` lowers its methods to free functions taking `_self`
-             (§2.4).
+    """Does:    decides whether class `c` lowers its methods to free functions taking `_self`.
     When:    the C++ emitter: decl_class.py, call_free.py and call_core.py.
     Expects: c: any value; an IR class is the meaningful case.
     Returns: True for an IrClass with no type parameters; False for a generic class not yet
@@ -194,7 +193,7 @@ class FlatPlan:
 
 
 def flat_plan(cls: ir.IrClass, classes: Mapping[str, ir.IrClass]) -> FlatPlan:
-    """Does:    builds the flat form of `cls` (§2.4): its chain, fields, one body per method slot,
+    """Does:    builds the flat form of `cls`: its chain, fields, one body per method slot,
              and the parent bodies kept as SUPER helpers or dropped.
     When:    the C++ emitter's decl_init.py (`_chain_index`, `emit_init_chain`, `cleanup_levels`)
              and call_core.py. Also tests/test_flatten_plan.py.

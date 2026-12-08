@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/ndarray_diagnostics.py — dense N-D array primitive (#31)
+# compiler/analyze/ndarray_diagnostics.py — dense N-D array primitive
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -9,14 +9,14 @@
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   Structural rules for the dense N-D array primitive `float64[,]` / `float64[m,n]`
-#   / `float64[3,4]` (#31). This pass enforces:
+#   / `float64[3,4]`. This pass enforces:
 #
 #     E2122  an `a[i, j, …]` subscript must carry one index per axis (the coord
 #            count must equal the receiver's declared rank).
 #     E2123  a compile-time fixed extent `float64[3,4]` must be positive.
 #
 #   Sibling rules that live elsewhere:
-#     * OBJECT ELEMENTS ARE NOW LEGAL (2026-07-14, the object-element N-D design).
+#     * OBJECT ELEMENTS ARE NOW LEGAL (the object-element N-D design).
 #       This comment previously claimed a non-blittable element was "parse-prevented"
 #       — the parser gated the ND form on a primitive head, so `String[m,n]` could
 #       never parse. That gate is GONE: the ND form now admits String / class /
@@ -30,7 +30,7 @@
 #       expression types, which this structural pass does not carry).
 #     * object-cell relocation (`a[i,j] = a[k,l]` must be `:=`) is E5025, in
 #       expr_diagnostics._check_object_array_slot_relocation — the same rule the
-#       1-D object array has carried since 2026-06-08, now widened to MultiIndexExpr.
+#       1-D object array carries, widened to MultiIndexExpr.
 #     * malformed spec (E1135 — axes all-empty or all-sized) is enforced at parse
 #       time, where the `[,]` vs `[m,n]` shape is decided.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -54,14 +54,22 @@ from compiler.common.ast_nodes import (
     VarDecl,
     NdForEachStmt,
 )
-# DEAD-CANDIDATE 2026-10-07 — TypeRef: used only by the retired whole-program walk below.
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 
 
 def _walk(node):
-    """Yield every dataclass AST node reachable from `node` (depth-first)."""
+    """Does:    yields every dataclass AST node reachable from a node, depth first, the node itself
+             first.
+    When:    _range_depends_on and diagnose_ndarray, walking a body or a loop's bounds.
+    Expects: node: an AST node, a list or tuple of them, or None.
+    Returns: a generator of the nodes; empty for None or a value that is neither a dataclass
+             instance nor a list or tuple.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if node is None:
         return
     if isinstance(node, (list, tuple)):
@@ -75,9 +83,16 @@ def _walk(node):
 
 
 def _range_depends_on(inner, outer) -> bool:
-    """True when the inner FOR's start, end or step names the outer loop's
-    variable or a local the outer body declares — the inner range then changes
-    with each outer iteration, and the two loops cannot trade places."""
+    """Does:    tests whether an inner FOR's start, end or step names the outer loop's variable or a
+             local the outer body declares: the inner range then changes with each outer iteration,
+             and the two loops cannot trade places.
+    When:    diagnose_ndarray, before suggesting a loop swap (W10094).
+    Expects: inner, outer: ForStmt nodes, inner nested in outer.
+    Returns: True when a bound reads such a name; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     outer_names = {getattr(outer, "var", None)}
     outer_names |= {n.name for n in _walk(getattr(outer, "body", None)) if isinstance(n, VarDecl)}
     bounds = [
@@ -89,14 +104,34 @@ def _range_depends_on(inner, outer) -> bool:
 
 
 def _line(node) -> int:
+    """Does:    reads a node's source line.
+    When:    _judge_axes and diagnose_ndarray, locating a diagnostic.
+    Expects: node: an AST node, or anything else.
+    Returns: the node's `line`; 0 when it has none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return getattr(node, "line", 0) or 0
 
 
 def _judge_axes(program, index, src: str) -> None:
-    """E2122 by the receiver's RESOLVED rank (gh #552): every subscript and every
-    coordinate iterator whose receiver types as an N-D array — a field, a chain, a
-    call result, not only a name the walk below tracks. A match vouches
-    AXIS_COUNT_MATCHES / ND_ITERABLE_IS_NDARRAY."""
+    """Does:    checks rank by the receiver's RESOLVED type: every subscript and every
+             coordinate iterator whose receiver types as an N-D array (a field, a chain, a call
+             result, not only a name diagnose_ndarray's own walk tracks) must give exactly one
+             coordinate per axis.
+    When:    diagnose_ndarray, after the TypeRef checks.
+    Expects: program: the analyzed Program. index: the shared node index. src: the fallback source
+             file.
+    Returns: nothing.
+    Mutates: may resolve and cache the program's expression types
+             (ensure_expression_types_resolved). Records an AXIS_COUNT_MATCHES or
+             ND_ITERABLE_IS_NDARRAY proof for a match the verdict ledger owes.
+    Fails:   skips a receiver whose resolved type is unknown, is not an N-D array (seen through one
+             REFERENCE), or has no dims.
+    Errors:  E2122 at the first count that differs from the rank, fatal, so the build fails. With no
+             CES engine, a ValueError naming both counts.
+    """
     from compiler.analyze.resolve_names import ensure_expression_types_resolved, resolved_of
     from compiler.common.resolved_type import TypeKind
 
@@ -136,11 +171,28 @@ def _judge_axes(program, index, src: str) -> None:
 
 
 def diagnose_ndarray(program: "Program", src: str = "", index=None) -> None:
+    """Does:    enforces the N-D array element, rank and dimension rules, and teaches the
+             cache-friendly loop order.
+    When:    the analyzer pipeline's N-D array pass (pipeline_definition).
+    Expects: program: the analyzed Program. src: the source file, or "". index: the shared node
+             index, or None to build one.
+    Returns: nothing.
+    Mutates: through _judge_axes, the program's cached expression types and its proofs.
+    Fails:   does nothing when no CES engine is active.
+    Errors:  per TypeRef: E2123 for a fixed N-D extent that is not positive, or a negative literal
+             extent (a runtime zero stays legal); E2124 for chained fixed-dim
+             brackets `T[N][M]`. E2122 (also from _judge_axes) for a subscript or a `FOR (i,j) IN g`
+             coordinate iterator on a tracked N-D variable whose coordinate count differs from its
+             rank, in every executable body. All are fatal, so the build fails. W10094, a warning,
+             for a loop nest that walks column-major memory in the cache-hostile order: the outer
+             loop variable indexes axis 0 while the inner one indexes a slower axis, and the inner
+             range does not depend on the outer loop.
+    """
     if ces._ces is None:
         return
 
     # ── per-TypeRef: E2123 positive fixed extent (ND) + E2124 chained brackets ──
-    # Every TypeRef once, off the shared node index (Phase 7 step 7), each
+    # Every TypeRef once, off the shared node index, each
     # reported in ITS file with the caret on the type: `_walk(program)` reached a
     # shared TypeRef once per path to it (a CREATE's type arguments alias the
     # declaration's), and named the module's first file at column 0 whichever file
@@ -159,7 +211,7 @@ def diagnose_ndarray(program: "Program", src: str = "", index=None) -> None:
                         2123, node_src, _line(node), getattr(node, "col", 0) or 0, at=node
                     )
             # A NEGATIVE LITERAL extent (`float64[-1,4]`) parses as an expression, so it
-            # took the runtime-extent form and was never checked (Brian, 2026-10-30: a
+            # took the runtime-extent form and was never checked (a
             # negative literal extent is a compile error). A runtime zero stays legal.
             for x in getattr(node, "nd_dim_exprs", None) or []:
                 if (
@@ -185,8 +237,8 @@ def diagnose_ndarray(program: "Program", src: str = "", index=None) -> None:
     _judge_axes(program, index, src)
 
     # ── E2122 rank mismatch (per method: track ND var ranks, check subscripts) ──
-    # Every executable body — METHOD, INIT, CONVERSIONS operator and CLEANUP
-    # (Phase 7 step 7); the list this replaces stopped at METHOD + INIT.
+    # Every executable body — METHOD, INIT, CONVERSIONS operator and CLEANUP; the list
+    # this replaces stopped at METHOD + INIT.
     for m, _cls, body in executable_bodies(index):
         ranks: dict[str, int] = {}  # ND var name → declared rank, this body
         for p in owner_params(m):
@@ -260,21 +312,3 @@ def diagnose_ndarray(program: "Program", src: str = "", index=None) -> None:
                         ces._ces.report_warning(
                             10094, file_of(inner) or src, _line(inner) or _line(mi), 0
                         )
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the whole-program TypeRef walk and the METHOD + INIT body list
-# `diagnose_ndarray` used before the node index (Phase 7 step 7); remove after a clean
-# full-suite run.
-# for node in _walk(program):
-#     if not isinstance(node, TypeRef):
-#         continue
-#     if getattr(node, "is_ndarray", False):
-#         for d in getattr(node, "nd_dims", None) or []:
-#             if getattr(d, "value", None) is not None and d.value <= 0:
-#                 ces._ces.report_fatal(2123, src, _line(node), 0)
-#
-# for cls in getattr(program, "classes", []) or []:
-#     inits = [cls.init] + list(getattr(cls, "extra_inits", []) or [])
-#     for m in list(getattr(cls, "methods", []) or []) + [i for i in inits if i is not None]:
-#         ranks: dict[str, int] = {}      # ND var name → declared rank, this method
-#         for p in getattr(m, "params", []) or []:

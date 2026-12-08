@@ -1,5 +1,5 @@
 /*
- WorkerPoolCore.ev — V1 Part H.4.1: the shared engine behind WorkerPool.
+ WorkerPoolCore.ev — the WorkerPoolCore class, the shared queue and counters behind WorkerPool.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -7,88 +7,54 @@
 */
 MODULE ENVZN
 
-/// WorkerPoolCore is the thread-safe heart of a `WorkerPool`: a bounded,
-/// move-only job queue plus the synchronisation that lets N worker threads
-/// drain it concurrently while submitters hand work in. It is a
-/// `SHARED CLASS` (monitor) — the carve-out (§9.6) that lets the worker
-/// threads and the submitting thread drive its MODIFY methods through
-/// shared references without owning it.
+/// The thread-safe queue and counters behind a WorkerPool: submitters hand jobs in while the
+/// worker threads take them out. WorkerPool owns it and every worker's loop co-owns it.
 ///
-/// The public `WorkerPool` façade owns one WorkerPoolCore and hands a
-/// SHARED MUTABLE REFERENCE to it to the worker bodies. Splitting the
-/// engine out of the façade is what avoids a self-reference: the façade
-/// passes a reference to an *owned sub-object* (the same idiom Channel uses
-/// to hand its `bufferLock` to its ThreadConditions), never to itself.
-///
-/// THE JOB QUEUE
-///
-/// Jobs are `TaskStarter` instances, moved in (never cloned), so the queue
-/// cannot be `Channel[T]` (which requires `T IS Cloneable`). It is a
-/// singly-linked chain of `WorkerJobNode`s behind a head sentinel: submit
-/// appends at the tail, processNext splices off the front (FIFO). Append is
-/// O(n) in queue depth — acceptable for a bounded pool; see the perf note
-/// in WorkerPool.ev.
-///
-/// LIFECYCLE COUNTERS
-///
-///   - count        — jobs currently queued (front .. tail).
-///   - active       — jobs currently running on a worker (dequeued, not yet
-///                    finished). `idleCond` fires when count == 0 AND
-///                    active == 0 — the signal awaitIdle() waits on.
-///   - liveWorkers  — workers still in their drain loop. Bumped once per
-///                    worker at spawn time by registerWorker() (synchronously,
-///                    from WorkerPool.INIT, so it reaches N before any
-///                    shutdown can race), decremented by workerExited() when a
-///                    worker leaves its loop. `exitCond` fires when it hits 0 —
-///                    the signal awaitWorkersExit() waits on for clean teardown.
-///
-/// STATUS: V1 Part H.4.1 (2026-05-29). Composes WorkerJobNode storage + Lock
-/// + ThreadCondition substrate. DETACHED + LONG_LIVED behaviour.
-///
-
+/// It is separate from WorkerPool so the pool hands workers a reference to a part it owns,
+/// never to itself. Jobs are moved, never cloned, so the queue is a chain of WorkerJobNodes
+/// rather than a Channel; adding at the tail is O(queue length). One Lock guards everything,
+/// and four ThreadConditions wake workers, blocked submitters, awaitIdle and awaitWorkersExit.
 SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
 
-    // Head sentinel; owns the whole forward job chain via `.next`. The
-    // queue front is `.head.next` (EMPTY when the queue is empty).
+    // The head sentinel; the queue's front is .head.next, EMPTY when empty.
     PRIVATE WorkerJobNode head
 
-    // Serialises every operation that touches the queue / counters /
-    // shutdown flag. The four ThreadConditions below are partner-locked
-    // on it.
+    // Guards the queue, the counters and the flag; every condition below waits on it.
     PRIVATE Lock queueLock
 
-    // Signalled when a job is enqueued or on shutdown — wakes idle workers.
+    // Signaled on enqueue and on shutdown; wakes idle workers.
     PRIVATE ThreadCondition notEmpty
 
-    // Signalled when a job is dequeued or on shutdown — wakes BLOCK-policy
-    // submitters waiting for a free slot.
+    // Signaled on dequeue and on shutdown; wakes BLOCK submitters.
     PRIVATE ThreadCondition notFull
 
-    // Signalled when count and active both reach 0 — wakes awaitIdle().
+    // Signaled when nothing is queued or running; wakes awaitIdle.
     PRIVATE ThreadCondition idleCond
 
-    // Signalled when liveWorkers reaches 0 — wakes awaitWorkersExit().
+    // Signaled when the last worker leaves; wakes awaitWorkersExit.
     PRIVATE ThreadCondition exitCond
 
-    // Queued job count (sentinels excluded). Guarded by queueLock.
+    // Jobs waiting in the queue.
     PRIVATE int32 count
 
-    // Jobs currently executing on a worker. Guarded by queueLock.
+    // Jobs running on a worker now.
     PRIVATE int32 active
 
-    // Workers still in their drain loop. Guarded by queueLock.
+    // Workers still in their loop.
     PRIVATE int32 liveWorkers
 
-    // Maximum queued jobs before submit() applies backpressure. Positive.
+    // The most jobs queued before the policy applies.
     PRIVATE int32 capacity
 
-    // Fixed at construction; governs submit() behaviour at capacity.
     PRIVATE BackpressurePolicy policy
 
-    // Sticky shutdown flag. Guarded by queueLock.
+    // Set once by beginShutdown.
     PRIVATE boolean shutdownFlag
 
 
+    /// Creates an empty queue of capacity jobs governed by policy.
+    ///
+    /// Expects: capacity > 0; it is not checked.
     INIT(int32 capacity, BackpressurePolicy policy) {
         .capacity = capacity
         .policy = policy
@@ -106,16 +72,21 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
 
 
     CLEANUP {
-        // No-op. WorkerPool's teardown drives beginShutdown + workers-exit
-        // before this runs; the owning `head` field then cascade-frees any
-        // jobs still buffered (they are dropped, never run).
+        // WorkerPool has already stopped the workers; jobs still queued drop unrun.
+        // Each node owns the next, so letting .head drop the chain would recurse once per
+        // node and overflow the stack on a long one. Unlink one node at a time instead.
+        IF .head IS VALID THEN {
+            WHILE .head.next IS VALID DO {
+                WorkerJobNode popped := .head.next
+                .head.next := popped.next
+            }
+        }
     }
 
 
-    /// Register a worker about to be spawned. Called synchronously from
-    /// WorkerPool.INIT, once per worker, BEFORE any shutdown can be
-    /// requested — so liveWorkers is exactly the worker count before the
-    /// first awaitWorkersExit() can observe it.
+    /// Counts one more live worker; WorkerPool calls it before starting each thread.
+    ///
+    /// Fails:   never.
     MODIFY METHOD registerWorker() {
         SYNCHRONIZED .queueLock {
             .liveWorkers = .liveWorkers + 1
@@ -123,8 +94,9 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// A worker has left its drain loop. Decrements liveWorkers and, when
-    /// the last worker exits, wakes awaitWorkersExit().
+    /// Counts one worker gone, waking awaitWorkersExit when it was the last.
+    ///
+    /// Fails:   never.
     MODIFY METHOD workerExited() {
         SYNCHRONIZED .queueLock {
             .liveWorkers = .liveWorkers - 1
@@ -135,20 +107,19 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// Submit a job. Pipe-XOR STATUS. The bare-named (owning) form consumes the
-    /// source — the job is moved into the queue. At capacity, behaviour
-    /// follows the BackpressurePolicy. Returns FAILURE if the pool is shut
-    /// down.
+    /// Queues job, taking ownership of it. At capacity the policy decides: BLOCK waits,
+    /// DROP_NEWEST drops job, DROP_OLDEST drops the oldest queued job, and CONFLATE drops
+    /// every queued job whatever the capacity.
+    ///
+    /// Cost:    O(queue length).
+    /// Fails:   STATUS FAILURE when the pool is shut down, or shuts down while a BLOCK submit waits.
     MODIFY METHOD submit(TaskStarter job) RETURNS STATUS {
         SYNCHRONIZED .queueLock {
             IF .shutdownFlag THEN {
                 RETURN (FAILURE("submit on shut-down pool"))
             }
             IF .policy == BackpressurePolicy.CONFLATE THEN {
-                // Collapse the queue to hold only the newest job: move the
-                // whole chain into a local that drops at block end (frees
-                // the conflated jobs), leaving `.head.next` EMPTY for the
-                // append below.
+                // Move the whole chain into a local that drops at block end.
                 WorkerJobNode conflatedAway := .head.next
                 
                 .count = 0
@@ -165,11 +136,11 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
                 ELSE {
                     IF .count >= .capacity THEN {
                         IF .policy == BackpressurePolicy.DROP_NEWEST THEN {
-                            // Discard the incoming job (dropped at return).
+                            // job drops at return.
                             RETURN (SUCCESS)
                         }
                         ELSE {
-                            // DROP_OLDEST — splice off the front job.
+                            // DROP_OLDEST.
                             IF .head.next IS VALID THEN {
                                 WorkerJobNode dropped := .head.next
                                 .head.next := dropped.next
@@ -179,7 +150,7 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
                     }
                 }
             }
-            // Append the new job at the tail (O(n) walk to the end).
+            // Append at the tail.
             WorkerJobNode newNode := CREATE WorkerJobNode(job)
             MUTABLE REFERENCE WorkerJobNode cursor =@ .head
             WHILE cursor.next IS VALID DO {
@@ -193,61 +164,54 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// Run one job, blocking until work is available. Returns TRUE after
-    /// running a job (the caller should loop and call again); FALSE once
-    /// the pool is shut down AND the queue is drained (the worker should
-    /// leave its loop). The job runs OUTSIDE the lock so other workers can
-    /// dequeue and submit() does not stall behind a long-running job.
+    /// Waits for a job, runs it, and reports whether the worker should call again.
+    ///
+    /// Returns: TRUE after running a job; FALSE once the pool is shut down and the queue is empty.
+    /// Fails:   never; a job's own STATUS is discarded, and a PANIC it does not recover ends
+    ///          the program.
     MODIFY METHOD processNext() RETURNS boolean {
-        // Manual acquire/release (not SYNCHRONIZED): the job must run with
-        // the lock RELEASED so other workers can dequeue and submit() does
-        // not stall behind a long job — a release-run-reacquire that a
-        // single SYNCHRONIZED scope cannot express. This is the same
-        // narrow, documented exception ThreadCondition.wait() relies on.
-        // Every early-exit path releases first.
-        .queueLock->acquire()
-        WHILE (.count == 0) AND (NOT .shutdownFlag) DO {
-            .notEmpty->wait()
+        // Take a job under the lock, run it with the lock released so other workers and
+        // submitters are not held up, then account for it under the lock again.
+        WorkerJobNode taken = EMPTY
+        SYNCHRONIZED .queueLock {
+            WHILE (.count == 0) AND (NOT .shutdownFlag) DO {
+                .notEmpty->wait()
+            }
+            IF .count == 0 THEN {
+                // Shut down and drained; leaving the block releases the lock.
+                RETURN (FALSE)
+            }
+            IF .head.next IS NOT VALID THEN {
+                // .count > 0 means a front node exists; this also proves .head.next VALID below.
+                UNREACHABLE! => "WorkerPoolCore.processNext: count is above 0 but the queue is empty"
+            }
+            // Splice the front cell out: move it out first, then move its successor in.
+            taken := .head.next
+            .head.next := taken.next
+            .count = .count - 1
+            .active = .active + 1
+            .notFull->notifyOne()
         }
-        IF .count == 0 THEN {
-            // Shut down and drained — tell the worker to exit.
-            .queueLock->release()
-            RETURN (FALSE)
+        // taken owns the job and drops it at method end.
+        IF taken IS VALID THEN {
+            IF taken.job IS VALID THEN {
+                $? := taken.job->start()
+            }
         }
-        IF .head.next IS NOT VALID THEN {
-            // count > 0 should guarantee a front node; defensive guard that
-            // also narrows `.head.next` to VALID for the splice below.
-            .queueLock->release()
-            RETURN (TRUE)
+        SYNCHRONIZED .queueLock {
+            .active = .active - 1
+            IF (.count == 0) AND (.active == 0) THEN {
+                .idleCond->notifyAll()
+            }
         }
-        // Splice the front job out (move-out-before-overwrite, OwnedList
-        // idiom): declare+init `taken` from the narrowed-valid `.head.next`,
-        // then move the successor chain back into `.head.next`.
-        WorkerJobNode taken := .head.next
-        .head.next := taken.next
-        .count = .count - 1
-        .active = .active + 1
-        .notFull->notifyOne()
-        .queueLock->release()
-        // Run with the lock released. `taken` owns the job for the duration
-        // and drops it at method end. V1 is fire-and-forget: the job's own
-        // STATUS is not propagated to the submitter.
-        IF taken.job IS VALID THEN {
-            $? := taken.job->start()
-        }
-        .queueLock->acquire()
-        .active = .active - 1
-        IF (.count == 0) AND (.active == 0) THEN {
-            .idleCond->notifyAll()
-        }
-        .queueLock->release()
         RETURN (TRUE)
     }
 
 
-    /// Begin a sticky shutdown. Wakes every blocked worker and submitter so
-    /// they re-test their predicate; queued-but-unstarted jobs still drain
-    /// (workers exit only once the queue is empty). Idempotent.
+    /// Starts shutting down: wakes every waiting worker and submitter, and refuses new jobs.
+    /// Queued jobs still run. Calling it again is harmless.
+    ///
+    /// Fails:   never.
     MODIFY METHOD beginShutdown() {
         SYNCHRONIZED .queueLock {
             .shutdownFlag = TRUE
@@ -257,10 +221,9 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// Block until every worker has left its drain loop. Called by
-    /// WorkerPool teardown after beginShutdown(), so the worker bodies and
-    /// this core are guaranteed untouched by any thread before they are
-    /// destroyed.
+    /// Waits until every worker has left its loop, so none touches the core afterward.
+    ///
+    /// Fails:   never.
     MODIFY METHOD awaitWorkersExit() {
         SYNCHRONIZED .queueLock {
             WHILE .liveWorkers > 0 DO {
@@ -270,8 +233,9 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// Block until the pool is idle — no queued jobs and none running. Does
-    /// NOT shut the pool down; the workers stay alive for more work.
+    /// Waits until nothing is queued or running; the workers keep running.
+    ///
+    /// Fails:   never.
     MODIFY METHOD awaitIdle() {
         SYNCHRONIZED .queueLock {
             WHILE (.count > 0) OR (.active > 0) DO {
@@ -281,7 +245,9 @@ SHARED CLASS WorkerPoolCore IMPLEMENTS Shareable {
     }
 
 
-    /// Shareable marker — short type tag for debug printers / logs.
+    /// A short type tag for logs and debug output: "WorkerPoolCore".
+    ///
+    /// Fails:   never.
     METHOD shareableKind() RETURNS String {
         RETURN ("WorkerPoolCore")
     }

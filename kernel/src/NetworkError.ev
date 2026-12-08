@@ -1,9 +1,5 @@
 /*
- NetworkError.ev — historical kernel-side placeholder. The
- production NetworkError class lives in the Networking module
- (`Networking/NetworkError.ev`) where it belongs alongside the rest
- of the network-protocol error surface. This kernel-side declaration
- exists for C++ ABI symmetry with ENVZN.hpp.
+ NetworkError.ev — the kernel's NetworkError class, raised on a network failure.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -13,10 +9,10 @@
 MODULE ENVZN
 
 
-/// Historical kernel-side placeholder. The production NetworkError class lives in the Networking module (`Networking/NetworkError.ev`) where it belongs alongside the rest of the network-protocol error surface. This kernel-side declaration exists for C++ ABI symmetry with ENVZN.hpp.
-///
-/// Subclass of Error; adds no new fields.
+/// Raised on a network failure. The Networking module declares its own NetworkError, which
+/// its protocol code raises.
 CLASS NetworkError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

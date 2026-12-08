@@ -28,8 +28,23 @@ _ROTATES = frozenset({"LROTATE", "RROTATE"})
 
 
 def prove_primitives(program, context) -> None:
-    """Vouch for every primitive claim a literal's range, an index's type, or the
-    operator itself makes true."""
+    """Does:    vouches for every primitive claim that a literal's range, an index's type or the
+             operator itself makes true.
+    When:    the analyzer pipeline's primitive-proofs pass (pipeline_definition);
+             tests/test_primitive_proofs.py.
+    Expects: program: the analyzed Program, its verdict ledger open. context: the analysis context,
+             carrying `node_index`.
+    Returns: nothing.
+    Mutates: the verdict ledger: OCTET_WRITTEN_IN_HEX and LITERAL_FITS_SLOT (IntLit),
+             LITERAL_FITS_SLOT (BinaryLit), NOT_BACKING_CLASS (VarRef), CHAR_FITS_WIDTH (CharLit),
+             SINGLE_CHAR_NOT_FOR_CHAR (StringLit), INIT_LITERAL_FORM (VarDecl), INDEX_IS_INTEGER
+             (IndexExpr, MultiIndexExpr), SHIFT_COUNT_LEGAL (BinaryExpr) and INCREMENT_TARGET_LEGAL
+             (UnaryExpr).
+    Fails:   leaves a claim owed when its proof does not hold (the diagnostic pass reports it); a
+             shift's count is left to shift_diagnostics, a rotate's is proven here.
+    Errors:  none of its own; the ledger's CompilerInvariantError propagates on a misuse (a compiler
+             bug).
+    """
     node_index = context.node_index
     for entry in node_index.nodes_of_kind("IntLit"):
         literal = entry.node
@@ -104,8 +119,15 @@ def prove_primitives(program, context) -> None:
 
 # The value classes a number lands in: `number re = 0`, `decimal128 tol := 1e-30`.
 def _signed_value(entry) -> int:
-    """The value a literal denotes: `-128` arrives as UnaryExpr('-', IntLit(128)),
-    and it is -128 that lands in the `int8`."""
+    """Does:    reads the value a literal denotes, with a unary minus applied.
+    When:    prove_primitives, checking an IntLit's or BinaryLit's range.
+    Expects: entry: the literal's node index entry, whose node carries an integer `value`.
+    Returns: the negated value when the parent is a `-` UnaryExpr (`-128` arrives as UnaryExpr('-',
+             IntLit(128)), and it is -128 that lands in the `int8`); the value otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     parent = entry.parent
     if type(parent).__name__ == "UnaryExpr" and parent.op == "-":
         return -entry.node.value
@@ -113,16 +135,33 @@ def _signed_value(entry) -> int:
 
 
 def _referent(resolved):
-    """A literal passed to a REFERENCE slot is the referent's value: `atRef != 78`
-    beside a `REFERENCE int32`, `xs->contains(2.5)` into `REFERENCE T`."""
+    """Does:    unwraps a REFERENCE type to its referent: a literal passed to a REFERENCE slot is
+             the referent's value.
+    When:    prove_primitives, reading the type an IntLit or BinaryLit adopts.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: the first type argument of a REFERENCE with arguments (`atRef != 78` beside a
+             `REFERENCE int32`, `xs->contains(2.5)` into `REFERENCE T`); otherwise `resolved`
+             unchanged, None included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if resolved is not None and resolved.kind is TypeKind.REFERENCE and resolved.args:
         return resolved.args[0]
     return resolved
 
 
 def _adopted_char(program, entry):
-    """The char primitive a char literal adopts: a typed code point's it is compared
-    with or offset from (`c8 == 'x'` is a char8), else its own resolved type."""
+    """Does:    finds the char primitive a char literal adopts: the typed code point it is compared
+             with or offset from, else its own resolved type.
+    When:    prove_primitives, judging CHAR_FITS_WIDTH.
+    Expects: program: the analyzed Program. entry: the CharLit's node index entry.
+    Returns: the Primitive (`c8 == 'x'` is a char8); None when neither the other operand nor the
+             literal is a proven char.
+    Mutates: nothing.
+    Fails:   returns None when no char type is proven.
+    Errors:  never.
+    """
     parent = entry.parent
     if type(parent).__name__ == "BinaryExpr":
         other = parent.right if parent.left is entry.node else parent.left
@@ -132,6 +171,14 @@ def _adopted_char(program, entry):
 
 
 def _char_primitive(resolved):
+    """Does:    maps a resolved char type to its primitive.
+    When:    _adopted_char.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: the Primitive; None when the type is not a char or carries no declaration.
+    Mutates: nothing.
+    Fails:   returns None for anything but a char.
+    Errors:  never.
+    """
     if category(resolved) != "char" or resolved is None or resolved.decl is None:
         return None
     return primitives.get(primitives.canonical(resolved.decl.name) or resolved.decl.name)
@@ -150,10 +197,17 @@ _FORMS = {
 
 
 def _literal_form_fits(literal: str, target) -> bool:
-    """The literal's kind is the declared kind's: a number into a number (E2145 is a
-    number into an octet), a bit pattern into an octet (E2136 is a decimal one), a
-    char into a char, a String into a String (E8016 is a one-character string into
-    a char)."""
+    """Does:    tells whether the literal's kind is the declared kind's.
+    When:    prove_primitives, judging INIT_LITERAL_FORM for a VarDecl.
+    Expects: literal: the initializer's AST class name, e.g. "IntLit". target: the declared type's
+             ResolvedType, or None.
+    Returns: True for a number into a number (E2145 is a number into an octet), a bit pattern into
+             an octet (E2136 is a decimal one), a char into a char, a String into a String (E8016 is
+             a one-character string into a char); False otherwise.
+    Mutates: nothing.
+    Fails:   returns False when the target is None or the literal kind is not in the table.
+    Errors:  never.
+    """
     if target is None:
         return False
     if literal == "StringLit":

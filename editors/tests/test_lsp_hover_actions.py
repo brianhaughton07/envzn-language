@@ -215,10 +215,17 @@ class TestPublishMerging(unittest.TestCase):
     """One publish per uri, carrying EVERYTHING reported for that file.
 
     Regression: the compiler reports resolved paths while a module-scope record
-    (E9015) is keyed by the module name and rides along with the buffer under
-    its own spelling. Both land on one uri, and `publish` overwrites — so the
-    second call silently erased the first, and E1031 lost its squiggle even
-    though the compiler had reported it.
+    is keyed by the module name and rides along with the buffer under its own
+    spelling. Both land on one uri, and `publish` overwrites — so the second
+    call silently erased the first, and E1031 lost its squiggle even though the
+    compiler had reported it.
+
+    The module-scope record used to be E9015 (no entry class), which this case
+    produced for free; the manifest now names the entry, E9015 is retired, and no
+    current code reports against the module NAME alongside a file-scope one. So
+    the module-scope record is added to the compiler's real answer here, in the
+    shape the compiler writes (E9032's `data['evzn.uri']` is the module FOLDER):
+    what is under test is the server's merge, not which code produces it.
     """
 
     def setUp(self):
@@ -236,6 +243,22 @@ class TestPublishMerging(unittest.TestCase):
     def analyzed(self):
         import io
         import server as srv
+        real_run_lint = analysis.run_lint
+
+        def with_module_scope_record(*args, **kwargs):
+            records = real_run_lint(*args, **kwargs)
+            module_scope = {
+                "range": {"start": {"line": 0, "character": 0},
+                          "end": {"line": 0, "character": 0}},
+                "severity": 1, "code": "E9032", "source": "evc",
+                "message": "executable module requires an entry point",
+                "relatedInformation": [],
+                "data": {"evzn.uri": str(self.work.resolve())},
+            }
+            return [*records, module_scope]
+
+        analysis.run_lint = with_module_scope_record
+        self.addCleanup(setattr, analysis, "run_lint", real_run_lint)
         s = srv.Server(Connection(io.BytesIO(), io.BytesIO()))
         uri = (self.work / "Main.ev").as_uri()
         s.dispatch("textDocument/didOpen", None, {"textDocument": {
@@ -246,7 +269,7 @@ class TestPublishMerging(unittest.TestCase):
         s, uri = self.analyzed()
         codes = [d["code"] for d in s.published.get(uri, [])]
         self.assertIn("E1031", codes, f"file-scope diagnostic lost; got {codes}")
-        self.assertIn("E9015", codes, f"module-scope diagnostic lost; got {codes}")
+        self.assertIn("E9032", codes, f"module-scope diagnostic lost; got {codes}")
 
     def test_hover_works_on_the_surviving_diagnostic(self):
         s, uri = self.analyzed()

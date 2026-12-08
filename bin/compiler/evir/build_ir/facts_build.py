@@ -1,5 +1,6 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/facts_build.py — AnalysisFacts construction (narrowing / move / signature derivation) consumed by the lowering pass.
+# compiler/evir/build_ir/facts_build.py — AnalysisFacts construction (guarantors,
+# instantiations, contracts) plus the signature keys and helpers the indexers share.
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -15,35 +16,59 @@ from ..facts import Instantiation, AnalysisFacts, GuarantorInfo, method_id_of
 
 
 def _build_facts(program, dep_programs, universe, template_instantiations=None) -> AnalysisFacts:
-    """Assemble the lean first-class facts (facts.py / DESIGN §4):
-      • moves      — move_analysis's (block_id, var) lattice — INERT in V2 (clang
-                     RAII handles drops); load-bearing for V3 drop insertion.
-      • guarantors — lifetime_analysis.handle_guarantors, promoted whole.
-      • instantiations — cross-module monomorphization catalog (Step-3 seed).
+    """Does:    assembles the module's AnalysisFacts (facts.py) before lowering:
+             the routed guarantors and the template-instantiation catalog.
+    When:    build_ir (evir/build_ir/driver.py), before the module is lowered; tests
+             (test_facts, test_build_ir_module).
+    Expects: program: the analyzed root Program. dep_programs: the dependency Programs
+             (unused here). universe: the TypeUniverse. template_instantiations: the
+             analyzer's collector result, the exception it raised, or None when nothing
+             ran it.
+    Returns: an AnalysisFacts with `moves` None (NOT COMPUTED: a verify-phase output),
+             `guarantors` from _guarantors, `instantiations` from _instantiations, and
+             `contracts` None (filled later by build_contracts).
+    Mutates: nothing.
+    Fails:   a guarantors or instantiations slot is None when its input is absent or its
+             collector failed.
+    Errors:  none of its own; an error from universe.type_id or method_id_of in
+             _guarantors propagates.
 
-    (`narrowing` left this container 2026-07-13 — a NarrowFact is a property of one
-    IF/ELIF condition, so it now rides `IrClause.narrow`. See facts.py.)
+    The slots: moves (move_analysis's (block_id, var)
+    lattice, INERT in V2 since clang RAII handles drops; load-bearing for V3 drop
+    insertion), guarantors (lifetime_analysis.handle_guarantors, promoted whole),
+    instantiations (the cross-module monomorphization catalog).
 
-    46d: these are recording passes that are Step-1/V3 concerns — moves is inert
-    under clang, instantiations has no producer today. Empty maps here are honest
-    for the inert V2 build; each fills as its pass is wired (none gate the
-    lowering, which carries types on nodes)."""
+    (`narrowing` is not in this container — a NarrowFact is a property of one
+    IF/ELIF condition, so it rides `IrClause.narrow`. See facts.py.)
+
+    None of the slots gates the lowering, which carries types on nodes.
+    """
     return AnalysisFacts(
         # NOT COMPUTED, and that is now distinguishable from "computed, none".
         # `moves` is a `verify`-phase OUTPUT (its block ids do not exist until after
-        # lowering), so build_ir cannot produce it — see the memory-safety design §D.
+        # lowering), so build_ir cannot produce it.
         moves=None,
         guarantors=_guarantors(program, universe),
         instantiations=_instantiations(template_instantiations, universe, program),
-        # A CACHE, filled by the walk in Phase 5 — see facts.MethodContract.
+        # A CACHE, filled by the walk — see facts.MethodContract.
         contracts=None,
     )
 
 
 def _guarantors(program, universe) -> "dict | None":
-    """`program.handle_guarantors` → `{MethodId: GuarantorInfo}`.
+    """Does:    routes `program.handle_guarantors` to `{MethodId: GuarantorInfo}`.
+    When:    _build_facts.
+    Expects: program: the analyzed root Program, whose handle_guarantors table is keyed by
+             guarantor_key. universe: the TypeUniverse, for owner TypeIds and param types.
+    Returns: the routed dict, empty when the table is empty; None when the table is absent
+             (lifetime_analysis did not run).
+    Mutates: nothing; prints a census line under EV_FACTS_DEBUG.
+    Fails:   a table entry whose declaration this walk of `program.classes` does not find
+             is skipped and counted in the census line; a parameter type that will not
+             resolve becomes None in its MethodId.
+    Errors:  none of its own; an error from universe.type_id or method_id_of propagates.
 
-    KEYED BY DECLARATION AT THE SOURCE (2026-09-11). `lifetime_analysis` used to
+    KEYED BY DECLARATION AT THE SOURCE. `lifetime_analysis` used to
     key by `(class_name, method_name)` — the overload-collapsing key `MethodId`
     exists to replace — so a name that matched more than one method could not be
     routed to a full signature and was SKIPPED: 131 of 1,103 in the kernel, and
@@ -62,13 +87,22 @@ def _guarantors(program, universe) -> "dict | None":
 
     A skip is now a REAL anomaly rather than a known shortfall, so it is counted
     and reported; the number should be 0 and any rise is a regression, not a
-    baseline to move."""
+    baseline to move.
+    """
     raw = getattr(program, "handle_guarantors", None)
     if raw is None:
         return None  # the pass did not run
     from compiler.common.type_resolution import resolve_typeref
 
     def _resolve(tref):
+        """Does:    resolves one parameter TypeRef for method_id_of.
+        When:    method_id_of, building each routed entry's MethodId.
+        Expects: tref: an AST TypeRef.
+        Returns: the ResolvedType, or None when resolution raises.
+        Mutates: nothing.
+        Fails:   returns None on any exception.
+        Errors:  never.
+        """
         try:
             return resolve_typeref(tref, universe)
         except Exception:  # noqa: BLE001
@@ -110,7 +144,16 @@ def _guarantors(program, universe) -> "dict | None":
 
 
 def _census_note(msg: str) -> None:
-    """Ambiguity is REPORTED, never swallowed. Visible under EV_FACTS_DEBUG."""
+    """Does:    prints one census line, prefixed `facts: `, when EV_FACTS_DEBUG is set.
+    When:    _guarantors, _instantiations and build_contracts, after each builds its slot.
+    Expects: msg: the census text.
+    Returns: nothing.
+    Mutates: writes to stdout when EV_FACTS_DEBUG is set.
+    Fails:   does nothing when EV_FACTS_DEBUG is unset or empty.
+    Errors:  never.
+
+    Ambiguity is REPORTED, never swallowed.
+    """
     import os
 
     if os.environ.get("EV_FACTS_DEBUG"):
@@ -118,6 +161,15 @@ def _census_note(msg: str) -> None:
 
 
 def _ref_shape(is_ref: bool, is_mut: bool) -> RefShape:
+    """Does:    maps a declaration's REFERENCE / MUTABLE REFERENCE flags to a RefShape.
+    When:    the builder's lower_param, lower_field and lower_foreign_bind (its return).
+    Expects: is_ref: the REFERENCE flag. is_mut: the MUTABLE REFERENCE flag.
+    Returns: RefShape.MUTABLE when is_mut (whatever is_ref says); else RefShape.IMMUT when
+             is_ref; else RefShape.NONE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if is_mut:
         return RefShape.MUTABLE
     if is_ref:
@@ -126,10 +178,20 @@ def _ref_shape(is_ref: bool, is_mut: bool) -> RefShape:
 
 
 def _writes_self_field(stmt) -> bool:
-    """True if `stmt` (transitively) writes a field of *this — a SelfAssignStmt
-    or an IndexedAssignStmt whose target is `self.field[..]`. Mirrors the
-    emitter's mutation net (emit/emitter.py:6752) so build_ir stamps the same
-    is_modify (→ the C++ `const` decision) the legacy emitter computes."""
+    """Does:    tests whether an AST statement, or anything nested in it, writes a field of
+             the receiver: a SelfAssignStmt, or an IndexedAssignStmt whose target is
+             `self.field[..]` or `self.field`.
+    When:    _method_is_modify, for each statement of a method body; and itself, on every
+             dataclass field and list / tuple element of `stmt`.
+    Expects: stmt: an AST node, or any value (a non-dataclass is a leaf).
+    Returns: True on the first such write found; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Mirrors the legacy emitter's mutation net so build_ir stamps the same is_modify
+    (the C++ `const` decision) the legacy emitter computed.
+    """
     import dataclasses as _dc
 
     name = type(stmt).__name__
@@ -160,19 +222,37 @@ def _writes_self_field(stmt) -> bool:
 
 
 def _method_is_modify(m) -> bool:
+    """Does:    decides whether a method mutates its receiver.
+    When:    the builder's _lower_method_inner, setting the lowered method's is_modify.
+    Expects: m: an AST method declaration.
+    Returns: True when the method is declared MODIFY or any body statement writes a field
+             of the receiver (_writes_self_field); False otherwise, including for no body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(
         getattr(m, "is_modify", False) or any(_writes_self_field(s) for s in (m.body or []))
     )
 
 
-# ── interface/parent override-set (was emit/emitter.py:761-851) ──────────────
+# ── interface/parent override-set signature keys ─────────────────────────────
 # The C++ `override` keyword may only annotate a genuine virtual override; clang
-# rejects it on a non-virtual method. bin computes, at Emitter init, the set of
-# method-signature keys per class that DO override an implemented-interface or
-# EXTENDS-parent method, and emits ` override` exactly on those. build_ir ports
-# that here so IrMethod.is_override is set identically (the AST flag alone misses
-# interface-impl overrides, which are discovered by signature-matching).
+# rejects it on a non-virtual method. indexers._compute_override_sets uses these
+# keys to find the methods per class that DO override an implemented-interface or
+# EXTENDS-parent method, so IrMethod.is_override is set exactly on those (the AST
+# flag alone misses interface-impl overrides, which are discovered by
+# signature-matching).
 def _ev_param_sig(t, subst=None):
+    """Does:    spells one parameter type for an override-matching signature key.
+    When:    _ev_method_sig, for each parameter.
+    Expects: t: the parameter's AST TypeRef. subst: a type-parameter -> argument name map,
+             or None.
+    Returns: the type's name after substitution, with `[]` appended for an array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     nm = t.name
     if subst and nm in subst:
         nm = subst[nm]
@@ -180,16 +260,48 @@ def _ev_param_sig(t, subst=None):
 
 
 def _ev_method_sig(m, subst=None):
-    """Full-signature key for override matching: (name, arity, param-types)."""
+    """Does:    builds the full-signature key for override matching: (name, arity,
+             param-types).
+    When:    indexers._compute_override_sets and _compute_virtual_sets, building the
+             per-class sets; the builder's _is_override and _needs_base_virtual, testing a
+             method against them.
+    Expects: m: an AST method declaration. subst: a type-parameter -> argument name map,
+             or None, applied to each parameter type.
+    Returns: `(name, len(params), (param spelling, ...))`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (m.name, len(m.params), tuple(_ev_param_sig(p.type, subst) for p in m.params))
 
 
 def _conv_fn_name(op) -> str:
-    """Deterministic conversion free-function name `_cv_{kind}__{src}__{tgt}`
-    (emit/emitter.py:8459) — must match the namespace-side emission."""
+    """Does:    builds the deterministic conversion free-function name
+             `_cv_{kind}__{src}__{tgt}`.
+    When:    indexers._build_conv_registry, recording each conversion's function, and the
+             builder's lower_conversion_op, naming a lowered conversion.
+    Expects: op: an AST conversion operator with `kind`, `from_param` and `return_type`.
+    Returns: the name, with `kind` lowercased and every non-alphanumeric character of the
+             source and target tokens replaced by `_`; a token that cannot be formed is
+             spelled `?` and so sanitized to `_`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    It must match the namespace-side emission, the emitter's own _conv_fn_name in
+    cxx_emit/emitter/decl_conversions.py.
+    """
     from compiler.common.conversions import conversion_type_token
 
     def _san(s):
+        """Does:    replaces every non-alphanumeric character of a token with `_`.
+        When:    _conv_fn_name, for the source and target tokens.
+        Expects: s: a type token, or None / "".
+        Returns: the sanitized token; `_` for None or "" (read as `?`).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return "".join(c if c.isalnum() else "_" for c in (s or "?"))
 
     src = (
@@ -209,9 +321,19 @@ def _conv_fn_name(op) -> str:
 
 
 def _module_relative(path: str, program) -> str:
-    """`normalize_spans`'s rule for a path the facts carry outside a `Span`: relative
-    to the common ancestor of the module's source files, so the `.evir` leaks no
-    machine path (#76 Phase 4)."""
+    """Does:    makes a path relative to the common ancestor of the module's source files,
+             the rule `normalize_spans` applies, for a path the facts carry outside a
+             `Span`.
+    When:    _instantiations, for each instantiation's use site.
+    Expects: path: a source path, possibly "" or relative. program: the root Program,
+             whose class and interface declarations name their source files.
+    Returns: the relative path; `path` unchanged when it is empty or already relative.
+    Mutates: nothing.
+    Fails:   returns `path` unchanged when the paths share no common ancestor.
+    Errors:  never.
+
+    So the `.evir` leaks no machine path.
+    """
     import os
 
     if not path or not os.path.isabs(path):
@@ -229,7 +351,20 @@ def _module_relative(path: str, program) -> str:
 
 
 def _instantiations(collected, universe, program=None):
-    """#76 §6.2's reachability collector, promoted into the facts (Phase 2 · 2f).
+    """Does:    turns the analyzer's template-instantiation collection into the facts'
+             catalog of Instantiations (the reachability collector's answer, promoted
+             into the facts).
+    When:    _build_facts.
+    Expects: collected: the collector's result, the exception it raised, or None.
+             universe: the TypeUniverse. program: the root Program, for relative site
+             paths, or None.
+    Returns: a frozenset of Instantiation (template TypeId, resolved args, site or None),
+             empty when the collection holds no items; None when nothing ran the collector
+             or the collector raised (NOT COMPUTED).
+    Mutates: nothing; prints a census line under EV_FACTS_DEBUG.
+    Fails:   an item whose template or type arguments the universe cannot place is
+             skipped, and shows in the census line's resolved count.
+    Errors:  never.
 
     SHADOW, and that is the whole posture. The catalog rides the `.evir` for a
     consumer to read; nothing in this build acts on it, no emitted C++ changes,
@@ -246,17 +381,16 @@ def _instantiations(collected, universe, program=None):
     would read as a confident "there are none".
 
     The AST->ResolvedType bridge is `type_resolution.resolve_typeref`, reused
-    rather than rebuilt (§5: "reuse, do not rebuild"). Constructing ResolvedTypes
-    here by hand would stand a second type-resolution authority beside the one
-    build_ir already uses — the Part-D.3 shape, where a second walk disagreed
-    with the analyzer on 26 of 98 types.
+    rather than rebuilt. Constructing ResolvedTypes here by hand would stand a
+    second type-resolution authority beside the one build_ir already uses — the
+    shape in which a second blittability walk disagrees with the analyzer on 26 of
+    98 types.
 
     `collected` is the analyzer's answer, handed over as data: the collector's
     result, the exception it raised, or None when nothing ran the collector (a
     test that builds IR straight from a snippet). The collector is the
     analyzer's (`analyze/templates/collect.py`); the driver runs it just before
-    lowering, at the point this function used to run it itself (compiler stage
-    restructure, Phase 6 of 11 — evir imports no analyzer code).
+    lowering, because evir imports no analyzer code.
     """
     try:
         from compiler.common.type_resolution import resolve_typeref
@@ -303,22 +437,34 @@ def _instantiations(collected, universe, program=None):
 
 
 def build_contracts(root, facts):
-    """`facts.contracts` — the tier-1 cache of design §3.1, derived from the index.
+    """Does:    fills `facts.contracts`, the sidecar's tier-1 cache: one MethodContract
+             per routed guarantor's method, derived from the module's site index.
+    When:    build_ir (evir/build_ir/driver.py), after verify_site_marks and the
+             site_index build; tests (test_contracts_carry_escapes).
+    Expects: root: the final root IrModule, carrying `site_index`. facts: the
+             AnalysisFacts from _build_facts.
+    Returns: a copy of `facts` with `contracts` set, the dict empty when no key joins;
+             `facts` itself, contracts still None, when the site index or the
+             guarantors are absent.
+    Mutates: nothing; prints a census line under EV_FACTS_DEBUG.
+    Fails:   leaves contracts None (NOT COMPUTED) when an input is absent; a site key
+             with no routed guarantor has no MethodId and gets no contract.
+    Errors:  never.
 
     A CACHE, NEVER AN AUTHORITY, and the ordering here is what keeps that true. It
     is computed from `root.site_index` — the module-level escape index built after
     `verify_site_marks` proves the stamps total — plus the guarantors already
     routed above. Both ship in the same sealed file as the bodies they summarise,
     so a consumer can always recompute and compare. That is precisely what the
-    library open world being CUT (Brian, 2026-09-01) buys: epm ships source, the
+    library open world being CUT buys: epm ships source, the
     bodies are always present, and this slot exists so the common cross-module
     lookup is an O(1) hit instead of a body decode.
 
-    WHY IT RUNS HERE AND NOT IN `_build_facts`. `driver.py` builds facts at :64 and
-    the site index at :129 — facts come first, before lowering. A contract derived
-    at :64 would have to re-walk the tree to find escape sites, standing a SECOND
-    escape-site authority beside `site_marks`. That is the Part-D.3 shape, where a
-    second walk disagreed with the analyzer on 26 of 98 types. So the cache is
+    WHY IT RUNS HERE AND NOT IN `_build_facts`. `driver.py` builds facts before
+    lowering and the site index after verify_site_marks — facts come first. A
+    contract derived with the facts would have to re-walk the tree to find escape
+    sites, standing a SECOND escape-site authority beside `site_marks` — the shape in
+    which a second blittability walk disagrees with the analyzer on 26 of 98 types. So the cache is
     filled after the index exists, from the index.
 
     Absence stays visible: a module whose index is missing yields None (NOT
@@ -343,7 +489,13 @@ def build_contracts(root, facts):
     esc_par: dict = {}
 
     def _member(v):
-        """Normalize how the two producers spell a CONSTRUCTOR.
+        """Does:    normalizes how the two producers spell a CONSTRUCTOR: `"INIT"` becomes "".
+        When:    build_contracts, keying each site-index entry.
+        Expects: v: a SiteEntry's member name, or None.
+        Returns: "" for `"INIT"`; `v` unchanged otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
 
         `SiteEntry.member` says `"INIT"`; `MethodId.name` for a constructor is the
         EMPTY STRING. Both are internally consistent and they do not meet, so 16 of

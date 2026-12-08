@@ -33,19 +33,17 @@
 #   and the offending site. The workaround documented in the error text
 #   is the byte-backed equivalent with 0/1 values.
 #
-#   History: Bug #104 (2026-05-23) extended the scope from `Array` /
-#   `ArrayIterator` / `BidirectionalIterator` to the whole kernel
+#   The scope is not just `Array` / `ArrayIterator` /
+#   `BidirectionalIterator` but the whole kernel
 #   parametric-collection family (LinkedList, Dictionary, Set, Stack,
 #   Queue, Deque, SortedList). The function name is preserved for
 #   pass-registry compatibility.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   ─ Public entry
-#       diagnose_array_bool(program)        — walks classes, fields, methods
-#   ─ Walk helpers
-#       _walk_method_signature(m, …)        — return + param + extra-return types
-#       _walk_method_body(stmts, …)         — recurse into statement list
-#       _walk_stmt(s, …)                    — VarDecl + nested block recursion
+#   ─ Public entries
+#       holds_no_boolean(head)              — the collection-head predicate
+#       diagnose_array_bool(program)        — every declared TypeRef, off the index
+#   ─ Helper
 #       _check_type(t, line, src, context)  — fires E2083; recurses into params
 # ─────────────────────────────────────────────────────────────────────────────
 """Kernel-collection`[boolean]` rejection (E2083).
@@ -81,16 +79,12 @@ from compiler.analyze.templates import uses as template_uses
 from typing import TYPE_CHECKING
 
 from compiler.common import ces
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired walk below:
-# from compiler.common.ast_nodes import (
-#     VarDecl, IfStmt, MatchStmt,
-# )
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 
 
-# HARD-CODED (deliberate — 2026-09-15, Brian). Grep `HARD-CODED` to find every
+# HARD-CODED (deliberate). Grep `HARD-CODED` to find every
 # list the compiler keeps by hand on purpose.
 #
 # This is NOT "the kernel's collections" and must not be derived from
@@ -101,8 +95,8 @@ if TYPE_CHECKING:
 # kernel, not the rule: a collection that does not use that backing belongs
 # OUT of this list, and a non-collection that does belongs IN.
 #
-# Bug #104 (2026-05-23) broadened it from (Array, ArrayIterator,
-# BidirectionalIterator) to every kernel collection composing on that backing.
+# It covers not just (Array, ArrayIterator, BidirectionalIterator) but every
+# kernel collection composing on that backing.
 _BANNED_CLASSES = (
     "Array",
     "ArrayIterator",
@@ -118,31 +112,61 @@ _BANNED_CLASSES = (
 
 
 def holds_no_boolean(head: "str | None") -> bool:
-    """E2083's test: a type of this head cannot hold a `boolean` argument."""
+    """Does:    states E2083's test: a type with this head cannot hold a `boolean` argument.
+    When:    array_proofs, which withholds its proof for a `boolean` type argument under
+             such a head.
+    Expects: head: a type's head name, or None.
+    Returns: True when the head is in _BANNED_CLASSES; False otherwise, None included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return head in _BANNED_CLASSES
 
 
 def diagnose_array_bool(program: "Program", index=None) -> None:
-    """Fire E2083 on every TypeRef of shape `Array[boolean]` or
-    `ArrayIterator[boolean]` in the program (fields, params, return
-    types, locals)."""
+    """Does:    rejects `boolean` as an element, key or value type of a kernel collection in
+             every declared type in the program.
+    When:    the analyzer pipeline's `array_bool` pass (pipeline_definition);
+             tests/test_passes.py.
+    Expects: program: the analyzed Program. index: the pipeline's node index, or None to build
+             one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no declared type holds a `boolean` in a banned collection.
+    Errors:  E2083 at the first offending type, through _check_type; fatal, so the build fails.
+
+    Every declaration-position TypeRef comes off the shared node index, the
+    same slots E2103 and E1131 read. The walk this replaced followed fields, INIT/METHOD
+    signatures and a hand-picked list of statement fields, so a RECOVER arm, a MATCH `NONE` or
+    VALUE MATCH body, a CONVERSIONS operator, CLEANUP, an interface signature or a
+    multi-assign slot was never seen, and every report named the module's first file.
+    """
     src = getattr(program, "source_file", "")
-    # Every declaration-position TypeRef, off the shared node index (Phase 7
-    # step 7) — the same slots E2103 and E1131 read. The walk this replaces
-    # followed fields, INIT/METHOD signatures and a hand-picked list of statement
-    # fields, so a RECOVER arm, MATCH `NONE` / VALUE MATCH body, CONVERSIONS
-    # operator, CLEANUP, interface signature or multi-assign slot was never seen,
-    # and every report named the module's first file.
+    # Every declaration-position TypeRef, off the shared node index — the same
+    # slots E2103 and E1131 read. The walk this replaces followed fields,
+    # INIT/METHOD signatures and a hand-picked list of statement fields, so a
+    # RECOVER arm, MATCH `NONE` / VALUE MATCH body, CONVERSIONS operator,
+    # CLEANUP, interface signature or multi-assign slot was never seen, and every
+    # report named the module's first file.
     for entry, t, line in declared_type_slots(index_for(program, index, src)):
         _check_type(t, line, entry.source_file or src, "declared type")
 
 
 def _check_type(t, line: int, src: str, context: str) -> None:
-    """Fire E2083 if `t` is `<kernel-collection>[…boolean…]` for any
-    slot of any kernel parametric collection (Array, ArrayIterator,
-    BidirectionalIterator, LinkedList, Dictionary, Set, Stack, Queue,
-    Deque, SortedList). Recurses into params for nested cases like
-    `Box[Array[boolean]]` and `Array[Dictionary[String, boolean]]`."""
+    """Does:    reports E2083 when a type is a banned kernel collection with `boolean` in any
+             type-argument slot, searching nested arguments too (`Box[Array[boolean]]`).
+    When:    diagnose_array_bool, for each declared type; tests/test_templates_m2_sites.py.
+    Expects: t: a TypeRef, or None. line: its line. src: its source file. context: the site's
+             label for the stderr line.
+    Returns: nothing.
+    Mutates: stderr: prints the offending shape before reporting.
+    Fails:   does nothing for None or a type with no banned `boolean` argument.
+    Errors:  E2083, fatal, so the build fails; with no CES engine, a ValueError naming E2083.
+
+    The banned heads are _BANNED_CLASSES: Array, ArrayIterator, BidirectionalIterator,
+    LinkedList, Dictionary (both K and V), Set, Stack, Queue, Deque, SortedList.
+    """
     if t is None:
         return
     name = template_uses.head(t)  # M2
@@ -169,66 +193,3 @@ def _check_type(t, line: int, src: str, context: str) -> None:
     # Recurse into params for nested cases (Box[Array[boolean]] etc.).
     for p in params:
         _check_type(p, line, src, context)
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the hand-rolled walk E2083 used before the node index (Phase 7
-# step 7). Replaced by `control_flow_scope.declared_type_slots`; remove after a clean full-suite run.
-# src = getattr(program, "source_file", "")
-# for c in program.classes:
-#     for f in (getattr(c, "fields", []) or []):
-#         _check_type(f.type, getattr(f, "line", 0), src,
-#                      f"field '.{f.name}' in class {c.name}")
-#     all_inits = []
-#     if c.init is not None:
-#         all_inits.append(c.init)
-#     all_inits.extend(getattr(c, "extra_inits", []) or [])
-#     for init in all_inits:
-#         _walk_method_signature(init, c.name, "INIT", src)
-#         _walk_method_body(init.body or [], c.name, src)
-#     for m in c.methods:
-#         _walk_method_signature(m, c.name, m.name, src)
-#         _walk_method_body(m.body or [], c.name, src)
-#
-# def _walk_method_signature(m, class_name: str, method_label: str,
-#                               src: str) -> None:
-#     """Check return type and every param's type for Array[boolean]."""
-#     for p in (getattr(m, "params", []) or []):
-#         _check_type(p.type, getattr(p, "line", 0) or getattr(m, "line", 0),
-#                      src, f"param '{p.name}' of {class_name}.{method_label}")
-#     rt = getattr(m, "return_type", None)
-#     if rt is not None:
-#         _check_type(rt, getattr(m, "line", 0), src,
-#                      f"return type of {class_name}.{method_label}")
-#     for er in (getattr(m, "extra_returns", []) or []):
-#         _check_type(er.type, getattr(m, "line", 0), src,
-#                      f"return slot '{er.name}' of {class_name}.{method_label}")
-#
-# def _walk_method_body(stmts, class_name: str, src: str) -> None:
-#     """Recurse into a statement list, dispatching each to `_walk_stmt`."""
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         _walk_stmt(s, class_name, src)
-#
-# def _walk_stmt(s, class_name: str, src: str) -> None:
-#     """Check the type of a VarDecl and recurse into any nested blocks."""
-#     if isinstance(s, VarDecl):
-#         _check_type(s.type, getattr(s, "line", 0), src,
-#                      f"local '{s.name}' in class {class_name}")
-#     for attr in ("body", "then_body", "else_body", "stmts", "block",
-#                  "try_body", "finally_body"):
-#         v = getattr(s, attr, None)
-#         if isinstance(v, list):
-#             _walk_method_body(v, class_name, src)
-#     if isinstance(s, IfStmt):
-#         if s.if_clause is not None:
-#             _walk_method_body(s.if_clause.body or [], class_name, src)
-#         for ec in (s.elif_clauses or []):
-#             _walk_method_body(ec.body or [], class_name, src)
-#         if s.else_body:
-#             _walk_method_body(s.else_body, class_name, src)
-#     if isinstance(s, MatchStmt):
-#         for arm in (getattr(s, "when_clauses", None) or []):
-#             body = getattr(arm, "body", None)
-#             if isinstance(body, list):
-#                 _walk_method_body(body, class_name, src)

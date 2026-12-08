@@ -6,31 +6,31 @@
 # SPDX-License-Identifier: MIT
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   The strongest control-flow substrate for the Ownership-Flow Analyzer
-#   (whole-program-memory-safety-design.md, D3 / OFA Layer 1). A basic-block
-#   CFG with TYPED edges built directly from the typed, validated `Ir*` node set
-#   — every non-local edge (early RETURN, BREAK/CONTINUE, PANIC/unwind, task
-#   spawn/join, FINALLY) made explicit, so a soundness proof that lives or dies
-#   on handling *every* path has one to walk. Layers 2 (ownership_flow) and 3
-#   (strong_dag) run their monotone dataflow fixpoints over this graph.
+#   The strongest control-flow substrate for the Ownership-Flow Analyzer (OFA
+#   Layer 1). A basic-block CFG with TYPED edges built directly from the typed,
+#   validated `Ir*` node set — every non-local edge (early RETURN, BREAK/CONTINUE,
+#   PANIC/unwind, task spawn/join, FINALLY) made explicit, so a soundness proof
+#   that lives or dies on handling *every* path has one to walk. The Layer-2 flow
+#   passes (ownership_flow, loan_flow, escape_flow, recovery_flow, …) run their
+#   monotone dataflow fixpoints over this graph.
 #
 #   PORTED, NOT REUSED, from `analyze/cfg.py`. That AST-keyed builder proved the
 #   shape (typed edges, spawn/join, dual-predecessor FINALLY) but is keyed on
-#   surface AST statements and lives in the analyze phase. Per D3 the CFG must be
-#   IR-keyed; and — per the 2026-07-07 design amendment — this component lives in
-#   `verify/` (the walk phase), NOT `evir/`: it is a walk-side artifact, rebuilt
-#   from the carried statement tree (sidecar §C.7). It reads `evir`'s `Ir*` nodes
-#   one-way (verify → evir), the same shape cxx_emit already uses; `evir` imports
-#   nothing back, so there is no cycle. The container structs below are a
-#   self-contained copy of cfg.py's, not an import of them.
+#   surface AST statements and lives in the analyze phase. The CFG must be
+#   IR-keyed, and this component lives in `verify/` (the walk phase), NOT `evir/`:
+#   it is a walk-side artifact, rebuilt from the carried statement tree. It reads
+#   `evir`'s `Ir*` nodes one-way (verify → evir), the same shape cxx_emit already
+#   uses; `evir` imports nothing back, so there is no cycle. The container structs
+#   below are a self-contained copy of cfg.py's, not an import of them.
 #
 #   Timing. `Ir*` nodes exist only after build_ir (the terminal construction
 #   pass). So this runs POST-build_ir, over a constructed IrModule — never in the
 #   analyzer pipeline (where no IR exists yet). `build_module_ir_cfgs` is the entry
-#   point the OFA (ownership_flow / strong_dag) consumes; nothing runs it on the
-#   production emit path today, so it cannot perturb emitted output.
+#   point: verify/driver.run_verify builds the per-method CFG cache with it once per
+#   module build and threads it into every flow pass. It is pure structure and
+#   never alters emitted output.
 # ─────────────────────────────────────────────────────────────────────────────
-"""IR-keyed control-flow graph — OFA Layer 1 (memory-safety design D3)."""
+"""IR-keyed control-flow graph — OFA Layer 1."""
 
 from __future__ import annotations
 
@@ -198,7 +198,7 @@ class IrCfg:
 
 # ── throw analysis (call-site unwind) ────────────────────────────────────────
 
-# CHECKED ARITHMETIC RAISES WITHOUT A CALL (gh #411). Integer `/` `%` and the
+# CHECKED ARITHMETIC RAISES WITHOUT A CALL. Integer `/` `%` and the
 # shifts lower to `_ev_checkdiv`/`_ev_checkmod`/`_ev_shl`/`_ev_shr`, `+ - *` to
 # `_ev_checkadd`/`sub`/`mul` unless the analyzer proved them (`overflow_proven`),
 # and `~/` to `_ev_floordiv` on every operand type: each throws MathError. Before
@@ -234,7 +234,7 @@ def _binary_may_raise(e: "ir.IrBinary") -> bool:
     Expects: e: an IrBinary.
     Returns: True for `~/` on any operands; for `/`, `%` and the shifts, when either operand is
              an integer; for `+ - *`, when either is an integer and the analyzer did not prove
-             it free of overflow. False otherwise (gh #411).
+             it free of overflow. False otherwise.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -282,7 +282,7 @@ def _stmt_may_throw(stmt) -> bool:
     Expects: stmt: a leaf Ir* statement.
     Returns: True when it contains a call or a CREATE (bounds, ASSERT!, an explicit PANIC, a
              throwing callee, or an INIT that panics mid-construction), or checked integer
-             arithmetic (MathError, gh #411); False otherwise.
+             arithmetic (MathError); False otherwise.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -527,7 +527,7 @@ class _IrCfgBuilder:
                 stmt.body, cur, getattr(stmt, "label", None), cond=getattr(stmt, "cond", None)
             )
 
-        if isinstance(stmt, (ir.IrPipeWhile, ir.IrNdForEach)):
+        if isinstance(stmt, ir.IrPipeWhile):
             # Desugared forms carry no user label — nothing can name them.
             return self._pretest_loop(stmt.body, cur, cond=getattr(stmt, "call", None))
 
@@ -587,7 +587,7 @@ class _IrCfgBuilder:
             return after
 
         # ── nested scopes (UNSAFE / BLOCK) — inline-walk the body ────────────
-        # A LABELLED block is different: `BREAK <name>` targets it (#69), so it
+        # A LABELLED block is different: `BREAK <name>` targets it, so it
         # needs a real join block to edge into. Push a BREAK-ONLY frame —
         # `continue_bid` is None because a block has no next iteration, which is
         # also what keeps an UNLABELLED break from ever selecting it.
@@ -609,7 +609,7 @@ class _IrCfgBuilder:
         # An ASSERT may abort on failure, but on the normal path it falls
         # through — so it is straight-line for control flow, like cfg.py.
         self._emit(stmt, cur)
-        # Call-site unwind (D3, "the strongest CFG"): a statement whose call/CREATE
+        # Call-site unwind ("the strongest CFG"): a statement whose call/CREATE
         # may PANIC gets an exceptional edge to `_unwind_target()` — the innermost
         # handler if inside a TRY/CONCURRENT, else the method exit (the throw
         # unwinds out of the function, running local destructors) — so the
@@ -637,11 +637,11 @@ class _IrCfgBuilder:
         Fails:   returns None when no enclosing frame matches, so no edge is emitted.
         Errors:  never.
 
-        Until 2026-08-24 both jumps took `self._loop_stack[-1]` unconditionally —
-        the INNERMOST loop — so `BREAK <name>` edged to the wrong block and the
-        CFG asserted control reaches code it never reaches. Every downstream walk
-        (loan_flow, ownership_flow) inherited that on every labelled jump in the
-        corpus. Constitution I.J(e): a labelled jump leaves the NAMED block.
+        Taking `self._loop_stack[-1]` unconditionally — the INNERMOST loop — would
+        edge `BREAK <name>` to the wrong block, and the CFG would assert control
+        reaches code it never reaches; every downstream walk (loan_flow,
+        ownership_flow) would inherit that on every labelled jump. Constitution
+        I.J(e): a labelled jump leaves the NAMED block.
 
         Unlabelled jumps target the innermost LOOP, which is why a labelled BLOCK
         frame carries `continue_bid = None` — a block has no next iteration, so it
@@ -669,10 +669,9 @@ class _IrCfgBuilder:
         Fails:   does nothing when expr is None.
         Errors:  never.
 
-        Until 2026-09-26 no condition reached the CFG at all — only the arms did —
-        so every consumer that asks "is `x` used here?" (lifetime.uses_of,
-        loan_flow, the shared-ref walk) was blind to `IF h->ready()` and to a
-        `CREATE` inside `IF pool->submit(CREATE Job(out))`. Recorded as an
+        Without it only the arms reach the CFG, so every consumer that asks "is `x`
+        used here?" (lifetime.uses_of, loan_flow, the shared-ref walk) is blind to
+        `IF h->ready()` and to a `CREATE` inside `IF pool->submit(CREATE Job(out))`. Recorded as an
         `IrExprStmt`: it has no effect but its reads.
         """
         if expr is not None:
@@ -837,10 +836,9 @@ def build_module_ir_cfgs(module: "IrModule") -> dict:
     walk never sees is a body whose escapes and moves are never checked, which is
     the opposite of what this map is for.
 
-    EVERY HOST, not just classes. It walked `module.classes` alone, skipping 17
-    namespaces and 10 conversions in the kernel. Conversions were excluded by
-    REPRESENTATION rather than by decision — `IrConversions` carried a bare
-    `name: str` and could not be keyed at all until Phase 2 · 2e gave it an `id`.
+    EVERY HOST, not just classes: walking `module.classes` alone would skip 17
+    namespaces and 10 conversions in the kernel. `IrConversions` carries an `id`, so
+    conversions are keyed like any other host.
 
     INIT and CLEANUP get synthetic names. Neither is a `methods` entry, and a
     CLEANUP body is a bare statement tuple — the same shape that made the site
@@ -940,7 +938,7 @@ def member_keys(module):
             main.body,
             main,
         )
-    # A raw thread's C entry (§12.3) is a frame too: it owns nothing but runs the
+    # A raw thread's C entry is a frame too: it owns nothing but runs the
     # thread's root inside IrMain's handlers.
     thread_entry = getattr(module, "thread_entry", None)
     if thread_entry is not None:
@@ -962,7 +960,7 @@ def member_keys(module):
 
 def owned_params_by_key(module) -> dict:
     """Does:    lists, for each body, the parameters that OWN their argument (plain
-             non-blittable; param-modes Phase 2).
+             non-blittable).
     When:    escape_flow and ref_lifecycle.walk.
     Expects: module: an IrModule.
     Returns: `{key: frozenset(names)}`, keyed as member_keys keys it; a parameter counts when

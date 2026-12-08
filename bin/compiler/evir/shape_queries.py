@@ -5,9 +5,9 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# These six queries answer "what REPRESENTATION SHAPE does this IR node have?" —
-# the questions build_ir's normalization passes, the verify walk, and the emitter
-# all had to ask, and each had answered with its own copy. Five copies of five
+# These queries answer "what REPRESENTATION SHAPE does this IR node have?" — the
+# questions build_ir's normalization passes, the verify walk, and the emitter all
+# had to ask, and each had answered with its own copy. Five copies of five
 # predicates drifted apart exactly where a shape bug hides (`index_methods` had
 # already diverged: build_ir indexed interfaces + deps, verify did not), so they
 # live here once and are imported, never replicated.
@@ -19,8 +19,20 @@
 # HOME: `evir/` because all three consumers may import it — `cxx_emit → evir` and
 # `verify → evir` are established edges, `build_ir → evir` is intra-package, and
 # the forbidden `evir ↛ cxx_emit` / `build_ir ↛ verify` edges are sidestepped
-# entirely. Imports only `evir.nodes` + `evir.resolved_type` (both leaves);
-# `TypeUniverse` / `IrModule` are TYPE_CHECKING-only, so no cycle in any direction.
+# entirely. Imports only `evir.nodes` and leaves of `common/` (arg_op_effects,
+# instance_names, primitives, resolved_type); `TypeUniverse` is TYPE_CHECKING-only,
+# so no cycle in any direction.
+#
+# ── Table of contents ────────────────────────────────────────────────────────
+#   subscripts      — is_array_subscript, is_value_subscript, is_mirror_ref_index
+#   instance names  — record_instance_templates, record_instance_args,
+#                     template_args_of, template_name_of
+#   type shapes     — is_class_shaped, is_array_backing, has_class_operand,
+#                     is_owning_handle, lowers_to_template
+#   overloads       — index_methods, chosen_init, resolve_init_params,
+#                     resolve_params
+#   moves / borrows — moved_source_name, returned_names, arg_moved_names,
+#                     arg_borrowed
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -42,29 +54,10 @@ _CLASS_KINDS = (TypeKind.CLASS, TypeKind.VALUE_CLASS, TypeKind.INTERFACE)
 # The kinds that lower to an OWNING HANDLE (`_ev_unique<T>` / `_ev_shared<T>`),
 # and so have a scope-exit teardown. Deliberately NOT `_CLASS_KINDS`: a
 # VALUE_CLASS is stored inline and owns no handle, so a drop for one would be a
-# second owner. `cxx_emit/type_lowering.py:196-197` routes exactly this pair
+# second owner. `cxx_emit/type_lowering.lower_storage` routes exactly this pair
 # through `_owning_handle` — INTERFACE is not a separate case, it IS a heap class.
 _HEAP_CLASS_KINDS = (TypeKind.CLASS, TypeKind.INTERFACE)
 
-# An ARRAY owns a heap block too, and owes the same scope-exit teardown.
-#
-# It did not, until 2026-08-26, and the reason it did not is the reason it had to
-# change. Under C++ a `T[]` local is a `_ValueArray` VALUE whose destructor frees
-# the buffer, so no marker was needed and none was missed. Under LLVM there are no
-# destructors: the backend owes an `ev_arr_free` at every scope exit, and with no
-# `IrDrop` there is no site to attach it to — the frame simply leaks.
-#
-# The earlier reasoning against this ("the EvArray value owns its buffer and tears
-# it down itself, so a marker here would be a SECOND owner") was about C++, where
-# the marker is stripped before emit and can never reach a destructor. Moot rather
-# than wrong, and it stopped being either the moment a second backend existed.
-#
-# Exactly the argument that pulled INTERFACE in, one kind further along: the
-# question is "does this lower to something owning a heap block", and a 32-byte
-# descriptor with a `data` pointer does.
-#
-# SSO_ARRAY is deliberately absent — the kind is dead (SSO left the language
-# 2026-08-22) and admitting it would imply a shape that can no longer be built.
 # Every built-in array storage shape — the receivers whose methods are the
 # hand-written substrate surface of I.J.i(e).
 _BUILTIN_ARRAY_KINDS = tuple(
@@ -79,6 +72,23 @@ _BUILTIN_ARRAY_KINDS = tuple(
     if k is not None
 )
 
+# An ARRAY owns a heap block too, and owes the same scope-exit teardown.
+#
+# Under C++ a `T[]` local is a `_ValueArray` VALUE whose destructor frees the
+# buffer, so no marker is needed there. Under LLVM there are no
+# destructors: the backend owes an `ev_arr_free` at every scope exit, and with no
+# `IrDrop` there is no site to attach it to — the frame simply leaks.
+#
+# The objection that "the EvArray value owns its buffer and tears it down itself,
+# so a marker here would be a SECOND owner" holds only for C++, where the marker is
+# stripped before emit and can never reach a destructor.
+#
+# Exactly the argument that pulled INTERFACE in, one kind further along: the
+# question is "does this lower to something owning a heap block", and a 32-byte
+# descriptor with a `data` pointer does.
+#
+# SSO_ARRAY is deliberately absent — the kind is dead (SSO is not in the
+# language) and admitting it would imply a shape that can no longer be built.
 _OWNING_ARRAY_KINDS = (
     TypeKind.ARRAY,
     TypeKind.FIXED_ARRAY,
@@ -131,7 +141,7 @@ def is_array_subscript(e) -> bool:
 
 
 def is_value_subscript(e) -> bool:
-    """Does:    tests whether `e` is an Array-wrapper subscript in VALUE position (gh #487).
+    """Does:    tests whether `e` is an Array-wrapper subscript in VALUE position.
     When:    cxx_emit/emitter/expr_index_create, choosing the subscript's lowering.
     Expects: e: any IR expression.
     Returns: True when is_array_subscript holds and the node is not marked `pipe`; False
@@ -149,10 +159,10 @@ def is_value_subscript(e) -> bool:
 
 
 # A template instance's NAME is not its template's: build_ir sees the symbol
-# (`ENVZN:Array[epm:JsonValue]`), the emitter the §9.1 identifier
+# (`ENVZN:Array[epm:JsonValue]`), the emitter the identifier
 # (`_EV_IM5ENVZN5Array…`). Class-shape tests asked of the kernel hierarchy by name
 # resolve an instance to its template here first. Filled where instances become
-# known — build_ir (from `template_id`) and the emitter's rename (#76 Phase 6).
+# known — build_ir (from `template_id`) and the emitter's rename.
 _INSTANCE_TEMPLATES: dict[str, str] = {}
 
 
@@ -160,7 +170,7 @@ def record_instance_templates(mapping: dict) -> None:
     """Does:    records which template each template instance instantiates, for the class-shape
              tests asked by name.
     When:    build_ir/driver (from `template_id`) and cxx_emit/instances (the emitter's rename),
-             as instances become known (#76 Phase 6).
+             as instances become known.
     Expects: mapping: `{instance name: bare template name}`.
     Returns: nothing.
     Mutates: _INSTANCE_TEMPLATES, the process-wide table: each entry added or replaced.
@@ -172,13 +182,13 @@ def record_instance_templates(mapping: dict) -> None:
 
 # …and its template ARGUMENTS (the declaration's `template_args`, AST TypeRefs):
 # an instance's ResolvedType carries no `args` — they are in its name — so a
-# shape asked "Array of WHAT" reads them here (codec synthesis, #76 Phase 6).
+# shape asked "Array of WHAT" reads them here (codec synthesis).
 _INSTANCE_ARGS: dict[str, tuple] = {}
 
 
 def record_instance_args(mapping: dict) -> None:
     """Does:    records the template arguments each template instance was built with.
-    When:    build_ir/driver, as instances become known (codec synthesis, #76 Phase 6).
+    When:    build_ir/driver, as instances become known (codec synthesis).
     Expects: mapping: `{instance name: template_args}`, the declaration's AST TypeRefs.
     Returns: nothing.
     Mutates: _INSTANCE_ARGS, the process-wide table: each entry added or replaced.
@@ -188,9 +198,10 @@ def record_instance_args(mapping: dict) -> None:
     _INSTANCE_ARGS.update(mapping)
 
 
+# POSSIBLE DEAD-CANDIDATE — no live caller: its one caller, build_ir/codec_synthesis, is retired.
 def template_args_of(name: str) -> tuple:
     """Does:    gives the template arguments an instance was instantiated with.
-    When:    build_ir/codec_synthesis, asking "Array of WHAT" of an instance whose ResolvedType
+    When:    no live caller; it answers "Array of WHAT" of an instance whose ResolvedType
              carries no `args`.
     Expects: name: a type name.
     Returns: the recorded template arguments; () when `name` is no recorded instance.
@@ -203,8 +214,8 @@ def template_args_of(name: str) -> tuple:
 
 def template_name_of(name: str) -> str:
     """Does:    gives the template an instance name instantiates.
-    When:    _is_array_wrapper_class and is_mirror_ref_index; build_ir/codec_synthesis; the
-             emitter's instances, expr_index_create and expr_operator.
+    When:    _is_array_wrapper_class and is_mirror_ref_index; the emitter's instances,
+             expr_index_create and expr_operator.
     Expects: name: a type name.
     Returns: the recorded bare template name; `name` itself when it is no recorded instance.
     Mutates: nothing.
@@ -215,7 +226,7 @@ def template_name_of(name: str) -> str:
 
 
 def _is_array_wrapper_class(name: str) -> bool:
-    """Does:    tests whether a class is `Array` OR anything that EXTENDS it (2026-09-16), an
+    """Does:    tests whether a class is `Array` OR anything that EXTENDS it, an
              instance read as its template.
     When:    is_array_subscript; cxx_emit/emitter/expr_index_create.
     Expects: name: a class name, or an instance name.
@@ -245,7 +256,7 @@ def _is_array_wrapper_class(name: str) -> bool:
 
 
 def is_mirror_ref_index(e, u: "TypeUniverse") -> bool:
-    """Does:    tests whether `e` is a USER mirror-accessor subscript (Bug #299/#300) — `vec[i]`
+    """Does:    tests whether `e` is a USER mirror-accessor subscript — `vec[i]`
              where the class's `operator [](i) RETURNS MUTABLE REFERENCE T` lowers to a raw `T*`,
              which a VALUE use (comparison, formatting, …) must dereference.
     When:    build_ir's normalize_reference_sources and normalize_value_derefs;
@@ -262,15 +273,15 @@ def is_mirror_ref_index(e, u: "TypeUniverse") -> bool:
     Keyed off the CLASS's `op_index_ref` flag, not the subscript's resolved type:
     a generic instantiation (`Vec[int64]`) strips the REFERENCE wrapper off the
     IrIndex type (it comes through as the bare element PRIMITIVE), so the type
-    alone can't tell a mirror accessor from a plain value subscript (Bug #300).
+    alone can't tell a mirror accessor from a plain value subscript.
     Kernel `Array[i]` is EXCLUDED — its bounds-checked `subscript()` is a pipe-XOR
     `(REFERENCE T | STATUS)` whose extraction/deref happens at the pipe site.
     """
     if not isinstance(e, ir.IrIndex):
         return False
     ot = _peel_reference(e)
-    # An `Array` INSTANCE is the kernel Array too (#76: `cl[0]` on `Array[binary]`
-    # was taken for a mirror accessor and dereferenced as a pointer).
+    # An `Array` INSTANCE is the kernel Array too (else `cl[0]` on `Array[binary]`
+    # is taken for a mirror accessor and dereferenced as a pointer).
     if ot is None or ot.decl is None or template_name_of(ot.decl.name) == "Array":
         return False
     ci = u.class_of(ot.decl.name)
@@ -302,7 +313,7 @@ def is_class_shaped(rt) -> bool:
 
 def is_array_backing(rt) -> bool:
     """Does:    tests for an instance of `NativeArray[T]` / `NativeNdArray[T]`: a by-value move-only
-             value class, returned and passed BY VALUE like the primitive it backs (§19).
+             value class, returned and passed BY VALUE like the primitive it backs.
     When:    is_class_shaped; cxx_emit/emitter/call_core.
     Expects: rt: a ResolvedType, or None.
     Returns: True for a VALUE_CLASS whose symbol (`ENVZN:NativeArray[...]`), or else its
@@ -374,7 +385,7 @@ def index_methods(modules) -> dict:
             ext = getattr(c, "extends", None)
             _note_parents(idx, nm, (ext,) if ext is not None else ())
             _note_parents(idx, nm, getattr(c, "implements", ()) or ())
-        # Interface methods too (mirrors the emitter's shell.py index, Bug #205): a
+        # Interface methods too (mirrors the emitter's shell.py index): a
         # call on an interface-typed receiver resolves the abstract method's params.
         for i in getattr(mod, "interfaces", ()) or ():
             for m in i.methods:
@@ -383,7 +394,7 @@ def index_methods(modules) -> dict:
         for ns in getattr(mod, "namespaces", ()) or ():
             for m in ns.methods:
                 idx.setdefault((ns.id.name, m.name), []).append(m)
-        # CONVERSIONS-host HELPERS too (2026-08-24). A `CONVERSIONS` block may
+        # CONVERSIONS-host HELPERS too. A `CONVERSIONS` block may
         # declare private helpers beside its operators, and this index is what
         # `normalize_arg_ops` resolves a callee against — an unresolved callee
         # gets NO stamped `arg_ops`, so the emitter re-derives the ownership op
@@ -519,7 +530,7 @@ def _same_type(a, b) -> bool:
     first-same-arity fallback, which is what the emitter does anyway; a false
     POSITIVE would pick the wrong INIT.
 
-    The 1-D array spellings are one parameter family (2026-09-23): a
+    The 1-D array spellings are one parameter family: a
     `REFERENCE char32[]` INIT takes a `char32[128+]` field as readily as a
     `char32[]` one, because the analyzer admits all three storage shapes into a
     runtime-length slot.
@@ -527,7 +538,7 @@ def _same_type(a, b) -> bool:
     a, b = _unref(a), _unref(b)
     if a is None or b is None:
         return False
-    # THE 1-D ARRAY SPELLINGS ARE ONE PARAMETER FAMILY (2026-09-23). A
+    # THE 1-D ARRAY SPELLINGS ARE ONE PARAMETER FAMILY. A
     # `REFERENCE char32[]` INIT takes a `char32[128+]` field as readily as a
     # `char32[]` one — the analyzer admits all three storage shapes into a
     # runtime-length slot. Comparing KINDS rejected that match, and
@@ -628,7 +639,7 @@ def _base(name: str) -> str:
     Fails:   never.
     Errors:  never.
 
-    An INSTANCE's edge is kept whole (#76): `ENVZN:Equatable[ENVZN:Dictionary[…]]`
+    An INSTANCE's edge is kept whole: `ENVZN:Equatable[ENVZN:Dictionary[…]]`
     IS the declared name — the instance's own key in the index. Cutting it to
     `ENVZN:Equatable` named nothing, so every method an instance inherits through
     its own EXTENDS/IMPLEMENTS was unresolvable (`Dictionary.equals` from
@@ -722,10 +733,9 @@ def resolve_params(callee, idx):
 # `drop_insertion` must ask before emitting a teardown, because dropping a local
 # whose ownership has already left is a use-after-free, not a leak.
 #
-# `moved_source_name` was `verify/ownership_flow._moved_source_name` until
-# 2026-08-24. It moved here rather than being copied because `evir/build_ir` may
-# not import `verify/` — and a second copy of an ownership predicate is precisely
-# the drift this module exists to prevent (see the header).
+# `moved_source_name` lives here, not in `verify/ownership_flow`, because
+# `evir/build_ir` may not import `verify/` — and a second copy of an ownership predicate
+# is precisely the drift this module exists to prevent (see the header).
 
 
 def is_owning_handle(rt) -> bool:
@@ -764,7 +774,7 @@ def moved_source_name(stmt) -> str | None:
     """Does:    names the local a `:=` MOVE consumes.
     When:    build_ir/drop_insertion, before it drops a local; verify/drop_audit.
     Expects: stmt: any IR statement.
-    Returns: the source local's name when `stmt` has `is_move` set (D1) and is an IrLet, IrAssign
+    Returns: the source local's name when `stmt` has `is_move` set and is an IrLet, IrAssign
              or IrIndexAssign whose value is a bare IrVarRef; None otherwise.
     Mutates: nothing.
     Fails:   answers None for anything else; move_analysis only flags moves of bare locals, so
@@ -845,9 +855,9 @@ def arg_moved_names(node, idx) -> tuple[set[str], set[str]]:
     if not locals_:
         return moved, unknown
     # A LAMBDA INVOKE (`pred(cell)`) BORROWS every argument: a lambda
-    # expression's own parameters bind as REFERENCE by rule (param-modes-design
-    # §4.5), so it can never take ownership. The callee is unresolvable by
-    # construction, and reading that as "possibly moved" suppressed the drop of
+    # expression's own parameters bind as REFERENCE by rule, so it can never take
+    # ownership. The callee is unresolvable by construction, and reading that as
+    # "possibly moved" would suppress the drop of
     # every local handed to a lambda — a leak under LLVM, and an owner with no
     # end for the reference walk to compare against.
     if getattr(node, "is_lambda_call", False):
@@ -903,14 +913,10 @@ def arg_moved_names(node, idx) -> tuple[set[str], set[str]]:
                 # False -> borrowed, so the drop survives
             return moved, unknown
     if params is None:
-        # An unresolvable CALL callee stays conservative. An agreement fallback was
-        # tried here on 2026-08-26 — take a verdict when every arity-matching
-        # overload agrees about `owns` — and WITHDRAWN: it changed nothing over
-        # the kernel and 311 smokes, byte for byte. The motivating example was a
-        # misdiagnosis on my part (`FloatFormat.appendDigits`'s `tmp` looked like a
-        # leak; `DynamicString.ev:664` is `append(DynamicString d)`, so it is
-        # a real move). `_move_votes` stays because the CREATE path above needs it,
-        # where it IS load-bearing.
+        # An unresolvable CALL callee stays conservative. An agreement fallback —
+        # take a verdict when every arity-matching overload agrees about `owns` —
+        # changes nothing over the kernel and the smokes, byte for byte, so there is
+        # none. `_move_votes` serves the CREATE path above, where it IS load-bearing.
         unknown.update(n for _, n in locals_)
         return moved, unknown
     for i, name in locals_:

@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/common/dispatch_names.py — a lens DISPATCHER's name (LENS_LOWERING_DESIGN §2.7, §6.2).
+# compiler/common/dispatch_names.py — a lens DISPATCHER's name.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -11,8 +11,7 @@
 # method's symbol (X19 withdrawn: names come from the Envzn mangling), so every
 # module computes the same name alone. It lives in `common/` because every backend
 # names it alike: an LLVM object calls the dispatcher a C++ executable defines, and
-# the two link only if they agree. Moved verbatim from `cxx_emit/emitter/dispatch.py`
-# (2026-11-12, LLVM_EMIT_WORKLIST B11), which re-exports it.
+# the two link only if they agree. `cxx_emit/emitter/dispatch.py` re-exports it.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -47,7 +46,7 @@ _IDENT_AT = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*::)?(_EV_I[A-Za-z0-9_]*)")
 
 
 def unrename(text: str) -> str:
-    """Does:    decodes every §9.1 instance identifier embedded in `text` back to its §9 symbol,
+    """Does:    decodes every instance identifier embedded in `text` back to its type symbol,
              dropping the `Home::` a renamed unit may qualify it with.
     When:    owner_symbol and method_sym below; cxx_emit/emitter/dispatch.slot_key and
              cxx_emit/emitter/decl_init.init_helper_name.
@@ -83,7 +82,7 @@ def unrename(text: str) -> str:
 
 
 def owner_symbol(node) -> str:
-    """Does:    finds the §9 type symbol of a class or interface (`ENVZN:Array[ENVZN:String]`),
+    """Does:    finds the type symbol of a class or interface (`ENVZN:Array[ENVZN:String]`),
              decoded from the renamed view's identifier when it carries one.
     When:    cxx_emit/emitter: dispatch.emit_dispatch_definitions, call_free (_slot_callee,
              _call_by_name, _iface_call_on), decl_method.emit_method, and decl_init
@@ -142,11 +141,11 @@ def dispatcher_name(osym: str, member: str, msym: str, form: "str | None" = None
     When:    cxx_emit/emitter: dispatch.emit_dispatch_definitions, decl_method.emit_method,
              decl_interface_enum.emit_interface and call_free (_slot_callee, _call_by_name,
              _iface_call_on); translate/adapters/ir_view.dispatcher_tables.
-    Expects: osym: the owner's §9 type symbol, module-qualified. member: the method's name.
+    Expects: osym: the owner's type symbol, module-qualified. member: the method's name.
              msym: the method's symbol (method_sym). form: a mirror form, `c` or `m`, or
              None.
-    Returns: the owner's §9.1 encoding, the member, `_<form>` when a form is given, and 16
-             hex digits of FNV-1a 64 over `msym#form`, which separates overloads.
+    Returns: the owner's length-prefixed encoding, the member, `_<form>` when a form is given,
+             and 16 hex digits of FNV-1a 64 over `msym#form`, which separates overloads.
     Mutates: nothing.
     Fails:   never.
     Errors:  none of its own; instance_identifier's ValueError propagates for an owner that

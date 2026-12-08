@@ -1,5 +1,5 @@
 /*
- OwnedListNode.ev — internal node type for OwnedList[T].
+ OwnedListNode.ev — the OwnedListNode[T] class, one node of an OwnedList[T].
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,53 +9,35 @@
 MODULE ENVZN
 
 
-/// Internal node type for OwnedList[T].
+/// One node of an OwnedList[T]: an element and an owning link to the next
+/// node. Only OwnedList and its iterator use it.
 ///
-/// The storage cell of OwnedList's singly-linked, owning-forward chain.
-/// INTERNAL — only OwnedList[T] and OwnedListIterator[T] name it.
-///
-/// Mirrors LinkedListNode, with two differences:
-///   - Bound is `T IS Shareable` (not `Cloneable, PRIMITIVE`), so the
-///     chain can hold non-Cloneable kernel concurrency primitives
-///     (Channel, Mutex, Future, …) that the standard collections reject.
-///   - The value is only ever MOVED in (`add(move T)`) — never cloned —
-///     so this node imposes no copy/clone requirement on T.
-///
-/// Two node flavours (same as LinkedListNode):
-///   - Sentinels — head (id 0) and ender (id 1); their `value` is EMPTY,
-///     the id is the authoritative sentinel marker.
-///   - User nodes — id ≥ 2, hold a moved-in value.
-///
-/// The forward `next` link is owning + EMPTY-terminated: dropping the
-/// head cascade-frees the whole chain. Singly-linked (no back-pointer),
-/// matching LinkedList's 2.0 shape.
+/// It is LinkedListNode for a Shareable T that need not be Cloneable, such as
+/// a Channel or Mutex: the value is only ever moved in.
 TEMPLATE: GIVEN TYPE T IS Shareable:
 INTERNAL CLASS OwnedListNode[T] {
 
-    // The owned element. Sentinels leave this EMPTY (the id field is
-    // the sentinel marker); user nodes hold a moved-in value.
+    // The element; EMPTY on a sentinel.
     T value
 
-    // Owning forward link. EMPTY only on the ender sentinel. Dropping
-    // a node cascade-frees the rest of the chain through this field.
+    // The owning link to the next node; EMPTY only on the ender.
     OwnedListNode[T] next
 
-    // Stable per-node id. Set once at INIT, never mutated.
-    // Reserved: 0 = head sentinel, 1 = ender sentinel, 2+ = user nodes.
+    // Unique within the list: 0 is the head sentinel, 1 the ender, 2 and up
+    // an element node.
     uint64 id
 
 
-    // ── INIT — sentinel ───────────────────────────────────────────
+    /// Creates a sentinel node with no value.
     INIT(uint64 id) {
         .id = id
-        .value = EMPTY     // a sentinel holds no element (gh #433, as gh #330)
+        .value = EMPTY
         .next = EMPTY
     }
 
 
-    // ── INIT — user node ──────────────────────────────────────────
-    // A plain `T value` transfers ownership in; `.value := value` lowers
-    // to a C++ move (never a copy/clone), so non-Cloneable T is fine.
+    /// Creates an element node holding value, taking ownership of it. The
+    /// value is moved, never cloned, so T need not be Cloneable.
     INIT(uint64 id, T value) {
         .id = id
         .next = EMPTY
@@ -64,6 +46,6 @@ INTERNAL CLASS OwnedListNode[T] {
 
 
     CLEANUP {
-        // No-op. The owning `next` field auto-frees the forward chain.
+        // Nothing to do: dropping .next frees the rest of the chain.
     }
 }

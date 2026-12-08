@@ -49,9 +49,21 @@ if TYPE_CHECKING:
 def _kernel_header_unit(
     output_directory: Path, file_name: str, render_text, *, rewrite_when_unchanged: bool = False
 ) -> ArtifactUnit:
-    """A kernel header as an artifact unit. Every kernel header is an `EV_*.hpp`
-    in the output directory, which is exactly the set module_plan.json lists
-    under emitted.headers; none of them is compiled on its own."""
+    """Does:    wraps a kernel header as an artifact unit: an `EV_*.hpp` in the output
+             directory, listed in module_plan.json under emitted.headers, never compiled
+             on its own.
+    When:    _render_kernel_header, _render_kernel_struct_headers, _render_statics_header,
+             _render_method_definitions_header, and render_kernel_units for its fixed
+             headers.
+    Expects: output_directory: where the header is written. file_name: its name.
+             render_text: a zero-argument function returning its text.
+             rewrite_when_unchanged: True to write it on every build even when its text
+             is unchanged.
+    Returns: a new `hpp` ArtifactUnit.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return ArtifactUnit(
         kind="hpp",
         relative_path=file_name,
@@ -68,8 +80,20 @@ def _kernel_header_unit(
 def _kernel_instance_unit(
     output_directory: Path, file_name: str, text: str, *, leaks
 ) -> "ArtifactUnit":
-    """A kernel template instance's header or weak-bodies unit (#76 Phase 6). The
-    receipt (§9.1): no in-memory instance symbol may reach C++."""
+    """Does:    wraps a kernel template instance's header or weak-bodies file as an artifact
+             unit, after checking the receipt: no in-memory instance
+             symbol may reach C++.
+    When:    render_kernel_units, for each file of the kernel's instance units.
+    Expects: output_directory: where the file is written. file_name: its name; a `.cpp`
+             is compiled, anything else is a header. text: its rendered text. leaks: the
+             in-memory instance symbols that must not appear in it.
+    Returns: an `instance_cpp` unit (compiled to `<stem>.o`) or an `instance_hpp` unit
+             (listed in the plan's headers).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  RuntimeError naming up to five symbols when any instance symbol survives in
+             the text: a compiler bug, never a user error.
+    """
     survived = [symbol for symbol in leaks if symbol in text]
     if survived:
         raise RuntimeError(f"template instance symbol(s) reached C++: {survived[:5]}")
@@ -88,7 +112,14 @@ def _kernel_instance_unit(
 
 
 def _already_rendered(contents: str):
-    """A render function for text that has already been rendered."""
+    """Does:    makes a render function for text that has already been rendered.
+    When:    every unit this file builds; ArtifactUnit takes a render function, not text.
+    Expects: contents: the finished text.
+    Returns: a zero-argument function returning `contents`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return lambda: contents
 
 
@@ -108,12 +139,29 @@ def _render_kernel_header(
     extra_header_lines=(),
     method_definitions_sink: "list | None" = None,
 ) -> None:
-    """Render one kernel header and append it to `unit_sink`.
+    """Does:    renders one kernel header and appends it to `unit_sink`: the preamble,
+             `#pragma once`, any `extra_header_lines`, then the bodies of the given IR
+             nodes in a fixed order (conversions, classes, namespaces, enums, interfaces).
+    When:    render_kernel_units: one per class, NAMESPACE and CONVERSIONS host, then
+             EV_enums, EV_interfaces and EV_errors.
+    Expects: emitter: the one IrEmitter rendering the whole kernel. output_directory:
+             where the header goes. unit_sink: the units so far. file_stem: the header's
+             name without `.hpp`. source_label: what the preamble names as its source.
+             ir_classes, ir_namespaces, ir_enums, ir_interfaces, ir_conversions: the
+             IR nodes to render. singleton_for: the one SINGLETON class in this header,
+             or None. extra_header_lines: lines placed before the bodies.
+             method_definitions_sink: where out-of-line method definitions go, or None.
+    Returns: nothing.
+    Mutates: appends one unit to unit_sink; extends method_definitions_sink with the
+             out-of-line definitions the emitter stashed for each class and interface;
+             the emitter's own temp counters advance.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter propagates.
 
-    The header is the preamble, `#pragma once`, any `extra_header_lines`, then
-    the bodies of the given IR nodes in a fixed order (conversions, classes,
-    namespaces, enums, interfaces). `singleton_for` names the one class in this
-    header that is a SINGLETON."""
+    A singleton is emitted as `class _<Name>` plus one global instance named `<Name>`, so
+    user code's `<Name>->method()` resolves against the instance. Its header carries a
+    comment explaining the rename and ends with the instance declaration.
+    """
     rendered_bodies: list[str] = []
     for conversion_node in ir_conversions:
         rendered_bodies.append(emitter.emit_conversions(conversion_node))
@@ -170,14 +218,23 @@ def _render_kernel_header(
 
 
 # The primitive names a POD struct field may have. One source of truth:
-# primitives.pod_primitive_names() (kernel_glue.py reads the same function).
+# primitives.pod_primitive_names() (kernel_headers.py reads the same function).
 from compiler.common import primitives as _pod_prims
 
 _POD_PRIMITIVE_NAMES = _pod_prims.pod_primitive_names()
 
 
 def _is_pod_fixed_array(t) -> bool:
-    """`T[N]` with one literal extent over a POD scalar: C's `T name[N]`."""
+    """Does:    tests whether a type is `T[N]` with one literal extent over a POD scalar: C's
+             `T name[N]`.
+    When:    _is_pod_compatible_struct_field.
+    Expects: t: a field's TypeRef.
+    Returns: True for one positive integer extent over a POD primitive, not an ndarray
+             and with no start dims; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     dims = getattr(t, "fixed_dims", None) or []
     extent = getattr(dims[0], "value", dims[0]) if len(dims) == 1 else None  # IntDim(15)
     return (
@@ -190,7 +247,16 @@ def _is_pod_fixed_array(t) -> bool:
 
 
 def _is_raw_unsafe_handle(t) -> bool:
-    """`UNSAFE.HANDLE` (and any UNSAFE handle that lowers to a bare C pointer)."""
+    """Does:    tests whether a type is `UNSAFE.HANDLE`, or any UNSAFE handle that lowers to a
+             bare C pointer.
+    When:    _is_pod_compatible_struct_field.
+    Expects: t: a field's TypeRef, or None.
+    Returns: True when it carries the UNSAFE adjective and its name lowers to a raw
+             pointer; False otherwise, and for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         t is not None
         and "UNSAFE" in (getattr(t, "runtime_adjectives", None) or ())
@@ -199,10 +265,21 @@ def _is_raw_unsafe_handle(t) -> bool:
 
 
 def _is_pod_compatible_struct_field(field_type, module_structs, enum_names, visiting=None) -> bool:
-    """A STRUCT field type is POD-compatible if it is a primitive scalar, an
-    ENUM (int32-shaped), or a POD-compatible STRUCT (transitively). An array, a
-    String or a class handle gives the struct a non-trivial member, so it
-    disqualifies. Pure AST."""
+    """Does:    tests whether a STRUCT field's type is POD-compatible: a primitive scalar, an
+             ENUM (int32-shaped), a fixed array of POD scalars, a raw-pointer UNSAFE
+             handle, or a POD-compatible STRUCT (transitively). Pure AST.
+    When:    _collect_boundary_pod_struct_names, for each field of each reachable struct;
+             and itself, for a nested STRUCT.
+    Expects: field_type: the field's TypeRef, or None. module_structs: the module's
+             STRUCTs by name. enum_names: its ENUM names. visiting: the structs on the
+             current path, or None at the top.
+    Returns: True when POD-compatible. False for None, an array, an EMPTY-able field, a
+             class, String, an interface, and for a struct that refers back to itself: a
+             cycle is not POD.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     # An array or an EMPTY-able field always carries a non-trivial member.
     if (
         field_type is None
@@ -211,11 +288,11 @@ def _is_pod_compatible_struct_field(field_type, module_structs, enum_names, visi
     ):
         return False
     # A fixed array of POD scalars (`int32[15] dims`) is C's inline array: POD
-    # (`EvNdArr`'s dims / strides; native-array-primitive-design E13, 6a′).
+    # (`EvNdArr`'s dims / strides).
     if _is_pod_fixed_array(field_type):
         return True
     # A raw-pointer UNSAFE handle (`UNSAFE.HANDLE`) is a C `void *`: POD, and the C
-    # layout of `EvArr.data` (native-array-primitive-design §19.6, 6a′).
+    # layout of `EvArr.data`.
     if _is_raw_unsafe_handle(field_type):
         return True
     # A primitive scalar and an enum are POD by definition.
@@ -238,11 +315,22 @@ def _is_pod_compatible_struct_field(field_type, module_structs, enum_names, visi
 
 
 def _collect_boundary_pod_struct_names(program) -> set:
-    """The STRUCTs that appear in a FOREIGN BIND signature AND are POD-compatible
-    (transitively). Boundary-POD-ness is COMPUTED from the FOREIGN binds, not a
-    declaration flag, so it is derived here rather than read off
-    IrStruct.is_boundary_pod (which reflects only the AST attribute and is False
-    for e.g. DateTimeFields). Pure AST."""
+    """Does:    finds the STRUCTs that cross a FOREIGN BIND signature AND are POD-compatible
+             (transitively). Pure AST.
+    When:    _render_kernel_struct_headers, deciding which structs are only aliases here.
+    Expects: program: the kernel's Program (its `foreigns`, `structs` and `enums`).
+    Returns: the names: every struct a FOREIGN BIND names as its return type, a parameter
+             or an extra return, closed over nested struct fields, then kept only when
+             every field is POD-compatible. Empty when there is no FOREIGN or no STRUCT.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Boundary-POD-ness is COMPUTED from the FOREIGN binds, not a declaration flag, so it is
+    derived here rather than read off IrStruct.is_boundary_pod (which reflects only the
+    AST attribute and is False for e.g. DateTimeFields). A plain FOREIGN (not BIND) has no
+    C signature to cross, so it seeds nothing.
+    """
     foreign_declarations = getattr(program, "foreigns", None) or []
     struct_declarations = getattr(program, "structs", None) or []
     # No FOREIGN or no STRUCT means nothing can cross the boundary.
@@ -296,9 +384,22 @@ def _collect_boundary_pod_struct_names(program) -> set:
 def _render_kernel_struct_headers(
     ir_emitter: IrEmitter, program, output_directory: Path, unit_sink: "list[ArtifactUnit]"
 ) -> None:
-    """Render the three POD-declaration headers and append them, in this order:
+    """Does:    renders the POD-declaration headers and appends them, in this order: one
+             `EV_<name>.hpp` per class-dependent UNION, then EV_unions.hpp,
+             EV_struct_aliases.hpp and EV_structs.hpp.
+    When:    render_kernel_units, after EV_errors.
+    Expects: ir_emitter: the kernel's IrEmitter. program: the kernel's Program, for the
+             boundary-POD and union scans. output_directory: where the headers go.
+             unit_sink: the units so far.
+    Returns: nothing.
+    Mutates: appends the units to unit_sink; the emitter's temp counters advance.
+    Fails:   never; each fixed header is produced even when empty, so its include always
+             resolves.
+    Errors:  none of its own; an error from the emitter propagates.
 
-      - EV_unions.hpp — kernel UNION storage, early-include.
+      - EV_unions.hpp — kernel UNION storage, early-include. A union whose arms hold a
+        kernel value class gets its own EV_<name>.hpp instead; one that crosses a FOREIGN
+        BIND is only an alias to its C form in EV_cstructs.h (the boundary-STRUCT rule).
       - EV_struct_aliases.hpp — early-include `using <name> = ::_EV_ENVZN_<name>;`
         aliases for FOREIGN-BIND-crossing (boundary-POD) structs; their global
         POD form lives in EV_foreign.hpp.
@@ -306,7 +407,8 @@ def _render_kernel_struct_headers(
         struct, plus the blittable trait specializations.
 
     `STATUS` is excluded: its C++ form `_EvStatus` is hand-written. No Envzn
-    method bodies are rendered here — only struct, field and alias declarations."""
+    method bodies are rendered here — only struct, union, field and alias declarations.
+    """
     struct_nodes = ir_emitter.ir.root.structs
     boundary_pod_struct_names = _collect_boundary_pod_struct_names(program)
     alias_lines: list[str] = []
@@ -336,7 +438,7 @@ def _render_kernel_struct_headers(
 
     # Kernel-internal UNION storage goes in its OWN early-include header
     # (EV_unions.hpp, sequenced right after EV_enums.hpp by
-    # kernel_glue.render_kernel_includes_hpp), not with the structs, which
+    # kernel_headers.render_kernel_includes_hpp), not with the structs, which
     # late-include after String. A union's arms are primitives (raw int64/float64
     # storage), so it is dependency-free and must precede any per-class header
     # that names a union as a field type (e.g. Number's `NumStore store`). The
@@ -346,7 +448,7 @@ def _render_kernel_struct_headers(
 
     _late_unions = class_dependent_unions(program)
     # A union that crosses a FOREIGN BIND is defined ONCE, as C, in EV_cstructs.h;
-    # the namespace holds only an alias to it (the boundary-STRUCT rule, 2026-11-12).
+    # the namespace holds only an alias to it (the boundary-STRUCT rule).
     from compiler.cxx_emit.kernel_headers import collect_boundary_pod_union_names
 
     _c_unions = collect_boundary_pod_union_names(program)
@@ -463,21 +565,45 @@ def render_kernel_units(
     output_directory: Path,
     foreign_meta=None,
 ) -> "list[ArtifactUnit]":
-    """The kernel's headers, as artifact units in write order, rendered from an
-    EvIR that has already been lowered, verified and certified (the caller ran
-    `driver/lowering_sequence.lower_and_verify`). The AST drives orchestration
-    (topological order, the error closure, lookup by name); the IR drives bodies.
+    """Does:    renders the kernel's headers and compiled units as artifact units, in write
+             order, from an EvIR that has already been lowered, verified and certified.
+    When:    cxx_emit/driver.emit_kernel, for the bootstrap kernel build.
+    Expects: evir: the kernel's EvIR (the caller ran driver/lowering_sequence
+             .lower_and_verify). program: the kernel's Program, which drives
+             orchestration (which headers exist, their order, the error closure, lookup
+             by name). output_directory: where every unit goes. foreign_meta: the
+             manifest's `foreign` block, or None.
+    Returns: the units through cxx_emit/driver.unity_batches: a header per class,
+             NAMESPACE and CONVERSIONS host, EV_enums, EV_interfaces, EV_errors, the
+             struct and union headers, the template-instance units when there are any,
+             EV_statics.hpp, EV_method_defs.hpp, EV_method_bodies.cpp,
+             EV_kernel_includes.hpp, EV_cstructs.h, EV_foreign.hpp, and
+             EV_thread_entry.cpp when the kernel has a raw thread entry.
+    Mutates: nothing outside the units; it writes no file.
+    Fails:   never.
+    Errors:  RuntimeError from _kernel_instance_unit when an instance symbol reaches C++,
+             a compiler bug; otherwise an error from the emitter propagates.
 
-    ONE IrEmitter renders every class: its temp counters accumulate across
-    classes, so per-class emitters would change the emitted bytes. Every unit is
-    rendered here, in write order. The conversion-order check over the written
-    headers is the driver's (driver/kernel_header_checks.py), since it reports
-    a diagnostic."""
+    ONE IrEmitter renders every class: its temp counters accumulate across classes, so
+    per-class emitters would change the emitted bytes. The IR drives every body; the
+    lookups read the emitter's own DROP-FREE copy of the EvIR, else a leaked IrDrop
+    renders a stray `#line` and blank line per drop. A kernel lowered with its template
+    instances renders them into units of their own, from IR whose instance symbols are
+    renamed, and the per-class walk sees the kernel WITHOUT
+    instances or generic templates (a generic emits no C++). A CONVERSIONS host is
+    rendered by the conversions loop, never as a class, so its `_cv_*` operators are not
+    dropped. Out-of-line definitions are split (C18): a small body
+    stays inline in EV_method_defs.hpp, every other goes to EV_method_bodies.cpp,
+    compiled into libENVZN. EV_buildinfo_data.hpp is not rendered here: it is
+    provenance, written by the driver. The conversion-order check over the written
+    headers is the driver's (driver/kernel_header_checks.py), since it reports a
+    diagnostic.
+    """
     units: "list[ArtifactUnit]" = []
-    # #76 Phase 6: a kernel lowered with its template instances renders them into
-    # units of their own, from IR whose instance symbols are renamed (§9.1); the
+    # A kernel lowered with its template instances renders them into
+    # units of their own, from IR whose instance symbols are renamed; the
     # per-class orchestration below walks the kernel WITHOUT instances or generic
-    # templates (a generic emits no C++, §10.3).
+    # templates (a generic emits no C++).
     from compiler.cxx_emit import instances as template_instances
 
     found_instances = template_instances.instances_of(evir)
@@ -675,7 +801,7 @@ def render_kernel_units(
     # can call them, a NAMESPACE's inline methods (EV_fields.hpp) as well as the
     # out-of-line definitions.
     _render_statics_header(output_directory, units, ir_emitter.static_value_block(namespaced=False))
-    # C18 (Brian, 2026-11-10): a small body stays inline in EV_method_defs.hpp, where
+    # C18: a small body stays inline in EV_method_defs.hpp, where
     # every consumer's optimizer can inline it; every other is defined once, in
     # EV_method_bodies.cpp, compiled into libENVZN (decl_class.LIB_MARK).
     from compiler.cxx_emit.emitter.decl_class import DeclClassMixin as _DC
@@ -730,7 +856,7 @@ def render_kernel_units(
             rewrite_when_unchanged=True,
         )
     )
-    # A raw thread's C entry (native-array-primitive-design §12.3): one compiled
+    # A raw thread's C entry: one compiled
     # unit of its own, because C links to it by name and it must be defined once.
     thread_entry = getattr(evir.root, "thread_entry", None)
     if thread_entry is not None:
@@ -755,10 +881,19 @@ def render_kernel_units(
 def _render_statics_header(
     output_directory: Path, unit_sink: "list[ArtifactUnit]", static_lines
 ) -> None:
-    """Render EV_statics.hpp — the kernel's IDENTITY accessors (A13), unwrapped and
-    guarded. Produced even when empty, because the aggregator includes it
-    unconditionally."""
-    header = _header_preamble("IDENTITY static accessors (serde design §4.2, A13)")
+    """Does:    renders EV_statics.hpp — the kernel's IDENTITY accessors (A13), unwrapped
+             and guarded — and appends it.
+    When:    render_kernel_units, after every body is rendered so each has recorded its
+             uses; tests/test_identity_static.py.
+    Expects: output_directory: where the header goes. unit_sink: the units so far.
+             static_lines: the accessor lines, possibly empty.
+    Returns: nothing.
+    Mutates: appends one unit to unit_sink.
+    Fails:   never; with no accessor the file holds a `(none ...)` comment, because the
+             aggregator includes it unconditionally.
+    Errors:  never.
+    """
+    header = _header_preamble("IDENTITY static accessors")
     body = "\n".join(static_lines) if static_lines else "// (none — no kernel body reads IDENTITY)"
     contents = (
         header
@@ -778,13 +913,25 @@ def _render_method_definitions_header(
     output_directory: Path,
     method_definitions: "list[str]",
     unit_sink: "list[ArtifactUnit]",
-    static_lines=(),
+    # DEAD-CANDIDATE 2026-12-03 — no caller passes it (the IDENTITY accessors render in
+    # EV_statics.hpp). Remove after a clean full run:
+    # static_lines=(),
 ) -> None:
-    """Render EV_method_defs.hpp — every non-template kernel class's out-of-line
-    method DEFINITIONS. EV_kernel_includes.hpp pulls it in LAST (after every
-    class header), inside `namespace ENVZN`, so each `inline Class::method(){...}`
-    sees every kernel type complete. `static_lines` (the IDENTITY accessors, A13,
-    unwrapped) go first, so the bodies after them can call them."""
+    """Does:    renders EV_method_defs.hpp — the kernel's inline out-of-line method
+             DEFINITIONS — and appends it.
+    When:    render_kernel_units, with the definitions that stay inline (C18).
+    Expects: output_directory: where the header goes. method_definitions: the definition
+             texts. unit_sink: the units so far.
+    Returns: nothing.
+    Mutates: appends one unit to unit_sink.
+    Fails:   never; with no definition (inline mode) the file is a stub comment, because
+             the aggregator includes it unconditionally.
+    Errors:  never.
+
+    EV_kernel_includes.hpp pulls it in LAST (after every class header), inside
+    `namespace ENVZN`, so each `inline Class::method(){...}` sees every kernel type
+    complete.
+    """
     header = _header_preamble("out-of-line kernel method definitions")
     # In inline mode no definitions were gathered; the file is still produced, as
     # a stub, because the aggregator includes it unconditionally.
@@ -793,11 +940,11 @@ def _render_method_definitions_header(
         if method_definitions
         else ("// (empty — method bodies are inline in this build)")
     )
-    # DEAD-CANDIDATE 2026-10-21 — the IDENTITY accessors moved to EV_statics.hpp
-    # (`_render_statics_header`), so no caller passes `static_lines` any more;
-    # remove the parameter and this branch after a clean full-suite run.
-    if static_lines:
-        body = "\n".join(static_lines) + "\n" + body
+    # DEAD-CANDIDATE 2026-12-03 — no caller passes `static_lines` (the IDENTITY accessors
+    # render in EV_statics.hpp, `_render_statics_header`), so this branch never runs.
+    # Remove after a clean full run:
+    # if static_lines:
+    #     body = "\n".join(static_lines) + "\n" + body
     contents = (
         header
         + "//\n"

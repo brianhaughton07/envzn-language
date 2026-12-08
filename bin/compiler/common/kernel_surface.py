@@ -1,8 +1,10 @@
-# compiler/common/kernel_surface.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/kernel_surface.py — what the staged kernel declares, as the analyzer asks
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """`KernelSurface` — what the staged kernel declares, as the analyzer asks for it.
 
@@ -11,14 +13,12 @@ its namespace names, each namespace's members, and its top-level types. Reading
 them means finding and parsing the staged `ENVZN.headers`, which is the driver's
 job (`driver/kernel_paths.py`); the analyzer only asks the questions. So the
 driver hands the analyzer this value, and the analyzer imports no driver code
-(compiler stage restructure, Phase 6 of 11 — the one-way rule).
+(the one-way rule).
 
 Each field is a FUNCTION returning a set the driver has already computed: the one
 parse of `ENVZN.headers` (`driver/kernel_paths.staged_kernel`) derives all of them
-at load, before analysis can touch the parsed Program. The fields stayed callables
-when the six separate lazy parses behind them were replaced by that one (2026-11-17),
-so no analyzer code had to change; a kernel that is not staged now reports E9024
-when the build loads it, not at the first question."""
+at load, before analysis can touch the parsed Program. A kernel that is not staged
+reports E9024 when the build loads it, not at the first question."""
 
 from __future__ import annotations
 

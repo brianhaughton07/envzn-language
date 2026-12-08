@@ -1,7 +1,6 @@
 /*
- ShallowDictionaryIterator.ev — the ReferenceIterator OF K returned by
- ShallowDictionary.iterator(). Walks the struct-of-arrays slots, yielding a
- REFERENCE K per live slot (`slotState[pos] == 1`).
+ ShallowDictionaryIterator.ev — the ShallowDictionaryIterator[K, V] class, the key
+ iterator of ShallowDictionary.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,26 +10,22 @@
 MODULE ENVZN
 
 
-/// The ReferenceIterator OF K returned by ShallowDictionary.iterator(). Walks the struct-of-arrays slots, yielding a REFERENCE K per live slot (`slotState[pos] == 1`).
+/// The key iterator of ShallowDictionary: walks the full slots in slot order.
 ///
-/// Holds mutation-locking REFERENCEs to the dictionary's `keys` value-array and its
-/// `slotState` liveness array (bound with =@ in INIT); the lock pins the source
-/// dictionary against mutation for the iterator's declaring-block lifetime. Cursor
-/// `pos` is the next slot to examine; advanceToValid() skips empty (0) and tombstone
-/// (2) slots.
-///
-/// Parameterised over [K, V] to match the dictionary's arity; V is unused (the values
-/// are not walked), the hasher H is not needed (the iterator never hashes).
+/// It borrows the key and slot-state arrays, so the dictionary cannot change
+/// while it is held.
 TEMPLATE: GIVEN TYPES K, V;
     K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]), 
           PRIMITIVE(EXCEPT opaque,boolean,complex);
     V IS Cloneable, PRIMITIVE (EXCEPT boolean):
 FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
+    // The dictionary's keys and slot states, borrowed; pos is the next slot to examine.
     PRIVATE REFERENCE K[] keys
     PRIVATE REFERENCE int8[] slotState
     PRIVATE int64 cap
-    PRIVATE int32 pos
+    PRIVATE int64 pos
 
+    /// Creates an iterator over the first capacity slots, borrowing keyArr and stateArr.
     INIT(REFERENCE K[] keyArr, REFERENCE int8[] stateArr, int64 capacity) {
         .keys =@ keyArr
         .slotState =@ stateArr
@@ -39,7 +34,7 @@ FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
         advanceToValid()
     }
 
-    /// Move `pos` to the next live slot (state == 1), or to `cap` (end).
+    /// Moves pos to the next full slot, or to cap at the end.
     PRIVATE MODIFY METHOD advanceToValid() {
         boolean settled = FALSE
         WHILE NOT settled DO {
@@ -57,10 +52,17 @@ FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
         }
     }
 
+    /// Whether a key remains ahead of the cursor.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.pos < .cap)
     }
 
+    /// Returns the next key and advances past it.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     MODIFY METHOD next() RETURNS (REFERENCE K value | STATUS s) {
         IF .pos >= .cap THEN {
             s = FAILURE("end of iteration")
@@ -72,6 +74,10 @@ FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
         RETURN (value)
     }
 
+    /// The next key, without advancing.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     METHOD peek() RETURNS (REFERENCE K value | STATUS s) {
         IF .pos >= .cap THEN {
             s = FAILURE("end of iteration")
@@ -81,10 +87,19 @@ FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
         RETURN (value)
     }
 
+    /// Moves the cursor forward n keys and returns the key there, without
+    /// stepping past it. skip(0) is the same as peek().
+    ///
+    /// Returns: a reference to the key at the new position.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the new position is past the end; the cursor
+    ///          is then unchanged.
     MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K value | STATUS s) {
-        uint32 stepsTaken = 0
+        int64 start = .pos
+        uint64 stepsTaken = 0
         WHILE stepsTaken < n DO {
             IF .pos >= .cap THEN {
+                .pos = start
                 s = FAILURE("skip past end")
                 RETURN (s)
             }
@@ -93,6 +108,7 @@ FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
             stepsTaken = stepsTaken + 1
         }
         IF .pos >= .cap THEN {
+            .pos = start
             s = FAILURE("skip landed past end")
             RETURN (s)
         }

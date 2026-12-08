@@ -4,18 +4,18 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""Operators, proven defined (Phase 9 of 11, step 4, types-expressions T3).
+"""Operators, proven defined.
 
 Three claims an operator owes: the operator is defined for its operands
 (BINARY_OPERATOR_DEFINED / UNARY_OPERATOR_DEFINED), the operands combine under
 the conversion table (OPERANDS_COMPATIBLE), and an `==` / `!=` is one the language
 defines (EQUALITY_DEFINED). Thirteen refusal codes guard the first, spread across
 the expression and octet rules, so the proof is the operator table itself, written
-positively from docs/envzn_operators.md and the rulings the refusals encode: a pair
+positively from the language's operator table and the rulings the refusals encode: a pair
 the table names is proven, and anything else — an untyped operand, a type
 parameter, a pair it does not list — stays owed.
 
-An operator the 1A plan routes to a method (`number`, `complex`, `decimal128`, a
+An operator whose plan routes it to a method (`number`, `complex`, `decimal128`, a
 class's OPERATOR, a handle ordering) is defined exactly when the analyzer recorded
 that method's resolution; its operands combine through the widening the plan
 names, which is the conversion table's.
@@ -73,8 +73,18 @@ _SAME_CATEGORY_EQUALITY = frozenset({_CHAR, _BOOLEAN, _OCTET, _ENUM, _STATUS, _C
 
 
 def category(resolved) -> "str | None":
-    """An operand's category for the operator table, or None for one the table
-    does not judge (a type parameter, an object, an array, an unknown)."""
+    """Does:    classifies an operand's type for the operator table: integer, float, octet, char,
+             boolean, c_abi, complex, number, text, enum, status or set.
+    When:    binary_proof and unary_proof; control_flow_proofs (boolean conditions, integer bounds),
+             array_proofs and primitive_proofs (integer indices and the like).
+    Expects: resolved: a ResolvedType, or None; one REFERENCE is seen through.
+    Returns: the category name, from the primitive's kind for a PRIMITIVE, `text` for String, `set`
+             for Set or a Set instance; None for one the table does not judge (a type parameter, an
+             object, an array, an unknown) and for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if resolved is None:
         return None
     if resolved.kind is TypeKind.REFERENCE and resolved.args:
@@ -106,7 +116,15 @@ def category(resolved) -> "str | None":
 
 
 def _is_set(name: str) -> bool:
-    """`Set`, or a Set instance (`ENVZN:Set[int32,ENVZN:DefaultHasher[int32]]`)."""
+    """Does:    tests whether a class name is `Set` or a Set instance
+             (`ENVZN:Set[int32,ENVZN:DefaultHasher[int32]]`).
+    When:    category, for a CLASS operand.
+    Expects: name: a class name.
+    Returns: True for `Set` or an instance of the Set template; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common import template_names
 
     if template_names.is_instance_name(name):
@@ -117,8 +135,26 @@ def _is_set(name: str) -> bool:
 def binary_proof(
     op: str, left, right, plan, recorded: bool, left_node=None, right_node=None
 ) -> tuple[bool, bool, bool]:
-    """(defined, compatible, equality) for one binary operator. The operand nodes,
-    when given, say whether one is a literal, which adopts its partner's type."""
+    """Does:    decides whether one binary operator is defined for its operands, whether they
+             combine, and whether its equality is one the language defines.
+    When:    prove_operators, for every BinaryExpr; qualifier_licence, judging a generic body's
+             operator on its qualifier's members; tests/test_operator_proofs.py.
+    Expects: op: the operator as the parser stores it. left, right: the operands' proven types, or
+             None. plan: the operator's plan, or None. recorded: whether a plan's method
+             resolution was recorded. left_node, right_node: the operand expressions, when given, to
+             tell a literal (which adopts its partner's type) from a typed operand.
+    Returns: (defined, compatible, equality). A method-plan arm answers `recorded` for all three
+             (equality also True when not owed). An unjudged operand gives (False, False, True
+             unless `==`/`!=`). Otherwise defined is the table's answer, compatible requires
+             defined, and equality is defined for `==`/`!=`, True for any other operator.
+    Mutates: nothing.
+    Fails:   answers not-defined, leaving the claim owed, for an untyped operand, a type parameter,
+             or a pair the table does not list.
+    Errors:  never.
+
+    A bit-pattern literal (`0x30`) beside a number or a char is read as an integer literal,
+    as a decimal literal would be, unless its partner is itself an octet.
+    """
     equality_owed = op in _EQUALITY
     if plan is not None and plan.arm in _METHOD_ARMS:
         # The method's resolution carries both: it was declared for these operands,
@@ -152,7 +188,16 @@ def binary_proof(
 
 
 def _is_literal(node) -> bool:
-    """An integer literal, signed or not — it adopts the type of what it meets."""
+    """Does:    tests whether an operand is an integer literal, signed or not: it adopts the type of
+             what it meets.
+    When:    binary_proof, deciding whether the integer side is a literal.
+    Expects: node: the operand expression, or None.
+    Returns: True for an IntLit or BinaryLit, bare or under a unary `-`/`+`; False otherwise and for
+             None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if node is None:
         return False
     if type(node).__name__ == "UnaryExpr" and getattr(node, "op", None) in ("-", "+"):
@@ -161,12 +206,29 @@ def _is_literal(node) -> bool:
 
 
 def _char_arithmetic(op: str, left, right) -> bool:
-    """The typer's own char-arithmetic rule (`expr_typing._char_arith_type`): an
-    offset (char ± integer) or a distance (char − char), and nothing else (E2150)."""
+    """Does:    applies the typer's own char-arithmetic rule (`expr_typing._char_arith_type`): an
+             offset (char ± integer) or a distance (char − char), and nothing else (E2150).
+    When:    _defined, for an arithmetic operator with a char operand.
+    Expects: op: the arithmetic operator. left, right: the operands' types with REFERENCE stripped,
+             or None for an adopted literal (read as int64).
+    Returns: True when the typer gives the pair a type; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; _char_arith_type's propagate.
+    """
     from compiler.analyze.expr_typing import _char_arith_type
     from compiler.common.ast_nodes import TypeRef
 
     def name(side) -> str:  # an adopted literal side (None) is an integer
+        """Does:    names one side's type for the typer's rule; an adopted literal side (None) is an
+                 integer.
+        When:    _char_arithmetic, for each side.
+        Expects: side: a ResolvedType with a declaration, or None.
+        Returns: its declaration's name, or `int64` for None.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  AttributeError for a type with no declaration; its callers pass only primitives.
+        """
         return side.decl.name if side is not None else "int64"
 
     return _char_arith_type(op, TypeRef(name(left)), TypeRef(name(right))) is not None
@@ -175,6 +237,24 @@ def _char_arithmetic(op: str, left, right) -> bool:
 def _defined(
     op: str, lc: str, rc: str, left, right, literal: bool, char_literal: bool = False
 ) -> bool:
+    """Does:    decides from the operator table whether a binary operator is defined for two operand
+             categories (the language's operator table and the rulings the refusals encode).
+    When:    binary_proof, once both operands have a category.
+    Expects: op: the operator. lc, rc: the left and right categories. left, right: their types, or
+             None for an adopted literal. literal: True when an integer side is a literal.
+             char_literal: True when either operand is a CharLit.
+    Returns: True for a pair the table names; False otherwise.
+    Mutates: nothing.
+    Fails:   answers False, leaving the claim owed, for every pair the table does not list.
+    Errors:  never.
+
+    The rulings it encodes include I.D.i(b.i) (an octet compares against an octet or any
+    integer, and is offset by either), I.D.i(b.ii) (a code point against an integer or
+    its own width; a char literal adopts its partner's width), I.D.i(e) (a code point's
+    storage bits in a bitwise or shift), a uint64 word folding an octet in with BXOR
+    (any other width converts first, E2139), and an octet
+    shifted only by a uint8 count (E2137).
+    """
     both = {lc, rc}
     if op in _ORDERING | _EQUALITY:
         # I.D.i(b.i): an octet compares against an octet or any integer. (b.ii): a
@@ -202,7 +282,7 @@ def _defined(
     if op in _SHIFTS and lc == _OCTET and rc == _INTEGER and literal:
         return True  # `b RSHIFT 4`: the literal count adopts `uint8`
     if op == "BXOR" and both == {_OCTET, _INTEGER}:
-        # A uint64 word folds an octet in with BXOR (Brian, 2026-11-21, gh #581);
+        # A uint64 word folds an octet in with BXOR;
         # any other integer width converts first (E2139).
         word = right if lc == _OCTET else left
         return word is not None and getattr(_strip(word).decl, "name", None) == "uint64"
@@ -246,6 +326,22 @@ def _defined(
 
 
 def _compatible(op: str, lc: str, rc: str, left, right) -> bool:
+    """Does:    decides whether two operands of a defined binary operator combine under the
+             conversion table.
+    When:    binary_proof, once the operator is defined.
+    Expects: op: the operator. lc, rc: the categories. left, right: the operand types, or None for
+             an adopted literal.
+    Returns: True unless set algebra joins two Sets of different element types (E2035) or `==`/`!=`
+             joins two different enums; an adopted literal always combines.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Within the numeric family every pair combines: a narrower integer or float widens, and
+    a mixed-sign integer pair is answered arithmetically (the stamped shim,
+    primitives.mixed_sign_compare_mode). Every other defined pair is one category on both
+    sides.
+    """
     if left is None or right is None:
         return True  # an adopted literal takes its partner's type
     if op in _SET_ALGEBRA:
@@ -265,13 +361,32 @@ _ENUM_SENSITIVE = _EQUALITY
 
 
 def _strip(resolved):
+    """Does:    sees through one REFERENCE to the type it refers to.
+    When:    _defined, _compatible and _value_class_ordering.
+    Expects: resolved: a ResolvedType.
+    Returns: the referenced type for a REFERENCE with an argument; the type itself otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if resolved.kind is TypeKind.REFERENCE and resolved.args:
         return resolved.args[0]
     return resolved
 
 
 def unary_proof(op: str, operand, plan, recorded: bool) -> bool:
-    """UNARY_OPERATOR_DEFINED for one unary operator."""
+    """Does:    decides UNARY_OPERATOR_DEFINED for one unary operator.
+    When:    prove_operators, for every UnaryExpr; tests/test_operator_proofs.py.
+    Expects: op: the parser's spelling (`!` is NOT, `!post` factorial,
+             `++pre`/`--pre`/`++post`/`--post` the increments). operand: its proven type, or None.
+             plan: the operator plan, or None. recorded: whether a plan's method resolution was
+             recorded.
+    Returns: `recorded` for a method-plan arm; otherwise True when the operand's category suits the
+             operator, False for any other.
+    Mutates: nothing.
+    Fails:   answers False for an unjudged operand or an unknown operator.
+    Errors:  never.
+    """
     if plan is not None and plan.arm in _METHOD_ARMS:
         return recorded
     kind = category(operand)
@@ -295,9 +410,19 @@ def unary_proof(op: str, operand, plan, recorded: bool) -> bool:
 
 
 def _value_class_ordering(program, op: str, left, right) -> bool:
-    """`a <= b` on a VALUE CLASS that declares `OPERATOR <=` for `b`'s class: its
-    C++ operator bridge calls the declared method (operator_plans leaves the plan
-    INFIX for a value class), so the ordering is the class's own."""
+    """Does:    tests whether an ordering on a VALUE CLASS is the class's own: it declares the
+             ordering's method for the right operand's class, and its C++ operator bridge calls it
+             (operator_plans leaves the plan INFIX for a value class).
+    When:    prove_operators, for a binary operator the table did not define.
+    Expects: program: the analyzed Program, with symbols. op: the operator. left, right: the
+             operands' proven types, or None.
+    Returns: True when the non-generic value class declares that method or OPERATOR with one
+             parameter of the right operand's class.
+    Mutates: nothing.
+    Fails:   answers False for a non-ordering operator, no tables, a missing or non-value-class
+             operand, or a generic class.
+    Errors:  never.
+    """
     from compiler.analyze.operator_plans import ORDER_METHODS
 
     method = ORDER_METHODS.get(op)
@@ -319,11 +444,32 @@ def _value_class_ordering(program, op: str, left, right) -> bool:
 
 
 def prove_operators(program, context) -> None:
-    """Vouch for every operator the table, or a recorded method, defines."""
+    """Does:    vouches every operator the table, or a recorded method, defines:
+             BINARY_OPERATOR_DEFINED, OPERANDS_COMPATIBLE and EQUALITY_DEFINED on a binary operator,
+             UNARY_OPERATOR_DEFINED on a unary one.
+    When:    the analyzer pipeline's operator_proofs pass (pipeline_definition), once the verdict
+             ledger is open.
+    Expects: program: the analyzed Program, carrying the ledger, proven types, operator_plans and
+             call_resolutions. context: the analysis context, whose node_index lists the BinaryExpr
+             and UnaryExpr nodes.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: each claim proven is discharged.
+    Fails:   leaves owed every operator the table does not define; with no ledger, every vouch does
+             nothing.
+    Errors:  never.
+    """
     plans = getattr(program, "operator_plans", None) or {}
     records = getattr(program, "call_resolutions", None) or {}
 
     def recorded(node) -> bool:
+        """Does:    tests whether the analyzer recorded a method resolution for an operator node.
+        When:    prove_operators, for each BinaryExpr and UnaryExpr.
+        Expects: node: an operator expression with a `nid`.
+        Returns: True when its call_resolutions record names a declaration.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         record = records.get(node.nid)
         return record is not None and getattr(record, "decl", None) is not None
 

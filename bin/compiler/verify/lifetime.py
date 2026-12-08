@@ -7,7 +7,7 @@
 #
 # Module:   compiler.verify.lifetime
 #
-# THE RULE (evir-lifetime-comparison-design.md §2):
+# THE RULE:
 #
 #     a borrow is UNSAFE iff some USE of it is reachable in the CFG
 #     from a DROP of its owner.
@@ -84,8 +84,8 @@ def uses_of(cfg, name: str) -> set:
 def rebinds_of(cfg, name: str) -> dict:
     """Does:    finds, per block, the index of the FIRST statement that rebinds a name with
              `=@`: THE KILL SET.
-    When:    no caller in the compiler or its tests since outlives went statement-granular
-             (gh #445); reachable_from still accepts its result as `kill`.
+    When:    no caller in the compiler or its tests since outlives went statement-granular;
+             reachable_from still accepts its result as `kill`.
     Expects: cfg: an IrCfg. name: the borrow's name.
     Returns: `{block id: statement index}`; {} when nothing rebinds it.
     Mutates: nothing.
@@ -166,7 +166,7 @@ def outlives(cfg, owner: str, borrow: str) -> str:
              what it must not do is read it as SAFE.
     Errors:  never.
 
-    STATEMENT-GRANULAR, NOT BLOCK-GRANULAR (gh #445, 2026-10-24). The walk starts at the
+    STATEMENT-GRANULAR, NOT BLOCK-GRANULAR. The walk starts at the
     drop's POSITION and reads forward: a use met before a rebind is the dangle, a rebind met
     first kills the stale borrow on that path, and only the end of a block hands over to its
     successors (entered at statement 0). The block-keyed version it replaces asked "is there
@@ -187,7 +187,7 @@ def outlives(cfg, owner: str, borrow: str) -> str:
     block — the old version's "include the start block" swept those in. They are uses of a
     live owner; only a back edge can carry control from the drop around to them, and when one
     does the start block is re-entered at statement 0 through `successors`, which is exactly
-    the reachability §2 asks for.
+    the reachability THE RULE asks for.
     """
     drops = [
         (bid, i)
@@ -216,8 +216,8 @@ def _moves_out(stmt, owner: str) -> bool:
     Fails:   never.
     Errors:  never.
 
-    A MOVE ENDS THE LOCAL'S OWNERSHIP, so it belongs in the scope-end set beside the drops
-    (gh #445). A local that is moved out is never dropped — the move is what stands in for the
+    A MOVE ENDS THE LOCAL'S OWNERSHIP, so it belongs in the scope-end set beside the drops.
+    A local that is moved out is never dropped — the move is what stands in for the
     drop — so with drops alone the comparison had no end point at all and answered
     CANNOT_DECIDE. `ChainedHashDictionary.growAndRehash` is the shape: it borrows `nb =@
     fresh[idx]` in a loop, then hands `fresh` to `.buckets := fresh`. That refused the KERNEL
@@ -226,7 +226,7 @@ def _moves_out(stmt, owner: str) -> bool:
     Conservative in the right direction: after the move the storage usually lives on in its
     new owner, so a borrow read later may well be fine — but the walk does not follow the
     storage into its new home, and treating the move as the end makes such a read a refusal
-    rather than a pass. `is_move` is stamped by move_analysis at lowering (D1), so this reads
+    rather than a pass. `is_move` is stamped by move_analysis at lowering, so this reads
     a fact rather than inferring one from the `:=`.
     """
     if not getattr(stmt, "is_move", False):
@@ -315,21 +315,3 @@ def _rebinds(stmt, name: str) -> bool:
     return (
         isinstance(stmt, ir.IrAssign) and stmt.name == name and stmt.kind == ir.AssignKind.REFBIND
     )
-
-
-# DEAD-CANDIDATE 2026-10-24 gh #445 — `outlives` reads statement positions itself
-# now (`_stale_use_reachable`), and this helper's only caller was the block-keyed
-# kill check it replaced. No other module imports it (grep: `_uses_before` appears
-# only here). Commented out rather than deleted, per the two-commit rule:
-#
-# def _uses_before(block, name: str, limit: int) -> bool:
-#     """Is `name` read in `block` at or before statement `limit`?"""
-#     for i, s in enumerate(block.stmts):
-#         if i > limit:
-#             return False
-#         if isinstance(s, ir.IrDrop):
-#             continue
-#         for nd in iter_nodes(s):
-#             if isinstance(nd, ir.IrVarRef) and nd.name == name:
-#                 return True
-#     return False

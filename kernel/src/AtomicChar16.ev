@@ -1,8 +1,5 @@
 /*
- AtomicChar16.ev — INTERNAL kernel class wrapping a single lock-free
- atomic `char16` (UTF-16 code unit). Part of the 
- concrete-types-per-T atomic family. See AtomicBoolean.ev for the
- design rationale.
+ AtomicChar16.ev — the AtomicChar16 class, a lock-free atomic char16.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -19,15 +16,17 @@ FOREIGN BIND ev_atomic_char16_store(UNSAFE.HANDLE h, uint16 v)
 FOREIGN BIND ev_atomic_char16_cas(UNSAFE.HANDLE h, uint16 expected, uint16 desired) RETURNS boolean
 
 
-/// INTERNAL kernel class wrapping a single lock-free atomic `char16` (UTF-16 code unit). 
+/// One char16 value (a UTF-16 code unit) that threads read and write atomically, without a lock.
+/// Kernel concurrency classes build on it; application code reaches for Channel, Future or Mutex.
 ///
-/// FFI signatures use `uint16` (E2090 forbids `char16` at the C
-/// boundary); the AtomicChar16 method surface uses `char16` and the
-/// conversion is a free bit-cast since `char16` ≡ `uint16` at storage.
+/// The value lives in a native cell the object owns and frees at CLEANUP.
+/// Every operation is sequentially consistent.
+/// The C side takes uint16, which has the same storage as char16.
 CLASS AtomicChar16 {
 
     PRIVATE UNSAFE.HANDLE native
 
+    /// Creates an atomic holding initialValue.
     INIT(char16 initialValue) {
         uint16 raw = initialValue
         .native = FOREIGN::ev_atomic_char16_create(raw)
@@ -37,17 +36,28 @@ CLASS AtomicChar16 {
         FOREIGN::ev_atomic_char16_destroy(.native)
     }
 
+    /// Reads the current value.
+    ///
+    /// Fails:   never.
     METHOD load() RETURNS char16 {
         uint16 raw = FOREIGN::ev_atomic_char16_load(.native)
         char16 result = raw
         RETURN (result)
     }
 
+    /// Replaces the current value with newValue.
+    ///
+    /// Fails:   never.
     METHOD store(char16 newValue) {
         uint16 raw = newValue
         FOREIGN::ev_atomic_char16_store(.native, raw)
     }
 
+    /// Sets the value to desired when it currently equals expected, in one indivisible step.
+    ///
+    /// Returns: TRUE when the swap happened; on FALSE the value is unchanged.
+    ///          A FALSE always means the value differed: it never fails spuriously.
+    /// Fails:   never.
     METHOD compareExchange(char16 expected, char16 desired) RETURNS boolean {
         uint16 e = expected
         uint16 d = desired

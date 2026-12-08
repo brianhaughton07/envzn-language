@@ -1,5 +1,5 @@
 /*
- CommandLineArguments.ev — declare, parse and read a program's command-line arguments.
+ CommandLineArguments.ev — the CommandLineArguments class, declares, parses and reads a program's arguments.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,17 +9,16 @@
 MODULE ENVZN
 
 
-/// Declare, parse and read a program's command-line arguments.
+/// Declares, parses and reads a program's command-line arguments: declare what the
+/// program accepts, call parse once, then read typed values by name. A program whose entry
+/// implements TaskStarterWithOptions uses EntryOptions[T] instead.
 ///
-/// The input-side counterpart of `Formatter`: where `format` turns values into
-/// text on the way out, `CommandLineArguments` turns the `argv` a program was
-/// launched with into typed, validated values on the way in. It is the standard
-/// way to read arguments, so no program has to hand-roll its own loop. A program
-/// whose entry implements `TaskStarterWithOptions` never calls it directly: the
-/// compiler declares its options from the options class and the manifest, and
-/// `EntryOptions[T]` parses (docs/specifications-drafted/program-entry-design.md).
+/// Values are checked against their kind at parse, so the typed getters never fail.
+/// Reading or requiring a name that was never declared is a programmer error and halts.
+/// Storage is parallel arrays indexed by option slot, plus one set per positional;
+/// a scope is a command's index, or GLOBAL.
 ///
-/// A program declares what it accepts, parses once, then reads typed values:
+/// Example:
 ///
 ///     CommandLineArguments args := CREATE CommandLineArguments(argv)
 ///     args->addFlag("verbose", "v", "print each step")
@@ -31,40 +30,6 @@ MODULE ENVZN
 ///     IF args->helpRequested() THEN { Stdio->printline(args->usage()) ... }
 ///     int64 jobs = args->integerValue("jobs")
 ///     String input := args->positional("input")
-///
-/// Accepted spellings: `--name value`, `--name=value`, `-n value` (a declared
-/// short name), a bare flag `--verbose` / `-v`, and `--`, after which every word
-/// is positional (or, with `collectAfterDoubleDash`, kept apart untouched).
-/// `--help` and `-h` are reserved: they set `helpRequested()`.
-///
-/// COMMANDS (git-style: `epm build --all a b`). `addCommand(word, help)` declares a
-/// command; `forCommand(word)` makes the declarations that follow belong to it;
-/// declarations made before any `forCommand` are global. Then:
-///   * the first bare word chooses the command; an undeclared word is a FAILURE;
-///   * global options are accepted anywhere, a command's only after its word, and
-///     an option of another command is a FAILURE that names where it belongs;
-///   * positionals, remaining words and required options are the chosen command's
-///     (a program with commands declares no global positionals);
-///   * every read looks in the chosen command first, then the globals, so one
-///     name may belong to several commands;
-///   * `usage()` lists the commands when none was chosen, else that command's.
-///
-/// Rules:
-///   * Required positionals are filled first, in declaration order, then the
-///     optional ones (`addOptionalPositional`); any further word goes to
-///     `remaining()` if `addRemainingPositionals` was declared, and is
-///     otherwise a parse FAILURE, as is an undeclared option.
-///   * `parse()` returns `(boolean ok | STATUS s)`: consume it as an IF condition and read the failure message as `$ERR_MESSAGE`.
-///   * An option's value is checked against its kind at `parse()`: `--jobs abc`
-///     fails there, so the typed getters never have to.
-///   * Reading a name that was never declared is a programmer error, not a
-///     runtime condition, and halts with `UNREACHABLE!`.
-///
-/// Storage is index-aligned parallel arrays rather than an option record: one
-/// slot per declared option in `names`, `shortNames`, `helps`, `kinds`, `scopes`,
-/// `required`, `seen`, `texts`, `defaults`, `integers` and `floats`, and one per
-/// declared positional in the `positional*` arrays. A scope is a command's index,
-/// or GLOBAL.
 CLASS CommandLineArguments {
     PRIVATE CONSTANT int32 KIND_FLAG = 0
     PRIVATE CONSTANT int32 KIND_TEXT = 1
@@ -112,8 +77,7 @@ CLASS CommandLineArguments {
 
     PRIVATE boolean helpAsked
 
-    /// `argv` exactly as the program received it: `argv[0]` is the program
-    /// itself (used in `usage()`), the rest are the words to parse.
+    /// Creates a parser over argv as the program received it; argv[0] names the program in usage().
     INIT(REFERENCE String[] argv) {
         .program := ""
         .declaring = GLOBAL
@@ -126,17 +90,21 @@ CLASS CommandLineArguments {
         }
     }
 
-    // ── declaring ───────────────────────────────────────────────────────────
+    // Declaring.
 
-    /// A switch that is either present or absent: `--verbose` / `-v`.
-    /// `shortName` is one letter, or `""` for none.
+    /// Declares a flag that is either present or absent, such as `--verbose` or `-v`.
+    ///
+    /// Expects: shortName is one letter, or "" for none.
+    /// Fails:   never.
     MODIFY METHOD addFlag(REFERENCE String name, REFERENCE String shortName, REFERENCE String help) {
         declare(name, shortName, help, KIND_FLAG)
         .texts[.texts.length] := ""
         .defaults[.defaults.length] := ""
     }
 
-    /// An option carrying text: `--output out.csv`.
+    /// Declares an option that carries text, such as `--output out.csv`.
+    ///
+    /// Fails:   never.
     MODIFY METHOD addTextOption(REFERENCE String name, REFERENCE String shortName,
                                 REFERENCE String defaultValue, REFERENCE String help) {
         declare(name, shortName, help, KIND_TEXT)
@@ -144,7 +112,7 @@ CLASS CommandLineArguments {
         .defaults[.defaults.length] := DUPLICATE defaultValue
     }
 
-    /// An option carrying a whole number: `--jobs 8`.
+    /// As addTextOption, for an option that carries a whole number, such as `--jobs 8`.
     MODIFY METHOD addIntegerOption(REFERENCE String name, REFERENCE String shortName,
                                    int64 defaultValue, REFERENCE String help) {
         declare(name, shortName, help, KIND_INTEGER)
@@ -153,7 +121,7 @@ CLASS CommandLineArguments {
         .integers[.integers.length - 1] = defaultValue
     }
 
-    /// An option carrying a floating-point number: `--rate 0.25`.
+    /// As addTextOption, for an option that carries a float64, such as `--rate 0.25`.
     MODIFY METHOD addFloatOption(REFERENCE String name, REFERENCE String shortName,
                                  float64 defaultValue, REFERENCE String help) {
         declare(name, shortName, help, KIND_FLOAT)
@@ -162,29 +130,40 @@ CLASS CommandLineArguments {
         .floats[.floats.length - 1] = defaultValue
     }
 
-    /// Make a declared option mandatory: `parse()` fails if it is absent. With
-    /// commands, the option of the scope being declared.
+    /// Makes an option of the current declaring scope mandatory, so parse fails without it.
+    ///
+    /// Expects: name is declared in this scope; otherwise the program halts.
+    /// Fails:   never.
     MODIFY METHOD require(REFERENCE String name) {
         int64 k = slotIn(name, .declaring)
         ASSERT!(k != NOT_FOUND) => "CommandLineArguments: require() names an option this scope never declared"
         .required[k] = 1
     }
 
-    /// A required word that is not an option, filled in declaration order.
+    /// Declares a required word that is not an option; required positionals fill in declaration order.
+    ///
+    /// Expects: no optional or remaining positional is declared yet in this scope;
+    ///          otherwise the program halts.
+    /// Fails:   never.
     MODIFY METHOD addPositional(REFERENCE String name, REFERENCE String help) {
         ASSERT!((NOT remainingIn(.declaring)) AND (NOT optionalIn(.declaring))) => "CommandLineArguments: a required positional must be declared before any optional or remaining one"
         addPositionalSlot(name, help, 0)
     }
 
-    /// A word that may be absent, filled after every required positional.
-    /// `positional(name)` returns "" when it was not given.
+    /// Declares a word that may be absent, filled after every required positional.
+    ///
+    /// Expects: no remaining positional is declared yet in this scope; otherwise the program halts.
+    /// Fails:   never.
     MODIFY METHOD addOptionalPositional(REFERENCE String name, REFERENCE String help) {
         ASSERT!(NOT remainingIn(.declaring)) => "CommandLineArguments: an optional positional must be declared before the remaining positionals"
         addPositionalSlot(name, help, 1)
     }
 
-    /// Zero or more trailing words, collected by `remaining()`. At most one
-    /// declaration per scope, and only after every other positional of it.
+    /// Declares zero or more trailing words, read back with remaining().
+    ///
+    /// Expects: one per scope, declared last; a program with commands declares it on a command.
+    ///          A breach halts the program.
+    /// Fails:   never.
     MODIFY METHOD addRemainingPositionals(REFERENCE String name, REFERENCE String help) {
         ASSERT!(NOT remainingIn(.declaring)) => "CommandLineArguments: addRemainingPositionals declared twice in one scope"
         ASSERT!((.declaring != GLOBAL) OR (.commandNames.length == 0)) => "CommandLineArguments: a program with commands declares its remaining words on a command"
@@ -193,8 +172,13 @@ CLASS CommandLineArguments {
         .remainingScopes[.remainingScopes.length] = .declaring
     }
 
-    /// A command word: `epm build`. The first bare word on the command line
-    /// chooses one; every word after it is read against that command.
+    /// Declares a command word, as in `epm build`. The first bare word chooses the command.
+    /// Global options are accepted anywhere and a command's only after its word; every read
+    /// looks in the chosen command, then the globals.
+    ///
+    /// Expects: name is non-empty and new, and no global positional is declared;
+    ///          otherwise the program halts.
+    /// Fails:   never.
     MODIFY METHOD addCommand(REFERENCE String name, REFERENCE String help) {
         ASSERT!(NOT name->isEmpty()) => "CommandLineArguments: a command needs a word"
         ASSERT!(commandNamed(name) == NOT_FOUND) => "CommandLineArguments: a command declared twice"
@@ -203,31 +187,42 @@ CLASS CommandLineArguments {
         .commandHelps[.commandHelps.length] := DUPLICATE help
     }
 
-    /// Make the declarations that follow belong to the command `name`.
+    /// Makes the declarations that follow belong to the command name.
+    ///
+    /// Expects: name is a declared command; otherwise the program halts.
+    /// Fails:   never.
     MODIFY METHOD forCommand(REFERENCE String name) {
         int64 c = commandNamed(name)
         ASSERT!(c != NOT_FOUND) => "CommandLineArguments: forCommand() names a command never declared"
         .declaring = c
     }
 
-    /// Make the declarations that follow global again.
+    /// Makes the declarations that follow global again.
+    ///
+    /// Fails:   never.
     MODIFY METHOD forAllCommands() {
         .declaring = GLOBAL
     }
 
-    /// Keep every word after `--` apart and untouched, for `afterDoubleDash()`,
-    /// instead of reading them as positionals. A program that hands those words on
-    /// to another program asks for this (program-entry design §3a); without it,
-    /// `--` keeps its standard meaning: everything after it is positional.
+    /// Keeps every word after `--` apart and untouched for afterDoubleDash(), so a program
+    /// can hand them to another program. Without it, every word after `--` is positional.
+    ///
+    /// Fails:   never.
     MODIFY METHOD collectAfterDoubleDash() {
         .collectingDashDash = TRUE
     }
 
-    // ── parsing ─────────────────────────────────────────────────────────────
+    // Parsing.
 
-    /// Read every word against the declarations. TRUE when every value is
-    /// present and has the right kind; FAILURE's message (`$ERR_MESSAGE`) names the first problem.
-    /// After `--help`, parsing succeeds without enforcing required values.
+    /// Reads every word against the declarations. It accepts `--name value`, `--name=value`,
+    /// `-n value`, a bare flag `--verbose` or `-v`, and `--`. `--help` and `-h` set
+    /// helpRequested(), and parse then skips the checks for a missing command, option or
+    /// positional.
+    ///
+    /// Returns: TRUE; every problem is a FAILURE.
+    /// Fails:   STATUS FAILURE naming the first problem: an unknown command or option, an
+    ///          option of another command, a missing or ill-typed value, an extra word, or a
+    ///          missing required option, positional or command.
     MODIFY METHOD parse() RETURNS (boolean ok | STATUS s) {
         boolean optionsEnded = FALSE
         int64 i = 0
@@ -363,10 +358,12 @@ CLASS CommandLineArguments {
         RETURN (ok)
     }
 
-    // ── reading ─────────────────────────────────────────────────────────────
+    // Reading.
 
-    /// The command word the command line chose; "" when the program has no
-    /// commands, or none was given (only possible after `--help`).
+    /// The command word the command line chose.
+    ///
+    /// Returns: "" when the program has no commands, or none was given (possible only after `--help`).
+    /// Fails:   never.
     METHOD command() RETURNS String {
         String word := ""
         IF .chosen != GLOBAL THEN {
@@ -375,16 +372,20 @@ CLASS CommandLineArguments {
         RETURN (word)
     }
 
-    /// The words after `--`, untouched, when `collectAfterDoubleDash` was asked for.
+    /// The words after `--`, untouched, when collectAfterDoubleDash was called.
+    ///
+    /// Fails:   never.
     METHOD afterDoubleDash() RETURNS String[] {
         String[] collected := DUPLICATE .dashDash
         RETURN (collected)
     }
 
-    /// The options among `names` that the user actually gave, as command-line words
-    /// in the order given: each by its long name (`-q` is written `--quiet`), then its
-    /// value unless it is a flag. An option left at its default is not spelled, so a
-    /// program forwarding these never passes on a default as if it had been asked for.
+    /// The options among names that the user gave, as command-line words in the order given.
+    ///
+    /// Returns: each option by its long name (`-q` becomes `--quiet`), then its value unless
+    ///          it is a flag. An option left at its default is absent, so forwarding these never
+    ///          passes a default on as if it had been asked for.
+    /// Fails:   never.
     METHOD spelledAsGiven(REFERENCE String[] names) RETURNS String[] {
         String[] spelled
         FOR g = 0 UNTIL .givenIndex.length {
@@ -399,34 +400,45 @@ CLASS CommandLineArguments {
         RETURN (spelled)
     }
 
-    /// TRUE if `--help` or `-h` was given.
+    /// Whether `--help` or `-h` was given.
+    ///
+    /// Fails:   never.
     METHOD helpRequested() RETURNS boolean {
         RETURN (.helpAsked)
     }
 
-    /// TRUE if the flag or option appeared on the command line.
+    /// Whether the flag or option appeared on the command line.
+    ///
+    /// Expects: name is declared; otherwise the program halts.
+    /// Fails:   never.
     METHOD isSet(REFERENCE String name) RETURNS boolean {
         RETURN (.seen[declared(name)] == 1)
     }
 
     /// The option's text: what was given, or its default.
+    ///
+    /// Expects: name is declared; otherwise the program halts.
+    /// Fails:   never.
     METHOD textValue(REFERENCE String name) RETURNS String {
         String result := DUPLICATE .texts[declared(name)]
         RETURN (result)
     }
 
-    /// An integer option's value: what was given, or its default.
+    /// As textValue, for an option declared with addIntegerOption.
     METHOD integerValue(REFERENCE String name) RETURNS int64 {
         RETURN (.integers[declared(name)])
     }
 
-    /// A float option's value: what was given, or its default.
+    /// As textValue, for an option declared with addFloatOption.
     METHOD floatValue(REFERENCE String name) RETURNS float64 {
         RETURN (.floats[declared(name)])
     }
 
-    /// A positional argument's word, by its declared name; "" for an optional
-    /// one that was not given, or one of a command that was not chosen.
+    /// The word given for the positional name.
+    ///
+    /// Expects: name is declared; otherwise the program halts.
+    /// Returns: "" for an optional positional that was not given, or one of a command not chosen.
+    /// Fails:   never.
     METHOD positional(REFERENCE String name) RETURNS String {
         int64 found = NOT_FOUND
         FOR j = 0 UNTIL .positionalNames.length {
@@ -443,8 +455,11 @@ CLASS CommandLineArguments {
         RETURN (unchosen)
     }
 
-    /// The words collected by `addRemainingPositionals`, in order; empty if none
-    /// were given, or they belong to a command that was not chosen.
+    /// The trailing words declared by addRemainingPositionals, in order.
+    ///
+    /// Expects: addRemainingPositionals was called; otherwise the program halts.
+    /// Returns: an empty array when none were given.
+    /// Fails:   never.
     METHOD remaining() RETURNS String[] {
         ASSERT!(.remainingNames.length > 0) => "CommandLineArguments: remaining() read with no addRemainingPositionals declared"
         String[] result := DUPLICATE .rest
@@ -452,8 +467,10 @@ CLASS CommandLineArguments {
     }
 
     /// The help text, generated from the declarations so it cannot drift from them.
-    /// A program with commands gets the list of commands until one is chosen, then
-    /// that command's own usage.
+    ///
+    /// Returns: for a program with commands, the list of commands until one is chosen,
+    ///          then that command's own usage.
+    /// Fails:   never.
     METHOD usage() RETURNS String {
         DynamicString out := CREATE DynamicString()
         IF (.commandNames.length > 0) AND (.chosen == GLOBAL) THEN {
@@ -501,8 +518,9 @@ CLASS CommandLineArguments {
         RETURN (result)
     }
 
-    // ── private ─────────────────────────────────────────────────────────────
+    // Private.
 
+    /// Appends a new option slot in the declaring scope.
     PRIVATE MODIFY METHOD declare(REFERENCE String name, REFERENCE String shortName,
                                   REFERENCE String help, int32 kind) {
         .names[.names.length] := DUPLICATE name
@@ -516,6 +534,7 @@ CLASS CommandLineArguments {
         .floats[.floats.length] = 0.0
     }
 
+    /// Appends a new positional slot in the declaring scope.
     PRIVATE MODIFY METHOD addPositionalSlot(REFERENCE String name, REFERENCE String help, int32 optional) {
         .positionalNames[.positionalNames.length] := DUPLICATE name
         .positionalHelps[.positionalHelps.length] := DUPLICATE help
@@ -525,18 +544,18 @@ CLASS CommandLineArguments {
         .positionalScopes[.positionalScopes.length] = .declaring
     }
 
-    // Record that the user gave option `k`, with `value` ("" for a flag).
+    /// Records that the user gave option k with value ("" for a flag).
     PRIVATE MODIFY METHOD noteGiven(int64 k, REFERENCE String value) {
         .givenIndex[.givenIndex.length] = k
         .givenValue[.givenValue.length] := DUPLICATE value
     }
 
-    // Does a declaration in `scope` apply to this command line: a global one always,
-    // a command's only when that command was chosen?
+    /// Whether a declaration in scope applies: a global one always, a command's when it was chosen.
     PRIVATE METHOD visible(int64 scope) RETURNS boolean {
         RETURN ((scope == GLOBAL) OR (scope == .chosen))
     }
 
+    /// Whether name is one of names.
     PRIVATE METHOD listed(REFERENCE String[] names, REFERENCE String name) RETURNS boolean {
         FOR candidate IN names {
             IF candidate->equals(name) THEN { RETURN (TRUE) }
@@ -544,6 +563,7 @@ CLASS CommandLineArguments {
         RETURN (FALSE)
     }
 
+    /// The index of the command name, or NOT_FOUND.
     PRIVATE METHOD commandNamed(REFERENCE String name) RETURNS int64 {
         FOR c = 0 UNTIL .commandNames.length {
             IF .commandNames[c]->equals(name) THEN { RETURN (c) }
@@ -551,7 +571,7 @@ CLASS CommandLineArguments {
         RETURN (NOT_FOUND)
     }
 
-    // "build, plan and clean", for the messages that name the commands.
+    /// The command names joined with ", ", for messages.
     PRIVATE METHOD commandList() RETURNS String {
         DynamicString out := CREATE DynamicString()
         FOR c = 0 UNTIL .commandNames.length {
@@ -562,7 +582,7 @@ CLASS CommandLineArguments {
         RETURN (result)
     }
 
-    // The first positional of the chosen command (or the program) not yet given.
+    /// The first applicable positional not yet given, or NOT_FOUND.
     PRIVATE METHOD nextOpenPositional() RETURNS int64 {
         FOR j = 0 UNTIL .positionalNames.length {
             IF visible(.positionalScopes[j]) AND (.positionalFilled[j] == 0) THEN { RETURN (j) }
@@ -570,6 +590,7 @@ CLASS CommandLineArguments {
         RETURN (NOT_FOUND)
     }
 
+    /// The number of positionals that apply to this command line.
     PRIVATE METHOD visiblePositionals() RETURNS int64 {
         int64 count = 0
         FOR j = 0 UNTIL .positionalScopes.length {
@@ -578,6 +599,7 @@ CLASS CommandLineArguments {
         RETURN (count)
     }
 
+    /// The number of global positionals, remaining-words declarations included.
     PRIVATE METHOD globalPositionals() RETURNS int64 {
         int64 count = 0
         FOR j = 0 UNTIL .positionalScopes.length {
@@ -586,6 +608,7 @@ CLASS CommandLineArguments {
         RETURN (count + countRemainingIn(GLOBAL))
     }
 
+    /// Whether scope declares an optional positional.
     PRIVATE METHOD optionalIn(int64 scope) RETURNS boolean {
         FOR j = 0 UNTIL .positionalOptional.length {
             IF (.positionalScopes[j] == scope) AND (.positionalOptional[j] == 1) THEN { RETURN (TRUE) }
@@ -593,10 +616,12 @@ CLASS CommandLineArguments {
         RETURN (FALSE)
     }
 
+    /// Whether scope declares remaining words.
     PRIVATE METHOD remainingIn(int64 scope) RETURNS boolean {
         RETURN (countRemainingIn(scope) > 0)
     }
 
+    /// The number of remaining-words declarations in scope.
     PRIVATE METHOD countRemainingIn(int64 scope) RETURNS int64 {
         int64 count = 0
         FOR r = 0 UNTIL .remainingScopes.length {
@@ -605,7 +630,7 @@ CLASS CommandLineArguments {
         RETURN (count)
     }
 
-    // The remaining-words declaration this command line reads, or NOT_FOUND.
+    /// The remaining-words declaration this command line reads, or NOT_FOUND.
     PRIVATE METHOD visibleRemaining() RETURNS int64 {
         FOR r = 0 UNTIL .remainingScopes.length {
             IF visible(.remainingScopes[r]) THEN { RETURN (r) }
@@ -622,7 +647,7 @@ CLASS CommandLineArguments {
         RETURN (result)
     }
 
-    // The slot of `name` declared in exactly `scope`, or NOT_FOUND.
+    /// The slot of name declared in exactly scope, or NOT_FOUND.
     PRIVATE METHOD slotIn(REFERENCE String name, int64 scope) RETURNS int64 {
         FOR k = 0 UNTIL .names.length {
             IF (.scopes[k] == scope) AND .names[k]->equals(name) THEN { RETURN (k) }
@@ -630,9 +655,7 @@ CLASS CommandLineArguments {
         RETURN (NOT_FOUND)
     }
 
-    /// The slot a read of `name` means: the chosen command's, then a global one,
-    /// then (unparsed, so its default) any command's. An undeclared name is a
-    /// programmer error.
+    /// The slot a read of name means: the chosen command's, then a global one, then any command's; halts when undeclared.
     PRIVATE METHOD declared(REFERENCE String name) RETURNS int64 {
         IF .chosen != GLOBAL THEN {
             int64 mine = slotIn(name, .chosen)
@@ -646,7 +669,7 @@ CLASS CommandLineArguments {
         UNREACHABLE! => "CommandLineArguments: an option read or required by a name that was never declared"
     }
 
-    // The option a word on the command line names, among those that apply now.
+    /// The applicable option a command-line word names, or NOT_FOUND.
     PRIVATE METHOD visibleOption(REFERENCE String key, boolean isLong) RETURNS int64 {
         FOR k = 0 UNTIL .names.length {
             IF visible(.scopes[k]) AND namesOption(k, key, isLong) THEN { RETURN (k) }
@@ -654,13 +677,13 @@ CLASS CommandLineArguments {
         RETURN (NOT_FOUND)
     }
 
+    /// Whether key is option k's long name (isLong) or its short name.
     PRIVATE METHOD namesOption(int64 k, REFERENCE String key, boolean isLong) RETURNS boolean {
         IF isLong THEN { RETURN (.names[k]->equals(key)) }
         RETURN ((NOT .shortNames[k]->isEmpty()) AND .shortNames[k]->equals(key))
     }
 
-    // Why an option word applies to nothing here: it belongs to another command,
-    // or to none at all.
+    /// The failure message for an option word that applies to nothing here.
     PRIVATE METHOD misplacedOrUnknown(REFERENCE String key, boolean isLong, REFERENCE String word) RETURNS String {
         FOR k = 0 UNTIL .names.length {
             IF (.scopes[k] != GLOBAL) AND namesOption(k, key, isLong) THEN {
@@ -672,7 +695,7 @@ CLASS CommandLineArguments {
         RETURN (unknown)
     }
 
-    /// `-o, --output <text>` for the help text.
+    /// Option k as the help text spells it, such as `-o, --output <text>`.
     PRIVATE METHOD spelling(int64 k) RETURNS String {
         String value := ""
         IF .kinds[k] == KIND_TEXT THEN { value := " <text>" }
@@ -688,15 +711,15 @@ CLASS CommandLineArguments {
         RETURN (result)
     }
 
-    /// The help line, with the default and whether the option is required.
+    /// Option k's help line, with its default or "(required)".
     PRIVATE METHOD description(int64 k) RETURNS String {
         String result := DUPLICATE .helps[k]
         IF .required[k] == 1 THEN {
             result := ("$1 (required)")->format(.helps[k])
         }
         ELSE IF (.kinds[k] != KIND_FLAG) AND (NOT .defaults[k]->isEmpty()) THEN {
-            // The DECLARED default, never the parsed value: usage() is printed after a
-            // rejected command line too, and must not offer the rejected word as the default.
+            // The declared default, not the parsed value: usage() also follows a rejected
+            // command line, and must not offer the rejected word as the default.
             result := ("$1 (default: $2)")->format(.helps[k], .defaults[k])
         }
         RETURN (result)

@@ -1,9 +1,5 @@
 /*
- MathError.ev — kernel error class. Thrown by Math singleton methods
- on domain errors and by the checked-arithmetic helpers
- (`Math.checkedAdd`, etc.) on overflow. Examples: square root of a
- negative real, log of a non-positive value, integer-overflow on a
- checked op.
+ MathError.ev — the MathError class, raised when arithmetic has no answer.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -13,10 +9,10 @@
 MODULE ENVZN
 
 
-/// Kernel error class. Thrown by Math singleton methods on domain errors and by the checked-arithmetic helpers (`Math.checkedAdd`, etc.) on overflow. Examples: square root of a negative real, log of a non-positive value, integer-overflow on a checked op.
-///
-/// Subclass of Error; adds no new fields.
+/// Raised when arithmetic has no answer: an integer overflow on `+`, `-`, `*` or `^`, an
+/// integer division by zero, or a decimal128 or complex operation that cannot be carried out.
 CLASS MathError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

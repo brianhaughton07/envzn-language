@@ -17,12 +17,9 @@ discharge. So adding a node kind to the grammar without declaring what it must
 prove leaves every program that uses it unaccepted — the safe default, and the
 point of the model.
 
-The first declarations are the eleven obligations experiment E10 proved over
-assignments, calls and FOR-IN loops (Phase 1 of 11), less FOREACH, which the
-language has since withdrawn (E1163). Phase 9 of 11 declares the
-rest, family by family, and writes the rules that discharge them. Until Phase 10
-of 11 nothing fails a build on an outstanding obligation: the ledger is a
-measurement.
+The obligations are declared family by family — assignments, calls and FOR-IN
+loops first — next to the rules that discharge them. Nothing fails a build on
+an outstanding obligation yet: the ledger is a measurement.
 """
 
 from __future__ import annotations
@@ -33,7 +30,7 @@ from typing import Callable
 from compiler.common.ast_node_index import IndexedNode
 
 
-# Applicability is asked of the INDEXED node (Phase 9 of 11, step 2), not the bare
+# Applicability is asked of the INDEXED node, not the bare
 # node: the index entry carries the node's parent and its enclosing declarations,
 # so an obligation owed only in a context ("inside a CONCURRENT body", "a
 # REFERENCE local") says so here. Asked of the bare node, such an obligation was
@@ -44,11 +41,20 @@ from compiler.common.ast_node_index import IndexedNode
 
 
 def always_applies(indexed_node: IndexedNode) -> bool:
-    """The default applicability: the obligation is owed by every node of its kind."""
+    """Does:    the default applicability: the obligation is owed by every node of its kind.
+    When:    obligations_for, for every Obligation declared without `applies_to_node`, and for the
+             plain-assignment copies of ASSIGNMENT_VALUE_TYPED and ASSIGNMENT_TYPES_COMPATIBLE;
+             tests.
+    Expects: indexed_node: the index entry of any node; unread.
+    Returns: True.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return True
 
 
-# A qualifier part is judged by what its own declaration is (2026-11-19). On a
+# A qualifier part is judged by what its own declaration is. On a
 # declaration that is still GENERIC (it has type parameters), it owes the definition
 # claims, which the definition rule judges there. On an INSTANCE (SUBSTITUTE cleared
 # its type parameters) it is a copy, and owes that the instance's arguments satisfy
@@ -57,29 +63,73 @@ def always_applies(indexed_node: IndexedNode) -> bool:
 
 
 def _qualifier_declaration(indexed_node: IndexedNode):
-    """The declaration whose qualifier this node is part of: the nearest one."""
+    """Does:    finds the declaration whose qualifier this node is part of: the nearest one.
+    When:    on_a_generic_declaration.
+    Expects: indexed_node: the index entry of a qualifier part.
+    Returns: the last declaration on the node's chain; None when the chain is empty.
+    Mutates: nothing.
+    Fails:   returns None for a node outside any declaration.
+    Errors:  never.
+    """
     chain = indexed_node.declaration_chain
     return chain[-1] if chain else None
 
 
 def on_a_generic_declaration(indexed_node: IndexedNode) -> bool:
-    """The qualifier's declaration still has type parameters to judge it against."""
+    """Does:    tells whether the qualifier's declaration still has type parameters to judge it
+             against.
+    When:    obligations_for, through the `applies_to_node` of PARAMS_MATCH_CLASS,
+             CONSTRAINT_RESOLVES, ATOM_RESOLVES and CONJUNCTS_PROVEN; on_an_instance.
+    Expects: indexed_node: the index entry of a qualifier part (Qualifier, TypeConstraint,
+             ConstraintConjunction, ConstraintAtom).
+    Returns: True when the nearest declaration has type parameters: a GENERIC declaration, which
+             owes the definition claims.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(getattr(_qualifier_declaration(indexed_node), "type_params", None))
 
 
 def on_an_instance(indexed_node: IndexedNode) -> bool:
-    """The complement: SUBSTITUTE cleared the declaration's type parameters."""
+    """Does:    tells whether SUBSTITUTE cleared the qualifier declaration's type parameters: the
+             complement of on_a_generic_declaration.
+    When:    obligations_for, through the `applies_to_node` of QUALIFIER_ADMITS_INSTANCE.
+    Expects: indexed_node: the index entry of a qualifier part.
+    Returns: True on an INSTANCE, a copy, which owes that the instance's arguments satisfy the
+             qualifier (SUBSTITUTE's admission judges it).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return not on_a_generic_declaration(indexed_node)
 
 
 def an_imported_binding(indexed_node: IndexedNode) -> bool:
-    """A dependency's BIND rebuilt from its sealed `.evir` so this module's template
-    instances can call it (driver/foreign_resolution.foreign_decl_of)."""
+    """Does:    tells whether a BIND is a dependency's, rebuilt from its sealed `.evir` so this
+             module's template instances can call it (driver/foreign_resolution.foreign_decl_of).
+    When:    obligations_for, through the `applies_to_node` of BINDING_FROM_SEALED_DEPENDENCY;
+             a_modules_own_binding.
+    Expects: indexed_node: the index entry of a ForeignDecl.
+    Returns: True when the node's `resolved_from` starts with `evir:`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return str(getattr(indexed_node.node, "resolved_from", "") or "").startswith("evir:")
 
 
 def a_modules_own_binding(indexed_node: IndexedNode) -> bool:
-    """The complement: a BIND this module declares, judged here."""
+    """Does:    tells whether a BIND is one this module declares, judged here: the complement of
+             an_imported_binding.
+    When:    obligations_for, through the `applies_to_node` of BIND_SIGNATURE_CROSSES,
+             ELEMENT_FACTS_KERNEL_ONLY, C_DECLARATION_AGREES and BIND_STRUCTS_COMPLETE.
+    Expects: indexed_node: the index entry of a ForeignDecl.
+    Returns: True unless the bind was rebuilt from a dependency's `.evir`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return not an_imported_binding(indexed_node)
 
 
@@ -92,17 +142,35 @@ COMPLEMENTARY_CHECKS = (
 
 
 def has_initializer(indexed_node: IndexedNode) -> bool:
-    """True for a declaration written with an initial value (`int32 count = 0`).
+    """Does:    tells whether a declaration is written with an initial value (`int32 count = 0`).
+    When:    obligations_for, through the `applies_to_node` of the VarDecl claims about an assigned
+             value: ASSIGNMENT_VALUE_TYPED, ASSIGNMENT_TYPES_COMPATIBLE, DECLARED_BINDING_FORM,
+             VALUE_FORM_FITS, MOVE_NOT_FROM_REFERENCE and MOVE_NOT_FROM_REFERENCE_FIELD.
+    Expects: indexed_node: the index entry of a VarDecl.
+    Returns: True when `init` is not None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A declaration without one (`int32 count`) assigns nothing, so the
-    obligations about an assigned value do not apply to it."""
+    A declaration without one (`int32 count`) assigns nothing, so the obligations about an assigned
+    value do not apply to it.
+    """
     return indexed_node.node.init is not None
 
 
 def names_a_value(indexed_node: IndexedNode) -> bool:
-    """Owed by every name but the `FOREIGN` sentinel of `FOREIGN::bind(…)`: a call's
-    receiver spelled FOREIGN names the bind table, not a value with a type
-    (NAME_TYPED). Nothing rejects the sentinel, so no rule is excused by this."""
+    """Does:    tells whether a name is owed NAME_TYPED: every name but the `FOREIGN` sentinel of
+             `FOREIGN::bind(…)`.
+    When:    obligations_for, through the `applies_to_node` of NAME_TYPED on a VarRef.
+    Expects: indexed_node: the index entry of a VarRef.
+    Returns: False only for a VarRef named FOREIGN in the `obj` field of a MethodCallExpr.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A call's receiver spelled FOREIGN names the bind table, not a value with a type. Nothing rejects
+    the sentinel, so no rule is excused by this.
+    """
     parent = indexed_node.parent
     return not (
         indexed_node.node.name == "FOREIGN"
@@ -115,20 +183,42 @@ _CONCURRENT_BODIES = frozenset({"ConcurrentStmt", "ParallelStmt"})
 
 
 def inside_concurrent_body(indexed_node: IndexedNode) -> bool:
-    """Owed only inside a CONCURRENT or PARALLEL body, which confines what a body may
-    reach. An entry made outside an index has no readable ancestry, so it owes the
-    claim (the pessimistic answer)."""
+    """Does:    tells whether a node sits inside a CONCURRENT or PARALLEL body, which confines what
+             a body may reach.
+    When:    obligations_for, through the `applies_to_node` of CONCURRENT_NO_OUTER_BORROW and
+             CONCURRENT_NO_INSTANCE_CALL; object_shape_proofs, judging SELF_IN_INSTANCE_CONTEXT.
+    Expects: indexed_node: the index entry of any node.
+    Returns: True inside such a body, and for an entry made outside an index, whose ancestry cannot
+             be read (the pessimistic answer).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     inside = indexed_node.has_ancestor_of_kind(_CONCURRENT_BODIES)
     return True if inside is None else inside
 
 
 def is_format_call(indexed_node: IndexedNode) -> bool:
-    """Owed by a `->format(…)` call only (FORMAT_CALL_WELLFORMED)."""
+    """Does:    tells whether a call is a `->format(…)` call.
+    When:    obligations_for, through the `applies_to_node` of FORMAT_CALL_WELLFORMED.
+    Expects: indexed_node: the index entry of a MethodCallExpr.
+    Returns: True when the method is `format`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return indexed_node.node.method == "format"
 
 
 def declares_format_argument(indexed_node: IndexedNode) -> bool:
-    """Owed by a declaration of a `FormatArgument` only (FORMAT_ARGUMENT_CONFINED)."""
+    """Does:    tells whether a declaration declares a `FormatArgument`.
+    When:    obligations_for, through the `applies_to_node` of FORMAT_ARGUMENT_CONFINED.
+    Expects: indexed_node: the index entry of a VarDecl.
+    Returns: True when the declared type's name is FormatArgument.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return getattr(indexed_node.node.type, "name", None) == "FormatArgument"
 
 
@@ -262,25 +352,44 @@ LOOP_VARIABLE_BOUND = Obligation(
 _LOOP_OBLIGATIONS = (LOOP_ITERABLE_TYPED, LOOP_ITERABLE_IS_ITERABLE, LOOP_VARIABLE_BOUND)
 
 
-# ══ Phase 9 of 11, step 4: the families, pasted one at a time from the drafted ══
-# table (scratchpad/phase9/out/obligations_phase9.py, docs/specifications-drafted/
-# phase9-worklist.tsv) as each family's rules learn to discharge them.
+# ══ The families, one at a time, as each family's rules learn to discharge them ══
 
 
 def is_singleton_class(indexed_node: IndexedNode) -> bool:
-    """Applicability for ClassDecl.SINGLETON_SHAPE: SINGLETON."""
+    """Does:    tells whether a class is a SINGLETON.
+    When:    obligations_for, through the `applies_to_node` of SINGLETON_SHAPE on a ClassDecl.
+    Expects: indexed_node: the index entry of a ClassDecl.
+    Returns: True for a SINGLETON.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(node.is_singleton)
 
 
 def is_namespace_class(indexed_node: IndexedNode) -> bool:
-    """Applicability for ClassDecl.NAMESPACE_SHAPE: NAMESPACE."""
+    """Does:    tells whether a class is a NAMESPACE.
+    When:    obligations_for, through the `applies_to_node` of NAMESPACE_SHAPE on a ClassDecl.
+    Expects: indexed_node: the index entry of a ClassDecl.
+    Returns: True for a NAMESPACE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(node.is_namespace)
 
 
 def is_hidden_class(indexed_node: IndexedNode) -> bool:
-    """Applicability for ClassDecl.HIDDEN_SHAPE: HIDDEN."""
+    """Does:    tells whether a class is HIDDEN.
+    When:    obligations_for, through the `applies_to_node` of HIDDEN_SHAPE on a ClassDecl.
+    Expects: indexed_node: the index entry of a ClassDecl.
+    Returns: True for a HIDDEN class.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(node.is_hidden)
 
@@ -399,6 +508,51 @@ UNION_ARM_NOT_LIVE = Obligation(
     owning_family="object-oriented",
 )
 
+
+def reads_a_union_arm(indexed_node: IndexedNode) -> bool:
+    """Does:    tells whether a field access reads an arm of a tagged UNION: `x.<f>.<a>`, where
+             some class of the program declares a field <f> of a UNION whose arms carry WHEN and
+             one of them is <a>.
+    When:    obligations_for, through the `applies_to_node` of UNION_ARM_READ_PROVEN on a
+             FieldAccess.
+    Expects: indexed_node: the index entry of a FieldAccess.
+    Returns: True for such a read; False when the program declares no tagged UNION, or the access
+             is not two fields deep.
+    Mutates: nothing.
+    Fails:   never. A UNION with no WHEN on any arm owes nothing.
+    Errors:  never.
+    """
+    node = indexed_node.node
+    holder = node.obj
+    if type(holder).__name__ != "FieldAccess":
+        return False
+    chain = indexed_node.declaration_chain
+    program = chain[0] if chain and type(chain[0]).__name__ == "Program" else None
+    if program is None:
+        return False
+    arms = {
+        u.name: {f.name for f in u.fields}
+        for u in (getattr(program, "unions", None) or ())
+        if any(getattr(f, "union_tag", None) for f in u.fields)
+    }
+    if not any(node.field in names for names in arms.values()):
+        return False
+    for declared_class in getattr(program, "classes", None) or ():
+        for declared in getattr(declared_class, "fields", None) or ():
+            union_name = getattr(declared.type, "name", None)
+            if declared.name == holder.field and node.field in arms.get(union_name, ()):
+                return True
+    return False
+
+
+# explicit.  Backstops E6119.
+UNION_ARM_READ_PROVEN = Obligation(
+    name="UNION_ARM_READ_PROVEN",
+    meaning="A UNION arm is read only where its tag is proven to name it.",
+    owning_family="object-oriented",
+    applies_to_node=reads_a_union_arm,
+)
+
 # explicit.  Backstops E6098.
 SUPER_INIT_RESOLVED = Obligation(
     name="SUPER_INIT_RESOLVED",
@@ -412,24 +566,6 @@ VALUE_TYPES_FINITE = Obligation(
     meaning="No value type contains itself.",
     owning_family="object-oriented",
 )
-
-# DEAD-CANDIDATE 2026-11-18 (Brian, option A): INHERITANCE_LEGAL and INTERFACES_COMPLETE
-# were each backed by rules in several functions and files; split into one claim per
-# rule below. E6035 / E6091 judge an INTERFACE's EXTENDS, never a class, and E6094 is
-# the method claim SLOT_MODIFY_MATCHES, so none of the three is a ClassDecl claim.
-# # explicit.  Backstops E6089,E6060,E6092,E1102,E1132,E6075,E6035,E6007,E6091.
-# INHERITANCE_LEGAL = Obligation(
-#     name="INHERITANCE_LEGAL",
-#     meaning='EXTENDS/IMPLEMENTS name legal bases: no primitive, no `_cxx*`, a parametric base with its arguments; SINGLETON/VALUE classes neither inherit nor are inherited; ABSTRACT not generic.',
-#     owning_family="object-oriented",
-# )
-#
-# # explicit.  Backstops E6020,E7010,E6094,E6006,E6073,E6097.
-# INTERFACES_COMPLETE = Obligation(
-#     name="INTERFACES_COMPLETE",
-#     meaning='Every implemented interface method is provided with a compatible signature and matching MODIFY.',
-#     owning_family="object-oriented",
-# )
 
 # explicit.  Backstops E6089 (cross_module_diagnostics, the class-name walk).
 BASE_NOT_PRIMITIVE = Obligation(
@@ -536,14 +672,6 @@ HIDDEN_SHAPE = Obligation(
     owning_family="object-oriented",
 )
 
-# DEAD-CANDIDATE 2026-11-18 (Brian, option A): split per rule below.
-# # explicit.  Backstops E2068,E2039,E2038,E6066,E6056,E6057,E3027,E3028,E7029.
-# CLONE_CONSISTENT = Obligation(
-#     name="CLONE_CONSISTENT",
-#     meaning='clone() ⇔ IMPLEMENTS Cloneable; a Cloneable subclass declares its own clone(); no redundant re-IMPLEMENTS; AUTO clone() requirements hold.',
-#     owning_family="object-oriented",
-# )
-
 # explicit.  Backstops E2068,E2039,E2038 (receiver_diagnostics, the Cloneable declaration walk).
 CLONE_DECLARATION_CONSISTENT = Obligation(
     name="CLONE_DECLARATION_CONSISTENT",
@@ -558,22 +686,13 @@ AUTO_CLONE_VALID = Obligation(
     owning_family="object-oriented",
 )
 
-# explicit.  Backstops E1112 (E1113, "no class-typed data fields", was withdrawn by
-# Brian 2026-10-16 — see iterator_diagnostics). Rule-side applicability: iterator classes.
+# explicit.  Backstops E1112 (E1113, "no class-typed data fields", is withdrawn —
+# see iterator_diagnostics). Rule-side applicability: iterator classes.
 ITERATOR_SHAPE = Obligation(
     name="ITERATOR_SHAPE",
     meaning="An iterator class is never held as a field.",
     owning_family="object-oriented",
 )
-
-# DEAD-CANDIDATE 2026-11-18 (Brian, option A): one claim backed by four rules in two
-# files, so no rule could vouch it alone. Split into one claim per rule below.
-# # explicit.  Backstops E7007,E7008,E6094,E6022,E6099,E6105.
-# OVERRIDE_MATCHES_PARENT = Obligation(
-#     name="OVERRIDE_MATCHES_PARENT",
-#     meaning="An override matches the parent's parameter and return types (covariant return allowed) and MODIFY mode; OVERRIDE keyword used exactly where needed.",
-#     owning_family="object-oriented",
-# )
 
 # explicit.  Backstops E7007,E7008 (method_sig_diagnostics._check_override_signature).
 OVERRIDE_SIGNATURE_MATCHES = Obligation(
@@ -675,19 +794,43 @@ INTERFACE_SIGNATURE_LEGAL = Obligation(
 
 
 def binds_by_reference(indexed_node: IndexedNode) -> bool:
-    """Applicability for the =@ source claims (REBIND_SOURCE_*): =@."""
+    """Does:    tells whether a binding is written with `=@`.
+    When:    obligations_for, through the `applies_to_node` of the =@ source claims
+             REBIND_SOURCE_NOT_A_VALUE, REBIND_SOURCE_NOT_A_REFERENCE and REBIND_SOURCE_OUTLIVES, on
+             a VarDecl and an AssignStmt.
+    Expects: indexed_node: the index entry of a VarDecl or AssignStmt.
+    Returns: True when its operator is `=@`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(node.op == "=@")
 
 
 def is_shared_class(indexed_node: IndexedNode) -> bool:
-    """Applicability for ClassDecl.SHARED_SHAPE: SHARED."""
+    """Does:    tells whether a class is SHARED.
+    When:    obligations_for, through the `applies_to_node` of SHARED_SHAPE on a ClassDecl.
+    Expects: indexed_node: the index entry of a ClassDecl.
+    Returns: True for a SHARED class.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(node.is_shared)
 
 
 def returns_from_a_reference_method(indexed_node: IndexedNode) -> bool:
-    """Applicability for ReturnStmt.REFERENCE_RETURN_OUTLIVES: REFERENCE return."""
+    """Does:    tells whether a RETURN sits in a method that returns a REFERENCE.
+    When:    obligations_for, through the `applies_to_node` of REFERENCE_RETURN_OUTLIVES on a
+             ReturnStmt.
+    Expects: indexed_node: the index entry of a ReturnStmt.
+    Returns: True when the nearest declaration returns a REFERENCE or a MUTABLE REFERENCE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(
         getattr(indexed_node.nearest_declaration, "returns_is_reference", False)
         or getattr(indexed_node.nearest_declaration, "returns_is_mutable_reference", False)
@@ -738,15 +881,6 @@ CALL_ARGUMENT_MODES = Obligation(
     owning_family="references-ownership",
 )
 
-# DEAD-CANDIDATE 2026-11-18 (Brian, option A): four rules in four files; split per rule
-# below. E6047 is no call claim — it fires where a REFERENCE binding is established.
-# # explicit.  Backstops E6071,E6048,E5003,E1098,E6047.
-# CALL_RECEIVER_MUTABLE = Obligation(
-#     name="CALL_RECEIVER_MUTABLE",
-#     meaning="A MODIFY method is called on a mutable receiver (not a read-only REFERENCE, not a borrowed source, not a locked source) and only from a MODIFY context when it mutates SELF's fields.",
-#     owning_family="references-ownership",
-# )
-
 # explicit.  Backstops E6071 (param_mutation_diagnostics.diagnose_readonly_ref_mutation).
 RECEIVER_NOT_READ_ONLY = Obligation(
     name="RECEIVER_NOT_READ_ONLY",
@@ -789,16 +923,6 @@ SUBSCRIPT_NOT_REMOVAL = Obligation(
     owning_family="references-ownership",
 )
 
-# DEAD-CANDIDATE 2026-11-19 (Brian, option A): five rules in four files; split per
-# rule below. E5025 was never this claim's (it refuses an array-cell write, the
-# CELL_OPERATOR_FITS place).
-# # explicit.  Backstops E2020,E3023,E3025,E6040,E5025,E1111,E6038.
-# INIT_OPERATOR_FITS = Obligation(
-#     name="INIT_OPERATOR_FITS",
-#     meaning='The operator fits the value: `:=` moves an owning value, `=` copies a copyable one / literal String, `=@` binds a reference; no move out of a REFERENCE or REFERENCE-field source; a value is never assigned to two names.',
-#     owning_family="references-ownership",
-# )
-
 # explicit.  Backstops E1111 (a REFERENCE declaration) and E6038 (`=@` declaring an
 # owned local), both judged by the parser (`stmt_simple`), which stamps the
 # declaration it checked (`VarDecl.binding_form_checked`).
@@ -829,16 +953,6 @@ MOVE_NOT_FROM_REFERENCE_FIELD = Obligation(
     owning_family="references-ownership",
 )
 
-# DEAD-CANDIDATE 2026-11-19 (Brian, option A): three rules in two files; split per
-# rule below. Its "not … primitive" never held: I.F.iv(c.ii) lets `=@` take any
-# place, a primitive one included.
-# # explicit.  Backstops E2075,E6054,E6046.
-# REBIND_SOURCE_VALID = Obligation(
-#     name="REBIND_SOURCE_VALID",
-#     meaning='An =@ source is a valid place (not a literal, primitive or another REFERENCE) that outlives the target.',
-#     owning_family="references-ownership",
-# )
-
 # explicit.  Backstops E2075 (rebind_source_diagnostics). I.F.iv(c.ii).
 REBIND_SOURCE_NOT_A_VALUE = Obligation(
     name="REBIND_SOURCE_NOT_A_VALUE",
@@ -866,17 +980,6 @@ LOCAL_HANDLE_MODE_STABLE = Obligation(
     meaning="A local handle does not flip reference mode.",
     owning_family="references-ownership",
 )
-
-# DEAD-CANDIDATE 2026-11-19 (Brian, option A): split per rule — VALUE_FORM_FITS,
-# MOVE_NOT_FROM_REFERENCE, MOVE_NOT_FROM_REFERENCE_FIELD (above) and
-# REFERENCE_TARGET_REBOUND (below). E1120 checks a subset of E1111 (a REFERENCE
-# field written in an INIT), so it backstops the same claim.
-# # explicit.  Backstops E3023,E3025,E6040,E1111,E6038,E1120.
-# ASSIGN_OPERATOR_FITS = Obligation(
-#     name="ASSIGN_OPERATOR_FITS",
-#     meaning='The operator fits value and target: `:=` moves an owning value, `=` copies a copyable one, `=@` binds a REFERENCE; nothing moves out of a REFERENCE or REFERENCE-field source.',
-#     owning_family="references-ownership",
-# )
 
 # explicit.  Backstops E1111 (reference_op_diagnostics), E1120.
 REFERENCE_TARGET_REBOUND = Obligation(
@@ -991,6 +1094,46 @@ PARAM_MODE_LEGAL = Obligation(
 )
 
 
+def overwrites_an_unsafe_handle_field(indexed_node: IndexedNode) -> bool:
+    """Does:    tells whether a SELF write stores a value into a field of its class declared
+             `UNSAFE.HANDLE`, inside a METHOD.
+    When:    obligations_for, through the `applies_to_node` of HANDLE_FIELD_RELEASED on a
+             SelfAssignStmt.
+    Expects: indexed_node: the index entry of a SelfAssignStmt.
+    Returns: True for a chain-free write of anything but EMPTY whose nearest declaration is a
+             MethodDecl, into a field the nearest enclosing ClassDecl declares as `UNSAFE.HANDLE`.
+    Mutates: nothing.
+    Fails:   never. A write in INIT, CLEANUP, a CONVERSIONS operator or a LAMBDA body, a write of
+             EMPTY, and a write to an inherited field are not owed.
+    Errors:  never.
+    """
+    node = indexed_node.node
+    if node.chain or type(node.expr).__name__ == "NoneLit":
+        return False
+    if type(indexed_node.nearest_declaration).__name__ != "MethodDecl":
+        return False
+    owner = next(
+        (d for d in reversed(indexed_node.declaration_chain) if type(d).__name__ == "ClassDecl"),
+        None,
+    )
+    if owner is None:
+        return False
+    for declared in getattr(owner, "fields", None) or ():
+        if declared.name == node.field:
+            written = declared.type
+            return written.name == "HANDLE" and "UNSAFE" in (written.runtime_adjectives or ())
+    return False
+
+
+# explicit.  Backstops E3053.
+HANDLE_FIELD_RELEASED = Obligation(
+    name="HANDLE_FIELD_RELEASED",
+    meaning="An UNSAFE handle field is released or tested before it is overwritten.",
+    owning_family="references-ownership",
+    applies_to_node=overwrites_an_unsafe_handle_field,
+)
+
+
 # ── family: control-flow ──────────────────────────────────────────────────────────
 
 # explicit.  Backstops E2149.
@@ -1018,6 +1161,13 @@ PARTS_WELLFORMED = Obligation(
 LOOP_INDEX_READONLY = Obligation(
     name="LOOP_INDEX_READONLY",
     meaning="The LOOP index is not written.",
+    owning_family="control-flow",
+)
+
+# explicit.  Backstops E4115.
+LOOP_COUNTER_SPANS_BOUND = Obligation(
+    name="LOOP_COUNTER_SPANS_BOUND",
+    meaning="A loop counter can reach every value of the bound it is compared with.",
     owning_family="control-flow",
 )
 
@@ -1199,7 +1349,7 @@ TARGET_INDEXABLE = Obligation(
     owning_family="arrays-collections",
 )
 
-# explicit.  Backstops E2048,E5025 (E2049 retired 2026-11-19: a cell `:=` is a move).
+# explicit.  Backstops E2048,E5025 (E2049 is retired: a cell `:=` is a move).
 CELL_OPERATOR_FITS = Obligation(
     name="CELL_OPERATOR_FITS",
     meaning="Cell-level =@ is not used on an owning fixed array; cell-level := on a class fixed array has Cloneable elements; object-array relocation uses :=.",
@@ -1243,13 +1393,29 @@ ND_ITERABLE_IS_NDARRAY = Obligation(
 
 
 def has_opaque_receiver(indexed_node: IndexedNode) -> bool:
-    """Applicability for MethodCallExpr.OPAQUE_CALL_LEGAL: opaque receiver."""
+    """Does:    tells whether a call is made on an opaque receiver.
+    When:    nothing: no obligation names it, though its docstring has said it was for
+             MethodCallExpr.OPAQUE_CALL_LEGAL.
+    Expects: indexed_node: the index entry of a MethodCallExpr.
+    Returns: True when the receiver is an OpaqueReceiver or the call carries `opaque_type_arg`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(type(node.obj).__name__ == "OpaqueReceiver" or node.opaque_type_arg is not None)
 
 
 def is_foreign_call(indexed_node: IndexedNode) -> bool:
-    """Applicability for MethodCallExpr.FOREIGN_CALL_BOUND: FOREIGN:: receiver."""
+    """Does:    tells whether a call is a `FOREIGN::` call.
+    When:    obligations_for, through the `applies_to_node` of FOREIGN_CALL_BOUND on a
+             MethodCallExpr.
+    Expects: indexed_node: the index entry of a MethodCallExpr.
+    Returns: True when the receiver is a VarRef named FOREIGN.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(type(node.obj).__name__ == "VarRef" and node.obj.name == "FOREIGN")
 
@@ -1333,7 +1499,7 @@ NOT_FOREIGN_TYPE_KEYWORD = Obligation(
     owning_family="foreign",
 )
 
-# Narrowed 2026-11-18 (Brian, option A): one claim per rule. This one is
+# One claim per rule. This one is
 # validate_foreign_bind_decls's; E2174 and the catalog comparison (E2163 and its
 # family) have claims of their own below, and E2098 has no fire site (dead).
 # explicit.  Backstops E2090,E2091,E2092,E2093,E2094,E2101,E2154,E2159,E2160
@@ -1364,8 +1530,7 @@ C_DECLARATION_AGREES = Obligation(
 # explicit.  Backstops E9042 (driver/sidecars: a `.evir` whose seals do not verify is
 # fatal before any binding is read from it). Owed by a dependency's BIND imported for
 # this module's template instances, in place of the four definition claims, which the
-# dependency's own build proved (Brian's instance-copy ruling, 2026-11-19, applied to
-# bindings).
+# dependency's own build proved (the instance-copy rule, applied to bindings).
 BINDING_FROM_SEALED_DEPENDENCY = Obligation(
     name="BINDING_FROM_SEALED_DEPENDENCY",
     meaning="An imported BIND was read from a dependency's verified `.evir`, whose build judged it.",
@@ -1396,20 +1561,40 @@ HANDLE_CONFINED = Obligation(
 )
 
 
+# Its one use is CALL_RESULT_USED below, which applies to no node kind while I.M (b.ii)
+# stands.
 def in_statement_position(indexed_node: IndexedNode) -> bool:
-    """Applicability for MethodCallExpr.CALL_RESULT_USED: non-void callee in statement position."""
+    """Does:    tells whether a call stands as a statement on its own.
+    When:    for CALL_RESULT_USED, which applies to no node kind while I.M (b.ii) stands.
+    Expects: indexed_node: the index entry of a MethodCallExpr.
+    Returns: True when the parent is an ExprStmt.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(type(indexed_node.parent).__name__ == "ExprStmt")
 
 
 def returns_from_a_pipe_method(indexed_node: IndexedNode) -> bool:
-    """Applicability for ReturnStmt.PIPE_RETURN_WELLFORMED: pipe-returning method."""
+    """Does:    tells whether a RETURN sits in a pipe-returning method.
+    When:    obligations_for, through the `applies_to_node` of PIPE_RETURN_WELLFORMED on a
+             ReturnStmt.
+    Expects: indexed_node: the index entry of a ReturnStmt.
+    Returns: True when the nearest declaration's `return_is_pipe` is set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(getattr(indexed_node.nearest_declaration, "return_is_pipe", False))
 
 
 # ── family: returns ───────────────────────────────────────────────────────────────
 
 # explicit.  Backstops E2029,E7021. Also carries the half of EXPRESSION_HAS_EFFECT
-# that I.M (b.ii) reserves (narrowed 2026-11-18); both return when it is enforced.
+# that I.M (b.ii) reserves; both return when it is enforced.
+# Deliberately inert: Constitution I.M (b.ii) does not require a non-void result to be
+# consumed, so OBLIGATIONS_BY_KIND applies this to no node kind. It is kept for the day that
+# rule is enforced.
 CALL_RESULT_USED = Obligation(
     name="CALL_RESULT_USED",
     meaning="A non-void result is bound, or explicitly discarded with $?.",
@@ -1465,7 +1650,7 @@ RETURN_SHAPE_MATCHES = Obligation(
     owning_family="returns",
 )
 
-# implicit.  Backstops E2017,E2175,E2176.
+# implicit.  Backstops E2017,E2175,E2176,E2182.
 RETURN_VALUE_CONVERTS = Obligation(
     name="RETURN_VALUE_CONVERTS",
     meaning="The returned value converts to the RETURNS type (or is STATUS for a STATUS method).",
@@ -1480,7 +1665,7 @@ PIPE_RETURN_WELLFORMED = Obligation(
 )
 
 # explicit.  Backstops E1032 (the grammar admits no other expression statement).
-# Narrowed 2026-11-18 (Brian): this claimed two things. The enforced half stays here;
+# The enforced half of this claim is here;
 # the reserved half — a non-void result bound or discarded with `$?` (E2029/E7021,
 # Constitution I.M (b.ii)) — is CALL_RESULT_USED's, retired with it until enforced.
 EXPRESSION_HAS_EFFECT = Obligation(
@@ -1495,14 +1680,6 @@ RETURNS_ON_EVERY_PATH = Obligation(
     meaning="A non-void method returns on every path; named slots are populated on every success path.",
     owning_family="returns",
 )
-
-# DEAD-CANDIDATE 2026-11-18 (Brian, option A): split per rule below.
-# # explicit.  Backstops E6050,E6079,E6049,E3029,E2170.
-# SIGNATURE_LEGAL = Obligation(
-#     name="SIGNATURE_LEGAL",
-#     meaning='STATUS is the final RETURNS slot; pipe shapes are legal; REFERENCE returns elide unambiguously; RETURNS positions agree on REFERENCE-ness.',
-#     owning_family="returns",
-# )
 
 # explicit.  Backstops E6050,E6079 (pipe_return_diagnostics._check_signature).
 RETURN_SLOTS_ORDERED = Obligation(
@@ -1541,7 +1718,15 @@ STATUS_CHECKED = Obligation(
 
 
 def has_literal_initializer(indexed_node: IndexedNode) -> bool:
-    """Applicability for VarDecl.INIT_LITERAL_FORM: literal initializer."""
+    """Does:    tells whether a declaration's initializer is a literal.
+    When:    obligations_for, through the `applies_to_node` of INIT_LITERAL_FORM on a VarDecl.
+    Expects: indexed_node: the index entry of a VarDecl.
+    Returns: True when the initializer is an IntLit, FloatLit, StringLit, CharLit, BinaryLit,
+             BoolLit or ComplexLit.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool(type(node.init).__name__ in _LITERAL_KINDS)
 
@@ -1552,7 +1737,14 @@ _LITERAL_KINDS = frozenset(
 
 
 def is_unsafe_qualified(indexed_node: IndexedNode) -> bool:
-    """Applicability for TypeRef.UNSAFE_ADJECTIVE_KNOWN: UNSAFE-qualified."""
+    """Does:    tells whether a type is written with the UNSAFE adjective.
+    When:    obligations_for, through the `applies_to_node` of UNSAFE_ADJECTIVE_KNOWN on a TypeRef.
+    Expects: indexed_node: the index entry of a TypeRef.
+    Returns: True when `runtime_adjectives` holds UNSAFE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = indexed_node.node
     return bool("UNSAFE" in (node.runtime_adjectives or ()))
 
@@ -1573,7 +1765,7 @@ UNSAFE_ADJECTIVE_KNOWN = Obligation(
     owning_family="primitives",
 )
 
-# explicit.  Backstops E1027,E2147.
+# explicit.  Backstops E1027,E2147,E8006.
 LITERAL_FITS_SLOT = Obligation(
     name="LITERAL_FITS_SLOT",
     meaning="The literal's value fits the type it adopts (integer range, octet 0x00..0xFF, finite float magnitude).",
@@ -1622,7 +1814,7 @@ INDEX_IS_INTEGER = Obligation(
     owning_family="primitives",
 )
 
-# explicit.  Backstops E8016,E2136,E2145.
+# explicit.  Backstops E8016,E2136,E2145,E2183.
 INIT_LITERAL_FORM = Obligation(
     name="INIT_LITERAL_FORM",
     meaning="Literal initializers fit their declared primitive (char vs string, binary vs number, octet literal).",
@@ -1675,7 +1867,7 @@ NOT_RETIRED_METHOD = Obligation(
 )
 
 # explicit.  Backstops E9025, E9049 (module_structure_diagnostics.check_source_file_structure).
-# Narrowed 2026-11-19 (option A): the parser's file-kind half is FILE_LAYOUT_LEGAL.
+# The parser's file-kind half is FILE_LAYOUT_LEGAL.
 FILE_DECLARES_A_TYPE = Obligation(
     name="FILE_DECLARES_A_TYPE",
     meaning="Every file declares a MODULE line and at least one type.",
@@ -1697,7 +1889,7 @@ MODULE_NAME_MATCHES = Obligation(
 )
 
 # explicit.  Backstops E9010 (module_structure_diagnostics.check_module_source_set).
-# Narrowed 2026-11-19 (option A): its kernel-shadow half is NO_KERNEL_SHADOW.
+# Its kernel-shadow half is NO_KERNEL_SHADOW.
 TYPE_NAMES_UNIQUE = Obligation(
     name="TYPE_NAMES_UNIQUE",
     meaning="No type name is declared twice in the module.",
@@ -1710,14 +1902,6 @@ NO_KERNEL_SHADOW = Obligation(
     meaning="No module type shadows a kernel name.",
     owning_family="module",
 )
-
-# DEAD-CANDIDATE 2026-11-19 (Brian, option A): two rules; split below.
-# # explicit.  Backstops E2107,E2108.
-# ALIASES_RESOLVE = Obligation(
-#     name="ALIASES_RESOLVE",
-#     meaning='Every ALIAS names an existing qualified type/function and collides with nothing local.',
-#     owning_family="module",
-# )
 
 # explicit.  Backstops E2108 (module_structure_diagnostics._resolve_aliases_per_file).
 ALIASES_UNAMBIGUOUS = Obligation(
@@ -1734,7 +1918,7 @@ ALIAS_TARGETS_EXIST = Obligation(
 )
 
 # explicit.  Backstops E9032, E9033 (driver/manifests.load_entrypoint_manifest). The
-# manifest is the only authority (gh #386): E9015 / E9016 / E9046, which counted
+# manifest is the only authority: E9015 / E9016 / E9046, which counted
 # `start` methods, are retired. The entry class's shape is ENTRY_CLASS_SHAPE.
 ENTRY_POINT_VALID = Obligation(
     name="ENTRY_POINT_VALID",
@@ -1872,10 +2056,19 @@ CONJUNCTS_PROVEN = Obligation(
 )
 
 
-def names_atomic(indexed_node: IndexedNode) -> bool:
-    """Applicability for TypeRef.ATOMIC_ARG_LOCK_FREE: Atomic, _cxxatomic."""
-    node = indexed_node.node
-    return bool(node.name in ("Atomic", "_cxxatomic"))
+# DEAD-CANDIDATE 2026-12-03 — no caller: its one use was ATOMIC_ARG_LOCK_FREE, retired
+# below with parametric Atomic[T]. Remove after a clean full run:
+# def names_atomic(indexed_node: IndexedNode) -> bool:
+#     """Does:    tells whether a type names Atomic or _cxxatomic.
+#     When:    no caller: OBLIGATIONS_BY_KIND applies ATOMIC_ARG_LOCK_FREE to no node kind.
+#     Expects: indexed_node: the index entry of a TypeRef.
+#     Returns: True for those two names.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  never.
+#     """
+#     node = indexed_node.node
+#     return bool(node.name in ("Atomic", "_cxxatomic"))
 
 
 # ── family: concurrency ───────────────────────────────────────────────────────────
@@ -1887,21 +2080,30 @@ CONCURRENT_NO_OUTER_BORROW = Obligation(
     owning_family="concurrency",
 )
 
-# explicit.  Backstops E2050,E2059.
-ATOMIC_ARG_LOCK_FREE = Obligation(
-    name="ATOMIC_ARG_LOCK_FREE",
-    meaning="Atomic[T] / _cxxatomic[T] has a lock-free primitive T.",
-    owning_family="concurrency",
-)
+# DEAD-CANDIDATE 2026-12-03 — parametric Atomic[T] / _cxxatomic[T] is retired and
+# OBLIGATIONS_BY_KIND lists this for no node kind. Remove after a clean full run:
+# # explicit.  Backstops E2050,E2059.
+# ATOMIC_ARG_LOCK_FREE = Obligation(
+#     name="ATOMIC_ARG_LOCK_FREE",
+#     meaning="Atomic[T] / _cxxatomic[T] has a lock-free primitive T.",
+#     owning_family="concurrency",
+# )
 
-# explicit.  Backstops E4110. Rule-side applicability: Mutex receiver.
+# explicit.  Backstops E4110. Rule-side applicability: a Mutex receiver, or a SELF
+# field its class guards (mutex_data_access_diagnostics._guarded_fields) read in a
+# METHOD. concurrency_proofs discharges every other field read; the mutex data-access
+# pass discharges a guarded field's read inside SYNCHRONIZED.
 MUTEX_DATA_IN_SYNCHRONIZED = Obligation(
     name="MUTEX_DATA_IN_SYNCHRONIZED",
-    meaning="Mutex[T].data is read only inside SYNCHRONIZED.",
+    meaning="Data a lock guards (Mutex[T].data, or a field its class touches under "
+    "SYNCHRONIZED) is read only inside SYNCHRONIZED.",
     owning_family="concurrency",
 )
 
 # explicit.  Backstops E4102. Rule-side applicability: inside CONCURRENT.
+# Dormant: VOLATILE is reserved for future use (Constitution I.J (c.i)) and the parser
+# rejects it on a field, so no node kind carries this. It pairs with the dormant E4102 check
+# in concurrent_scope_diagnostics.
 CONCURRENT_NO_VOLATILE_READ = Obligation(
     name="CONCURRENT_NO_VOLATILE_READ",
     meaning="A CONCURRENT body does not read enclosing VOLATILE fields.",
@@ -1963,15 +2165,6 @@ STACKTRACE_IN_METHOD = Obligation(
 
 # Every node kind and the obligations it owes, in report order. Per-node applicability is
 # applied with dataclasses.replace(…, applies_to_node=…), as obligations.py already does.
-
-
-# DEAD-CANDIDATE 2026-11-18 — unused since SERIALIZABLE_SHAPE applies to every class
-# (the AUTO-declaration check, not an IMPLEMENTS clause, decides the shape); it also
-# read the fused IMPLEMENTS strings. Remove with the other dead candidates.
-# def implements_serializable(indexed_node: IndexedNode) -> bool:
-#     """Applicability for ClassDecl.SERIALIZABLE_SHAPE: Serializable."""
-#     node = indexed_node.node
-#     return bool("Serializable" in (node.implements or ()))
 
 
 # ── family: serde ─────────────────────────────────────────────────────────────────
@@ -2272,9 +2465,6 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         TYPE_ARGS_COMPLETE,
         TYPE_ARGS_SATISFY_QUALIFIER,
         TEMPLATE_NOT_EXPANSIVE,
-        # DEAD-CANDIDATE 2026-11-18 (Brian): backstops E2050/E2059, dead since
-        # Phase 8.4 retired `_cxxatomic[T]` / parametric `Atomic[T]`.
-        # replace(ATOMIC_ARG_LOCK_FREE, applies_to_node=names_atomic),
     ),
     "MethodCallExpr": (
         CALL_CALLEE_RESOLVED,
@@ -2298,9 +2488,6 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         replace(FOREIGN_CALL_BOUND, applies_to_node=is_foreign_call),
         OPAQUE_CALL_LEGAL,
         LOAD_ARG_WRITABLE,
-        # DEAD-CANDIDATE 2026-11-18 (Brian): Constitution I.M (b.ii) reserves
-        # mandatory consumption, so no rule can discharge it; restore with the rule.
-        # replace(CALL_RESULT_USED, applies_to_node=in_statement_position),
         CALL_PIPE_CONSUMED,
         NOT_RETIRED_METHOD,
         CALL_TYPE_ARGS,
@@ -2335,13 +2522,10 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         NAMESPACE_SEPARATOR,
         RECEIVER_NOT_EMPTY,
         FIELD_NOT_MOVED_OUT,
+        UNION_ARM_READ_PROVEN,
         RECEIVER_NOT_ARRAY_MEMBER,
         FOREIGN_FIELD_IN_UNSAFE,
         MUTEX_DATA_IN_SYNCHRONIZED,
-        # DEAD-CANDIDATE 2026-11-18: backstops E4102, dormant since the VOLATILE
-        # field modifier was retired in V1 (Constitution I.J); same ruling as
-        # ATOMIC_ARG_LOCK_FREE.
-        # replace(CONCURRENT_NO_VOLATILE_READ, applies_to_node=inside_concurrent_body),
     ),
     "SelfRef": (SELF_TYPED, SELF_IN_INSTANCE_CONTEXT),
     "BinaryExpr": (
@@ -2395,6 +2579,7 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         MOVE_NOT_FROM_REFERENCE_FIELD,
         SMR_REFERENT_NOT_SELF,
         FIXED_ARRAY_NOT_WHOLE_ASSIGNED,
+        HANDLE_FIELD_RELEASED,
     ),
     "StatusLit": (LITERAL_TYPED,),
     # E8014 guards an element write (`s[i] = x`); a plain assignment rebinds a
@@ -2429,7 +2614,7 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
     "ArrayLit": (RESULT_TYPED, ELEMENTS_UNIFORM),
     "ComplexLit": (LITERAL_TYPED, COMPLEX_PARENTHESIZED),
     # `CREATE()` with nothing in it parses as EmptyLit: an allocation, owing what
-    # `CREATE(n)` owes (Brian, 2026-11-18). It has no type of its own to owe, so
+    # `CREATE(n)` owes. It has no type of its own to owe, so
     # LITERAL_TYPED is not among them; its type is the slot's.
     "EmptyLit": (CREATE_INIT_RESOLVED, CREATE_ARGS_CONVERT, CREATE_TYPED),
     "Program": (
@@ -2452,9 +2637,9 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         GROUPS_ACYCLIC,
     ),
     "LambdaExpr": (LAMBDA_PARAMS_PLAIN, LAMBDA_RESULT_ACCEPTED),
-    # Owed until the control-flow family is pasted; unchanged since Phase 7.
+    # Owed until the control-flow family takes them over.
     "ForInStmt": _LOOP_OBLIGATIONS + (LOOP_INDEX_READONLY,),
-    # ── object-oriented (Phase 9 of 11, step 4) ──
+    # ── object-oriented ──
     "MethodDecl": (
         OVERRIDE_SIGNATURE_MATCHES,
         SLOT_MODIFY_MATCHES,
@@ -2510,7 +2695,7 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
     "SuperInitStmt": (SUPER_INIT_RESOLVED,),
     "StructDecl": (STRUCT_FIELDS_PLAIN,),
     "UnionDecl": (UNION_ARMS_HOLDABLE,),
-    # ── references-ownership (Phase 9 of 11, step 4) ──
+    # ── references-ownership ──
     "ReturnStmt": (
         RETURN_NOT_EMPTY_HANDLE,
         replace(REFERENCE_RETURN_OUTLIVES, applies_to_node=returns_from_a_reference_method),
@@ -2519,15 +2704,15 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         replace(PIPE_RETURN_WELLFORMED, applies_to_node=returns_from_a_pipe_method),
     ),
     "PanicStmt": (NO_FIELD_LEFT_MOVED, MESSAGE_TYPED),
-    # ── control-flow (Phase 9 of 11, step 4) ──
+    # ── control-flow ──
     "IfClause": (CONDITION_IS_BOOLEAN,),
     "IfStmt": (IF_CHAIN_PROVEN,),
-    "WhileStmt": (CONDITION_IS_BOOLEAN,),
+    "WhileStmt": (CONDITION_IS_BOOLEAN, LOOP_COUNTER_SPANS_BOUND),
     "ForStmt": (BOUNDS_ARE_INTEGERS,),
     "BreakStmt": (INSIDE_LOOP,),
     "AssertStmt": (CONDITION_IS_BOOLEAN,),
     "WhenValueClause": (PATTERN_TYPED,),
-    "CStyleForStmt": (PARTS_WELLFORMED,),
+    "CStyleForStmt": (PARTS_WELLFORMED, LOOP_COUNTER_SPANS_BOUND),
     "UnreachableStmt": (MESSAGE_TYPED,),
     "ValueMatchStmt": (
         SUBJECT_IS_VALUE,
@@ -2536,7 +2721,7 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
     ),
     "RepeatStmt": (COUNT_IS_INTEGER,),
     "BlockStmt": (LABEL_WELLFORMED,),
-    "DoWhileStmt": (CONDITION_IS_BOOLEAN,),
+    "DoWhileStmt": (CONDITION_IS_BOOLEAN, LOOP_COUNTER_SPANS_BOUND),
     "RecoverClause": (RECOVER_TYPE_IS_ERROR,),
     "UntilStmt": (CONDITION_IS_BOOLEAN,),
     "TryStmt": (TRY_HAS_HANDLER,),
@@ -2546,12 +2731,12 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
         WHEN_UNIQUE,
     ),
     "WhenClause": (PATTERN_TYPED,),
-    # ── arrays-collections (Phase 9 of 11, step 4) ──
+    # ── arrays-collections ──
     "IntDim": (DIM_POSITIVE,),
     "NdForEachStmt": (ND_ITERABLE_IS_NDARRAY,),
     "ConstDim": (DIM_IS_INTEGER_CONSTANT,),
     "ArrayCellExpr": (INTRINSIC_IN_KERNEL,),
-    # ── foreign (Phase 9 of 11, step 4) ──
+    # ── foreign ──
     "ForeignDecl": (
         BIND_SIGNATURE_CROSSES,
         ELEMENT_FACTS_KERNEL_ONLY,
@@ -2565,38 +2750,44 @@ OBLIGATIONS_BY_KIND: dict[str, tuple[Obligation, ...]] = {
     "OpaqueReceiver": (OPAQUE_TYPE_ARG,),
     "ForeignBlockExpr": (RAW_FOREIGN_FORBIDDEN,),
     "ForeignBlockStmt": (RAW_FOREIGN_FORBIDDEN,),
-    # ── returns (Phase 9 of 11, step 4) ──
+    # ── returns ──
     "ExprStmt": (EXPRESSION_HAS_EFFECT,),
     "IsStatusExpr": (STATUS_OPERAND,),
     "MultiReturnStmt": (RETURN_SHAPE_MATCHES,),
-    # ── primitives (Phase 9 of 11, step 4) ──
+    # ── primitives ──
     "PrimitiveDecl": (SIGNATURE_ONLY_IN_KERNEL,),
-    # ── module (Phase 9 of 11, step 4) ──
+    # ── module ──
     "AliasDecl": (ALIAS_RESOLVES,),
-    # ── generics-groups (Phase 9 of 11, step 4) ──
+    # ── generics-groups ──
     "ConstraintAtom": (ATOM_RESOLVES, QUALIFIER_ADMITS_INSTANCE),
     "ConstraintConjunction": (CONJUNCTS_PROVEN, QUALIFIER_ADMITS_INSTANCE),
     "TypeConstraint": (CONSTRAINT_RESOLVES, QUALIFIER_ADMITS_INSTANCE),
     "Qualifier": (PARAMS_MATCH_CLASS, QUALIFIER_ADMITS_INSTANCE),
     "WhenImplementsStmt": (PREDICATE_WELLFORMED,),
     "GroupDecl": (GROUP_MEMBERS_CLASSIFIABLE,),
-    # ── concurrency (Phase 9 of 11, step 4) ──
+    # ── concurrency ──
     "SynchronizedStmt": (SUBJECT_IS_MUTEX,),
     "ConcurrentStmt": (BODY_CONFINED,),
     "ParallelStmt": (INSIDE_CONCURRENT,),
-    # ── style (Phase 9 of 11, step 4) ──
+    # ── style ──
     "SnapshotStmt": (SNAPSHOT_IN_METHOD,),
     "StacktraceStmt": (STACKTRACE_IN_METHOD,),
 }
 
 
 def obligations_for(indexed_node: IndexedNode) -> tuple[Obligation, ...]:
-    """The obligations the indexed node owes, in report order.
+    """Does:    lists the obligations an indexed node owes, in report order.
+    When:    VerdictLedger.open_entry, once per node.
+    Expects: indexed_node: a node index entry, its `kind` the node's class name.
+    Returns: the declared obligations of the node's kind whose `applies_to_node` holds;
+             `(UNDECLARED_KIND,)` for a kind that declares nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an applicability check's exception propagates.
 
-    A node whose kind declares nothing owes `UNDECLARED_KIND` alone. A declared
-    kind keeps only the obligations that apply to this particular node; every
-    declared kind has at least one that always applies, so the answer is never
-    empty and no node is accepted by owing nothing."""
+    Every declared kind has at least one obligation that always applies, so the answer is never
+    empty and no node is accepted by owing nothing.
+    """
     declared = OBLIGATIONS_BY_KIND.get(indexed_node.kind)
     # The kind never said what it must prove, so nothing can prove it.
     if declared is None:

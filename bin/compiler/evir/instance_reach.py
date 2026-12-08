@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/evir/instance_reach.py — which template-instance method bodies this
-# image needs (#76 Phase 7).
+# image needs.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -117,7 +117,7 @@ def _element_copyable(c, modules) -> bool:
     Errors:  never.
 
     When it is False, `clone()` is not kept for the copy, and the class's copy is
-    deleted (decl_class): the array is move-only, as §19.2 says every array is, and a
+    deleted (decl_class): the array is move-only, as every array is, and a
     stray copy is a compile error instead of a call to a `clone()` the element does not
     have.
     """
@@ -229,8 +229,8 @@ def _class_of(expr) -> "str | None":
 
 
 def prune_instance_bodies(root, deps=()):
-    """Does:    stamps `body_pruned` on every template-instance method no reachable code calls (#76
-             Phase 7).
+    """Does:    stamps `body_pruned` on every template-instance method no reachable code
+             calls.
     When:    build_ir's driver (evir/build_ir/driver.py), when the target is monomorphized and
              `EV_MONO_PRUNE` is not `0`.
     Expects: root: the module's IR. deps: the dependency modules, which supply the interfaces and
@@ -373,7 +373,7 @@ def prune_instance_bodies(root, deps=()):
 
 
 def census(root) -> tuple[int, int]:
-    """Does:    counts a module's instance methods and how many were pruned: the Phase 7
+    """Does:    counts a module's instance methods and how many were pruned: the pruning
              measurement.
     When:    build_ir's driver, after prune_instance_bodies, when `EV_MONO_PRUNE_REPORT` is set.
     Expects: root: the module's IR.

@@ -7,8 +7,8 @@
 """The kernel's C++ header text that is not a class body: the generated-file preamble and
 stamp, the error-subclass closure, the topological include order and the include aggregator,
 interface forward declarations, and the FOREIGN glue header with its boundary-POD structs.
-Rendering only. Moved out of compiler/kernel_glue.py in Phase 3 of 11 of the compiler stage
-restructure (experiment E3: kernel_emit imported it, and the emitter may not import the driver)."""
+Rendering only. It lives in cxx_emit because kernel_emit imports it, and the emitter may
+not import the driver."""
 
 from __future__ import annotations
 
@@ -48,14 +48,24 @@ _GEN_STAMP_CACHE: "str | None" = None
 
 
 def _generation_stamp() -> str:
-    """A content-derived provenance stamp: the compiler package's own fingerprint.
+    """Does:    computes a content-derived provenance stamp: the compiler package's own
+             fingerprint, a SHA-256 over every `.py` file under compiler/.
+    When:    every generated kernel header's banner: _header_preamble,
+             render_kernel_includes_hpp, render_kernel_cstructs_h,
+             _render_kernel_foreign_hpp_impl and kernel_emit._render_kernel_struct_headers.
+    Expects: nothing.
+    Returns: `evc:` followed by the first 16 hex digits of the hash; the same string for
+             the rest of the process.
+    Mutates: the module-global _GEN_STAMP_CACHE, filled on the first call.
+    Fails:   a file that cannot be read is left out of the hash, silently.
+    Errors:  never.
 
     Replaces a wall clock. Stable across builds that change nothing, and it moves
     exactly when the emitter that produced the file moves — which is what the old
     `// Generated:` line was actually for. A timestamp instead made every emitted
     header differ every build (marking every module stale) and made emitted output
     undiffable: a dev-vs-prod emit comparison showed 127 files differing, of which
-    only 5 were real. Computed once per process. (2026-09-03.)"""
+    only 5 were real. Computed once per process."""
     global _GEN_STAMP_CACHE
     if _GEN_STAMP_CACHE is None:
         import hashlib
@@ -78,10 +88,17 @@ def _generation_stamp() -> str:
 
 
 def _header_preamble(source_label: str) -> str:
-    """Standard top-of-file header for every auto-emitted kernel `.hpp`.
-    Identifies the file as auto-generated, names the source, stamps a
-    UTC timestamp, and reminds readers that this file is not
-    namespace-wrapped."""
+    """Does:    renders the standard top-of-file banner for an auto-emitted kernel `.hpp`.
+    When:    kernel_emit._render_kernel_header, _render_statics_header and
+             _render_method_definitions_header.
+    Expects: source_label: what the header was generated from, named in its first line.
+    Returns: comment lines that mark the file auto-generated, name the source, carry the
+             _generation_stamp content stamp (not a timestamp), and say the file is not
+             namespace-wrapped; each line ends in a newline.
+    Mutates: appends a spec-trace line when EV_SPEC_TRACE is set.
+    Fails:   never.
+    Errors:  never.
+    """
     ts = _generation_stamp()
     # spec:kernel-header-preamble  (auto-generated banner + timestamp at top of each EV_*.hpp)
     return _spec_trace(
@@ -99,14 +116,19 @@ def _header_preamble(source_label: str) -> str:
 
 
 def error_subclass_closure(program: "Program") -> "list[ClassDecl]":
-    """Walk the EXTENDS chain anchored on `Error` transitively. Returns
-    the closure in topological order — Error itself first, then every
-    class transitively extending Error or one of its subclasses. Order
-    matters: subclasses' `SUPER(...)` calls must see the parent class
-    already declared.
+    """Does:    collects the kernel's error classes: `Error` and every class that extends it,
+             directly or transitively.
+    When:    kernel_emit.render_kernel_units, emitting EV_errors, and
+             kernel_include_order, which leaves these classes out of the per-class order.
+    Expects: program: the kernel Program.
+    Returns: the ClassDecls in topological order — Error first, then each subclass after
+             its parent — so a subclass's `SUPER(...)` sees its parent declared; empty when
+             no class is named `Error`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Phase 8.8 (2026-05-26): anchor switched from `_cxxexception` to
-    `Error`. The kernel root no longer carries an Envzn-surface
+    The anchor is `Error`. The kernel root carries no Envzn-surface
     EXTENDS clause; the closure starts directly from the class named
     `Error`."""
     closure: list = []
@@ -120,7 +142,7 @@ def error_subclass_closure(program: "Program") -> "list[ClassDecl]":
         for c in program.classes:
             if c.name in closure_names:
                 continue
-            # Bare name — same reason as `_topo_order_kernel_classes` above.
+            # Bare name — same reason as `_topo_order_kernel_classes` below.
             parent = class_parent_ref(c)
             if parent is not None and _bare_parent(qualified_edge_name(parent)) in closure_names:
                 closure.append(c)
@@ -132,10 +154,22 @@ def error_subclass_closure(program: "Program") -> "list[ClassDecl]":
 
 
 def _iter_referenced_class_names(node, class_names: set[str], skip_self: str = "") -> set[str]:
-    """Walk every TypeRef AND every string-typed kernel-class reference
-    under `node` (FieldDecl, MethodDecl, InitDecl, method bodies). Collects
-    names that match `class_names`. `skip_self` filters the enclosing
-    class's own name."""
+    """Does:    collects the kernel classes a declaration depends on: every TypeRef and every
+             string-typed kernel-class reference under `node`.
+    When:    _topo_order_kernel_classes, for each class's fields, methods and INITs and
+             each CONVERSIONS host's operators and helpers; class_dependent_unions, for
+             each union arm.
+    Expects: node: an AST node or list (FieldDecl, MethodDecl, InitDecl, a method body,
+             a union field). class_names: the names to match. skip_self: the enclosing
+             class's own name, never reported.
+    Returns: the matching names. A `number`/`complex` type adds its backing value class;
+             a method call on a string literal adds `String`; a `CREATE`/`PANIC` target
+             qualified with a module other than ENVZN adds nothing; a variadic `T...`
+             parameter and a PANIC's resolved INIT parameters add nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.ast_nodes import TypeRef, MethodCallExpr, StringLit
 
     found: set[str] = set()
@@ -172,7 +206,7 @@ def _iter_referenced_class_names(node, class_names: set[str], skip_self: str = "
             # that call site, so it is a real class dependency even though
             # no `String` TypeRef appears in the AST. The signature-only
             # scan misses it; `String.format` becoming a real method
-            # (2026-05-19) made tracking it load-bearing.
+            # made tracking it load-bearing.
             if (
                 isinstance(n, MethodCallExpr)
                 and isinstance(n.obj, StringLit)
@@ -190,8 +224,8 @@ def _iter_referenced_class_names(node, class_names: set[str], skip_self: str = "
                     continue
                 val = getattr(n, fname)
                 if isinstance(val, str) and fname in _STRING_REF_FIELDS:
-                    # A CREATE / PANIC target stores its `mod::` qualifier apart
-                    # (Phase 8 step 4). `ENVZN::X` names the same kernel class
+                    # A CREATE / PANIC target stores its `mod::` qualifier apart.
+                    # `ENVZN::X` names the same kernel class
                     # as a bare `X`, so it is a dependency the same way; any
                     # other module's class is not in this registry.
                     if fname == "class_name" and getattr(n, "class_namespace", None) not in (
@@ -207,11 +241,20 @@ def _iter_referenced_class_names(node, class_names: set[str], skip_self: str = "
 
 
 def _convert_nodes_in(node) -> list:
-    """Every `ConvertExpr` under `node`, as NODES. `_convert_targets_in` below
-    keeps returning bare names because that is all the dependency graph needs;
-    this twin exists so the E9039 report can carry a real span — a diagnostic
-    that cannot point at the offending `x AS T` is a diagnostic the developer
-    cannot act on. (2026-08-25.)"""
+    """Does:    collects every `ConvertExpr` under `node`, as NODES.
+    When:    driver/kernel_header_checks._check_emitted_conversion_order, to put the
+             E9039 caret on a host's first conversion.
+    Expects: node: an AST node or list.
+    Returns: the ConvertExprs, a nested one (inside another's value) included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    `_convert_targets_in` below keeps returning bare names because that is all the
+    dependency graph needs; this twin exists so the E9039 report can carry a real span —
+    a diagnostic that cannot point at the offending `x AS T` is a diagnostic the
+    developer cannot act on.
+    """
     from compiler.common.ast_nodes import ConvertExpr
 
     out: list = []
@@ -231,9 +274,17 @@ def _convert_nodes_in(node) -> list:
 
 
 def _convert_targets_in(node) -> set[str]:
-    """Collect the target type names of every `ConvertExpr` (`x AS T` / `x INTO
-    T`) under `node` — used to add a class→converter-host dependency edge so a
-    class performing a conversion is ordered after the host that defines it."""
+    """Does:    collects the target type names of every `ConvertExpr` (`x AS T` /
+             `x INTO T`) under `node`.
+    When:    _topo_order_kernel_classes, adding class→host and host→host edges, so a
+             class or host performing a conversion is ordered after the host that
+             defines it.
+    Expects: node: an AST node or list.
+    Returns: the target names; a conversion whose target has no name adds nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.ast_nodes import ConvertExpr
 
     found: set[str] = set()
@@ -256,51 +307,21 @@ def _convert_targets_in(node) -> set[str]:
     return found
 
 
-# DEAD-CANDIDATE 2026-10-29 — served only the class→Formatter edge, commented out
-# below (a format call is compiled against Formatter by analyze/format_calls, and
-# String/DynamicString no longer need the edge). Remove after a clean full-suite run.
-# def _has_format_call_with_args(node) -> bool:
-#     """True when `node`'s AST contains a `.format(...)` method call carrying AT
-#     LEAST ONE argument — the marker for the emitter's `Formatter()` rewrite.
-#
-#     `stdio-spec.md` §4.3 has the compiler REDIRECT a `.format(...)` whose args
-#     include a non-String type to `Formatter().format(...)`; that redirect is what
-#     lets `String::formatWith` see only text args (`kernel/src/String.ev:586-592`)
-#     and so keeps String free of kernel dependencies. The rewrite itself lives at
-#     `cxx_emit/emitter/call_format.py:122-131`, and its PRECISE condition is
-#     `_needs_formatter` at `call_format.py:26`.
-#
-#     This test deliberately OVER-APPROXIMATES that condition. `_needs_formatter`
-#     also keys on each argument's static type name (anything but `String` routes
-#     through Formatter), and `_topo_order_kernel_classes` has no `expr_types` to
-#     consult, so there is no way to reproduce it here: any `.format(...)` with one
-#     or more args counts. The consequence is bounded — an extra edge constrains
-#     the emission order slightly and cannot change behaviour. A zero-arg
-#     `.format()` needs no conversion at all and is NOT counted.
-#     """
-#     from compiler.common.ast_nodes import MethodCallExpr
-#     stack = [node]
-#     while stack:
-#         n = stack.pop()
-#         if isinstance(n, MethodCallExpr) and n.method == "format" and n.args:
-#             return True
-#         if isinstance(n, (list, tuple)):
-#             stack.extend(n)
-#         elif hasattr(n, "__dataclass_fields__"):
-#             for fname in n.__dataclass_fields__:
-#                 val = getattr(n, fname)
-#                 if val is not None and not isinstance(val, str):
-#                     stack.append(val)
-#     return False
-
-
 def class_dependent_unions(program: "Program") -> dict[str, set[str]]:
-    """UNION name -> the kernel classes its arms name (a `number`/`complex`/
-    `decimal128` arm names its backing value class). A union whose arms are all
-    primitives/interfaces is absent: it stays in the early EV_unions.hpp. A union
-    listed here gets its OWN header, placed by the topological sort after every
-    class its arms hold by value and before every class that holds it as a field
-    (opaque-union-storage-design §6 item 1)."""
+    """Does:    maps each UNION to the kernel classes its arms name (a `number`/`complex`/
+             `decimal128` arm names its backing value class).
+    When:    _topo_order_kernel_classes, which makes each such union a node, and
+             kernel_emit._render_kernel_struct_headers, which gives it its own header.
+    Expects: program: the kernel Program.
+    Returns: union name -> class names. A union whose arms are all primitives/interfaces
+             is absent: it stays in the early EV_unions.hpp.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A union listed here gets its OWN header, placed by the topological sort after every
+    class its arms hold by value and before every class that holds it as a field.
+    """
     class_names = {c.name for c in program.classes}
     out: dict[str, set[str]] = {}
     for u in getattr(program, "unions", None) or []:
@@ -313,12 +334,24 @@ def class_dependent_unions(program: "Program") -> dict[str, set[str]]:
 
 
 def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[str]:
-    """Topological sort of kernel classes AND CONVERSIONS hosts by dependency.
-    `excluded` is the set of class names handled outside per-class emit (the
-    Error closure + any caller-provided skip set). Edge X→Y means "X depends on
-    Y, so Y must come first." Cycles (e.g., Collection ↔ Iterator) get
-    deterministic alphabetical fallback with iterator-first preference, so
-    `LinkedListIterator` precedes `LinkedList` even inside an SCC.
+    """Does:    sorts the kernel classes, CONVERSIONS hosts and class-dependent unions
+             topologically by dependency.
+    When:    kernel_include_order.
+    Expects: program: the kernel Program. excluded: the class names handled outside
+             per-class emit (the Error closure + any caller-provided skip set).
+    Returns: the node names, each after what it depends on: ready nodes alphabetically
+             (Kahn's algorithm), then, for what a cycle (e.g., Collection ↔ Iterator)
+             leaves, iterators first and the rest as their dependencies are placed,
+             then any truly cyclic remainder alphabetically, iterators first — so
+             `LinkedListIterator` precedes `LinkedList` even inside an SCC.
+    Mutates: nothing.
+    Fails:   never; a class→host or host→host edge that would close a cycle is dropped,
+             and whether that hurts is judged later, from the emitted headers
+             (driver/kernel_header_checks._check_emitted_conversion_order, E9039).
+    Errors:  never.
+
+    Edge X→Y means "X depends on Y, so Y must come first." A namespace that names a
+    kernel STRUCT depends on String, after which EV_structs is stitched in.
 
     V1 Part F piece 4: CONVERSIONS hosts participate as nodes. A host depends on
     the kernel classes its operators/helpers reference (ordered after them); a
@@ -356,6 +389,16 @@ def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[s
     # Transitive class-closure of each host's deps, to detect class→host edges
     # that would create a cycle (host needs the class).
     def _host_needs(host: str) -> set[str]:
+        """Does:    lists every class a CONVERSIONS host needs, directly or through other
+                 classes.
+        When:    adding class→host edges, to drop one that would close a cycle.
+        Expects: host: a CONVERSIONS host's name.
+        Returns: the transitive class closure of the host's class dependencies, as
+                 `deps` stands at the call.
+        Mutates: nothing.
+        Fails:   never; an unknown host yields an empty set.
+        Errors:  never.
+        """
         seen: set[str] = set()
         stack = list(host_class_deps.get(host, set()))
         while stack:
@@ -367,7 +410,13 @@ def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[s
         return seen
 
     def _bare(n: str) -> str:
-        """`Stack<T>` / `Stack[T]` -> `Stack`.
+        """Does:    strips a parent name's generic tail: `Stack<T>` / `Stack[T]` -> `Stack`.
+        When:    adding each class's parent edge.
+        Expects: n: the parent's name as written.
+        Returns: the bare name, stripped of whitespace.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
 
         The parser stores a GENERIC parent with its argument list attached, but
         every table here — `class_names`, `deps`, `per_class_order` — is keyed on
@@ -445,7 +494,8 @@ def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[s
                 if c.name in _host_needs(host):
                     # Dropped so the sort can proceed. Whether the drop actually
                     # HURTS is decided after the order exists — see the E9039
-                    # post-condition at the end of this function. Reporting here
+                    # post-condition, driver/kernel_header_checks.
+                    # _check_emitted_conversion_order. Reporting here
                     # instead fires 29 times on a kernel that builds correctly.
                     continue
                 deps[c.name].add(host)
@@ -458,6 +508,15 @@ def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[s
     # render to NumberConverter / FloatConverter). Mirrors the class→host edges,
     # one node-type wider. Guarded against closing a dependency cycle.
     def _reaches(start: str, target: str) -> bool:
+        """Does:    tests whether `target` is reachable from `start` along `deps`.
+        When:    adding host→host conversion-delegation edges, to drop one that would
+                 close a cycle.
+        Expects: start, target: node names.
+        Returns: True when a path exists; True when start == target.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         seen: set[str] = set()
         stack = [start]
         while stack:
@@ -477,92 +536,8 @@ def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[s
         for t in cv_conv_targets:
             for host in hosts_by_target.get(t, set()) - {cv.name}:
                 if _reaches(host, cv.name):
-                    continue  # see the E9039 post-condition below
+                    continue  # see the E9039 post-condition (driver/kernel_header_checks)
                 deps[cv.name].add(host)
-
-    # class → Formatter edges — the EMITTER-INTRODUCED dependency, the one kind
-    # this source-derived graph cannot see for itself. A `.format(args)` whose
-    # args are not all text is not compiled as a String method at all: per
-    # `stdio-spec.md` §4.3 the compiler redirects it to
-    # `Formatter().format(template, pack)` (`cxx_emit/emitter/call_format.py:122`),
-    # which is precisely the contract `kernel/src/String.ev:586-592` documents and
-    # what lets `String::formatWith` stay text-only. So the emitted header NAMES
-    # `Formatter` while the source never does — and `deps` above is built by
-    # walking the source AST, so without this loop the edge simply does not exist.
-    # Same shape as the class→conversion-host edge further up: a lowering decision
-    # made downstream of the AST that the emission order must still honour.
-    #
-    # The failure it prevents: with the edge missing the sort is free to place
-    # `EV_array.hpp` ahead of `EV_formatter.hpp`, and a CONSUMER TU that includes
-    # `EV_kernel_includes.hpp` dies with `use of undeclared identifier
-    # 'Formatter'`. The kernel's OWN build and `--emit-only` both miss it — the
-    # kernel links fine and the aggregator order only matters to someone reading
-    # the whole set — so nothing short of a module build catches a regression.
-    # DEAD-CANDIDATE 2026-10-29 — the class → Formatter edge served the EMITTER's
-    # `.format(args)` → `Formatter().format(...)` rewrite, which named Formatter in
-    # emitted C++ the source never mentioned. That rewrite is gone: analyze/
-    # format_calls.py writes `CREATE Formatter()->format(...)` into the SOURCE, and a
-    # kernel method body is emitted in EV_method_defs.hpp after every class, so a
-    # body's use of Formatter owes no header order (a template's body is an
-    # instance's, emitted after the kernel headers). Kept, the edge closed a cycle
-    # (DynamicString → Formatter → DynamicString) and refused the kernel.
-    # Probe-verified on the kernel emit; remove after a clean full-suite run.
-    # if "Formatter" in deps:
-    #     def _dep_path(start: str, target: str) -> str:
-    #         """The concrete `start → … → target` chain, for the message below."""
-    #         prev: dict[str, str] = {start: ""}
-    #         queue = [start]
-    #         while queue:
-    #             n = queue.pop(0)
-    #             if n == target:
-    #                 chain = [n]
-    #                 while prev[chain[-1]]:
-    #                     chain.append(prev[chain[-1]])
-    #                 return " → ".join(reversed(chain))
-    #             for x in sorted(deps.get(n, set())):
-    #                 if x not in prev:
-    #                     prev[x] = n
-    #                     queue.append(x)
-    #         return f"{start} → … → {target}"
-    #
-    #     for c in classes:
-    #         # Formatter cannot depend on itself. String is excluded because its
-    #         # zero-kernel-dependency invariant is load-bearing for the header DAG
-    #         # (`kernel/src/String.ev:596-601`): `String::format` / `formatWith`
-    #         # perform the text-only substitution themselves and never construct a
-    #         # Formatter, so no edge is owed and adding one would break the DAG.
-    #         if c.name in ("Formatter", "String"):
-    #             continue
-    #         _fmt = any(_has_format_call_with_args(m) for m in c.methods)
-    #         if not _fmt and c.init is not None:
-    #             _fmt = _has_format_call_with_args(c.init)
-    #         if not _fmt:
-    #             _fmt = any(_has_format_call_with_args(ei)
-    #                        for ei in (c.extra_inits or []))
-    #         if not _fmt:
-    #             continue
-    #         if _reaches("Formatter", c.name):
-    #             # NOT the converter case just above, which DROPS a cycle-closing
-    #             # edge because the class "keeps its raw Convert call" — a
-    #             # documented fallback. There is no fallback for the Formatter
-    #             # rewrite: dropping the edge silently restores the clang error
-    #             # described above, and emitting C++ that clang rejects is the one
-    #             # thing the phase contract forbids. So fail loudly instead —
-    #             # `driver/stage_guard.py`'s sanctioned catch-all converts an
-    #             # escaping exception into the located E9039, which is why this is
-    #             # a `raise` and not a `report_error` (the emit phase stays
-    #             # diagnostic-free).
-    #             raise RuntimeError(
-    #                 f"kernel header topology: class `{c.name}` calls "
-    #                 f"`.format(args)`, which the emitter rewrites to "
-    #                 f"`Formatter().format(...)`, so `EV_formatter.hpp` must be "
-    #                 f"emitted BEFORE `{c.name}`'s header — but Formatter "
-    #                 f"transitively depends on `{c.name}` "
-    #                 f"({_dep_path('Formatter', c.name)}), so no order satisfies "
-    #                 f"both. This needs a design decision, not a dropped edge: "
-    #                 f"break that dependency, or give `{c.name}` a format path "
-    #                 f"that does not construct a Formatter.")
-    #         deps[c.name].add("Formatter")
 
     # StringView is String-free (it references only `char32[]` and itself),
     # so the former String↔StringView cycle no longer exists. The natural
@@ -624,11 +599,18 @@ def _topo_order_kernel_classes(program: "Program", excluded: set[str]) -> list[s
 
 
 def _interface_forward_decls(program: "Program") -> list[str]:
-    """Collect every kernel CLASS / STRUCT name referenced by an
-    interface method's parameters or returns, return forward-declaration
-    lines for the ones that are kernel classes / structs but not yet
-    emitted as full C++ definitions when EV_interfaces.hpp is
-    `#include`d."""
+    """Does:    builds the forward declarations EV_interfaces.hpp needs: one per kernel
+             class, struct or interface named by an interface method's parameters or
+             returns, or by a class method's variadic `T...` parameter.
+    When:    kernel_emit.render_kernel_units, rendering EV_interfaces.hpp.
+    Expects: program: the kernel Program.
+    Returns: the lines, sorted by name: `class N;`, `struct N;`, or
+             `template<typename T, ...> class N;` for a parametric class or interface.
+             A name that is none of the three gets no line.
+    Mutates: appends a spec-trace line per declaration when EV_SPEC_TRACE is set.
+    Fails:   never.
+    Errors:  never.
+    """
     cls_by_name: dict[str, "ClassDecl"] = {c.name: c for c in program.classes}
     struct_names: set[str] = {s.name for s in program.structs}
     iface_by_name = {i.name: i for i in program.interfaces}
@@ -653,13 +635,13 @@ def _interface_forward_decls(program: "Program") -> list[str]:
     fwd_lines: list[str] = []
     for n in sorted(referenced):
         if n in cls_by_name:
-            # Bug #125: a parametric kernel class (e.g. LinkedList[T],
+            # A parametric kernel class (e.g. LinkedList[T],
             # named by an interface method's `RETURNS LinkedList[K]`) must
             # be forward-declared AS A TEMPLATE — a bare `class LinkedList;`
             # collides with the real `template<typename T> class LinkedList`
             # ("redefinition as a different kind of symbol"). Mirror the
             # template head the emitter writes for the definition
-            # (emitter.py: `template<typename T> class Foo`). Forward-
+            # (`template<typename T> class Foo`). Forward-
             # declaring as a template is correct regardless of include order.
             tparams = getattr(cls_by_name[n], "type_params", None)
             if tparams:
@@ -692,8 +674,17 @@ def _interface_forward_decls(program: "Program") -> list[str]:
 
 
 def _bare_parent(n: str) -> str:
-    """`Array<T>` / `Array[T]` -> `Array`. The parser keeps a generic parent's
-    argument list attached; every class table here is keyed on the bare name."""
+    """Does:    strips a parent name's generic tail: `Array<T>` / `Array[T]` -> `Array`.
+    When:    error_subclass_closure, matching each class's parent against the closure.
+    Expects: n: the parent's name as written; it is passed through str().
+    Returns: the bare name, stripped of whitespace.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The parser keeps a generic parent's argument list attached; every class table here
+    is keyed on the bare name.
+    """
     return str(n).split("<", 1)[0].split("[", 1)[0].strip()
 
 
@@ -702,14 +693,22 @@ def kernel_include_order(
     *,
     excluded: set[str] | None = None,
 ) -> list[str]:
-    """The `EV_<stem>` names EV_kernel_includes.hpp includes, in include order —
-    the contiguous block of
-    `#include "EV_<name>.hpp"` lines that ENVZN.hpp references in
-    one place. Order is topological over class-to-class dependencies,
-    with cycles (Collection ↔ Iterator) broken iterator-first.
+    """Does:    lists the `EV_<stem>` names EV_kernel_includes.hpp includes, in include
+             order — the contiguous block of `#include "EV_<name>.hpp"` lines that
+             ENVZN.hpp references in one place.
+    When:    render_kernel_includes_hpp; driver/pipeline._lower_and_emit_kernel, for the
+             E9039 conversion-order check; tests/test_kernel_namespace_struct_order.py.
+    Expects: program: the kernel Program. excluded: class names to leave out, beyond the
+             Error closure (always left out), or None.
+    Returns: EV_enums, EV_interfaces, EV_unions, EV_struct_aliases, EV_errors; then one
+             `EV_<lowercased name>` per class, host and union in the topological order
+             of _topo_order_kernel_classes, with EV_structs and EV_statics right after
+             String; then EV_method_defs, last.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Three bulk-emit files (interfaces, enums, errors) participate in the
-    topo graph as virtual nodes:
+    The bulk-emit files take fixed slots at the head rather than sorted positions:
       - `enums` depends on nothing — emitted first (an interface method may
         take an enum by value).
       - `interfaces` depends on nothing but the enums — emitted second.
@@ -718,7 +717,7 @@ def kernel_include_order(
         String*` parameters, bodies out of line), so the `class String;`
         forward declaration in EV_interfaces is all it needs, and every class
         header after it — a TEMPLATE class's inline `PANIC SomeError(...)`
-        included — sees a complete error type (#332).
+        included — sees a complete error type.
     """
     excluded = excluded or set()
     closure_names = {c.name for c in error_subclass_closure(program)}
@@ -731,7 +730,7 @@ def kernel_include_order(
     #   errors at the head too (declarations only; see the docstring).
     # StringView.hpp takes its natural topo position (after String, after
     # StringViewIterator); its tail carries the out-of-line body for
-    # `String::view()` (Phase 8.5.1 cycle-pair). The String→StringView
+    # `String::view()` (the String/StringView cycle pair). The String→StringView
     # method-body edge has been dropped from the topo dep graph above
     # so the cycle resolves on the single structural edge
     # `StringView → String`.
@@ -752,7 +751,7 @@ def kernel_include_order(
         out.append(f"EV_{cname.lower()}")
         if cname == "String":
             out.append("EV_structs")
-            # The IDENTITY accessors (serde design §4.2, A13): `Identity` is complete
+            # The IDENTITY accessors: `Identity` is complete
             # here, and every body after this point (a NAMESPACE's inline methods in
             # EV_fields.hpp included) may call them.
             out.append("EV_statics")
@@ -769,17 +768,29 @@ def render_kernel_includes_hpp(
     excluded: set[str] | None = None,
     instance_units=None,
 ) -> str:
-    """Render `EV_kernel_includes.hpp`: one `#include "EV_<stem>.hpp"` line per
-    stem of `kernel_include_order`, after the generated-file banner."""
+    """Does:    renders `EV_kernel_includes.hpp`: one `#include "EV_<stem>.hpp"` line per
+             stem, after the generated-file banner and `#pragma once`.
+    When:    kernel_emit.render_kernel_units.
+    Expects: program: the kernel Program. excluded: passed to kernel_include_order.
+             instance_units: the template instances' stems (`iface_stems`,
+             `class_stems`, and optionally `store_stems`), or None.
+    Returns: the file's text. With instance_units, EV_instance_decls leads, then
+             EV_enums, the native-array store stems, EV_interfaces and the interface
+             instances; the class instances go just before EV_method_defs.
+    Mutates: appends a spec-trace line per include when EV_SPEC_TRACE is set.
+    Fails:   never.
+    Errors:  none of its own; a ValueError from list.index if kernel_include_order ever
+             stops returning EV_interfaces or EV_method_defs.
+    """
     out = kernel_include_order(program, excluded=excluded)
     if instance_units is not None:
-        # #76 Phase 6: every instance forward-declared first; an INTERFACE instance
+        # Every instance forward-declared first; an INTERFACE instance
         # is a base a kernel class derives from, so it follows EV_interfaces; a
         # CLASS instance may store a kernel class inline, so it follows every
         # kernel class header — and precedes EV_method_defs, whose bodies use it.
         # A native array's instance holds only its C-struct store (EV_cstructs.h,
         # through EV_foreign.hpp before this file), and kernel classes hold it by
-        # value, so it precedes every one of them (step 0b).
+        # value, so it precedes every one of them.
         # EV_enums first of all: it depends on nothing, and an array of an ENUM
         # names the enum in its instance's signatures.
         at = out.index("EV_interfaces") + 1
@@ -827,6 +838,15 @@ def render_kernel_includes_hpp(
 
 
 def render_kernel_foreign_hpp(program: "Program", foreign_meta) -> str:
+    """Does:    renders `EV_foreign.hpp`, the kernel's FOREIGN BIND support header.
+    When:    kernel_emit.render_kernel_units.
+    Expects: program: the kernel Program. foreign_meta: the manifest `foreign` block, or
+             None.
+    Returns: the file's text, from _render_kernel_foreign_hpp_impl.
+    Mutates: appends spec-trace lines when EV_SPEC_TRACE is set.
+    Fails:   never.
+    Errors:  never.
+    """
     return _render_kernel_foreign_hpp_impl(program, foreign_meta)
 
 
@@ -835,14 +855,26 @@ def render_kernel_foreign_hpp(program: "Program", foreign_meta) -> str:
 # as standalone functions so the kernel FOREIGN header emit no longer touches the
 # retired first-gen emitter at all — the last tie that blocked deleting it. The
 # field lowering for a POD struct is trivial (primitives + nested POD names), so
-# it needs no Emitter/LoweringEnv. Ported verbatim from emit/emitter.py.
+# it needs no Emitter/LoweringEnv.
 # MOVED to primitives.pod_primitive_names() — this was one of two verbatim
 # hand-synced copies (the other in cxx_emit/kernel_emit.py).
 _POD_PRIMITIVE_NAMES = primitives.pod_primitive_names()
 
 
 def _is_pod_fixed_array(t) -> bool:
-    """`T[N]` with one literal extent over a POD scalar: C's `T name[N]`."""
+    """Does:    tests whether a type is `T[N]` with one literal extent over a POD scalar:
+             C's `T name[N]`.
+    When:    _is_pod_compatible_struct_field, and emit_boundary_pod_struct_global, to
+             write the extent.
+    Expects: t: a TypeRef.
+    Returns: True for one positive integer extent over a POD primitive, not an ndarray
+             and with no start dims; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    cxx_emit/kernel_emit.py carries its own copy of this test.
+    """
     dims = getattr(t, "fixed_dims", None) or []
     extent = getattr(dims[0], "value", dims[0]) if len(dims) == 1 else None  # IntDim(15)
     return (
@@ -855,7 +887,18 @@ def _is_pod_fixed_array(t) -> bool:
 
 
 def _is_raw_unsafe_handle(t) -> bool:
-    """`UNSAFE.HANDLE` (and any UNSAFE handle that lowers to a bare C pointer)."""
+    """Does:    tests whether a type is `UNSAFE.HANDLE`, or any UNSAFE handle that lowers to
+             a bare C pointer.
+    When:    _is_pod_compatible_struct_field, and _pod_field_cpp, which spells it `void*`.
+    Expects: t: a TypeRef, or None.
+    Returns: True when the type carries the UNSAFE adjective and its name lowers to a raw
+             pointer; False for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    cxx_emit/kernel_emit.py carries its own copy of this test.
+    """
     return (
         t is not None
         and "UNSAFE" in (getattr(t, "runtime_adjectives", None) or ())
@@ -864,9 +907,21 @@ def _is_raw_unsafe_handle(t) -> bool:
 
 
 def _is_pod_compatible_struct_field(t, module_structs, enum_names, visiting=None):
-    """A STRUCT field is POD-compatible if it's a primitive scalar, an ENUM
-    (int32-shaped), or a POD-compatible STRUCT (transitively). Arrays / String /
-    optional / class handles disqualify it. Mirrors emit/emitter.py."""
+    """Does:    tests whether a STRUCT field's type is POD-compatible: a primitive scalar,
+             an ENUM (int32-shaped), a POD fixed array, a raw UNSAFE handle, or a
+             POD-compatible STRUCT (transitively).
+    When:    _collect_boundary_pod_struct_names and collect_boundary_pod_union_names;
+             itself, for a nested STRUCT.
+    Expects: t: the field's TypeRef, or None. module_structs: STRUCT name -> declaration.
+             enum_names: the ENUM names. visiting: the STRUCTs already on the path, or None.
+    Returns: True when POD-compatible. False for None, an array or optional type, String,
+             a class handle, any other name, and a STRUCT that reaches itself again.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A copy of the same rule lives in cxx_emit/kernel_emit.py.
+    """
     if t is None or getattr(t, "is_array", False) or getattr(t, "is_optional", False):
         return False
     if _is_pod_fixed_array(t):
@@ -889,9 +944,21 @@ def _is_pod_compatible_struct_field(t, module_structs, enum_names, visiting=None
 
 
 def _collect_boundary_pod_struct_names(program) -> set:
-    """STRUCTs crossing a FOREIGN BIND signature that are POD-compatible (all
-    primitive/enum/nested-POD fields, transitively). Mirrors emit/emitter.py —
-    standalone (pure function of `program`, no Emitter state)."""
+    """Does:    collects the STRUCTs that cross a FOREIGN BIND signature and are
+             POD-compatible (all primitive/enum/nested-POD fields, transitively).
+    When:    render_kernel_cstructs_h.
+    Expects: program: the kernel Program.
+    Returns: the names of every STRUCT a BIND's parameter, return or extra return names,
+             plus the STRUCTs nested in their fields, kept only when every field is
+             POD-compatible; empty when the program has no FOREIGN declarations or no
+             STRUCTs.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A pure function of `program`, with no Emitter state. A copy lives in
+    cxx_emit/kernel_emit.py.
+    """
     foreigns = getattr(program, "foreigns", None) or []
     structs = getattr(program, "structs", None) or []
     if not foreigns or not structs:
@@ -931,9 +998,20 @@ def _collect_boundary_pod_struct_names(program) -> set:
 
 
 def _pod_field_cpp(tref, module_name, pod_names) -> str:
-    """C++ type of a boundary-POD struct field — a primitive (primitives.lower)
-    or a nested boundary-POD struct (its `_EV_<module>_<name>` global form).
-    Matches what the first-gen Emitter.emit_type produced for these POD fields."""
+    """Does:    spells the C/C++ type of a boundary-POD struct or union field.
+    When:    emit_boundary_pod_struct_global and emit_boundary_pod_union_global, per field.
+    Expects: tref: the field's TypeRef, which must carry a name. module_name: the
+             module's name. pod_names: the boundary-POD STRUCT names.
+    Returns: `_EV_<module>_<name>` for a nested boundary-POD struct; `void*` for a raw
+             UNSAFE handle; the C spelling where C has its own (`char8` -> char, `binary`
+             -> uint8_t); else the primitive's C++ lowering; else the name unchanged.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  AssertionError when the TypeRef has no name: a compiler bug, never a user
+             error.
+
+    Matches what the first-gen Emitter.emit_type produced for these POD fields.
+    """
     nm = getattr(tref, "name", None)
     assert isinstance(nm, str)  # a boundary-POD field type ref always carries a name
     if nm in pod_names:
@@ -950,13 +1028,23 @@ def _pod_field_cpp(tref, module_name, pod_names) -> str:
 
 
 def emit_boundary_pod_struct_global(s, module_name, pod_names) -> str:
-    """POD-aggregate form at GLOBAL scope, used by FOREIGN BIND shims. Standalone
-    (Step B) — was Emitter.emit_boundary_pod_struct_global; the only Emitter use
-    was emit_type, replaced by _pod_field_cpp (POD fields need no LoweringEnv).
+    """Does:    renders a boundary-POD STRUCT as a C `typedef struct` at GLOBAL scope, the
+             form FOREIGN BIND shims use.
+    When:    render_kernel_cstructs_h, once per boundary-POD STRUCT.
+    Expects: s: the STRUCT declaration. module_name: the module's name. pod_names: the
+             boundary-POD STRUCT names, for nested fields.
+    Returns: `typedef struct _EV_<mod>_<name> { ... } _EV_<mod>_<name>;`, one line per
+             field, a POD fixed array with its `[N]` extent.
+    Mutates: appends spec-trace lines when EV_SPEC_TRACE is set.
+    Fails:   never.
+    Errors:  never.
+
+    Standalone (Step B) — was Emitter.emit_boundary_pod_struct_global; the only Emitter
+    use was emit_type, replaced by _pod_field_cpp (POD fields need no LoweringEnv).
 
     Written as C (a `typedef struct`) so the hand-written C floor includes the
     SAME definition: `STRUCT EvArr` in structs.ev is the one definition of
-    `EvArr`, and `EV_arr.h` only names it (native-array-primitive-design 6a′)."""
+    `EvArr`, and `EV_arr.h` only names it."""
     global_name = c_catalog.envzn_c_name(module_name, s.name)
     lines = _spec_trace("struct-pod-global", ([f"typedef struct {global_name} {{"]))
     for f in s.fields:
@@ -973,8 +1061,17 @@ def emit_boundary_pod_struct_global(s, module_name, pod_names) -> str:
 
 
 def _bind_signature_types(program):
-    """Every TypeRef in a FOREIGN BIND signature of `program`, with its position:
-    ("param", t) or ("return", t)."""
+    """Does:    yields every TypeRef in a FOREIGN BIND signature of `program`, with its
+             position.
+    When:    collect_boundary_pod_union_names and collect_boundary_enum_names.
+    Expects: program: the kernel Program.
+    Returns: a generator of ("param", t) and ("return", t) pairs, per BIND: parameters,
+             then the return, then extra returns (also "return"). A missing type and a
+             non-BIND FOREIGN declaration yield nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for fd in getattr(program, "foreigns", None) or []:
         if not getattr(fd, "is_bind", False):
             continue
@@ -989,10 +1086,20 @@ def _bind_signature_types(program):
 
 
 def collect_boundary_pod_union_names(program) -> set:
-    """UNIONs named in a FOREIGN BIND signature whose arms are all POD primitives
-    (2026-11-12, the kernel's `NumStore` to the SNAPSHOT formatters). Each is emitted
-    as a C `typedef union _EV_<mod>_<name>` in EV_cstructs.h, and the namespace holds
-    only an alias to it — one definition for C and C++, as for a boundary STRUCT."""
+    """Does:    collects the UNIONs named in a FOREIGN BIND signature whose arms are all
+             POD-compatible (the kernel's `NumStore` to the SNAPSHOT formatters).
+    When:    render_kernel_cstructs_h, and kernel_emit._render_kernel_struct_headers.
+    Expects: program: the kernel Program.
+    Returns: the union names; empty when the program has no unions. A STRUCT arm never
+             qualifies, since no STRUCT table is consulted.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Each is emitted as a C `typedef union _EV_<mod>_<name>` in EV_cstructs.h, and the
+    namespace holds only an alias to it — one definition for C and C++, as for a
+    boundary STRUCT.
+    """
     unions = {u.name: u for u in (getattr(program, "unions", None) or [])}
     if not unions:
         return set()
@@ -1006,9 +1113,19 @@ def collect_boundary_pod_union_names(program) -> set:
 
 
 def collect_boundary_enum_names(program) -> set:
-    """ENUMs that are a FOREIGN BIND parameter's type. Each crosses as its int32
-    value (Brian, 2026-11-12), so its cases' values are emitted as C constants in
-    EV_cstructs.h — the C side reads the one definition instead of restating it."""
+    """Does:    collects the ENUMs that are a FOREIGN BIND parameter's type.
+    When:    render_kernel_cstructs_h.
+    Expects: program: the kernel Program.
+    Returns: the enum names; an enum used only as a return or as an array parameter is
+             left out.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Each crosses as its int32 value, so its cases' values are emitted
+    as C constants in EV_cstructs.h — the C side reads the one definition instead of
+    restating it.
+    """
     enum_names = {e.name for e in (getattr(program, "enums", None) or [])}
     return {
         t.name
@@ -1018,7 +1135,14 @@ def collect_boundary_enum_names(program) -> set:
 
 
 def emit_boundary_pod_union_global(u, module_name) -> str:
-    """A boundary UNION as C at global scope: `typedef union _EV_<mod>_<name> {…}`."""
+    """Does:    renders a boundary UNION as C at global scope.
+    When:    render_kernel_cstructs_h, once per boundary-POD union.
+    Expects: u: the UNION declaration. module_name: the module's name.
+    Returns: `typedef union _EV_<mod>_<name> { ... } _EV_<mod>_<name>;`, one line per arm.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     global_name = c_catalog.envzn_c_name(module_name, u.name)
     lines = [f"typedef union {global_name} {{"]
     for f in u.fields:
@@ -1028,7 +1152,17 @@ def emit_boundary_pod_union_global(u, module_name) -> str:
 
 
 def emit_boundary_enum_constants(e, module_name) -> str:
-    """An enum's case values as C constants: `_EV_<mod>_<Enum>_<CASE> = <value>`."""
+    """Does:    renders an enum's case values as C constants:
+             `_EV_<mod>_<Enum>_<CASE> = <value>`, in one anonymous C `enum`.
+    When:    render_kernel_cstructs_h, once per enum that is a BIND parameter; also
+             tests/test_foreign_enum_union.py.
+    Expects: e: the ENUM declaration, every case carrying a value in `raw_values`.
+             module_name: the module's name.
+    Returns: a comment line naming the enum, then `enum { ... };` with the cases in order.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  KeyError when a case has no value: a compiler fault, never a 0-based guess.
+    """
     # The parser gives every case its value — explicit, or the previous one + 1 from 1
     # (decl_toplevel.py) — so a case missing here is a compiler fault, never a 0-based guess.
     raw = e.raw_values
@@ -1041,9 +1175,21 @@ def emit_boundary_enum_constants(e, module_name) -> str:
 
 
 def render_kernel_cstructs_h(program) -> str:
-    """`EV_cstructs.h`: every kernel STRUCT and UNION that crosses a FOREIGN BIND, and
-    the values of every ENUM that is a FOREIGN BIND parameter, as C, at global scope. Included by `EV_foreign.hpp` (C++) and by the C floor
-    (`EV_arr.c`), so the C side and the Envzn side read one definition."""
+    """Does:    renders `EV_cstructs.h`: every kernel STRUCT and UNION that crosses a FOREIGN
+             BIND, and the values of every ENUM that is a FOREIGN BIND parameter, as C, at
+             global scope.
+    When:    kernel_emit.render_kernel_units.
+    Expects: program: the kernel Program.
+    Returns: the file's text: banner, include guard, `<stdint.h>`, `<stdbool.h>` only
+             when a field is `bool`, C typedefs for `char16_t`/`char32_t` only when a
+             field uses one, then the structs, unions and enum constants.
+    Mutates: appends spec-trace lines when EV_SPEC_TRACE is set.
+    Fails:   never.
+    Errors:  never.
+
+    Included by `EV_foreign.hpp` (C++) and by the C floor (`EV_arr.c`), so the C side
+    and the Envzn side read one definition.
+    """
     pod_names = _collect_boundary_pod_struct_names(program)
     boundary = [s for s in (program.structs or []) if s.name in pod_names]
     lines = [
@@ -1086,14 +1232,19 @@ def render_kernel_cstructs_h(program) -> str:
 
 
 def _render_kernel_foreign_hpp_impl(program, foreign_meta) -> str:
-    """V1 Part E — render `EV_foreign.hpp`, the kernel's FOREIGN BIND
-    support header. Three sections, all at GLOBAL scope:
-      1. `#include`s for the manifest `foreign` block (system C headers).
-      2. FOREIGN BIND CONSTANT definitions, as members of `namespace ENVZN`.
-      3. Boundary-POD struct forms `_EV_ENVZN_<name>` for any kernel
-         STRUCT that crosses a FOREIGN BIND signature — the only shape
-         `extern "C"` shims can return without `-Wreturn-type-c-linkage`.
-         Mirrors the module-side mechanism (emitter.emit_boundary_pod_struct_global).
+    """Does:    renders `EV_foreign.hpp`, the kernel's FOREIGN BIND support header (V1 Part E).
+    When:    render_kernel_foreign_hpp, its one caller.
+    Expects: program: the kernel Program. foreign_meta: the manifest `foreign` block
+             (its `headers`), or None.
+    Returns: the file's text, in three sections, all at GLOBAL scope: (1) an `#include`
+             per manifest `foreign` header, `"…"` for a `./` path and `<…>` otherwise;
+             (2) one `const <ctype> _ev_fbc_<NAME> = <NAME>;` per distinct FOREIGN BIND
+             CONSTANT, as members of `namespace ENVZN`; (3) `#include "EV_cstructs.h"`,
+             which holds the boundary-POD struct forms `_EV_ENVZN_<name>` — the only
+             shape `extern "C"` shims can return without `-Wreturn-type-c-linkage`.
+    Mutates: appends spec-trace lines when EV_SPEC_TRACE is set.
+    Fails:   never; a constant whose type has no integer C type is declared `int32_t`.
+    Errors:  never.
 
     The hand-written ENVZN.hpp includes this file at global scope, BEFORE
     `namespace ENVZN` opens — system C headers must not be nested inside
@@ -1116,11 +1267,6 @@ def _render_kernel_foreign_hpp_impl(program, foreign_meta) -> str:
         "#pragma once",
         "",
     ]
-    # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate; no floor
-    # header tests EV_NATIVE_ARRAYS any more. Remove after a clean full run:
-    # from compiler.common.native_gate import native_arrays_on
-    # if native_arrays_on():
-    #     lines += ["#define EV_NATIVE_ARRAYS 1   // HACK: switch gate, removed at the flip", ""]
     headers = list(getattr(foreign_meta, "headers", []) or []) if foreign_meta else []
     for h in headers:
         if h.startswith("./"):
@@ -1131,14 +1277,14 @@ def _render_kernel_foreign_hpp_impl(program, foreign_meta) -> str:
             lines.append(_spec_trace("kernel-foreign-include-system", (f"#include <{h}>")))
     fcs = getattr(program, "foreign_constants", None) or []
     # FOREIGN BIND CONSTANT decls: ONE definition per name, as a member of
-    # `namespace ENVZN`. FOREIGN scope is per file (§17), so several kernel
+    # `namespace ENVZN`. FOREIGN scope is per file (I.N.h), so several kernel
     # files may bind the same system constant and the module owns one member;
     # whether those declarations agree is E2097's decision, made in the
     # analyzer — this loop only lowers the agreed shape. The member lives in
-    # the kernel's namespace, not a global anonymous one (Phase 3.5(d),
-    # 2026-09-08): every consumer includes this header, and a module binding
-    # the same C name at file level owns `<mod>::_ev_fbc_<NAME>`, a different
-    # member, where before it redefined the global one.
+    # the kernel's namespace, not a global anonymous one: every consumer
+    # includes this header, and a module binding the same C name at file level
+    # owns `<mod>::_ev_fbc_<NAME>`, a different member, not a redefinition of
+    # the kernel's.
     if fcs:
         seen: set[str] = set()
         emitted: list = []
@@ -1168,15 +1314,3 @@ def _render_kernel_foreign_hpp_impl(program, foreign_meta) -> str:
     lines.append("")
     lines.append('#include "EV_cstructs.h"')
     return "\n".join(lines) + "\n"
-
-
-# DEAD-CANDIDATE 2026-10-05 — `_generation_timestamp`, no caller. The header
-# banner it fed carries the content stamp `_generation_stamp` instead. Moved here
-# from kernel_glue.py (Phase 6 of 11, E26) as a comment; remove after a clean
-# full-suite run.
-#     def _generation_timestamp() -> str:
-#         """ISO-8601 UTC timestamp stamped into every auto-emitted header. Used
-#         by readers to know when the file was last regenerated. Stripped from
-#         byte-diff verification by the regression sweep filter
-#         (stripped by `bin/tests/golden_normalize.py`'s `_GENERATED` rule)."""
-#         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

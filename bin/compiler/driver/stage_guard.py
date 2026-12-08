@@ -6,10 +6,9 @@
 
 """THE generic catch-all (E9039): the one place an exception escaping lowering,
 verification or emission becomes a located diagnostic instead of a Python
-traceback. Moved out of `cxx_emit/emit_entry.py` (compiler stage restructure,
-Phase 2 of 11) because none of it is about C++: the LLVM emitter will sit under
-the same guard. It is now the one diagnostic site outside analyze/ and verify/;
-`cxx_emit/` and `evir/` hold none.
+traceback. It lives outside `cxx_emit/` because none of it is about C++: the
+LLVM emitter will sit under the same guard. It is now the one diagnostic site
+outside analyze/ and verify/; `cxx_emit/` and `evir/` hold none.
 
 It is deliberately construct-agnostic: it knows nothing about WHAT failed, only
 WHERE, when the failure carries a node. A genuine CES diagnostic
@@ -23,9 +22,17 @@ _MAXIMUM_SEARCH_DEPTH = 6
 
 
 def _child_nodes(node):
-    """The dataclass nodes held directly in `node`'s fields, in field order.
-    Strings and numbers are leaves, not nodes; a list or tuple field
-    contributes each dataclass element it holds."""
+    """Does:    yields the dataclass nodes held directly in `node`'s fields, in field order.
+    When:    _first_descendant_with_line_and_column and _first_descendant_line, one level at
+             a time.
+    Expects: node: a dataclass instance.
+    Returns: a generator of child nodes. Strings, bytes and numbers are leaves, not nodes; a
+             list or tuple field contributes each dataclass element it holds; None is skipped.
+    Mutates: nothing.
+    Fails:   never; a node with no dataclass children yields nothing.
+    Errors:  TypeError from dataclasses.fields when `node` is not a dataclass; both callers
+             check first.
+    """
     for field in dataclasses.fields(node):
         value = getattr(node, field.name, None)
         if value is None or isinstance(value, (str, bytes, int, float, bool)):
@@ -36,10 +43,19 @@ def _child_nodes(node):
 
 
 def _first_descendant_with_line_and_column(node, _depth: int = 0):
-    """The first node at or below `node` that carries BOTH a line and a column,
-    searched breadth-first and depth-capped; None when there is none.
+    """Does:    finds the first node at or below `node` that carries BOTH a line and a column,
+             searched breadth-first and depth-capped.
+    When:    _report_as_unlowerable_construct, to give E9039 a caret and an extent (`at=`) and
+             a file when the failing node has none.
+    Expects: node: the failing AST or IR node, or None, or anything else. _depth: the
+             recursion depth; callers leave it at 0.
+    Returns: the located node; None when there is none, when `node` is None or not a
+             dataclass, or past _MAXIMUM_SEARCH_DEPTH.
+    Mutates: nothing.
+    Fails:   returns None when nothing below carries both.
+    Errors:  never.
 
-    #15 Phase 6. `_first_descendant_line` recovers a line and throws the column
+    `_first_descendant_line` recovers a line and throws the column
     away, so E9039 — the case that motivated this whole workstream — reported
     `file.ev:144:0` where every other migrated diagnostic reports a range.
     Returning the NODE instead of the number lets the reporter take `at=`, which
@@ -47,7 +63,8 @@ def _first_descendant_with_line_and_column(node, _depth: int = 0):
 
     A node with a line but no column is deliberately not accepted here: the
     caller still falls back to `_first_descendant_line` for those, so this can
-    only ever ADD precision."""
+    only ever ADD precision.
+    """
     # Past the depth cap, or not a node at all: nothing to search.
     if node is None or _depth > _MAXIMUM_SEARCH_DEPTH:
         return None
@@ -70,11 +87,19 @@ def _first_descendant_with_line_and_column(node, _depth: int = 0):
 
 
 def _first_descendant_line(node, _depth: int = 0) -> int:
-    """The first nonzero `line` found BELOW `node`, breadth-first, depth-capped;
-    0 when there is none. (The node's own line is the caller's first choice, so
-    this looks only at its descendants.)
+    """Does:    finds the first nonzero `line` BELOW `node`, breadth-first, depth-capped.
+    When:    _report_as_unlowerable_construct, when neither the failing node nor its span
+             carries a line; tests/test_e9039_line_recovery.py.
+    Expects: node: the failing node, or None, or anything else. _depth: the recursion depth;
+             callers leave it at 0.
+    Returns: the line as an int; 0 when there is none, when `node` is None or not a
+             dataclass, or past _MAXIMUM_SEARCH_DEPTH. The node's own line is the caller's
+             first choice, so this looks only at its descendants.
+    Mutates: nothing.
+    Fails:   returns 0 when no descendant has a line.
+    Errors:  never.
 
-    #15 spike 9. `_NodeMeta` (ast_nodes.py) declares only `source_file` and
+    `_NodeMeta` (ast_nodes.py) declares only `source_file` and
     `was_parenthesized`, so `line` exists only on the nodes whose parser branch
     bothered to set it — 49 of 103 AST dataclasses have none, `MethodCallExpr`
     among them. The E9039 catch-all therefore reported `file.ev:0:0` for an
@@ -83,9 +108,10 @@ def _first_descendant_line(node, _depth: int = 0) -> int:
 
     This does not make E9039 a good message — it still says "report the case to
     the Envzn team" for a stale method name — but a real line beats line 0, and
-    it improves every future E9039. #15 Phase 1-2 removes the need by giving
-    every node a span; until then this is the cheap recovery. Retire it when
-    `test_spans.py` requires a span on every diagnostic-bearing node."""
+    it improves every future E9039. Giving every node a span removes the need;
+    until then this is the cheap recovery. Retire it when
+    `test_spans.py` requires a span on every diagnostic-bearing node.
+    """
     # Past the depth cap, or not a node at all: no line to recover.
     if node is None or _depth > _MAXIMUM_SEARCH_DEPTH:
         return 0
@@ -107,8 +133,20 @@ def _first_descendant_line(node, _depth: int = 0) -> int:
 
 
 def _report_as_unlowerable_construct(program, target, exception):
-    """Convert a non-CES exception that escaped lowering, verification or
-    emission into the located E9039 catch-all. Raises in every case."""
+    """Does:    turns a non-CES exception that escaped lowering, verification or emission into
+             the located E9039 catch-all.
+    When:    lowering_guard, on any exception raised inside its block.
+    Expects: program: the Program being built, for its `source_file`. target: the emit
+             target, for its `source_file`. exception: the exception that escaped.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E9039, fatal, so the build fails, located from the failing node's span, its
+             own line and file, or its nearest located descendant. A RecoverableError (a
+             clean CES diagnostic) and a FallbackFired (the census instrument, whose message
+             names the site) are re-raised untouched. With no CES engine (a test, a tool)
+             the original exception is re-raised.
+    """
     from compiler.common import ces
     from compiler.common.ces import RecoverableError, file_of
     from compiler.cxx_emit.fallback_census import FallbackFired
@@ -139,7 +177,6 @@ def _report_as_unlowerable_construct(program, target, exception):
     # relying on it printed `at :173:28` — a line and column against no file at
     # all, precise and unnavigable. `ces.file_of` reads the node's own
     # `source_file` (or its IR span's `file`) and exists for exactly this.
-    # (2026-09-15.)
     located_descendant = _first_descendant_with_line_and_column(failing_node)
     source_file = (
         getattr(failing_span, "file", "")
@@ -150,8 +187,8 @@ def _report_as_unlowerable_construct(program, target, exception):
         or ""
     )
     detail = getattr(exception, "detail", None)  # ShapeMismatchError supplies the shapes
-    # #15 Phase 6 — recover a COLUMN and an extent too, not just a line. This is
-    # the acceptance case for the whole spans workstream: it used to report
+    # Recover a COLUMN and an extent too, not just a line. This is
+    # the acceptance case for spans: it used to report
     # `Main.ev:0:0` for an ordinary typo, and reporting `:144:0` was only half
     # the fix. `at=` supplies the caret and the range; when no descendant
     # carries a column the reporter degrades to the point form as before.
@@ -169,19 +206,27 @@ def _report_as_unlowerable_construct(program, target, exception):
 
 @contextmanager
 def lowering_guard(program, target):
-    """THE one place an exception escaping lowering becomes a located diagnostic.
+    """Does:    runs its block so that an exception escaping lowering becomes a located E9039
+             diagnostic instead of a Python traceback.
+    When:    driver/lowering_sequence.lower_and_verify around lower, verify and sidecar; the
+             pipeline's module and single-file builds around the dispatch plan and each
+             unit's render_text.
+    Expects: program: the Program being built. target: the emit target in play.
+    Returns: a context manager; it yields nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E9039, fatal, so the build fails, for any non-CES exception in the block
+             (_report_as_unlowerable_construct); a RecoverableError and a FallbackFired pass
+             through untouched.
 
-    Wrap any lower → verify → render sequence in this, and an unexpected failure
-    arrives as **E9039** with a file and line instead of a Python traceback in
-    the developer's terminal.
-
-    EXTRACTED 2026-09-15, and the extraction is the point. The guard used to be
+    EXTRACTED, and the extraction is the point. The guard used to be
     two hand-written `try/except` blocks on the module path only; the kernel
     called `build_ir` directly, had no guard at all, and every raw traceback
     seen that day landed on a kernel build. The paths legitimately differ in
     what they EMIT; they never had reason to differ in how they FAIL. One helper,
     so a future entry point inherits the behaviour by construction rather than
-    by memory."""
+    by memory.
+    """
     try:
         yield
     except Exception as exception:  # noqa: BLE001 — the sanctioned generic catch-all

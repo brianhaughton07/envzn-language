@@ -1,5 +1,5 @@
 /*
- Lock.ev — kernel mutual-exclusion primitive.
+ Lock.ev — the Lock class, a mutual-exclusion lock.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -16,70 +16,20 @@ FOREIGN BIND ev_mutex_unlock(UNSAFE.MUTEX h)
 FOREIGN BIND ev_mutex_trylock(UNSAFE.MUTEX h) RETURNS boolean
 
 
-/// Kernel mutual-exclusion primitive.
+/// A mutual-exclusion lock with no data of its own; hold it with
+/// `SYNCHRONIZED lock { ... }`, which releases it on every way out, PANIC included.
+/// Choose Mutex[T] to bundle the lock with the state it protects.
 ///
-/// ──────────────────────────────────────────────────────────────────
-/// PURE SYNCHRONIZATION
-/// ──────────────────────────────────────────────────────────────────
-///
-/// `Lock` is the bare OS-level mutual-exclusion primitive — a thin
-/// Envzn wrapper over `UNSAFE.MUTEX` + pthread shims. It synchronises
-/// access; it does not bundle protected data. The user-facing
-/// `Mutex[T]` (see `Mutex.ev`) composes a `Lock` with a typed `data`
-/// field for the "lock + protected state" pattern; kernel-internal
-/// sites that need pure synchronisation (Channel's buffer lock,
-/// Future.value, ThreadCondition partner) hold a `Lock` directly.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// USAGE
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Use through the SYNCHRONIZED block. The block guarantees the
-/// lock is released when control leaves the block — even via
-/// RETURN, BREAK, or PANIC from inside:
-///
-///     SYNCHRONIZED .myLock {
-///         // critical section
-///         IF .someCondition THEN {
-///             RETURN     // lock still released — guaranteed by block scope
-///         }
-///         .field = newValue
-///     }
-///
-/// The compiler emits an `ENVZN::_ev_lock_guard` (defined in
-/// EV_unsafe_concurrency_native.hpp) over the Lock's `.native`
-/// handle; release happens in the guard's destructor on every exit
-/// path.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// RAW ACQUIRE / RELEASE — narrow uses only
-/// ──────────────────────────────────────────────────────────────────
-///
-/// The acquire() / release() / tryAcquire() methods are exposed for
-/// the rare cases where the lock-and-unlock paths can't be expressed
-/// as a single scope:
-///
-///   - ThreadCondition.wait() / waitFor() take ownership of the lock
-///     internally for the sleep window, then re-acquire it before
-///     returning.
-///   - tryAcquire() for non-blocking optimistic locks, where the
-///     caller wants to bail out if contention is high rather than wait.
-///
-/// Outside those cases: prefer SYNCHRONIZED. Manual acquire/release
-/// is the C-mutex anti-pattern (forget release, leak the lock).
+/// acquire, release and tryAcquire are for the few cases one block cannot express, such as
+/// ThreadCondition's wait. Everywhere else, a manual pair risks a release that never happens.
 CLASS Lock {
 
-    // The underlying OS mutex handle. UNSAFE.MUTEX lowers to
-    // `_UnsafeHandle<pthread_mutex_t>` (a `void*` wrapper that
-    // null-checks on Envzn-side dereference). Heap-allocated by
-    // ev_mutex_create() in INIT, freed by ev_mutex_destroy() in
-    // CLEANUP. INTERNAL access is needed by ThreadCondition's wait
-    // path (which reads `.native` to pass through to pthread_cond_wait)
-    // and by SYNCHRONIZED emit (which constructs `_ev_lock_guard`
-    // over the native handle).
+    // The system mutex, created in INIT and destroyed at CLEANUP; ThreadCondition
+    // and SYNCHRONIZED reach it directly.
     INTERNAL UNSAFE.MUTEX native
 
 
+    /// Creates an unlocked lock.
     INIT() {
         .native = FOREIGN::ev_mutex_create()
     }
@@ -90,31 +40,27 @@ CLASS Lock {
     }
 
 
-    /// Block until the lock is acquired. Used directly by
-    /// ThreadCondition (and similar primitives that need explicit
-    /// acquire/release pairing); everywhere else, prefer the
-    /// SYNCHRONIZED block which guarantees release on every exit
-    /// path.
+    /// Waits until the lock is free, then takes it; prefer SYNCHRONIZED.
+    ///
+    /// Fails:   never.
     MODIFY METHOD acquire() {
         FOREIGN::ev_mutex_lock(.native)
     }
 
 
-    /// Release the lock. Pairs with a previous acquire() on the
-    /// same Lock from the same thread. Calling release() without
-    /// first holding the lock is undefined behaviour at the OS
-    /// level — pthread does not require the implementation to
-    /// detect or report this misuse.
+    /// Releases the lock.
+    ///
+    /// Expects: this thread holds the lock; otherwise the behavior is undefined and not detected.
+    /// Fails:   never.
     MODIFY METHOD release() {
         FOREIGN::ev_mutex_unlock(.native)
     }
 
 
-    /// Non-blocking attempt to acquire the lock. Returns TRUE if
-    /// the caller now holds the lock (and is responsible for
-    /// calling release() exactly once); FALSE if another thread
-    /// currently holds it. Useful for optimistic-locking patterns
-    /// where the caller would rather bail than wait.
+    /// Takes the lock if it is free, without waiting.
+    ///
+    /// Returns: TRUE when this thread now holds the lock and must release it once.
+    /// Fails:   never.
     MODIFY METHOD tryAcquire() RETURNS boolean {
         boolean acquired = FOREIGN::ev_mutex_trylock(.native)
         RETURN (acquired)

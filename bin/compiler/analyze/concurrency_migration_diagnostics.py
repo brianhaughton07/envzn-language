@@ -16,7 +16,7 @@
 #   user module touches a retired identifier, naming the replacement
 #   construct in the message so the migration site is unambiguous.
 #
-#   Spec: ENVZN_CONSTITUTION.md §12 + §28.6 + Appendix
+#   Spec: ENVZN_CONSTITUTION.md I.L + Appendix
 #         "Retired by V1 concurrency rebuild".
 #
 # ── Gate ─────────────────────────────────────────────────────────────────────
@@ -50,11 +50,10 @@
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   _validate_no_retired_concurrency(program, module_name, src)
-#   _walk_stmts(stmts, src)
-#   _walk_stmt(stmt, src)
-#   _walk_expr(expr, src)
 #   _check_type_retirement(typeref, src, line)
 #   _check_class_retirement(class_name, src, line)
+#   _fire_retired(entry, src, line)
+#   _expr_line(expr)
 # ─────────────────────────────────────────────────────────────────────────────
 """Migration-diagnostic pass for the V1 Part H concurrency rebuild.
 
@@ -74,7 +73,6 @@ from compiler.analyze.templates import uses as template_uses
 from compiler.common import ces
 from compiler.analyze.control_flow_scope import index_for, owned
 from compiler.common.ast_nodes import VarRef
-# DEAD-CANDIDATE 2026-10-09 — used only by the retired walk(s) below: AssignStmt, BinaryExpr, BlockStmt, CreateExpr, ExprStmt, FieldAccess, ForInStmt, IfStmt, IndexExpr, MethodCallExpr, ReturnStmt, SynchronizedStmt, ConcurrentStmt, TryStmt, UnaryExpr, VarDecl, WhenImplementsStmt, WhileStmt, MatchStmt
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
@@ -86,21 +84,21 @@ _RETIRED_CLASSES: dict[str, tuple[int, str]] = {
         4090,
         "`Thread` is retired by V1 Part H. Wrap the body in a "
         "`CONCURRENT { … }` block — the runtime spawns a `Task` per body. "
-        "See ENVZN_CONSTITUTION.md §12.",
+        "See ENVZN_CONSTITUTION.md §I.L.",
     ),
     "ThreadSwitchboard": (
         4091,
         "`ThreadSwitchboard` is retired by V1 Part H. Use `MessageBroker[T]` "
         "(one per typed message) — subscriptions are scope-bound to a "
         "`CONCURRENT` block and the broker hot path is lock-free. "
-        "See ENVZN_CONSTITUTION.md §12.",
+        "See ENVZN_CONSTITUTION.md §I.L.",
     ),
     "ThreadInbox": (
         4092,
         "`ThreadInbox` is retired by V1 Part H. A typed receive endpoint "
         "is a `Channel[T]` for point-to-point or a `MessageBroker[T].subscribe(…)` "
         "for broadcast — both scope-bound. "
-        "See ENVZN_CONSTITUTION.md §12.",
+        "See ENVZN_CONSTITUTION.md §I.L.",
     ),
 }
 
@@ -113,7 +111,7 @@ _RETIRED_METHODS: dict[str, tuple[int, str]] = {
         "point-to-point delivery use `Channel.send(value)`; for "
         "broadcast use `MessageBroker.publish(value)`. The mode parameter is "
         "gone — type-keyed dispatch replaces it. "
-        "See ENVZN_CONSTITUTION.md §12.",
+        "See ENVZN_CONSTITUTION.md §I.L.",
     ),
 }
 
@@ -125,14 +123,14 @@ _RETIRED_IDENTS: dict[str, tuple[int, str]] = {
         "`currentThread` is retired by V1 Part H. The compiler-injected "
         "reference to the executing task is now `currentTask`, with the "
         "same operations (`sleep`, `isCancelled`, name read). "
-        "See ENVZN_CONSTITUTION.md §12.",
+        "See ENVZN_CONSTITUTION.md §I.L.",
     ),
     "DeliveryMode": (
         4095,
         "`DeliveryMode` is retired by V1 Part H. Type-keyed dispatch "
         "replaces the enum: `Channel[T]` is point-to-point and "
         "`MessageBroker[T]` is broadcast. The `POINT_TO_POINT` / `BROADCAST` "
-        "cases are gone. See ENVZN_CONSTITUTION.md §12.",
+        "cases are gone. See ENVZN_CONSTITUTION.md §I.L.",
     ),
 }
 
@@ -140,20 +138,32 @@ _RETIRED_IDENTS: dict[str, tuple[int, str]] = {
 def _validate_no_retired_concurrency(
     program: "Program", module_name: str, src: str = "", index=None
 ) -> None:
-    """Fire an E4090–E4095 diagnostic at every reference to the retired
-    pre-rebuild concurrency surface inside an executable body. Skipped for
-    the ENVZN kernel module — those files retire at the file level in
-    H.3 / H.4.
+    """Does:    rejects any reference to the retired pre-rebuild concurrency surface (V1 Part
+             H) inside an executable body, naming the construct that replaces it.
+    When:    the analyzer pipeline's concurrency-migration pass (pipeline_definition); also
+             test_passes and test_concurrency_family_reach.
+    Expects: program: the analyzed Program. module_name: the module being built. src: the
+             fallback source file. index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for the ENVZN kernel module, whose files retire at the file level in
+             H.3 / H.4, nor for a kernel template's instance analyzed elsewhere (D-a: it is
+             the kernel's code). A CREATE of another module's own `Thread` is not judged.
+    Errors:  through _fire_retired, fatal, so the build fails: E4090 / E4091 / E4092 for a
+             VarDecl type, a CREATE, or a bare name of a retired class; E4093 for a
+             `send_message` call; E4094 for `currentThread`; E4095 for `DeliveryMode` or its
+             field access. The file is the enclosing class's.
 
-    Order-free, so it reads the node index (Phase 7 of 11, step 13): every
-    VarDecl, CREATE, call, field access and name inside a METHOD, INIT, extra
-    INIT, CONVERSIONS operator or CLEANUP body, including a lambda's. The walk
-    this replaces started from METHODs, INITs and CLEANUP and descended
-    through fields no node has (`AssignStmt.value`, `ReturnStmt.values`,
-    `MatchStmt.subject`, `WhenImplementsStmt.then_body`, `TryStmt.try_body`,
-    `BlockStmt.stmts`), so a retired name in an assignment, a RETURN, a MATCH
-    subject, a RECOVER arm, any loop but WHILE and FOR-IN, or an operator
-    passed silently into a build that then failed on the missing class."""
+    Order-free, so it reads the node index (Phase 7 of 11, step 13): every VarDecl, CREATE,
+    call, field access and name inside a METHOD, INIT, extra INIT, CONVERSIONS operator or
+    CLEANUP body, including a lambda's. The walk this replaced started from METHODs, INITs
+    and CLEANUP and descended through fields no node has (`AssignStmt.value`,
+    `ReturnStmt.values`, `MatchStmt.subject`, `WhenImplementsStmt.then_body`,
+    `TryStmt.try_body`, `BlockStmt.stmts`), so a retired name in an assignment, a RETURN, a
+    MATCH subject, a RECOVER arm, any loop but WHILE and FOR-IN, or an operator passed
+    silently into a build that then failed on the missing class. `CREATE ENVZN::Thread()` is
+    retired exactly like `CREATE Thread()`: the qualifier is stored apart (Phase 8 step 4).
+    """
     if module_name == "ENVZN":
         return
     # D-a: a kernel template's instance is the kernel's code wherever it is analyzed.
@@ -199,173 +209,15 @@ def _validate_no_retired_concurrency(
             _check_class_retirement(node.name, file, getattr(node, "line", 0))
 
 
-# DEAD-CANDIDATE 2026-10-09 — the class-by-class walk replaced above (Phase 7 of
-# 11, step 13): the entry, `_walk_stmts`, `_walk_stmt` and `_walk_expr`.
-# def _validate_no_retired_concurrency(program: "Program", module_name: str,
-#                                       src: str = "") -> None:
-#     """Walk every method / INIT / CLEANUP body in `program` and fire an
-#     E4090–E4095 diagnostic at every reference to the retired pre-rebuild
-#     concurrency surface. Skipped for the ENVZN kernel module — those
-#     files retire at the file level in H.3 / H.4."""
-#     if module_name == "ENVZN":
-#         return
-#     for c in program.classes:
-#         for m in (getattr(c, "methods", None) or []):
-#             _walk_stmts(getattr(m, "body", None) or [], src)
-#         # Single INIT + extra_inits — the analyzer iterates both per §11.5.
-#         primary_init = getattr(c, "init", None)
-#         if primary_init is not None:
-#             _walk_stmts(getattr(primary_init, "body", None) or [], src)
-#         for i in (getattr(c, "extra_inits", None) or []):
-#             _walk_stmts(getattr(i, "body", None) or [], src)
-#         # `cleanup` is a list of Stmt directly, not a wrapped block.
-#         _walk_stmts(getattr(c, "cleanup", None) or [], src)
-#
-#
-# def _walk_stmts(stmts, src: str) -> None:
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         _walk_stmt(s, src)
-#
-#
-# def _walk_stmt(stmt, src: str) -> None:
-#     if stmt is None:
-#         return
-#     if isinstance(stmt, VarDecl):
-#         # Type-name retirement: `Thread t := …`, `ThreadInbox box := …`.
-#         t = getattr(stmt, "type", None)
-#         if t is not None:
-#             _check_type_retirement(t, src, getattr(stmt, "line", 0))
-#         init = getattr(stmt, "init", None)
-#         if init is not None:
-#             _walk_expr(init, src)
-#         return
-#     if isinstance(stmt, AssignStmt):
-#         _walk_expr(getattr(stmt, "value", None), src)
-#         lhs = getattr(stmt, "target", None) or getattr(stmt, "lhs", None)
-#         if lhs is not None:
-#             _walk_expr(lhs, src)
-#         return
-#     if isinstance(stmt, ExprStmt):
-#         _walk_expr(stmt.expr, src)
-#         return
-#     if isinstance(stmt, ReturnStmt):
-#         for e in (getattr(stmt, "values", None) or []):
-#             _walk_expr(e, src)
-#         return
-#     if isinstance(stmt, IfStmt):
-#         # IfStmt is `if_clause: IfClause(cond, body)` + elif_clauses
-#         # (list[IfClause]) + else_body. Walk each arm.
-#         ic = getattr(stmt, "if_clause", None)
-#         if ic is not None:
-#             _walk_expr(getattr(ic, "cond", None), src)
-#             _walk_stmts(getattr(ic, "body", None) or [], src)
-#         for ec in (getattr(stmt, "elif_clauses", None) or []):
-#             _walk_expr(getattr(ec, "cond", None), src)
-#             _walk_stmts(getattr(ec, "body", None) or [], src)
-#         _walk_stmts(getattr(stmt, "else_body", None) or [], src)
-#         return
-#     if isinstance(stmt, WhileStmt):
-#         _walk_expr(getattr(stmt, "cond", None), src)
-#         _walk_stmts(getattr(stmt, "body", None) or [], src)
-#         return
-#     if isinstance(stmt, ForInStmt):
-#         _walk_expr(getattr(stmt, "iterable", None), src)
-#         _walk_stmts(getattr(stmt, "body", None) or [], src)
-#         return
-#     if isinstance(stmt, MatchStmt):
-#         _walk_expr(getattr(stmt, "subject", None), src)
-#         for arm in (getattr(stmt, "when_clauses", None) or []):
-#             _walk_stmts(getattr(arm, "body", None) or [], src)
-#         return
-#     if isinstance(stmt, WhenImplementsStmt):
-#         _walk_stmts(getattr(stmt, "then_body", None) or [], src)
-#         _walk_stmts(getattr(stmt, "else_body", None) or [], src)
-#         return
-#     if isinstance(stmt, TryStmt):
-#         _walk_stmts(getattr(stmt, "try_body", None) or [], src)
-#         for cl in (getattr(stmt, "catches", None) or []):
-#             _walk_stmts(getattr(cl, "body", None) or [], src)
-#         _walk_stmts(getattr(stmt, "finally_body", None) or [], src)
-#         return
-#     if isinstance(stmt, SynchronizedStmt):
-#         _walk_expr(getattr(stmt, "mutex_expr", None), src)
-#         _walk_stmts(getattr(stmt, "body", None) or [], src)
-#         return
-#     if isinstance(stmt, ConcurrentStmt):
-#         _walk_stmts(getattr(stmt, "body", None) or [], src)
-#         return
-#     if isinstance(stmt, BlockStmt):
-#         _walk_stmts(getattr(stmt, "stmts", None) or [], src)
-#         return
-#     # Other statement shapes — recurse into sub-expressions if present.
-#     for attr in ("expr", "value", "condition"):
-#         e = getattr(stmt, attr, None)
-#         if e is not None:
-#             _walk_expr(e, src)
-#
-#
-# def _walk_expr(expr, src: str) -> None:
-#     if expr is None:
-#         return
-#     if isinstance(expr, CreateExpr):
-#         _check_class_retirement(getattr(expr, "class_name", "") or "", src,
-#                                  getattr(expr, "line", 0))
-#         for a in (expr.args or []):
-#             _walk_expr(a, src)
-#         return
-#     if isinstance(expr, MethodCallExpr):
-#         method = getattr(expr, "method", "") or ""
-#         if method in _RETIRED_METHODS:
-#             code, msg = _RETIRED_METHODS[method]
-#             line = getattr(expr, "line", 0) or _expr_line(expr.obj)
-#             if ces._ces:
-#                 ces._ces.report_fatal(code, src, line, 0)
-#             raise ValueError(f"line {line}: {msg} (E{code})")
-#         _walk_expr(expr.obj, src)
-#         for a in (expr.args or []):
-#             _walk_expr(a, src)
-#         return
-#     if isinstance(expr, FieldAccess):
-#         # `DeliveryMode.POINT_TO_POINT` / `.BROADCAST` — the enum access.
-#         obj = expr.obj
-#         if isinstance(obj, VarRef) and obj.name == "DeliveryMode":
-#             code, msg = _RETIRED_IDENTS["DeliveryMode"]
-#             line = getattr(expr, "line", 0) or _expr_line(obj)
-#             if ces._ces:
-#                 ces._ces.report_fatal(code, src, line, 0)
-#             raise ValueError(f"line {line}: {msg} (E{code})")
-#         _walk_expr(obj, src)
-#         return
-#     if isinstance(expr, VarRef):
-#         if expr.name in _RETIRED_IDENTS:
-#             code, msg = _RETIRED_IDENTS[expr.name]
-#             line = getattr(expr, "line", 0) or 0
-#             if ces._ces:
-#                 ces._ces.report_fatal(code, src, line, 0)
-#             raise ValueError(f"line {line}: {msg} (E{code})")
-#         # A bare `ThreadSwitchboard` or `ThreadInbox` IDENT (used as a
-#         # receiver in `ThreadSwitchboard->registerThread(…)`) carries the
-#         # class name; route through the class-name check.
-#         if expr.name in _RETIRED_CLASSES:
-#             _check_class_retirement(expr.name, src, getattr(expr, "line", 0))
-#         return
-#     if isinstance(expr, IndexExpr):
-#         _walk_expr(expr.obj, src)
-#         _walk_expr(expr.index, src)
-#         return
-#     if isinstance(expr, BinaryExpr):
-#         _walk_expr(expr.left, src)
-#         _walk_expr(expr.right, src)
-#         return
-#     if isinstance(expr, UnaryExpr):
-#         _walk_expr(expr.expr, src)
-#         return
-
-
 def _check_type_retirement(typeref, src: str, line: int) -> None:
-    """Fire if `typeref.name` is a retired concurrency class."""
+    """Does:    rejects a declared type that names a retired concurrency class.
+    When:    _validate_no_retired_concurrency, for each VarDecl's type.
+    Expects: typeref: the TypeRef, or None. src: the source file. line: the declaration's line.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for None, a nameless TypeRef, or a name that is not retired.
+    Errors:  E4090 / E4091 / E4092 through _check_class_retirement; fatal, so the build fails.
+    """
     if typeref is None:
         return
     name = getattr(typeref, "name", None)
@@ -375,14 +227,35 @@ def _check_type_retirement(typeref, src: str, line: int) -> None:
 
 
 def _check_class_retirement(class_name: str, src: str, line: int) -> None:
+    """Does:    rejects a class name that is a retired concurrency class.
+    When:    _validate_no_retired_concurrency, for a CREATE and a bare name;
+             _check_type_retirement.
+    Expects: class_name: the class name. src: the source file. line: the use's line.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a name not in the retirement table.
+    Errors:  E4090 (`Thread`), E4091 (`ThreadSwitchboard`) or E4092 (`ThreadInbox`) through
+             _fire_retired; fatal, so the build fails.
+    """
     if class_name in _RETIRED_CLASSES:
         _fire_retired(_RETIRED_CLASSES[class_name], src, line)
 
 
 def _fire_retired(entry: "tuple[int, str]", src: str, line: int) -> None:
-    """Report one retired-surface use. The ONE place this family reports: the
-    code comes from the retirement tables (E4090–E4095), so it is a variable —
-    and a variable code is a site CHECK B cannot validate, so there is one."""
+    """Does:    reports one use of the retired surface.
+    When:    _validate_no_retired_concurrency and _check_class_retirement: the one place this
+             family reports.
+    Expects: entry: a (code, message) pair from the retirement tables. src: the source file.
+             line: the use's line.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> (E4090-E4095), fatal, so the build fails. With no CES engine, a
+             ValueError carrying the message and the code.
+
+    The code comes from the retirement tables, so it is a variable — and a variable code is a
+    site CHECK B cannot validate, so there is one.
+    """
     code, msg = entry
     if ces._ces:
         ces._ces.report_fatal(code, src, line, 0)
@@ -390,7 +263,14 @@ def _fire_retired(entry: "tuple[int, str]", src: str, line: int) -> None:
 
 
 def _expr_line(expr) -> int:
-    """Walk receiver chain to find a non-zero `line` attribute (up to 8 hops)."""
+    """Does:    finds a line number by walking a receiver chain through `.obj`.
+    When:    _validate_no_retired_concurrency, when a call or field access carries no line.
+    Expects: expr: an expression, or None.
+    Returns: the first non-zero `line` within 8 hops; 0 when none is found.
+    Mutates: nothing.
+    Fails:   returns 0 as above.
+    Errors:  never.
+    """
     seen = 0
     cur = expr
     while cur is not None and seen < 8:

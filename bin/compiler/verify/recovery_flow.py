@@ -15,8 +15,9 @@
 #   points the straight-line walk over-approximates become PRECISE:
 #     • a join whose arms AGREE on the concrete type now COMPILES
 #       (`IF c: a:=CREATE X ELSE: a:=CREATE X` then `X z:=a`);
-#     • a join whose arms DISAGREE (or a genuinely opaque source) fires E2127
-#       (use `WHEN … IS`); a join that flow proves is a NON-subtype fires E2126.
+#     • a join whose arms DISAGREE (or a genuinely opaque source) is legal and
+#       checked at run time: this pass stamps it `checked` (checked
+#       narrowing); a join that flow proves is a NON-subtype fires E2126.
 #
 #   ESCALATE-THE-RESIDUE, ADDITIVE — mirrors verify/escape_flow / loan_flow over
 #   analyze's structural passes. This pass never revokes a straight-line accept;
@@ -25,17 +26,15 @@
 #   for any body with no recovery-flagged IrLet, so a clean build does zero work
 #   here → golden stays byte-identical.
 #
-#   It runs POST-build_ir / PRE-emit from verify/driver.py. A fired E2126/E2127
-#   is a hard error (report_fatal) that stops the build before emit — so the
+#   It runs POST-build_ir / PRE-emit from verify/driver.py. A fired E2126 is a
+#   hard error (report_fatal) that stops the build before emit — so the
 #   `static_cast` build_ir marked on a recovery IrLet is only ever emitted for a
-#   recovery THIS pass proved sound. Handles BOTH the move recovery (`C z := a`,
-#   Phase 3a) and the reference recovery (`REFERENCE C r =@ a`, Phase 3b) — same
-#   provenance model; a borrow does not change its source's concrete type.
-#
-#   Design: docs/specifications-drafted/whole-program-memory-safety-design.md
-#   (verify-phase layering) + the "identity" plan (DESIGN_QUEUE #12).
+#   recovery THIS pass proved sound, and an unproven one is emitted checked.
+#   Handles BOTH the move recovery (`C z := a`) and the reference
+#   recovery (`REFERENCE C r =@ a`) — same provenance model; a borrow
+#   does not change its source's concrete type.
 # ─────────────────────────────────────────────────────────────────────────────
-"""verify Phase 3a/3b — flow-sensitive concrete-type recovery (E2126 / E2127)."""
+"""verify — flow-sensitive concrete-type recovery (E2126; unproven → checked)."""
 
 from __future__ import annotations
 
@@ -43,7 +42,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..evir import nodes as ir
-from compiler.evir.shape_peel import peel as _peel  # see through #48 shape transitions
+from compiler.evir.shape_peel import peel as _peel  # see through shape transitions
 from compiler.common.resolved_type import TypeKind
 from .dataflow import run_forward
 from .ir_cfg import build_module_ir_cfgs
@@ -140,7 +139,7 @@ def merge_prov(states: list) -> ProvState:
 def _prov_of(expr, st: ProvState):
     """Does:    finds the concrete-type provenance an rvalue confers.
     When:    _apply_prov, for a local declaration or a bare-local reassignment.
-    Expects: expr: an IR expression, seen through #48 shape transitions. st: the current
+    Expects: expr: an IR expression, seen through shape transitions. st: the current
              state.
     Returns: a CREATE's concrete class TypeId; a bare local's current provenance (or
              _UNKNOWN when the state has none).
@@ -149,7 +148,7 @@ def _prov_of(expr, st: ProvState):
              answers _UNKNOWN.
     Errors:  never.
     """
-    expr = _peel(expr)  # a `=@` alias bound through a #48 transition keeps its provenance
+    expr = _peel(expr)  # a `=@` alias bound through a transition keeps its provenance
     if isinstance(expr, ir.IrCreate):
         return expr.cls
     if isinstance(expr, ir.IrVarRef) and expr.binding == ir.Binding.LOCAL:
@@ -168,7 +167,7 @@ def _apply_prov(st: ProvState, stmt) -> None:
     Errors:  never.
 
     A REFBIND `=@` binds a borrow — its provenance is still the source's concrete type,
-    so the same rule applies; recover on a REFBIND is Phase 3b.
+    so the same rule applies.
     """
     if isinstance(stmt, ir.IrLet):
         st.prov[stmt.name] = _prov_of(stmt.init, st)
@@ -192,7 +191,7 @@ def _recovery_target(stmt):
     build_ir set `recover=True` on the downcast SHAPE (target class is a proper subtype
     of the init's static type); this pass decides whether flow PROVES that downcast
     sound. Handles BOTH the move recovery (`C z := a`, target kind CLASS) and the
-    REFERENCE recovery (`REFERENCE C r =@ a`, Phase 3b — target kind REFERENCE): the
+    REFERENCE recovery (`REFERENCE C r =@ a`, target kind REFERENCE): the
     provenance question is identical.
     """
     if not getattr(stmt, "recover", False):
@@ -225,7 +224,7 @@ def _source_prov(stmt, st: ProvState):
     """
     init = _peel(
         stmt.init if isinstance(stmt, ir.IrLet) else stmt.value
-    )  # see through the #48 reference-source transition
+    )  # see through the reference-source transition
     # A PARAMETER carries no provenance of its own, but a runtime `WHEN p IS C`
     # arm gives it one (`_apply_narrow`), so it is read the same way as a local.
     if isinstance(init, ir.IrVarRef) and init.binding in (ir.Binding.LOCAL, ir.Binding.PARAM):
@@ -247,9 +246,8 @@ def find_recovery_violations(cfg, u: "TypeUniverse") -> list:
     Fails:   never.
     Errors:  never; it reports nothing (run_verify fires 2126 as E2126).
 
-    Point-wise, over the fixpoint out-states (same shape as loan_flow). Before the
-    checked-narrowing change (LENS_LOWERING_DESIGN.md Q15–Q19) an unknown provenance
-    was E2127 (use `WHEN … IS`).
+    Point-wise, over the fixpoint out-states (same shape as loan_flow). An unknown
+    provenance is not an error: the narrowing is checked at run time.
     """
     out_states = run_forward(cfg, bottom=ProvState, transfer=_transfer_prov, merge=merge_prov)
     reachable = cfg.reachable_from_entry()
@@ -268,7 +266,7 @@ def find_recovery_violations(cfg, u: "TypeUniverse") -> list:
             if target is not None:
                 proven = _source_prov(stmt, st)
                 if proven is _UNKNOWN:
-                    # Not proven: legal, and checked at run time (Q15–Q19). Code 0
+                    # Not proven: legal, and checked at run time. Code 0
                     # is the verdict "stamp `checked`", not a diagnostic.
                     violations.append((stmt, 0, target, None))
                 elif not _class_is_or_extends(u, proven, target):
@@ -350,7 +348,7 @@ def diagnose_module_recovery(evir: "EvIR", cfgs: dict | None = None) -> list:
              sites `checked`; tests/test_recovery_flow.py.
     Expects: evir: the EvIR; `evir.types` supplies the is-a relation (the universe lives on
              the EvIR, not the IrModule). cfgs: the shared `{MethodId: IrCfg}` cache the
-             verify driver builds ONCE (over `evir.root`) and threads in (#5), or None (the
+             verify driver builds ONCE (over `evir.root`) and threads in, or None (the
              standalone test path), in which case it builds its own.
     Returns: `[(owner, method_name, node, code, target, proven)]`, owner and method_name
              read from each MethodId; empty when no body has a recovery site. verify's own
@@ -363,9 +361,8 @@ def diagnose_module_recovery(evir: "EvIR", cfgs: dict | None = None) -> list:
     if cfgs is None:
         cfgs = build_module_ir_cfgs(evir.root)
     out: list = []
-    # The cfg map is keyed by `MethodId` since Phase 3 — the old
-    # `(class_id, method_name)` tuple silently overwrote overloads, losing 27
-    # kernel CFGs. Unpack from the id rather than from a tuple shape.
+    # The cfg map is keyed by `MethodId` — a `(class_id, method_name)` tuple
+    # would silently overwrite overloads. Unpack from the id rather than from a tuple shape.
     for _mid, cfg in cfgs.items():
         cid, mname = _mid.owner, _mid.name
         block_stmts: list = []
@@ -399,7 +396,7 @@ def narrowing_key(node) -> tuple:
 def stamp_checked(node, targets: set):
     """Does:    marks `checked=True` on every recovery site whose `narrowing_key` is in
              `targets` — the narrowings flow left unproven, which the emitter realises as
-             a run-time check (LENS_LOWERING_DESIGN.md Q15–Q19).
+             a run-time check.
     When:    verify/driver.py run_verify, over `evir.root`, when any site went unproven;
              _stamp_field, recursing.
     Expects: node: an EvIR node or IrModule (anything else is returned as is). targets:

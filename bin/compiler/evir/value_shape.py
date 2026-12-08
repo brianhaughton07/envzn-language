@@ -15,18 +15,15 @@
 # VOID — all fall through to VALUE, which is correct: they are bare C++ values or
 # void, never owning handles or borrows).
 #
-# SCOPE of #1a sub-step A (this file, INERT): only the TYPE-DERIVABLE shapes are
-# stamped —
+# THE RULES. An IrVarRef first takes its BINDING-dependent shape from build_ir's
+# per-method context (_varref_shape: a param's param_value_shape, an `=@`-flipped
+# or REFERENCE local, an owned handle local). Every other node takes the shape its
+# TYPE gives —
 #   • a REFERENCE type (ref_shape IMMUT/MUTABLE) → BORROW (`const T*` / `T*`)
 #   • a SHARED/WEAK reference or an owned CLASS/INTERFACE → OWNING
 #   • an `IrCall` whose callee RETURNS REFERENCE (returns_reference) → BORROW
 #   • everything else (primitive/struct/value-class/enum/group/status/void/…) → VALUE
-# The BINDING-dependent BORROW cases — a *borrowed* String/ByteBuffer param that
-# lowers to `const T*` rather than `_ev_unique<T>` — are NOT decided here yet:
-# that predicate (is_handle_abi_class) lives in cxx_emit today and evir must not
-# import cxx_emit (import cycle). Sub-step B relocates the predicate to a shared
-# home (type_universe) and refines the CLASS/INTERFACE arm; until a reader exists
-# the field is inert, so an owning-vs-borrow imprecision here changes no emit.
+# The emitter (cxx_emit) and verify/shape_flow read the stamp.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -77,11 +74,11 @@ def _varref_shape(node, u, ctx) -> "ValueShape | None":
         # `=@` borrow SHADOWS a later owning local of the same name.
         # `HashBucket.insert` does exactly that: `MUTABLE REFERENCE ... node =@
         # .data[j]` inside a loop, then an owning `CollisionNode node := CREATE ...`
-        # after it. The owning `node` inherited BORROW and was passed to a
-        # `CollisionNode` slot, which the shape verifier rightly rejects
-        # ("argument #1 to `insertAt` has representation shape BORROW ... required
-        # OWNING"). It went unseen for as long as statement-position calls were
-        # invisible to the passes — CallKind made them visible.
+        # after it. Were the owning `node` to inherit BORROW and be passed to a
+        # `CollisionNode` slot, the shape verifier would rightly reject it (an
+        # argument to `insertAt` "has representation shape BORROW ... required
+        # OWNING"). CallKind makes statement-position calls visible to the passes,
+        # so such a call is checked.
         #
         # The node's OWN evidence outranks the name: a real borrow is either
         # REFERENCE-typed or an L-8 flipped handle (`flipped_handle`).
@@ -147,7 +144,7 @@ def classify_value_shape(node: "ir.IrExpr", u: "TypeUniverse", ctx=None) -> Valu
     if rs is RefShape.IMMUT or rs is RefShape.MUTABLE:
         return ValueShape.BORROW  # `const T*` / `T*`
     # A SHARED MUTABLE REFERENCE is a STRONG handle, `_ev_shared<T>`: the holder
-    # co-owns its SHARED CLASS referent (shared-arc-design.md R3). WEAK stays the
+    # co-owns its SHARED CLASS referent. WEAK stays the
     # `_ev_weak<T>` observer.
     if rs is RefShape.SHARED or rs is RefShape.WEAK:
         return ValueShape.OWNING  # `_ev_shared<T>` / `_ev_weak<T>`
@@ -310,10 +307,8 @@ def _tuple_map(seq, fn):
 
 def stamp_synth_shapes(root, u: "TypeUniverse"):
     """Does:    stamps value_shape on IrExpr nodes still at the VALUE default across every class,
-             namespace and conversion of the module (#48 #1a POST-PASS).
-    When:    build_ir's driver (evir/build_ir/driver.py), after normalize_constant_reads. The
-             `synthesize_codecs` call it once followed is commented out there as a DEAD-CANDIDATE
-             (2026-10-21).
+             namespace and conversion of the module (a POST-PASS).
+    When:    build_ir's driver (evir/build_ir/driver.py), after normalize_constant_reads.
     Expects: root: the module's IR. u: the type universe.
     Returns: `root` itself when nothing changed; otherwise a copy with the restamped classes,
              namespaces and conversions.
@@ -321,8 +316,8 @@ def stamp_synth_shapes(root, u: "TypeUniverse"):
     Fails:   never.
     Errors:  never.
 
-    Written for the IrExpr nodes codec_synthesis built directly, which bypass build_ir's
-    per-node stamp and so still carry the VALUE default. VALUE-only (see `_stamp_body`):
+    Written for IrExpr nodes built directly, which bypass build_ir's per-node stamp and
+    so still carry the VALUE default. VALUE-only (see `_stamp_body`):
     main-path emit is untouched and golden stays byte-identical; only nodes that missed
     the stamp gain their shapes, which lets the field-driven emitter reach them (removes
     the `_emit_borrow_arg` VALUE fallback).
@@ -404,8 +399,8 @@ def param_value_shape(p, u: "TypeUniverse") -> ValueShape:
              referent (`const T*` / `T*`), OWNING for a non-heap one (a handle by const-ref), BORROW
              for a value-class or array referent, VALUE_REF for a primitive or type parameter.
              Otherwise: OWNING for a LOAD param; VALUE for a variadic one; VALUE_REF for a value
-             class; OWNING for an owning class or interface param, BORROW for a plain one
-             (Bug #292/#302 borrow ABI); VALUE_REF for a non-owning type parameter; VALUE for
+             class (`T` by value, moved or copied); OWNING for an owning class or interface param, BORROW for a plain one
+             (the borrow ABI); VALUE_REF for a non-owning type parameter; VALUE for
              everything else.
     Mutates: nothing.
     Fails:   never.
@@ -413,14 +408,13 @@ def param_value_shape(p, u: "TypeUniverse") -> ValueShape:
 
     The SINGLE definition of "what shape is a param". It is a HAND-MAINTAINED MIRROR of
     `cxx_emit/type_lowering.lower_param`, which already asks it for a plain REFERENCE
-    param (#48 #3 is to have `lower_param` delegate here wholly, so the two cannot
-    drift). gh #151 moved a REFERENCE to a heap class to BORROW and a `REFERENCE K` on a
-    type parameter to VALUE_REF; arrays joined BORROW in lockstep with `lower_param`
-    (Brian, 2026-09-16).
+    param (having `lower_param` delegate here wholly, so the two cannot drift, is not
+    built yet). A REFERENCE to a heap class is BORROW and a `REFERENCE K` on a type
+    parameter is VALUE_REF; arrays are BORROW in lockstep with `lower_param`.
     """
     t = p.type
     # REFERENCE param — MIRRORS lower_param's IMMUT/MUTABLE branch precisely
-    # (type_lowering.py:225-262), so the stamped shape matches the emitter's
+    # (cxx_emit/type_lowering.lower_param), so the stamped shape matches the emitter's
     # `_cur_ref_var_names` / `.get()` partition byte-for-byte:
     #   • MUTABLE ref, OR a ref to a NON-heap-class → `const _ev_unique<T>&`
     #     (a handle by const-ref, is_ref_var=False) → OWNING (`.get()`-able);
@@ -431,7 +425,7 @@ def param_value_shape(p, u: "TypeUniverse") -> ValueShape:
         inner = t.inner if t.kind is TypeKind.REFERENCE else t
         if inner.kind in _OWNING_KINDS:
             tid = inner.head.decl
-            # gh #151 borrow-ABI unification: a REFERENCE to a HEAP class now
+            # Borrow-ABI unification: a REFERENCE to a HEAP class
             # lowers to `const T*` / `T*` (mutable), not `const T&` / a handle
             # const-ref — so the stamped shape is BORROW for both. That is what
             # routes `DUPLICATE key` to `_ev_duplicate_ref<T>` and stops
@@ -446,24 +440,23 @@ def param_value_shape(p, u: "TypeUniverse") -> ValueShape:
             # VALUE_CLASS branch), so BORROW — which is what makes _recv_form pick
             # `->` instead of the value-dot default.
             return ValueShape.BORROW
-        # gh #151 — a `REFERENCE K` param lowers to `_ev_borrow_t<K>`, whose
+        # A `REFERENCE K` param lowers to `_ev_borrow_t<K>`, whose
         # concrete shape is not decided until instantiation (`const C*` for a heap
         # class, `const K&` for a primitive / VALUE CLASS). It stays VALUE_REF,
         # which is the honest stamp: VALUE_REF accepts EVERY producer shape
         # (shape_flow._bridgeable), which is exactly right for a consumer whose
         # form is unknown. Stamping BORROW instead would claim more than is known
-        # and the verifier correctly rejected a primitive key — "argument #0 to
-        # `hash` has representation shape VALUE which cannot be lowered into the
+        # and the verifier would correctly reject a primitive key: its argument to
+        # `hash` "has representation shape VALUE which cannot be lowered into the
         # parameter's required BORROW shape". The one consumer that must
         # discriminate is `DUPLICATE`, and it keys on the operand's TYPE rather
         # than its shape (expr_operator._e_IrDuplicate).
-        # ARRAY / ND-ARRAY referent → BORROW (Brian, 2026-09-16), in lockstep with
+        # ARRAY / ND-ARRAY referent → BORROW, in lockstep with
         # `lower_param`'s array arm becoming `const EvArray<T>*`. This function is a
         # HAND-MAINTAINED MIRROR of that branch — its own docstring says so — and a
         # mirror that moves on only one side is the defect, not the fix: leaving
         # VALUE_REF here would make `_emit_borrow_arg` emit `&name` on something
-        # already a pointer, which is precisely the `const String**` failure gh
-        # #151 already paid for once.
+        # already a pointer — a `const String**`.
         if inner.kind in (
             TypeKind.ARRAY,
             TypeKind.FIXED_ARRAY,
@@ -478,7 +471,10 @@ def param_value_shape(p, u: "TypeUniverse") -> ValueShape:
     if getattr(p, "variadic", False):
         return ValueShape.VALUE  # initializer_list / EvArray by value
     if t.kind is TypeKind.VALUE_CLASS:
-        return ValueShape.VALUE_REF  # DynamicString/DynamicByteBuffer → `T&`/`T&&`
+        # `T` by value, owning (moved) or blittable (copied): lower_param's VALUE_CLASS
+        # arm. A named value of the param's own type, reached with `.`, which is the
+        # shape VALUE_REF names (an lvalue the callee may take the address of).
+        return ValueShape.VALUE_REF
     if t.kind in _OWNING_KINDS:
         if p.owns:
             return ValueShape.OWNING  # by-value handle / `handle&` — _ev_ref_of-able
@@ -486,21 +482,19 @@ def param_value_shape(p, u: "TypeUniverse") -> ValueShape:
     if t.kind is TypeKind.TYPE_PARAM and not p.owns:
         # A bare non-owning type-param param lowers to `_ev_borrow_t<T>` — the SAME
         # spelling a REFERENCE type parameter takes — so it takes the SAME
-        # stamp. It reported VALUE here and VALUE_REF there, one C++ form with two
-        # shapes: the only remaining form-contradiction the phase-0 sweep found
-        # after the VALUE_CLASS fix.
+        # stamp. One C++ form must not carry two shapes.
         #
         # VALUE_REF, not BORROW, deliberately. `_ev_borrow_t<T>` is `const C*` for
         # a heap class and `const T&` for a primitive / VALUE CLASS, so the form is
         # not known until instantiation, and VALUE_REF is the stamp that accepts
-        # EVERY producer shape (`shape_flow._bridgeable`). BORROW was tried and is
-        # documented above as rejected on evidence — it made the verifier reject a
-        # primitive key ("argument #0 to `hash` has representation shape VALUE
-        # which cannot be lowered into the parameter's required BORROW shape").
+        # EVERY producer shape (`shape_flow._bridgeable`). BORROW is rejected on
+        # evidence, as documented above — it makes the verifier reject a primitive
+        # key (its argument to `hash` "has representation shape VALUE which cannot be
+        # lowered into the parameter's required BORROW shape").
         #
         # This does NOT retire `normalize_shapes`'s `_tp_borrow` bypass
-        # (normalize_shapes.py:101): that site needs the param treated AS a borrow,
-        # which only a BORROW stamp would give it. Unifying here removes the
-        # contradiction, not that workaround.
+        # (normalize_shapes.normalize_borrow_transitions): that site needs the
+        # param treated AS a borrow, which only a BORROW stamp would give it.
+        # Unifying here removes the contradiction, not that workaround.
         return ValueShape.VALUE_REF
     return ValueShape.VALUE

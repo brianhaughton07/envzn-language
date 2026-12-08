@@ -1,6 +1,5 @@
 /*
- Deque.ev — defines the Deque[T] class per ENVZN_CONSTITUTION
- §Deque (L659–680).
+ Deque.ev — the Deque[T] class, a double-ended queue.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,87 +9,142 @@
 MODULE ENVZN
 
 
-/// Defines the Deque[T] class per ENVZN_CONSTITUTION §Deque (L659–680).
+/// A double-ended queue: add, remove and read at either end in O(1). Choose
+/// it over LinkedList[T] when only the ends matter.
 ///
-/// Deque[T] is a double-ended queue: O(1) push and pop at either
-/// end, no random-access indexing, no mid-list operations. The
-/// contract is intentionally narrower than LinkedList[T] — Deque
-/// *is* a LinkedList with a constrained API surface that names the
-/// ends as "front" and "back" rather than "first" and "last."
-///
-/// Composes on `LinkedList[T]`, which provides exactly Deque's contract:
-///   - O(1) at both ends (LinkedList.prepend / append / popFirst /
-///     popLast / peekFirst / peekLast).
-///   - BidirectionalIterator OF T.
-///   - Cascading clone() via Cloneable.
-/// So Deque is pure delegation — no new storage, no new iterator,
-/// just a renamed-and-narrowed view over LinkedList.
+/// The elements sit in a ring over a `T[]`: position i is at slot
+/// (front + i) modulo the capacity, and a full ring doubles.
 TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean, number, complex):
 FINAL CLASS Deque[T] IMPLEMENTS Cloneable, Collection OF T {
 
-    // Backing storage. The Deque's "front" is LinkedList's "first";
-    // its "back" is LinkedList's "last."
-    PRIVATE LinkedList[T] data
+    // The capacity of a new or cleared deque.
+    PRIVATE CONSTANT int64 INITIAL_CAPACITY = 8
 
-    // Mirrors `_data.length`. Updated on every mutation (delegated
-    // through the backing LinkedList).
-    PRIVATE int32 length
+    // The ring. Its length is the capacity: slots outside the live run hold
+    // EMPTY, or a primitive's default. INTERNAL so DequeIterator can hold a
+    // reference into it.
+    INTERNAL T[] ring
+
+    // The slot of the front element.
+    PRIVATE int64 front
+
+    // The number of elements.
+    PRIVATE int64 count
 
 
-    /// Hand-written clone() — AUTO refused for the same cascade
-    /// reason as Queue / Stack / LinkedList: the synthesis walker
-    /// can't see T's Cloneable status from this instantiation site
-    /// through the LinkedList[T] composition. Walk the underlying
-    /// LinkedList's iterator and pushBack a deep clone of each
-    /// element — ordering preserved (front-to-back).
+    /// Returns a deep copy, cloning every element in order.
+    ///
+    /// Returns: a new deque that shares nothing with this one.
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS Deque[T] {
         Deque[T] result := CREATE Deque[T]()
-        ReferenceIterator OF T iter := .data->iterator()
-        // 2.0 pipe-XOR: each successful iter->next() populates $RETURNED.
-        WHILE iter->next() DO {
-            REFERENCE T value =@ $RETURNED
-            result->pushBack(DUPLICATE value)
+        FOR i = 0 UNTIL .count {
+            REFERENCE T value =@ .ring[slotOf(i)]
+            $? = result->pushBack(DUPLICATE value)
         }
         RETURN (result)
     }
 
 
+    /// Creates an empty deque.
     INIT() {
-        .data := CREATE LinkedList[T]()
-        .length = 0
+        .ring := blankRing(INITIAL_CAPACITY)
+        .front = 0
+        .count = 0
     }
 
 
     CLEANUP {
-        // No-op. _data owns its LinkedList; cascade-frees through
-        // LinkedList's CLEANUP chain when Deque drops.
+        // Nothing to do: .ring frees its elements when the deque drops.
     }
 
 
-    METHOD iterator() RETURNS LinkedListIterator[T] {
-        LinkedListIterator[T] result := .data->iterator()
+    /// Returns an iterator over the elements, front to back.
+    ///
+    /// Expects: the deque is not changed while the iterator is in use.
+    /// Fails:   never.
+    METHOD iterator() RETURNS DequeIterator[T] {
+        DequeIterator[T] result := CREATE DequeIterator[T](.ring, .front, .count)
         RETURN (result)
     }
 
 
+    /// Whether the deque holds no elements.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
-        RETURN (.length == 0)
+        RETURN (.count == 0)
     }
 
-    /// Number of elements currently stored. Read-only, O(1).
+    /// The number of elements.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
-        RETURN (.length)
+        RETURN (.count)
     }
 
 
+    /// Removes every element.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD clear() {
-        .data := CREATE LinkedList[T]()
-        .length = 0
+        .ring := blankRing(INITIAL_CAPACITY)
+        .front = 0
+        .count = 0
     }
 
 
-    /// FRONT-SIDE OPERATIONS — pushFront / popFront / peekFront
+    // The ring.
 
+    /// Returns a ring of n blank slots, with room for the one takeSlot parks
+    /// past its end.
+    PRIVATE METHOD blankRing(int64 n) RETURNS T[] {
+        T[] slots := CREATE(n + 1)
+        FOR i = 0 UNTIL n {
+            slots[slots.length] := EMPTY
+        }
+        RETURN (slots)
+    }
+
+    /// The slot of position i, counted from the front.
+    PRIVATE METHOD slotOf(int64 i) RETURNS int64 {
+        RETURN ((.front + i) % .ring.length)
+    }
+
+    /// Doubles the ring, moving the elements in order so the front lands at slot 0.
+    PRIVATE MODIFY METHOD grow() {
+        int64 capacity = .ring.length
+        T[] grown := blankRing(capacity * 2)
+        // Empty the full ring from its end, where removal shifts nothing; every
+        // slot is live.
+        WHILE .ring.length > 0 DO {
+            int64 p = .ring.length - 1
+            grown[(p - .front + capacity) % capacity] := .ring->remove(p)
+        }
+        .ring := grown
+        .front = 0
+    }
+
+    /// Moves the element out of slot k, leaving the slot blank.
+    PRIVATE MODIFY METHOD takeSlot(int64 k) RETURNS T {
+        // A slot cannot be moved out of in place: park a blank past the end,
+        // swap it in, and remove it from the end, where removal shifts nothing.
+        int64 parked = .ring.length
+        .ring[parked] := EMPTY
+        .ring->swap(k, parked)
+        T taken := .ring->remove(parked)
+        RETURN (taken)
+    }
+
+
+    // The front.
+
+    /// Adds a value at the front.
+    ///
+    /// Cost:    O(1) amortized.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
     MODIFY METHOD pushFront(T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
@@ -98,41 +152,61 @@ FINAL CLASS Deque[T] IMPLEMENTS Cloneable, Collection OF T {
             }
         }
         ELSE { }
-        .data->prepend(value)
-        .length = .length + 1
-        RETURN (SUCCESS)
-    }
-
-    MODIFY METHOD pushFrontCopy(REFERENCE T value) RETURNS STATUS {
-        .data->prependCopy(value)
-        .length = .length + 1
-        RETURN (SUCCESS)
-    }
-
-    MODIFY METHOD popFront() RETURNS (T value | STATUS s) {
-        IF .data->popFirst() THEN {
-            value := $RETURNED
-            .length = .length - 1
-            RETURN (value)
+        IF .count == .ring.length THEN {
+            grow()
         }
-        ELSE {
-            s = FAILURE($ERR_MESSAGE)
+        .front = (.front - 1 + .ring.length) % .ring.length
+        .ring[.front] := value
+        .count = .count + 1
+        RETURN (SUCCESS)
+    }
+
+    /// Adds a copy of value at the front.
+    ///
+    /// Cost:    O(1) amortized, plus the copy.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
+    MODIFY METHOD pushFrontCopy(REFERENCE T value) RETURNS STATUS {
+        // pushFront refuses an EMPTY copy.
+        T copied := DUPLICATE value
+        RETURN (pushFront(copied))
+    }
+
+    /// Removes the front element and returns it.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the deque is empty.
+    MODIFY METHOD popFront() RETURNS (T value | STATUS s) {
+        IF .count == 0 THEN {
+            s = FAILURE("deque is empty")
             RETURN (s)
         }
+        value := takeSlot(.front)
+        .front = (.front + 1) % .ring.length
+        .count = .count - 1
+        RETURN (value)
     }
 
+    /// The front element, left in place.
+    ///
+    /// Returns: a reference to the front element.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the deque is empty.
     METHOD peekFront() RETURNS (REFERENCE T value | STATUS s) {
-        IF .data->peekFirst() THEN {
-            value =@ $RETURNED
-            RETURN (value)
+        IF .count == 0 THEN {
+            s = FAILURE("deque is empty")
+            RETURN (s)
         }
-        s = FAILURE("deque is empty")
-        RETURN (s)
+        value =@ .ring[.front]
+        RETURN (value)
     }
 
 
-    /// BACK-SIDE OPERATIONS — pushBack / popBack / peekBack
+    // The back.
 
+    /// Adds a value at the back.
+    ///
+    /// Cost:    O(1) amortized.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
     MODIFY METHOD pushBack(T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
@@ -140,35 +214,49 @@ FINAL CLASS Deque[T] IMPLEMENTS Cloneable, Collection OF T {
             }
         }
         ELSE { }
-        .data->append(value)
-        .length = .length + 1
-        RETURN (SUCCESS)
-    }
-
-    MODIFY METHOD pushBackCopy(REFERENCE T value) RETURNS STATUS {
-        .data->appendCopy(value)
-        .length = .length + 1
-        RETURN (SUCCESS)
-    }
-
-    MODIFY METHOD popBack() RETURNS (T value | STATUS s) {
-        IF .data->popLast() THEN {
-            value := $RETURNED
-            .length = .length - 1
-            RETURN (value)
+        IF .count == .ring.length THEN {
+            grow()
         }
-        ELSE {
-            s = FAILURE($ERR_MESSAGE)
+        .ring[slotOf(.count)] := value
+        .count = .count + 1
+        RETURN (SUCCESS)
+    }
+
+    /// Adds a copy of value at the back.
+    ///
+    /// Cost:    O(1) amortized, plus the copy.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
+    MODIFY METHOD pushBackCopy(REFERENCE T value) RETURNS STATUS {
+        // pushBack refuses an EMPTY copy.
+        T copied := DUPLICATE value
+        RETURN (pushBack(copied))
+    }
+
+    /// Removes the back element and returns it.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the deque is empty.
+    MODIFY METHOD popBack() RETURNS (T value | STATUS s) {
+        IF .count == 0 THEN {
+            s = FAILURE("deque is empty")
             RETURN (s)
         }
+        value := takeSlot(slotOf(.count - 1))
+        .count = .count - 1
+        RETURN (value)
     }
 
+    /// The back element, left in place.
+    ///
+    /// Returns: a reference to the back element.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the deque is empty.
     METHOD peekBack() RETURNS (REFERENCE T value | STATUS s) {
-        IF .data->peekLast() THEN {
-            value =@ $RETURNED
-            RETURN (value)
+        IF .count == 0 THEN {
+            s = FAILURE("deque is empty")
+            RETURN (s)
         }
-        s = FAILURE("deque is empty")
-        RETURN (s)
+        value =@ .ring[slotOf(.count - 1)]
+        RETURN (value)
     }
 }

@@ -4,8 +4,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""Reading dependencies' `.evir` sidecars and deciding whether a build writes its own.
-Moved out of module_driver.py in Phase 3 of 11 of the compiler stage restructure."""
+"""Reading dependencies' `.evir` sidecars and deciding whether a build writes its own."""
 
 from __future__ import annotations
 
@@ -15,13 +14,12 @@ import os
 from compiler.common import ces
 
 
-# DEFAULT ON since 2026-09-29 (Brian): every module but the kernel reads its
+# DEFAULT ON: every module but the kernel reads its
 # dependencies' sidecars. The reference walk judges a holder handed to a dependency
 # method by that method's BODY, and a body the walk cannot read is a refusal — so
 # with the reader off, every such site would fail the build once the walk fires.
 # The kernel has no dependencies, so it reads none. `EV_EVIR_SIDECAR=0` turns the
-# reader off for diagnosis. (It was env-gated and default OFF until Step 3's
-# consumers existed; the writer has always been on, so the artifact never rotted.)
+# reader off for diagnosis. The writer is always on.
 #
 # THE TRUST BOUNDARY. This is a NEW ENTRANCE INTO THE COMPILER that bypasses parse AND
 # analyze. Every IR node is otherwise built by build_ir from an already-analyzed,
@@ -32,15 +30,34 @@ from compiler.common import ces
 #
 # READ ONLY, deliberately. The bodies are NOT spliced into dep IrModules and the
 # dep-internal type declarations are NOT registered into the consumer's TypeUniverse —
-# that is Step 3, and it is not file I/O: build_ir/driver.py runs TEN index builders
+# that is not file I/O: build_ir/driver.py runs TEN index builders
 # over raw `Program` ASTs before lower_module is ever called, so consuming IrModules
 # means re-homing that whole front half.
 def _evir_sidecar_enabled() -> bool:
+    """Does:    tests whether the dependency-sidecar reader is on: EV_EVIR_SIDECAR unset or set
+             to anything but "", "0", "false" or "no".
+    When:    driver/module_build.compile_module, before loading the kernel's, each direct
+             dependency's and the transitive sidecars; driver/kernel_paths
+             .kernel_sidecars_for_single_file.
+    Expects: nothing.
+    Returns: True by default; False when the reader is turned off for diagnosis.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return os.environ.get("EV_EVIR_SIDECAR", "1") not in ("", "0", "false", "no")
 
 
 def sidecar_registry(libs_dir, dep_artifact_dirs=()):
-    """The transitive `.evir` registry for this compile (design §3.2).
+    """Does:    builds the transitive `.evir` registry for this compile.
+    When:    sidecar_closure and load_transitive_sidecars.
+    Expects: libs_dir: the flat `lib/` folder. dep_artifact_dirs: each dependency's own
+             artifact folder, searched ahead of `lib/` because a `path` dependency is not
+             staged.
+    Returns: a new SidecarRegistry over those folders.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error building the registry propagates.
 
     Dependency resolution elsewhere in this file is deliberately ONE LEVEL —
     "matching what each dep's manifest declares for itself" — which is right for
@@ -48,9 +65,6 @@ def sidecar_registry(libs_dir, dep_artifact_dirs=()):
     is two hops away has no path to that file. `app -> mlearn -> AdvancedMath ->
     ENVZN` is three hops, and an app declaring only `mlearn` reaches neither
     `AdvancedMath` nor `stats`.
-
-    The search path puts each dependency's OWN artifact dir ahead of flat `lib/`,
-    because a `path` dependency is not staged.
     """
     from compiler.evir.sidecar_registry import SidecarRegistry
 
@@ -58,7 +72,15 @@ def sidecar_registry(libs_dir, dep_artifact_dirs=()):
 
 
 def sidecar_closure(libs_dir, direct, dep_artifact_dirs=()):
-    """(reachable module names, names with no locatable `.evir`).
+    """Does:    finds the modules reachable from the direct dependencies, and which of them have
+             no locatable `.evir`.
+    When:    load_transitive_sidecars; tests/test_transitive_sidecars.py.
+    Expects: libs_dir, dep_artifact_dirs: as for sidecar_registry. direct: the names of the
+             module's direct dependencies.
+    Returns: a pair (reachable module names, names with no locatable `.evir`).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the registry propagates.
 
     Returned as a PAIR because the two answer different questions. The first is
     what the walk may follow; the second is the E9018 set — a hop the program
@@ -72,7 +94,21 @@ def sidecar_closure(libs_dir, direct, dep_artifact_dirs=()):
 def load_transitive_sidecars(
     libs_dir, direct, dep_artifact_dirs=(), report_at: str = "", skip=()
 ) -> dict:
-    """`{module_name: SidecarIndex}` for the WHOLE dependency closure.
+    """Does:    opens the `.evir` sidecar of every module in the WHOLE dependency closure.
+    When:    driver/module_build.compile_module, after the direct dependencies' sidecars
+             are loaded, when the reader is on; tests/test_transitive_sidecars.py and
+             tests/test_transitive_miss_fatal.py.
+    Expects: libs_dir: the flat `lib/` folder. direct: the direct dependencies' names.
+             dep_artifact_dirs: their own artifact folders. report_at: the file a
+             diagnostic names, or "" to name the folder or sidecar itself. skip: names
+             already loaded.
+    Returns: `{module_name: SidecarIndex}` for each reachable module not in `skip`; empty
+             when there is none.
+    Mutates: nothing; each load prints an `evir: loaded` line (see _load_dep_sidecar).
+    Fails:   skips a reachable name the registry cannot locate.
+    Errors:  E9018 for the first name (sorted, not in `skip`) with no sidecar,
+             fatal, so the build fails; outside a CES session, a ValueError. E9042 and its
+             ValueError propagate from _load_dep_sidecar.
 
     ONE LEVEL IS NOT ENOUGH, and the reason is THE RULING rather than tidiness. A
     walk following a `MethodId` whose owner is two hops away has no path to that
@@ -97,7 +133,7 @@ def load_transitive_sidecars(
     the kernel is ~107 ms thrown away per build, per module, in a separate process.
     """
     reach, missing = sidecar_closure(libs_dir, direct, dep_artifact_dirs)
-    # A HOP WITH NO SIDECAR IS FATAL (#76 Phase 4), exactly as a direct one is in
+    # A HOP WITH NO SIDECAR IS FATAL, exactly as a direct one is in
     # `_load_dep_sidecar`: the unresolved set IS the E9018 population, and dropping
     # it left the walk nothing to refuse over.
     for name in sorted(set(missing) - set(skip)):
@@ -126,20 +162,36 @@ def load_transitive_sidecars(
 
 
 def _load_dep_sidecar(name: str, artifact_dir: "Path", report_at: str, mandatory: bool = True):
-    """Open + verify `<dep>.evir` LAZILY, returning the index (design §3.1/§5.2).
+    """Does:    opens and verifies one dependency's `<name>.evir` LAZILY:
+             seals, schema hash and compiler fingerprint, decoding no body.
+    When:    driver/module_build.compile_module, for the kernel and each direct dependency;
+             load_transitive_sidecars, for each transitive one; driver/kernel_paths
+             .kernel_sidecars_for_single_file, for the kernel in `--single` mode.
+    Expects: name: the dependency's module name. artifact_dir: the folder holding its
+             `.evir`. report_at: accepted but unused; each diagnostic names the sidecar's
+             own path. mandatory: whether a missing file is fatal; every caller leaves
+             the default, True.
+    Returns: the SidecarIndex; None when the file is absent and `mandatory` is False.
+    Mutates: nothing; prints `evir: loaded <name> <- <path>` to stdout for every load,
+             unless the CES engine is in quiet mode (`--quiet`, which the harnesses pass).
+    Fails:   returns None for an absent file when not mandatory.
+    Errors:  E9018 when the file is absent and mandatory; E9042 when it exists but fails
+             to verify (EvirFormatError), its detail naming the dependency and why.
+             Both are fatal, so the build fails; outside a CES session each is a
+             ValueError instead.
 
     LAZY, NOT EAGER, AND THAT IS THE WHOLE ORDERING. This used to call
     `read_evir`, which decodes the entire module — 2,741 ms for the kernel on
     today's tree. Every module is a separate `evc` process, so an unconditional
     eager load adds +126 s to `run_fallback_census.sh`, an ENFORCED PROMOTE GATE
     (45 s -> 171 s, 3.8x). `SidecarIndex.open` verifies the same seals and builds
-    no `Ir*`: 107 ms, 20.6x cheaper, measured. §3.1 gates §5.2 for this reason —
-    the mandatory load only becomes affordable once the reader is lazy.
+    no `Ir*`: 107 ms, 20.6x cheaper, measured. The mandatory load only
+    becomes affordable once the reader is lazy.
 
     ABSENCE IS NOW A REFUSAL, AND THAT IS THE DEFAULT. Historically absence was
     fine, because the sidecar was purely additive. Once a correctness fact lives
     only there, absence stops being harmless: the consumer silently computes the
-    wrong answer and mis-emits. §5.2 makes the load MANDATORY, so `mandatory`
+    wrong answer and mis-emits. The load is therefore MANDATORY, so `mandatory`
     defaults to True — a parameter that defaulted to False would leave every
     existing call on the old behaviour and make "mandatory" a word rather than a
     property.
@@ -184,18 +236,18 @@ def _load_dep_sidecar(name: str, artifact_dir: "Path", report_at: str, mandatory
         # The DETAIL names the file and why: for a format bump, the version it was
         # written in and the one this compiler reads (`parse_head`). Without it E9042
         # said only "a dependency is stale", and finding which one meant opening every
-        # `.evir` by hand (gh #475).
+        # `.evir` by hand.
         if ces._ces:
             # A RESOURCE diagnostic: it names the sidecar, never a line (the code's
             # `scope`). The detail says which dependency and why — for a format bump,
-            # the version it was written in and the one this compiler reads (gh #475).
+            # the version it was written in and the one this compiler reads.
             why = str(exc)
             why = why[len(f"{path}: ") :] if why.startswith(f"{path}: ") else why  # `in` names it
             ces._ces.report_fatal(
                 9042, str(path), 0, 0, detail=f"dependency '{name}': {why}"
             )  # raises
         raise ValueError(f"{path}: {exc}") from exc
-    # ANNOUNCE EVERY LOAD (Brian, 2026-09-13). One line per `.evir` actually opened,
+    # ANNOUNCE EVERY LOAD. One line per `.evir` actually opened,
     # and this is the ONE place every load passes through — direct dependencies, the
     # implicit kernel, and the transitive closure alike — so the printed set is the
     # real set rather than a hopeful one.
@@ -211,7 +263,17 @@ def _load_dep_sidecar(name: str, artifact_dir: "Path", report_at: str, mandatory
 
 
 def resolve_emit_evir(requested: "bool | None", prod_build: bool, is_executable: bool) -> bool:
-    """Should this build write a `.evir`?
+    """Does:    decides whether this build writes its own `.evir` sidecar.
+    When:    driver/pipeline._lower_and_emit_module, choosing the BuildTarget's evir_out;
+             tests/test_emit_evir_flag.py.
+    Expects: requested: True/False when the operator said (`--emit-evir` or
+             `--no-emit-evir`), None when nobody did. prod_build: a `-prod` build. is_executable:
+             the manifest's target is `executable`.
+    Returns: True for a library, always; for an executable, `requested` when it is not
+             None, else True unless prod_build.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     `requested` is TRI-STATE, and that is the feature rather than fussiness:
     `None` means nobody said, `True`/`False` mean the operator did. `-prod` may only

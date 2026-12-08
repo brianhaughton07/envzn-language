@@ -222,8 +222,12 @@ class TestSymbolContract(unittest.TestCase):
 
     def test_members_carry_their_declared_type(self):
         w = next(d for d in self.doc["declarations"] if d["name"] == "JsonWriter")
-        out = next(m for m in w["members"] if m["name"] == "out")
-        self.assertEqual(out["type"], "DynamicString")
+        # `INTERNAL binary[] out` (since the serde redesign) and `INTERNAL int64[]
+        # frames`: each member carries its own declared type, by name only — the
+        # export keeps the head and leaves the full rendering to the emitter.
+        members = {m["name"]: m for m in w["members"]}
+        self.assertEqual(members["out"]["type"], "binary")
+        self.assertEqual(members["frames"]["type"], "int64")
 
 
 class TestGracefulWithoutTheFlag(unittest.TestCase):

@@ -1,5 +1,5 @@
 /*
- DataValueReader.ev — the document Reconstructor backend.
+ DataValueReader.ev — the DataValueReader class, a Reconstructor that reads a DataValue.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,30 +9,21 @@
 MODULE ENVZN
 
 
-/// The document Reconstructor backend: a non-owning reader over a DataValue document
-/// (the two-layer-cake borrow pattern, like StringView over char32[]). It holds a
-/// `REFERENCE DataValue` and a position in it, never a copy; the document's lifetime
-/// must enclose the reader's.
+/// A Reconstructor that reads a DataValue in place, so a type can rebuild itself from a document.
+/// It borrows the document, which must outlive the reader.
 ///
-/// Its position is a node: `cur`, the value the next read consumes (the root, or the
-/// start node it was created at). Opening a container pushes it on a stack of open
-/// containers; `nextField` / `nextElement` move `cur` to the next member value /
-/// element and pop the container after its last. So a read never walks the document
-/// and `skipValue` costs nothing: the next move steps over whatever `cur` holds.
-///
-/// `nextField(type)` matches the member's interned key against the names of `type`'s
-/// reconstructable fields (not DERIVED, not CONSTANT) in place — ASCII names byte for
-/// byte, with no allocation (`DataValue.keyIs`).
-///
-/// `read(sink)` pushes the value at `cur` — the whole document for a fresh reader —
-/// into any Serializer (the walk lives on the document, `DataValue.serializeNode`).
+/// Its position is one node, the value the next read consumes. nextField and nextElement
+/// step to the next member or element and close the container after its last, so stepping
+/// never walks a subtree and skipValue costs nothing. Member names match field names in place.
 FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
 
     PRIVATE REFERENCE DataValue source
+    // The node the next read consumes, or -1.
     PRIVATE int64 cur
     PRIVATE int64[] openNode         // the open containers, innermost last
     PRIVATE int64[] openNext         // per open container: its next member / element
 
+    /// Creates a reader positioned at the root of doc.
     INIT(REFERENCE DataValue doc) {
         .source =@ doc
         .cur = doc->root()
@@ -40,7 +31,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         .openNext := CREATE(16)
     }
 
-    // A reader over one node and everything under it.
+    /// Creates a reader positioned at node start of doc.
     INIT(REFERENCE DataValue doc, int64 start) {
         .source =@ doc
         .cur = start
@@ -48,30 +39,33 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         .openNext := CREATE(16)
     }
 
-    // ── the push form ──
-
+    /// Writes the value at the current position, and everything under it, into sink.
+    ///
+    /// Cost:    O(size of the value).
+    /// Fails:   STATUS FAILURE when there is no value, or sink fails.
     MODIFY METHOD read(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
         IF .cur < 0 THEN { RETURN (FAILURE("DataValueReader: no value to read")) }
         RETURN (.source->serializeNode(.cur, sink))
     }
 
-    // ── containers ──
-
+    /// Whether the current node is of kind k.
     PRIVATE METHOD at(DataNodeKind k) RETURNS boolean {
         RETURN ((.cur >= 0) AND (.source.nodes[.cur].k == k))
     }
 
+    /// Pushes the current node as the innermost open container.
     PRIVATE MODIFY METHOD open() {
         .openNode[.openNode.length] = .cur
         .openNext[.openNext.length] = 0
     }
 
+    /// Pops the innermost open container.
     PRIVATE MODIFY METHOD close() {
         $? = .openNode->remove(.openNode.length - 1)
         $? = .openNext->remove(.openNext.length - 1)
     }
 
-    // The innermost open container when it is of kind `k`, else -1.
+    /// The stack index of the innermost open container when it is of kind k, else -1.
     PRIVATE METHOD innermost(DataNodeKind k) RETURNS int64 {
         IF .openNode.length == 0 THEN { RETURN (-1) }
         int64 top = .openNode.length - 1
@@ -79,12 +73,22 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (top)
     }
 
+    /// Opens the object at the current position.
+    ///
+    /// Fails:   STATUS FAILURE when the value is not an object.
     MODIFY METHOD beginObject() RETURNS STATUS {
         IF NOT at(DataNodeKind.JOBJ) THEN { RETURN (FAILURE("DataValueReader: the value is not an object")) }
         open()
         RETURN (SUCCESS)
     }
 
+    /// Moves to the next member's value and names its field in type.
+    ///
+    /// Returns: the index of the member's field in type.dataFields, Fields.UNKNOWN_FIELD
+    ///          for a name type does not have, or Fields.END_OF_OBJECT after the last member,
+    ///          which also closes the object.
+    /// Cost:    O(fields of type).
+    /// Fails:   STATUS FAILURE when the innermost open container is not an object.
     MODIFY METHOD nextField(REFERENCE Identity type) RETURNS (int32 index | STATUS status) {
         int64 top = innermost(DataNodeKind.JOBJ)
         IF top < 0 THEN {
@@ -105,8 +109,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (index)
     }
 
-    // The slot in `type.dataFields` of the field named by interned key `id`;
-    // Fields.UNKNOWN_FIELD if none. The reader only matches names.
+    /// The index in type.dataFields of the field interned key id names, or Fields.UNKNOWN_FIELD.
     PRIVATE METHOD fieldOf(REFERENCE Identity type, int64 id) RETURNS int32 {
         int32 slot = 0
         FOR f = 0 UNTIL type.dataFields.length {
@@ -116,12 +119,19 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (Fields.UNKNOWN_FIELD)
     }
 
+    /// Opens the array at the current position.
+    ///
+    /// Fails:   STATUS FAILURE when the value is not an array.
     MODIFY METHOD beginArray() RETURNS STATUS {
         IF NOT at(DataNodeKind.JARR) THEN { RETURN (FAILURE("DataValueReader: the value is not an array")) }
         open()
         RETURN (SUCCESS)
     }
 
+    /// Moves to the next element of the open array.
+    ///
+    /// Returns: FALSE after the last element, which also closes the array.
+    /// Fails:   STATUS FAILURE when the innermost open container is not an array.
     MODIFY METHOD nextElement() RETURNS (boolean more | STATUS status) {
         int64 top = innermost(DataNodeKind.JARR)
         IF top < 0 THEN {
@@ -141,12 +151,18 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (more)
     }
 
-    // ── values: each reads `cur` at one type; a value of another shape is a FAILURE ──
+    // Values: each reads the current node as one type.
 
+    /// Whether the current value is null.
+    ///
+    /// Fails:   never.
     MODIFY METHOD readNull() RETURNS boolean {
         RETURN (at(DataNodeKind.JNULL))
     }
 
+    /// Reads the current value as a boolean.
+    ///
+    /// Fails:   STATUS FAILURE when it is not a boolean.
     MODIFY METHOD readBool() RETURNS (boolean v | STATUS status) {
         IF NOT at(DataNodeKind.JBOOL) THEN {
             status = FAILURE("DataValueReader: the value is not a bool")
@@ -156,6 +172,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (v)
     }
 
+    /// As readBool, for an integer that fits int64.
     MODIFY METHOD readInt64() RETURNS (int64 v | STATUS status) {
         IF NOT at(DataNodeKind.JINT) THEN {
             status = FAILURE("DataValueReader: the value is not an int64")
@@ -165,6 +182,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (v)
     }
 
+    /// As readBool, for a non-negative integer.
     MODIFY METHOD readUint64() RETURNS (uint64 v | STATUS status) {
         IF at(DataNodeKind.JUINT) OR (at(DataNodeKind.JINT) AND (.source.nodes[.cur].p >= 0)) THEN {
             v = NumericUtilities.toUint64(.source.nodes[.cur].p)
@@ -174,6 +192,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (status)
     }
 
+    /// As readBool, for any number, converted to float64.
     MODIFY METHOD readFloat64() RETURNS (float64 v | STATUS status) {
         IF at(DataNodeKind.JFLT) THEN {
             v = .source.nodes[.cur].d
@@ -190,6 +209,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (status)
     }
 
+    /// As readBool, for any number, kept as its own kind.
     MODIFY METHOD readNumber() RETURNS (number v | STATUS status) {
         IF (.cur >= 0) AND .source->asNumber(.cur) THEN {
             v = $RETURNED
@@ -199,6 +219,7 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (status)
     }
 
+    /// As readBool, for a string.
     MODIFY METHOD readString() RETURNS (String v | STATUS status) {
         IF (.cur >= 0) AND .source->asString(.cur) THEN {
             v := $RETURNED
@@ -208,7 +229,10 @@ FINAL CLASS DataValueReader IMPLEMENTS Reconstructor {
         RETURN (status)
     }
 
-    // A document value is one node: the next move steps over it, whatever it holds.
+    /// Skips the current value; the next move steps over it, whatever it holds.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when there is no value.
     MODIFY METHOD skipValue() RETURNS STATUS {
         IF .cur < 0 THEN { RETURN (FAILURE("DataValueReader: no value to skip")) }
         RETURN (SUCCESS)

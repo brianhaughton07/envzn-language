@@ -21,14 +21,14 @@
 #     validate_qualifier_instantiations(program, ctx)
 #       — every `Foo[X]` instantiation: X satisfies Foo's qualifier (E2114)
 #
-#   Gated to `language_version == "2.0"` via the pass.gate at registration
-#   time in analyze/pipeline_definition.build_pipeline.
+#   Both run on every module; their passes in
+#   analyze/pipeline_definition.build_pipeline carry no gate.
 #
 #   `PRIMITIVE` is a reserved built-in atom meaning "any type for which
 #   `primitives.is_primitive(name)` is True" — the kernel's canonical
 #   primitive registry. EXCEPT-after-PRIMITIVE narrows that set.
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.template_qualifier_diagnostics — V1 Part I analyzer checks for
+"""compiler.analyze.template_qualifier_diagnostics — V1 Part I analyzer checks for
 the `TEMPLATE: GIVEN ...:` qualifier preamble (CONSTITUTION template
 qualifier section).
 
@@ -38,14 +38,18 @@ Codes raised:
   E2112  EXCEPT clause used on non-group constraint atom (definition site)
   E2113  EXCEPT member is not in the named group / PRIMITIVE (definition)
   E2114  template instantiation type-arg violates qualifier (use site)
+  E2146  forwarded type parameter looser than its destination slot
+  E2158  FOREIGN_TYPE atom outside the kernel
+  E6092  parametric interface atom missing its type arguments
 
-Both passes are gated behind `language_version == "2.0"` at registration.
+Both passes run on every module; no `language_version` gate applies.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from compiler.common import template_names
+from compiler.common.identity_facts import render_typeref
 
 from compiler.common import ces
 from compiler.common import primitives
@@ -63,8 +67,6 @@ from compiler.common.ast_nodes import (
     TypeRef,
 )
 from compiler.common.supertype_edges import class_interface_refs, qualified_edge_name
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired walk(s) below: VarDecl, IfStmt, MatchStmt, CreateExpr,
-# and `import dataclasses as _dc`
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import (
@@ -91,14 +93,14 @@ _FOREIGN_TYPE_ATOM = "FOREIGN_TYPE"
 #   ARRAY      — any runtime-shape array (`T[]`, `T[N+]`, `T[,]`), the category
 #                `WHEN T IS ARRAY` tests. An array satisfies THIS atom and no other:
 #                it is never a PRIMITIVE, a primitive name, BLITTABLE, a group member
-#                or an interface its element type would satisfy (Brian, 2026-11-21,
-#                gh #587) — a template that holds arrays says so.
+#                or an interface its element type would satisfy — a template that
+#                holds arrays says so.
 _ARRAY_ATOM = "ARRAY"
 
 # Value-semantic interfaces that primitives and STRUCTs satisfy intrinsically
-# without an explicit IMPLEMENTS clause: §4 primitives carry no methods (so
+# without an explicit IMPLEMENTS clause: primitives (I.D.i) carry no methods (so
 # they can't IMPLEMENT anything) yet have built-in `==` / `<` / hashing and
-# are trivially copyable; §10.4 STRUCTs can't IMPLEMENT yet are value-copyable
+# are trivially copyable; STRUCTs (I.J.iv) can't IMPLEMENT yet are value-copyable
 # (a member-wise / by-value clone). A qualifier atom naming one of these
 # interfaces must therefore accept the corresponding value type. Primitives
 # cover the comparison/hash/copy quartet; STRUCTs cover only copyability
@@ -110,13 +112,22 @@ _STRUCT_VALUE_INTERFACES = frozenset({"Cloneable"})
 def _report(
     code: int, src: str, line: int, msg: str, *, at=None, detail: str | None = None
 ) -> None:
-    """Route a diagnostic through CES when live; raise ValueError so the
-    pass-unit harness can pluck out the `E<code>` token regardless.
+    """Does:    reports a fatal template-qualifier diagnostic, then raises so the pass-unit harness
+             can pluck out the `E<code>` token regardless.
+    When:    every check in this module (E2110-E2114, E2146, E2158, E6092);
+             call_type_arg_diagnostics, as `_report_forwarded`.
+    Expects: code: the diagnostic number. src, line: its location; the column is 0 unless `at`
+             supplies one. msg: the ValueError's text. at: the AST node the diagnostic POINTS AT
+             (the spans protocol), or None. detail: the per-site dynamic context printed beneath the
+             location, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through the CES engine, fatal, so the build fails. With no engine, a ValueError
+             naming the line, the code and `msg`.
 
-    `at` is the AST node the diagnostic POINTS AT (#15 spans protocol). The
-    reporter reads its range, so the rendered location carries a column and a
-    caret instead of the bare `file:line:0` point. `detail` is the per-site
-    dynamic context printed beneath the location — without it the user is shown
+    The reporter reads `at`'s range, so the rendered location carries a column and a
+    caret instead of the bare `file:line:0` point. Without `detail` the user is shown
     the static catalog prose ALONE, which for E2114 names neither the template,
     nor the offending type argument, nor the constraint it failed. That was the
     live failure: a kernel build reported
@@ -127,11 +138,10 @@ def _report(
     reader nothing about which of the two collection fields on that declaration
     was wrong or why.
 
-    Both default to None, so the E2110–E2113 definition-site callers below are
-    byte-identical to before. THIS FILE IS NOT SPAN-COMPLETE just because CHECK
-    A of `run_span_census.sh` stops listing this line: the census counts
-    reporter CALL SITES, and this one wrapper serves five codes. Only E2114 is
-    migrated here; E2110–E2113 still report a point.
+    Both default to None. THIS FILE IS NOT SPAN-COMPLETE just because CHECK A of
+    `run_span_census.sh` stops listing this line: the census counts reporter CALL
+    SITES, and this one wrapper serves many codes. E2110 and E2113 still report a
+    point; E2111, E2112, E2114, E2146, E2158 and E6092 pass `at`.
     """
     if ces._ces:
         ces._ces.report_fatal(code, src, line, 0, detail=detail, at=at)
@@ -146,7 +156,14 @@ _META_ATOMS = frozenset({"PRIMITIVE", "BLITTABLE", "CLASS", "FOREIGN_TYPE", "ARR
 
 
 def _alt_atom_names(alt) -> frozenset:
-    """The BARE atom names of one AND-conjunction.
+    """Does:    collects the BARE atom names of one AND-conjunction.
+    When:    _satisfies, for each caller and callee alternative.
+    Expects: alt: a ConstraintConjunction.
+    Returns: the atoms' declaration keys (a template instance's name stays whole, M1); empty for an
+             alternative with no named atom.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     Bare, because an atom may or may not carry its arguments (`Equatable` vs
     `Equatable[K]`) and the ARGUMENT is not what this comparison is about — the
@@ -162,7 +179,15 @@ def _alt_atom_names(alt) -> frozenset:
 
 
 def _constraint_for(qual, tp_name: str):
-    """The TypeConstraint a qualifier states for `tp_name`, or None."""
+    """Does:    finds the TypeConstraint a qualifier states for one type parameter.
+    When:    _check_forwarded_slots, validate_qualifier_instantiations and _scope_constraints;
+             call_resolutions and call_type_arg_diagnostics.
+    Expects: qual: a Qualifier, or None. tp_name: the type parameter's name.
+    Returns: the TypeConstraint.
+    Mutates: nothing.
+    Fails:   returns None when the qualifier is None or states nothing for that parameter.
+    Errors:  never.
+    """
     for tc in getattr(qual, "constraints", None) or []:
         if getattr(tc, "type_param", None) == tp_name:
             return tc
@@ -170,7 +195,15 @@ def _constraint_for(qual, tp_name: str):
 
 
 def _primitiveish(atom: str, groups=None) -> bool:
-    """A primitive TYPE NAME, or a GROUP all of whose members are primitives."""
+    """Does:    tests whether an atom is a primitive TYPE NAME, or a GROUP all of whose members are
+             primitives.
+    When:    _covered, for a callee's `PRIMITIVE` atom.
+    Expects: atom: an atom name. groups: GROUP name -> members (group_member_map), or None.
+    Returns: True in those cases; False otherwise, and for a group with no members.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if primitives.get(atom) is not None:
         return True
     members = (groups or {}).get(atom)
@@ -180,8 +213,18 @@ def _primitiveish(atom: str, groups=None) -> bool:
 
 
 def _covered(have: frozenset, need: frozenset, groups=None) -> bool:
-    """Is every atom of the callee alternative `need` satisfied by the caller
-    alternative `have`?
+    """Does:    tests whether every atom of a callee alternative is satisfied by a caller
+             alternative.
+    When:    _satisfies.
+    Expects: have: the caller alternative's bare atom names. need: the callee alternative's. groups:
+             GROUP name -> transitive members, or None.
+    Returns: True when each needed atom is: `PRIMITIVE` covered by a caller made only of primitive
+             names or primitive groups; another meta atom (`BLITTABLE`, `CLASS`, `FOREIGN_TYPE`,
+             `ARRAY`), always; an atom the caller names; or a GROUP one of whose members the caller
+             names.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     Two facts the language owns and a bare name comparison cannot see:
 
@@ -213,8 +256,19 @@ def _covered(have: frozenset, need: frozenset, groups=None) -> bool:
 
 
 def _satisfies(caller_tc, callee_tc, groups=None) -> frozenset:
-    """Atoms the CALLER is missing, or empty when the caller's constraint implies
-    the callee's.
+    """Does:    finds the atoms a CALLER constraint is missing to imply a CALLEE constraint.
+    When:    _check_forwarded_slots (E2146) and _walk_typeref (the census of forwarded type
+             variables); call_type_arg_diagnostics.
+    Expects: caller_tc: the caller's TypeConstraint, or None. callee_tc: the slot's TypeConstraint,
+             or None. groups: GROUP name -> transitive members, or None.
+    Returns: the shortfall of the FIRST caller alternative that fails, against the callee
+             alternative needing the fewest additions, so the report can name the specific contracts
+             missing; empty when the caller implies the callee or the callee demands nothing. A
+             caller alternative made only of meta atoms is not compared (a kind claim is not a
+             contract list), and so never fails.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     IMPLICATION OVER AN OR-OF-ANDS. A constraint is a list of ALTERNATIVES, each
     a conjunction. The caller implies the callee when EVERY alternative the
@@ -222,9 +276,6 @@ def _satisfies(caller_tc, callee_tc, groups=None) -> frozenset:
     for each caller alternative A there is a callee alternative B with B ⊆ A.
     An unconstrained caller (no alternatives) admits everything and so implies
     nothing; an unconstrained callee demands nothing and is always satisfied.
-
-    Returns the shortfall of the FIRST caller alternative that fails, so the
-    report can name the specific contracts that are missing.
     """
     callee_alts = [_alt_atom_names(b) for b in (getattr(callee_tc, "alternatives", None) or [])]
     if not callee_alts or all(not b for b in callee_alts):
@@ -257,7 +308,7 @@ def _satisfies(caller_tc, callee_tc, groups=None) -> frozenset:
         # is the case this rule was built for.
         if a and a <= _META_ATOMS:
             continue
-        # META atoms come off the CALLEE'S REQUIREMENT as well (2026-09-17).
+        # META atoms come off the CALLEE'S REQUIREMENT as well.
         # `Hasher`'s `K IS (CLASS AND Hashable)` was read as obliging every
         # forwarder to RESTATE `CLASS` in its own qualifier — so
         # `ChainedHashDictionary`, whose K is four interfaces, was told to "add
@@ -281,8 +332,16 @@ def _satisfies(caller_tc, callee_tc, groups=None) -> frozenset:
 
 
 def check_forwarded_argument_constraints(program: "Program", ctx) -> None:
-    """E2146 — a type parameter forwarded into another parametric type must be
-    constrained at least as tightly as the receiving slot.
+    """Does:    requires a type parameter forwarded into another parametric type to be constrained
+             at least as tightly as the receiving slot.
+    When:    the analyzer pipeline's forwarded-argument pass (pipeline_definition).
+    Expects: program: the analyzed Program, with its symbol tables. ctx: the pipeline context;
+             unused.
+    Returns: nothing.
+    Mutates: sets the module global `_program`, read by the proofs; through _check_forwarded_slots,
+             records TYPE_ARGS_SATISFY_QUALIFIER.
+    Fails:   does nothing when the program has no symbol tables.
+    Errors:  none of its own; E2146 from _check_forwarded_slots propagates.
 
     Checked at the FIELD declaration, which is where the class states that it
     HOLDS the other type. That is the earliest point the obligation exists, and
@@ -303,21 +362,39 @@ def check_forwarded_argument_constraints(program: "Program", ctx) -> None:
 
 
 def group_member_map(symbols) -> dict:
-    """GROUP name -> every member, transitively, in its written spelling: the map
-    `_satisfies` reads to decide whether one constraint implies another."""
+    """Does:    maps every GROUP name to every member, transitively, in its written spelling: the
+             map `_satisfies` reads to decide whether one constraint implies another.
+    When:    check_forwarded_argument_constraints; call_type_arg_diagnostics.
+    Expects: symbols: the symbol tables.
+    Returns: group name -> frozenset of member spellings; `HashKey { WordKey, decimal128 }` reports
+             every WordKey member too, or `K IS int32` would not be seen to satisfy a `HashKey` slot
+             even though `K IS WordKey` does.
+    Mutates: nothing.
+    Fails:   an unknown member group contributes only its own name.
+    Errors:  never.
+    """
     # GROUP membership, expanded TRANSITIVELY: `HashKey { WordKey, decimal128 }`
     # must report every WordKey member too, or `K IS int32` would not be seen to
     # satisfy a `HashKey` slot even though `K IS WordKey` does.
     _raw_groups = getattr(symbols, "groups", None) or {}
 
     def _members(name, seen=None, namespace=None):
-        """Every member of the GROUP `name` (in module `namespace` when it was
-        reached qualified), transitively, each in its written spelling."""
+        """Does:    collects every member of one GROUP, transitively, each in its written spelling.
+        When:    group_member_map, per group; recursively on itself for a member group.
+        Expects: name: the group's bare name. seen: the (name, module) pairs already expanded, or
+                 None. namespace: the module, when the group was reached qualified (the
+                 joined `mod::X` spelling is no table key), or None.
+        Returns: the frozenset of member spellings.
+        Mutates: seen.
+        Fails:   returns an empty set for a group already expanded on this path (a cycle) or one
+                 that does not resolve.
+        Errors:  never.
+        """
         seen = seen or set()
         if (name, namespace) in seen:
             return frozenset()
         seen.add((name, namespace))
-        # A qualified member is that module's GROUP (Phase 8 of 11, step 6b); the
+        # A qualified member is that module's GROUP; the
         # joined `mod::X` spelling is no table key.
         if namespace and hasattr(_raw_groups, "declared_by"):
             g = _raw_groups.declared_by(name, namespace)
@@ -336,7 +413,24 @@ def group_member_map(symbols) -> dict:
 
 
 def _check_forwarded_slots(c, classes, interfaces, group_members, src) -> None:
-    """E2146 on one class's field and IMPLEMENTS slots (see the caller)."""
+    """Does:    checks one class's forwarded type parameters (E2146) in both places the class NAMES
+             another parametric type with one of its OWN type parameters: a FIELD (the class HOLDS
+             the other type) and an IMPLEMENTS ref (the class IS the other type).
+    When:    check_forwarded_argument_constraints, once per class.
+    Expects: c: the ClassDecl. classes, interfaces: the symbol tables' declarations by name.
+             group_members: from group_member_map. src: the fallback source file.
+    Returns: nothing.
+    Mutates: records TYPE_ARGS_SATISFY_QUALIFIER on a slot whose every argument is one of the
+             class's type variables and whose constraints all imply the slot's.
+    Fails:   does nothing for a class with no type parameters or no qualifier; skips a slot whose
+             target is unknown or has no qualifier.
+    Errors:  E2146, fatal, so the build fails (through _report), anchored on the caller constraint's
+             first atom and the file that holds it.
+
+    Missing the IMPLEMENTS slot let the six kernel dictionaries declare `V IS Cloneable` while
+    implementing `Dictionary[K, V, H]`, whose V slot requires `(Cloneable AND Equatable[V])`, and
+    the violation surfaced as a CLANG error inside the generated `equals`.
+    """
     own_tps = list(getattr(c, "type_params", None) or [])
     qual = getattr(c, "qualifier", None)
     if not own_tps or qual is None:
@@ -345,7 +439,7 @@ def _check_forwarded_slots(c, classes, interfaces, group_members, src) -> None:
     # with one of its OWN type parameters in a slot. There are TWO such
     # places, and only the first was walked:
     #   • a FIELD           — the class HOLDS the other type
-    #   • an IMPLEMENTS ref — the class IS the other type   (2026-09-17)
+    #   • an IMPLEMENTS ref — the class IS the other type
     #
     # Missing the second let the six kernel dictionaries declare
     # `V IS Cloneable` while implementing `Dictionary[K, V, H]`, whose V slot
@@ -393,7 +487,7 @@ def _check_forwarded_slots(c, classes, interfaces, group_members, src) -> None:
         t_tps = [str(x) for x in (getattr(target, "type_params", None) or [])]
         if t_qual is None or not t_tps or not t_name:
             continue
-        # The positive branch (Phase 9 of 11, step 4): every argument is one of
+        # The positive branch: every argument is one of
         # the class's own type variables, and its constraint implies the slot's.
         judged = len(args) == len(t_tps) and all(a in own_tps for a in args)
         for i, arg in enumerate(args):
@@ -461,9 +555,21 @@ def _check_forwarded_slots(c, classes, interfaces, group_members, src) -> None:
 
 
 def validate_qualifier_definitions(program: "Program", ctx, index=None) -> None:
-    """E2110 / E2111 / E2112 / E2113 — validate every templated CLASS
-    carries a well-formed qualifier, as does every generic METHOD and every
-    templated INTERFACE, wherever it is declared."""
+    """Does:    requires every templated CLASS, generic METHOD, templated INTERFACE and generic
+             FOREIGN BIND, wherever it is declared, to carry a well-formed qualifier.
+    When:    the analyzer pipeline's qualifier-definition pass (pipeline_definition).
+    Expects: program: the analyzed Program. ctx: the pipeline context, for its `module_name`. index:
+             the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: sets the module globals `_program` and `_in_kernel` (the build's module is "ENVZN").
+             Records TEMPLATE_QUALIFIED on each generic class that passed, and the shape proofs of
+             _validate_qualifier_shape.
+    Fails:   skips a declaration with no type parameters, and a dependency's BIND rebuilt from its
+             sealed `.evir` without the qualifier (its own build judged it).
+    Errors:  E2110 for a missing qualifier (Envzn has no unconstrained generic, I.K.ix(f)); E2158
+             for a FOREIGN_TYPE atom outside the kernel; and E2111, E2112, E2113, E6092 from the
+             shape checks. Each is fatal, so the build fails (through _report).
+    """
     global _program, _in_kernel
     _program = program
     src = getattr(program, "source_file", "") or ""
@@ -481,10 +587,10 @@ def validate_qualifier_definitions(program: "Program", ctx, index=None) -> None:
     # program, read off the node index: the walk this replaces started from
     # `program.classes` and a `program.namespaces` list the Program does not
     # have (a NAMESPACE is a ClassDecl), so a nested templated class went
-    # unchecked (Phase 7 of 11, step 10).
+    # unchecked.
     index = index_for(program, index, src)
     # A generic FOREIGN BIND (the kernel's `ev_arr_at[T]`) carries a qualifier too,
-    # and was never judged (found by the census, Phase 9 of 11, step 4). Its shape is
+    # and was never judged (found by the census). Its shape is
     # checked like any other; whether a bind may omit one is unchanged here.
     for entry in index.nodes_of_kind(("ClassDecl", "MethodDecl", "InterfaceDecl", "ForeignDecl")):
         declaration = entry.node
@@ -495,7 +601,7 @@ def validate_qualifier_definitions(program: "Program", ctx, index=None) -> None:
         # A generic FOREIGN BIND is a generic like any other: Envzn has no
         # unconstrained generic (I.K.ix(f)), so a bind's type parameter declares its
         # constraint too. It used to be skipped here, and the kernel's
-        # `ev_arr_take[T]` had lost its qualifier unseen (Phase 9 of 11, step 4).
+        # `ev_arr_take[T]` had lost its qualifier unseen.
         if entry.kind == "ForeignDecl" and str(
             getattr(declaration, "resolved_from", "") or ""
         ).startswith("evir:"):
@@ -560,7 +666,7 @@ def validate_qualifier_definitions(program: "Program", ctx, index=None) -> None:
             group_names,
             symbols,
         )
-        # The positive branch (Phase 9 of 11, step 4): a generic class that reaches
+        # The positive branch: a generic class that reaches
         # here carries its qualifier (E2110), and its shape held (E2111-E2113 are
         # fatal), so TEMPLATE_QUALIFIED is proven.
         if entry.kind == "ClassDecl":
@@ -575,9 +681,21 @@ def _validate_qualifier_shape(
     group_names: set,
     symbols,
 ) -> None:
-    """Cross-check the qualifier's atom names + EXCEPT carve-outs against
-    the visible symbol universe. Fires E2111/E2112/E2113 on the first
-    offence (per-class)."""
+    """Does:    cross-checks a qualifier's type parameters, atom names and EXCEPT carve-outs against
+             the declaration and the visible symbol universe.
+    When:    validate_qualifier_definitions, per generic declaration.
+    Expects: c: the declaration (a class, method, interface or FOREIGN BIND) carrying the qualifier.
+             src: the source file. class_names, interface_names, group_names: the visible names.
+             symbols: the symbol tables, or None.
+    Returns: nothing.
+    Mutates: records PARAMS_MATCH_CLASS when the type parameters match, CONSTRAINT_RESOLVES per
+             constraint whose atoms all resolved, and ATOM_RESOLVES (through _validate_atom).
+    Fails:   never.
+    Errors:  E2111 when the qualifier's type parameters differ from the header's, and the atom
+             diagnostics of _validate_atom; each fatal, so the build fails at the first offence.
+             CompilerInvariantError when the declaration has no qualifier: unreachable, since every
+             caller reports E2110 first and that report raises.
+    """
     q = c.qualifier
     if q is None:
         # UNREACHABLE. Every caller tests `qualifier is None` and calls
@@ -612,7 +730,7 @@ def _validate_qualifier_shape(
             f"TEMPLATE qualifier type parameters {q.type_params!r} do not "
             f"match the class header parameters {c.type_params!r} for "
             f"class {c.name!r}",
-            # SPANS (2026-09-16). Both E2111 sites reported at `file:line:0` with
+            # SPANS. Both E2111 sites reported at `file:line:0` with
             # no `at=`, so the reader got a bare point and no caret on a
             # diagnostic whose whole subject is one name in a qualifier that may
             # run several lines and carry a dozen atoms.
@@ -625,7 +743,7 @@ def _validate_qualifier_shape(
         )
 
     else:
-        # The positive branch (Phase 9 of 11, step 4): the parameters match.
+        # The positive branch: the parameters match.
         _vouch_definition(q, "PARAMS_MATCH_CLASS")
 
     for tc in q.constraints:
@@ -659,8 +777,21 @@ def _validate_atom(
     group_names: set,
     symbols,
 ) -> bool:
-    """Resolve the atom's name and validate any EXCEPT carve-out. True when the
-    atom resolved and its EXCEPT (if any) is legal."""
+    """Does:    resolves one atom's name and validates any EXCEPT carve-out.
+    When:    _validate_qualifier_shape, per atom.
+    Expects: c: the declaration, for messages. src: the source file. atom: the ConstraintAtom.
+             class_names, interface_names, group_names: the visible names. symbols: the symbol
+             tables, or None.
+    Returns: True when the atom resolved and its EXCEPT (if any) is legal. Since every finding
+             raises, a return is True in practice.
+    Mutates: records ATOM_RESOLVES on an atom that resolves; FOREIGN_TYPE counts only in the kernel.
+    Fails:   never.
+    Errors:  E2111 for a name that is no class, interface, group, primitive or meta-category; E6092
+             for a parametric interface named bare; E2112 for EXCEPT after anything but a GROUP,
+             `PRIMITIVE` or `BLITTABLE`; E2113 for an EXCEPT member that is not a primitive (after
+             PRIMITIVE / BLITTABLE) or not in the GROUP's transitive closure. Each is fatal,
+             so the build fails.
+    """
     ok = True
     name = atom.name
     is_primitive_atom = name == _PRIMITIVE_ATOM
@@ -704,9 +835,7 @@ def _validate_atom(
         )
 
     # E6092 — a parametric interface atom must carry its arguments. The atom
-    # grammar gained the `[...]`/`OF` tail on 2026-09-15; before that this
-    # position could not express the parametric form at all, which is why the
-    # bare spelling accumulated here and nowhere else.
+    # grammar has a `[...]`/`OF` tail for exactly this: the parametric form.
     if (
         is_primitive_atom
         or is_class_atom
@@ -718,7 +847,7 @@ def _validate_atom(
         or is_primitive_name
         or (is_foreign_type_atom and _in_kernel)
     ):
-        # The positive branch (Phase 9 of 11, step 4): the atom resolves (E2111). The
+        # The positive branch: the atom resolves (E2111). The
         # kernel-only FOREIGN_TYPE category resolves in the kernel; elsewhere E2158 /
         # E3037 refuse it, so it stays owed there.
         _vouch_atom(atom)
@@ -781,7 +910,7 @@ def _validate_atom(
                         f"EXCEPT {m!r} is not a known primitive type",
                     )
         else:  # is_group
-            # TRANSITIVE (#14): `Collectable EXCEPT String` is legal even though
+            # TRANSITIVE: `Collectable EXCEPT String` is legal even though
             # String is a member of Text, not of Collectable directly. Reading
             # the written list here while the use site reads the closure would
             # reject at the declaration what it then honours at the use site.
@@ -803,13 +932,28 @@ def _validate_atom(
 
 
 def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> None:
-    """E2114 — every `Foo[X]` TypeRef where Foo is a templated CLASS with
-    a qualifier must have X (and every other type-arg in order) satisfy
-    the constraint. Walks every TypeRef in the program: fields, INIT and
-    method param / return types, locals. Runs for EVERY module regardless of
-    `language_version` (Bug #128) — a bad collection-element type (e.g. a
-    `STRUCT` in `Array[…]`) is a defect under 1.x and 2.0 alike; gating it to
-    2.0 let the failure degrade to an opaque clang E9028."""
+    """Does:    requires every use of a qualified template, `Foo[X]`, to have X (and every other
+             type argument in order) satisfy the constraint: in every declared type slot, every
+             CREATE, every IMPLEMENTS / EXTENDS edge, and every `opaque[T]->wrap` / `->unwrap` call.
+    When:    the analyzer pipeline's qualifier-instantiation pass (pipeline_definition), for EVERY
+             module regardless of `language_version`: a bad collection-element type (e.g.
+             a `STRUCT` in `Array[…]`) is a defect under 1.x and 2.0 alike; gating it to 2.0 let the
+             failure degrade to an opaque clang E9028.
+    Expects: program: the analyzed Program, with its symbol tables. ctx: the pipeline context;
+             unused. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: sets the module global `_program`; records TYPE_ARGS_SATISFY_QUALIFIER where a use was
+             judged whole and satisfied.
+    Fails:   does nothing when the program has no symbol tables. A name bound as a type variable at
+             the use is not judged against the slot.
+    Errors:  E2114 (through _walk_typeref), fatal, so the build fails. E2171 for a fixed-size array
+             loaded into an opaque, an error reported only with a CES engine, its RecoverableError
+             caught.
+
+    The templates are the symbol tables' qualified classes (dependencies' too: their
+    `.headers` round-trip the `TEMPLATE: GIVEN …:` preamble), the qualified
+    interfaces, and `opaque`, whose qualifier lives here as OPAQUE_TEMPLATE (I.D.v).
+    """
     global _program
     _program = program
     src = getattr(program, "source_file", "") or ""
@@ -818,8 +962,8 @@ def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> No
         return
     # Build the "templated class with qualifier" lookup table once. Walks both
     # the local program and (already-merged) dep classes through
-    # symbols.classes. Dep classes now carry their qualifier too (Bug #128 —
-    # `write_headers_file` persists the `TEMPLATE: GIVEN …:` preamble and
+    # symbols.classes. Dep classes carry their qualifier too
+    # (`write_headers_file` persists the `TEMPLATE: GIVEN …:` preamble and
     # `parse_headers_file` round-trips it), so kernel collections
     # (Array/Set/Dictionary/…) are enforced at the consuming instantiation site.
     qualified_templates: dict = {}
@@ -829,7 +973,7 @@ def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> No
     # A templated INTERFACE carries a qualifier too (`Dictionary[K, V, H]`:
     # `V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT boolean)`), and a
     # declared `Dictionary[int32, Widget, …]` must honour it. Only classes were
-    # collected here (#342), so a holder typed by the interface was never checked.
+    # collected here, so a holder typed by the interface was never checked.
     for if_name, iface in (getattr(symbols, "interfaces", None) or {}).items():
         if getattr(iface, "qualifier", None) is not None:
             qualified_templates.setdefault(if_name, iface)
@@ -841,13 +985,13 @@ def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> No
     # Every declaration-position TypeRef and every CREATE, wherever it sits:
     # fields, signatures (interface methods and CONVERSIONS operators
     # included), locals in any block — RECOVER arms, MATCH and WHEN arms,
-    # lambda bodies, CLEANUP — and multi-assign slots. The walker this
-    # replaces started from `program.classes` and followed seven named
-    # statement fields, so CLEANUP, operators, interface signatures, RECOVER
-    # arms, lambda locals and a MATCH's NONE body were never checked (Phase 7
-    # of 11, step 10). The names a node's enclosing CLASS / INTERFACE / generic
-    # METHOD bind are type variables there, not concrete types: `Array[T]`
-    # inside Array's own body carries T's constraint forward.
+    # lambda bodies, CLEANUP — and multi-assign slots. The walker this replaces
+    # started from `program.classes` and followed seven named statement fields,
+    # so CLEANUP, operators, interface signatures, RECOVER arms, lambda locals
+    # and a MATCH's NONE body were never checked. The names a node's enclosing
+    # CLASS / INTERFACE / generic METHOD bind are type variables there, not
+    # concrete types: `Array[T]` inside Array's own body carries T's constraint
+    # forward.
     index = index_for(program, index, src)
     for entry, declared, line in declared_type_slots(index):
         _walk_typeref(
@@ -866,7 +1010,7 @@ def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> No
             continue
         # A CREATE writes the instantiation as a class name plus type
         # arguments; for a HIDDEN class (every kernel Dictionary impl) it is the
-        # ONLY place they are written — the holder is typed by the interface (#342).
+        # ONLY place they are written — the holder is typed by the interface.
         instantiated = TypeRef(
             name=create.qualified_class_name,
             params=list(create.type_args),
@@ -886,7 +1030,7 @@ def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> No
     # Ranked[int32]` asks Ranked's qualifier about int32 exactly as a field
     # typed `Ranked[int32]` does. No pass looked at an edge's arguments, so the
     # kernel's `Equatable OF Dictionary[K, V, H]` was never checked, and the
-    # monomorphizer's qualifier skip (§6.0.8 #3) refused it silently (2026-10-14).
+    # monomorphizer's qualifier skip refused it silently.
     for decl in list(program.classes or ()) + list(getattr(program, "interfaces", None) or ()):
         if isinstance(decl, ast.ClassDecl):
             edges = list(decl.implements_refs or ())
@@ -899,9 +1043,8 @@ def validate_qualifier_instantiations(program: "Program", ctx, index=None) -> No
             for p in (getattr(decl, "type_params", None) or ())
         )
         # The class's own qualifier states what each of its type variables admits,
-        # so an edge forwarding one (`EXTENDS LinkedList[T]`) is judged, not skipped
-        # (Phase 9 of 11, step 4). It only lets the walk vouch: a forwarded variable
-        # is never refused here.
+        # so an edge forwarding one (`EXTENDS LinkedList[T]`) is judged, not skipped. It only lets
+        # the walk vouch: a forwarded variable is never refused here.
         qualifier = getattr(decl, "qualifier", None)
         scope = {name: _constraint_for(qualifier, name) for name in bound} if qualifier else {}
         scope = {k: v for k, v in scope.items() if v is not None}
@@ -963,6 +1106,14 @@ class _OpaqueTemplate:
     name = "opaque"
 
     def __init__(self, qualifier: Qualifier):
+        """Does:    wraps a qualifier as a template the instantiation walk can look up by name.
+        When:    once at import, building OPAQUE_TEMPLATE.
+        Expects: qualifier: the `opaque` primitive's Qualifier.
+        Returns: nothing.
+        Mutates: sets self.qualifier.
+        Fails:   never.
+        Errors:  never.
+        """
         self.qualifier = qualifier
 
 
@@ -971,9 +1122,9 @@ class _OpaqueTemplate:
 # captures the cloner a later `clone()` uses, so T must be Cloneable or a
 # primitive that copies by value. A FOREIGN_TYPE handle is admitted so a typed
 # C pointer can be boxed explicitly (I.D.v (c)); its clone is a shallow pointer
-# copy, and E3050 confines the form to UNSAFE. An array is admitted by name (gh
-# #587: it satisfies only the ARRAY atom) and held by OpaqueArrayCell. Written twice because consumers never see
-# that declaration; `tests/test_opaque_qualifier.py` fails when they differ.
+# copy, and E3050 confines the form to UNSAFE. An array is admitted by name (it
+# satisfies only the ARRAY atom) and held by OpaqueArrayCell. Written twice because consumers
+# never see that declaration; `tests/test_opaque_qualifier.py` fails when they differ.
 OPAQUE_TEMPLATE = _OpaqueTemplate(
     Qualifier(
         type_params=["T"],
@@ -995,7 +1146,16 @@ OPAQUE_TEMPLATE = _OpaqueTemplate(
 
 
 def _place(entry) -> str:
-    """Where a slot sits, for the message: `class C`, or `C.member` inside one."""
+    """Does:    names where a slot sits, for a message: `class C`, or `C.member` inside one.
+    When:    _slot_context and validate_qualifier_instantiations.
+    Expects: entry: the slot's node-index entry.
+    Returns: "class C"; "C.INIT"; "C.OPERATOR <kind>"; or "C.name" for a method or interface
+             signature. The holder is the innermost class, interface, struct or CONVERSIONS block;
+             "?" when there is none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     holder = next(
         (
             d
@@ -1027,8 +1187,16 @@ _MEMBER_KINDS = frozenset({"MethodDecl", "InitDecl", "MethodSig", "ConversionOp"
 
 
 def _slot_context(entry) -> str:
-    """The message's name for one declaration slot — the spellings the
-    class-by-class walker used, so a reader sees the same words."""
+    """Does:    names one declaration slot for a message, in the spellings the class-by-class walker
+             used, so a reader sees the same words.
+    When:    validate_qualifier_instantiations, per declared type slot.
+    Expects: entry: the slot's node-index entry.
+    Returns: "field '.f' in …", "return slot 'r' of …", "param 'p' of …", "local 'x' in …", or
+             "return type of …".
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = entry.node
     name = getattr(node, "name", "?")
     if entry.kind == "FieldDecl":
@@ -1042,124 +1210,6 @@ def _slot_context(entry) -> str:
     return f"return type of {_place(entry)}"
 
 
-# DEAD-CANDIDATE 2026-10-07 — replaced by the node-index walk in
-# validate_qualifier_instantiations (Phase 7 of 11, step 10): these followed
-# seven named statement fields from program.classes and missed CLEANUP,
-# operators, interface signatures, RECOVER arms and lambda locals. Remove
-# after a clean full-suite run.
-#     def _walk_method_signature(
-#         m, class_name: str, method_label: str, src: str,
-#         qualified_templates: dict, symbols, bound: frozenset,
-#     ) -> None:
-#         for p in (getattr(m, "params", []) or []):
-#             _walk_typeref(
-#                 p.type,
-#                 getattr(p, "line", 0) or getattr(m, "line", 0),
-#                 src, f"param '{p.name}' of {class_name}.{method_label}",
-#                 qualified_templates, symbols, bound,
-#             )
-#         rt = getattr(m, "return_type", None)
-#         if rt is not None:
-#             _walk_typeref(
-#                 rt, getattr(m, "line", 0), src,
-#                 f"return type of {class_name}.{method_label}",
-#                 qualified_templates, symbols, bound,
-#             )
-#         for er in (getattr(m, "extra_returns", []) or []):
-#             _walk_typeref(
-#                 er.type, getattr(m, "line", 0), src,
-#                 f"return slot '{er.name}' of {class_name}.{method_label}",
-#                 qualified_templates, symbols, bound,
-#             )
-#
-#
-#     def _walk_method_body(
-#         stmts, class_name: str, src: str,
-#         qualified_templates: dict, symbols, bound: frozenset,
-#     ) -> None:
-#         if not stmts:
-#             return
-#         for s in stmts:
-#             _walk_stmt(s, class_name, src, qualified_templates, symbols, bound)
-#
-#
-#     def _walk_creates(
-#         stmts, class_name: str, src: str,
-#         qualified_templates: dict, symbols, bound: frozenset,
-#     ) -> None:
-#         """`CREATE Foo[X]()` is an instantiation exactly as `Foo[X] name` is, and for
-#         a HIDDEN class (every kernel Dictionary impl) it is the ONLY place the type
-#         arguments are written — the holder is typed by the interface. The body walk
-#         sees declared types only, so a CREATE's arguments went unchecked and
-#         `CREATE ShallowDictionary[int32, Widget, …]()` compiled with a V the
-#         qualifier forbids (#342). Called once per method/INIT body: `_creates_in`
-#         already reaches every nested block."""
-#         for ce in _creates_in(stmts or []):
-#             if not getattr(ce, "type_args", None):
-#                 continue
-#             t = TypeRef(name=ce.class_name, params=list(ce.type_args),
-#                         line=getattr(ce, "line", 0))
-#             _walk_typeref(
-#                 t, getattr(ce, "line", 0), src,
-#                 f"CREATE {ce.class_name}[...] in class {class_name}",
-#                 qualified_templates, symbols, bound,
-#             )
-#
-#
-#     def _creates_in(node):
-#         """Every CreateExpr reachable from `node` (a statement list, a statement or
-#         an expression), found by reflecting over the AST dataclasses — a CREATE can
-#         sit in any expression position (an initializer, an argument, a RETURN), and
-#         a per-node-kind walk would silently miss the kinds it does not list."""
-#         if isinstance(node, list):
-#             for x in node:
-#                 yield from _creates_in(x)
-#             return
-#         if not _dc.is_dataclass(node) or isinstance(node, type) or isinstance(node, TypeRef):
-#             return
-#         if isinstance(node, CreateExpr):
-#             yield node
-#         for f in _dc.fields(node):
-#             v = getattr(node, f.name, None)
-#             if isinstance(v, list) or (_dc.is_dataclass(v) and not isinstance(v, type)):
-#                 yield from _creates_in(v)
-#
-#
-#     def _walk_stmt(s, class_name: str, src: str,
-#                    qualified_templates: dict, symbols,
-#                    bound: frozenset) -> None:
-#         if isinstance(s, VarDecl):
-#             _walk_typeref(
-#                 s.type, getattr(s, "line", 0), src,
-#                 f"local '{s.name}' in class {class_name}",
-#                 qualified_templates, symbols, bound,
-#             )
-#         for attr in ("body", "then_body", "else_body", "stmts", "block",
-#                      "try_body", "finally_body"):
-#             v = getattr(s, attr, None)
-#             if isinstance(v, list):
-#                 _walk_method_body(v, class_name, src,
-#                                   qualified_templates, symbols, bound)
-#         if isinstance(s, IfStmt):
-#             if s.if_clause is not None:
-#                 _walk_method_body(s.if_clause.body or [], class_name, src,
-#                                   qualified_templates, symbols, bound)
-#             for ec in (s.elif_clauses or []):
-#                 _walk_method_body(ec.body or [], class_name, src,
-#                                   qualified_templates, symbols, bound)
-#             if s.else_body:
-#                 _walk_method_body(s.else_body, class_name, src,
-#                                   qualified_templates, symbols, bound)
-#         if isinstance(s, MatchStmt):
-#             for arm in (getattr(s, "when_clauses", None) or []):
-#                 body = getattr(arm, "body", None)
-#                 if isinstance(body, list):
-#                     _walk_method_body(body, class_name, src,
-#                                       qualified_templates, symbols, bound)
-#
-#
-
-
 # The program under analysis, for the proof a satisfied use site vouches.
 _program: "Program | None" = None
 # Whether the module under analysis is the kernel, where FOREIGN_TYPE may be named.
@@ -1167,8 +1217,15 @@ _in_kernel = False
 
 
 def _scope_constraints(entry) -> dict:
-    """Each type variable bound at `entry`, mapped to the constraint its innermost
-    declaring template's qualifier states for it (absent when it states none)."""
+    """Does:    maps each type variable bound at a node to the constraint its innermost declaring
+             template's qualifier states for it.
+    When:    validate_qualifier_instantiations, for declared type slots and CREATEs.
+    Expects: entry: the node-index entry.
+    Returns: name -> TypeConstraint; a variable whose template states no constraint is left out.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     found: dict = {}
     hosts = list(entry.declaration_chain) + [entry.node]
     for host in reversed(hosts):
@@ -1182,8 +1239,16 @@ def _scope_constraints(entry) -> dict:
 
 
 def _vouch_definition(node, claim: str) -> None:
-    """Vouch a qualifier definition claim, where the node owes it: a qualifier copied
-    into a template instance owes none (`obligations.outside_template_instance`)."""
+    """Does:    records a qualifier definition claim on a node, where the node owes it: a qualifier
+             copied into a template instance owes none (`obligations.outside_template_instance`).
+    When:    validate_qualifier_definitions, _validate_qualifier_shape and _vouch_atom.
+    Expects: node: the declaration, qualifier, constraint or atom. claim: an obligation's name.
+    Returns: nothing.
+    Mutates: the proofs of the module global `_program`.
+    Fails:   does nothing when there is no verdict ledger or it does not owe the claim for that
+             node.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(node) or not ledger.entry_of(node).owes(claim):
         return
@@ -1194,10 +1259,26 @@ def _vouch_definition(node, claim: str) -> None:
 
 
 def _vouch_atom(atom) -> None:
+    """Does:    records ATOM_RESOLVES on an atom.
+    When:    _validate_atom.
+    Expects: atom: the ConstraintAtom.
+    Returns: nothing.
+    Mutates: the proofs of the module global `_program` (through _vouch_definition).
+    Fails:   as _vouch_definition.
+    Errors:  never.
+    """
     _vouch_definition(atom, "ATOM_RESOLVES")
 
 
 def _vouch_satisfied(written) -> None:
+    """Does:    records TYPE_ARGS_SATISFY_QUALIFIER on a written type use.
+    When:    _walk_typeref and _check_forwarded_slots.
+    Expects: written: the TypeRef (or edge ref) whose arguments were judged.
+    Returns: nothing.
+    Mutates: the proofs of the module global `_program`.
+    Fails:   does nothing when there is no verdict ledger or it does not owe the claim.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(written):
         return
@@ -1206,6 +1287,20 @@ def _vouch_satisfied(written) -> None:
 
     if ledger.entry_of(written).owes(TYPE_ARGS_SATISFY_QUALIFIER.name):
         vouch(_program, written, TYPE_ARGS_SATISFY_QUALIFIER, "template_qualifier")
+
+
+def _written(t, symbols) -> str:
+    """Does:    spells a type argument as the developer wrote it, array suffix and type arguments
+             included, module qualifiers dropped (`int32[]`, `Array[Point]`).
+    When:    _walk_typeref and call_type_arg_diagnostics, naming the argument E2114 refuses.
+    Expects: t: a TypeRef. symbols: the symbol tables.
+    Returns: the spelling; the bare name when no spelling can be rendered.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    spelling = render_typeref(t, symbols, qualified=False)[0]
+    return spelling or (getattr(t, "name", "") or "?")
 
 
 def _walk_typeref(
@@ -1218,11 +1313,23 @@ def _walk_typeref(
     bound: frozenset,
     scope_constraints: "dict | None" = None,
 ) -> None:
-    """Check one TypeRef + recurse into its params for nested cases.
-    `bound` carries the in-scope type-parameter names of the enclosing
-    class — references like `Array[T]` inside Array.ev's own body skip
-    the satisfaction check, since T is a type variable bound by the
-    enclosing template, not a concrete type."""
+    """Does:    checks one TypeRef's type arguments against its template's qualifier, after
+             recursing into the arguments so the innermost failure is reported first.
+    When:    validate_qualifier_instantiations; recursively on itself.
+    Expects: t: a TypeRef, or None. line: the enclosing slot's line, used when an argument has none.
+             src: the source file. context: the slot's description. qualified_templates: name ->
+             qualified class, interface or OPAQUE_TEMPLATE. symbols: the symbol tables. bound: the
+             type-parameter names in scope. scope_constraints: each bound name's constraint, or
+             None.
+    Returns: nothing.
+    Mutates: records TYPE_ARGS_SATISFY_QUALIFIER when every argument was judged and satisfied.
+    Fails:   does nothing for None or an unqualified template. Only the arguments received are
+             checked (a short list is left to type-checking). A bound type variable (`Array[T]`
+             inside Array's own body) is not refused: the enclosing qualifier carries its constraint
+             forward. An argument that resolves to nothing is E2103's (undefined_type_diagnostics),
+             not a qualifier violation.
+    Errors:  E2114 at the argument's own span, fatal, so the build fails.
+    """
     if t is None:
         return
     name = getattr(t, "name", "")
@@ -1246,7 +1353,7 @@ def _walk_typeref(
                 # Type-variable reference (e.g. `Array[T]` inside Array's
                 # own methods). The enclosing template's qualifier carries
                 # the constraint forward; nothing to check at this site.
-                # For the census (Phase 9 of 11, step 4) it is judged all the same
+                # For the census it is judged all the same
                 # when the enclosing template constrains it at least as tightly as
                 # the slot it fills — the covering test E2146 applies to a field.
                 caller = (scope_constraints or {}).get(arg_name)
@@ -1263,15 +1370,16 @@ def _walk_typeref(
                 continue
             if not _type_satisfies_constraint(arg, constraint, symbols):
                 judged = False
-                arg_render = ", ".join(getattr(p, "name", "?") for p in params)
+                # Each argument as written, its array suffix kept: `int32[]` is not `int32`.
+                arg_render = ", ".join(_written(p, symbols) for p in params)
                 shape = f"{name}[{arg_render}]"
                 why = (
-                    f"{shape} — type argument {arg_name!r} does not satisfy "
+                    f"{shape} — type argument {_written(arg, symbols)!r} does not satisfy "
                     f"the qualifier for template {name!r}: "
                     f"{_render_constraint(constraint)} "
                     f"({context})"
                 )
-                # #15 spans — point at the ARGUMENT, not at the declaration
+                # Point at the ARGUMENT, not at the declaration
                 # that contains it. `line` here rides the field / param /
                 # local, one level out: on `Array[DataValue] arrayValue` that
                 # is the right line by luck, and on a multi-line signature it
@@ -1281,13 +1389,20 @@ def _walk_typeref(
                 # would compose two different positions into one location.
                 _report(2114, src, getattr(arg, "line", 0) or line, why, at=arg, detail=why)
         if judged:
-            # The positive branch (Phase 9 of 11, step 4): every argument was
+            # The positive branch: every argument was
             # judged against its constraint, and every one satisfies it.
             _vouch_satisfied(t)
 
 
 def _render_constraint(tc: "TypeConstraint") -> str:
-    """Compact human-readable rendering of a TypeConstraint for error msgs."""
+    """Does:    renders a TypeConstraint compactly for a message: `T IS A, (B AND C), D (EXCEPT x)`.
+    When:    _walk_typeref, for E2114.
+    Expects: tc: the TypeConstraint.
+    Returns: the text.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     parts = []
     for alt in tc.alternatives:
         if len(alt.atoms) == 1:
@@ -1302,7 +1417,13 @@ def _render_constraint(tc: "TypeConstraint") -> str:
 
 
 def _excluded_set(atom: "ConstraintAtom", symbols) -> set[str]:
-    """The names an atom's `EXCEPT` list actually removes.
+    """Does:    computes the names an atom's `EXCEPT` list actually removes.
+    When:    _type_satisfies_atom, for a GROUP atom.
+    Expects: atom: the ConstraintAtom. symbols: the symbol tables, or None.
+    Returns: every written name, plus, for a name that is a group, its members transitively.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     A group name in the list stands for its MEMBERS, transitively — `Collectable
     EXCEPT Text` removes String / DynamicString / ByteBuffer / DynamicByteBuffer,
@@ -1324,7 +1445,15 @@ def _excluded_set(atom: "ConstraintAtom", symbols) -> set[str]:
 
 
 def _type_satisfies_constraint(arg: "TypeRef", tc: "TypeConstraint", symbols) -> bool:
-    """True if the candidate type satisfies any one of the OR alternatives."""
+    """Does:    tests whether a type argument satisfies any one of a constraint's OR alternatives.
+    When:    _walk_typeref; call_type_arg_diagnostics.
+    Expects: arg: the TypeRef. tc: the TypeConstraint. symbols: the symbol tables.
+    Returns: True when every atom of some alternative is satisfied; False otherwise, and for a
+             constraint with no alternatives.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the type hierarchy propagates.
+    """
     for alt in tc.alternatives:
         if all(_type_satisfies_atom(arg, atom, symbols) for atom in alt.atoms):
             return True
@@ -1332,18 +1461,35 @@ def _type_satisfies_constraint(arg: "TypeRef", tc: "TypeConstraint", symbols) ->
 
 
 def _type_satisfies_atom(arg: "TypeRef", atom: "ConstraintAtom", symbols) -> bool:
-    """True if the candidate type satisfies one constraint atom."""
+    """Does:    tests whether a type argument satisfies one constraint atom.
+    When:    _type_satisfies_constraint; call_resolutions, for the primitive-interface rule.
+    Expects: arg: the TypeRef. atom: the ConstraintAtom; a dependency's atom names its home module,
+             so table lookups go by `(name, module)` key. symbols: the symbol tables, or None.
+    Returns: True when: ARRAY and the argument is any array shape (an array satisfies nothing else);
+             PRIMITIVE or BLITTABLE and the argument is in that set and not EXCEPTed; a
+             concrete primitive name matched exactly; CLASS and the argument is
+             a class or an interface; FOREIGN_TYPE and it is a FOREIGN_TYPE BIND
+             handle; a value interface (Hashable, Equatable, Comparable, Cloneable) satisfied
+             intrinsically by a copyable primitive (not `number` / `complex` for Hashable and
+             Comparable; `decimal128` is), or Cloneable by a STRUCT; a GROUP whose
+             transitive closure holds it, less _excluded_set; an interface it is, extends or
+             reaches; a class it is or extends.
+    Mutates: nothing.
+    Fails:   returns False for a nameless argument, a move-only primitive (`opaque`) against a value
+             interface, and anything that matches no rule.
+    Errors:  none of its own; an error from the type hierarchy propagates.
+    """
     arg_name = getattr(arg, "name", "")
     if not arg_name:
         return False
     # The atom's written spelling, for comparing against the fixed atoms; a
     # DEPENDENCY's template asked from a consumer names its home module on the
-    # atom (Phase 8 step 4), so its table lookups go by `(name, module)` key
-    # (Phase 8 of 11, step 6b — the joined key is retired).
+    # atom, so its table lookups go by `(name, module)` key
+    # (the joined key is retired).
     atom_name = atom.qualified_name
     atom_key = (atom.name, atom.name_namespace) if atom.name_namespace else atom.name
 
-    # An array is judged as an ARRAY, never as its element type (gh #587): `int32[]`
+    # An array is judged as an ARRAY, never as its element type: `int32[]`
     # is no `int32`, no PRIMITIVE, and not the Cloneable/Equatable/Hashable/Comparable
     # an int32 satisfies intrinsically. It satisfies the ARRAY atom and nothing else.
     shaped = bool(
@@ -1362,12 +1508,11 @@ def _type_satisfies_atom(arg: "TypeRef", atom: "ConstraintAtom", symbols) -> boo
             return False
         return arg_name not in set(atom.except_members)
 
-    # A CONCRETE PRIMITIVE NAME is an atom in its own right (Brian,
-    # 2026-09-15): `HASH IS int32, int64, uint32, uint64` states the positive
-    # list directly. Before this, naming the members you DO want was
-    # inexpressible — the only way to bound a type parameter to a handful of
-    # primitives was `PRIMITIVE (EXCEPT …)`, enumerating everything you DON'T
-    # want, which is longer, has to be re-checked whenever a primitive is added,
+    # A CONCRETE PRIMITIVE NAME is an atom in its own right:
+    # `HASH IS int32, int64, uint32, uint64` states the positive list directly.
+    # Without it, the only way to bound a type parameter to a handful of
+    # primitives would be `PRIMITIVE (EXCEPT …)`, enumerating everything you
+    # DON'T want, which is longer, has to be re-checked whenever a primitive is added,
     # and reads as the opposite of the intent.
     #
     # Matching is by EXACT NAME. Primitives have no subtyping, so there is no
@@ -1376,23 +1521,12 @@ def _type_satisfies_atom(arg: "TypeRef", atom: "ConstraintAtom", symbols) -> boo
     if primitives.is_primitive(atom_name):
         return arg_name == atom_name
 
-    # Serializable — DERIVE-BY-USE (I.P.a). A type does NOT satisfy this by
-    # declaring `IMPLEMENTS Serializable`; the whole point is that it declares
-    # nothing. It satisfies it when the compiler CAN synthesize a codec for it —
-    # i.e. when the serde closure admits it (every non-DERIVED field serializable).
-    # So `GIVEN TYPE T IS Serializable` consults the closure, not the implements
-    # list, and the qualifier is what gives `Codec.parse[T]` its teeth.
-    # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): `IS Serializable` means IMPLEMENTS Serializable now (design §4.6); remove after a clean full run.
-    # if atom_name == "Serializable":
-    #     closure = getattr(symbols, "serializable_types", None) or set()
-    #     return arg_name in closure
-
     # CLASS — any reference type: a class, an abstract class or an INTERFACE.
     # Primitives/structs/enums use built-in operators, so they never satisfy
     # CLASS (that's the point: e.g. `Equatable[T] GIVEN T IS CLASS`). An
-    # interface does (Brian, 2026-10-14): the kernel's `INTERFACE Dictionary[K,
+    # interface does: the kernel's `INTERFACE Dictionary[K,
     # V, H] EXTENDS … Equatable OF Dictionary[K, V, H]` hands Equatable an
-    # interface, and reading CLASS as "in symbols.classes" made the §6.0.8 #3
+    # interface, and reading CLASS as "in symbols.classes" would make the
     # qualifier skip refuse that instance with nothing reported.
     if atom_name == _CLASS_ATOM:
         return symbols is not None and (
@@ -1437,7 +1571,7 @@ def _type_satisfies_atom(arg: "TypeRef", atom: "ConstraintAtom", symbols) -> boo
         # float at runtime ⇒ no statically-stable hash key and no reliable total
         # order, so it is rejected as a Dictionary/Set key and as an ordered
         # (SortedList / RB-tree) element — while staying fine as a value.
-        # decimal128 is the EXCEPTION (DESIGN_QUEUE #40): it is exact and
+        # decimal128 is the EXCEPTION: it is exact and
         # cohort-normalized (1.0/1.00/1 hash + compare equal), so it IS Hashable
         # AND Comparable — a valid Dictionary/Set key and SortedList element.
         if (
@@ -1454,9 +1588,9 @@ def _type_satisfies_atom(arg: "TypeRef", atom: "ConstraintAtom", symbols) -> boo
     ):
         return arg_name not in set(atom.except_members)
 
-    # GROUP membership — arg's name is in the GROUP's TRANSITIVE member set
-    # (#14). A member may itself be a group, so `String` satisfies `Collectable`
-    # via `Text`; the closure retains both, so naming either works.
+    # GROUP membership — arg's name is in the GROUP's TRANSITIVE member set. A member may itself be
+    # a group, so `String` satisfies `Collectable` via `Text`; the closure retains both, so naming
+    # either works.
     if symbols is not None and symbols.is_group(atom_key):
         if arg_name not in group_members(symbols, atom_key):
             return False
@@ -1471,7 +1605,7 @@ def _type_satisfies_atom(arg: "TypeRef", atom: "ConstraintAtom", symbols) -> boo
         h = symbols.hierarchy or build_type_hierarchy(symbols)
         if arg_name in symbols.interfaces:
             return h.interface_is_or_extends(arg_name, atom_key)
-        # Through an implemented interface's EXTENDS too (gh #497): a class that is
+        # Through an implemented interface's EXTENDS too: a class that is
         # Cloneable because its interface EXTENDS Cloneable satisfies `Cloneable`.
         return h.class_reaches_interface(arg_name, atom_key)
 

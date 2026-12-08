@@ -4,9 +4,8 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""Manifest build flags: the platform's shared-library shape, the OpenSSL/BLAS prefix lookups,
-`${VAR}` expansion, path anchoring, de-duplication, and the banned-flag check. Moved out of
-module_driver.py in Phase 3 of 11 of the compiler stage restructure."""
+"""Manifest build flags: the platform's shared-library shape, the OpenSSL prefix lookup,
+`${VAR}` expansion, path anchoring, de-duplication, and the banned-flag check."""
 
 from __future__ import annotations
 
@@ -28,12 +27,30 @@ _DARWIN = sys.platform == "darwin"
 
 
 def _shared_lib_name(name: str) -> str:
-    """`lib<name>.dylib` on macOS (Mach-O), `lib<name>.so` on Linux (ELF)."""
+    """Does:    spells the platform's shared-library file name for a module.
+    When:    driver/module_build.compile_module (the staleness targets and the install's
+             stage list) and driver/build_plan._write_module_plan.
+    Expects: name: the module's name.
+    Returns: `lib<name>.dylib` on macOS (Mach-O), `lib<name>.so` everywhere else (ELF).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return f"lib{name}." + ("dylib" if _DARWIN else "so")
 
 
 def _is_openssl_prefix(prefix) -> bool:
-    """True when `prefix` carries OpenSSL's headers and libraries."""
+    """Does:    tests whether `prefix` carries OpenSSL's headers and libraries.
+    When:    _resolve_openssl_prefix, on every candidate, and _expand_buildflag_vars, on an
+             explicit $OPENSSL_PREFIX.
+    Expects: prefix: a directory path, or None/"".
+    Returns: True when `<prefix>/include/openssl/ssl.h` exists and libssl sits in
+             `<prefix>/lib`, in a multiarch subdirectory of it, or the prefix is `/usr` or
+             `/usr/local`.
+    Mutates: nothing.
+    Fails:   returns False for None or "".
+    Errors:  never.
+    """
     import glob
 
     if not (prefix and os.path.isfile(os.path.join(prefix, "include", "openssl", "ssl.h"))):
@@ -50,13 +67,24 @@ def _is_openssl_prefix(prefix) -> bool:
 
 
 def _resolve_openssl_prefix():
-    """Resolve the OpenSSL install prefix for `${OPENSSL_PREFIX}` expansion in a
-    manifest's buildFlags (#33 / public-release §7). Ladder: `$OPENSSL_PREFIX`
-    env → `pkg-config --variable=prefix openssl` → `brew --prefix openssl@3` →
-    probe well-known dirs. Each candidate is VERIFIED to actually carry the
-    headers + libs before being accepted (so a wrong env value or a bare `/usr`
-    without -dev installed is rejected, not silently mis-linked). Returns the
-    prefix str, or None if OpenSSL is nowhere to be found."""
+    """Does:    finds the OpenSSL install prefix for `${OPENSSL_PREFIX}` expansion in a
+             manifest's buildFlags.
+    When:    _expand_buildflag_vars, when a flag references OPENSSL_PREFIX and
+             $OPENSSL_PREFIX is unset.
+    Expects: nothing; it reads $OPENSSL_PREFIX and runs pkg-config and brew when present.
+    Returns: the first verified prefix along the ladder `$OPENSSL_PREFIX` env →
+             `pkg-config --variable=prefix openssl` → `brew --prefix openssl@3` → the
+             well-known dirs `/opt/homebrew/opt/openssl@3`, `/usr/local/opt/openssl@3`,
+             `/usr`, `/usr/local`.
+    Mutates: nothing.
+    Fails:   returns None when OpenSSL is nowhere to be found. A tool that fails to run is
+             skipped.
+    Errors:  never.
+
+    Each candidate is VERIFIED to actually carry the headers + libs before being accepted
+    (so a wrong env value or a bare `/usr` without -dev installed is rejected, not
+    silently mis-linked).
+    """
     import shutil
 
     _ok = _is_openssl_prefix
@@ -80,58 +108,21 @@ def _resolve_openssl_prefix():
     return None
 
 
-# DEAD-CANDIDATE 2026-11-29 — the compiler's own ${BLAS_PREFIX} discovery is
-# platform-BLIND: on macOS it found Homebrew's OpenBLAS, the wrong library for
-# the platform. No manifest uses ${BLAS_PREFIX} (AdvancedMath declares BLAS per
-# platform in `external-dependencies`, which epm resolves: Accelerate on darwin,
-# openblas on linux), so the one place that picks a BLAS is now epm reading the
-# JSON. Remove after a clean full-suite run.
-# def _resolve_blas_prefix():
-#     """Resolve the BLAS/LAPACK install prefix for `${BLAS_PREFIX}` expansion in a
-#     manifest's buildFlags — the AdvancedMath `LinearAlgebra` module's Linux path
-#     (macOS uses `-framework Accelerate` and never references this placeholder).
-#     Mirrors `_resolve_openssl_prefix`: `$BLAS_PREFIX` env → `pkg-config
-#     --variable=prefix openblas` → probe well-known dirs. Each candidate is VERIFIED
-#     to carry the CBLAS/LAPACKE headers + the OpenBLAS lib before being accepted, so
-#     a wrong env value or a bare `/usr` without `-dev` is rejected, not mis-linked.
-#     Returns the prefix str, or None if BLAS is nowhere to be found."""
-#     import shutil
-#     import glob
-#     def _ok(prefix):
-#         if not prefix:
-#             return False
-#         # A CBLAS or LAPACKE header must be present (i.e. the -dev package) …
-#         if not (os.path.isfile(os.path.join(prefix, "include", "cblas.h"))
-#                 or os.path.isfile(os.path.join(prefix, "include", "lapacke.h"))):
-#             return False
-#         # … alongside libopenblas directly in <prefix>/lib, in a multiarch subdir
-#         # (<prefix>/lib/<triplet>/, Debian/Ubuntu), or under a default system prefix.
-#         return bool(glob.glob(os.path.join(prefix, "lib", "libopenblas.*"))
-#                     or glob.glob(os.path.join(prefix, "lib", "*", "libopenblas.*"))
-#                     or prefix in ("/usr", "/usr/local"))
-#     env = os.environ.get("BLAS_PREFIX")
-#     if _ok(env):
-#         return env
-#     if shutil.which("pkg-config"):
-#         try:
-#             r = subprocess.run(["pkg-config", "--variable=prefix", "openblas"],
-#                                capture_output=True, text=True)
-#             if r.returncode == 0 and _ok(r.stdout.strip()):
-#                 return r.stdout.strip()
-#         except Exception:
-#             pass
-#     for cand in ("/usr/local/opt/openblas", "/opt/homebrew/opt/openblas",
-#                  "/usr", "/usr/local"):
-#         if _ok(cand):
-#             return cand
-#     return None
-
-
 def _anchor_buildflag_paths(flags: list[str], base: Path) -> list[str]:
-    """Resolve RELATIVE `-I` / `-L` paths in a manifest's buildFlags against the module
-    folder that DECLARED them, not the process cwd.
+    """Does:    resolves RELATIVE `-I` / `-L` paths in a manifest's buildFlags against the
+             module folder that DECLARED them, not the process cwd.
+    When:    driver/module_build.compile_module, on the module's own flags and on each
+             dependency's, before they are merged.
+    Expects: flags: one list of flags (compiler or linker). base: the declaring module's
+             folder.
+    Returns: a new list: each relative `-I<p>` / `-L<p>` rewritten to the resolved
+             `base/p`; absolute paths, `$`-prefixed paths, a bare `-I`/`-L` and every
+             other flag unchanged.
+    Mutates: nothing; the input list is left as it was.
+    Fails:   never.
+    Errors:  never.
 
-    Bug #274: SQLite's manifest carries `-I./SQLiteCpp/include`. Module builds run from
+    SQLite's manifest carries `-I./SQLiteCpp/include`. Module builds run from
     `bootstrap/`, so a cwd-relative path resolved to `bootstrap/SQLiteCpp/include` and the
     header was never found. A manifest describes ITS OWN module, so its relative paths can
     only sensibly mean "relative to this module" — anchoring them here makes that true and
@@ -178,8 +169,17 @@ _ARG_TAKING_FLAGS: frozenset[str] = frozenset(
 
 
 def _dedup_flags(flags: list) -> list:
-    """Order-preserving de-dup by LOGICAL flag, keeping a separated argument
-    attached to the flag that owns it.
+    """Does:    removes duplicate flags by LOGICAL flag, in order, keeping a separated
+             argument attached to the flag that owns it.
+    When:    driver/module_build.compile_module, on the merged compiler and linker flags;
+             also tests/test_buildflag_merge.py.
+    Expects: flags: a list of flag tokens.
+    Returns: a new list with the first occurrence of each flag, a flag in
+             _ARG_TAKING_FLAGS de-duplicated on the (flag, argument) pair. Such a flag
+             as the last token, with no argument after it, is treated as an ordinary flag.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     A per-token `dict.fromkeys` silently corrupts a two-token flag. Two
     dependencies naming different frameworks merged to:
@@ -190,9 +190,8 @@ def _dedup_flags(flags: list) -> list:
     …and `Metal` is then a bare INPUT FILE to clang, not a framework. Only
     `AdvancedMath` declares a framework today, which is the sole reason this has
     never fired; adding a second framework anywhere in a dependency graph is all
-    it would take. Found by X3 while measuring the transitive-propagation shape
-    (`build-flag-trust-design.md`), where merging more flags from more sources is
-    exactly the condition that triggers it.
+    it would take. Merging more flags from more sources, as transitive propagation
+    does, is exactly the condition that triggers it.
 
     De-duping on the PAIR also keeps the honest case working: the same
     `-framework Accelerate` arriving from three dependencies still collapses to
@@ -246,11 +245,8 @@ def _dedup_flags(flags: list) -> list:
 #
 # PREFIX-MATCHED, not `(=|$)`-anchored: clang accepts the JOINED spelling
 # `-imacros/tmp/evil.h` with no separator at all, and a pattern requiring one
-# lets it straight through. That was measured, not reasoned — it is the bypass
-# the X2 probe found in this design's own first draft.
+# lets it straight through. That was measured, not reasoned.
 #
-# Design: docs/specifications-drafted/build-flag-trust-design.md (D1),
-# sequenced as step 0 of epm-build-integration-design.md §9.
 # An aligned table: its columns are how it reads, so the formatter leaves it alone.
 # fmt: off
 _BANNED_BUILDFLAGS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
@@ -268,8 +264,17 @@ _BANNED_BUILDFLAGS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
 
 
 def _banned_buildflag(flag: str) -> str | None:
-    """The reason `flag` is banned, or None. Shared by both check sites so the
-    parse-time and post-expansion passes can never disagree about what a ban is."""
+    """Does:    looks up why a build flag is banned, against _BANNED_BUILDFLAGS.
+    When:    _reject_banned_buildflags, for every flag; also tests/test_buildflag_merge.py.
+    Expects: flag: one flag token.
+    Returns: the reason of the first pattern that matches; None when no pattern does.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Shared by both check sites so the parse-time and post-expansion passes can never
+    disagree about what a ban is.
+    """
     for reason, rx in _BANNED_BUILDFLAGS:
         if rx.search(flag):
             return reason
@@ -277,7 +282,18 @@ def _banned_buildflag(flag: str) -> str | None:
 
 
 def _reject_banned_buildflags(build_flags, source: str, *, expanded: bool) -> None:
-    """Fire E9051 on any banned flag in either key.
+    """Does:    rejects a banned flag in either the compiler or the linker list.
+    When:    driver/manifests._parse_module_deps (at parse, expanded=False) and
+             driver/module_build.compile_module (after _expand_buildflag_vars,
+             expanded=True).
+    Expects: build_flags: a BuildFlags, or anything carrying `compiler`/`linker` lists.
+             source: the file the diagnostic is reported against. expanded: whether the
+             flags have already been through variable expansion, for the message.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no flag is banned.
+    Errors:  E9051 on the first banned flag, fatal, so the build fails; with no CES engine
+             active, a ValueError carrying E9051.
 
     Called TWICE, and both calls are load-bearing:
 
@@ -315,12 +331,26 @@ def _reject_banned_buildflags(build_flags, source: str, *, expanded: bool) -> No
 
 
 def _expand_buildflag_vars(build_flags):
-    """Expand `${OPENSSL_PREFIX}` (and any env var) in the merged buildFlags, in
-    place. The OpenSSL discovery ladder runs ONLY when a flag actually references
-    `OPENSSL_PREFIX` — so the kernel and other non-network modules never require
-    OpenSSL, and a box without it still builds them (relocate cost inward). The
-    env var is the override; discovery is the default, so the common case needs
-    no configuration."""
+    """Does:    expands `${OPENSSL_PREFIX}` (and any env var) in the merged buildFlags.
+    When:    driver/module_build.compile_module, after the flags are merged and
+             de-duplicated, before the post-expansion ban check; also
+             tests/test_native_prefix_override.py.
+    Expects: build_flags: the merged BuildFlags.
+    Returns: nothing.
+    Mutates: build_flags.compiler and build_flags.linker, each replaced by its expanded
+             list; os.environ["OPENSSL_PREFIX"], set to the prefix found, when a flag
+             references OPENSSL_PREFIX.
+    Fails:   an unknown variable is left unexpanded, as os.path.expandvars does.
+    Errors:  E9043 when a flag references OPENSSL_PREFIX and $OPENSSL_PREFIX names no
+             OpenSSL install, or is unset and discovery finds none; fatal, so the build
+             fails. With no CES engine active, an EnvironmentError.
+
+    The OpenSSL discovery ladder runs ONLY when a flag actually references
+    `OPENSSL_PREFIX` — so the kernel and other non-network modules never require OpenSSL,
+    and a box without it still builds them (relocate cost inward). The env var is the
+    override; discovery is the default, so the common case needs no configuration. An
+    explicit $OPENSSL_PREFIX is checked and never silently replaced by discovery.
+    """
     refs_ssl = any("OPENSSL_PREFIX" in f for f in (*build_flags.compiler, *build_flags.linker))
     if refs_ssl:
         # An explicit $OPENSSL_PREFIX is the developer's choice, so it is checked
@@ -360,31 +390,5 @@ def _expand_buildflag_vars(build_flags):
                 "brew install openssl@3 / apt-get install libssl-dev)."
             )
         os.environ["OPENSSL_PREFIX"] = prefix
-    # DEAD-CANDIDATE 2026-11-29 — see _resolve_blas_prefix above: BLAS is chosen
-    # by epm from the manifest's per-platform `external-dependencies`, never by a
-    # platform-blind search here. Remove after a clean full-suite run.
-    # # `${BLAS_PREFIX}` — same lazy discover-verify as OpenSSL. Fires ONLY when a
-    # # flag references it, so macOS (LinearAlgebra links `-framework Accelerate`,
-    # # no placeholder) and every non-numeric module never touch BLAS discovery.
-    # refs_blas = any("BLAS_PREFIX" in f
-    #                 for f in (*build_flags.compiler, *build_flags.linker))
-    # if refs_blas and not os.environ.get("BLAS_PREFIX"):
-    #     prefix = _resolve_blas_prefix()
-    #     if prefix is None:
-    #         # 9043 again, `blas` situation. See the note above on why this is
-    #         # not a SyntaxError, and why both libraries share one code.
-    #         if ces._ces:
-    #             ces._ces.report_fatal(
-    #                 9043, "", 0, 0, situation="blas",
-    #                 detail="Linux: apt-get install libopenblas-dev liblapacke-dev · "
-    #                        "macOS: link -framework Accelerate instead of "
-    #                        "${BLAS_PREFIX} · or set $BLAS_PREFIX")
-    #         raise EnvironmentError(
-    #             "BLAS/LAPACK not found: a module's buildFlags reference "
-    #             "${BLAS_PREFIX} but no OpenBLAS/LAPACKE install was located. Set "
-    #             "$BLAS_PREFIX, or install it (pkg-config openblas / apt-get "
-    #             "install libopenblas-dev liblapacke-dev). On macOS use "
-    #             "`-framework Accelerate` instead of ${BLAS_PREFIX}.")
-    #     os.environ["BLAS_PREFIX"] = prefix
     build_flags.compiler = [os.path.expandvars(f) for f in build_flags.compiler]
     build_flags.linker = [os.path.expandvars(f) for f in build_flags.linker]

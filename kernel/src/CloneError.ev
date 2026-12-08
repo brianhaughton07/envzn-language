@@ -1,5 +1,5 @@
 /*
- CloneError.ev — raised when clone() is asked to copy what has no copy.
+ CloneError.ev — the CloneError class, raised when clone() meets a value that has no copy.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,16 +9,13 @@
 MODULE ENVZN
 
 
-/// Raised when `clone()` is asked to copy a value that has no copy.
+/// Raised when clone() is asked to copy a value that has no copy.
 ///
-/// One place raises it today: `clone()` of an `opaque` that carries a C
-/// handle (a `FOREIGN_TYPE` pointer such as a `sqlite3_stmt*`). A C object
-/// has one owner, and copying the pointer would make two, one of which frees
-/// it under the other (I.D.v (c)). Keep one owner and lend it with
-/// `REFERENCE`. Raised from the kernel's `opaque` runtime, which is where the
-/// box knows what it carries; caught like any kernel Error, with
-/// `TRY { ... } RECOVER (CloneError e) { ... }`.
+/// The case is clone() of an opaque that carries a C handle: a C object has one
+/// owner, and copying the pointer would make two. Keep one owner and lend it with
+/// REFERENCE. Recover it with `TRY { ... } RECOVER (CloneError e) { ... }`.
 CLASS CloneError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

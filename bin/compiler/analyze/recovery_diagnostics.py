@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/analyze/recovery_diagnostics.py — concrete-type recovery (slice B of
-# the "identity" model, DESIGN_QUEUE #12). The V1 realization of the
+# the "identity" model). The V1 realization of the
 # constitution's "no casting, ever" (I.J.ii) + "recover a concrete type from a
 # polymorphic value" step (I.J.ii(d)): a downcast from an interface/superclass
 # handle to a concrete binding is legal ONLY when flow PROVENANCE proves the
@@ -19,14 +19,14 @@
 #     flow boundary (join). At a recovery site this pass fires ONLY E2126 — a
 #     LOCALLY-provable-wrong recovery (provenance known here, and not a subtype).
 #   • The UNKNOWN residue (joins, reassignments, opaque sources) is NOT decided
-#     here — it is escalated to the flow-sensitive verify/recovery_flow.py pass
-#     (Phase 3a), which re-derives provenance over the IR CFG with proper branch
-#     joins and fires E2127 (or a flow-proven E2126). Escalate-the-residue
-#     layering, exactly like verify/escape_flow over analyze's structural passes:
-#     this pass keeps only what it can prove locally; nothing here revokes a
-#     verify accept, so a branch-join that both arms agree on now COMPILES.
-#     Reference recovery (`REFERENCE C r =@ a`) is Phase 3b — same provenance,
-#     decided in verify/recovery_flow.py, lowered as a static_cast on a borrow.
+#     here — it is escalated to the flow-sensitive verify/recovery_flow.py pass,
+#     which re-derives provenance over the IR CFG with proper branch joins and
+#     fires E2127 (or a flow-proven E2126). Escalate-the-residue layering,
+#     exactly like verify/escape_flow over analyze's structural passes: this pass
+#     keeps only what it can prove locally; nothing here revokes a verify accept,
+#     so a branch-join that both arms agree on now COMPILES. Reference recovery
+#     (`REFERENCE C r =@ a`) uses the same provenance, decided in
+#     verify/recovery_flow.py, lowered as a static_cast on a borrow.
 # ─────────────────────────────────────────────────────────────────────────────
 
 from __future__ import annotations
@@ -56,12 +56,30 @@ from compiler.common.supertype_edges import parent_name, parent_key
 
 
 def _bare(name: str) -> str:
+    """Does:    strips a type name's generic tail (` OF …`, `<…>`, `[…]`) and surrounding space.
+    When:    diagnose_recovery and its helpers, keying declared types and provenance.
+    Expects: name: a type name as written.
+    Returns: the bare head; a template instance's generated name unchanged, since an instance keeps
+             its whole name (see declaration_key).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if template_names.is_instance_name(name):
-        return name  # M1 (§6.3.1): an instance keeps its whole name — declaration_key
+        return name  # an instance keeps its whole name — see declaration_key
     return name.split(" OF ", 1)[0].split("<", 1)[0].split("[", 1)[0].strip()
 
 
 def _is_stmt(x) -> bool:
+    """Does:    tests whether a value is a statement node.
+    When:    _child_blocks, deciding whether a list is a statement list.
+    Expects: x: anything.
+    Returns: True for a `_NodeMeta` node whose class name ends in `Stmt`, or a VarDecl; False
+             otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not isinstance(x, _NodeMeta):
         return False
     n = type(x).__name__
@@ -69,10 +87,20 @@ def _is_stmt(x) -> bool:
 
 
 def _child_blocks(s):
-    """Yield every statement-list reachable one level down from `s` (IfStmt's
-    clause bodies, loop bodies, MATCH arms, …). Generic: over-inclusion is
-    harmless because only VarDecl / AssignStmt are acted on, and the provenance
-    copy handed to a non-statement list is discarded."""
+    """Does:    yields every statement list reachable one level down from a statement (loop bodies,
+             an ELSE body, …); clause bodies would come through _clause_blocks, which yields
+             nothing.
+    When:    diagnose_recovery._walk, for a statement it does not handle itself.
+    Expects: s: a statement.
+    Returns: a generator of the statement lists among its fields; nothing for a value that is not a
+             dataclass.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Generic: over-inclusion is harmless because only VarDecl / AssignStmt are acted on, and the
+    provenance copy handed to a non-statement list is discarded.
+    """
     if not _dc.is_dataclass(s):
         return
     for f in _dc.fields(s):
@@ -87,19 +115,49 @@ def _child_blocks(s):
             yield from _clause_blocks(v)
 
 
-def _clause_blocks(el):
-    """A clause object (IfClause / WhenValueClause / RecoverClause) — surface its
-    body.
+def _has_clause_body(s) -> bool:
+    """Does:    tests whether a statement carries a clause with a body of its own (an IF's THEN or
+             ELIF clause, a MATCH's WHEN arm, a RECOVER clause).
+    When:    diagnose_recovery._walk, deciding whether a statement is a control-flow join.
+    Expects: s: a statement.
+    Returns: True when a field holds, or lists, a node whose `body` is a statement list; False
+             otherwise, and for a value that is not a dataclass.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    ⚠️ THIS FUNCTION HAS NEVER DONE THAT. Audited 2026-08-03: the guard below
-    tests `isinstance(el, _NodeMeta)`, and `_NodeMeta` is a base class that
-    STATEMENTS inherit and CLAUSES do not —
+    Only the presence of the clause is read; its body is not walked (_clause_blocks stays
+    dormant), so the pass's reach is unchanged.
+    """
+    if not _dc.is_dataclass(s):
+        return False
+    for f in _dc.fields(s):
+        v = getattr(s, f.name, None)
+        for el in v if isinstance(v, list) else (v,):
+            if _dc.is_dataclass(el) and isinstance(getattr(el, "body", None), list):
+                return True
+    return False
+
+
+def _clause_blocks(el):
+    """Does:    nothing: it would surface a clause object's body (IfClause / WhenValueClause /
+             RecoverClause), and is dormant by decision.
+    When:    _child_blocks, at its two `yield from` sites.
+    Expects: el: a field value of a statement: a clause, a node, or anything else.
+    Returns: an empty generator.
+    Mutates: nothing.
+    Fails:   always yields nothing.
+    Errors:  never.
+
+    ⚠️ THIS FUNCTION HAS NEVER DONE THAT. The guard it once had
+    tested `isinstance(el, _NodeMeta)`, and `_NodeMeta` was a base class that
+    STATEMENTS inherit and CLAUSES did not —
 
         IfStmt   instance-passes = True
         IfClause instance-passes = False   (same for WhenValueClause, RecoverClause)
 
-    — so it returns on the first line for every clause type it names. The
-    `then_body` / `stmts` probes removed from the loop the same day were
+    — so it returned on the first line for every clause type it names. The
+    `then_body` / `stmts` probes that once sat in the loop were
     irrelevant for the same reason: control never reached them.
 
     CONSEQUENCE, and it is not symmetric. `_child_blocks` yields `else_body`
@@ -122,14 +180,13 @@ def _clause_blocks(el):
     crosses no join); RECORDING a seed inside a branch and using it after the
     branch is not. Adding reach without that containment would convert a
     harmless false negative into a FALSE POSITIVE on E2126 — a hard error that
-    would reject valid programs, which is strictly worse than today. See the
-    tracking issue before touching this.
+    would reject valid programs, which is strictly worse. Settle that scope
+    question before touching this.
 
-    DORMANT BY DECISION, 2026-08-10 — and now dormant EXPLICITLY. It used to be
-    dormant only as a side effect of the `isinstance(el, _NodeMeta)` guard below,
+    DORMANT BY DECISION — and dormant EXPLICITLY. It used to be
+    dormant only as a side effect of the `isinstance(el, _NodeMeta)` guard,
     which clauses failed to satisfy because they did not inherit `_NodeMeta`.
-    That is no longer true: `22bf2c0e` (feat(spans): Phase 2 part 4 —
-    declarations, #15) gave `IfClause` / `WhenClause` / `WhenValueClause` /
+    That stopped holding when span support gave `IfClause` / `WhenClause` / `WhenValueClause` /
     `RecoverClause` a `_NodeMeta` base so they could carry spans. Span work has no
     reason to know it is changing analyzer REACH, but that is what it did: the
     guard stopped blocking and this pass silently began walking ~58 blocks
@@ -142,15 +199,24 @@ def _clause_blocks(el):
     intent rather than an accident of a base class, so an unrelated hierarchy
     change cannot re-open it a third time. Deleting this function is NOT the
     same edit: `_child_blocks` calls it in two places, and a live call site to a
-    no-op documents the decision where the next reader will look for it."""
+    no-op documents the decision where the next reader will look for it.
+    """
     return
     yield  # unreachable — keeps this a generator for the two `yield from` sites
 
 
 def _seen_as(sub: str, sup: str, h, tables) -> bool:
-    """True iff a `sub`-typed value may be held as `sup` — `sup` is `sub` itself or
-    one of its lenses (an ancestor class, an interface it implements, a parent
-    interface). The widening direction."""
+    """Does:    tests whether a `sub`-typed value may be held as `sup`: `sup` is `sub` itself or one
+             of its lenses (an ancestor class, an interface it implements, a parent interface). The
+             widening direction.
+    When:    _unrelated_lenses, both ways round; diagnose_recovery._on_return, detecting a narrowing
+             RETURN.
+    Expects: sub, sup: bare type names. h: the type hierarchy. tables: the symbol tables.
+    Returns: True in those cases; False otherwise, including for a primitive or a STRUCT.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if sub == sup:
         return True
     if tables.is_class(sub):
@@ -164,17 +230,25 @@ def _seen_as(sub: str, sup: str, h, tables) -> bool:
 
 
 def _unrelated_lenses(target: str, source: str, h, tables) -> bool:
-    """Q23 (LENS_LOWERING_DESIGN.md, 2026-11-08): two lenses on no common EXTENDS
-    line — `Equatable e := c` with `c` a `Cloneable`, `I3 i := a` with `a` an `A`
-    that does not implement `I3`, or `Aircraft a := s` with `s` a `Ship` where Ship
-    and Aircraft are siblings under one parent (I.K.iii (d)). The move is legal
-    only through the concrete type. Two CLASSES are covered too: no class check
-    refused a move between sibling classes, so `Aircraft bad := ship` reached
-    clang (2026-12-01)."""
-    # DEAD-CANDIDATE 2026-12-01 — the interface-only gate: two unrelated classes
-    # are this rule's as well (I.K.iii (d)); nothing else refused them.
-    # if not (tables.is_interface(target) or tables.is_interface(source)):
-    #     return False
+    """Does:    tests whether two types are lenses on no common EXTENDS line:
+             `Equatable e := c` with `c` a `Cloneable`, `I3 i
+             := a` with `a` an `A` that does not implement `I3`, or `Aircraft a := s` with `s` a
+             `Ship` where Ship and Aircraft are siblings under one parent (I.K.iii (d)). The move is
+             legal only through the concrete type.
+    When:    diagnose_recovery's _on_return, _on_self_assign and _on_vardecl, before E2176.
+    Expects: target: the binding's bare type name. source: the value's. h: the type hierarchy.
+             tables: the symbol tables.
+    Returns: True when both are classes or interfaces of this module and neither may be held as the
+             other.
+    Mutates: nothing.
+    Fails:   returns False when either type is not this module's own (the walk keeps BARE names, so
+             a dependency's type cannot be related here, and a false E2176 would reject a legal
+             widening), or is neither a class nor an interface.
+    Errors:  never.
+
+    Two CLASSES are covered too: no class check refused a move between sibling classes, so
+    `Aircraft bad := ship` reached clang.
+    """
     # Judge only what this walk can see for certain: it keeps BARE names, so a type
     # from a dependency (an ALIAS, a `dep::T`) cannot be related to ours here. Both
     # types must be this module's own; anything wider is never reported (a false
@@ -191,10 +265,18 @@ def _unrelated_lenses(target: str, source: str, h, tables) -> bool:
 
 
 def _is_recovery(concrete: str, source_static: str, h, tables) -> bool:
-    """True iff assigning a `source_static`-typed value into a `concrete`-typed
-    binding is a DOWNCAST recovery — `concrete` is a proper subtype of
-    `source_static` (implements the interface, or extends the class). Caller has
-    already established concrete != source_static and concrete is a class."""
+    """Does:    tests whether assigning a `source_static`-typed value into a `concrete`-typed
+             binding is a DOWNCAST recovery: `concrete` is a proper subtype of `source_static`
+             (implements the interface, or extends the class).
+    When:    diagnose_recovery._on_vardecl.
+    Expects: concrete: a class name; the caller has already established it differs from
+             source_static. source_static: the value's declared type name. h: the type hierarchy.
+             tables: the symbol tables.
+    Returns: True for a recovery; False when `source_static` is neither a class nor an interface.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if tables.is_interface(source_static):
         return h.class_implements_interface(concrete, source_static)
     if tables.is_class(source_static):
@@ -203,8 +285,28 @@ def _is_recovery(concrete: str, source_static: str, h, tables) -> bool:
 
 
 def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
-    """Fire E2126 / E2127 on an unproven concrete-type recovery. Straight-line,
-    move-only. No-op on code with no recovery site (the corpus) → golden-neutral."""
+    """Does:    rejects an unproven or wrong concrete-type move on the straight-line path of each
+             executable body: a downcast whose proven concrete type contradicts it (E2126), a RETURN
+             that narrows (E2175), and a move between unrelated lenses (E2176); then proves
+             RECOVERY_NOT_PROVABLY_WRONG where it holds.
+    When:    the analyzer pipeline's recovery pass (pipeline_definition);
+             tests/test_recovery_provenance.py.
+    Expects: program: the analyzed Program, with its symbol tables. ctx: the pipeline context;
+             unused. src: the fallback source file. index: the shared node index, or None to build
+             one.
+    Returns: nothing.
+    Mutates: records RECOVERY_NOT_PROVABLY_WRONG on VarDecls it can clear, over every declaration
+             and not only those the walk reaches.
+    Fails:   does nothing without symbol tables, and on code with no recovery site (golden-neutral).
+             A downcast with unknown provenance (a control-flow join, a reassignment, an opaque
+             source) is left to the flow-sensitive verify/recovery_flow.py pass, which fires E2127
+             or E2126 on the residue.
+    Errors:  E2126, E2175, E2176, each fatal, so the build fails. With no CES engine, a ValueError
+             naming the code.
+
+    Straight-line, move-only. The walk reaches no THEN branch, ELSE IF or MATCH arm, by a reviewed
+    decision (see _clause_blocks).
+    """
     tables = getattr(program, "symbols", None)
     if tables is None:
         return
@@ -215,6 +317,20 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
     _returns: dict = {"type": ""}  # the current body's declared RETURNS class
 
     def _walk(stmts, decl_type: dict, prov: dict, sf: str) -> None:
+        """Does:    walks a statement list in order, tracking each local's declared type and proven
+                 concrete type (provenance).
+        When:    diagnose_recovery, per executable body; recursively on itself for nested blocks.
+        Expects: stmts: a statement list. decl_type: local name -> bare declared type. prov: local
+                 name -> proven concrete type, a `(name, module)` key, or None for unknown. sf: the
+                 source file.
+        Returns: nothing.
+        Mutates: decl_type and prov. A reassignment drops the local's provenance; after any
+                 statement with nested blocks, or a WHEN IMPLEMENTS, all provenance is dropped (a
+                 control-flow join). Each nested block, and each WHEN IMPLEMENTS arm (the THEN arm
+                 with the subject narrowed), walks copies.
+        Fails:   never.
+        Errors:  none of its own; E2126, E2175 and E2176 from the handlers propagate.
+        """
         for s in stmts:
             if isinstance(s, VarDecl):
                 _on_vardecl(s, decl_type, prov, sf)
@@ -242,13 +358,26 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
                 blocks = list(_child_blocks(s))
                 for blk in blocks:
                     _walk(blk, dict(decl_type), dict(prov), sf)
-                if blocks:
-                    prov.clear()  # control-flow join → drop provenance
+                # A control-flow join drops provenance, the clause bodies (THEN, ELIF,
+                # MATCH arms) included though this pass does not walk them: a local
+                # reassigned in one leaves its proven type unknown after the join.
+                if blocks or _has_clause_body(s):
+                    prov.clear()
 
     def _on_return(rs, decl_type: dict, sf: str) -> None:
-        """Q17 / gh #503: a RETURN may widen its value, never narrow it — a narrowing
-        is written at `:=` / `=@`, where the PANIC it can raise is visible (E2175). A
-        return between unrelated lenses is E2176 (Q23)."""
+        """Does:    checks a RETURN of a local: a RETURN may widen its value, never
+                 narrow it — a narrowing is written at `:=` / `=@`, where the PANIC it can raise is
+                 visible.
+        When:    diagnose_recovery._walk, for each ReturnStmt.
+        Expects: rs: the ReturnStmt. decl_type: local name -> bare declared type. sf: the source
+                 file.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing when the body has no single declared RETURNS class, the value is not a
+                 plain local, or its type is unknown or the same.
+        Errors:  E2176 for a return between unrelated lenses (Q23); E2175 when the return type is a
+                 descendant of the value's type. Each is fatal, so the build fails.
+        """
         rtype = _returns["type"]
         val = getattr(rs, "expr", None)
         if not rtype or not isinstance(val, VarRef):
@@ -273,19 +402,24 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
             )
 
     def _on_self_assign(sa, decl_type: dict, sf: str) -> None:
-        """`.field := value` where the FIELD is a strict descendant of the
-        value's declared type — a downcast in ASSIGNMENT position (2026-09-16).
+        """Does:    checks `.field := value` between unrelated lenses, in ASSIGNMENT position.
+        When:    diagnose_recovery._walk, for each SelfAssignStmt with no chain.
+        Expects: sa: the SelfAssignStmt. decl_type: local name -> bare declared type. sf: the source
+                 file.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing when the field's type is unknown, the value is not a plain local, or
+                 its type is unknown or the same. A downcast store (a field that is a strict
+                 descendant of the value's type) is no longer refused here: checked narrowing makes
+                 it legal and checked at run time, so E2127 does
+                 not fire.
+        Errors:  E2176 for unrelated lenses, fatal, so the build fails.
 
         This pass walked local VarDecls only, so the assignment position had no
         recovery check at all. `INIT(Array[DataValue] items)` storing into
         an `OrderedArray[DataValue]` field passed the analyzer and emitted
         `this->arrayValue = std::move(items)` — "no viable overloaded '='" from
         clang, which is where the developer met it.
-
-        E2127, not E2126: a PARAMETER carries a declared type but no provenance,
-        so the straight-line walk cannot prove the store wrong — only that it is
-        unproven, which is exactly what E2127 says. A flow-proven-wrong case is
-        the flow pass's to escalate, as for VarDecl above.
         """
         ftype = _field_types.get(getattr(sa, "field", None) or "")
         rhs = getattr(sa, "expr", None)
@@ -302,19 +436,18 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
                 f"`.{sa.field}` is `{ftype}`; `{rhs.name}` is `{src_static}`, "
                 f"an unrelated lens — recover the concrete type first",
             )
-        # DEAD-CANDIDATE 2026-11-09 — checked narrowing (LENS_LOWERING_DESIGN.md
-        # Q15–Q19): a field narrowed at `:=` from a wider value is now legal and
-        # checked at run time, so E2127 no longer fires here; remove after a clean
-        # full-suite run.
-        # if not tables.is_class(ftype):
-        #     return
-        # if _is_recovery(ftype, src_static, h, tables):
-        #     _fire(2127, sa, sf,
-        #           f"`.{sa.field}` is declared `{ftype}`; `{rhs.name}` is "
-        #           f"`{src_static}`, a wider type — storing it is a downcast")
 
     def _not_provably_wrong(vd) -> None:
-        """The positive branch (Phase 9 of 11, step 4)."""
+        """Does:    records RECOVERY_NOT_PROVABLY_WRONG on a VarDecl (the positive
+                 branch).
+        When:    diagnose_recovery._on_vardecl and the final sweep over every VarDecl.
+        Expects: vd: the VarDecl.
+        Returns: nothing.
+        Mutates: the program's proofs.
+        Fails:   does nothing when the program has no verdict ledger or the claim is not outstanding
+                 there.
+        Errors:  never.
+        """
         from compiler.analyze.acceptance.obligations import RECOVERY_NOT_PROVABLY_WRONG
         from compiler.analyze.acceptance.proof import vouch
 
@@ -328,6 +461,20 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
         vouch(program, vd, RECOVERY_NOT_PROVABLY_WRONG, "recovery")
 
     def _on_vardecl(vd, decl_type: dict, prov: dict, sf: str) -> None:
+        """Does:    handles one local declaration: seeds or carries provenance, checks a recovery
+                 against it, and refuses a move between unrelated lenses.
+        When:    diagnose_recovery._walk, for each VarDecl.
+        Expects: vd: the VarDecl. decl_type: local name -> bare declared type. prov: local name ->
+                 proven concrete type. sf: the source file.
+        Returns: nothing.
+        Mutates: decl_type: records the local's type. prov: a CREATE seeds the CREATE'd concrete
+                 type, whatever the binding's kind; a legal recovery, a copy or an upcast carries
+                 the source's provenance; an opaque init into a class records unknown.
+        Fails:   a recovery whose source provenance is unknown is not judged here (left to
+                 verify/recovery_flow.py).
+        Errors:  E2176 for unrelated lenses; E2126 for a recovery whose source's proven concrete
+                 type is not the target class. Each is fatal, so the build fails.
+        """
         cname = _bare(getattr(vd.type, "name", "") or "")
         init = vd.init
         is_cls = bool(cname) and tables.is_class(cname)
@@ -346,7 +493,7 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
             # binding's kind — `Dog d := CREATE Retriever()` binds an interface
             # yet `d`'s concrete type (Retriever) is exactly what recovery needs.
             # The concrete type by its `(name, module)` key when the CREATE is
-            # qualified (Phase 8 of 11, step 6b), else its bare name.
+            # qualified, else its bare name.
             prov[vd.name] = (
                 (_bare(init.class_name), init.class_namespace)
                 if init.class_namespace
@@ -387,7 +534,7 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
                 # else: provenance is UNKNOWN here (a control-flow join, a
                 # reassignment, or an opaque source). The straight-line walk
                 # CANNOT decide it soundly — it is deferred to the flow-sensitive
-                # verify/recovery_flow.py pass (Phase 3a), which re-derives
+                # verify/recovery_flow.py pass, which re-derives
                 # provenance over the IR CFG with proper branch joins and fires
                 # E2127 (or E2126 on a flow-proven-wrong join) on the residue.
                 # Escalate-the-residue layering (mirrors verify/escape_flow):
@@ -402,9 +549,8 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
             prov[vd.name] = None  # opaque init → unknown
         decl_type[vd.name] = cname
 
-    # Phase 7 of 11, step 3: the bodies come from the node index — every
-    # executable body (METHODs, INITs, CONVERSIONS operators, CLEANUP), where the
-    # old enumeration took a class's METHODs and INITs only. The in-body walk
+    # The bodies come from the node index — every executable body (METHODs,
+    # INITs, CONVERSIONS operators, CLEANUP), not a class's METHODs and INITs only. The in-body walk
     # above is a straight-line provenance DATAFLOW — ordered, with a join at
     # every control-flow statement — so it stays a sequential walk over each body.
     index = index_for(program, index, src)
@@ -438,7 +584,7 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
         _walk(body, decl_type, {}, sf)
     # The structural positive branch, over EVERY declaration and not only those the
     # straight-line walk reaches (it walks no THEN branch, ELSE IF or MATCH arm, by
-    # a reviewed decision — gh #157): no value, or a target that is not a class, is
+    # a reviewed decision): no value, or a target that is not a class, is
     # no concrete-type recovery, so there is nothing a flow could prove wrong.
     from compiler.analyze.acceptance.proof import proven_type
     from compiler.common.type_reading import head_name as _head
@@ -461,15 +607,24 @@ def diagnose_recovery(program, ctx=None, src: str = "", index=None) -> None:
 
 
 def _fire(code: int, node, sf: str, msg: str) -> None:
-    # #15 Phase 3 — `at=node` replaces the hardcoded `0` column. The node
-    # already knows where it is (Phase 2 populated 99.6% of them); this helper
-    # was throwing that away.
+    """Does:    reports a fatal diagnostic at a node, then raises so a caller with no CES engine
+             still fails.
+    When:    diagnose_recovery's handlers and _check_recover_catch_type.
+    Expects: code: the diagnostic number. node: the node to point at (`at=node`, not
+             column 0). sf: the source file. msg: the ValueError's text.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through the CES engine, fatal, so the build fails. With no engine, a ValueError
+             carrying the code and msg.
+    """
+    # `at=node`, not a hardcoded `0` column: the node already knows where it is.
     if ces._ces:
         ces._ces.report_fatal(code, sf, getattr(node, "line", 0) or 0, at=node)
     raise ValueError(f"[E{code}] {msg}")
 
 
-# ── RECOVER catch-type validation (Bug #280 follow-up) ──────────────────────
+# ── RECOVER catch-type validation ──────────────────────
 # The catch type is a bare STRING on RecoverClause (`error_type`), so it bypasses
 # the TypeRef-walking undefined-type pass. Without this, an undefined catch type
 # leaked to a clang error, and a non-Error catch type was silently accepted and
@@ -478,11 +633,21 @@ def _fire(code: int, node, sf: str, msg: str) -> None:
 
 
 def diagnose_recover_catch_type(program, ctx=None, src: str = "", index=None) -> None:
-    """E2103 / E4027 on a RECOVER catch type — it must resolve to a real in-scope
-    type AND be an Error subclass. No-op without a symbol table (single-file).
+    """Does:    checks every RECOVER catch type: it must resolve to a real in-scope type (E2103) AND
+             be an Error subclass (E4027).
+    When:    the analyzer pipeline's RECOVER catch-type pass (pipeline_definition);
+             tests/test_passes.py.
+    Expects: program: the analyzed Program. ctx: the pipeline context; unused. src: the fallback
+             source file. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: records RECOVER_TYPE_IS_ERROR on each clause that passed.
+    Fails:   does nothing without a symbol table (single-file). A TRY outside any executable body is
+             not checked.
+    Errors:  none of its own; E2103 and E4027 from _check_recover_catch_type propagate.
 
-    Phase 7 of 11, step 3: every TRY in an executable body (METHODs, INITs,
-    CONVERSIONS operators, CLEANUP), from the node index."""
+    Every TRY in an executable body (METHODs, INITs,
+    CONVERSIONS operators, CLEANUP), from the node index.
+    """
     symbols = getattr(program, "symbols", None)
     if symbols is None:
         return
@@ -501,7 +666,15 @@ def diagnose_recover_catch_type(program, ctx=None, src: str = "", index=None) ->
 
 
 def _vouch_recover_type(program, clause) -> None:
-    """RECOVER_TYPE_IS_ERROR where the check held (Phase 9 of 11, step 4)."""
+    """Does:    records RECOVER_TYPE_IS_ERROR where the check held.
+    When:    diagnose_recover_catch_type.
+    Expects: program: the analyzed Program. clause: the RecoverClause.
+    Returns: nothing.
+    Mutates: the program's proofs.
+    Fails:   does nothing when the program has no verdict ledger or the ledger does not owe the
+             claim.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.obligations import RECOVER_TYPE_IS_ERROR
     from compiler.analyze.acceptance.proof import vouch
 
@@ -516,14 +689,23 @@ def _vouch_recover_type(program, clause) -> None:
 
 
 def _check_recover_catch_type(clause, tstmt, src: str, symbols) -> bool:
-    """True when the catch type resolves and extends Error — and is not the base
-    `Error`, which E4016 judges."""
+    """Does:    checks one RECOVER clause's catch type: it must resolve, and extend Error.
+    When:    diagnose_recover_catch_type, per clause.
+    Expects: clause: the RecoverClause. tstmt: its TryStmt, the location when the clause has no
+             line. src: the source file. symbols: the symbol tables.
+    Returns: True when the type resolves and extends Error.
+    Mutates: nothing.
+    Fails:   returns False for a clause with no catch type, and for the base `Error`, which E4016
+             (catch-too-broad) judges.
+    Errors:  E2103 when the type resolves to nothing (naming the dependency when qualified); E4027
+             when it does not EXTENDS Error. Each is fatal, so the build fails (through _fire).
+    """
     from compiler.analyze.undefined_type_diagnostics import name_resolves
 
     name = getattr(clause, "error_type", None)
     if not name:
         return False
-    # The parser stores the `Module::` qualifier apart (Phase 8 step 4).
+    # The parser stores the `Module::` qualifier apart.
     ns = getattr(clause, "error_type_namespace", None)
     raw = clause.qualified_error_type
     # Base `Error` is owned by E4016 (catch-too-broad) — don't double-report.
@@ -543,7 +725,7 @@ def _check_recover_catch_type(clause, tstmt, src: str, symbols) -> bool:
             ),
         )
         return False
-    # The catch type by its `(name, module)` key when qualified (Phase 8 step 6b).
+    # The catch type by its `(name, module)` key when qualified.
     if not _extends_error((name, ns) if ns else name, symbols):
         _fire(
             4027,
@@ -557,10 +739,16 @@ def _check_recover_catch_type(clause, tstmt, src: str, symbols) -> bool:
 
 
 def _extends_error(qualified, symbols) -> bool:
-    """True when the class's EXTENDS chain reaches the base `Error`. `qualified` is
-    a bare name or a `(name, module)` key; each parent is read as its key and
-    resolved by `symbols.lookup_class`, so a root, kernel, or cross-module error
-    class all resolve."""
+    """Does:    tests whether a class's EXTENDS chain reaches the base `Error`.
+    When:    _check_recover_catch_type.
+    Expects: qualified: a bare class name or a `(name, module)` key. symbols: the symbol tables;
+             each parent is read as its key and resolved by `symbols.lookup_class`, so a root,
+             kernel, or cross-module error class all resolve.
+    Returns: True when some class on the chain names `Error` as its parent.
+    Mutates: nothing.
+    Fails:   returns False when a class on the chain does not resolve, the chain ends, or it cycles.
+    Errors:  never.
+    """
     seen: set = set()
     cur = qualified
     while cur and cur not in seen:

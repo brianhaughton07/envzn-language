@@ -1,16 +1,16 @@
 # ────────────────────────────────────────────────────────────────────────────
 # compiler/cxx_emit/emitter/_surface.py — EmitterSurface: a TYPE_CHECKING-only declaration
-# of the fused IrEmitter surface that the 23 emit mixins share through `self`.
+# of the fused IrEmitter surface that the 26 emit mixins share through `self`.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# The live emitter (`shell.py`'s IrEmitter) is one class composed from 23 mixins;
+# The live emitter (`shell.py`'s IrEmitter) is one class composed from 26 mixins;
 # each mixin method freely calls sibling-mixin methods and `IrEmitter.__init__`
 # state via `self` (`self.emit_expr(...)`, `self.u`, `self._ty(...)`, …). At
 # runtime the MRO fuses them so every reference resolves; but mypy checks each
-# mixin in ISOLATION, where those names are undefined — 157 false-positive
+# mixin in ISOLATION, where those names are undefined — false-positive
 # `attr-defined` errors. Each mixin declares `EmitterSurface` as its base *under
 # TYPE_CHECKING only* (runtime base stays `object`), so mypy resolves the shared
 # surface while behaviour / MRO / emitted C++ are byte-for-byte unchanged.
@@ -42,10 +42,10 @@ if TYPE_CHECKING:
     from compiler.common.type_universe import TypeUniverse
 
     class EmitterSurface:
-        """Type-only view of the combined IrEmitter surface (45 symbols) the 23
+        """Type-only view of the combined IrEmitter surface the 26
         mixins reach through `self`. Not a runtime base — see module docstring."""
 
-        # ── core handles (bound in IrEmitter.__init__, shell.py:69-72) ──────────
+        # ── core handles (bound in IrEmitter.__init__) ──────────────────────────
         ir: EvIR
         u: TypeUniverse
 
@@ -53,7 +53,7 @@ if TYPE_CHECKING:
         # dispatchers + body walker (shell.py)
         def emit_expr(self, e: IrExpr) -> str: ...
         def emit_stmt(self, s: IrStmt, indent: int = 8) -> str: ...
-        # Phase 4d.1 (shell.py) — strip an IrCoerce wrapper for a structural/type
+        # Strip an IrCoerce wrapper for a structural/type
         # question about the value underneath (never for emission — emit_expr
         # already lowers IrCoerce correctly).
         @staticmethod
@@ -61,7 +61,7 @@ if TYPE_CHECKING:
         def _coerce_cast_text(self, node, value_text: str) -> str: ...
         def _emit_body(self, stmts, indent: int) -> str: ...
         # decl emit (decl_method / decl_init / decl_struct / decl_interface_enum)
-        # `form` drives the mirror-accessor const/mut pair (decl_class.py:151).
+        # `form` drives the mirror-accessor const/mut pair (decl_class._emit_method_or_forms).
         def emit_method(
             self,
             m: IrMethod,
@@ -85,7 +85,7 @@ if TYPE_CHECKING:
         # out-of-line-bodies cutover (decl_method / decl_class)
         def _outofline_qual(self, owner: IrClass | IrNamespace) -> str: ...
 
-        _weak_definitions: bool  # decl_class.py (#76 Phase 6)
+        _weak_definitions: bool  # decl_class.py
         _static_values: dict[str, tuple[str, str]]  # shell.py __init__ (A13 statics)
 
         def _definition_kw(self) -> str: ...
@@ -94,10 +94,10 @@ if TYPE_CHECKING:
         def emit_enum(self, e: IrEnum) -> str: ...
         def _return_type(self, m: IrMethod | IrMethodSig, owner: IrClass | IrNamespace) -> str: ...
         def _synthetic_default_ctor(self, c: IrClass) -> str: ...
-        def base_init_name(self, c: IrClass) -> str: ...  # decl_class.py (gh #325)
+        def base_init_name(self, c: IrClass) -> str: ...  # decl_class.py
         def ev_type_descriptor(
             self, node, parent: "str | None"
-        ) -> list[str]: ...  # decl_class.py (lens §2.1)
+        ) -> list[str]: ...  # decl_class.py (lens descriptor)
         def _emit_constant_field(self, f) -> str: ...
         # call emit (call_core / call_args)
         def _emit_call_arg(self, a) -> str: ...
@@ -115,13 +115,13 @@ if TYPE_CHECKING:
         def _ty(self, t: ResolvedType) -> str: ...
         def _param(self, p: IrParam) -> str: ...
 
-        # dispatch.py (LENS_LOWERING_DESIGN.md Phase 2), used by the declaration mixins.
+        # dispatch.py, used by the declaration mixins.
         _pending_dispatch_decls: list
         _module_names: set  # shell.py: every module of the build, by name
-        _iface_by_symbol: dict  # shell.py: every interface of the root and deps, by §9 symbol
+        _iface_by_symbol: dict  # shell.py: every interface of the root and deps, by type symbol
         _param_owners: set  # shell.py: every owner symbol `_method_params` indexes
         _when_bound_ids: dict  # when.py: WHEN subject -> the TypeId its arm narrowed it to
-        _class_by_symbol: dict  # shell.py: class §9 symbol -> IrClass (Phase 3)
+        _class_by_symbol: dict  # shell.py: class type symbol -> IrClass
 
         def _param_type(self, p: IrParam) -> str: ...
         def _owe_dispatch_decl(
@@ -159,13 +159,13 @@ if TYPE_CHECKING:
         def _maybe_cast_octet(self, lhs_type, rhs_expr, rhs_emitted: str) -> str: ...
         def _maybe_cast_handle(self, lhs_type, rhs_expr, rhs_emitted: str) -> "str | None": ...
         def _receiver_sep(self, recv: IrExpr) -> str: ...
-        def _slot_ptr(self, e: IrExpr) -> str: ...  # expr_index_create (gh #487)
+        def _slot_ptr(self, e: IrExpr) -> str: ...  # expr_index_create
         # The native-array cell helpers (expr_index_create), read by the call,
         # reference and control mixins behind the switch gate (common/native_gate).
         def _native_elem(self, t): ...
         def _native_cell(self, recv: str, idx: str, elem, how: str) -> str: ...
         def _arr_base(self, recv: str, *, mutable: bool = False, elem=None) -> str: ...
-        def _call_result_is_adopted(self, e) -> bool: ...  # call_core.py (gh #322)
+        def _call_result_is_adopted(self, e) -> bool: ...  # call_core.py
         def _callee_decl_return_is_type_param(self, e) -> bool: ...  # call_args.py
         def _callee_method(self, e): ...  # call_args.py
         def _value_class_has_lens(self, t, iface_tid) -> bool: ...  # expr_index_create.py
@@ -188,7 +188,7 @@ if TYPE_CHECKING:
         def _init_context(self, init, owner) -> None: ...
         def _init_explicit_kw(self, init, owner) -> str: ...
         def _init_param(self, p) -> str: ...
-        # call_free.py — a class method call as the C call it lowers to (Phase 3)
+        # call_free.py — a class method call as the C call it lowers to
         def _free_callee(self, e, start=None) -> "str | None": ...
         def _type_node(self, key): ...
         def _narrowed_arg_widens(self, slot_t, arg) -> bool: ...
@@ -200,8 +200,6 @@ if TYPE_CHECKING:
         def _tid_keys(self, tid) -> tuple: ...
         def _owner_symbol_of(self, tid) -> str: ...
         def _free_call(self, fn: str, recv: str, args: str) -> str: ...
-        # DEAD-CANDIDATE 2026-11-11 — moved to evir/flatten.has_free_functions:
-        # def _has_free_functions(self, c) -> bool: ...
         def _named_member_call(
             self, cls_name, mname: str, recv: str, sep: str, args: str, nargs: int
         ) -> str: ...
@@ -224,10 +222,11 @@ if TYPE_CHECKING:
             self, type_name, mname: str, recv: str, sep: str, args: str, nargs: int
         ) -> str: ...
         def _super_call(self, parent: str, name: str, args: str) -> str: ...
-        def _foreign_array_operand(self, a) -> tuple[str, str]: ...  # call_args.py (gh #412)
+        def _foreign_array_operand(self, a) -> tuple[str, str]: ...  # call_args.py
         def _nd_recv(self, obj) -> str: ...  # expr_index_create.py
-        def _fixed_nd_type(self, t): ...  # expr_index_create.py (fixed T[M,N])
-        # (`_fixed_nd_store` / `_fixed_nd_method`: DEAD-CANDIDATE 2026-11-05, the view switch)
+        # DEAD-CANDIDATE 2026-12-03 — expr_index_create._fixed_nd_type is retired; nothing calls
+        # it. Remove after a clean full run:
+        # def _fixed_nd_type(self, t): ...  # expr_index_create.py (fixed T[M,N])
         def _nd_empty(self, t) -> str: ...
         def _module_class_names(self) -> set: ...
         def _has_op_index(self, class_name: str) -> bool: ...
@@ -247,10 +246,12 @@ if TYPE_CHECKING:
         _cur_class_tparams: tuple[str, ...]
         _cur_field_renames: dict[str, str]
         _all_field_renames: dict[str, dict[str, str]]
-        # Interface methods are indexed here too (Bug #205, shell.py:154) — an
+        # Interface methods are indexed here too (IrEmitter.__init__) — an
         # interface contributes IrMethodSig, a class IrMethod.
         _method_params: dict[tuple[str, str], list[IrMethod | IrMethodSig]]
-        _vo_methods: dict[tuple[str, str], int]
+        # DEAD-CANDIDATE 2026-12-03 — shell._vo_methods is retired; nothing fills or reads it.
+        # Remove after a clean full run:
+        # _vo_methods: dict[tuple[str, str], int]
         _cur_ref_locals: set[str]
         _cur_const_ref_params: set[str]
         _when_bounds: dict[str, str]
@@ -259,7 +260,7 @@ if TYPE_CHECKING:
         _cur_class: IrClass | None
         _in_unsafe: bool
 
-        # ── init-overload resolution (Bug #85) ───────────────────────────────
+        # ── init-overload resolution ───────────────────────────────
         #    call_args owns the key/viability helpers; decl_init + expr_index_create
         #    call them. Declared here so the cross-mixin references type-check.
         _class_inits: dict[TypeId, list]  # #4b: keyed by class TypeId (name, module)
@@ -285,7 +286,7 @@ if TYPE_CHECKING:
         def _returns_ref_value(self, e) -> bool: ...
 
         # ── lazily-built caches (None until first use; built in the mixin that
-        #    reads them — shell.py:92-121) ────────────────────────────────────
+        #    reads them) ─────────────────────────────────────────────────────────
         _class_names: set[str] | None
         _module_class_names_cache: set[str] | None
         _to_string_classes: set[str] | None
@@ -293,10 +294,10 @@ if TYPE_CHECKING:
         _struct_by_name: dict[str, IrStruct] | None
         _last_line_directive: tuple[str, int] | None
 
-        # ── #line / inline splice suppression gates (shell.py:167,173) ───────
+        # ── #line / inline splice suppression gates (IrEmitter.__init__) ─────
         _suppress_line: bool
         _suppress_inline: bool
-        # FINAL-class method-inlining splice context (shell.py:152-163)
+        # FINAL-class method-inlining splice context (IrEmitter.__init__)
         _inline_counter: int
         _inline_recv: str | None
         _inline_recv_sep: str

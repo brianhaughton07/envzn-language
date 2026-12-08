@@ -31,6 +31,19 @@ CLASS Main IMPLEMENTS TaskStarter {
         checkSerialize(r, "nested array", "[[1,2],[3]]", "[[1,2],[3]]")
         checkSerialize(r, "whitespace tolerated", "[ 1 , 2 ]", "[1,2]")
 
+        // The reader has a fast path for an escape-free string and a general path
+        // that unescapes; each case here takes the general one.
+        r->beginSection("string escapes round-trip")
+        checkSerialize(r, "escaped quote", "\"a\\\"b\"", "\"a\\\"b\"")
+        checkSerialize(r, "escaped backslash", "\"a\\\\b\"", "\"a\\\\b\"")
+        checkSerialize(r, "newline escape", "\"a\\nb\"", "\"a\\nb\"")
+        checkSerialize(r, "escape at string end", "\"ab\\\"\"", "\"ab\\\"\"")
+        checkSerialize(r, "only an escaped quote", "\"\\\"\"", "\"\\\"\"")
+        checkSerialize(r, "solidus escape", "\"a\\/b\"", "\"a/b\"")
+        checkSerialize(r, "\\u escape", "\"\\u0041\\u00e9\"", "\"Aé\"")
+        checkSerialize(r, "escapes inside an array", "[\"\\\"\",\"x\\ty\",\"\\\\\"]", "[\"\\\"\",\"x\\ty\",\"\\\\\"]")
+        checkDecoded(r, "decoded text", "\"q\\\"b\\\\n\\n\\u00e9\"", "q\"b\\n\né")
+
         r->beginSection("object navigation")
         checkObject(r)
 
@@ -89,6 +102,23 @@ CLASS Main IMPLEMENTS TaskStarter {
             }
             ELSE {
                 r->fail(label, $!)
+            }
+        }
+        ELSE {
+            r->fail(label, $!)
+        }
+    }
+
+    // Parse the string document `input` and assert its decoded text equals `expected`.
+    METHOD checkDecoded(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label, REFERENCE String input, REFERENCE String expected) {
+        IF Json::Codec.parseValue(input) THEN {
+            DataValue doc := $=
+            IF doc->asString(doc->root()) THEN {
+                String text := $=
+                r->expectString(label, text, expected)
+            }
+            ELSE {
+                r->fail(label, "not a string")
             }
         }
         ELSE {

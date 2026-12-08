@@ -1,5 +1,5 @@
 /*
- Math.ev — NAMESPACE of standard math functions and constants.
+ Math.ev — the Math namespace, standard math functions and constants.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,12 +9,7 @@
 MODULE ENVZN
 
 
-// ── V1 Part E — FOREIGN BIND surface ───────────────────────────────
-// The standard-library math functions, bound directly to their C
-// symbols in `<math.h>` (and `abs` in `<stdlib.h>`). `float64` lowers
-// to C `double` and `int32` to C `int`, so every binding is a 1:1
-// numeric passthrough — no native shim needed.
-
+// The C math library, bound directly; abs comes from the C standard library.
 FOREIGN BIND abs(int32 x) RETURNS int32
 FOREIGN BIND fabs(float64 x) RETURNS float64
 FOREIGN BIND sqrt(float64 x) RETURNS float64
@@ -41,114 +36,72 @@ FOREIGN BIND trunc(float64 x) RETURNS float64
 FOREIGN BIND hypot(float64 x, float64 y) RETURNS float64
 
 
-/// NAMESPACE of standard math functions and constants.
+/// Standard math functions and constants: roots, powers, logarithms, trigonometry,
+/// rounding, sign, min, max and clamp, angle conversion and overflow-aware addition.
+/// Call them through the namespace: `Math.loge(x)`, `Math.PI`.
 ///
-/// Math is a stateless NAMESPACE (the mirror of a STRUCT: functions +
-/// CONSTANT data, no instance), accessed via `Math.methodName(args)`
-/// and `Math.PI`. The namespace declares the `float64` constants
-/// (`PI`, `E`, …) plus a wide method surface
-/// covering absolute value, roots/exponentiation, logarithms,
-/// trigonometry, rounding, sign, min/max/clamp, angle conversion,
-/// overflow-aware integer arithmetic, and geometry helpers.
-///
-/// The standard math functions are bound to their C symbols in
-/// `<math.h>` (and `abs` in `<stdlib.h>`) via `FOREIGN BIND` (V1
-/// Part E) — see the bind block below. Domain validation (negative
-/// roots, non-positive logarithms, out-of-range inverse-trig
-/// arguments) stays in Envzn; each bind performs only the raw
-/// computation.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// OVERLOAD CONVENTIONS
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Envzn has no user generics, so methods that the spec describes
-/// generically over a numeric T (`min(T, T)`, `wrappingAdd(T, T)`,
-/// etc.) appear here as one concrete overload per primitive type:
-///
-///   - For `min` / `max` / `clamp`: int32, int64, float32, float64
-///     overloads (4 per method).
-///   - For `saturatingAdd` / `checkedAdd`: every integer primitive —
-///     int8..int64, uint8..uint64 (16 per method). Float overflow follows
-///     IEEE 754 semantics; no checked variant. (WRAPPING arithmetic is not
-///     a method — it is the operators `&+ &- &*` of I.F.ii(a.iv).)
-///   - For `abs` / `sign`: int32, int64, float32, float64 overloads.
-///
-/// To keep this design preview reasonable in length, only the
-/// int32 and float64 overloads are spelled out below for the
-/// multi-overload families; production Math.ev expands every
-/// primitive variant. The expansion is mechanical.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// ERROR HANDLING
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Domain errors PANIC `MathError`:
-///   - `sqrt`, `cbrt` of a negative real
-///   - `log`, `log2`, `log10` of a non-positive value
-///   - `asin`, `acos` of a value outside [-1, 1]
-///   - `pow(0, x)` for x < 0
-///
-/// Integer overflow on plain `+` / `-` / `*` PANICs (`MathError`,
-/// I.F.ii(a.iii)) — it never silently wraps. The explicit alternatives
-/// are the wrapping operators `&+ &- &*` (modular), and the
-/// `saturating` / `checked` method variants below.
+/// A value outside a function's domain is a STATUS FAILURE (a non-positive logarithm, an
+/// asin or acos operand outside [-1, 1], zero to a negative power); squareRoot answers a
+/// negative with a complex instead. Overloads cover int32 and float64; the checked and
+/// saturating adds cover int32. Wrapping arithmetic is the operators `&+ &- &*`.
 NAMESPACE Math {
 
-    // Mathematical constants. Compile-time-fixed via CONSTANT; never
-    // reassigned. Public.
-    CONSTANT float64 PI  = 3.141592653589793  // Archimedes constant
-    CONSTANT float64 TAU = 6.283185307179586  // TAU = 2PI represents one full circle
+    // Constants.
+    CONSTANT float64 PI  = 3.141592653589793  // π
+    CONSTANT float64 TAU = 6.283185307179586  // 2π, one full turn
     CONSTANT float64 E   = 2.718281828459045  // Euler's number
-    CONSTANT float64 PHI = 1.6180339887       // Golden Ratio
+    CONSTANT float64 PHI = 1.6180339887       // the golden ratio
     CONSTANT float64 EM  = 0.5772156649       // Euler-Mascheroni constant
-    CONSTANT float64 SQRT2 = 1.4142135624     // Pythagoras constant = square root of 2
-    CONSTANT float64 LN2 = 0.693147180559945  // Natural logarithm of 2
+    CONSTANT float64 SQRT2 = 1.4142135624     // the square root of 2
+    CONSTANT float64 LN2 = 0.693147180559945  // the natural logarithm of 2
    
 
 
-    /// ABSOLUTE VALUE — overloads per primitive
+    // Absolute value.
 
+    /// The absolute value of x.
+    ///
+    /// Fails:   PANIC MathError when x is NumericLimits.INT32_MIN, which has no int32 absolute value.
     METHOD abs(int32 x) RETURNS int32 {
+        IF x == NumericLimits.INT32_MIN THEN {
+            PANIC MathError("Math.abs: INT32_MIN has no int32 absolute value")
+        }
         int32 result = FOREIGN::abs(x)
         RETURN (result)
     }
 
+    /// As abs(int32), for float64; any value is accepted.
     METHOD abs(float64 x) RETURNS float64 {
         float64 result = FOREIGN::fabs(x)
         RETURN (result)
     }
 
-    /// TRUE iff x is NaN — the only value not equal to itself. The language
-    /// forbids authoring NaN as a literal (a NaN/Infinity is a computation
-    /// RESULT, never developer-assignable, I.C), so this is how a value that
-    /// can ARISE is TESTED — retiring the hand-rolled `v != v` idiom.
+    /// Whether x is NaN, the one value not equal to itself.
+    ///
+    /// Fails:   never.
     METHOD isNaN(float64 x) RETURNS boolean {
         RETURN (x != x)
     }
+    /// As isNaN(float64), for float32.
     METHOD isNaN(float32 x) RETURNS boolean {
         RETURN (x != x)
     }
 
-    /// TRUE iff x is finite (neither ±infinity nor NaN). `x - x` is 0 for any
-    /// finite x and NaN for ±inf/NaN, so `(x - x) == 0` is the finiteness test —
-    /// retiring the hand-rolled `(f - f) == 0` idiom.
+    /// Whether x is finite: neither infinite nor NaN.
+    ///
+    /// Fails:   never.
     METHOD isFinite(float64 x) RETURNS boolean {
         RETURN ((x - x) == 0.0)
     }
+    /// As isFinite(float64), for float32.
     METHOD isFinite(float32 x) RETURNS boolean {
         RETURN ((x - x) == 0.0)
     }
 
 
-    /// Square root over the reals AND into the complex plane — `RETURNS complex`
-    /// so a negative argument yields a pure-imaginary result instead of failing:
-    ///   squareRoot(9)  = (3 + 0im)      (x ≥ 0 → real component)
-    ///   squareRoot(-4) = (0 + 2im)      (x < 0 → imaginary component)
-    /// This is the Math↔complex integration: `complex c = Math.squareRoot(-4)`
-    /// is a plain complex assignment. (Math depends on the complex type here; the
-    /// edge is one-way — Complex's own magnitude/phase use the bare FOREIGN math
-    /// binds, not this namespace, so there is no Math↔Complex cycle.)
+    /// The square root of x, as a complex: `squareRoot(9)` is 3 + 0im, `squareRoot(-4)` is 0 + 2im.
+    ///
+    /// Fails:   never.
     METHOD squareRoot(float64 x) RETURNS complex {
         IF x < 0.0 THEN {
             float64 r = FOREIGN::sqrt(0.0 - x)
@@ -158,11 +111,17 @@ NAMESPACE Math {
         RETURN (r + 0im)
     }
 
+    /// The cube root of x; a negative x has a negative root.
+    ///
+    /// Fails:   never.
     METHOD cubeRoot(float64 x) RETURNS float64 {
-        float64 result = FOREIGN::cbrt(x)    // cbrt accepts negatives
+        float64 result = FOREIGN::cbrt(x)
         RETURN (result)
     }
 
+    /// base raised to the power exp.
+    ///
+    /// Fails:   STATUS FAILURE when base is 0 and exp is negative.
     METHOD exponent(float64 base, float64 exp) RETURNS (float64 result | STATUS status) {
         IF (base == 0.0) AND (exp < 0.0) THEN {
             status = FAILURE("pow: 0 raised to negative exponent is undefined")
@@ -172,14 +131,20 @@ NAMESPACE Math {
         RETURN (result)
     }
 
+    /// e raised to the power x.
+    ///
+    /// Fails:   never.
     METHOD eulersExponent(float64 x) RETURNS float64 {
         float64 result = FOREIGN::exp(x)
         RETURN (result)
     }
 
 
-    /// LOGARITHMS — x must be > 0; FAILURE STATUS otherwise.
+    // Logarithms.
 
+    /// The natural logarithm of x.
+    ///
+    /// Fails:   STATUS FAILURE when x <= 0.
     METHOD loge(float64 x) RETURNS (float64 result | STATUS status) {
         IF x <= 0.0 THEN {
             String xstr := x INTO String
@@ -190,6 +155,7 @@ NAMESPACE Math {
         RETURN (result)
     }
 
+    /// As loge, in base 2.
     METHOD log2(float64 x) RETURNS (float64 result | STATUS status) {
         IF x <= 0.0 THEN {
             String xstr := x INTO String
@@ -200,6 +166,7 @@ NAMESPACE Math {
         RETURN (result)
     }
 
+    /// As loge, in base 10.
     METHOD log10(float64 x) RETURNS (float64 result | STATUS status) {
         IF x <= 0.0 THEN {
             String xstr := x INTO String
@@ -211,23 +178,31 @@ NAMESPACE Math {
     }
 
 
-    /// TRIGONOMETRY — radians; asin/acos domain-checked.
+    // Trigonometry, in radians.
 
+    /// The sine of x.
+    ///
+    /// Fails:   never.
     METHOD sin(float64 x) RETURNS float64 {
         float64 result = FOREIGN::sin(x)
         RETURN (result)
     }
 
+    /// As sin, for the cosine.
     METHOD cos(float64 x) RETURNS float64 {
         float64 result = FOREIGN::cos(x)
         RETURN (result)
     }
 
+    /// As sin, for the tangent.
     METHOD tan(float64 x) RETURNS float64 {
         float64 result = FOREIGN::tan(x)
         RETURN (result)
     }
 
+    /// The arcsine of x, in [-π/2, π/2].
+    ///
+    /// Fails:   STATUS FAILURE when x is outside [-1, 1].
     METHOD asin(float64 x) RETURNS (float64 result | STATUS status) {
         IF (x < -1.0) OR (x > 1.0) THEN {
             String xstr := x INTO String
@@ -238,6 +213,7 @@ NAMESPACE Math {
         RETURN (result)
     }
 
+    /// As asin, for the arccosine, in [0, π].
     METHOD acos(float64 x) RETURNS (float64 result | STATUS status) {
         IF (x < -1.0) OR (x > 1.0) THEN {
             String xstr := x INTO String
@@ -248,63 +224,80 @@ NAMESPACE Math {
         RETURN (result)
     }
 
+    /// As sin, for the arctangent, in [-π/2, π/2].
     METHOD atan(float64 x) RETURNS float64 {
         float64 result = FOREIGN::atan(x)
         RETURN (result)
     }
 
+    /// The angle of the point (x, y) from the positive x axis, in (-π, π].
+    ///
+    /// Fails:   never.
     METHOD atan2(float64 y, float64 x) RETURNS float64 {
         float64 result = FOREIGN::atan2(y, x)
         RETURN (result)
     }
 
+    /// As sin, for the hyperbolic sine.
     METHOD sinh(float64 x) RETURNS float64 {
         float64 result = FOREIGN::sinh(x)
         RETURN (result)
     }
 
+    /// As sin, for the hyperbolic cosine.
     METHOD cosh(float64 x) RETURNS float64 {
         float64 result = FOREIGN::cosh(x)
         RETURN (result)
     }
 
+    /// As sin, for the hyperbolic tangent.
     METHOD tanh(float64 x) RETURNS float64 {
         float64 result = FOREIGN::tanh(x)
         RETURN (result)
     }
 
 
-    /// ROUNDING — float64 in, float64 out
+    // Rounding.
 
+    /// The largest whole number not above x.
+    ///
+    /// Fails:   never.
     METHOD floor(float64 x) RETURNS float64 {
         float64 result = FOREIGN::floor(x)
         RETURN (result)
     }
 
+    /// As floor, for the smallest whole number not below x.
     METHOD ceiling(float64 x) RETURNS float64 {
         float64 result = FOREIGN::ceil(x)
         RETURN (result)
     }
 
+    /// As floor, for the nearest whole number; a half rounds away from zero.
     METHOD round(float64 x) RETURNS float64 {
-        float64 result = FOREIGN::round(x)    // half-away-from-zero
+        float64 result = FOREIGN::round(x)
         RETURN (result)
     }
 
+    /// As floor, dropping the fraction toward zero.
     METHOD truncate(float64 x) RETURNS float64 {
         float64 result = FOREIGN::trunc(x)
         RETURN (result)
     }
 
 
-    /// SIGN — returns -1, 0, or 1 as int32 regardless of input type
+    // Sign, min, max and clamp.
 
+    /// -1, 0 or 1 as x is negative, zero or positive.
+    ///
+    /// Fails:   never.
     METHOD sign(int32 x) RETURNS int32 {
         IF x > 0 THEN { RETURN (1) }
         IF x < 0 THEN { RETURN (-1) }
         RETURN (0)
     }
 
+    /// As sign(int32), for float64; NaN gives 0.
     METHOD sign(float64 x) RETURNS int32 {
         IF x > 0.0 THEN { RETURN (1) }
         IF x < 0.0 THEN { RETURN (-1) }
@@ -312,37 +305,44 @@ NAMESPACE Math {
     }
 
 
-    /// MIN / MAX / CLAMP — overloads per numeric primitive
-    /// 
-    /// Spelled out for int32 + float64 in this preview; production
-    /// Math.ev expands int64 / float32 variants identically.
 
+    /// The smaller of a and b.
+    ///
+    /// Fails:   never.
     METHOD min(int32 a, int32 b) RETURNS int32 {
         IF a < b THEN { RETURN (a) }
         RETURN (b)
     }
 
+    /// As min(int32), for float64; when either is NaN, b.
     METHOD min(float64 a, float64 b) RETURNS float64 {
         IF a < b THEN { RETURN (a) }
         RETURN (b)
     }
 
+    /// As min(int32), for the larger.
     METHOD max(int32 a, int32 b) RETURNS int32 {
         IF a > b THEN { RETURN (a) }
         RETURN (b)
     }
 
+    /// As min(float64), for the larger.
     METHOD max(float64 a, float64 b) RETURNS float64 {
         IF a > b THEN { RETURN (a) }
         RETURN (b)
     }
 
+    /// v held within lo and hi: lo when below it, hi when above it.
+    ///
+    /// Expects: lo <= hi.
+    /// Fails:   never.
     METHOD clamp(int32 v, int32 lo, int32 hi) RETURNS int32 {
         IF v < lo THEN { RETURN (lo) }
         IF v > hi THEN { RETURN (hi) }
         RETURN (v)
     }
 
+    /// As clamp(int32), for float64.
     METHOD clamp(float64 v, float64 lo, float64 hi) RETURNS float64 {
         IF v < lo THEN { RETURN (lo) }
         IF v > hi THEN { RETURN (hi) }
@@ -350,30 +350,28 @@ NAMESPACE Math {
     }
 
 
-    /// ANGLE CONVERSION
+    // Angles.
 
+    /// deg degrees in radians.
+    ///
+    /// Fails:   never.
     METHOD toRadians(float64 deg) RETURNS float64 {
         float64 result = (deg * PI / 180.0) 
         RETURN (result)
     }
 
+    /// As toRadians, from radians to degrees.
     METHOD toDegrees(float64 rad) RETURNS float64 {
         float64 result = (rad * 180.0 / PI) 
         RETURN (result)
     }
 
 
-    /// OVERFLOW-AWARE INTEGER ARITHMETIC
-    /// 
-    /// Two flavors per integer primitive (the WRAPPING flavor is now the
-    /// operators &+ &- &* of I.F.ii(a.iv), lowered to the ev_wrap*_<t>
-    /// intrinsics — not a method):
-    ///   - saturatingAdd:  clamps at the type's min/max
-    ///   - checkedAdd:     returns (value, STATUS); FAILURE on overflow
-    /// 
-    /// int32 overloads spelled out; production Math.ev expands all
-    /// 8 integer primitives.
+    // Overflow-aware addition. Plain `+` PANICs MathError on overflow; these are the alternatives.
 
+    /// a + b, held at NumericLimits.INT32_MAX or INT32_MIN instead of overflowing.
+    ///
+    /// Fails:   never.
     METHOD saturatingAdd(int32 a, int32 b) RETURNS int32 {
         int64 sum = (a INTO int64) + (b INTO int64)
         IF sum > NumericLimits.INT32_MAX THEN {
@@ -389,6 +387,9 @@ NAMESPACE Math {
         RETURN (result)
     }
 
+    /// a + b.
+    ///
+    /// Fails:   STATUS FAILURE when the sum overflows int32.
     METHOD checkedAdd(int32 a, int32 b) RETURNS (int32 value | STATUS status) {
         int64 sum = (a INTO int64) + (b INTO int64)
         IF (sum > NumericLimits.INT32_MAX) OR (sum < NumericLimits.INT32_MIN) THEN {
@@ -402,8 +403,11 @@ NAMESPACE Math {
         RETURN (value)
     }
 
-    /// GEOMETRY
+    // Geometry.
 
+    /// √(x² + y²), computed without overflow in the squares.
+    ///
+    /// Fails:   never.
     METHOD hypotenuseLength(float64 x, float64 y) RETURNS float64 {
         float64 result = FOREIGN::hypot(x, y)
         RETURN (result)

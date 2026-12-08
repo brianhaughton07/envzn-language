@@ -20,7 +20,8 @@ CLASS TlsConnection IMPLEMENTS Connection {
     PRIVATE opaque ssl
     PRIVATE boolean server
 
-    // Built by TlsContext.prepare: the connected Socket, the SSL_new session, and the context's role.
+    // Built by TlsContext.prepare: the connected Socket, the SSL_new session (unloaded when the
+    // context never loaded), and the context's role.
     INIT(Socket s, opaque session, boolean asServer) {
         .socket := s
         .ssl := session
@@ -29,11 +30,13 @@ CLASS TlsConnection IMPLEMENTS Connection {
 
     // The handshake, in the context's role; a client verifies peerHost.
     METHOD open(REFERENCE String peerHost) RETURNS STATUS {
+        IF NOT .ssl->loaded() THEN { RETURN (FAILURE("no TLS session")) }
         RETURN (OpenSsl.handshake(.ssl, .socket->getFd(), .server, peerHost))
     }
 
     // A client handshake that sends no SNI, still verifying peerHost.
     METHOD openWithoutSni(REFERENCE String peerHost) RETURNS STATUS {
+        IF NOT .ssl->loaded() THEN { RETURN (FAILURE("no TLS session")) }
         RETURN (OpenSsl.handshakeWith(.ssl, .socket->getFd(), .server, peerHost, FALSE))
     }
 
@@ -42,6 +45,7 @@ CLASS TlsConnection IMPLEMENTS Connection {
         int32 n = 0
         IF data.length AS int32 THEN { n = $RETURNED }
         ELSE { RETURN (FAILURE("TLS write larger than SSL_write can address")) }
+        IF NOT .ssl->loaded() THEN { RETURN (FAILURE("no TLS session")) }
         IF n == 0 THEN { RETURN (SUCCESS) }
         int32 wrote = OpenSsl.write(.ssl, data, n)
         IF wrote != n THEN {
@@ -56,6 +60,10 @@ CLASS TlsConnection IMPLEMENTS Connection {
     // the peer dropping the connection — reads as end of stream, which is
     // what an HTTP/1.1 `Connection: close` body needs.
     METHOD receiveSome() RETURNS (ByteBuffer b | STATUS s) {
+        IF NOT .ssl->loaded() THEN {
+            s = FAILURE("no TLS session")
+            RETURN (s)
+        }
         binary[] scratch := CREATE(8192)
         int32 got = OpenSsl.read(.ssl, scratch)
         binary[] data
@@ -78,6 +86,7 @@ CLASS TlsConnection IMPLEMENTS Connection {
     // socket readable, so without the first check a record larger than one
     // read stalls.
     METHOD waitReadable(int32 millis) RETURNS boolean {
+        IF NOT .ssl->loaded() THEN { RETURN (FALSE) }
         IF OpenSsl.pending(.ssl) > 0 THEN { RETURN (TRUE) }
         RETURN (Posix.waitReadable(.socket->getFd(), millis))
     }
@@ -94,6 +103,7 @@ CLASS TlsConnection IMPLEMENTS Connection {
 
     // The negotiated protocol, e.g. "TLSv1.3".
     METHOD version() RETURNS String {
+        IF NOT .ssl->loaded() THEN { RETURN ("") }
         RETURN (OpenSsl.version(.ssl))
     }
 
@@ -101,7 +111,7 @@ CLASS TlsConnection IMPLEMENTS Connection {
     // transport is gone: the SSL still names the old descriptor number,
     // which may by now belong to another connection.
     METHOD shutdown() {
-        IF .socket->getFd() >= 0 THEN {
+        IF (.socket->getFd() >= 0) AND .ssl->loaded() THEN {
             OpenSsl.shutdown(.ssl)
         }
     }

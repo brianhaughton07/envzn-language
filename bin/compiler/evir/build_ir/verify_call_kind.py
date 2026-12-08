@@ -33,7 +33,15 @@ if TYPE_CHECKING:
 
 
 def _walk(node, out: list) -> None:
-    """Collect every IrCall reachable from `node` (fields, tuples, lists)."""
+    """Does:    collects every IrCall reachable from `node`, through its dataclass fields and
+             the tuples and lists they hold.
+    When:    verify_call_kinds, once per module tree; it recurses into itself.
+    Expects: node: an IR node (any dataclass). out: the list to append to.
+    Returns: nothing; the calls land in `out`, in walk order.
+    Mutates: out, appended with each IrCall found, the node itself before its children.
+    Fails:   never; a field that is neither a dataclass nor a tuple or list is skipped.
+    Errors:  never.
+    """
     if isinstance(node, ir.IrCall):
         out.append(node)
     for f in getattr(node, "__dataclass_fields__", ()):
@@ -47,17 +55,36 @@ def _walk(node, out: list) -> None:
 
 
 def _describe(c) -> str:
+    """Does:    renders one IrCall as a line for an IrBuildError message.
+    When:    verify_call_kinds, listing up to eight offending calls.
+    Expects: c: an IrCall.
+    Returns: `file:line  name(...)  kind=KIND`, with `<no span>` when the call has no span
+             or its span names no file.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     where = f"{c.span.file}:{c.span.line}" if c.span and c.span.file else "<no span>"
     return f"{where}  {c.callee.name}(...)  kind={c.kind.name}"
 
 
 def verify_call_kinds(root: "IrModule") -> None:
-    """Raise IrBuildError if any IrCall is UNSET, or carries an owner its kind
-    forbids / omits one its kind requires.
+    """Does:    checks the CallKind invariant on a finished module: no IrCall is UNSET, none
+             omits an owner its kind requires, none carries an owner its kind forbids.
+    When:    build_ir (evir/build_ir/driver.py), on the FINAL tree of the root module and
+             of each dependency, after the drops are inserted and before the site stamp.
+    Expects: root: an IrModule.
+    Returns: nothing.
+    Mutates: nothing; one read-only walk.
+    Fails:   never.
+    Errors:  IrBuildError, listing up to eight offending calls, for the first rule broken
+             (UNSET, then a missing owner, then a spurious LAMBDA / FOREIGN owner); the
+             stage guard reports it as E9039, so the build fails.
 
     SELF is the case worth naming: it REQUIRES an owner. Leaving it None is
     exactly what made `resolve_params` fail and blinded normalize_shapes to every
-    statement-position call (see nodes.CallKind)."""
+    statement-position call (see nodes.CallKind).
+    """
     calls: list = []
     _walk(root, calls)
 

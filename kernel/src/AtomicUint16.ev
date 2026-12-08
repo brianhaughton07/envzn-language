@@ -1,7 +1,5 @@
 /*
- AtomicUint16.ev — INTERNAL kernel class wrapping a single lock-free
- atomic uint16. Part of the concrete-types-per-T
- atomic family. See AtomicBoolean.ev for the design rationale.
+ AtomicUint16.ev — the AtomicUint16 class, a lock-free atomic uint16.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -18,10 +16,16 @@ FOREIGN BIND ev_atomic_u16_store(UNSAFE.HANDLE h, uint16 v)
 FOREIGN BIND ev_atomic_u16_cas(UNSAFE.HANDLE h, uint16 expected, uint16 desired) RETURNS boolean
 
 
+/// One uint16 value that threads read and write atomically, without a lock.
+/// Kernel concurrency classes build on it; application code reaches for Channel, Future or Mutex.
+///
+/// The value lives in a native cell the object owns and frees at CLEANUP.
+/// Every operation is sequentially consistent.
 CLASS AtomicUint16 {
 
     PRIVATE UNSAFE.HANDLE native
 
+    /// Creates an atomic holding initialValue.
     INIT(uint16 initialValue) {
         .native = FOREIGN::ev_atomic_u16_create(initialValue)
     }
@@ -30,15 +34,26 @@ CLASS AtomicUint16 {
         FOREIGN::ev_atomic_u16_destroy(.native)
     }
 
+    /// Reads the current value.
+    ///
+    /// Fails:   never.
     METHOD load() RETURNS uint16 {
         uint16 current = FOREIGN::ev_atomic_u16_load(.native)
         RETURN (current)
     }
 
+    /// Replaces the current value with newValue.
+    ///
+    /// Fails:   never.
     METHOD store(uint16 newValue) {
         FOREIGN::ev_atomic_u16_store(.native, newValue)
     }
 
+    /// Sets the value to desired when it currently equals expected, in one indivisible step.
+    ///
+    /// Returns: TRUE when the swap happened; on FALSE the value is unchanged.
+    ///          A FALSE always means the value differed: it never fails spuriously.
+    /// Fails:   never.
     METHOD compareExchange(uint16 expected, uint16 desired) RETURNS boolean {
         boolean swapped = FOREIGN::ev_atomic_u16_cas(.native, expected, desired)
         RETURN (swapped)

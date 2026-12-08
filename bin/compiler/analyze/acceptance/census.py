@@ -43,13 +43,21 @@ CENSUS_LINE_PREFIX = "EV_ACCEPTANCE"
 
 
 def census_lines(ledger: VerdictLedger, module_name: str) -> list[str]:
-    """The census of one ledger as printable lines, in a fixed order.
+    """Does:    renders the census of one ledger as printable lines, in a fixed order.
+    When:    record_acceptance_census; tests/test_acceptance_census.py.
+    Expects: ledger: the run's VerdictLedger. module_name: the module's name, or "" for an unnamed
+             single file.
+    Returns: first `EV_ACCEPTANCE <module> nodes <places> proven <proven>`, then one `outstanding
+             <kind> <obligation> <count>` line per pair still owed, sorted; an empty module name
+             prints as `-`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    The first line counts the places the ledger judged (one per node of the
-    source, however many copies of it were analyzed) and the proven ones. The
-    rest count each (node kind, obligation) pair still outstanding, sorted, so
-    two builds of the same program print the same text and a diff between two
-    runs shows only what moved."""
+    The first line counts the places the ledger judged (one per node of the source, however many
+    copies of it were analyzed) and the proven ones. The rest are sorted, so two builds of the same
+    program print the same text and a diff between two runs shows only what moved.
+    """
     # A module name may be empty (an unnamed single file); a placeholder keeps
     # every line's fields in the same positions.
     module = module_name or "-"
@@ -68,10 +76,17 @@ def census_lines(ledger: VerdictLedger, module_name: str) -> list[str]:
 
 
 def record_acceptance_census(program: Any, analysis_context: Any) -> None:
-    """The `acceptance_census` instrument: print the census when it is asked for.
-
-    Reads only the ledger the `verdict_ledger` prepare opened for this pipeline
-    run; the program itself is not consulted."""
+    """Does:    prints the census when EV_ACCEPTANCE_CENSUS is set: the `acceptance_census`
+             instrument.
+    When:    the analyzer pipeline's `acceptance_census` pass (pipeline_definition), after every
+             check; tests.
+    Expects: program: unused; the program itself is not consulted. analysis_context: carrying the
+             `verdict_ledger` the prepare opened for this run, and `module_name`.
+    Returns: nothing.
+    Mutates: stdout: one line per census entry.
+    Fails:   does nothing when the switch is unset, the normal build.
+    Errors:  never.
+    """
     # Off by default: a normal build prints nothing and does no counting.
     if not os.environ.get(CENSUS_ENVIRONMENT_VARIABLE):
         return

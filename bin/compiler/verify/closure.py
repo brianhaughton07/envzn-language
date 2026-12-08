@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/verify/closure.py — the closed-world catalog (Phase 5, dependent (b)).
+# compiler/verify/closure.py — the closed-world catalog.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -17,20 +17,20 @@
 # queries with both classes — a wrong answer, delivered confidently, to the question
 # lens lowering will use to replace the vtable.
 #
-# TRANSITIVE (LENS_LOWERING_DESIGN.md F20/F21, Phase 2 step 1). A class implements
+# TRANSITIVE. A class implements
 # every interface its EXTENDS ancestors implement, and every parent of each of
 # those: `Queue` declares no IMPLEMENTS yet is a `Collection[String]` through
-# `Stack` and `Array`. Keyed on each class's own edges, `Iterator` had 0
+# `Stack` and `Array`. Keyed on each class's own edges, `Iterator` would have 0
 # implementers against 12 real ones, and a dispatcher synthesized from that would
 # be an empty switch. The catalog reads `IrClass.lens_closure` — the same closure
 # the EvType descriptor's lens list is built from (`build_ir/stamp_symbols`), so the
 # dispatcher and `ev_is` can never disagree about who holds a lens.
 #
-# A TEMPLATE DECLARATION IS NOT IN THE WORLD (Brian, 2026-11-09, X13). `Array[T]`
-# is never an object: since #76 every object is an instance, a class of its own
-# (`template_id` set). A declaration's edges carry a type parameter, so counting it
-# would leave the world uncertifiable for a class nobody can hold. The executable's
-# transitive sidecar closure must therefore carry every instance itself.
+# A TEMPLATE DECLARATION IS NOT IN THE WORLD. `Array[T]` is never an object: every
+# object is an instance, a class of its own (`template_id` set). A declaration's edges
+# carry a type parameter, so counting it would leave the world uncertifiable for a
+# class nobody can hold. The executable's transitive sidecar closure must therefore
+# carry every instance itself.
 #
 # A PARENT CLASS IS A LENS TOO. `subclasses(sym)` answers who can be held through
 # a class: the class itself and every class whose EXTENDS chain reaches it.
@@ -38,14 +38,14 @@
 # THE KEY IS THE INTERFACE EDGE, NOT `implements`. The latter is the fused
 # C++ spelling (`ValueIterator<binary>`), which cannot carry arguments as data —
 # `TypeId` is `(name, namespace, module)` with no `args` — and which arrives with
-# `module=None` on every parameterized edge (#220). It is a rendering chosen for
+# `module=None` on every parameterized edge. It is a rendering chosen for
 # `.headers` round-trip fidelity; a catalog keyed on it would be keyed on a
 # rendering, and dense ids assigned over one would renumber if the rendering changed.
 #
 # A DECLARATION IS NOT AN INSTANTIATION. `Hasher<K>` names a type PARAMETER;
 # `Hasher<String>` names a type. They are kept in separate tables because numbering
 # them together would let a dense id stand for a world nobody built, and because
-# `#76`'s monomorphization is what turns the first into instances of the second —
+# monomorphization is what turns the first into instances of the second —
 # until it runs, a declaration's implementer set is not a closed set at all.
 #
 # NOT COMPUTED IS REFUSED, NEVER SKIPPED. A class whose `implements_resolved` is
@@ -243,7 +243,8 @@ class Closure:
         return (True, f"{len(self._insts)} instantiation(s), all bounded")
 
     def declarations(self) -> tuple:
-        """Does:    lists the edges still carrying a type PARAMETER, closed only after #76 runs.
+        """Does:    lists the edges still carrying a type PARAMETER, closed only
+                 after monomorphization.
         When:    tests/test_closure.py; no caller in the compiler (certify reads the same table).
         Expects: nothing.
         Returns: a tuple of ResolvedType edges in sorted-key order; () when there are none.
@@ -257,12 +258,13 @@ class Closure:
         element type". Merging them needs normalization by the IMPLEMENTING CLASS's parameter
         position, not by first-occurrence within the edge: a class implementing `Foo<B, A>` means
         "Foo of my second parameter, then my first", and occurrence-order normalization would
-        flatten that into `Foo<#0, #1>` and silently equate it with `Foo<A, B>`. The class's
-        `type_params` are not on the edge, so the correct normalization is not available here.
+        flatten that into positional `Foo<P0, P1>` and silently equate it with `Foo<A, B>`. The
+        class's `type_params` are not on the edge, so the correct normalization is not available
+        here.
 
         It costs nothing today because declarations are not a closed set — that is the whole
-        reason they are kept out of `instantiations()`. Resolve it when #76 makes them
-        meaningful, and not by inventing the cheap version first.
+        reason they are kept out of `instantiations()`. Resolve it when monomorphization makes
+        them meaningful, and not by inventing the cheap version first.
         """
         return self._decls
 

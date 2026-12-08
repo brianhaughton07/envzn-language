@@ -1,5 +1,5 @@
 /*
- Future.ev — eventually-ready cell holding a worker's result.
+ Future.ev — the Future[T] class, a worker's result that becomes ready later.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,119 +9,35 @@
 MODULE ENVZN
 
 
-/// Eventually-ready cell holding a worker's result.
+/// A worker's result that becomes ready later: the worker completes it, and await() blocks
+/// until the value, or the failure, arrives. Only the kernel creates one.
 ///
-/// ──────────────────────────────────────────────────────────────────
-/// USER-FACING API
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Future[T] is the handle returned by `WorkerPool[J, R].submit(...)`
-/// . The pool spawns a Task that runs the supplied
-/// function on the job; when the function returns, the kernel calls
-/// `future->resolve(result)`. The submitter holds the Future and
-/// reads the result by calling `future->await()`.
-///
-///   - future->isReady()       — non-blocking: TRUE once resolved or failed
-///   - future->await()         — pipe-XOR: blocks until ready, then returns
-///                               either the value (SUCCESS) or a FAILURE
-///                               STATUS (worker threw, or enclosing
-///                               CONCURRENT scope cancelled before the
-///                               value was produced)
-///
-/// ──────────────────────────────────────────────────────────────────
-/// NOT USER-CONSTRUCTIBLE
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Future has no user-callable constructor. The only legitimate
-/// construction site is the kernel: `WorkerPool.submit` allocates one
-/// Future per submitted job, hands it to the worker Task, and returns
-/// it to the submitter. The analyzer rejects bare `CREATE Future[T](...)`
-/// in user `.ev` source (`concurrent_scope_diagnostics.py` R7, H.2.3
-/// follow-up); the kernel construction path bypasses the analyzer via
-/// emit-time `new ENVZN::Future<T>(...)` and isn't constrained by R7.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// CROSS-THREAD SAFETY
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Future is one of the kernel-managed exceptions to Envzn's "user
-/// code cannot share instances across threads" rule (sibling to Mutex /
-/// Channel / MessageBroker). The worker thread mutates the Future via resolve()
-/// / fail(); the submitter thread reads via isReady() / await(). All
-/// access goes through the internal Mutex, which provides the happens-
-/// before ordering, and the partner-locked ThreadCondition handles
-/// the blocking wait without busy-polling.
-///
-/// The kernel guarantees exactly one resolve() OR fail() call per
-/// Future — the WorkerPool / scope-guard pairs the construction with
-/// a single completion path. The Future itself doesn't enforce this;
-/// a second resolve() silently overwrites (harmless since notifyAll
-/// already fired on the first call). T-aliasing across threads is
-/// avoided because resolve() takes T by value (move at the C++ level)
-/// and await() returns a fresh clone (see "Value semantics" below).
-///
-/// ──────────────────────────────────────────────────────────────────
-/// VALUE SEMANTICS
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Future[T] retains the resolved value across multiple await() calls.
-/// For class-T, await() returns a `.value->clone()` so the submitter
-/// thread never aliases the worker's payload. For primitive T (int32
-/// etc.), the `:=` value-copy is sufficient and the `WHEN T IMPLEMENTS
-/// Cloneable` split picks the ELSE branch automatically.
-///
-/// Per Constitution §12 paragraph 5: a resolved Future retains its
-/// value if the enclosing CONCURRENT scope is later cancelled — only
-/// unresolved Futures resolve to `FAILURE("scope cancelled")` on
-/// cancellation. The scope guard arranges this by calling fail() only
-/// on Futures whose isResolved field is still FALSE at cancel time.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// STATUS
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Mutex + ThreadCondition substrate via the existing UNSAFE.MUTEX /
-/// UNSAFE.CONDVAR FFI; no new `_cxx*` reserved types.
+/// A Future is shared across threads on purpose: the worker completes it, the submitter
+/// reads it, and one Lock with one ThreadCondition orders the two without polling. The value
+/// is kept, so await() may be called again; each call returns its own copy. A Future already
+/// resolved keeps its value when its CONCURRENT scope is cancelled.
 TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
 CLASS Future[T] {
 
-    // The resolved value. For class-T this is an owned handle that
-    // the worker move-assigned via resolve(); for primitive T it's
-    // a value-copy. Only valid to read when `.isResolved` is TRUE
-    // AND `.isFailed` is FALSE. Default-initialised at construction
-    // (empty handle for class T, zero for primitive).
+    // The resolved value; meaningful only once resolved and not failed.
     PRIVATE T value
 
-    // Failure reason. Populated by fail() when the worker PANICs or
-    // the enclosing CONCURRENT scope cancels before resolve(). Only
-    // valid to read when `.isResolved` is TRUE AND `.isFailed` is
-    // TRUE. Empty otherwise.
+    // Why the work failed; meaningful only once failed.
     PRIVATE String failReason
 
-    // State flags. Both guarded by `.mutex` — there is no atomic
-    // representation; the mutex provides the happens-before ordering
-    // for the worker→submitter handoff, and isReady() takes a brief
-    // lock rather than risk a torn read.
+    // The state, read and written only under .mutex. isResolved is TRUE once
+    // resolve or fail has run.
     PRIVATE boolean isResolved
     PRIVATE boolean isFailed
 
-    // Internal synchronization. `mutex` serialises every state
-    // transition (resolve / fail) and every read (isReady / await);
-    // `readyCond` is partner-locked on `.mutex` and signals waiting
-    // awaiters when the state flips to resolved.
+    // .mutex guards every field; .readyCond wakes awaiters when the state is set.
     PRIVATE Lock mutex
     PRIVATE ThreadCondition readyCond
 
 
-    // ── INIT — kernel scope-guard / WorkerPool only ──────────────────
-    // The constitution (§17 Visibility) gives INIT no per-member
-    // modifier — construction restriction is enforced by analyzer
-    // rule R7 in `concurrent_scope_diagnostics.py` (H.2.3 follow-up),
-    // which rejects any `CREATE Future[T](...)` site in `.ev` source.
-    // The kernel construction path emits `new ENVZN::Future<T>(...)`
-    // directly from C++ and bypasses the analyzer.
+    /// Creates an unresolved Future; the compiler refuses `CREATE Future[T]` outside the kernel.
     INIT() {
-        .value = EMPTY     // unresolved: no value until resolve() (gh #330)
+        .value = EMPTY     // no value until resolve
         .failReason = ""
         .isResolved = FALSE
         .isFailed = FALSE
@@ -131,19 +47,13 @@ CLASS Future[T] {
 
 
     CLEANUP {
-        // No external resources. Mutex / ThreadCondition cascade-
-        // destruct their UNSAFE.MUTEX / UNSAFE.CONDVAR handles via
-        // their own CLEANUP methods. The `value` field releases its
-        // T-handle (for class T) or vanishes (for primitive T).
+        // Nothing to do: the fields free themselves.
     }
 
 
-    /// PUBLIC API
-
-    /// Non-blocking check. Returns TRUE if the Future has been
-    /// resolved (with a value) OR failed (with a STATUS reason);
-    /// FALSE while the worker is still in flight. Takes the mutex
-    /// briefly to avoid a torn read of `.isResolved`.
+    /// Whether the Future is resolved, with a value or a failure.
+    ///
+    /// Fails:   never.
     METHOD isReady() RETURNS boolean {
         boolean ready = FALSE
         SYNCHRONIZED .mutex {
@@ -153,19 +63,10 @@ CLASS Future[T] {
     }
 
 
-    /// Blocking await. Returns the resolved value on success;
-    /// returns a FAILURE STATUS if the worker threw or the
-    /// enclosing CONCURRENT scope cancelled before resolution.
+    /// Waits until the Future is resolved, then returns a copy of its value.
     ///
-    /// Pipe-XOR per Constitution §13.1: the caller MATCHes on the
-    /// return to dispatch the SUCCESS / FAILURE branches. Spurious
-    /// wakeups from pthread are tolerated by the WHILE-not-IF loop
-    /// around `readyCond->wait()`.
-    ///
-    /// Multiple await() calls on the same Future are safe — the
-    /// value is preserved (cloned out for class T, value-copied
-    /// for primitive T) and subsequent awaits return the same
-    /// result without re-blocking.
+    /// Fails:   STATUS FAILURE when the worker PANICked, or its CONCURRENT scope was
+    ///          cancelled before it produced a value.
     MODIFY METHOD await() RETURNS (T value | STATUS status) {
         SYNCHRONIZED .mutex {
             WHILE NOT .isResolved DO {
@@ -175,21 +76,13 @@ CLASS Future[T] {
                 status = FAILURE(.failReason)
                 RETURN (status)
             }
-            value := DUPLICATE .value     // owning-handle T → clone; value-class T → copy
+            value := DUPLICATE .value
             RETURN (value)
         }
     }
 
 
-    // ── INTERNAL — kernel producer hooks ─────────────────────────────
-
-    /// Worker-side resolve. Called by the spawning kernel (WorkerPool's
-    /// Task wrapper) when the supplied function returns its value.
-    /// Idempotent against second calls — the notifyAll already fired
-    /// on the first call, so subsequent calls are a silent overwrite.
-    /// The WorkerPool pairs each Future with exactly one completion
-    /// path, so a second call is a kernel bug, not a user-observable
-    /// hazard.
+    /// Stores a copy of producedValue and wakes every awaiter; the kernel calls it once per Future.
     INTERNAL MODIFY METHOD resolve(REFERENCE T producedValue) {
         SYNCHRONIZED .mutex {
             .value := DUPLICATE producedValue
@@ -200,12 +93,7 @@ CLASS Future[T] {
     }
 
 
-    /// Worker-side fail. Called by the spawning kernel when the
-    /// supplied function PANICs OR when the enclosing CONCURRENT
-    /// scope cancels before resolve(). Per Constitution §12 paragraph
-    /// 5: an already-resolved Future retains its value even if the
-    /// scope subsequently cancels, so the scope guard checks
-    /// isResolved before calling fail() on cancellation cascade.
+    /// Records reason as the failure and wakes every awaiter; it overwrites a value, so the kernel calls it only on an unresolved Future.
     INTERNAL MODIFY METHOD fail(REFERENCE String reason) {
         SYNCHRONIZED .mutex {
             .failReason := reason->clone()

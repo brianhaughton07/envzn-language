@@ -1,26 +1,29 @@
-// FloatToDecimal.ev — float → decimal (coefficient, exponent) parts for
-// `float* AS decimal128`. Orders after FloatFormat (it drives the Ryu engine)
-// and the DecimalParts struct.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// The Ryu shortest-decimal FloatFormat returns is `±mantissa × 10^exponent`,
-// which maps DIRECTLY onto decimal128's storage — so `0.1f AS decimal128` is the
-// shortest decimal `0.1`, not the long binary expansion. These return only the
-// PARTS: the kernel can't construct a value-class primitive, so the compiler's
-// `float AS decimal128` lowering assembles Decimal128(coeff, exp) from them (the
-// same construction the literal / String-parse paths emit). Sign comes from the
-// IEEE bit; nan / ±inf → FAILURE; ±0 → decimal 0.
+/*
+ FloatToDecimal.ev — the FloatToDecimal namespace, a float's decimal parts.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+// A float's IEEE 754 bit pattern.
 FOREIGN BIND ev_convert_f32_to_bits(float32 v) RETURNS uint32
 FOREIGN BIND ev_convert_f64_to_bits(float64 v) RETURNS uint64
 
+/// Splits a float into the coefficient and exponent of its shortest decimal,
+/// the parts of `float AS decimal128`. So `0.1 AS decimal128` is exactly 0.1,
+/// not the float's long binary expansion.
+///
+/// It returns parts rather than a decimal128 because the kernel cannot build
+/// that value itself; `AS decimal128` assembles it from them.
 NAMESPACE FloatToDecimal {
 
+    /// Returns the coefficient and exponent of v's shortest decimal, with v's
+    /// sign; -0 gives 0.
+    ///
+    /// Fails:   STATUS FAILURE when v is NaN or infinite.
     METHOD float64Parts(float64 v) RETURNS (DecimalParts parts | STATUS status) {
         uint64 bits := FOREIGN::ev_convert_f64_to_bits(v)
         FloatingDecimal64 fd = FloatFormat.float64toDecimal(bits)
@@ -45,6 +48,7 @@ NAMESPACE FloatToDecimal {
         RETURN (parts)
     }
 
+    /// As float64Parts, for float32.
     METHOD float32Parts(float32 v) RETURNS (DecimalParts parts | STATUS status) {
         uint32 bits := FOREIGN::ev_convert_f32_to_bits(v)
         FloatingDecimal32 fd = FloatFormat.float32toDecimal(bits)

@@ -1,4 +1,5 @@
-# compiler/common/spec_trace.py — envzn-spec trace.
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/spec_trace.py — envzn-spec trace
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -11,6 +12,7 @@
 #     <marker> \t <cpp> \t <ast-node> \t <file:line>
 # then return value unchanged. The IrEmitter records each line's node + source
 # span through `trace_ir` at its emit_expr/emit_stmt dispatch (no-op when off).
+# ─────────────────────────────────────────────────────────────────────────────
 import os
 import threading
 

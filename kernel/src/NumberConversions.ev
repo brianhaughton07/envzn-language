@@ -1,8 +1,5 @@
 /*
- NumberConversions.ev — CONVERSIONS host for the `number` primitive's
- narrow-OUT surface. Widening INTO `number` (int* / float* -> number)
- is the implicit lattice edge handled by the compiler; this host owns the
- explicit, fallible extraction back to a fixed scalar.
+ NumberConversions.ev — the conversions out of `number`, and int128 and uint128 into it.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,36 +8,29 @@
 
 MODULE ENVZN
 
-/// CONVERSIONS host for the `number` primitive's narrow-OUT surface. Widening INTO `number` (int* / float* -> number) is the implicit lattice edge handled by the compiler; this host owns the explicit, fallible extraction back to a fixed scalar.
+/// The conversions out of `number`, back to a fixed type, and in from int128 and uint128.
+/// A fixed integer or float widens into number implicitly, with no conversion here.
 ///
-///   number AS int8/16/32/64, uint8/16/32, uint64, char8        — lossy, fallible (T | STATUS)
-///       Per CONVERSIONS.md: AS is lossy and RANGE-CHECKED at runtime — it fails
-///       into the IF/ELSE pipe-XOR, it is NOT a silent truncation. Succeeds IFF the
-///       `number` holds an integer subtype (INTEGER or the overflow-arm UNSIGNED, #38)
-///       whose value fits the target (in range, ≥ 0 for unsigned). The UNSIGNED arm
-///       is exactly a uint64, so `AS uint64` on it is total; but UNSIGNED > int64_max,
-///       so `AS int64` (and any narrower signed/unsigned) FAILS its range check. A
-///       float-subtype `number` always FAILS an integer extraction.
-///
-///   number INTO float64                    — lossless-ish, total
-///       Every subtype lowers to float64 by the widening model (INTEGER via int64,
-///       UNSIGNED via uint64, both registered edges; float64 is identity), so this is
-///       a plain-value INTO, not a fallible AS (large magnitudes round, as any float).
-///
-/// The held value is read off the tagged union behind the value-class surface
-/// (`v.tag` / `v.store.i` / `v.store.u` / `v.store.f`). The range-checked assignment to
-/// the `value` slot is the sanctioned narrowing site (mirrors the int64 AS int32
-/// row in PrimitiveConversions). `number AS float32` is deferred (see its note
-/// below — blocked on a writable float32-max bound).
+/// AS to an integer type is range-checked: it fails, never truncates, when the number is a
+/// float or does not fit. The bodies read the number's kind and storage directly.
 CONVERSIONS NumberConversions {
 
-    /// number → int8 — int subtype in [-128, 127].
+    /// Converts v to int8 when it is an integer in range.
+    ///
+    /// Fails:   STATUS FAILURE when v is a float or lies outside -128 to 127.
     OPERATOR AS (FROM number v) RETURNS (int8 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS int8 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT8_MIN) OR (iv > NumericLimits.INT8_MAX) THEN {
             status = FAILURE("AS int8 from number: out of int8 range")
             RETURN (status)
@@ -49,13 +39,20 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → int16 — int subtype in [-32768, 32767].
+    /// As the int8 conversion, for int16.
     OPERATOR AS (FROM number v) RETURNS (int16 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS int16 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT16_MIN) OR (iv > NumericLimits.INT16_MAX) THEN {
             status = FAILURE("AS int16 from number: out of int16 range")
             RETURN (status)
@@ -64,13 +61,20 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → int32 — int subtype in [-2147483648, 2147483647].
+    /// As the int8 conversion, for int32.
     OPERATOR AS (FROM number v) RETURNS (int32 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS int32 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT32_MIN) OR (iv > NumericLimits.INT32_MAX) THEN {
             status = FAILURE("AS int32 from number: out of int32 range")
             RETURN (status)
@@ -79,9 +83,7 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → int64 — the INTEGER arm fits exactly; the UNSIGNED arm holds a
-    /// value in (int64_max, uint64_max] that by definition does NOT fit int64, so
-    /// it FAILS (extract it via `AS uint64` instead); a float subtype FAILS.
+    /// As the int8 conversion, for int64; an UNSIGNED number never fits, so use AS uint64.
     OPERATOR AS (FROM number v) RETURNS (int64 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS int64 from number: value is a float subtype, not an exact integer")
@@ -95,13 +97,20 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → uint8 — int subtype in [0, 255].
+    /// As the int8 conversion, for uint8.
     OPERATOR AS (FROM number v) RETURNS (uint8 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS uint8 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT8_MAX) THEN {
             status = FAILURE("AS uint8 from number: out of uint8 range")
             RETURN (status)
@@ -110,13 +119,20 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → uint16 — int subtype in [0, 65535].
+    /// As the int8 conversion, for uint16.
     OPERATOR AS (FROM number v) RETURNS (uint16 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS uint16 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT16_MAX) THEN {
             status = FAILURE("AS uint16 from number: out of uint16 range")
             RETURN (status)
@@ -125,13 +141,20 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → uint32 — int subtype in [0, 4294967295].
+    /// As the int8 conversion, for uint32.
     OPERATOR AS (FROM number v) RETURNS (uint32 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS uint32 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT32_MAX) THEN {
             status = FAILURE("AS uint32 from number: out of uint32 range")
             RETURN (status)
@@ -140,9 +163,7 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → uint64 — the UNSIGNED arm is exactly a uint64, so it extracts
-    /// totally (it is the whole point of the arm); a non-negative INTEGER extracts
-    /// via the sign reinterpret; a negative INTEGER or a float subtype → FAILURE.
+    /// As the int8 conversion, for uint64; an UNSIGNED number always fits.
     OPERATOR AS (FROM number v) RETURNS (uint64 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS uint64 from number: value is a float subtype, not an exact integer")
@@ -161,15 +182,20 @@ CONVERSIONS NumberConversions {
         RETURN (value)
     }
 
-    /// number → char8 — a byte-width character; int subtype in [0, 255], same
-    /// window as uint8 (both lower to uint8_t). A float subtype or an out-of-range
-    /// value FAILS. Serde carries a `char8` field as a JSON number (I.P.i).
+    /// As the int8 conversion, for char8, in 0 to 255; serialization carries a char8 as a number.
     OPERATOR AS (FROM number v) RETURNS (char8 value | STATUS status) {
         IF (v.tag == NumberKind.FLOAT) THEN {
             status = FAILURE("AS char8 from number: value is a float subtype, not an exact integer")
             RETURN (status)
         }
-        int64 iv = v.store.i
+        // An UNSIGNED number holds its value in store.u; int128 holds either arm exactly.
+        int128 iv = 0
+        IF (v.tag == NumberKind.UNSIGNED) THEN {
+            iv = v.store.u INTO int128
+        }
+        ELSE {
+            iv = v.store.i
+        }
         IF (iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT8_MAX) THEN {
             status = FAILURE("AS char8 from number: out of char8 range")
             RETURN (status)
@@ -179,12 +205,9 @@ CONVERSIONS NumberConversions {
     }
 
 
-    /// number AS float32 — lossy, fallible. The int subtype always succeeds
-    /// (int64 max ~9.2e18 is far below the float32 max ~3.4e38, so int64 → float32
-    /// never overflows; the precision loss AS tolerates). The float subtype can
-    /// overflow float32, which yields ±inf; that is detected WITHOUT a float32-max
-    /// literal (Envzn defers scientific-notation floats to V2) via the finiteness
-    /// identity `(f - f) == 0` — true for any finite `f`, false for ±inf / NaN.
+    /// Converts v to the nearest float32.
+    ///
+    /// Fails:   STATUS FAILURE when v is a float that is NaN, infinite or beyond float32's range.
     OPERATOR AS (FROM number v) RETURNS (float32 value | STATUS status) {
         IF (v.tag == NumberKind.INTEGER) THEN {
             value = v.store.i INTO float32
@@ -194,8 +217,7 @@ CONVERSIONS NumberConversions {
             value = v.store.u INTO float32
             RETURN (value)
         }
-        // float subtype — narrow into the value slot (the sanctioned narrowing
-        // site, as for the int rows above); overflow makes it ±inf.
+        // Past float32's range the narrowing gives ±inf, which `f - f` detects.
         value = v.store.f
         float32 probe = value - value
         IF (probe == NumericLimits.FLOAT64_ZERO) THEN {
@@ -205,8 +227,9 @@ CONVERSIONS NumberConversions {
         RETURN (status)
     }
 
-    /// number INTO float64 — lossless, total. Int arm widens to double; float
-    /// arm is identity.
+    /// Converts v to float64; a large integer rounds, as any float does.
+    ///
+    /// Fails:   never.
     OPERATOR INTO (FROM number v) RETURNS float64 {
         IF (v.tag == NumberKind.INTEGER) {
             RETURN (v.store.i INTO float64)
@@ -217,15 +240,10 @@ CONVERSIONS NumberConversions {
         RETURN (v.store.f)
     }
 
-    /// number INTO String — tag-aware default rendering (value→text, total).
-    /// Integer subtype → decimal integer (`5`); float subtype → Ryu shortest
-    /// round-trip (`2.0`, `3.14`), so the int/float distinction is always
-    /// visible. Delegates the per-arm render to the existing `int64 INTO String`
-    /// / `float64 INTO String` operators (the host→host topo edge orders those
-    /// before this one). This is what `->format(...)` / print auto-convert a
-    /// `number` through. (Format-spec radix letters x/X/o/b — honored only on an
-    /// integer subtype, silently ignored on a float — are a Formatter-level
-    /// refinement layered on top of this default; not handled here.)
+    /// Renders v as text: an integer as digits (`5`), a float in its shortest round-trip form
+    /// (`2.0`, `3.14`), so the two kinds always look different. format and print use it.
+    ///
+    /// Fails:   never.
     OPERATOR INTO (FROM number v) RETURNS String {
         IF (v.tag == NumberKind.INTEGER) {
             RETURN (v.store.i INTO String)
@@ -236,11 +254,9 @@ CONVERSIONS NumberConversions {
         RETURN (v.store.f INTO String)
     }
 
-    /// int128 AS number — FALLIBLE (CONVERSIONS.md §2g row 412): a `number` holds an
-    /// integer in the int64 range (its INTEGER arm) or in (int64_max, uint64_max]
-    /// (its UNSIGNED arm), and anything wider fails rather than rounding. This is the
-    /// route an int128 takes into `complex` (Brian, 2026-11-02, ruling (b)): `w AS number`,
-    /// then the implicit `number` -> `complex` crossing.
+    /// Converts v to a number when it fits int64 or uint64; int128 reaches complex this way.
+    ///
+    /// Fails:   STATUS FAILURE when v is outside int64's minimum to uint64's maximum.
     OPERATOR AS (FROM int128 v) RETURNS (number value | STATUS status) {
         IF v AS int64 THEN {
             int64 small = $RETURNED
@@ -256,8 +272,7 @@ CONVERSIONS NumberConversions {
         RETURN (status)
     }
 
-    /// uint128 AS number — FALLIBLE, the unsigned twin of the above: in range when it
-    /// fits a uint64 (a number's UNSIGNED arm, or INTEGER below int64_max).
+    /// As the int128 conversion, for uint128, which fits when it is at most uint64's maximum.
     OPERATOR AS (FROM uint128 v) RETURNS (number value | STATUS status) {
         IF v AS uint64 THEN {
             uint64 fits = $RETURNED

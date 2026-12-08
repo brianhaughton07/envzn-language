@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/expr_typing.py — Phase 1 expression typing
+# compiler/analyze/expr_typing.py — expression typing
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.expr_typing
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Phase 1 of the analyzer pipeline: compute a `TypeRef` for every
+#   The analyzer pipeline's typing pass: compute a `TypeRef` for every
 #   expression node in every method/INIT body and stash the result on
 #   `program.expr_types` (keyed by `id(node)`). Pure observation — no
 #   diagnostics fire here. Downstream passes (operand checks, INTERNAL
@@ -32,8 +32,7 @@
 #
 #   Internal core: `_compute_type` dispatches over expression NodeType,
 #   delegating to receiver-aware resolvers (`_resolve_field_type`,
-#   `_resolve_method_return_type`, `_string_method_return`,
-#   `_array_method_return`, `_resolve_index_type`) and operand-type
+#   `_resolve_method_return_type`, `_resolve_index_type`) and operand-type
 #   functions (`_binop_type`, `_unop_type`). Unknown types are returned
 #   as `UNKNOWN_TYPE = TypeRef("?")` — a sentinel; consumers treat it as
 #   "permit, no diagnostic" by convention.
@@ -55,20 +54,18 @@
 #   ─ Fixed-array pre-pass
 #     reclassify_fixed_array_dims(program, tables)
 #     _reclassify_typeref(t, class_name, tables)
-#     _reclassify_in_block(stmts, class_name, tables)
 #
 #   ─ Walkers
 #     type_program(program, tables)           — public entry; builds side-table
 #     _walk_block(stmts, scope, tables, …)
 #     _walk_stmt(stmt, scope, tables, …)
 #     type_expr(expr, scope, tables, expr_types)
+#     method_decl_named(type_name, method_name, tables) — public lookup
 #
 #   ─ Typing core
 #     _compute_type(expr, scope, tables, expr_types) — NodeType dispatch
 #     _resolve_field_type(recv_t, field_name, tables)
 #     _resolve_method_return_type(recv_t, method_name, tables, …)
-#     _string_method_return(method_name)      — built-in String methods
-#     _array_method_return(method_name, recv_t) — built-in array methods
 #     _resolve_index_type(recv_t, tables)     — `[i]` element type
 #     _binop_type(op, lt, rt) / _unop_type(op, t)
 #     _element_type_of(iterable_expr, scope, tables, …)
@@ -76,12 +73,11 @@
 # ─────────────────────────────────────────────────────────────────────────────
 """Expression typing for the canonical Envzn compiler.
 
-Phase 1 of the analyzer-pass implementation plan: compute a TypeRef for
-every expression node in every method/INIT body, and stash the result in
-a side table keyed by `id(node)`. Pure observation — no diagnostics
-fire here. Subsequent phases consume `program.expr_types` for type-
-sensitive checks (L-1 float bit-cast, L-3/L-4 operand checks, L-7
-cross-module INTERNAL on receivers, L-15.2 set-algebra type checks).
+Computes a TypeRef for every expression node in every method/INIT body,
+and stashes the result in a side table keyed by `id(node)`. Pure
+observation — no diagnostics fire here. Later passes consume
+`program.expr_types` for type-sensitive checks (float bit-cast, operand
+checks, cross-module INTERNAL on receivers, set-algebra type checks).
 
 Design choice: side-table over AST mutation. Keeps AST nodes pure data;
 keeps this pass independently testable and safely re-runnable.
@@ -212,39 +208,9 @@ _T_STATUS = TypeRef("STATUS")
 # reclassification: `LinkedList[Token]` is a parametric instantiation,
 # not a fixed-size array of LinkedList. User-declared parametric classes
 # additionally appear in `tables.parametric` and are filtered there.
-# DEAD-CANDIDATE 2026-09-15 — the hardcoded kernel-parametric fallback.
-#
-# It shadowed `tables.parametric`, the COMPUTED set of parametric types, as
-# `name in _KERNEL_PARAMETRIC_NAMES or name in (tables.parametric or {})`. When
-# the symbol tables are complete the computed set already answers, and this adds
-# nothing; when they are not, this answers for an ARBITRARY 20% of the truth.
-#
-# Measured 2026-09-15: the list named 10 kernel types; the kernel declares 51.
-# `Array` — the most-used parametric type in the language — was never on it, so
-# `Array[HttpHeader]` in an unstaged build was read as a fixed-array bound and
-# reported as "bound: int literal or CONSTANT". A list that must be edited
-# whenever a parametric type is added is a list that will be stale, and this one
-# had been for most of its life.
-#
-# Commented out, not deleted, per the two-step removal rule: the full suite must
-# run green against its absence first.
-# _KERNEL_PARAMETRIC_NAMES: frozenset[str] = frozenset({
-#     "Set", "Queue", "Stack", "Deque", "LinkedList", "SortedList",
-#     "Iterator", "BidirectionalIterator", "Box", "Dictionary",
-#     # Bug #42: `_cxxatomic[T]` parametric `_cxx*` reserved type.
-#     # Listing here keeps the fixed-array reclassifier from
-#     # mistaking `_cxxatomic[int32]` for a fixed-size array bound.
-#     "_cxxatomic",
-#     # Bug #51: `_cxxsetiter[T]` — same parametric-reserved pattern.
-#     "_cxxsetiter",
-#     # Bug #52: `_cxxmapiter[K, V]` — two-param variant.
-#     "_cxxmapiter",
-#     # Phase 8.7 (2026-05-26): `_cxxsmallstring` / `_cxxsmallbytes` retired.
-#     # SSO storage now spelled `T[N+]` in Envzn, handled via `is_sso` flag.
-# })
 _KERNEL_PARAMETRIC_NAMES: frozenset[str] = frozenset(
     {
-        # THE LAST-RESORT ANSWER when no kernel inventory was scanned (2026-09-16).
+        # THE LAST-RESORT ANSWER when no kernel inventory was scanned.
         #
         # The live source is `tables.parametric`, merged from the kernel's own
         # headers at the lexer/analyzer seam — which is right, and which the four
@@ -278,8 +244,8 @@ _KERNEL_PARAMETRIC_NAMES: frozenset[str] = frozenset(
 
 # Integer-family primitive type names that may serve as a fixed-array
 # bound when used as a class-scope CONSTANT. Float, boolean, char,
-# String CONSTANTs are rejected as bounds (Phase 3 fires the diagnostic;
-# Phase 2 just declines to reclassify). Sourced from primitives.py.
+# String CONSTANTs are rejected as bounds (fixed_array_diagnostics fires the
+# diagnostic; reclassification just declines). Sourced from primitives.py.
 _INTEGER_CONSTANT_TYPE_NAMES: frozenset[str] = frozenset(
     p.name for p in primitives.all_active() if p.kind in {"signed_int", "unsigned_int", "binary"}
 )
@@ -301,7 +267,7 @@ _NUMERIC_TYPES: frozenset[str] = frozenset(
 # the ground truth of what actually LOWERS. Kept here because the TYPER needs
 # the same answer the lowering gives: an operator the backing class does not
 # declare has no result type, and typing it anyway is what admitted 106 of the
-# float matrix's BROKEN rows (Phase 8 family #3, 2026-09-19).
+# float matrix's BROKEN rows.
 #
 #   number      + - * / ~/     (`__op_plus__` … `__op_floordiv__`); NO `%`
 #   decimal128  + - * /        (cohort-preserving); NO `~/`, NO `%`
@@ -328,22 +294,39 @@ _VALUE_CLASS_BY_NAME: dict[str, str] = {
 
 
 def _value_class_of(t: "TypeRef | None") -> "str | None":
-    """The value-class-backed primitive `t` names, or None. Arrays are not it —
-    `number[] xs` in an arithmetic expression is the #31 element-wise rule's
-    question, and that arm is asked first."""
+    """Does:    names the value-class-backed primitive (`number`, `decimal128`,
+             `complex`) a TypeRef stands for.
+    When:    _power_type and _binop_type, choosing the value-class arm of operator typing.
+    Expects: t: a TypeRef, or None.
+    Returns: "number", "decimal128" or "complex"; None for None, for an array or N-D
+             array, and for any other type. Arrays are not it: `number[] xs` in an
+             arithmetic expression is the element-wise rule's question, and that
+             arm is asked first.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None or getattr(t, "is_array", False) or getattr(t, "is_ndarray", False):
         return None
     return _value_class_of_name(getattr(t, "name", "") or "")
 
 
 def _value_class_of_name(name: "str | None") -> "str | None":
-    """The value-class-backed primitive a type NAME names, or None — for a check
-    reading an expression's resolved type."""
+    """Does:    names the value-class-backed primitive a type NAME stands for, accepting
+             both the lowercase surface name and the backing class name (`Number`).
+    When:    _value_class_of; expr_diagnostics._check_binary, which reads an
+             expression's resolved type rather than the typer's TypeRef.
+    Expects: name: a type name, or None.
+    Returns: "number", "decimal128" or "complex"; None for None, "" or any other name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _VALUE_CLASS_BY_NAME.get(name or "")
 
 
 # Comparison operators — always yield boolean regardless of operand
-# types (validity of operand types is a separate L-3/L-1 concern).
+# types (validity of operand types is a separate concern).
 _COMPARISON_OPS: frozenset[str] = frozenset(
     {
         "==",
@@ -374,7 +357,7 @@ _LOGICAL_OPS: frozenset[str] = frozenset(
 )
 
 # Bitwise operators — preserve operand type (operand-type validity
-# checked separately in L-3).
+# checked separately).
 _BITWISE_OPS: frozenset[str] = frozenset(
     {
         "BAND",
@@ -386,7 +369,7 @@ _BITWISE_OPS: frozenset[str] = frozenset(
         "LROTATE",
         "RROTATE",
     }
-)  # the parser's spellings: `ROTL`/`ROTR` matched nothing (gh #554)
+)  # the parser's spellings: `ROTL`/`ROTR` matched nothing
 
 
 # ── Scope ──────────────────────────────────────────────────────────────────
@@ -420,7 +403,16 @@ class Scope:
     narrowed: dict[str, TypeRef] = field(default_factory=dict)
 
     def lookup(self, name: str) -> TypeRef | None:
-        """Resolve `name` against locals, parameters, then fields. None if unknown."""
+        """Does:    resolves a name against the scope's locals, then its parameters, then
+                 the enclosing class's fields.
+        When:    throughout the typing walk: _walk_stmt for assignment targets and
+                 narrowing, _resolve_assign_target, and _compute_type for every VarRef.
+        Expects: name: a bare identifier.
+        Returns: the first matching TypeRef; None when no binding has that name.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if name in self.locals:
             return self.locals[name]
         if name in self.parameters:
@@ -430,7 +422,16 @@ class Scope:
         return None
 
     def with_local(self, name: str, t: TypeRef) -> Scope:
-        """Return a child Scope with `name: t` added to `locals` (immutable update)."""
+        """Does:    makes a child scope with one more local, `name: t`, leaving this scope
+                 unchanged (an immutable update, so no snapshot/restore at block ends).
+        When:    _walk_stmt for each declaration, loop variable and arm binding;
+                 type_program for named return slots; _type_lambda_arg for lambda params.
+        Expects: name: the local's name. t: its TypeRef.
+        Returns: the new Scope; a later local of the same name shadows the earlier one.
+        Mutates: nothing; the locals dict is copied, the other maps are shared.
+        Fails:   never.
+        Errors:  never.
+        """
         new_locals = dict(self.locals)
         new_locals[name] = t
         return Scope(
@@ -444,7 +445,7 @@ class Scope:
         )
 
 
-# ── Fixed-array reclassification (2026-04-30 plan, Phase 2) ───────────────
+# ── Fixed-array reclassification ─────────────────────────────────────────────
 #
 # At parse time the parser leaves single-bracket `Foo[X]` shapes as
 # parametric (params=[TypeRef(X)]) when X is a bare IDENT, because it
@@ -461,23 +462,36 @@ class Scope:
 
 
 def reclassify_fixed_array_dims(program: Program, tables: SymbolTables) -> None:
-    """Walk every class's field types and every local declaration in its
-    INITs and methods; rewrite single-bracket parametric shapes whose
-    bracket arg is a class-scope CONSTANT integer into fixed-array form.
-    Rejection cases (non-integer CONSTANT, parametric host, multi-arg
-    bracket, etc.) leave the TypeRef untouched — Phase 3 emits the
-    diagnostic later when the unresolved IDENT becomes visible."""
+    """Does:    rewrites every single-bracket `Foo[X]` the parser left parametric into
+             fixed-array form `Foo` with `fixed_dims=[ConstDim(X)]`, and every
+             all-identifier `Foo[m,n]` into an N-D array, when the head is not a
+             parametric host.
+    When:    the analyzer pipeline's `reclassify_fixed_array` pass (pipeline_definition),
+             after the type universe and before `expr_typing`, which reads the rewritten
+             dims; also tests/harness.py and tests.
+    Expects: program: the parsed Program. tables: its symbol tables, already built.
+    Returns: nothing.
+    Mutates: the TypeRefs of every class field and of every VarDecl in every executable
+             body (METHOD, INIT, CONVERSIONS operator, CLEANUP, at any depth), in place.
+    Fails:   leaves a TypeRef untouched when the shape does not qualify (multi-arg
+             bracket that names a type, parametric host, nested or qualified argument).
+    Errors:  never; fixed_array_diagnostics later judges each ConstDim (E2042, E2043).
+
+    The body walk covers every executable body at any depth, RECOVER arms (`catch_clauses`),
+    REPEAT, UNTIL, DO, VALUE MATCH and bare blocks included; a `T[N]` local missed there would
+    stay parametric and be rejected with E2103 + E2056. This prepare runs before the
+    pipeline's shared node index exists, so it builds its own; the tree is not reshaped, only
+    TypeRefs rewritten in place.
+    """
     for c in program.classes:
         for f in c.fields:
             _reclassify_typeref(f.type, c.name, tables)
     # Every local in every executable body — METHOD, INIT, CONVERSIONS operator
-    # and CLEANUP, at any depth (Phase 7 step 7). The walk this replaces stopped
-    # at INIT + METHOD and read RECOVER arms from `handlers` (the field is
-    # `catch_clauses`), with no arm for REPEAT, UNTIL, DO, VALUE MATCH or a bare
-    # block; a `T[N]` local there stayed parametric, and the program was rejected
-    # with E2103 + E2056. This prepare runs before the pipeline's shared node
-    # index exists, so it builds its own — the tree is not reshaped here, only
-    # TypeRefs rewritten in place.
+    # and CLEANUP, at any depth, RECOVER arms (`catch_clauses`), REPEAT, UNTIL,
+    # DO, VALUE MATCH and bare blocks included; a `T[N]` local missed there would
+    # stay parametric and be rejected with E2103 + E2056. This prepare runs before
+    # the pipeline's shared node index exists, so it builds its own — the tree is
+    # not reshaped here, only TypeRefs rewritten in place.
     from compiler.analyze.control_flow_scope import owned
     from compiler.common.ast_node_index import build_node_index
 
@@ -487,13 +501,29 @@ def reclassify_fixed_array_dims(program: Program, tables: SymbolTables) -> None:
 
 
 def _reclassify_typeref(t: TypeRef, class_name: str, tables: SymbolTables) -> None:
-    """Rewrite `t` in place from parametric `Foo[X]` to fixed-dim
-    `Foo` with `fixed_dims=[ConstDim(X)]` when the rewrite is justified.
-    No-ops in every other case (already fixed-dim, opaque vector,
-    multi-arg parametric, X not a CONSTANT, X not int-typed, Foo is
-    parametric host, etc.). Recurses into params for nested parametric
-    instantiations (e.g., `LinkedList[Token]` won't be rewritten itself,
-    but `LinkedList[SomeClass[constName]]` is reached via recursion)."""
+    """Does:    rewrites one TypeRef in place: parametric `Foo[X]` becomes fixed-dim `Foo`
+             with `fixed_dims=[ConstDim(X)]`, and an all-identifier `Foo[m,n]` becomes an
+             N-D array; recurses into params first, so `LinkedList[SomeClass[constName]]`
+             is reached through its argument.
+    When:    reclassify_fixed_array_dims, for each field and local type; itself, for
+             nested params.
+    Expects: t: a TypeRef. class_name: the enclosing class (unused by the rewrite).
+             tables: the symbol tables, for `parametric`.
+    Returns: nothing.
+    Mutates: t and its nested params.
+    Fails:   does nothing when `t` is already fixed-dim or an array, has other than one
+             param (after the N-D try), its bracket argument is not a bare identifier,
+             or its head is a known parametric host.
+    Errors:  never.
+
+    A single bare-identifier bracket on a non-parametric host is a fixed-array
+    DIMENSION, not a type argument (`int32[cap]`, `Foo[N]`), so it becomes a ConstDim
+    UNCONDITIONALLY, whether or not the name resolves to an integer class CONSTANT.
+    The bound name is then never left as a TypeRef param and mistaken for an
+    undefined type downstream, which stacked a spurious E2103 on the correct E2042.
+    fixed_array_diagnostics validates the ConstDim: a valid int CONSTANT
+    is fine, a non-integer CONSTANT is E2043, a non-CONSTANT (a runtime local) is E2042.
+    """
     # Recurse first so nested parametric args (e.g. `LinkedList[T]`'s
     # T) get their chance to reclassify before we evaluate `t` itself.
     for p in t.params or []:
@@ -520,7 +550,7 @@ def _reclassify_typeref(t: TypeRef, class_name: str, tables: SymbolTables) -> No
     # `Foo[N]`). Reclassify it to a ConstDim UNCONDITIONALLY — whether or not
     # `arg.name` resolves to an integer class CONSTANT — so the bound name is never
     # left as a TypeRef param and mistaken for an undefined type downstream (which
-    # stacked a spurious E2103 on the correct E2042 — Bug #283). fixed_array_
+    # would stack a spurious E2103 on the correct E2042). fixed_array_
     # diagnostics validates the ConstDim: a valid int CONSTANT → OK, a non-integer
     # CONSTANT → E2043, a non-CONSTANT (e.g. a runtime local) → E2042.
     t.params = []
@@ -528,8 +558,19 @@ def _reclassify_typeref(t: TypeRef, class_name: str, tables: SymbolTables) -> No
 
 
 def _identity_method_subject(e, scope, tables: SymbolTables) -> bool:
-    """True when an IDENTITY subject path names a METHOD (`IDENTITY(Helpers.twice)`,
-    `IDENTITY(p.describe)`) rather than a value or a data field."""
+    """Does:    tests whether an IDENTITY subject path names a METHOD
+             (`IDENTITY(Helpers.twice)`, `IDENTITY(p.describe)`) rather than a value or
+             a data field.
+    When:    _compute_type's IdentityExpr arm, before computing identity facts.
+    Expects: e: the subject expression. scope: the current Scope. tables: the symbol
+             tables.
+    Returns: True when `e` is `<name>.<member>`, `<name>` is a variable of class or
+             interface type or a class/interface name, and the member is a method of
+             that declaration and not one of its fields; False otherwise.
+    Mutates: nothing.
+    Fails:   returns False for any other shape or an unknown owner.
+    Errors:  never.
+    """
     if not isinstance(e, FieldAccess) or not isinstance(e.obj, VarRef):
         return False
     v = scope.lookup(e.obj.name)
@@ -545,9 +586,19 @@ def _identity_method_subject(e, scope, tables: SymbolTables) -> bool:
 
 
 def _names_a_type(name: str, tables: SymbolTables, namespace: "str | None" = None) -> bool:
-    """True iff `name` denotes a TYPE (so it could be a parametric type-arg)
-    rather than a VALUE (so it could be an N-D extent). With a `namespace`, the
-    type must be that module's declaration (Phase 8 of 11, step 6b)."""
+    """Does:    tests whether a name denotes a TYPE (so it could be a parametric type
+             argument) rather than a VALUE (so it could be an N-D extent).
+    When:    _reclassify_ndarray_extents, per bracket slot; _compute_type's IdentityExpr
+             arm, judging an IDENTITY subject.
+    Expects: name: a bare name. tables: the symbol tables. namespace: a module name, or
+             None.
+    Returns: with a namespace, True when that module declares `name` in any declaration
+             kind; without one, True for a primitive or a name
+             in the classes, interfaces, structs, enums, groups or parametric tables.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if namespace is not None:
         return any(
             tables.declaration(kind_table, name, namespace) is not None
@@ -566,31 +617,33 @@ def _names_a_type(name: str, tables: SymbolTables, namespace: "str | None" = Non
 
 
 def _reclassify_ndarray_extents(t: TypeRef, tables: SymbolTables) -> bool:
-    """Rewrite an all-IDENT `Foo[m,n]` from parametric into an N-D array type.
+    """Does:    rewrites an all-identifier `Foo[m,n]` from parametric into an N-D array
+             type whose extents are the named values.
+    When:    _reclassify_typeref, before the single-bracket fixed-array rule.
+    Expects: t: a TypeRef. tables: the symbol tables.
+    Returns: True when `t` was rewritten; False otherwise.
+    Mutates: t: sets is_ndarray, nd_rank and nd_dim_exprs (one VarRef per slot, spanned
+             like the slot or like `t`), and clears params.
+    Fails:   returns False, leaving `t` alone, unless ALL of: >= 2 params; every param a
+             bare identifier (no namespace, nesting, `?`, `[]`, fixed or N-D dims); a
+             head that is not a parametric host; every param naming a value, not a type.
+    Errors:  never.
 
-    The parser cannot decide this shape: `String[m,n]` (an N-D array of String
-    with runtime extents m,n) is TOKEN-IDENTICAL to `Foo[A,B]` (a parametric
-    instantiation). It has no symbol table, so it parks every all-IDENT bracket
-    list in `params` and defers to here — the same contract the single-bracket
-    fixed-array rewrite above runs on (`Token[listMax]`).
+    The parser cannot decide this shape: `String[m,n]` (an N-D array of String with
+    runtime extents m,n) is TOKEN-IDENTICAL to `Foo[A,B]` (a parametric instantiation).
+    It has no symbol table, so it parks every all-IDENT bracket list in `params` and
+    defers to here, the same contract the single-bracket fixed-array rewrite runs on
+    (`Token[listMax]`).
 
-    The discriminator is the HEAD, not the slots: a type that takes no type
-    parameters cannot be instantiated, so `String[m,n]` has exactly one possible
-    reading. Rewrite iff ALL of:
-
-      * >= 2 params — a top-level comma was present. (A single `Foo[X]` belongs
-        to the fixed-array rule below; this pass must not steal it.)
-      * every param is a bare IDENT (no namespace / nesting / `?` / `[]`).
-      * the head is NOT a parametric host — `Dictionary[K,V]` stays parametric.
-      * every param names a VALUE, not a type. This is what keeps a mis-written
-        `Foo[String,int32]` (non-parametric head, type-name args) from being
-        silently reinterpreted as an N-D array with extents called `String` and
-        `int32`; it stays parametric and the existing arity/host diagnostics
-        report it honestly.
-
-    Returns True iff `t` was rewritten (mutated in place). Unambiguous N-D
-    shapes — `String[,]`, `String[3,4]`, `String[n+1,m]` — never reach here;
-    the parser already routes those (parse/parser/typeref.py, `_ndarray_slots_unambiguous`).
+    The discriminator is the HEAD, not the slots: a type that takes no type parameters
+    cannot be instantiated, so `String[m,n]` has exactly one possible reading. A single
+    `Foo[X]` belongs to the fixed-array rule; this pass must not steal it. Requiring
+    every slot to name a VALUE is what keeps a mis-written `Foo[String,int32]`
+    (non-parametric head, type-name args) from being silently reinterpreted as an N-D
+    array with extents called `String` and `int32`; it stays parametric and the
+    existing arity/host diagnostics report it honestly. Unambiguous N-D shapes
+    (`String[,]`, `String[3,4]`, `String[n+1,m]`) never reach here; the parser already
+    routes those (parse/parser/typeref.py, `_ndarray_slots_unambiguous`).
     """
     if t.is_ndarray or t.fixed_dims or t.is_array:
         return False
@@ -621,19 +674,39 @@ def _reclassify_ndarray_extents(t: TypeRef, tables: SymbolTables) -> bool:
 def type_program(
     program: Program, tables: SymbolTables, assign_targets: dict[int, TypeRef] | None = None
 ) -> dict[int, TypeRef]:
-    """Walk every class's INITs and methods; populate a side table
-    `id(expr_node) → TypeRef`. Returns the side table; the caller is
-    expected to attach it to `program.expr_types` (or its successor)."""
+    """Does:    types every expression in the program: each class's CONSTANT field
+             values, every INIT overload, its CLEANUP, every method and every
+             CONVERSIONS operator body; then exports cross-module lambda signatures.
+    When:    the analyzer pipeline's `expr_typing` pass (pipeline_definition), which
+             stores the result on `program.expr_types`; also tests/harness.py and tests.
+    Expects: program: the Program, its fixed-array dims already reclassified. tables:
+             its symbol tables. assign_targets: a dict to receive each assignment's
+             destination type keyed by its RHS nid, or None to skip that.
+    Returns: the side table, nid -> TypeRef, for every expression typed.
+    Mutates: tables.unresolved_varrefs (cleared first, then refilled) and the other
+             side records the walk writes; assign_targets; the module-level assignment
+             sink; LAMBDA parameter TypeRefs (through _export_lambda_signatures).
+    Fails:   an expression it cannot type gets UNKNOWN_TYPE.
+    Errors:  never; unresolved names and lambda findings are recorded for
+             expr_diagnostics to report (E2051, E7027, E7028, E7030, E7032).
+
+    Each typing walk re-derives the unresolved names from scratch. Run 1's resolution
+    prefix runs this pass, and when nothing is instantiated run 2 types the SAME program
+    over the SAME tables; without the reset its records would be appended to run 1's, and
+    the E2051 drain would report every undefined name twice. CONSTANT values are typed
+    against their declared field type, as a VarDecl's init is. CLEANUP bodies and
+    CONVERSIONS operator bodies (`OPERATOR AS/INTO`) are typed too.
+    """
     expr_types: dict[int, TypeRef] = {}
     # Each typing walk re-derives the unresolved names from scratch. Run 1's
-    # resolution prefix (#76 §6.0.8) runs this pass, and when nothing is
-    # instantiated run 2 types the SAME program over the SAME tables — without the
-    # reset its records were appended to run 1's, and the E2051 drain reported
-    # every undefined name twice (render-golden/noColumn). The prefix must stay
+    # resolution prefix runs this pass, and when nothing is instantiated run 2
+    # types the SAME program over the SAME tables — without the reset its records
+    # would be appended to run 1's, and the E2051 drain would report every
+    # undefined name twice. The prefix must stay
     # non-diagnosing, and that includes not leaving a drain a double load.
     if tables is not None:
         tables.unresolved_varrefs.clear()
-    # #56: the DESTINATION type of each assignment, keyed by the RHS expression's
+    # The DESTINATION type of each assignment, keyed by the RHS expression's
     # nid. Recorded here because this is the only walk that holds a live `Scope`;
     # `expr_diagnostics` has the class but not the locals, which is why its own
     # assignment check infers from the RHS instead (and so cannot judge a
@@ -644,7 +717,7 @@ def type_program(
         field_types = {f.name: f.type for f in c.fields}
         # EvIR completeness: type-walk CONSTANT field values (class scope, no
         # enclosing method) so their sub-expressions land in expr_types — build_ir's
-        # total guard needs them. The first-gen emitter doesn't read these entries,
+        # total guard needs them. The C++ emitter doesn't read these entries,
         # so emit stays byte-identical.
         const_scope = Scope(
             fields=field_types,
@@ -657,9 +730,9 @@ def type_program(
                 # The declared field type is the slot the value is computed FOR,
                 # so it is the context — exactly as a VarDecl's declared type is
                 # (see `_walk_stmt`). Without it `CONSTANT uint64[] P = [...]`
-                # typed each element by the literal's own default (int64, or
-                # int128 past that), and build_ir's coerce pass then had to wrap
-                # every element to cross into the declared type. (gh #266.)
+                # would type each element by the literal's own default (int64, or
+                # int128 past that), and build_ir's coerce pass would have to wrap
+                # every element to cross into the declared type.
                 type_expr(cv, const_scope, tables, expr_types, f.type)
         # All INIT overloads (primary + extras) share field scope.
         all_inits = []
@@ -675,10 +748,9 @@ def type_program(
                 enclosing_module=template_uses.home_module(c, tables.current_module),
             )
             _walk_block(ii.body, scope, tables, expr_types)
-        # CLEANUP — fields only, no parameters, no return slot. Until 2026-09-10
-        # (Phase 6) no CLEANUP body was typed: `IF .fd >= 0` in File's CLEANUP
-        # left its `0` unstamped, and anything else in a CLEANUP block was
-        # invisible to every check that reads `expr_types`.
+        # CLEANUP — fields only, no parameters, no return slot. Untyped, `IF .fd >= 0`
+        # in File's CLEANUP would leave its `0` unstamped, and anything else in a
+        # CLEANUP block would be invisible to every check that reads `expr_types`.
         if getattr(c, "cleanup", None):
             scope = Scope(
                 fields=field_types,
@@ -694,7 +766,7 @@ def type_program(
                 enclosing_method=m,
                 enclosing_module=template_uses.home_module(c, tables.current_module),
             )
-            # Named return slot — Bug #8 RETURNS form `(T name)`.
+            # Named return slot — the RETURNS form `(T name)`.
             if m.return_name and m.return_type:
                 scope = scope.with_local(m.return_name, m.return_type)
             for extra in m.extra_returns or []:
@@ -702,9 +774,9 @@ def type_program(
                     scope = scope.with_local(extra.name, extra.type)
             _walk_block(m.body, scope, tables, expr_types)
         # A CONVERSIONS host parses to a NAMESPACE ClassDecl whose operators sit
-        # on `c.operators`, NOT in `c.methods` — so until 2026-09-08 no operator
-        # body was ever typed: 266 of the kernel's 312 untyped literals were
-        # every literal inside an `OPERATOR AS/INTO`. Walk them like methods.
+        # on `c.operators`, NOT in `c.methods`, so a walk of the methods alone
+        # leaves every literal inside an `OPERATOR AS/INTO` untyped. Walk them
+        # like methods.
         # The FROM parameter is the operator's one parameter; the named return
         # slots mirror a method's.
         for operator in getattr(c, "operators", None) or []:
@@ -727,15 +799,30 @@ def type_program(
 
 
 def _export_lambda_signatures(program, tables, expr_types=None) -> None:
-    """Definition-side of cross-module lambdas (I.F.v): for each method's LAMBDA
-    parameter, infer its (param types, return type) from the body and stash it on
-    the parameter's TypeRef, so `write_headers_file` serializes it as
-    `LAMBDA(t…) -> r`. A consumer module reads that back (`_type_lambda_arg`) to
-    type a lambda literal passed across the boundary — the info that, same-module,
-    comes from the body which a dependency does not export. Inference-only and
-    side-effect-free (a param never invoked stays bare → no signature exported)."""
+    """Does:    infers, for each LAMBDA parameter of each method of a non-generic class,
+             its (param types, return type) from the body, and stashes it on the
+             parameter's TypeRef so `write_headers_file` serializes it as
+             `LAMBDA(t...) -> r` (I.F.v, the definition side of cross-module lambdas).
+    When:    type_program, last, once every body has been typed.
+    Expects: program: the Program. tables: its symbol tables. expr_types: the side
+             table the body walk filled, or None.
+    Returns: nothing.
+    Mutates: each exported parameter's TypeRef: lambda_param_types and
+             lambda_return_type (None when the return type is unresolved).
+    Fails:   leaves a parameter bare `LAMBDA` when it already carries a signature,
+             is never invoked, or any inferred param type is unresolved; skips every
+             generic class.
+    Errors:  never.
+
+    A consumer module reads the signature back (`_type_lambda_arg`) to type a lambda
+    literal passed across the boundary, the information that, same-module, comes from
+    the body a dependency does not export. Generic classes are skipped (monomorphic
+    first cut, I.F.v): their signature would be parametric, is served by the
+    element-type fallback in `_type_lambda_arg`, and skipping them keeps the generic
+    kernel collections' `.headers` byte-identical.
+    """
     for c in program.classes:
-        # Monomorphic first cut (I.F.v §4): a GENERIC class's lambda sig would be
+        # Monomorphic first cut (I.F.v): a GENERIC class's lambda sig would be
         # parametric (`Array[T]->map` → `LAMBDA(T) -> T`) — deferred, and already
         # served by the element-type fallback in `_type_lambda_arg`. Skipping them
         # also keeps the generic kernel collections' `.headers` byte-identical.
@@ -758,6 +845,18 @@ def _export_lambda_signatures(program, tables, expr_types=None) -> None:
                     # bare `LAMBDA` (the safe, parseable fallback — the consumer
                     # then has no exported sig, exactly as before this feature).
                     def _ok(t):
+                        """Does:    tests whether an inferred type is resolved.
+                        When:    _export_lambda_signatures, before exporting a signature.
+                        Expects: t: a TypeRef, or None.
+                        Returns: False when its name is missing or "?";
+                                 True otherwise.
+                        Mutates: nothing.
+                        Fails:   never.
+                        Errors:  never.
+
+                        An unresolved type would serialize as `LAMBDA(?)`,
+                        which the headers reader cannot parse.
+                        """
                         return getattr(t, "name", None) not in (None, "?")
 
                     if ptypes and all(_ok(t) for t in ptypes):
@@ -771,10 +870,15 @@ def _export_lambda_signatures(program, tables, expr_types=None) -> None:
 def _walk_block(
     stmts: list | None, scope: Scope, tables: SymbolTables, expr_types: dict[int, TypeRef]
 ) -> Scope:
-    """Walk a block in source order; type every embedded expression and
-    extend `scope` for each VarDecl. Returns the resulting scope (for
-    callers that want post-block state — Phase 1 doesn't, but the
-    branch-merge work in Phase 4 will).
+    """Does:    walks a block's statements in source order, typing each embedded
+             expression and extending the scope at each declaration.
+    When:    type_program, for every body; _walk_stmt, for every nested block.
+    Expects: stmts: a statement list, or None. scope: the entry Scope. tables: the
+             symbol tables. expr_types: the side table being filled.
+    Returns: the scope after the last statement; the entry scope for None or [].
+    Mutates: expr_types and the side records the typing writes on `tables`.
+    Fails:   never.
+    Errors:  never.
     """
     cur = scope
     for s in stmts or ():
@@ -782,7 +886,7 @@ def _walk_block(
     return cur
 
 
-# ── #56 assignment-target side table ────────────────────────────────────────
+# ── assignment-target side table ────────────────────────────────────────────
 # Module-level because `_walk_stmt` is called recursively through `_walk_block`
 # and threading an out-dict through every arm would touch far more surface than
 # the fact is worth. Set once per `type_program`, cleared by the next call.
@@ -790,14 +894,31 @@ _ASSIGN_TARGET_SINK: dict[int, TypeRef] | None = None
 
 
 def _set_assign_target_sink(d) -> None:
+    """Does:    installs the dict that collects assignment destination types.
+    When:    type_program, once per call, before any body is walked.
+    Expects: d: a dict keyed by RHS nid, or None to collect nothing.
+    Returns: nothing.
+    Mutates: the module-level _ASSIGN_TARGET_SINK.
+    Fails:   never.
+    Errors:  never.
+    """
     global _ASSIGN_TARGET_SINK
     _ASSIGN_TARGET_SINK = d
 
 
 def _record_chained_target(stmt, root, chain, scope: Scope, tables: SymbolTables) -> None:
-    """A chained target's type (Phase 9 of 11, step 4): the root binding's type, then
-    each field of the chain in turn, as a field read resolves it. Recorded for the
-    proofs only (`tables.chained_target_types`); nothing unknown is recorded."""
+    """Does:    computes a chained assignment target's type: the
+             root binding's type, then each field of the chain in turn, as a field read
+             resolves it.
+    When:    _walk_stmt, for a chained AssignStmt or SelfAssignStmt.
+    Expects: stmt: the statement. root: the root binding's TypeRef, or None. chain: the
+             field names after the root. scope: the current Scope. tables: the symbol
+             tables.
+    Returns: nothing.
+    Mutates: tables.chained_target_types[stmt.nid], read by the proofs only.
+    Fails:   records nothing when any step is unknown or the statement has no nid.
+    Errors:  never.
+    """
     current = root
     via_class = getattr(scope.enclosing_class, "name", None)
     for field_name in chain:
@@ -813,7 +934,17 @@ def _record_chained_target(stmt, root, chain, scope: Scope, tables: SymbolTables
 
 
 def _record_assign_target(rhs, t) -> None:
-    """Key the LHS type by the RHS node's nid — statements carry no nid."""
+    """Does:    records an assignment's destination type, keyed by the RHS node's nid,
+             since statements carry no nid.
+    When:    _walk_stmt, for an unchained AssignStmt or SelfAssignStmt and for an
+             IndexedAssignStmt.
+    Expects: rhs: the right-hand expression, or None. t: the target's TypeRef, or None.
+    Returns: nothing.
+    Mutates: the module-level sink installed by type_program.
+    Fails:   does nothing when no sink is installed, either argument is None, or the
+             RHS has no nid.
+    Errors:  never.
+    """
     if _ASSIGN_TARGET_SINK is None or rhs is None or t is None:
         return
     nid = getattr(rhs, "nid", None)
@@ -826,7 +957,7 @@ def _record_assign_target(rhs, t) -> None:
 # THE INVARIANT: an identifier that names a binding is resolved through exactly
 # ONE mechanism, no matter which AST field parks it.
 #
-# Before 2026-09-02 that was false, and silently so. `type_expr` resolves a
+# It is easy to break, and silently so. `type_expr` resolves a
 # `VarRef` and records anything unresolved into `tables.unresolved_varrefs`,
 # which `expr_diagnostics._report_undefined_vars` drains into E2051. So every
 # identifier stored as an EXPRESSION NODE was checked, and every identifier
@@ -850,13 +981,20 @@ def _record_assign_target(rhs, t) -> None:
 # params are resolved there, not here); reporting locally would fire on every
 # one of them. Same reason the read path defers.
 def _is_bare_field_read(expr, scope: Scope) -> bool:
-    """True when `expr` names one of the enclosing class's fields without its
-    `.` — legal nowhere (gh #337). A field is spelled `.field` on SELF and
-    `x.field` on another object; `Scope.lookup` falls back to fields only so the
-    expression still types and nothing cascades from the one error.
+    """Does:    tests whether a VarRef names one of the enclosing class's fields without
+             its `.`, which is legal nowhere.
+    When:    _compute_type's VarRef arm; _resolve_assign_target, for a bare-name target.
+    Expects: expr: a VarRef (anything with `name`). scope: the current Scope.
+    Returns: True when the name is a field of the enclosing class, not shadowed by a
+             local or parameter, and not a class CONSTANT; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A local or parameter of the same name shadows the field and is not this. A
-    class CONSTANT is read bare by design (I.G), so it is not a field here."""
+    A field is spelled `.field` on SELF and `x.field` on another object; `Scope.lookup`
+    falls back to fields only so the expression still types and nothing cascades from
+    the one error. A class CONSTANT is read bare by design (I.G).
+    """
     name = expr.name
     if name in scope.locals or name in scope.parameters or name not in scope.fields:
         return False
@@ -866,8 +1004,19 @@ def _is_bare_field_read(expr, scope: Scope) -> bool:
 
 
 def _record_bare_field(name: str, scope: Scope, tables: SymbolTables, node) -> None:
-    """Record a bare field name for E2051's drain, under the `bare_field`
-    situation. RECORDS ONLY, like the other two ways in (see above)."""
+    """Does:    records a bare field name for E2051's drain, under the `bare_field`
+             situation; records only, like the other two ways in.
+    When:    _compute_type's VarRef arm and _resolve_assign_target, once
+             _is_bare_field_read says yes.
+    Expects: name: the field name. scope: the current Scope. tables: the symbol tables,
+             or None. node: the VarRef read, or the assignment statement.
+    Returns: nothing.
+    Mutates: tables.unresolved_varrefs: appends (name, source file, line, marker,
+             "bare_field"); for a statement the marker is a new VarRef spanning the name.
+    Fails:   does nothing for a node with no line, for None tables, or when the same
+             name at the same line and column is already recorded.
+    Errors:  never; expr_diagnostics reports it as E2051.
+    """
     line = getattr(node, "line", 0)
     if not line or tables is None:
         return
@@ -899,23 +1048,37 @@ def _record_bare_field(name: str, scope: Scope, tables: SymbolTables, node) -> N
 
 
 def _resolve_assign_target(name: str, scope: Scope, tables: SymbolTables, stmt) -> None:
-    """Resolve an assignment TARGET name; record it if it binds to nothing.
+    """Does:    resolves an assignment TARGET name through the same door as a read, and
+             records it for E2051 when it binds to nothing.
+    When:    _walk_stmt, for an AssignStmt (chained or not) and for the use-position
+             names of a MultiAssignStmt.
+    Expects: name: the bare-name root of the LHS; for a chained target
+             (`base.f1.f2 = x`) the BASE, the part that must name a binding (the
+             fields beyond it are a member lookup E6084 owns). scope: the current Scope.
+             tables: the symbol tables, or None. stmt: the assignment statement.
+    Returns: nothing.
+    Mutates: tables.bound_assign_targets[stmt.nid] when the name binds; otherwise
+             tables.unresolved_varrefs (an "assign_target" record, or a bare-field one).
+    Fails:   records nothing for None tables, an empty name, a sigil (`$?`), a
+             synthetic statement (line 0), a `::`-qualified name, or a name already
+             recorded at that line (`nope += 1` is recorded by the read path).
+    Errors:  never; it records only, and expr_diagnostics reports E2051.
 
-    `name` is the bare-name root of the LHS — for a chained target
-    (`base.f1.f2 = x`) it is the BASE, which is the part that must name a
-    binding; the fields beyond it are a member lookup that E6084 owns.
+    The invariant it serves: an identifier that names a binding is resolved through
+    exactly ONE mechanism, whichever AST field parks it. `run_target_resolution.sh`
+    is the hard-zero guard that keeps a new assignment form from skipping it.
     """
     if tables is None or not name:
         return
     # A bare field name as a target (`count = 0`) is the write half of the
-    # bare-field rule (gh #337); `.count = 0` is a SelfAssignStmt and never
+    # bare-field rule; `.count = 0` is a SelfAssignStmt and never
     # reaches here.
     if getattr(stmt, "line", 0) and _is_bare_field_read(VarRef(name), scope):
         _record_bare_field(name, scope, tables, stmt)
         return
     # A SIGIL is not an identifier and can never name a binding. The parser
     # parks `$?` in these slots as a literal string (`extra_names.append("$?")`,
-    # stmt_simple.py:995) to mean "discard this slot", and I.C admits no
+    # stmt_simple.py `parse_vardecl`) to mean "discard this slot", and I.C admits no
     # identifier beginning with `$`. Testing the identifier RULE rather than
     # listing `$?` keeps every other slot sigil out too. Found by the kernel
     # sweep: `prodHi, $? = umul128(a, b)` (FloatFormat.ev:1204) is legal and was
@@ -948,7 +1111,7 @@ def _resolve_assign_target(name: str, scope: Scope, tables: SymbolTables, stmt) 
     # (the LHS identifier is the statement's first token in every form routed
     # here), so a VarRef spanned name-width underlines `nope` and not
     # `nope = 5`. A statement-wide caret would be a regression against the
-    # precision #15 bought for the read path.
+    # precision the read path has.
     marker = VarRef(name)
     marker.line = line
     marker.col = getattr(stmt, "col", 0) or 0
@@ -959,15 +1122,36 @@ def _resolve_assign_target(name: str, scope: Scope, tables: SymbolTables, stmt) 
 
 
 def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, TypeRef]) -> Scope:
-    """Walk a single statement; type its expressions and extend scope
-    where relevant. Pure observation."""
+    """Does:    types one statement's expressions and returns the scope the following
+             statements see, dispatching on the statement type.
+    When:    _walk_block, for each statement; itself, for a C-style FOR's init and step.
+    Expects: stmt: a statement node. scope: the Scope before it. tables: the symbol
+             tables. expr_types: the side table being filled.
+    Returns: the scope extended by a VarDecl's name or a MultiAssignStmt's declared
+             names; the entry scope for every other statement (block, loop, arm and
+             catch bindings stay inside their bodies).
+    Mutates: expr_types, the module-level assignment sink, and the tables' side
+             records (bound and chained assignment targets, unresolved names).
+    Fails:   does nothing for a statement with no expressions or an unknown type, and
+             for a `WHEN T IMPLEMENTS I` whose T is neither in scope nor a generic
+             type parameter of the enclosing class or method.
+    Errors:  never; unresolved names are recorded, not reported.
+
+    A slot's declared type is passed as the typing context of its RHS: a VarDecl's
+    type, an assignment target's type, an indexed target's element type and the
+    method's return type for RETURN. Loop counters bind as int64 (FOR, WITH INDEX,
+    N-D coordinates); FOR-IN and FOR-EACH bind the element type; a typed MATCH arm,
+    a RECOVER clause, a STATUS arm's message and PARALLEL's `currentTask` bind too.
+    tests/test_stmt_walk_typing.py fails when a body-bearing statement type has no
+    branch here.
+    """
     if isinstance(stmt, VarDecl):
         if stmt.init is not None:
             # The declared type is the slot the RHS is computed FOR, so it is the
-            # context (2026-08-25). This is the first typing of that subtree —
+            # context. This is the first typing of that subtree —
             # see the memoisation note on `type_expr`.
             type_expr(stmt.init, scope, tables, expr_types, stmt.type)
-        # #31 ND runtime-form extents (`float64[a->dim(1), a->dim(0)] out`) live on
+        # ND runtime-form extents (`float64[a->dim(1), a->dim(0)] out`) live on
         # the declaration's TypeRef, not on `init`, so they are otherwise never
         # typed — a method-call extent then reaches build_ir untyped and raises
         # E9039. Type them here so build_ir's total-type contract is satisfied.
@@ -1016,7 +1200,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
             # target in as context; this form computed the same type for
             # `_record_assign_target` and then dropped it, so `char8[] b` could
             # not take `b[0] = 'a'`. No overload is selected by an assignment, so
-            # unlike an ARGUMENT this context is safe to supply. (2026-08-26.)
+            # unlike an ARGUMENT this context is safe to supply.
             type_expr(stmt.expr, scope, tables, expr_types, _tt)
             _record_assign_target(stmt.expr, _tt)
         return scope
@@ -1025,16 +1209,15 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         if getattr(stmt, "rhs", None) is not None:
             type_expr(stmt.rhs, scope, tables, expr_types)
         # Bind the newly-declared LHS names so later statements in the block
-        # resolve them (Bug #133 surfaced that this scope update was missing —
-        # `int32 v, STATUS s := …` left v/s unknown to the rest of the body).
+        # resolve them (without it, `int32 v, STATUS s := …` leaves v/s unknown
+        # to the rest of the body).
         # A multi-assign slot is a DECLARATION or a USE depending on a flag,
         # and the two need opposite treatment. `first_is_existing=True` means
         # `first_name` is a pre-declared local (source form `a, b := f()` with
         # no leading typeref), and an EMPTY `extra_types` means every extra is
         # likewise pre-declared. Those are uses, so they go through the door;
-        # the declaring forms bind instead. Both use-positions reached clang as
-        # `use of undeclared identifier` before 2026-09-02 — same root cause as
-        # the AssignStmt hole, found by classifying the nodes for the guard.
+        # the declaring forms bind instead. Unchecked, both use-positions would
+        # reach clang as `use of undeclared identifier`.
         if stmt.first_name:
             if getattr(stmt, "first_is_existing", False):
                 _resolve_assign_target(stmt.first_name, scope, tables, stmt)
@@ -1057,7 +1240,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
             # it reaches a literal as `ctx` and `literal_types.ctx_type`
             # decides. build_ir passes the same slot when it lowers the RETURN;
             # the analyzer stamping it too is what makes the two agree without
-            # a fallback. (Phase 4 of the literal-typing design, 2026-09-08.)
+            # a fallback.
             return_slot = getattr(scope.enclosing_method, "return_type", None)
             type_expr(stmt.expr, scope, tables, expr_types, return_slot)
         return scope
@@ -1084,7 +1267,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         return scope
 
     if isinstance(stmt, (SnapshotStmt, StacktraceStmt)):
-        # §28.7 debug aids — bare statements, no subexpressions to type.
+        # II.M.a debug aids — bare statements, no subexpressions to type.
         return scope
 
     if isinstance(stmt, SuperInitStmt):
@@ -1096,15 +1279,15 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
     # dynamic_cast), not the compile-time `WHEN T IMPLEMENTS …` on a type
     # parameter that is excluded by design below. Both of its arms execute, so
     # both are typed; the first arm sees the variable narrowed to the class.
-    # Until 2026-09-26 neither arm was typed, and build_ir's own fallback hid it
-    # for plain values — a `names[i]->clone()` on a `REFERENCE String[]` in the
-    # ELSE of DataFrame.cols reached build_ir untyped (param-modes Phase 1).
+    # Untyped arms are hidden by build_ir's own fallback for plain values, but a
+    # `names[i]->clone()` on a `REFERENCE String[]` in the ELSE of DataFrame.cols
+    # would reach build_ir untyped.
     from compiler.common.ast_nodes import WhenImplementsStmt as _When
 
     # `WHEN T IS VALUE CLASS` is a category, not a type: T stays T inside the arm,
     # so `SIZE OF T` and a `T` local still name it, and both arms are typed even in a
-    # PRIMITIVE template, whose T is not a scope local (2026-11-10). Every category is
-    # alike (gh #507): PRIMITIVE, ARRAY and FOREIGN_TYPE rebound T to a type named
+    # PRIMITIVE template, whose T is not a scope local. Every category is
+    # alike: PRIMITIVE, ARRAY and FOREIGN_TYPE rebound T to a type named
     # after the category. Only an interface narrows T.
     from compiler.common.type_universe import WHEN_CATEGORIES
 
@@ -1138,12 +1321,11 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         return scope
     # A compile-time `WHEN T IMPLEMENTS I` in a GENERIC body (T a type parameter of
     # the enclosing class or method). An instance keeps only the arm its T selects
-    # (templates/substitute), so the excluded-by-design rule below is about
-    # instances; the generic body itself is what build_ir lowers for the kernel's
-    # own templates, and its arms reached build_ir untyped — a call, a subscript
-    # and a receiver in every `WHEN T IMPLEMENTS Equatable[T]` (Phase 9 of 11,
-    # call-site coverage). The arm that holds sees T narrowed to I; the other
-    # sees T as written.
+    # (templates/substitute), so the rule below that excludes the other arm by
+    # design is about instances; the generic body itself is what build_ir lowers
+    # for the kernel's own templates, so its arms are typed too — a call, a
+    # subscript and a receiver in every `WHEN T IMPLEMENTS Equatable[T]`. The arm
+    # that holds sees T narrowed to I; the other sees T as written.
     if (
         isinstance(stmt, _When)
         and stmt.type_param_name
@@ -1169,7 +1351,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
     if isinstance(stmt, IfStmt):
         # IF / ELSE IF / ELSE — type each branch's condition + body.
         # Branches share the entry scope; locals declared in one branch
-        # don't leak to the other (Phase 1 doesn't merge — Phase 4 will).
+        # don't leak to the other (branch scopes are not merged).
         type_expr(stmt.if_clause.cond, scope, tables, expr_types)
         _walk_block(stmt.if_clause.body, scope, tables, expr_types)
         for ec in stmt.elif_clauses or []:
@@ -1187,40 +1369,33 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         #
         # The cond is typed in the ENCLOSING scope for every form, including
         # do-while. That is not an approximation: `build_ir` lowers
-        # `_lower_DoWhileStmt` the same way (evir/build_ir/lower_stmt.py:553),
+        # `_lower_DoWhileStmt` the same way (evir/build_ir/lower_stmt.py),
         # so a body local is out of scope in the trailing test. Analyzer and
         # backend agree by construction rather than by coincidence.
         #
-        # Until/DoWhile joined 2026-08-03 (gh #45 Phase 5). Both have ZERO
-        # corpus usage — the "118 files" figure in the plan was a grep artifact
-        # (`WHILE c DO {` contains `DO {`) — so this phase is pure
-        # future-proofing and its zero drift is expected, not a null result.
-        # The corpus can prove nothing here; the positive control is the only
-        # evidence these walks land.
+        # Until and DoWhile have ZERO corpus usage, so the corpus can prove
+        # nothing here; a positive-control test is the only evidence these walks
+        # land.
         type_expr(stmt.cond, scope, tables, expr_types)
         _walk_block(stmt.body, scope, tables, expr_types)
         return scope
 
     if isinstance(stmt, NdForEachStmt):
-        # #31 `FOR (i, j) IN grid { }` — the dense N-D coordinate iterator.
+        # `FOR (i, j) IN grid { }` — the dense N-D coordinate iterator.
         # Mirrors evir/build_ir/lower_stmt.py:_lower_NdForEach exactly: the
         # RECEIVER is typed in the enclosing scope (it is evaluated before any
-        # coordinate exists), then every coord binds as int32 for the body.
-        # int32 is not a guess — the emitter writes the loops as
-        # `for (int32_t {var} = 0; ...)` (cxx_emit/emitter/stmt_control.py:57).
+        # coordinate exists), then every coord binds as int64 for the body.
+        # int64 is not a guess — `_lower_NdForEach` makes each coordinate an
+        # int64 counter (the N-D extent family is int64).
         # One binding per axis; without them every coordinate use in the body
         # would fire a spurious E2051.
         #
-        # Landed 2026-08-03 (gh #45 Phase 6). This construct was NOT in #45's
-        # eight-type list — it was found by reflecting over every body-bearing
-        # Stmt against this dispatch, after the note below claimed the hole was
-        # closed. Trust that audit, not the list.
+        # This construct was found by reflecting over every body-bearing Stmt
+        # against this dispatch, not from a list. Trust that audit, not a list.
         type_expr(stmt.iterable, scope, tables, expr_types)
         body_scope = scope
         for _c in getattr(stmt, "coords", None) or []:
-            body_scope = body_scope.with_local(
-                _c, _T_INT64
-            )  # N-D coordinate: int64 (Phase 4, 2026-09-08)
+            body_scope = body_scope.with_local(_c, _T_INT64)  # N-D coordinate: int64
         _walk_block(stmt.body, body_scope, tables, expr_types)
         return scope
 
@@ -1229,13 +1404,12 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         type_expr(stmt.to_expr, scope, tables, expr_types)
         if getattr(stmt, "step", None) is not None:
             type_expr(stmt.step, scope, tables, expr_types)
-        # Loop var is int64 (2026-08-24; was int32 since Bug #7).
+        # Loop var is int64.
         #
-        # `FOR i = 0 UNTIL .length` is THE idiom, and `.length` became int64 when a
-        # value array's element count widened (item 4, `fad7c135`). An int32 counter
-        # against an int64 bound is a width mismatch at every one of those sites —
-        # the compiler waved them through and clang flagged them, which is how the
-        # kernel came to "light up like a christmas tree" in the LSP.
+        # `FOR i = 0 UNTIL .length` is THE idiom, and `.length` is int64: a value
+        # array's element count is int64. An int32 counter against an int64 bound
+        # would be a width mismatch at every one of those sites, waved through by
+        # the compiler and flagged by clang.
         #
         # int64 BY DEFAULT is the right direction of travel: the counter follows the
         # thing it counts. A narrower counter is still expressible by declaring the
@@ -1252,10 +1426,9 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         # Element type — try to derive from iterable's type.
         elem_type = _element_type_of(stmt.iterable, scope, tables, expr_types)
         body_scope = scope.with_local(stmt.var, elem_type or UNKNOWN_TYPE)
-        # #67: `LOOP e IN c WITH INDEX i` rides this node. The index is a
-        # zero-based int32 (locked rule 3 — int32 to match _ValueArray's length
-        # type) scoped strictly to the body (rule 5), so it goes in body_scope
-        # and never leaks to `scope`.
+        # `LOOP e IN c WITH INDEX i` rides this node. The index is zero-based
+        # and scoped strictly to the body, so it goes in body_scope and never
+        # leaks to `scope`.
         # Bind through a LOCAL, not `stmt.index_var` directly: mypy does not
         # narrow `str | None` across a `getattr` guard, and the typecheck ratchet
         # may only ever decrease.
@@ -1263,7 +1436,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         if _idx is not None:
             body_scope = body_scope.with_local(
                 _idx, _T_INT64
-            )  # WITH INDEX: int64, like the FOR counter (Phase 4)
+            )  # WITH INDEX: int64, like the FOR counter
         _walk_block(stmt.body, body_scope, tables, expr_types)
         return scope
 
@@ -1279,13 +1452,9 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         # `body` and has never had a `count`, so `getattr(stmt, "count", None)`
         # was always None: the guard never fired and the ITERATOR EXPRESSION
         # was never typed. A dead branch that reads as live — the
-        # wrong-attribute-name family of gh #45, which the cheat sheet records
-        # as having cost three separate bugs (`dims` vs `fixed_dims`,
-        # `is_array` vs `fixed_dims`, `init` vs `value`).
-        #
-        # mypy is what surfaced it: `"LoopIterStmt" has no attribute "count"`
-        # was one of the 29 banked `analyze` errors, and it was the only one of
-        # the 29 that was a defect rather than a typing gap. (2026-09-03.)
+        # wrong-attribute-name family (`dims` vs `fixed_dims`, `is_array` vs
+        # `fixed_dims`, `init` vs `value`). mypy catches it:
+        # `"LoopIterStmt" has no attribute "count"`.
         _iter = getattr(stmt, "iter_expr", None)
         if _iter is not None:
             type_expr(_iter, scope, tables, expr_types)
@@ -1321,7 +1490,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
     if isinstance(stmt, ValueMatchStmt):
         # MATCH over the OTHER two closed sets — a dev `ENUM`'s cases and a
         # `STATUS`'s kinds (I.H.v(a)). Since the value role was removed
-        # (2026-08-02) this node carries nothing else: no condition form, no
+        # this node carries nothing else: no condition form, no
         # literal/list/range patterns, no guards, no DEFAULT.
         #
         # THE ONE SUBTLETY, and it is why this could not be a bare walk. A
@@ -1371,7 +1540,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         return scope
 
     if isinstance(stmt, SynchronizedStmt):
-        # SYNCHRONIZED <mutex_expr> { body } — Bug #38. Type the mutex
+        # SYNCHRONIZED <mutex_expr> { body }. Type the mutex
         # receiver expression + recurse into the body so inner expressions
         # (and their receivers) land in expr_types for downstream phases.
         if getattr(stmt, "mutex_expr", None) is not None:
@@ -1386,18 +1555,16 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         # scope IS the enclosing scope, and locals are block-scoped, so the
         # entry scope is returned unchanged.
         #
-        # BlockStmt closed the kernel's nid=11 blocker (a `WHILE iter->next()`
-        # whose `iter` was declared in an unwalked BlockStmt).
+        # A BlockStmt can declare what a later statement reads (a
+        # `WHILE iter->next()` whose `iter` is declared in the block).
         #
-        # UnsafeStmt/ConcurrentStmt joined it 2026-08-03 (gh #45 Phase 1). This
-        # is not a diagnostics nicety: an unwalked body has no resolved types in
-        # `expr_types`, so the emitter cannot pick the CHECKED arithmetic form
-        # and silently emits a raw `+` — the overflow-PANIC contract of
-        # I.F.ii(a.iii) quietly off inside those bodies. Networking's UNSAFE
-        # block also regains the A2 bounds-check hoist. Both measured at ZERO
-        # new errors and ZERO spurious E2051 across kernel + 9 modules before
-        # landing; the scope-binding hazard in the note below never applied to
-        # them, because neither binds anything.
+        # For UNSAFE and CONCURRENT this is not a diagnostics nicety: an unwalked
+        # body has no resolved types in `expr_types`, so the emitter cannot pick
+        # the CHECKED arithmetic form and silently emits a raw `+` — the
+        # overflow-PANIC contract of I.F.ii(a.iii) quietly off inside those
+        # bodies, and the bounds-check hoist lost in an UNSAFE block. The
+        # scope-binding hazard in the note below does not apply to them, because
+        # neither binds anything.
         _walk_block(stmt.body, scope, tables, expr_types)
         return scope
 
@@ -1428,30 +1595,26 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
         # the body runs in the enclosing scope exactly like the BODY-ONLY family
         # above; the only extra work is typing the `count` expression itself.
         #
-        # Landed 2026-08-03 (gh #45 Phase 4). This walk is the one that carries
-        # real fallout: it surfaces FIVE latent E2007 narrowings in
-        # FloatFormat.ev (`uintN mod = x - 10 * xDiv10`, both operands uint64,
-        # value provably 0-9 — fixed with NumericUtilities.truncateToUint32).
-        # Those are genuine bugs the compiler had never been able to see, not
-        # noise from the walk: zero spurious E2051 was measured for this type.
+        # This walk carries real weight: it is what sees an E2007 narrowing in a
+        # REPEAT body (`uintN mod = x - 10 * xDiv10`, both operands uint64, is
+        # one; NumericUtilities.truncateToUint32 is the remedy).
         if getattr(stmt, "count", None) is not None:
             type_expr(stmt.count, scope, tables, expr_types)
         _walk_block(stmt.body, scope, tables, expr_types)
         return scope
 
     # STILL NOT type-walked here — ONE type, and it is an EXCLUSION rather than
-    # a deferral. The blanket eight-type note this replaces was measured away
-    # one construct at a time (gh #45 Phases 1-6).
+    # a deferral.
     #
-    # DO NOT re-derive that claim from any list — including this comment.
-    # NdForEachStmt was missing from #45's original eight and hid behind an
-    # earlier version of this note that asserted closure. The only reliable
+    # DO NOT re-derive that claim from any list — including this comment. A
+    # list that asserts closure hides the type it misses. The only reliable
     # check is to reflect over every body-bearing Stmt dataclass and confirm
     # each is named in this dispatch; tests/test_stmt_walk_typing.py does
     # exactly that, and will fail if a new statement type is added without a
     # branch here.
     #
-    #   WhenImplementsStmt — EXCLUDED BY DESIGN, not deferred. It lowers to
+    #   WhenImplementsStmt — walked above in its runtime, category and generic
+    #     forms; any other shape is EXCLUDED BY DESIGN, not deferred. It lowers to
     #     `if constexpr`, so exactly one arm survives per concrete T and the
     #     other is deliberately never checked against it. Walking both fires 4
     #     real errors on discarded arms (E3023 in Array.ev, 3x E6065 in Data) —
@@ -1462,7 +1625,7 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
     return scope
 
 
-# ── §D: LAMBDA-parameter signature inference (Bug #59 / I.F.v) ──────────────
+# ── §D: LAMBDA-parameter signature inference (I.F.v) ─────────────────────────
 # A lambda literal passed to a `LAMBDA` parameter has its BODY typed here — which
 # needs its parameters' types. Those are inferred from how the RECEIVING method
 # invokes the parameter: the invocation's arg types are the lambda's param types;
@@ -1471,7 +1634,15 @@ def _walk_stmt(stmt, scope: Scope, tables: SymbolTables, expr_types: dict[int, T
 
 
 def _lambda_param_names(method):
-    """Names of `method`'s LAMBDA-typed parameters."""
+    """Does:    collects the names of a method's LAMBDA-typed parameters.
+    When:    _compute_type's MethodCallExpr arm, to spot an invocation of a LAMBDA
+             parameter inside the method that receives it.
+    Expects: method: a method declaration (anything with `params`).
+    Returns: the set of names; empty when there are none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return {
         p.name
         for p in (getattr(method, "params", []) or [])
@@ -1480,11 +1651,22 @@ def _lambda_param_names(method):
 
 
 def _typer_resolved(type_ref, tables):
-    """A TypeRef the typer holds, resolved in the run's universe for the conversion
-    algebra. The typer runs before the scope-aware resolution of `resolve_names`,
-    so it resolves as build_ir does: a name the universe does not declare is read
-    as a type parameter of that name — what the algebra's name compare read
-    before (`slot_fits` treats an unbound parameter as undecidable)."""
+    """Does:    resolves a TypeRef the typer holds in the run's type universe, for the
+             conversion algebra.
+    When:    _type_lambda_arg, before the E7032 result-fit check.
+    Expects: type_ref: a TypeRef. tables: the symbol tables; their `type_universe` when
+             set, else a universe built from them on the spot.
+    Returns: the resolved type; a name the universe does not declare reads as a type
+             parameter of that name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; a resolver error propagates.
+
+    The typer runs before the scope-aware resolution of `resolve_names`, so it resolves
+    as build_ir does: reading an undeclared name as a type parameter is what the
+    algebra's name compare read before (`slot_fits` treats an unbound parameter as
+    undecidable).
+    """
     from compiler.common.type_resolution import resolve_typeref
 
     universe = getattr(tables, "type_universe", None)
@@ -1497,17 +1679,37 @@ def _typer_resolved(type_ref, tables):
 
 
 def _lookup_method_decl(recv_t, method_name, tables):
-    """The MethodDecl named `method_name` on `recv_t`'s class/interface, or None.
-    Falls back to the dep-inclusive `tables.classes` map so KERNEL/dep generics
-    (`Array.map`, …) resolve, not just local classes (cf. Bug #247)."""
+    """Does:    finds the method named `method_name` on a receiver type's class or
+             interface.
+    When:    _compute_type's MethodCallExpr arm, to find a LAMBDA parameter's
+             receiving method.
+    Expects: recv_t: the receiver's TypeRef. method_name: the method. tables: the
+             symbol tables.
+    Returns: the first MethodDecl with that name, through the dep-inclusive
+             `tables.classes` map too, so kernel and dependency generics (`Array.map`)
+             resolve, not only local classes; None when not found.
+    Mutates: nothing.
+    Fails:   returns None for UNKNOWN_TYPE or a nameless receiver.
+    Errors:  never.
+    """
     if recv_t is UNKNOWN_TYPE or not getattr(recv_t, "name", None):
         return None
     return method_decl_named(recv_t.name, method_name, tables)
 
 
 def method_decl_named(type_name, method_name, tables):
-    """`_lookup_method_decl` by the receiver's type NAME — for a check that holds
-    the receiver's resolved type rather than the typer's TypeRef."""
+    """Does:    finds the method named `method_name` on the class or interface named
+             `type_name`; _lookup_method_decl by the receiver's type NAME.
+    When:    _lookup_method_decl; call_type_arg_diagnostics, which holds the receiver's
+             resolved type rather than the typer's TypeRef.
+    Expects: type_name: a class or interface name. method_name: the method. tables: the
+             symbol tables.
+    Returns: the first MethodDecl with that name, looking up a class, then an interface,
+             then the dep-inclusive `tables.classes` map; None when not found.
+    Mutates: nothing.
+    Fails:   returns None for an unknown type or method.
+    Errors:  never.
+    """
     decl = (
         tables.lookup_class(type_name)
         or tables.lookup_interface(type_name)
@@ -1522,12 +1724,20 @@ def method_decl_named(type_name, method_name, tables):
 
 
 def _method_candidates(recv_t, method_name, tables):
-    """EVERY same-name method on `recv_t`, not just the first.
+    """Does:    lists EVERY same-name method on a receiver type, not just the first.
+    When:    _compute_type's MethodCallExpr arm, to give _arg_slot_ctx the overloads.
+    Expects: recv_t: the receiver's TypeRef. method_name: the method. tables: the
+             symbol tables.
+    Returns: the methods with that name, in declaration order; [] for UNKNOWN_TYPE, a
+             nameless receiver or an unknown type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `_lookup_method_decl` returns the first match, which is right for the LAMBDA
-    lookup it was written for and wrong for deciding a literal's slot: for
-    `HexCodec.toHex` it hands back the `ByteBuffer` overload, so a `binary`
-    argument would be typed against a class.
+    `_lookup_method_decl` returns the first match, which is right for the LAMBDA lookup
+    it was written for and wrong for deciding a literal's slot: for `HexCodec.toHex` it
+    hands back the `ByteBuffer` overload, so a `binary` argument would be typed against
+    a class.
     """
     if recv_t is UNKNOWN_TYPE or not getattr(recv_t, "name", None):
         return []
@@ -1544,24 +1754,26 @@ def _method_candidates(recv_t, method_name, tables):
 
 
 def _arg_slot_ctx(cands, i, n_args, arg):
-    """The declared type of argument slot `i`, when it is UNAMBIGUOUS.
+    """Does:    picks the declared type of argument slot `i` as a literal's typing
+             context, when that slot is UNAMBIGUOUS across the overloads.
+    When:    _compute_type's MethodCallExpr arm, for each non-lambda argument.
+    Expects: cands: the same-name methods. i: the slot index. n_args: the call's argument
+             count. arg: the argument expression.
+    Returns: the slot's TypeRef when every arity-matching candidate declares the same
+             type there, or, for an integer literal, when exactly ONE candidate declares
+             a primitive whose range holds its value; None otherwise.
+    Mutates: nothing.
+    Fails:   returns None when no candidate matches the arity or none types the slot.
+    Errors:  never.
 
-    A literal has no inherent width — `0xAB` is a VALUE — so the slot decides,
-    and Constitution I.D(c.i) says as much: a `binary` literal "is written in
-    hexadecimal or binary … never in decimal", adopting its type "as any literal
-    adopts its slot". A declaration slot already does this (`binary b = 0xAB`);
-    an argument slot did not, which is gh #268.
-
-    Two ways a slot is unambiguous, and only these:
-      • every arity-matching candidate declares the SAME type there; or
-      • exactly ONE candidate declares a primitive there whose range holds the
-        literal's value — the others cannot accept it at all.
-
-    The second is what resolves `HexCodec.toHex(0xAB)` against `(ByteBuffer)` and
-    `(binary)`: a class is not a slot an integer literal can adopt, so `binary`
-    is the only reading. Where two candidates could BOTH accept the value, no
-    context is supplied and the literal keeps its context-free type — guessing
-    between them is what #268 is about.
+    A literal has no inherent width (`0xAB` is a VALUE), so the slot decides, and
+    Constitution I.D(c.i) says as much: a `binary` literal "is written in hexadecimal or
+    binary ... never in decimal", adopting its type "as any literal adopts its slot". A
+    declaration slot already does this (`binary b = 0xAB`); an argument slot must too.
+    The second rule is what resolves `HexCodec.toHex(0xAB)` against
+    `(ByteBuffer)` and `(binary)`: a class is not a slot an integer literal can adopt.
+    Where two candidates could BOTH accept the value, no context is supplied and the
+    literal keeps its context-free type rather than a guess between them.
     """
     fit = [m for m in cands if len(getattr(m, "params", []) or []) == n_args]
     if not fit:
@@ -1589,7 +1801,15 @@ def _arg_slot_ctx(cands, i, n_args, arg):
 
 
 def _iter_for_stmts(obj):
-    """Every counted `FOR` statement under `obj`, at any depth."""
+    """Does:    yields every counted `FOR` statement under a node, at any depth.
+    When:    _infer_lambda_sig, to bind FOR counters in its flat scope; itself,
+             recursively.
+    Expects: obj: an AST node, a list or tuple of them, or any field value.
+    Returns: a generator of ForStmt nodes, outer before inner.
+    Mutates: nothing.
+    Fails:   yields nothing for a scalar, None or a non-dataclass object.
+    Errors:  never.
+    """
     if isinstance(obj, ForStmt):
         yield obj
     if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
@@ -1604,18 +1824,31 @@ def _iter_for_stmts(obj):
 
 
 def _infer_lambda_sig(target_method, param_name, tables, enclosing_class=None, expr_types=None):
-    """Infer (list[param TypeRef], return TypeRef) for the LAMBDA param
-    `param_name` of `target_method` from its in-body invocations. None when the
-    param is never invoked (under-determined → diagnostic). The return type may be
-    UNKNOWN_TYPE if no recognised flow context is found.
+    """Does:    infers the (param types, return type) of a method's LAMBDA parameter,
+             reading the first place its body invokes it.
+    When:    _export_lambda_signatures (with expr_types); _type_lambda_arg (without);
+             tests/test_lambda_sig_inference_scope.py.
+    Expects: target_method: the method receiving the lambda. param_name: the LAMBDA
+             parameter. tables: the symbol tables. enclosing_class: the class whose
+             fields the body reads, or None. expr_types: the side table the body walk
+             filled, or None.
+    Returns: (list of param TypeRefs, return TypeRef); the return is UNKNOWN_TYPE when no
+             recognised flow context is found.
+    Mutates: nothing lasting: names the speculative re-type records unresolved are
+             withdrawn from tables.unresolved_varrefs before it returns.
+    Fails:   returns None when the parameter is never invoked (under-determined).
+    Errors:  never.
 
-    `expr_types`, passed by the definition-side export pass, is the side-table the
-    body-walk already populated with each expression's type IN ITS REAL LEXICAL
-    SCOPE (FOR-loop coordinate vars, block bindings, WHEN narrowing, …). An
-    invocation arg's type is read from it, so `f(.data[i,j])` inside a
-    `FOR (i,j) IN .data` resolves to the element type. It falls back to a flat
-    re-type (params + local vardecls + `enclosing_class` fields) only when the
-    walk recorded nothing for that arg."""
+    An invocation argument's type is read first from `expr_types`, which holds each
+    expression's type IN ITS REAL LEXICAL SCOPE (FOR-loop coordinates, block bindings,
+    WHEN narrowing), so `f(.data[i,j])` inside `FOR (i,j) IN .data` resolves to the
+    element type. Only when the walk recorded nothing does it re-type the argument in a
+    flat scope of params, local declarations, FOR counters (int64, as the walk types
+    them) and the class's fields. That re-type is SPECULATIVE and cannot see every
+    binding, so whatever it records unresolved is withdrawn, or correct code gets E2051.
+    Without the FOR counters, a lambda passed to an instance's `map` would go untyped
+    (`Array[Array[String]].map(LAMBDA x: DUPLICATE x)`).
+    """
     from compiler.analyze.support import _iter_method_calls, _iter_vardecls
 
     body = getattr(target_method, "body", []) or []
@@ -1653,11 +1886,26 @@ def _infer_lambda_sig(target_method, param_name, tables, enclosing_class=None, e
     def _arg_type(a):
         # Prefer the type the real body-walk recorded (correct loop/block scope) —
         # e.g. a lambda invoked with a plain param `f(x)`.
+        """Does:    types one invocation argument for the lambda signature.
+        When:    _infer_lambda_sig, for each argument of the first invocation.
+        Expects: a: the argument expression.
+        Returns: the type the body walk recorded for it when there is one; for an N-D
+                 subscript `f(.data[i, j])`, the array's element type, typing only the
+                 receiver; else the type a flat re-type in the inference scope gives.
+        Mutates: the inference's private side table and, for the flat re-type, the tables'
+                 side records (withdrawn by the caller for unresolved names).
+        Fails:   gives UNKNOWN_TYPE when the flat re-type cannot resolve the argument.
+        Errors:  never.
+
+        The N-D element type is INDEPENDENT of the indices, so the loop-variable indices are
+        never typed in the flat scope; typing them would spuriously record them unresolved
+        (E2051). The analyzer otherwise leaves MultiIndex untyped.
+        """
         if expr_types is not None:
             t = type_by_nid(expr_types, a)
             if t is not None:
                 return t
-        # A #31 ND multi-subscript arg `f(.data[i, j])`: the element type is the
+        # An ND multi-subscript arg `f(.data[i, j])`: the element type is the
         # array's element and is INDEPENDENT of the indices, so type only the
         # receiver (a field/param already in `tm_scope`) and never the loop-var
         # indices — typing those in this flat scope would spuriously record them
@@ -1671,7 +1919,7 @@ def _infer_lambda_sig(target_method, param_name, tables, enclosing_class=None, e
     # INFERENCE IS SPECULATIVE: the flat scope above has no FOR-loop variable or
     # block binding, so re-typing `func(.data[i])` in it cannot resolve `i`. The
     # real body walk is what reports a genuinely undefined name; anything this
-    # re-type records is withdrawn, or correct code gets E2051 (#76 Phase 5).
+    # re-type records is withdrawn, or correct code gets E2051.
     unresolved = tables.unresolved_varrefs if tables is not None else None
     recorded = len(unresolved) if unresolved is not None else 0
     ptypes = [_arg_type(a) for a in (getattr(first, "args", []) or [])]
@@ -1682,10 +1930,22 @@ def _infer_lambda_sig(target_method, param_name, tables, enclosing_class=None, e
 
 
 def _infer_invoke_return_context(method, invoke, scope, tables, et):
-    """The type the result of `invoke` flows into, by its syntactic context in
-    `method`'s body: RETURN slot → method return type; `T x = invoke` /
-    `x := invoke` → x's type; `IF invoke` → boolean; `coll->append(invoke)` →
-    coll's element type. UNKNOWN_TYPE if none match."""
+    """Does:    finds the type an invocation's result flows into, by its syntactic
+             context in the method's body.
+    When:    _infer_lambda_sig, for the lambda's return type; _compute_type's
+             MethodCallExpr arm, typing a call of a LAMBDA parameter in its own method.
+    Expects: method: the method whose body holds the call. invoke: the call node.
+             scope: the Scope to type receivers in. tables: the symbol tables. et: the
+             side table to type into.
+    Returns: the element type of `coll` for `coll->append(invoke)` or `appendCopy`; the
+             method's return type for `RETURN invoke`; the declared type for
+             `T x = invoke`; the target's scope type for `x := invoke` or `x = invoke`;
+             boolean for `IF invoke`; UNKNOWN_TYPE when none matches.
+    Mutates: et, through typing the append receiver.
+    Fails:   gives UNKNOWN_TYPE for a context it does not recognise; it searches IF
+             branches and any statement's `body`, not ELSE IF conditions or RECOVER arms.
+    Errors:  never.
+    """
     from compiler.analyze.support import _iter_method_calls
 
     body = getattr(method, "body", []) or []
@@ -1699,6 +1959,15 @@ def _infer_invoke_return_context(method, invoke, scope, tables, et):
     result = [UNKNOWN_TYPE]
 
     def visit(stmts):
+        """Does:    searches a statement list for the context the invocation flows into,
+                 descending into IF branches and any statement's `body`.
+        When:    _infer_invoke_return_context, on the method body; itself, recursively.
+        Expects: stmts: a statement list, or None.
+        Returns: True once a context is found; False otherwise.
+        Mutates: result[0] in the enclosing function: the found context's type.
+        Fails:   returns False when nothing matches.
+        Errors:  never.
+        """
         for s in stmts or []:
             nm = type(s).__name__
             if nm == "ReturnStmt" and getattr(s, "expr", None) is invoke:
@@ -1732,8 +2001,16 @@ def _infer_invoke_return_context(method, invoke, scope, tables, et):
 
 
 def _lambda_kind(nm):
-    """Coarse type-KIND for the conservative lambda return check (mirrors E2021):
-    'string' / 'primitive' / 'class', or None when unresolved (never fire)."""
+    """Does:    sorts a type name into a coarse KIND for the conservative lambda return
+             check, mirroring E2021.
+    When:    _type_lambda_arg, for the E7028 cross-kind check.
+    Expects: nm: a type name, or None.
+    Returns: "string" for String, "primitive" for an active primitive, "class" for any
+             other name; None for None, "" or "?" (unresolved: never fire).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not nm or nm in ("?",):
         return None
     if nm == "String":
@@ -1744,9 +2021,18 @@ def _lambda_kind(nm):
 
 
 def _declaring_class(recv_t, method, tables):
-    """The class declaring `method`, reached from the receiver type up its EXTENDS
-    chain — `OrderedArray[int32]` inherits `map` from `Array[int32]`. None when the
-    receiver is unknown or no class in the chain declares it."""
+    """Does:    finds the class that declares a method, walking up the EXTENDS chain from
+             the receiver's type (`OrderedArray[int32]` inherits `map` from
+             `Array[int32]`).
+    When:    _type_lambda_arg, to give the lambda inference the declaring class's fields.
+    Expects: recv_t: the receiver's TypeRef, or None. method: the MethodDecl object.
+             tables: the symbol tables, or None.
+    Returns: the ClassDecl whose methods include that very object; None when none does.
+    Mutates: nothing.
+    Fails:   returns None for an unknown receiver, tables without `lookup_class`, or a
+             cycle in the chain.
+    Errors:  never.
+    """
     if recv_t is None or tables is None or not hasattr(tables, "lookup_class"):
         return None
     decl = tables.lookup_class(getattr(recv_t, "name", "") or "")
@@ -1760,10 +2046,39 @@ def _declaring_class(recv_t, method, tables):
 
 
 def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_types, recv_t=None):
-    """Type a lambda literal passed to a LAMBDA param: infer its signature, bind
-    its params into the body's scope, type the body, and record §D signature
-    findings (E7027 arity / E7028 return / E7030 uninferable) for the drain pass.
-    Returns the inferred (ptypes, rtype) sig, or None."""
+    """Does:    types a lambda literal passed to a LAMBDA parameter: infers its signature,
+             binds its params into the body's scope, types the body, and records the
+             section D signature findings for the drain pass.
+    When:    _compute_type's MethodCallExpr arm, for a LambdaExpr argument in a slot
+             declared LAMBDA.
+    Expects: lam: the LambdaExpr. target_method: the receiving MethodDecl, or None.
+             param_name: its LAMBDA parameter. outer_scope: the call site's Scope.
+             tables: the symbol tables. expr_types: the side table being filled.
+             recv_t: the receiver's TypeRef, or None.
+    Returns: the inferred (param types, return type) signature, or None.
+    Mutates: expr_types; tables.lambda_findings; tables.lambda_results_accepted (the
+             positive branch); a cached type hierarchy on
+             `tables._lambda_hier` when the tables can carry it.
+    Fails:   binds no params when no signature is found; an unmatched param binds to
+             UNKNOWN_TYPE.
+    Errors:  never; it records E7027 (arity), E7028 (cross-kind return), E7030
+             (parameter never invoked) and E7032 (result fits neither the owed type
+             nor boolean) for expr_diagnostics to report.
+
+    The signature comes, in order, from the receiving method's body (with the
+    DECLARING class's fields in scope, so an instance's `map` can read `.data`); from
+    the signature a dependency exported on its parameter in `.headers` (I.F.v); and,
+    for a generic receiver whose body is absent, from the receiver's element
+    type argument, which binds every lambda param. Arity is checked against a body or
+    an exported signature, not the element fallback. E7028 is skipped under a
+    cross-module signature, whose return type is approximate; E7032 is not, since a
+    type argument read off the receiver at THIS call site is exact. E7032 accepts a
+    result that fits either the owed type or boolean, because `map` and `filter` both
+    return `Array[T]` while one owes T and the other a boolean, and only the callee's
+    body tells them apart; the one thing that lets through is a predicate returning
+    the element type, a false negative, the safe direction for a check that blocks a
+    build.
+    """
     # The class that DECLARES the receiving method gives the body's fields: an
     # instance's `map` invokes `func(.data[i])`, and without `.data` in scope the
     # argument re-typed to `?` and the lambda's `x` stayed untyped (E9039 at
@@ -1779,7 +2094,7 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
         if target_method is not None
         else None
     )
-    # Cross-module fallback (Bug #59 / I.F.v): the receiving method's body is not
+    # Cross-module fallback (I.F.v): the receiving method's body is not
     # in the consumer's tables — deps export signatures, not bodies — so the
     # signature can't be scanned. V1 convention for a GENERIC receiver: bind the
     # lambda's params to the receiver's element TYPE-ARGUMENT. The higher-order
@@ -1856,7 +2171,7 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
     # header-derived return type is approximate; a type argument read off the
     # receiver at THIS call site is exact, and `Array` being a dependency does
     # not make it less so.
-    # Phase 9 of 11, step 4: every result this check judged was ADMITTED (strictly),
+    # The positive branch: every result this check judged was ADMITTED (strictly),
     # so the lambda's result is proven accepted. Anything skipped proves nothing.
     _results_admitted = False
     if sig is not None:
@@ -1912,7 +2227,7 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
                 # which is a false negative, and false negatives are the safe
                 # direction for a check that blocks a build.
                 #
-                # The algebra reads RESOLVED types (Phase 8 of 11, steps 11–16);
+                # The algebra reads RESOLVED types;
                 # the typer resolves its two operands in the run's universe.
                 _got, _owed = _typer_resolved(_bt, tables), _typer_resolved(_rt2, tables)
                 from compiler.analyze.support import SlotVerdict, slot_verdict
@@ -1951,14 +2266,23 @@ def _type_lambda_arg(lam, target_method, param_name, outer_scope, tables, expr_t
     return sig
 
 
-# ── Expression typing (the heart of Phase 1) ──────────────────────────────
+# ── Expression typing (the heart of this pass) ─────────────────────────────
 
 
 def _param_scope_type(p):
-    """A parameter's type as its own body reads it. A variadic `T... args` is an
-    ARRAY of T inside the body (`args.length`, `args[i]`), whatever the caller
-    passed as separate arguments; its declared `type` is the element type, which
-    is what each caller's argument is checked against."""
+    """Does:    gives a parameter's type as its own body reads it: a variadic `T... args`
+             is an ARRAY of T inside the body (`args.length`, `args[i]`).
+    When:    type_program, building each INIT's and method's parameter scope.
+    Expects: p: a parameter declaration.
+    Returns: a copy of the type with is_array set, for a variadic parameter whose type
+             is not already an array; the declared type otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A variadic parameter's declared `type` is the element type, which is what each
+    caller's argument is checked against.
+    """
     if getattr(p, "variadic", False) and p.type is not None and not p.type.is_array:
         return dataclasses.replace(p.type, is_array=True)
     return p.type
@@ -1971,28 +2295,39 @@ def type_expr(
     expr_types: dict[int, TypeRef],
     ctx: TypeRef | None = None,
 ) -> TypeRef:
-    """Compute and cache the type of `expr`. Memoises on the node's nid.
-    Returns UNKNOWN_TYPE for unresolvable cases.
+    """Does:    computes and caches the type of one expression; a node types ONCE,
+             memoised on its nid.
+    When:    the typing walk only: type_program, _walk_stmt, and the typing core's own
+             recursion (_compute_type, _compute_literal, _type_lambda_arg, ...); it has
+             no caller outside this module.
+    Expects: expr: an expression node. scope: the Scope at that point. tables: the
+             symbol tables. expr_types: the side table. ctx: the EXPECTED TYPE (the
+             declared type of the slot this expression is computed FOR), or None.
+    Returns: the cached type when the node already has one; else the computed type,
+             UNKNOWN_TYPE when it cannot be resolved.
+    Mutates: expr_types[expr.nid], and the side records _compute_type writes on
+             `tables`.
+    Fails:   gives UNKNOWN_TYPE for an unresolvable expression; caches nothing for a
+             node without a nid.
+    Errors:  never; unresolved names are recorded, not reported.
 
-    `ctx` is the EXPECTED TYPE — the declared type of the slot this expression
-    is computed FOR (a declaration, an assignment, a RETURN). It flows only
-    through arithmetic, and it decides the width the arithmetic is performed AT
-    (2026-08-25, Brian). Without it the width came from the operands alone, which
-    was wrong in both directions: `int8 a = 100  int8 c = a + a` computed in
-    C++-promoted `int` and truncated the 200 back to -56 with NO panic, while
-    `int8 a = 2  int16 c = a ^ 10` computed in int8 and PANICked even though the
-    int16 receiver had room for 1024.
+    `ctx` comes from a declaration, an assignment, a RETURN or an argument slot. It
+    flows only through arithmetic, and it decides the width the arithmetic is performed
+    AT. Without it the width would come from the operands alone, which is wrong in both
+    directions: `int8 a = 100  int8 c = a + a` would compute in C++-promoted `int` and
+    truncate the 200 back to -56 with NO panic, while `int8 a = 2  int16 c = a ^ 10` would
+    compute in int8 and PANIC even though the int16 receiver has room for 1024.
 
-    MEMOISATION: a node types ONCE. That is safe here only because `type_expr` is
-    private to this module and `_walk_stmt` is the single place a slot's RHS is
-    typed — so the context-bearing call is always the first one. Do not call
-    `type_expr` on a sub-expression before its statement walks it."""
+    MEMOISATION is safe only because `type_expr` is private to this module and
+    `_walk_stmt` is the single place a slot's RHS is typed, so the context-bearing call
+    is always the first one. Do not call `type_expr` on a sub-expression before its
+    statement walks it. The side table is keyed by node.nid.
+    """
     cached = type_by_nid(expr_types, expr)
     if cached is not None:
         return cached
     t = _compute_type(expr, scope, tables, expr_types, ctx)
-    # IR transition step 16 (▣ nid live): the side-table is keyed by node.nid.
-    # The old id()-keyed write is gone; reads go through type_by_nid().
+    # The side-table is keyed by node.nid; reads go through type_by_nid().
     _nid = getattr(expr, "nid", None)
     if _nid is not None:
         expr_types[_nid] = t
@@ -2020,19 +2355,29 @@ def _compute_literal(
     expr_types: dict[int, TypeRef],
     ctx: TypeRef | None = None,
 ) -> TypeRef | None:
-    """The literal arms of `_compute_type`: the type of a literal node, or None
-    when `expr` is not a literal at all (the router then continues its chain).
+    """Does:    types a literal node: the literal arms of `_compute_type`.
+    When:    _compute_type, first in its routing chain.
+    Expects: expr: any expression node. scope: the current Scope. tables: the symbol
+             tables. expr_types: the side table. ctx: the slot's type, or None.
+    Returns: None when `expr` is not a literal (the router continues its chain). An
+             integer, float or char literal takes its SLOT when the value fits it, else
+             the context-free default (`literal_types` via `_literal_ctx_type`; a float
+             literal takes any float slot). boolean, String and STATUS are fixed; NONE and EMPTY are
+             UNKNOWN_TYPE (consumers propagate the slot); a complex literal is
+             `complex`; an array literal is an array of the slot's element type when
+             the slot is a 1-D array, else of its first element's type.
+    Mutates: expr_types, for the sub-expressions it types: a STATUS literal's message
+             and code, a complex literal's parts, every array element.
+    Fails:   never.
+    Errors:  never.
 
-    An integer, float or char literal takes its SLOT when the value fits it,
-    else the context-free default — the rule is `literal_types`, reached
-    through the `_literal_ctx_type` adapter (a float literal takes any float
-    slot; Phase 4 of the literal-typing design, 2026-09-08). The others are
-    fixed: a boolean is boolean, a string is String, a STATUS literal is
-    STATUS. NONE
-    and EMPTY depend on their slot and stay UNKNOWN here; consumers that need
-    the concrete type propagate it from context. An array literal takes its
-    first element's type as the element type — full meet / unification is
-    Part F."""
+    Each array element is typed AGAINST THE SLOT'S ELEMENT TYPE: `binary[] bytes =
+    [1, 2, 255]` hands every element a `binary` context, so a literal adopts the octet
+    as it would in `binary b = 1`. An element that fails to adopt it
+    (`binary[] bytes = [0x1FF]`) keeps its own stamp, so a per-element validator such
+    as E2022's uniformity check sees the disagreement. A complex literal's parts take
+    their context-free default.
+    """
     if not isinstance(expr, _LITERAL_NODE_TYPES):
         return None
     if isinstance(expr, (*INTEGER_LITERALS, FloatLit, CharLit)):
@@ -2044,7 +2389,7 @@ def _compute_literal(
     if isinstance(expr, StatusLit):
         # EvIR completeness: type-walk the message + optional code so every
         # sub-expression carries a resolved type (build_ir's total guard needs
-        # them). The first-gen emitter never reads these entries, so emit stays
+        # them). The C++ emitter never reads these entries, so emit stays
         # byte-identical; they exist for the EvIR boundary.
         if expr.msg is not None:
             type_expr(expr.msg, scope, tables, expr_types)
@@ -2056,9 +2401,8 @@ def _compute_literal(
     if isinstance(expr, ComplexLit):
         # `real + coeff im`: each part is its own numeric literal and takes its
         # context-free default (build_ir lowers both into `number`, which is
-        # not a slot a literal adopts). Until 2026-09-10 (Phase 6) neither
-        # part was typed at all — `RETURN (r + 0im)` left its `0` as a
-        # literal.default_type fallback on the census.
+        # not a slot a literal adopts). Untyped, `RETURN (r + 0im)` would leave
+        # its `0` as a literal.default_type fallback.
         if expr.real is not None:
             type_expr(expr.real, scope, tables, expr_types)
         type_expr(expr.imag, scope, tables, expr_types)
@@ -2068,9 +2412,9 @@ def _compute_literal(
     # Each element is typed AGAINST THE SLOT'S ELEMENT TYPE, when there is one:
     # `binary[] bytes = [1, 2, 255]` hands every element a `binary` context, so
     # a literal adopts the octet exactly as it would in `binary b = 1`, and is
-    # stamped that way for build_ir. Without it the elements defaulted (int64),
-    # the analyzer never saw a decimal in an octet slot, and the emitted
-    # `EvArray<binary> = {1, 2, 255}` was clang's to refuse. (2026-09-08.)
+    # stamped that way for build_ir. Without it the elements would default (int64),
+    # the analyzer would never see a decimal in an octet slot, and the emitted
+    # `EvArray<binary> = {1, 2, 255}` would be clang's to refuse.
     element_ctx = None
     if (
         ctx is not None
@@ -2104,13 +2448,32 @@ def _compute_type(
     expr_types: dict[int, TypeRef],
     ctx: TypeRef | None = None,
 ) -> TypeRef:
-    """Compute the TypeRef for `expr` (literals, names, ops, calls, …); UNKNOWN_TYPE on miss.
+    """Does:    computes the TypeRef of one expression node, typing its sub-expressions on
+             the way: a router over one `isinstance` chain of node kinds.
+    When:    type_expr, on a node's first typing (a cache miss in `expr_types`).
+    Expects: expr: an AST expression node. scope: the lexical Scope at the node.
+             tables: the module's SymbolTables. expr_types: the nid-keyed side table.
+             ctx: the slot's declared type when one is known (a declaration, argument,
+             return), else None; it flows to literals and through arithmetic only.
+    Returns: the node's type; UNKNOWN_TYPE for anything it cannot type (NONE/EMPTY, a
+             FOREIGN block, `$=`/`$RETURNED`, an unresolved name or call).
+    Mutates: expr_types, through type_expr on every sub-expression and by direct writes
+             for a literal that adopts its partner's type, a literal under a unary sign,
+             and a decimal literal re-typed to its smallest fit before `INTO`/`AS` a
+             primitive. tables: `type_name_varrefs` (a VarRef naming a class),
+             `unresolved_varrefs` (an unknown bare name or a bare field read),
+             `identity_good_subjects` / `identity_bad_subjects`; and the identity_facts
+             side table (one record per IDENTITY expression).
+    Fails:   returns UNKNOWN_TYPE.
+    Errors:  none of its own: it reports nothing. An unknown name is recorded for E2051
+             (diagnose_expr_types) and a bad IDENTITY subject for E2141
+             (identity_diagnostics); an exception from a callee propagates.
 
-    A ROUTER over one `isinstance` chain. The literal arms live in
-    `_compute_literal` (split out 2026-09-08 so the literal rule is one visible
-    function rather than the first forty lines of a four-hundred-line chain);
-    everything else — names, operators, calls, fields, conversions — stays here
-    in reading order."""
+    The literal arms live in `_compute_literal` (split out so the literal rule
+    is one visible function rather than the first forty lines of a four-hundred-line
+    chain); everything else (names, operators, calls, fields, conversions) stays here in
+    reading order.
+    """
     literal_type = _compute_literal(expr, scope, tables, expr_types, ctx)
     if literal_type is not None:
         return literal_type
@@ -2129,11 +2492,9 @@ def _compute_type(
         # `$!` and `$#` are not like that. I.M.i(c) fixes them: "`$!` reads the
         # failure `STATUS`'s message (a `String`) and `$#` reads its `int32`
         # error code." Neither depends on the producer, so neither needs the
-        # call site. `$!` was already typed; `$#` was lumped in with `$=` and
-        # returned UNKNOWN, which meant NO LHS/RHS check could see it — the
-        # narrowing check that rejects `i8 x = someInt32` (E2007) simply had
-        # nothing to compare against, so `i8 errc = $#` passed silently.
-        # (2026-09-03.)
+        # call site. Typed UNKNOWN, `$#` would be invisible to every LHS/RHS
+        # check — the narrowing check that rejects `i8 x = someInt32` (E2007)
+        # would have nothing to compare against, so `i8 errc = $#` would pass.
         if expr.kind == "status":
             return TypeRef("String")
         if expr.kind == "errcode":
@@ -2151,14 +2512,14 @@ def _compute_type(
 
     if isinstance(expr, ForeignBlockExpr):
         # Opaque C++ block. Type comes from the surrounding declared
-        # context (which Phase 1 doesn't propagate).
+        # context (which this pass doesn't propagate).
         return UNKNOWN_TYPE
 
     if isinstance(expr, VarRef):
         if expr.qualifier is not None:
             # A qualified reference (`Json::Codec`) names a module's class — never a
-            # local binding — and is resolved in that module (Phase 8 of 11, step
-            # 6b). A qualifier that is no module (`Agg::COUNT`, an enum's case) is
+            # local binding — and is resolved in that module. A
+            # qualifier that is no module (`Agg::COUNT`, an enum's case) is
             # resolved where its member access is typed, as before.
             declaration = tables.declaration("classes", expr.name, expr.qualifier)
             if declaration is None:
@@ -2185,10 +2546,10 @@ def _compute_type(
             if _nid is not None:
                 tables.type_name_varrefs.add(_nid)
             return TypeRef(expr.name)
-        # A FOREIGN BIND CONSTANT is typed as it is declared (Phase 9 of 11, step 4);
+        # A FOREIGN BIND CONSTANT is typed as it is declared;
         # it is still recorded below, where E2051 lets it through as a known name.
         constant = tables.foreign_constants.get(expr.name)
-        # Bug #133: a bare identifier that resolves to no in-scope binding and
+        # A bare identifier that resolves to no in-scope binding and
         # is not a class/singleton. Record it for the undefined-variable check
         # (E2051) in diagnose_expr_types, which filters against the full
         # known-name universe (enum members / CONSTANTs / FOREIGN constants /
@@ -2197,7 +2558,7 @@ def _compute_type(
         line = getattr(expr, "line", 0)
         if line:  # a qualified reference returned above
             sf = getattr(scope.enclosing_class, "source_file", "") if scope.enclosing_class else ""
-            # #15 — carry the NODE, not just its line. A fatal reported with
+            # Carry the NODE, not just its line. A fatal reported with
             # `at=` reads column and end from `span_of`, and a tuple that has already
             # thrown the node away cannot supply either: E2051 rendered as
             # `file:line:0` with no caret under the name it was complaining
@@ -2252,7 +2613,7 @@ def _compute_type(
             parent = class_parent_ref(enclosing) if enclosing is not None else None
             if parent is not None:
                 # The parent with its qualifier apart and its arguments as written
-                # (Phase 8 of 11, step 6b — never a joined name in a TypeRef).
+                # (never a joined name in a TypeRef).
                 return _resolve_method_return_type(
                     TypeRef(
                         parent.name, namespace=parent.namespace, params=list(parent.params or [])
@@ -2264,8 +2625,7 @@ def _compute_type(
             return UNKNOWN_TYPE
         # Recurse into args and receiver for side-table population.
         recv_t = type_expr(expr.obj, scope, tables, expr_types)
-        # A FOREIGN call is typed as the caller receives it from its bind (Phase 9 of
-        # 11, step 4; Brian, 2026-11-18).
+        # A FOREIGN call is typed as the caller receives it from its bind.
         if (
             isinstance(expr.obj, VarRef)
             and expr.obj.name == "FOREIGN"
@@ -2274,7 +2634,7 @@ def _compute_type(
             bound = _foreign_call_type(expr, scope, tables, expr_types)
             if bound is not None:
                 return bound
-        # §D (Bug #59): a LAMBDA-param INVOKE — `func(x)` where `func` is a LAMBDA
+        # §D: a LAMBDA-param INVOKE — `func(x)` where `func` is a LAMBDA
         # param of the enclosing method — resolves to no class method; type it to
         # the lambda's return, inferred from how the enclosing method uses the
         # result (the same context inference that drives signature inference).
@@ -2288,7 +2648,7 @@ def _compute_type(
                 type_expr(a, scope, tables, expr_types)
             rt = _infer_invoke_return_context(_encl, expr, scope, tables, expr_types)
             return rt if rt is not None else UNKNOWN_TYPE
-        # §D (Bug #59): a LambdaExpr arg landing on a `LAMBDA` param is typed with
+        # §D: a LambdaExpr arg landing on a `LAMBDA` param is typed with
         # its parameters BOUND to the inferred signature — otherwise the body's
         # param refs (`x` in `LAMBDA x: x + 1`) are unresolved and build_ir fails.
         recv_t0 = type_by_nid(expr_types, expr.obj, UNKNOWN_TYPE)
@@ -2305,13 +2665,12 @@ def _compute_type(
             ):
                 _type_lambda_arg(a, target, tp.name, scope, tables, expr_types, recv_t=recv_t0)
             else:
-                # gh #268 — AN ARGUMENT IS A SLOT TOO. Every other slot passes its
-                # declared type as `ctx` so a literal can adopt it; this one did
-                # not, so `HexCodec.toHex(0xAB)` typed as uint8 rather than
-                # `binary`, name-matching then failed, and overload resolution
-                # GUESSED `candidates[0]` — recording toHex(ByteBuffer) for a
-                # binary argument. Only clang's own overload resolution, working
-                # from the argument, kept the emitted call correct.
+                # AN ARGUMENT IS A SLOT TOO. Every other slot passes its declared
+                # type as `ctx` so a literal can adopt it; without it here,
+                # `HexCodec.toHex(0xAB)` types as uint8 rather than `binary`,
+                # name-matching fails, and overload resolution GUESSES
+                # `candidates[0]` — recording toHex(ByteBuffer) for a binary
+                # argument.
                 type_expr(a, scope, tables, expr_types, ctx=_arg_slot_ctx(_cands, i, _nargs, a))
         recv_t = type_by_nid(expr_types, expr.obj, UNKNOWN_TYPE)
         rt = _resolve_method_return_type(recv_t, expr.method, tables, call_type_args=expr.type_args)
@@ -2327,8 +2686,8 @@ def _compute_type(
                 and getattr(recv_t, "name", None) in type_params
                 and not recv_t.is_array
             ):
-                # `clone()` returns its receiver's own type, a type parameter's too
-                # (Brian, 2026-11-20, gh #564): the copy of a T is a T, not the lens
+                # `clone()` returns its receiver's own type, a type parameter's too:
+                # the copy of a T is a T, not the lens
                 # Cloneable declares. Whether `clone` exists on T is the call rule's.
                 via = recv_t
             rt = via or rt
@@ -2345,9 +2704,8 @@ def _compute_type(
         # `CREATE(args)` (was_shortcut) — class_name is filled in by the
         # parser when the LHS type is known; otherwise unknown.
         # The args are typed BEFORE the shortcut early-return below: a value
-        # array's capacity `T[] xs = CREATE(n)` has no class_name, and until
-        # 2026-09-10 (Phase 6) its `n` was the one literal in a CREATE the
-        # analyzer never stamped — nine kernel `literal.default_type` fallbacks.
+        # array's capacity `T[] xs = CREATE(n)` has no class_name, and its `n`
+        # must still be stamped.
         for a in expr.args or []:
             type_expr(a, scope, tables, expr_types)
         if not expr.class_name:
@@ -2363,11 +2721,9 @@ def _compute_type(
         return _resolve_index_type(recv_t, tables)
 
     if isinstance(expr, MultiIndexExpr):
-        # #31 N-D subscript `a[i, j]`. This branch did not exist while every N-D
-        # element was a primitive — the receiver went UNTYPED, which was invisible
-        # until object elements arrived and E5025 (object-cell relocation) needed
-        # the receiver's type to decide. Without it the check silently no-op'd and
-        # `a[i,j] = a[k,l]` reached clang as a deleted copy-assign.
+        # N-D subscript `a[i, j]`. E5025 (object-cell relocation) needs the
+        # receiver's type to decide; without it the check silently no-ops and
+        # `a[i,j] = a[k,l]` reaches clang as a deleted copy-assign.
         #
         # The CELL type is the array's element type and is independent of the
         # coordinates, so: type the receiver (recording it for the diagnostics that
@@ -2397,10 +2753,9 @@ def _compute_type(
         #               that fits its partner changes nothing but its own type:
         #               in `m BOR 1` with `int32 m` the `1` is an `int32`, and
         #               the operation is `int32`. Left at its `int64` default it
-        #               made every `BOR`/`BXOR` beside a narrower operand an
+        #               would make every `BOR`/`BXOR` beside a narrower operand an
         #               `int64` operation, reaching its slot through a coerce
-        #               that narrowed (translate request bitwise_literal_adoption,
-        #               2026-10-27).
+        #               that narrowed.
         #   BAND        only when the literal's own type is WIDER than its
         #               partner's. The result is the NARROWER operand, and a hex
         #               mask is typed by its written width (`0xFF` is an octet),
@@ -2423,10 +2778,9 @@ def _compute_type(
             # stamps that onto the IR node, and the emitter — which picks the C++
             # char-literal prefix and the `binary` cast from it — writes what the
             # analyzer never decided. Analyzer and emitter agree only by both
-            # reading `expr_types`. Char literals since 2026-08-26; integer and
-            # float literals, and a literal under a unary sign, since Phase 4 of
-            # the literal-typing design (2026-09-08) — build_ir no longer types a
-            # literal by itself, so the analyzer's answer must be the whole answer.
+            # reading `expr_types`. This holds for char, integer and float literals
+            # and a literal under a unary sign — build_ir does not type a literal by
+            # itself, so the analyzer's answer must be the whole answer.
             for _e, _t0, _t in ((expr.left, _lt0, lt), (expr.right, _rt0, rt)):
                 if getattr(_t, "name", None) == getattr(_t0, "name", None):
                     continue
@@ -2450,7 +2804,6 @@ def _compute_type(
             # through the sign, and the fit is tested on the value the developer
             # wrote: 128 does not fit int8, -128 does. Stamped on the literal
             # (build_ir transports it) and returned as the sign's own type.
-            # (Phase 4, 2026-09-08.)
             signed_literal_type = _literal_ctx_type(expr.expr, ctx, negated=(expr.op == "-"))
             expr_types[expr.expr.nid] = signed_literal_type
             return signed_literal_type
@@ -2475,9 +2828,9 @@ def _compute_type(
         # `x INTO T` ALWAYS lowers to a `<ns>::<fn>(value)` operator call — the
         # emitter has no intrinsic widening path — so analyzer and emitter must
         # agree on WHICH operator, and they agree by both reading `expr_types`.
-        # `0x41 INTO char32` already worked for exactly this reason: hex literals
-        # were already smallest-fit, so the pair was `uint8 -> char32`, which is
-        # registered. This gives decimal literals the same footing. (2026-08-25.)
+        # `0x41 INTO char32` works for exactly this reason: a hex literal is
+        # smallest-fit, so the pair is `uint8 -> char32`, which is registered.
+        # This gives decimal literals the same footing.
         # PRIMITIVE targets only. `42 INTO String` must keep the default width:
         # the number->text operators are declared from int32/int64/int128 and the
         # uint32-and-wider forms, NOT from uint8, so re-typing 42 to uint8 turns a
@@ -2500,7 +2853,7 @@ def _compute_type(
     if isinstance(expr, DuplicateExpr):
         # `DUPLICATE x` — a deep copy preserves the operand's type (T -> T),
         # but NOT its borrow: what DUPLICATE yields is a fresh OWNED value, so
-        # `REFERENCE`/`MUTABLE REFERENCE` is peeled (gh #298). Carrying the flag
+        # `REFERENCE`/`MUTABLE REFERENCE` is peeled. Carrying the flag
         # made `ci := DUPLICATE ri` read as a move from a reference (E6040) —
         # and it must not, because DUPLICATE is exactly the explicit copy that
         # E6040 tells the developer to write. build_ir's `_lower_DuplicateExpr`
@@ -2548,7 +2901,7 @@ def _compute_type(
             expr.subject_expr, scope, tables
         ):
             # A METHOD is not a subject: IDENTITY always yields an Identity, and a
-            # method is reached through `IDENTITY(T).methods` (Brian, 2026-10-21).
+            # method is reached through `IDENTITY(T).methods`.
             # E2141, fired by identity_diagnostics like any other bad subject.
             tables.identity_bad_subjects.append(
                 (
@@ -2620,16 +2973,27 @@ def _compute_type(
 
 
 def _foreign_call_type(expr, scope: Scope, tables: SymbolTables, expr_types) -> "TypeRef | None":
-    """`FOREIGN::name(args)` — what the caller receives from the bind (Phase 9 of 11,
-    step 4).
+    """Does:    types a `FOREIGN::name(args)` call as the caller receives it from its bind.
+    When:    _compute_type, for a MethodCallExpr whose receiver is the unqualified
+             `FOREIGN` name, before the ordinary method-call paths.
+    Expects: expr: the MethodCallExpr. scope, tables, expr_types: as for type_expr.
+    Returns: TypeRef("void") for a bind with no return. Otherwise a copy of the returned
+             type (every adjective it carries, such as `UNSAFE.HANDLE`, survives) with
+             the bind's REFERENCE / MUTABLE REFERENCE mode stamped on it. A generic
+             bind's type parameter in the return is the call's own type argument at that
+             position (`ev_ndarr_at[T](...)` returns the caller's T). A `C.*` the bind
+             itself returns by value becomes the fixed-width Envzn integer the boundary
+             converts it to (I.D.x, `primitives.C_ABI_ENVZN_TYPE`); a type argument or a
+             referent keeps its type.
+    Mutates: expr_types, by typing each argument (only once a usable bind is found).
+    Fails:   returns None (leaving the call to the paths below) when no bind has this
+             name, the bind has several returns, or the call gives no type argument at
+             the returned parameter's position.
+    Errors:  none of its own; an exception from typing an argument propagates.
 
-    The arguments are typed as any call's are. A `C.*` the bind returns by value is
-    received as the fixed-width Envzn integer the boundary converts it to (I.D.x,
-    `primitives.C_ABI_ENVZN_TYPE`); a type argument or a referent keeps its type. A generic
-    bind's type parameter in the return is the call's own type argument, by position
-    (`ev_ndarr_at[T](…)` returns the caller's T). A REFERENCE return is carried onto the
-    result. A bind with several
-    returns, or none of this name, leaves the call to the paths below."""
+    The copy takes a fresh nid (TypeRef's nid is not an init field), so nothing keyed by
+    node id aliases the declaration's TypeRef.
+    """
     from compiler.common.primitives import C_ABI_ENVZN_TYPE
 
     bind = tables.foreign_binds.get(expr.method)
@@ -2640,7 +3004,7 @@ def _foreign_call_type(expr, scope: Scope, tables: SymbolTables, expr_types) -> 
     returned = getattr(bind, "return_type", None)
     if returned is None:
         return TypeRef("void")
-    # The mode is on the declaration (a bind rebuilt from a dependency's EvIR, §2.1)
+    # The mode is on the declaration (a bind rebuilt from a dependency's EvIR)
     # or on the return TypeRef (as parsed); either says it.
     reference = bool(getattr(bind, "returns_is_reference", False) or returned.is_reference)
     mutable = bool(
@@ -2674,8 +3038,18 @@ def _foreign_call_type(expr, scope: Scope, tables: SymbolTables, expr_types) -> 
 
 
 def _names_an_enum(recv_t, tables: SymbolTables, via_class: "str | None"):
-    """The enum declaration `recv_t` is the type of (not an array of one): a module
-    or kernel enum, or one nested in the enclosing class. None when it is no enum."""
+    """Does:    finds the enum declaration `recv_t` is the type of (not an array of one).
+    When:    _compute_type, typing a `.value` field read, to see whether the receiver is
+             an enum whose backing integer is being read.
+    Expects: recv_t: the receiver's TypeRef, or None. tables: the SymbolTables.
+             via_class: the enclosing class's name, or None.
+    Returns: the enum declaration: a qualified one through its module, otherwise one
+             nested in the enclosing class, then a module or kernel enum.
+    Mutates: nothing.
+    Fails:   returns None for None, UNKNOWN_TYPE, a nameless type, any array form, or a
+             type that names no enum.
+    Errors:  never.
+    """
     if recv_t is None or recv_t is UNKNOWN_TYPE or not getattr(recv_t, "name", None):
         return None
     if recv_t.is_array or recv_t.fixed_dims or getattr(recv_t, "is_ndarray", False):
@@ -2689,14 +3063,22 @@ def _names_an_enum(recv_t, tables: SymbolTables, via_class: "str | None"):
 
 
 def _enum_member_type(expr, scope: Scope, tables: SymbolTables) -> "TypeRef | None":
-    """`Enum.CASE` — an enum's member, typed as the enum (Phase 9 of 11, step 4).
+    """Does:    types `Enum.CASE`, an enum's member, as the enum itself.
+    When:    _compute_type, first thing for every FieldAccess once its receiver is typed.
+    Expects: expr: a FieldAccess. scope: the lexical Scope. tables: the SymbolTables.
+    Returns: TypeRef of the enum's name, carrying the receiver's module qualifier.
+    Mutates: nothing.
+    Fails:   returns None when the receiver is not a bare or qualified VarRef, the name is
+             bound in scope, no enum of that name is found (qualified, nested in the
+             enclosing class, or module-level), or the enum declares no such case.
+    Errors:  never.
 
-    The receiver is the enum's NAME, a type and not a value: the typer leaves it
-    untyped (E2051's known-name filter accepts it), and every rule reading the
-    receiver keeps treating it as one it cannot judge. The member is a value, and
-    it is the enum's — the fact a declaration `State s = State.BEGIN` needs, which
-    went unrecorded for every enum, top-level or nested in the enclosing class. A
-    name bound in scope, or a field the enum does not declare, is not a member."""
+    The receiver is the enum's NAME, a type and not a value: the typer leaves it untyped
+    (E2051's known-name filter accepts it), and every rule reading the receiver keeps
+    treating it as one it cannot judge. The member is a value, and it is the enum's: the
+    fact a declaration `State s = State.BEGIN` needs, which went unrecorded for every
+    enum, top-level or nested in the enclosing class.
+    """
     obj = expr.obj
     if not isinstance(obj, VarRef) or scope.lookup(obj.name) is not None:
         return None
@@ -2715,15 +3097,30 @@ def _enum_member_type(expr, scope: Scope, tables: SymbolTables) -> "TypeRef | No
 def _resolve_field_type(
     recv_t: TypeRef, field_name: str, tables: SymbolTables, via_class: "str | None" = None
 ) -> TypeRef:
-    """Look up `field_name` on the class indicated by `recv_t`. Falls
-    back to UNKNOWN_TYPE when the receiver is unknown, the class isn't
-    in the table, the field isn't declared, or the receiver is a
-    primitive (no fields). `via_class` is the ENCLOSING class's name, so a
-    class-nested `PRIVATE STRUCT` (kept in `tables.class_nested_structs`,
-    never hoisted into `tables.structs`) resolves its fields too — gh #287:
-    without it `info.firstOctet` on a nested struct typed `?`, and
-    `info.firstOctet INTO char32` was refused as E2086 (no conversion for
-    `? -> char32`) while the same read hoisted into a local converted fine."""
+    """Does:    resolves the type of field `field_name` read on a receiver of type `recv_t`.
+    When:    _compute_type, for a FieldAccess that is not an enum member or `.value`;
+             _record_chained_target, walking each field of a chained assignment target.
+    Expects: recv_t: the receiver's TypeRef. field_name: the field read. tables: the
+             SymbolTables. via_class: the ENCLOSING class's name, or None.
+    Returns: int64 for `.length`/`.capacity` on any built-in array spelling (`T[]`,
+             `T[N]`, `T[N+]`) and for an N-D array's `.rank`/`.count`; `char8[]` for a
+             STATUS `.message` and int32 for its `.kind`. A value-class-backed primitive
+             reads its backing class's fields. A class or interface field is searched
+             on the class, then up every EXTENDS ancestor, with the type parameters
+             substituted per hop. With no class or interface of that name: a struct
+             (file-level, then nested in `via_class`), a UNION arm, or a
+             `FOREIGN_TYPE BIND` field.
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for an unknown or nameless receiver, an undeclared
+             field, or a primitive (no fields); an EXTENDS cycle ends the walk.
+    Errors:  never.
+
+    `via_class` lets a class-nested `PRIVATE STRUCT` (kept in
+    `tables.class_nested_structs`, never hoisted into `tables.structs`) resolve its fields
+    too: without it `info.firstOctet` on a nested struct types `?`, and
+    `info.firstOctet INTO char32` is refused as E2086 (no conversion for `? -> char32`)
+    while the same read hoisted into a local converts fine.
+    """
     if recv_t is UNKNOWN_TYPE or not recv_t.name:
         return UNKNOWN_TYPE
     # Built-in `.length` on a BUILTIN array (T[] / T[N] / SSO) — value type is
@@ -2735,7 +3132,7 @@ def _resolve_field_type(
     # UNKNOWN here and is rejected by the field-existence check (no phantom
     # computed fields). The former String/DynamicString special-case was the
     # "sugar" that let field-syntax dispatch to a method; removed.
-    # A value array's element COUNT is int64 (#4), matching the substrate and
+    # A value array's element COUNT is int64, matching the substrate and
     # matching N-D's `.count` just below.
     #
     # AND IT MUST TEST ALL THREE SPELLINGS. Only the dynamic `T[]` sets
@@ -2748,16 +3145,16 @@ def _resolve_field_type(
         recv_t.is_array or getattr(recv_t, "fixed_dims", None)
     ):
         return _T_INT64
-    # #31 dense N-D array shape-inquiry fields: `.rank` and `.count`, both
-    # int64 — the whole N-D extent family is int64 (Brian, 2026-09-08; the
-    # substrate's `dim()` still returns int32_t, which widens without loss).
+    # Dense N-D array shape-inquiry fields: `.rank` and `.count`, both
+    # int64 — the whole N-D extent family is int64 (the substrate's `dim()`
+    # returns int64 too).
     if getattr(recv_t, "is_ndarray", False):
         if field_name == "rank":
             return _T_INT64
         if field_name == "count":
             return TypeRef("int64")
     # STATUS fields: `.kind` (enum-shaped) and `.message`.
-    # Phase 8.10 (2026-05-26): `.message` is now `char8[]` (UTF-8 byte
+    # `.message` is `char8[]` (UTF-8 byte
     # transport, matching `_EvStatus::message`'s `_ValueArray<char8_t>`
     # C++ shape). Callers that want a String must decode explicitly via
     # `Convert->toString(bytes, Encoding.UTF8)` or use `$!` which
@@ -2800,7 +3197,7 @@ def _resolve_field_type(
             for f in union.fields or []:
                 if f.name == field_name:
                     return _substitute_type_params(f.type, recv_t, [])
-        # V1 Part E (Bug #204): a `FOREIGN_TYPE BIND (struct X) Name { fields }`
+        # A `FOREIGN_TYPE BIND (struct X) Name { fields }`
         # typed handle. The Envzn field name IS the bound C member; its declared
         # type comes straight off the bind's field-list. Without this the read
         # types UNKNOWN and build_ir's total-type contract trips (E9039). A field
@@ -2812,7 +3209,7 @@ def _resolve_field_type(
             if ft is not None:
                 return ft
         return UNKNOWN_TYPE
-    # OWN FIELDS, THEN EVERY EXTENDS ANCESTOR (2026-09-15).
+    # OWN FIELDS, THEN EVERY EXTENDS ANCESTOR.
     #
     # This walk used to stop at `decl.fields`, so an INHERITED field resolved to
     # UNKNOWN_TYPE — `.length` inside `OrderedArray[T] EXTENDS Array[T]` typed as
@@ -2849,7 +3246,7 @@ def _resolve_field_type(
         if _ref is None:
             break
         # The parent's ref keeps its name and its arguments apart; the arguments
-        # are rebound in the child's terms (M1: an instance is its own declaration).
+        # are rebound in the child's terms (an instance is its own declaration).
         _parent_t = _edge_type_in_child_terms(_ref, _cur_recv, _tp)
         _nxt = tables.lookup_class(_parent_t.name)
         if _nxt is None:
@@ -2860,23 +3257,42 @@ def _resolve_field_type(
 
 
 def _receiver_mutability_is_const(recv_t: TypeRef) -> bool:
-    """The unified mutability predicate (Phase-0 seed). A receiver is CONST iff it
-    is a `REFERENCE T` borrow; everything else — `MUTABLE REFERENCE`, a value
-    parameter (shallow-const handle → mutable pointee, constitution I.I.b), and an
-    owned value — is MUTABLE. SELF/MODIFY and the value-param vs owned distinction
-    are refined in Phase 1; here only the ref-flag is consulted, which is all the
-    mirror form-selection and the loosening check need for the spike."""
+    """Does:    the unified mutability predicate: tells whether a receiver is
+             CONST, which it is iff it is a `REFERENCE T` borrow.
+    When:    _stamp_mirror_kind, choosing a mirror accessor's result kind.
+    Expects: recv_t: the receiver's TypeRef.
+    Returns: the receiver's `is_reference` flag (False when absent). A `MUTABLE
+             REFERENCE`, a value parameter (shallow-const handle, mutable pointee,
+             constitution I.I.b) and an owned value are all MUTABLE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Only the ref flag is consulted, not SELF/MODIFY or the value-param vs owned
+    distinction: that is all the mirror form-selection and the loosening check need.
+    """
     return getattr(recv_t, "is_reference", False)
 
 
 def _stamp_mirror_kind(result: TypeRef, m, recv_t: TypeRef) -> TypeRef:
-    """Borrow-propagating ("mirror") accessor return-kind. A non-MODIFY method
-    declaring a MUTABLE REFERENCE return is a mirror: the declared kind is the
-    *ceiling*, the receiver's mutability is the *floor*, result = min(ceiling,
-    receiver). `_substitute_type_params` drops the ref flags, so stamp explicitly:
-    a const receiver narrows the result to `REFERENCE` (the tightening that makes
-    `MUTABLE REFERENCE r =@ constReceiver->mirror()` a loosening error); a mutable
-    receiver keeps the `MUTABLE REFERENCE` ceiling."""
+    """Does:    stamps the borrow kind on a mirror accessor's result: the declared MUTABLE
+             REFERENCE is the ceiling, the receiver's mutability the floor, and the
+             result is the lesser of the two.
+    When:    _resolve_method_return_type, on the substituted return type of the method
+             it resolved.
+    Expects: result: the substituted return type. m: the method declaration. recv_t:
+             the receiver's TypeRef.
+    Returns: `result` unchanged unless `m` is a non-MODIFY method declaring a MUTABLE
+             REFERENCE return; then a copy marked REFERENCE for a const receiver (the
+             tightening that makes `MUTABLE REFERENCE r =@ constReceiver->mirror()` a
+             loosening error), or MUTABLE REFERENCE for a mutable one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    `_substitute_type_params` drops the ref flags of a type it rebuilds, which is why the
+    kind is stamped explicitly here.
+    """
     if not (
         getattr(m, "returns_is_mutable_reference", False) and not getattr(m, "is_modify", False)
     ):
@@ -2889,8 +3305,16 @@ def _stamp_mirror_kind(result: TypeRef, m, recv_t: TypeRef) -> TypeRef:
 
 
 def _generic_type_params(scope) -> frozenset:
-    """The type parameters a generic body may name: the enclosing class's and the
-    enclosing method's. Empty in an instance, whose parameters are bound."""
+    """Does:    collects the type parameters a generic body may name: the enclosing class's
+             and the enclosing method's.
+    When:    _walk_stmt, deciding whether a `WHEN T IMPLEMENTS I` sits in a generic body.
+    Expects: scope: the lexical Scope.
+    Returns: the parameter names as a frozenset; empty in an instance, whose parameters
+             are bound.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     names: set = set()
     for owner in (
         getattr(scope, "enclosing_class", None),
@@ -2905,18 +3329,33 @@ def _generic_type_params(scope) -> frozenset:
 def _resolve_via_constraint(
     recv_t: TypeRef, method_name: str, scope, tables: SymbolTables, call_type_args=None
 ):
-    """A method call on a TYPE-PARAMETER receiver, resolved through the TEMPLATE
-    constraint that declares what `T` is. `T` names no class, so the ordinary
-    lookup finds nothing and the call stayed untyped: a value-returning call
-    survived only when build_ir could borrow a type from its context (`RETURN
-    (v->count())` takes the method's return type), and a VOID statement call
-    (`v->bump()`) had none to borrow and died in build_ir as E9039.
+    """Does:    types a method call on a TYPE-PARAMETER receiver through the TEMPLATE
+             constraint that declares what `T` is.
+    When:    _compute_type, for a MethodCallExpr whose ordinary resolution gave
+             UNKNOWN_TYPE.
+    Expects: recv_t: the receiver's TypeRef. method_name: the method called. scope: the
+             lexical Scope (its `narrowed` map and enclosing class/method). tables: the
+             SymbolTables. call_type_args: explicit call-site type arguments, or None.
+    Returns: inside a `WHEN T IMPLEMENTS I` arm, the method's return type on I when I
+             declares it. Otherwise the return type found in every alternative of the
+             constraint (each alternative's first class or interface atom that declares
+             the method), when all alternatives agree on name and array-ness.
+    Mutates: nothing.
+    Fails:   returns None when it cannot decide: an unknown, nameless or array receiver,
+             no enclosing qualifier lists T, the constraint has no alternatives, an
+             alternative does not declare the method, or the alternatives disagree.
+    Errors:  never.
+
+    `T` names no class, so the ordinary lookup finds nothing and the call stayed untyped:
+    a value-returning call survived only when build_ir could borrow a type from its
+    context (`RETURN (v->count())` takes the method's return type), and a VOID statement
+    call (`v->bump()`) had none to borrow and died in build_ir as E9039.
 
     The constraint is an OR of conjunctions. The method is known only when EVERY
-    alternative names a class or interface that declares it, with one return
-    type across them all. `T IS Bumpable` resolves; `T IS Cloneable, PRIMITIVE`
-    does not (a primitive has no `bump`), and stays for a `WHEN T IMPLEMENTS`
-    narrowing to type, as before. Returns None when it cannot decide."""
+    alternative names a class or interface that declares it, with one return type across
+    them all. `T IS Bumpable` resolves; `T IS Cloneable, PRIMITIVE` does not (a primitive
+    has no `bump`), and stays for a `WHEN T IMPLEMENTS` narrowing to type, as before.
+    """
     name = getattr(recv_t, "name", None)
     if (
         not name
@@ -2980,13 +3419,38 @@ def _resolve_via_constraint(
 def _resolve_method_return_type(
     recv_t: TypeRef, method_name: str, tables: SymbolTables, call_type_args=None
 ) -> TypeRef:
-    """Return type of `method_name` on the class/interface indicated by
-    `recv_t`. Falls back to UNKNOWN_TYPE for unresolvable cases.
+    """Does:    resolves the return type of `method_name` called on a receiver of type
+             `recv_t`.
+    When:    _compute_type, for every method call and for a `SUPER->method(...)` call
+             (against the direct parent); _resolve_via_constraint, per constraint atom;
+             and itself, recursively, up the parent chain.
+    Expects: recv_t: the receiver's TypeRef. method_name: the method called. tables: the
+             SymbolTables. call_type_args: explicit call-site type arguments from
+             `recv->method[T](args)` (AST TypeRefs), or None.
+    Returns: for the `opaque[T]` dispatch sentinel, `wrap` -> opaque and `unwrap` -> T;
+             for an `opaque` value, `loaded` -> boolean and `clone` -> opaque. An N-D
+             array answers through _ndarray_method_return, a `T[]` through
+             NativeArray.ev's declaration. A value-class-backed primitive reads
+             its backing class. On a class or interface (looked up by its `(name,
+             module)` key first, then by bare name) the FIRST method of that
+             name decides: an AUTO `clone()` with no RETURNS returns the receiver's own
+             type; no RETURNS is `void`; otherwise the declared type with the
+             class's type parameters, then the method's own (when `call_type_args`
+             match their arity), substituted, and the mirror kind stamped. Not declared
+             there: each parent in declaration order, rebound in the child's terms.
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for an unknown or nameless receiver, an unknown
+             opaque method, an array method NativeArray does not declare, or a method
+             no class in the chain declares.
+    Errors:  never.
 
-    `call_type_args` are explicit call-site type arguments from
-    `recv->method[T](args)` (AST TypeRefs); when the resolved method carries
-    matching method-level `type_params`, they bind those params for return-type
-    substitution. Inert for ordinary calls (empty list)."""
+    `call_type_args` bind the resolved method's own type parameters for return-type
+    substitution; they are inert for ordinary calls and are not passed up the parent
+    chain. A void method resolves to `void`, a KNOWN type, never UNKNOWN: build_ir treats
+    an unresolved type as a hard error ("unresolved type for MethodCallExpr"). An
+    interface's EXTENDS is a LIST (I.K.ii(a)), so the parents are tried
+    one by one rather than wrapped as one name.
+    """
     if recv_t is UNKNOWN_TYPE or not recv_t.name:
         return UNKNOWN_TYPE
     # V1 Part G — opaque[T] static dispatch (sentinel set by
@@ -3014,8 +3478,8 @@ def _resolve_method_return_type(
         if method_name == "clone":
             return TypeRef("opaque")
         return UNKNOWN_TYPE
-    # Built-in receivers: String / Array methods. Phase 1 covers the
-    # common shapes; richer per-method logic is L-7's territory.
+    # Built-in receivers: String / Array methods. The common shapes are
+    # covered here.
     # ORDER IS LOAD-BEARING: the N-D check must come BEFORE the String check.
     # A `String[m,n]` receiver has `name == "String"` with `is_ndarray=True`, so
     # testing String first reads the ARRAY as a scalar String — `a->dim(0)` then
@@ -3025,21 +3489,19 @@ def _resolve_method_return_type(
     if getattr(recv_t, "is_ndarray", False):
         return _ndarray_method_return(method_name, recv_t)
     if recv_t.is_array:
-        # The surface is NativeArray.ev's declaration (§19.2).
+        # The surface is NativeArray.ev's declaration.
         from compiler.analyze.native_array_surface import native_array_decl, native_array_return
 
         _na = native_array_decl(tables.classes.values())
         _rt = native_array_return(_na, method_name, recv_t) if _na is not None else None
         return _rt if _rt is not None else UNKNOWN_TYPE
-        # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-        # return _array_method_return(method_name, recv_t)
     # A value-class-backed primitive (number -> Number) carries the backing
     # class's methods (kind/equals/arithmetic/isClose); resolve through it.
     if primitives.is_value_class_backed(recv_t.name):
         _backing = primitives.lower(recv_t.name)
         if _backing:
             recv_t = TypeRef(_backing)
-    # Bug #301 — resolve the receiver class by its `(name, module)` key when it carries
+    # Resolve the receiver class by its `(name, module)` key when it carries
     # a namespace (`mda::TextColumn`), so a same-named local class does not win the
     # bare lookup and hand back the wrong method's return type. Fall back to the
     # bare name (the common, un-namespaced case).
@@ -3067,8 +3529,7 @@ def _resolve_method_return_type(
         ):
             # An AUTO clone() declares no RETURNS (E7029; the parser writes `void`): it
             # returns a copy of its
-            # receiver, the receiver's own class — what the emitter lowers it to
-            # (gh #564).
+            # receiver, the receiver's own class — what the emitter lowers it to.
             return recv_t
         if rt is None:
             # The method RESOLVED — the name matched a real declaration on this
@@ -3095,7 +3556,7 @@ def _resolve_method_return_type(
             )
         return _stamp_mirror_kind(result, m, recv_t)
     # Inherited from a parent, if any. `decl` may be a CLASS (one `str` parent)
-    # or an INTERFACE (a LIST of them since 2026-09-14, I.K.ii(a)) — try each in
+    # or an INTERFACE (a LIST of them, I.K.ii(a)) — try each in
     # declaration order and take the first parent that resolves the method.
     # Wrapping a list in a TypeRef made `TypeRef.name` a list, which then
     # reached `primitives._BY_NAME.get(name)` as a dict key: `TypeError:
@@ -3126,15 +3587,23 @@ def _resolve_method_return_type(
 
 
 def _ndarray_method_return(method_name: str, recv_t: TypeRef) -> TypeRef:
-    """Return type of a dense N-D array (#31) container-API method. `clone`
-    returns the same ND type; `reshapeTo` reports success as a boolean."""
+    """Does:    gives the return type of a dense N-D array container-API method.
+    When:    _resolve_method_return_type, for an N-D receiver; tests/test_int64_counts.py.
+    Expects: method_name: the method called. recv_t: the N-D array's TypeRef.
+    Returns: int64 for `rank`, `count`, `dim` and `stride`; void for `fill`
+             and `swap`; boolean for `reshapeTo`, `isContiguous` and `equals`; for
+             `clone`, the receiver's own N-D type (name, rank, dims, namespace).
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for any other method.
+    Errors:  never.
+    """
     table: dict[str, TypeRef] = {
-        "rank": _T_INT64,  # the N-D extent family is int64 (Phase 4, 2026-09-08)
+        "rank": _T_INT64,  # the N-D extent family is int64
         "count": TypeRef("int64"),
         "dim": _T_INT64,
         # int64, matching `count`: a stride is the PRODUCT of the extents below it,
-        # so it inherits count's range rather than a single dimension's. `dim` stays
-        # int32 — one extent is a dimension someone wrote down. gh #249.
+        # so it inherits count's range rather than a single dimension's. `dim` is
+        # int64 too (the kernel's `NativeNdArray.dim` RETURNS int64).
         "stride": TypeRef("int64"),
         "fill": TypeRef("void"),
         # Exchange two CELLS: `grid->swap(i0, j0,  i1, j1)` — the one way to move
@@ -3142,7 +3611,7 @@ def _ndarray_method_return(method_name: str, recv_t: TypeRef) -> TypeRef:
         "swap": TypeRef("void"),
         "reshapeTo": _T_BOOLEAN,
         "isContiguous": _T_BOOLEAN,
-        # value equality, cell by cell over one shape (NativeNdArray[T].equals, §2.1)
+        # value equality, cell by cell over one shape (NativeNdArray[T].equals)
         "equals": _T_BOOLEAN,
         "clone": TypeRef(
             recv_t.name,
@@ -3155,67 +3624,92 @@ def _ndarray_method_return(method_name: str, recv_t: TypeRef) -> TypeRef:
     return table.get(method_name, UNKNOWN_TYPE)
 
 
-def _array_method_return(method_name: str, recv_t: TypeRef) -> TypeRef:
-    """Return type of a T[]-receiver method. The element-typed methods
-    return the inner T (extracted from recv_t)."""
-    inner = TypeRef(
-        recv_t.name, params=recv_t.params, origin=recv_t.origin, namespace=recv_t.namespace
-    )
-    table: dict[str, TypeRef] = {
-        # #4 — a value array's element COUNT is int64, matching the substrate
-        # (`_ValueArray::length()` / `capacity()` return int64_t). N-D already
-        # returned int64 for `.count`; the 1-D family was the outlier, and while
-        # the surface said int32 over an int64 substrate every `int32 n = a.length`
-        # was a silent narrowing in the emitted C++.
-        "length": _T_INT64,
-        "capacity": _T_INT64,
-        "equals": _T_BOOLEAN,  # §I.J.i(e): value-equality (value-array = memcmp for
-        # uniquely-represented T / element-wise == for float;
-        # object-array = element-wise ->equals(), Equatable-gated)
-        "isEmpty": _T_BOOLEAN,
-        "size": _T_INT64,  # a count, like `length` (Phase 4, 2026-09-08)
-        "first": TypeRef(
-            inner.name, params=inner.params, namespace=inner.namespace, is_optional=True
-        ),
-        "last": TypeRef(
-            inner.name, params=inner.params, namespace=inner.namespace, is_optional=True
-        ),
-        "append": TypeRef("void"),
-        "appendCopy": TypeRef("void"),
-        "clear": TypeRef("void"),  # §10.1: empties the value-array, returns nothing
-        # The two reservation contracts of I.J.i(g), which share a word and
-        # nothing else. `reserve(n)` is the INCREMENTAL hint: a builder calls it
-        # with the running total on every append, so it must leave headroom and
-        # the 79% trigger stays in force. `reserveExact(n)` is the STATED size:
-        # the caller already knows the final length, so capacity becomes n+1 and
-        # the trigger becomes the whole capacity — writes to 0..n never
-        # reallocate. Collapsing them made DynamicString.append quadratic
-        # (JSON serialize 289 ms -> 3+ min), which is what appendGrowthSmoke
-        # now exists to catch.
-        "reserve": TypeRef("void"),  # ensure capacity (no zero-fill)
-        "reserveExact": _T_BOOLEAN,  # stated size; FALSE on allocation failure
-        "copyTo": TypeRef("void"),  # bulk copy-out; sets dest length
-        "convertFrom": TypeRef("void"),  # width-convert fill; sets dest length
-        "remove": inner,
-        # Exchange two elements in place — the one way to move an element WITHIN
-        # an array, now that `arr[k] := arr[j]` is E6040 (it left an empty slot).
-        "swap": TypeRef("void"),
-        "clone": TypeRef(
-            recv_t.name,
-            params=recv_t.params,
-            origin=recv_t.origin,
-            namespace=recv_t.namespace,
-            is_array=True,
-        ),
-    }
-    return table.get(method_name, UNKNOWN_TYPE)
+# DEAD-CANDIDATE 2026-12-03 — no caller in compiler/: T[] methods resolve through NativeArray.ev's
+# declaration; only tests/test_int64_counts.py called it. Remove after a clean full run:
+# def _array_method_return(method_name: str, recv_t: TypeRef) -> TypeRef:
+#     """Does:    gives the return type of a built-in `T[]` method from a hand-written table.
+#     When:    no live caller: T[] methods resolve through NativeArray.ev's declaration.
+#              tests/test_int64_counts.py still calls it.
+#     Expects: method_name: the method called. recv_t: the array's TypeRef.
+#     Returns: int64 for `length`, `capacity`, `size`; boolean for `equals`,
+#              `isEmpty`, `reserveExact`; the element T for `remove`, and an optional T
+#              for `first`/`last`; void for `append`, `appendCopy`, `clear`, `reserve`,
+#              `copyTo`, `convertFrom`, `swap`; a `T[]` for `clone`.
+#     Mutates: nothing.
+#     Fails:   returns UNKNOWN_TYPE for any other method.
+#     Errors:  never.
+#     """
+#     inner = TypeRef(
+#         recv_t.name, params=recv_t.params, origin=recv_t.origin, namespace=recv_t.namespace
+#     )
+#     table: dict[str, TypeRef] = {
+#         # A value array's element COUNT is int64, matching the substrate
+#         # (`_ValueArray::length()` / `capacity()` return int64_t) and N-D's
+#         # `.count`; an int32 surface over an int64 substrate would make every
+#         # `int32 n = a.length` a silent narrowing in the emitted C++.
+#         "length": _T_INT64,
+#         "capacity": _T_INT64,
+#         "equals": _T_BOOLEAN,  # §I.J.i(e): value-equality (value-array = memcmp for
+#         # uniquely-represented T / element-wise == for float;
+#         # object-array = element-wise ->equals(), Equatable-gated)
+#         "isEmpty": _T_BOOLEAN,
+#         "size": _T_INT64,  # a count, like `length`
+#         "first": TypeRef(
+#             inner.name, params=inner.params, namespace=inner.namespace, is_optional=True
+#         ),
+#         "last": TypeRef(
+#             inner.name, params=inner.params, namespace=inner.namespace, is_optional=True
+#         ),
+#         "append": TypeRef("void"),
+#         "appendCopy": TypeRef("void"),
+#         "clear": TypeRef("void"),  # empties the value-array, returns nothing
+#         # The two reservation contracts of I.J.i(g), which share a word and
+#         # nothing else. `reserve(n)` is the INCREMENTAL hint: a builder calls it
+#         # with the running total on every append, so it must leave headroom and
+#         # the 79% trigger stays in force. `reserveExact(n)` is the STATED size:
+#         # the caller already knows the final length, so capacity becomes n+1 and
+#         # the trigger becomes the whole capacity — writes to 0..n never
+#         # reallocate. Collapsing them made DynamicString.append quadratic
+#         # (JSON serialize 289 ms -> 3+ min), which is what appendGrowthSmoke
+#         # now exists to catch.
+#         "reserve": TypeRef("void"),  # ensure capacity (no zero-fill)
+#         "reserveExact": _T_BOOLEAN,  # stated size; FALSE on allocation failure
+#         "copyTo": TypeRef("void"),  # bulk copy-out; sets dest length
+#         "convertFrom": TypeRef("void"),  # width-convert fill; sets dest length
+#         "remove": inner,
+#         # Exchange two elements in place — the one way to move an element WITHIN
+#         # an array, now that `arr[k] := arr[j]` is E6040 (it left an empty slot).
+#         "swap": TypeRef("void"),
+#         "clone": TypeRef(
+#             recv_t.name,
+#             params=recv_t.params,
+#             origin=recv_t.origin,
+#             namespace=recv_t.namespace,
+#             is_array=True,
+#         ),
+#     }
+#     return table.get(method_name, UNKNOWN_TYPE)
 
 
 def _resolve_index_type(recv_t: TypeRef, tables: SymbolTables) -> TypeRef:
-    """Element type of an indexed receiver. T[] → T; Dictionary[K, V]
-    → V; String → char; fixed-array `T[N1][N2]...` → `T[N2]...`
-    when more dims remain, else the leaf element (T? for class T,
-    bare T for primitive/struct)."""
+    """Does:    gives the element type a subscript `recv[i]` reads.
+    When:    _compute_type, for an IndexExpr; tests/test_templates_m2_sites.py and
+             tests/test_templates_instance_index_type.py.
+    Expects: recv_t: the receiver's TypeRef. tables: the SymbolTables, or None.
+    Returns: fixed array `T[N1][N2]...` -> `T[N2]...` while dims remain, else the leaf
+             T, marked optional only for a heap class (a value class, primitive or
+             struct element is not nullable). An array of arrays -> the inner
+             array type, borrow flags peeled. `T[]` -> T, with a `C.*` element as its
+             fixed-width Envzn integer (I.D.x). String -> char.
+             Dictionary[K, V] (or an instance of it) -> V. A class -> its
+             `__op_index__` return type, substituted; a non-generic class without its
+             own operator inherits one up its EXTENDS chain (B2, monoOrderedArraySmoke).
+             The declared ref flags are peeled, then REFERENCE re-added when the
+             operator returns by reference.
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for an unknown receiver or one with no subscript.
+    Errors:  never.
+    """
     if recv_t is UNKNOWN_TYPE:
         return UNKNOWN_TYPE
     # Fixed-array receiver: pop one dim from the chain.
@@ -3248,11 +3742,11 @@ def _resolve_index_type(recv_t: TypeRef, tables: SymbolTables) -> TypeRef:
             is_optional=(is_class and not is_vc),
         )
     if recv_t.is_array and (element := getattr(recv_t, "element", None)) is not None:
-        # An array of arrays (#435): the element is a whole array type.
+        # An array of arrays: the element is a whole array type.
         return dataclasses.replace(element, is_reference=False, is_mutable_reference=False)
     if recv_t.is_array:
-        # A `C.*` element enters Envzn as a fixed-width integer (I.D.x amended,
-        # 2026-11-02): the C width never becomes an Envzn value's type.
+        # A `C.*` element enters Envzn as a fixed-width integer (I.D.x): the C
+        # width never becomes an Envzn value's type.
         if recv_t.name in primitives.C_ABI_ENVZN_TYPE:
             return TypeRef(primitives.C_ABI_ENVZN_TYPE[recv_t.name])
         return TypeRef(
@@ -3260,7 +3754,7 @@ def _resolve_index_type(recv_t: TypeRef, tables: SymbolTables) -> TypeRef:
         )
     if recv_t.name == "String":
         return _T_CHAR
-    # M2/M3: an instance answers through its origin (`template_uses`).
+    # An instance answers through its origin (`template_uses`).
     _dict_args = template_uses.type_args(recv_t, tables)
     if template_uses.head(recv_t) == "Dictionary" and len(_dict_args) == 2:
         return _dict_args[1]
@@ -3297,7 +3791,7 @@ def _resolve_index_type(recv_t: TypeRef, tables: SymbolTables) -> TypeRef:
                 # flags; an INSTANCE's operator is already concrete, so nothing is
                 # substituted and the declared TypeRef itself came back, flags and
                 # all (`MUTABLE REFERENCE JsonValue` where the generic read
-                # `JsonValue`). Both paths answer the same element type (#76).
+                # `JsonValue`). Both paths answer the same element type.
                 if getattr(elem, "is_reference", False) or getattr(
                     elem, "is_mutable_reference", False
                 ):
@@ -3318,20 +3812,33 @@ def _resolve_index_type(recv_t: TypeRef, tables: SymbolTables) -> TypeRef:
 
 
 # Float / unsigned-integer primitive name sets — used by `^` result typing.
-# Derived from the primitive registry (2026-09-15) — `kind == float`.
+# Derived from the primitive registry — `kind == float`.
 _FLOAT_TYPE_NAMES: frozenset = primitives.names_of_kind("float")
 # Derived — `kind == unsigned_int`.
 _UNSIGNED_INT_TYPE_NAMES: frozenset = primitives.names_of_kind("unsigned_int")
 
 
 def _power_type(lt: TypeRef, rt: TypeRef, exp_node) -> TypeRef:
-    """Type of `base ^ exp`. A float operand anywhere yields float64 (the
-    `std::pow` path). Both-integer yields the base's integer type when the
-    exponent is provably non-negative — a bare `IntLit` (the parser models a
-    negative literal as `UnaryExpr('-', IntLit)`, so any bare IntLit is >= 0)
-    or an unsigned-typed exponent — and otherwise promotes to float64, since a
-    negative exponent has no integer result. (Consequence: `2 ^ signedVar`
-    types as float64 even when the value is positive.)"""
+    """Does:    gives the type of `base ^ exp`.
+    When:    _compute_type, for a BinaryExpr with `^`, before widening to the slot.
+    Expects: lt, rt: the base's and the exponent's types. exp_node: the exponent node
+             (no longer read).
+    Returns: `complex` when either side is a complex, else `number` when either is a
+             number (a value-class operand is the domain, as for `+`); float64 when
+             either operand is a float; otherwise the base's own integer type.
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for a non-numeric operand, a value class beside a
+             non-numeric partner, or `decimal128` (which declares no `OPERATOR ^`, so
+             E2084 refuses it).
+    Errors:  never.
+
+    INTEGER ^ INTEGER IS INTEGER, always: it never becomes a float. Promoting by how the
+    exponent is spelled would make `a ^ 10` and `a ^ b` (b = 10) DIFFERENT ARITHMETIC:
+    integer power in the base's type versus `_ev_pow` in float64. A negative exponent
+    has no integer result; it is not silently rerouted to float: `ev_ipow` raises
+    MathError, the same contract every other integer overflow
+    answers to (I.F.ii(a.iii)).
+    """
     # A `number` or `complex` operand is the domain the power is computed in, as
     # for `+` (the value-class arm of `_arith_result`): `complex` when either side is
     # one (ℝ ⊂ ℂ), else `number`. Both backing classes declare `OPERATOR ^`
@@ -3346,12 +3853,10 @@ def _power_type(lt: TypeRef, rt: TypeRef, exp_node) -> TypeRef:
         return UNKNOWN_TYPE
     if lt.name in _FLOAT_TYPE_NAMES or rt.name in _FLOAT_TYPE_NAMES:
         return _T_FLOAT64
-    # INTEGER ^ INTEGER IS INTEGER — always (2026-08-25, Brian: "it should not
-    # automagically become a float32"). This used to promote to float64 unless the
-    # exponent was a bare `IntLit` or an unsigned type, which meant `a ^ 10` and
-    # `a ^ b` (b = 10) were DIFFERENT ARITHMETIC: integer power in the base's type
-    # versus `_ev_pow` in float64. One operator, two semantics, chosen by how the
-    # exponent happened to be spelled.
+    # INTEGER ^ INTEGER IS INTEGER — always; it never becomes a float. Promoting
+    # by how the exponent is spelled would make `a ^ 10` and `a ^ b` (b = 10)
+    # DIFFERENT ARITHMETIC: integer power in the base's type versus `_ev_pow` in
+    # float64. One operator, two semantics.
     #
     # A negative exponent has no integer result. It is not silently rerouted to
     # float any more — `ev_ipow` raises MathError, the same contract every other
@@ -3363,17 +3868,23 @@ _ARITH_OPS: frozenset[str] = frozenset({"+", "-", "*", "/", "~/", "%", "^"})
 
 
 def _widen_to_ctx(natural: TypeRef, ctx: TypeRef | None) -> TypeRef:
-    """The width an arithmetic expression is COMPUTED at: the wider of its own
-    natural type and the slot it is being computed for.
+    """Does:    gives the width an arithmetic expression is COMPUTED at: the wider of its
+             natural type and the slot it is computed for.
+    When:    _compute_type, on the result of `^` and of every other arithmetic operator.
+    Expects: natural: the expression's own type, or None. ctx: the slot's type, or None.
+    Returns: `ctx` when it widens `natural` within its family (float to wider float,
+             integer to wider integer of the same sign family, integer to any float);
+             otherwise `natural` unchanged.
+    Mutates: nothing.
+    Fails:   returns `natural` when either side is None, an array, or not a sized
+             primitive.
+    Errors:  never.
 
-    Widen only — a context NEVER narrows a computation. `int8 c = <int64 expr>`
-    keeps the int64 width and then answers to the ordinary conversion rules; if
-    the context could narrow, it would silently change what the expression means.
-
-    Integer contexts widen integer results within the same sign family, and a
-    FLOAT context widens an integer result (`float32 c = a ^ b` computes in
-    float32). A sign-crossing context does not widen — that is a conversion, and
-    conversions are explicit (2026-08-25 ruling)."""
+    Widen only: a context NEVER narrows a computation. `int8 c = <int64 expr>` keeps the
+    int64 width and then answers to the ordinary conversion rules; if the context could
+    narrow, it would silently change what the expression means. A sign-crossing context
+    does not widen; that is a conversion, and conversions are explicit.
+    """
     if ctx is None or natural is None:
         return natural
     if getattr(ctx, "is_array", False) or getattr(ctx, "is_ndarray", False):
@@ -3398,31 +3909,48 @@ def _widen_to_ctx(natural: TypeRef, ctx: TypeRef | None) -> TypeRef:
 
 # ── literal typing: the rule lives in `compiler/common/literal_types.py` ─────────────
 #
-# Until 2026-09-08 the three functions below CARRIED the rule — what type a
-# literal takes with no context, in a slot, beside an operand — and
-# `evir/build_ir/lower_expr` carried a second copy that had drifted (a decimal
-# literal was `int64` here and `int32` there, and the IR shipped `int32`).
-# The rule now has ONE home in the shared root, both phases consult it, and
-# these are thin adapters: TypeRef in, TypeRef out, nothing decided here.
+# The rule — what type a literal takes with no context, in a slot, beside an
+# operand — has ONE home in the shared root, so the analyzer and build_ir
+# cannot drift apart; both consult it, and the two functions below are thin
+# adapters: TypeRef in, TypeRef out, nothing decided here.
 # `tests/test_literal_types.py` pins the rule; the adapters own only the
 # conversion between a `TypeRef` and the primitive NAME the rule speaks in.
 
 
-def _literal_default_type(expr) -> TypeRef:
-    """The type a literal takes with NO surrounding context.
-    The rule: `literal_types.default_type` — decimal is the default integer
-    (int64, climbing by magnitude only past what int64 holds); a hex or binary
-    spelling is `binary` when it fits an octet and its written unsigned width
-    otherwise; a char literal is char32 until a slot or operand narrows it."""
-    return TypeRef(literal_types.default_type(expr))
+# DEAD-CANDIDATE 2026-12-03 — no caller in compiler/ or tests/: the literal arms reach the rule
+# through _literal_ctx_type. Remove after a clean full run:
+# def _literal_default_type(expr) -> TypeRef:
+#     """Does:    gives the type a literal takes with NO surrounding context, as a TypeRef.
+#     When:    no caller in the compiler or tests; the literal arms reach the rule through
+#              _literal_ctx_type instead.
+#     Expects: expr: a literal node.
+#     Returns: TypeRef of `literal_types.default_type(expr)`: decimal is the default
+#              integer (int64, climbing by magnitude only past what int64 holds); a hex or
+#              binary spelling is `binary` when it fits an octet and its written unsigned
+#              width otherwise; a char literal is char32 until a slot or operand narrows it.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  none of its own; whatever literal_types raises propagates.
+#     """
+#     return TypeRef(literal_types.default_type(expr))
 
 
 def _literal_ctx_type(expr, ctx: TypeRef | None, *, negated: bool = False) -> TypeRef:
-    """A literal's type in a slot of known type: the slot's type when the VALUE
-    fits it, else the context-free default (`literal_types.ctx_type`). The slot
-    form of `_literal_adopts`, which is what lets it reach positions that have
-    no neighbour (`int8 x = 5`, `RETURN (5)`). `negated`: the literal sits
-    under a unary minus, so the fit is on the negated value."""
+    """Does:    gives a literal's type in a slot of known type: the slot's type when the
+             VALUE fits it, else the context-free default (`literal_types.ctx_type`).
+    When:    _compute_literal, for an integer, float or char literal; _compute_type, for
+             a literal under a unary sign.
+    Expects: expr: a literal node. ctx: the slot's type, or None. negated: True when the
+             literal sits under a unary minus, so the fit is tested on the negated value.
+    Returns: `ctx` itself when the slot won, so a slot carrying namespace/params survives
+             unchanged; otherwise a new TypeRef of the chosen name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; whatever literal_types raises propagates.
+
+    The slot form of `_literal_adopts`, which is what lets it reach positions that have no
+    neighbour (`int8 x = 5`, `RETURN (5)`).
+    """
     slot_name = getattr(ctx, "name", None) if ctx is not None else None
     chosen = literal_types.ctx_type(expr, slot_name, negated=negated)
     # Hand back the caller's own TypeRef when the slot won, so a slot carrying
@@ -3433,9 +3961,18 @@ def _literal_ctx_type(expr, ctx: TypeRef | None, *, negated: bool = False) -> Ty
 
 
 def _is_signed_literal(expr) -> bool:
-    """`-5` / `+5` / `-0.5`: a unary sign over a numeric literal, which the
-    parser keeps as UnaryExpr(sign, literal). For typing purposes it IS a
-    literal — one whose fit is tested on the signed value."""
+    """Does:    tests whether `expr` is a unary sign over a numeric literal (`-5`, `+5`,
+             `-0.5`), which the parser keeps as UnaryExpr(sign, literal).
+    When:    _is_literal_operand and _operand_adopts.
+    Expects: expr: any expression node.
+    Returns: True for `-` or `+` over an integer or float literal.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    For typing purposes a signed literal IS a literal, one whose fit is tested on the
+    signed value.
+    """
     return (
         isinstance(expr, UnaryExpr)
         and expr.op in ("-", "+")
@@ -3444,23 +3981,51 @@ def _is_signed_literal(expr) -> bool:
 
 
 def _is_literal_operand(expr) -> bool:
+    """Does:    tests whether an operand is a literal for adoption: an integer, float or
+             char literal, or a signed numeric literal.
+    When:    _literal_adopts and _band_literal_is_wider.
+    Expects: expr: an operand node.
+    Returns: True for such a literal.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return isinstance(expr, (*INTEGER_LITERALS, FloatLit, CharLit)) or _is_signed_literal(expr)
 
 
 def _operand_adopts(expr, other_type_name: str | None) -> str | None:
-    """`literal_types.adopts` for an operand that may be a signed literal."""
+    """Does:    applies `literal_types.adopts` to an operand that may be a signed literal.
+    When:    _literal_adopts, once per side.
+    Expects: expr: the operand node. other_type_name: the partner operand's type name,
+             or None.
+    Returns: the type name the literal adopts, testing the fit on the negated value
+             under a unary minus.
+    Mutates: nothing.
+    Fails:   returns None when the operand does not adopt.
+    Errors:  none of its own; whatever literal_types raises propagates.
+    """
     if _is_signed_literal(expr):
         return literal_types.adopts(expr.expr, other_type_name, negated=(expr.op == "-"))
     return literal_types.adopts(expr, other_type_name)
 
 
 def _literal_adopts(lexpr, lt: TypeRef, rexpr, rt: TypeRef):
-    """An untyped LITERAL adopts the other operand's type when its value fits
-    (`literal_types.adopts`). Returns the (possibly adjusted) `(lt, rt)`.
+    """Does:    lets an untyped LITERAL operand adopt the other operand's type when its value
+             fits (`literal_types.adopts`).
+    When:    _compute_type, for a BinaryExpr other than a shift, and for BAND only when
+             _band_literal_is_wider says so.
+    Expects: lexpr, rexpr: the operand nodes. lt, rt: their current types.
+    Returns: the (possibly adjusted) `(lt, rt)`: `(rt, rt)` when the left adopts,
+             `(lt, lt)` when the right does.
+    Mutates: nothing; the caller writes an adopted literal's type back to expr_types.
+    Fails:   returns `(lt, rt)` unchanged when both operands are literals or neither
+             adopts.
+    Errors:  none of its own; whatever literal_types raises propagates.
 
-    Only ONE side may adopt: two literals have no context to take, and the
-    default is the right answer for both. A typed variable never adopts. A
-    literal under a unary sign counts as a literal (`_is_signed_literal`)."""
+    Only ONE side may adopt: two literals have no context to take, and the default is the
+    right answer for both. A typed variable never adopts. A literal under a unary sign
+    counts as a literal (`_is_signed_literal`).
+    """
     if _is_literal_operand(lexpr) and _is_literal_operand(rexpr):
         return lt, rt
     if _operand_adopts(lexpr, getattr(rt, "name", None)) is not None:
@@ -3471,10 +4036,19 @@ def _literal_adopts(lexpr, lt: TypeRef, rexpr, rt: TypeRef):
 
 
 def _band_literal_is_wider(expr, lt: TypeRef, rt: TypeRef) -> bool:
-    """For a `BAND` with one literal operand: is the literal's own type wider
-    than its typed partner's? Only then does the literal adopt (see the
-    BinaryExpr arm of `type_expr`): a mask narrower than its partner is the
-    narrowing BAND exists to state, and adopting would widen it back."""
+    """Does:    tests, for a `BAND` with exactly one literal operand, whether the literal's
+             own type is wider than its typed partner's.
+    When:    _compute_type, for a BAND BinaryExpr, deciding whether the literal adopts.
+    Expects: expr: the BinaryExpr. lt, rt: the left and right operand types.
+    Returns: True only when both are sized primitives and the literal's bit width is the
+             greater.
+    Mutates: nothing.
+    Fails:   returns False for no literal or two, a non-primitive side, or an unsized one.
+    Errors:  never.
+
+    Only a wider literal adopts: a mask narrower than its partner is the narrowing BAND
+    exists to state, and adopting would widen it back.
+    """
     if _is_literal_operand(expr.left) == _is_literal_operand(expr.right):
         return False  # no literal, or two: nothing adopts
     literal_type, partner_type = (lt, rt) if _is_literal_operand(expr.left) else (rt, lt)
@@ -3491,47 +4065,46 @@ def _band_literal_is_wider(expr, lt: TypeRef, rt: TypeRef) -> bool:
     return literal.bit_width > partner.bit_width
 
 
-_SHIFT_OPS: frozenset[str] = frozenset(
-    {"LSHIFT", "RSHIFT", "ASHIFT", "LROTATE", "RROTATE"}
-)  # gh #554
+_SHIFT_OPS: frozenset[str] = frozenset({"LSHIFT", "RSHIFT", "ASHIFT", "LROTATE", "RROTATE"})
 
 
 def _bitwise_type(op: str, lt: TypeRef, rt: TypeRef) -> TypeRef:
-    """Result type of a bitwise operator, from the operator's own algebra.
+    """Does:    gives the result type of a keyword-bitwise operator from the operator's own
+             width algebra.
+    When:    _binop_type, for every bitwise operator; tests/test_octet_rules.py.
+    Expects: op: the operator (BAND, BOR, BXOR, or a shift/rotate). lt, rt: the operand
+             types.
+    Returns: a shift or rotate: int32 for a char LHS, else `lt`. Otherwise int32 when
+             either operand is a char; BAND: the NARROWER operand, the unsigned one at
+             equal width; BOR / BXOR: the WIDER operand.
+    Mutates: nothing.
+    Fails:   returns `lt` whenever either side is not a sized integer primitive (a type
+             parameter, an enum, `number`): unknown widths make "narrower" meaningless,
+             and the old behaviour is the safe answer there.
+    Errors:  never.
 
-    Ruled 2026-08-25 (Brian). Replaces "bitwise preserves the LHS operand type",
-    which was order-dependent and whose own comment deferred the real rules
-    ("full rules wait for L-3").
+    Not "bitwise preserves the LHS operand type", which is order-dependent. BAND takes the
+    narrower operand because an AND cannot set a bit neither side has, so `cp BAND 0x3F` is
+    six bits wide whatever `cp` is. BOR / BXOR take the wider because either can set any bit
+    either side has. A shift takes the LHS because the RHS is a COUNT, not a value in the
+    same domain: taking the narrower of `cp RSHIFT 6` would type the result by the width of
+    the number 6, which is nonsense.
 
-      BAND          the NARROWER operand. An AND cannot set a bit neither side
-                    has, so `cp BAND 0x3F` is six bits wide whatever `cp` is.
-      BOR / BXOR    the WIDER operand. Either can set any bit either side has.
-      shifts/rotates the LHS. The RHS is a COUNT, not a value in the same
-                    domain — taking the narrower of `cp RSHIFT 6` would type the
-                    result by the width of the number 6, which is nonsense.
+    Signedness: when the two differ, the UNSIGNED side wins for BAND. `x BAND 0xFF` lands
+    in [0, 255] no matter how `x` is signed, so the unsigned reading is the accurate one.
+    (Consequence worth knowing: the result then needs an explicit conversion to go back
+    into a signed slot, because unsigned -> signed is a sign-mix in the widening lattice.)
 
-    Signedness: when the two differ, the UNSIGNED side wins for BAND. `x BAND 0xFF`
-    lands in [0, 255] no matter how `x` is signed, so the unsigned reading is the
-    accurate one. (Consequence worth knowing: the result then needs an explicit
-    conversion to go back into a signed slot, because unsigned -> signed is a
-    sign-mix in the widening lattice.)
-
-    A CHAR operand short-circuits all of the above to `int32` (Brian, 2026-09-18).
+    A CHAR operand short-circuits all of the above to `int32`.
     I.D.i(b.ii) and (e) both say the keyword-bitwise result on a code point is
-    INTEGER-typed and not a code point — "each operand contributes its storage
-    bits to an integer-typed result" — so the result lands in an integer slot with
-    no door, and landing it in a `char` slot is the crossing that owes one
-    (E10096). The width is `int32` regardless of the char width: a bitwise result
-    is a number over bits, and `int32` is the same count type the char DISTANCE
-    of (c.ii) already yields, so the two integer answers a code point can produce
-    agree. For a SHIFT only the LHS counts — the RHS is a count, not a value in
-    the same domain (the same reason the shift branch below reads `lt`), so
-    `word LSHIFT c` stays `word`'s type rather than being narrowed to int32 by
-    its count.
-
-    Falls back to `lt` whenever either side is not a fixed-width primitive — a
-    type parameter, an enum, `number`. Unknown widths make "narrower" meaningless,
-    and the old behaviour is the safe answer there."""
+    INTEGER-typed and not a code point ("each operand contributes its storage bits to an
+    integer-typed result"), so the result lands in an integer slot with no door, and
+    landing it in a `char` slot is the crossing that owes one (E10096). The width is
+    `int32` regardless of the char width: a bitwise result is a number over bits, and
+    `int32` is the same count type the char DISTANCE of (c.ii) already yields. For a
+    SHIFT only the LHS counts, so `word LSHIFT c` stays `word`'s type rather than being
+    narrowed to int32 by its count.
+    """
     lp = primitives.get(primitives.canonical(lt.name) or lt.name) if lt and lt.name else None
     rp = primitives.get(primitives.canonical(rt.name) or rt.name) if rt and rt.name else None
     # I.D.i(b.ii)/(e): a code-point operand yields an INTEGER result, never a char.
@@ -3562,12 +4135,28 @@ def _bitwise_type(op: str, lt: TypeRef, rt: TypeRef) -> TypeRef:
 
 
 def _spelled(t: TypeRef) -> tuple:
-    """A TypeRef as written — name, namespace and arguments — without its position."""
+    """Does:    reduces a TypeRef to how it is written (name, namespace and arguments,
+             recursively), without its position.
+    When:    _binop_type, comparing the two Set operands of a set-algebra operator.
+    Expects: t: a TypeRef.
+    Returns: a nested tuple `(name, namespace, (args...))`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (t.name, t.namespace, tuple(_spelled(p) for p in (t.params or [])))
 
 
 def _is_set_type(t: TypeRef) -> bool:
-    """`Set[…]`, or the instance a Set use is retargeted to (`ENVZN:Set[int32,…]`)."""
+    """Does:    tests whether a type is `Set[...]`, or the instance a Set use is retargeted
+             to (`ENVZN:Set[int32,...]`).
+    When:    _binop_type, for the set-algebra operators.
+    Expects: t: a TypeRef.
+    Returns: True for a Set or a Set instance.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = t.name or ""
     if template_names.is_instance_name(name):
         return template_names.origin(name)[1] == "Set"
@@ -3583,12 +4172,23 @@ _CLASS_ARITH_METHOD = {
 
 
 def _class_operator_result(op: str, lt, rt, tables) -> "TypeRef | None":
-    """The declared result of a class's own arithmetic OPERATOR (`DateTime - DateTime`
-    is a TimeDuration), chosen among the class's overloads by the right operand's
-    type; None when the left operand is no such class or the overload is not
-    certain. It was typed by `_binop_type`, which sees no class, so every
-    `later - base` had no type and every claim built on it stayed owed (census,
-    Phase 9 of 11, step 4). A generic class is left to the instance."""
+    """Does:    gives the declared result of a class's own arithmetic OPERATOR (`DateTime -
+             DateTime` is a TimeDuration), choosing among the class's overloads by the
+             right operand's type.
+    When:    _compute_type, for every BinaryExpr, before _binop_type.
+    Expects: op: the operator. lt, rt: the operand types. tables: the SymbolTables.
+    Returns: the one matching overload's declared return type (None when it declares no
+             RETURNS).
+    Mutates: nothing.
+    Fails:   returns None for an operator other than `+ - * /`, a missing or primitive
+             left operand, a left type that names no class, a generic class (left to
+             the instance), or no single one-parameter overload matching the right
+             operand's type name.
+    Errors:  never.
+
+    `_binop_type` sees no class, so typed there every `later - base` would have no type
+    and every claim built on it would stay owed.
+    """
     name = _CLASS_ARITH_METHOD.get(op)
     if (
         name is None
@@ -3618,7 +4218,33 @@ def _class_operator_result(op: str, lt, rt, tables) -> "TypeRef | None":
 
 
 def _binop_type(op: str, lt: TypeRef, rt: TypeRef) -> TypeRef:
-    """Type of a binary expression by op kind."""
+    """Does:    gives the type of a binary expression from its operator kind and operand
+             types.
+    When:    _compute_type, for a BinaryExpr no class operator answers.
+    Expects: op: the operator. lt, rt: the operand types (after literal adoption).
+    Returns: boolean for a comparison or logical operator; _bitwise_type's answer for a
+             bitwise one; uint64 for hash-combine `#` (I.F.ii(a)); the operands' own
+             Set type for `|+|`, `|&|`, `|-|` when both are the same Set. For wrapping
+             `&+ &- &*` (I.F.ii(a.iv)), integer operands only: an octet offset, else the
+             common integer type. For `+ - * / ~/ %`: an N-D operand (left preferred)
+             for `+ - *`; String for `+` with a String; the wider value class
+             when an operand is number, complex or decimal128 and the class defines
+             the operator; a char offset or distance (_char_arith_type); an octet
+             offset; else the common numeric type, with `~/` floored to int64 when that
+             type is not an integer (I.F.ii).
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for anything else: two different Set types (E2035
+             refuses them), a non-integer wrapping operand (E2127), an operator a value
+             class does not define (E2019), a non-numeric pair.
+    Errors:  never.
+
+    `/` yields float ONLY when an operand is already a float: integer / integer stays
+    integer division. The value-class arm covers all three value classes: `number` and
+    `complex` are absent from `_NUMERIC_TYPES`, so the numeric arm would answer UNKNOWN
+    for `float32 + number`, and every slot-conformance arm returns early on that. When
+    two value classes meet the wider one (ℝ ⊂ ℂ) wins, so `n + c` types `complex`; the
+    LEFT one winning would admit `number r = n + c`, which has no lowering.
+    """
     if op in _COMPARISON_OPS or op in _LOGICAL_OPS:
         return _T_BOOLEAN
     if op in _BITWISE_OPS:
@@ -3649,12 +4275,11 @@ def _binop_type(op: str, lt: TypeRef, rt: TypeRef) -> TypeRef:
             return TypeRef(common)
         return UNKNOWN_TYPE
 
-    # Arithmetic ops (+, -, *, /, ~/, %). Part F: the result is the common
-    # numeric type the operands widen to (so `int32 * int64` is int64, not the
-    # LHS int32), falling back to the LHS for sign-mixed / incompatible pairs.
-    # (`/`→float64 and the `~/` integer-result shaping land in step 3.)
+    # Arithmetic ops (+, -, *, /, ~/, %). The result is the common numeric type
+    # the operands widen to (so `int32 * int64` is int64, not the LHS int32),
+    # falling back to the LHS for sign-mixed / incompatible pairs.
     if op in ("+", "-", "*", "/", "~/", "%"):
-        # #31 whole-array element-wise arithmetic: `b + c` / `b - c` / `b * c`
+        # Whole-array element-wise arithmetic: `b + c` / `b - c` / `b * c`
         # where an operand is a dense N-D array → an ND result of the same shape
         # (the ND operand's type — left preferred). Checked BEFORE the numeric-
         # scalar arm, since the ND element name (`float64`) is itself numeric.
@@ -3672,25 +4297,21 @@ def _binop_type(op: str, lt: TypeRef, rt: TypeRef) -> TypeRef:
         # — cohort-preserving for decimal128, ℝ ⊂ ℂ for complex, subtype-recording
         # for number. A mixed int/float operand widens in (I.D.i(g)).
         #
-        # GENERALIZED from decimal128 to all three on 2026-09-19 (Phase 8 family
-        # #3, Brian's ruling R1). `number` and `complex` are absent from
-        # `_NUMERIC_TYPES`, so the numeric arm below answered UNKNOWN for
-        # `float32 + number` and `float32 * complex` — and EVERY slot-conformance
-        # arm returns early on an UNKNOWN type. That one wrong answer is the whole
-        # cause of the float matrix's 106 arithmetic BROKEN rows: the crossing was
-        # admitted into all four slots (`binM`/`binP`/`binI`/`binB`) and then
-        # refused by clang. Exactly the shape the boolean family's 71 rows had
-        # (`boolean` absent from `_NUMERIC_TYPES`, 2026-09-19).
+        # All three value classes, not decimal128 alone. `number` and `complex`
+        # are absent from `_NUMERIC_TYPES`, so the numeric arm below would answer
+        # UNKNOWN for `float32 + number` and `float32 * complex` — and EVERY
+        # slot-conformance arm returns early on an UNKNOWN type, so the crossing
+        # would be admitted into every slot and then refused by clang.
         #
         # An operator the class does not define stays UNKNOWN here and is REFUSED
         # by `expr_diagnostics` (E2019) — typing `f % n` as `number` would admit
         # `number r = f % n`, for which no lowering exists at all.
         # Two value classes meet: the WIDER one is the domain. `number` widens
         # into `complex` (ℝ ⊂ ℂ, `primitives.widens_to`), so `n + c` is complex
-        # in either operand order. Until 2026-09-24 the LEFT operand won, so
-        # `n + c` typed `number` — admitting `number r = n + c`, which has no
-        # lowering (primitive matrix, class B). decimal128 against either of
-        # the other two is refused by E2121, so it never needs a winner here.
+        # in either operand order. The LEFT operand winning would type `n + c`
+        # `number` — admitting `number r = n + c`, which has no lowering.
+        # decimal128 against either of the other two is refused by E2121, so it
+        # never needs a winner here.
         _lvc, _rvc = _value_class_of(lt), _value_class_of(rt)
         _vc = "complex" if "complex" in (_lvc, _rvc) else _lvc or _rvc
         if _vc is not None:
@@ -3711,34 +4332,44 @@ def _binop_type(op: str, lt: TypeRef, rt: TypeRef) -> TypeRef:
                 return offset
             common = primitives.common_numeric(lt.name, rt.name) or lt.name
             if op == "~/":
-                # §28.3: `~/` floor-division yields an integer-shaped value;
+                # I.F.ii: `~/` floor-division yields an integer-shaped value;
                 # a float operand floors to int64.
                 cp = primitives.get(common)
                 is_int = cp is not None and cp.kind in ("signed_int", "unsigned_int")
                 return TypeRef(common) if is_int else TypeRef("int64")
             # `+ - * / %`: widen to the common type. `/` yields float ONLY when
-            # an operand is already a float (mixed/float-operand-only, §28.3
-            # amended) — integer/integer `/` stays integer division.
+            # an operand is already a float (I.F.ii) — integer/integer `/`
+            # stays integer division.
             return TypeRef(common)
         return UNKNOWN_TYPE
     return UNKNOWN_TYPE
 
 
 def _char_arith_type(op: str, lt: TypeRef, rt: TypeRef) -> "TypeRef | None":
-    """The two arithmetic shapes a CODE POINT admits (I.D.i(b.ii), Brian's
-    ruling of 2026-09-10) — or None when the pair is neither, in which case
-    the ordinary arms answer and `char_diagnostics` refuses with E2150.
+    """Does:    gives the type of one of the two arithmetic shapes a CODE POINT admits
+             (I.D.i(b.ii)).
+    When:    _binop_type, before the numeric arm (a char is not in `_NUMERIC_TYPES`);
+             octet_diagnostics and operator_proofs, asking whether a pair is admitted.
+    Expects: op: the operator. lt, rt: the operand types.
+    Returns: OFFSET `c + n`, `n + c`, `c - n` (an integer partner, a hex literal's
+             `binary` included) -> the CHAR operand's own type; DISTANCE `c1 - c2` at
+             one width -> int32.
+    Mutates: nothing.
+    Fails:   returns None when the pair is neither shape (the ordinary arms then answer
+             and `char_diagnostics` refuses with E2150): an operator other than `+`/`-`,
+             no char operand, `c + c`, a mixed-width distance, a float / decimal /
+             boolean partner, or `n - c`.
+    Errors:  never.
 
-      OFFSET    `c + n`, `n + c`, `c - n`   ->  the CHAR operand's own type
-      DISTANCE  `c1 - c2` (same width)      ->  `int32`
-
-    The offset yields the char type — not the partner's, as the octet's does —
-    because a code point moved by an integer is still a code point; the result
-    is range-checked at RUNTIME against that width's code-unit range
-    (`ev_check_char32_add_*`), never widened into the partner's domain. The
-    distance is a count of code points and is signed, so `int32` carries it
-    whatever the char width. `int - char` is deliberately absent: subtracting a
-    code point from a number names nothing, and is E2150."""
+    The offset yields the char type, not the partner's as the octet's does, because a code
+    point moved by an integer is still a code point; the result is range-checked at
+    RUNTIME against that width's code-unit range (`ev_check_char32_add_*`), never widened
+    into the partner's domain. The distance is a count of code points and is signed, so
+    `int32` carries it whatever the char width. `int - char` is deliberately absent:
+    subtracting a code point from a number names nothing, and is E2150. `binary` is
+    admitted as a partner for the LITERAL (`c - 0x20`, the case-shift idiom); a genuine
+    octet VALUE beside a char is E2139.
+    """
     if op not in ("+", "-"):
         return None
     lp = (
@@ -3776,22 +4407,27 @@ def _char_arith_type(op: str, lt: TypeRef, rt: TypeRef) -> "TypeRef | None":
 
 
 def _octet_offset_type(op: str, lp, rp, lt: TypeRef, rt: TypeRef) -> "TypeRef | None":
-    """The natural type of an OFFSET between an octet and an integer — `b + n`,
-    `n - b`, `b &+ n` — or None when the pair is not that shape.
+    """Does:    gives the natural type of an OFFSET between an octet and an integer (`b + n`,
+             `n - b`, `b &+ n`).
+    When:    _binop_type, in the wrapping arm and the numeric arithmetic arm.
+    Expects: op: the operator. lp, rp: the operands' primitive records, or None. lt, rt:
+             the operand types (not read).
+    Returns: the integer partner's own type, or int16 when that partner is an 8-bit
+             SIGNED integer (it cannot hold the octet's 0..255, so `0xFF - n` would read
+             as -1 - n).
+    Mutates: nothing.
+    Fails:   returns None when the pair is not that shape: an operator other than
+             `+ - &+ &-` (a product with an octet is E2135 whatever its partner), a
+             missing record, two octets or none, or a float / decimal partner (E2139's).
+    Errors:  never.
 
-    An octet joins nothing in `widens_to`, so `common_numeric` answered None and
-    the arithmetic arm fell back to the LEFT operand: `b + n` typed `binary`
-    and `n + b` typed `int32`, which is why one was admitted into an octet slot
-    and the other refused (the probe matrix, 2026-09-08). Brian's ruling: the
-    offset "should be able to conform to whatever the LHS expects" — `int32 i =
-    b + n` and `binary b = b + n` are both legal, the second checked at runtime
-    for the 0x00..0xFF range. The natural type is therefore the NUMBER's, since
-    that is the domain the sum is computed in; the octet slot takes it through
-    the `_octet_offset_into_octet` carve-out in `expr_diagnostics`. One
-    exception: an 8-bit SIGNED partner cannot hold the octet's 0..255, so the
-    pair computes at int16 — otherwise `0xFF - n` would be read as -1 - n.
-
-    Only `+ - &+ &-`: a product with an octet is E2135 whatever its partner.
+    An octet joins nothing in `widens_to`, so `common_numeric` answers None, and falling
+    back to the LEFT operand would type `b + n` `binary` and `n + b` `int32`, admitting
+    one into an octet slot and refusing the other. THE RULE: the offset conforms to
+    whatever the LHS expects, so `int32 i = b + n` and `binary b = b + n` are both
+    legal, the second checked at runtime for the 0x00..0xFF range. The natural type is
+    therefore the NUMBER's, since that is the domain the sum is computed in; the octet
+    slot takes it through the `_octet_offset_into_octet` carve-out in `expr_diagnostics`.
     """
     if op not in ("+", "-", "&+", "&-") or lp is None or rp is None:
         return None
@@ -3806,7 +4442,19 @@ def _octet_offset_type(op: str, lp, rp, lt: TypeRef, rt: TypeRef) -> "TypeRef | 
 
 
 def _unop_type(op: str, t: TypeRef) -> TypeRef:
-    """Type of a unary expression by op kind."""
+    """Does:    gives the type of a unary expression from its operator kind.
+    When:    _compute_type, for a UnaryExpr that is not a signed literal;
+             tests/test_octet_rules.py.
+    Expects: op: the operator as the parser spells it. t: the operand's type.
+    Returns: the operand type for postfix factorial `!post`, the signs, `~`, and every
+             increment / decrement spelling (`++`, `++pre`, `++post`, and the `--`
+             forms); boolean for `NOT` / `!` / `not`; uint64 for the hash `#`
+             (I.F.ii(a)); int32 for `BNOT` on a char.
+    Mutates: nothing.
+    Fails:   returns UNKNOWN_TYPE for any other operator, `BNOT` on a non-char included
+             (a pre-existing gap).
+    Errors:  never.
+    """
     if op == "!post":
         # Postfix factorial — integer operand, result is the operand type.
         # A non-integer operand is rejected at emit time (factorial is
@@ -3821,7 +4469,7 @@ def _unop_type(op: str, t: TypeRef) -> TypeRef:
         # I.D.i(b.ii)/(e): the keyword-bitwise family on a code point yields an
         # INTEGER result, not a code point — so `BNOT c` is int32 and landing it
         # back in a char slot is the crossing that owes a door (E10096). Same
-        # width rule as the binary family in `_bitwise_type`. (Brian, 2026-09-18.)
+        # width rule as the binary family in `_bitwise_type`.
         # NOTE: `BNOT` on a non-char operand still falls through to UNKNOWN_TYPE
         # below, as it always has — a separate, pre-existing gap, untouched here.
         p = primitives.get(primitives.canonical(t.name) or t.name) if t and t.name else None
@@ -3853,11 +4501,18 @@ _ITER_ELEMENT_IFACES = frozenset(
 
 
 def _iter_iface_element_arg(reference) -> TypeRef | None:
-    """The element type-arg of an EXTENDS/IMPLEMENTS edge ref that names an
-    iterator interface, e.g. `ObjectIterator[Row]` → `Row`,
-    `ns::ReferenceIterator[K]` → `K`, read from the ref's `params`. None if the
-    edge is not an iterator interface, carries no argument, or names an instance
-    (whose argument the ref's `origin` keeps)."""
+    """Does:    reads the element type argument off an EXTENDS / IMPLEMENTS edge that names
+             an iterator interface: `ObjectIterator[Row]` -> `Row`,
+             `ns::ReferenceIterator[K]` -> `K`.
+    When:    _class_iterator_element, for each edge of a concrete iterator class (build_ir's
+             type_inference keeps its own copy).
+    Expects: reference: an edge TypeRef.
+    Returns: the first of the edge's `params`.
+    Mutates: nothing.
+    Fails:   returns None when the edge names no iterator interface, carries no
+             argument, or names an instance (whose argument its `origin` keeps).
+    Errors:  never.
+    """
     if getattr(reference, "origin", None) is not None or reference.name not in _ITER_ELEMENT_IFACES:
         return None
     params = list(getattr(reference, "params", None) or [])
@@ -3865,21 +4520,33 @@ def _iter_iface_element_arg(reference) -> TypeRef | None:
 
 
 def _class_iterator_element(class_name, tables) -> TypeRef | None:
-    """Element type a class yields under FOR-IN, derived from its
-    `iterator()` method's return type: the iterator interface's `OF T`,
-    read directly when `iterator()` returns an interface, or one hop
-    through the concrete iterator class it names (substituting that
-    iterator's own type parameters). Returns None when the class exposes
-    no `iterator()` or the element can't be resolved — the FOR-IN then
-    falls back to UNKNOWN, exactly as before. This is what makes a
-    user/heap class (e.g. a `DataFrame` yielding `Row` via an
-    ObjectIterator) FOR-IN-typeable (Bug #331)."""
+    """Does:    derives the element type a class or interface yields under FOR-IN from its
+             `iterator()` method's return type.
+    When:    _element_type_of, when no built-in iterable shape matched.
+    Expects: class_name: the iterable's type name, or None. tables: the SymbolTables.
+    Returns: when `iterator()` returns an iterator interface (or an instance of one,
+             answered through its origin), that interface's `OF T`. When it returns a
+             concrete iterator class, the element from that class's IMPLEMENTS /
+             EXTENDS edges: a retargeted edge's argument first, then each edge in turn,
+             a bare type parameter bound to the return type's argument.
+    Mutates: nothing.
+    Fails:   returns None when there are no tables, no class or interface of that name,
+             no `iterator()` or no return type, or the element cannot be resolved; the
+             FOR-IN then falls back to UNKNOWN, exactly as before.
+    Errors:  never.
+
+    This is what makes a user/heap class (e.g. a `DataFrame` yielding `Row` via an
+    ObjectIterator) FOR-IN-typeable. An INTERFACE declares `iterator()` too:
+    a `Dictionary[K, V, H]` local is typed by the interface, whose `iterator()`
+    RETURNS `ReferenceIterator OF K`; without the interface lookup the loop variable would
+    be UNKNOWN and every read of the key would die at IR build as E9039.
+    """
     classes = getattr(tables, "classes", None) if tables else None
     if not classes:
         return None
     cls = classes.get(class_name)
     if cls is None:
-        # An INTERFACE declares `iterator()` too (gh #447): a `Dictionary[K, V, H]`
+        # An INTERFACE declares `iterator()` too: a `Dictionary[K, V, H]`
         # local is typed by the interface, whose `iterator()` RETURNS
         # `ReferenceIterator OF K`. Without this the loop variable was UNKNOWN and
         # every read of the key died at IR build as E9039.
@@ -3901,7 +4568,7 @@ def _class_iterator_element(class_name, tables) -> TypeRef | None:
         return None
     rtname = getattr(rt, "name", None)
     # Case 1: iterator() returns an iterator interface directly — or an instance
-    # of one, answered through its origin (M2/M3).
+    # of one, answered through its origin.
     if template_uses.head(rt) in _ITER_ELEMENT_IFACES:
         params = template_uses.type_args(rt, tables)
         if not params:
@@ -3949,11 +4616,25 @@ def _class_iterator_element(class_name, tables) -> TypeRef | None:
 def _element_type_of(
     iterable_expr, scope: Scope, tables: SymbolTables, expr_types: dict[int, TypeRef]
 ) -> TypeRef | None:
-    """Extract the element type of an iterable expression. T[] → T;
-    Iterator[T] / Set[T] / LinkedList[T] / etc. → T (first param);
-    Dictionary[K, V] → V (mostly — caller-dependent); a class exposing
-    `iterator()` → its iterator's element type (Bug #331). Used by FOR-IN
-    body scope construction."""
+    """Does:    gives the element type a FOR-IN / FOR-EACH loop variable takes from its
+             iterable.
+    When:    _walk_stmt, building the body scope of a ForInStmt or ForEachStmt.
+    Expects: iterable_expr: the iterable node. scope: the lexical Scope. tables: the
+             SymbolTables. expr_types: the side table.
+    Returns: `T[]` -> T; Iterator / BidirectionalIterator / RandomAccessIterator / Set /
+             LinkedList / Stack / Queue / Deque / SortedList (or an instance of one) ->
+             its first type argument; String -> char; any other class or interface ->
+             what its `iterator()` yields, with the collection's type
+             parameters substituted by the receiver's arguments.
+             A Dictionary takes this last path, so it yields what its `iterator()`
+             yields.
+    Mutates: expr_types, through type_expr when the iterable is not yet typed.
+    Fails:   returns None for an UNKNOWN_TYPE iterable or an element it cannot resolve.
+    Errors:  none of its own; an exception from type_expr propagates.
+
+    Left unsubstituted, a loop over `Array[int32]` typed its variable as `T`, and the
+    int32 overflow check on arithmetic over it was dropped.
+    """
     t = type_expr(iterable_expr, scope, tables, expr_types)
     if t is UNKNOWN_TYPE:
         return None
@@ -3980,9 +4661,9 @@ def _element_type_of(
     element = _class_iterator_element(getattr(t, "name", None), tables)
     # The element comes back in terms of the COLLECTION's own type parameters
     # (`Array[T]`'s iterator yields `T`); the receiver's arguments say what `T`
-    # is here. Left unsubstituted, a loop over `Array[int32]` typed its variable
-    # as `T`, and the int32 overflow check on arithmetic over it was dropped
-    # (envzn-internals #377).
+    # is here. Left unsubstituted, a loop over `Array[int32]` would type its
+    # variable as `T`, and the int32 overflow check on arithmetic over it would
+    # be dropped.
     if element is not None and getattr(t, "params", None):
         collection_class = (getattr(tables, "classes", None) or {}).get(t.name)
         collection_type_params = list(getattr(collection_class, "type_params", None) or [])
@@ -3993,12 +4674,21 @@ def _element_type_of(
 def _edge_type_in_child_terms(
     reference: TypeRef, recv_t: TypeRef, type_param_names: list[str]
 ) -> TypeRef:
-    """A supertype edge as the type the child's receiver sees: the parent's name
-    and module qualifier (an instance keeps its own name) with each of the
-    edge's arguments rebound in the CHILD's terms. `Stack[T] EXTENDS Array[T]`
-    with receiver `Stack<DataValueFrame>` is `Array<DataValueFrame>`, so the
-    parent's own vocabulary (`ArrayIterator[T]`) comes back already concrete."""
-    # The parent's name with its qualifier apart (Phase 8 of 11, step 6b).
+    """Does:    rebuilds a supertype edge as the type the child's receiver sees: the parent's
+             name and module qualifier (an instance keeps its own name), each argument
+             rebound in the CHILD's terms.
+    When:    _resolve_field_type and _resolve_method_return_type, at each hop up an
+             EXTENDS chain.
+    Expects: reference: the edge's TypeRef. recv_t: the child receiver's TypeRef.
+             type_param_names: the child declaration's type parameters.
+    Returns: a new TypeRef. `Stack[T] EXTENDS Array[T]` with receiver
+             `Stack<DataValueFrame>` is `Array<DataValueFrame>`, so the parent's own
+             vocabulary (`ArrayIterator[T]`) comes back already concrete.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    # The parent's name with its qualifier apart.
     return TypeRef(
         reference.name,
         namespace=reference.namespace,
@@ -4010,17 +4700,24 @@ def _edge_type_in_child_terms(
 
 
 def _substitute_type_params(t: TypeRef, recv_t: TypeRef, type_param_names: list[str]) -> TypeRef:
-    """Substitute type-parameter names in `t` with the receiver's
-    instantiation args. Used when reading a parametric class's field
-    types from outside.
+    """Does:    replaces type-parameter names in `t` with the receiver's instantiation
+             arguments.
+    When:    reading a parametric declaration from outside: _resolve_field_type,
+             _resolve_method_return_type, _resolve_index_type, _element_type_of and
+             _edge_type_in_child_terms.
+    Expects: t: the declared TypeRef. recv_t: the receiver, whose `params` are the
+             arguments. type_param_names: the declaration's parameter names, in order.
+    Returns: `t` with every parameter name replaced, at any depth of its argument tree.
+             Example: `LinkedList[T].head` declared `LinkedListNode[T]`, read on
+             `LinkedList<int32>`, gives `LinkedListNode<int32>`.
+    Mutates: nothing.
+    Fails:   returns `t` unchanged when there are no parameter names, the receiver has
+             no arguments, or the two counts differ.
+    Errors:  never.
 
-    Example: LinkedList[T].head is declared as `LinkedListNode[T]`. When
-    the receiver is `LinkedList<int32>`, the field type should resolve
-    to `LinkedListNode<int32>` — substitute T → int32.
-
-    MVP: replaces top-level name and recurses one level into params.
-    Doesn't handle nested type-param refs in deep param trees; rare
-    enough that we'll lift when a real consumer hits it.
+    A node it rebuilds keeps the array, optional, fixed-dims and SSO flags but not the
+    REFERENCE / MUTABLE REFERENCE flags (hence `_stamp_mirror_kind`); a leaf that is no
+    parameter comes back as the same object.
     """
     if not type_param_names or not recv_t.params:
         return t
@@ -4029,7 +4726,22 @@ def _substitute_type_params(t: TypeRef, recv_t: TypeRef, type_param_names: list[
     sub_map = dict(zip(type_param_names, recv_t.params))
 
     def sub(tref: TypeRef) -> TypeRef:
-        """Replace a type-parameter name in `tref` with its bound TypeRef from `sub_map`."""
+        """Does:    rewrites one TypeRef, replacing a type-parameter name with its bound
+                 TypeRef in `sub_map` and recursing into its arguments.
+        When:    _substitute_type_params, on the declared type, then on each argument.
+        Expects: tref: a TypeRef.
+        Returns: for a parameter, the bound type, the array / optional / fixed-dims / SSO
+                 flags merged from both sides; for a type with arguments, a rebuilt type
+                 keeping its storage-wrapper flags (SSO `T[N+]` / fixed `T[N]`); otherwise
+                 `tref` itself.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        Dropping the storage-wrapper flags rebuilt a parametric SSO field type (e.g.
+        `CollisionNode[K,V,HASH][2+]`) as the bare element, mistyping the field reference as
+        the value class instead of the array.
+        """
         if tref.name in sub_map:
             replacement = sub_map[tref.name]
             return TypeRef(
@@ -4058,74 +4770,3 @@ def _substitute_type_params(t: TypeRef, recv_t: TypeRef, type_param_names: list[
         return tref
 
     return sub(t)
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the hand-rolled walk `reclassify_fixed_array_dims` used before
-# the node index (Phase 7 step 7): INIT + METHOD bodies, RECOVER arms read from `handlers`.
-# Replaced by `owned(index, "VarDecl")`; remove after a clean full-suite run.
-# for c in program.classes:
-#     for f in c.fields:
-#         _reclassify_typeref(f.type, c.name, tables)
-#     all_inits = []
-#     if c.init is not None:
-#         all_inits.append(c.init)
-#     all_inits.extend(getattr(c, "extra_inits", []) or [])
-#     for ii in all_inits:
-#         _reclassify_in_block(ii.body, c.name, tables)
-#     for m in c.methods:
-#         _reclassify_in_block(m.body, c.name, tables)
-#
-# def _reclassify_in_block(stmts: list, class_name: str,
-#                            tables: SymbolTables) -> None:
-#     """Recursively visit every VarDecl in a statement list and reclassify
-#     its TypeRef. Walks into all structured-statement bodies (IF / WHILE /
-#     FOR / MATCH / etc.) so locals declared inside nested control flow
-#     are reached."""
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         if isinstance(s, VarDecl):
-#             _reclassify_typeref(s.type, class_name, tables)
-#             continue
-#         if isinstance(s, IfStmt):
-#             _reclassify_in_block(s.if_clause.body, class_name, tables)
-#             for ec in (s.elif_clauses or []):
-#                 _reclassify_in_block(ec.body, class_name, tables)
-#             if s.else_body:
-#                 _reclassify_in_block(s.else_body, class_name, tables)
-#             continue
-#         if isinstance(s, WhileStmt):
-#             _reclassify_in_block(s.body, class_name, tables)
-#             continue
-#         if isinstance(s, ForStmt):
-#             _reclassify_in_block(s.body, class_name, tables)
-#             continue
-#         if isinstance(s, ForInStmt):
-#             _reclassify_in_block(s.body, class_name, tables)
-#             continue
-#         if isinstance(s, ForEachStmt):
-#             _reclassify_in_block(s.body, class_name, tables)
-#             continue
-#         if isinstance(s, LoopIterStmt):
-#             _reclassify_in_block(s.body, class_name, tables)
-#             continue
-#         if isinstance(s, CStyleForStmt):
-#             # The init is a VarDecl whose type can also be fixed-array.
-#             if isinstance(s.init, VarDecl):
-#                 _reclassify_typeref(s.init.type, class_name, tables)
-#             _reclassify_in_block(s.body, class_name, tables)
-#             continue
-#         if isinstance(s, MatchStmt):
-#             for wc in (s.when_clauses or []):
-#                 _reclassify_in_block(wc.body, class_name, tables)
-#             if s.none_body:
-#                 _reclassify_in_block(s.none_body, class_name, tables)
-#             continue
-#         if isinstance(s, TryStmt):
-#             # TryStmt body + handler bodies. Defensive getattr in case
-#             # the shape evolves.
-#             _reclassify_in_block(getattr(s, "body", None) or [],
-#                                   class_name, tables)
-#             for h in (getattr(s, "handlers", None) or []):
-#                 _reclassify_in_block(getattr(h, "body", None) or [],
-#                                       class_name, tables)

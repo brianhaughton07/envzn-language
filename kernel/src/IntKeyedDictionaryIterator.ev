@@ -1,7 +1,6 @@
 /*
- IntKeyedDictionaryIterator.ev — the ReferenceIterator OF K returned by
- IntKeyedDictionary.iterator(). Yields a REFERENCE K for each LIVE slot of the
- dictionary's `K[] keys`, in slot order.
+ IntKeyedDictionaryIterator.ev — the IntKeyedDictionaryIterator[K, V] class, the key
+ iterator of IntKeyedDictionary.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,38 +10,39 @@
 MODULE ENVZN
 
 
-/// The ReferenceIterator OF K returned by IntKeyedDictionary.iterator(). Yields a REFERENCE K for each LIVE slot of the dictionary's `K[] keys`, in slot order.
+/// The key iterator of IntKeyedDictionary: walks the live keys in slot order.
 ///
-/// Holds a mutation-locking REFERENCE to the dictionary's `keys` value-array (bound
-/// with =@ in INIT); the lock pins the source dictionary against mutation for the
-/// iterator's declaring-block lifetime. The dictionary hands over the indices of its
-/// LIVE slots (`liveSlots`), so the iterator never reads slot state — the
-/// dictionary's `SlotState` is PRIVATE to it (gh #329). Cursor `pos` indexes
-/// `liveSlots`.
-///
-/// Parameterised over [K, V] to match the dictionary's arity (the `vals` array is not
-/// walked and V is otherwise unused, but keeping the pair mirrors ShallowDictionaryIterator
-/// and leaves room for a key+value iterator later). The hasher H is not needed — the
-/// iterator never hashes.
-
+/// It borrows the key array, so the dictionary cannot change while it is
+/// held. The dictionary passes in the live slot indices, so the iterator reads
+/// no slot state.
 TEMPLATE: GIVEN TYPES K, V;
     K IS int32, int64, int128, uint32, uint64, uint128;
     V IS Cloneable, PRIMITIVE (EXCEPT boolean):
 FINAL CLASS IntKeyedDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
+    // The dictionary's keys, borrowed; liveSlots holds the LIVE slot indices,
+    // and pos indexes liveSlots.
     PRIVATE REFERENCE K[] keys
     PRIVATE int64[] liveSlots
     PRIVATE int64 pos
 
+    /// Creates an iterator over keyArr, which it borrows, visiting the slots in live.
     INIT(REFERENCE K[] keyArr, int64[] live) {
         .keys =@ keyArr
         .liveSlots := live
         .pos = 0
     }
 
+    /// Whether a key remains ahead of the cursor.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.pos < .liveSlots.length)
     }
 
+    /// Returns the next key and advances past it.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     MODIFY METHOD next() RETURNS (REFERENCE K value | STATUS s) {
         IF .pos >= .liveSlots.length THEN {
             s = FAILURE("end of iteration")
@@ -53,6 +53,10 @@ FINAL CLASS IntKeyedDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
         RETURN (value)
     }
 
+    /// The next key, without advancing.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     METHOD peek() RETURNS (REFERENCE K value | STATUS s) {
         IF .pos >= .liveSlots.length THEN {
             s = FAILURE("end of iteration")
@@ -62,10 +66,19 @@ FINAL CLASS IntKeyedDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
         RETURN (value)
     }
 
+    /// Moves the cursor forward n keys and returns the key there, without
+    /// stepping past it. skip(0) is the same as peek().
+    ///
+    /// Returns: a reference to the key at the new position.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the new position is past the end; the cursor
+    ///          is then unchanged.
     MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K value | STATUS s) {
-        uint32 stepsTaken = 0
+        int64 start = .pos
+        uint64 stepsTaken = 0
         WHILE stepsTaken < n DO {
             IF .pos >= .liveSlots.length THEN {
+                .pos = start
                 s = FAILURE("skip past end")
                 RETURN (s)
             }
@@ -73,6 +86,7 @@ FINAL CLASS IntKeyedDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
             stepsTaken = stepsTaken + 1
         }
         IF .pos >= .liveSlots.length THEN {
+            .pos = start
             s = FAILURE("skip landed past end")
             RETURN (s)
         }

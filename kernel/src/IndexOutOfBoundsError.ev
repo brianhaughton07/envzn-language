@@ -1,10 +1,5 @@
 /*
- IndexOutOfBoundsError.ev — kernel error class. Raised by every
- collection's bounds check (Array.at / Array.setAt / Array.insertAt
- / Array.remove, LinkedList.insertAt / removeAt, etc.). The
- `message` field typically encodes the offending index and the
- collection's length at PANIC time; format follows the pattern
- `"index $1 out of bounds for length $2"`.
+ IndexOutOfBoundsError.ev — the IndexOutOfBoundsError class, raised by a failed bounds check.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -14,14 +9,10 @@
 MODULE ENVZN
 
 
-/// Kernel error class. Raised by every collection's bounds check 
-/// (Array.at / Array.setAt / Array.insertAt / Array.remove, LinkedList.insertAt,
-/// removeAt, etc.). The `message` field typically encodes the offending index 
-/// and the collection's length at PANIC time; format follows the pattern 
-/// `"index $1 out of bounds for length $2"`.
-///
-/// Subclass of Error; adds no new fields.
+/// Raised when an index falls outside a collection, array or text, such as `[]` past the end.
+/// The message usually reads "index <i> out of bounds for length <n>".
 CLASS IndexOutOfBoundsError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

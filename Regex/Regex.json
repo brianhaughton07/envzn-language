@@ -1,6 +1,6 @@
 {
   "name": "Regex",
-  "version": "1.0.3+1e",
+  "version": "1.0.4+1f",
   "target": "shared_library",
   "allows-foreign": true,
   "foreign": {
@@ -20,6 +20,9 @@
       ],
       "headers": [
         "pcre2.h"
+      ],
+      "defines": [
+        "PCRE2_CODE_UNIT_WIDTH=8"
       ]
     }
   ]

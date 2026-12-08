@@ -72,8 +72,12 @@ CLASS TlsContext {
     }
 
     // SSL_new over s, in this context's role; no I/O (the handshake is TlsConnection.open).
+    // A context no load succeeded on has no SSL_CTX to make a session from, so
+    // its connection holds no session and refuses every operation.
     METHOD prepare(Socket s) RETURNS TlsConnection {
-        TlsConnection c := CREATE TlsConnection(s, OpenSsl.newSession(.ctx), .server)
+        opaque session
+        IF .loaded THEN { session = OpenSsl.newSession(.ctx) }
+        TlsConnection c := CREATE TlsConnection(s, session, .server)
         RETURN (c)
     }
 

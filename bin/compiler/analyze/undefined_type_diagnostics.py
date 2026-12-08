@@ -42,8 +42,6 @@ from compiler.common import ces
 from compiler.common import primitives
 from compiler.analyze.control_flow_scope import declared_type_slots, index_for, type_params_in_scope
 from compiler.analyze.resolve_names import ensure_names_resolved
-# DEAD-CANDIDATE 2026-10-06 — used only by the retired statement walk below.
-# from compiler.common.ast_nodes import VarDecl, IfStmt, MatchStmt
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
@@ -60,15 +58,27 @@ _SPECIAL_TYPE_NAMES = primitives.BUILTIN_TYPE_NAMES
 
 
 def name_resolves(name: str, namespace, symbols) -> bool:
-    """True if a bare type name resolves to *something* known — a primitive,
-    a baked GROUP / `_cxx*` / UNSAFE handle reserved name, one of the special
-    type names above, or a declared class/interface/struct/enum/group/union
-    (bare or `ns::Name` qualified).
+    """Does:    tests whether a bare type name resolves to anything known: a builtin type name,
+             a declared class, interface, struct, enum, group or union (bare, or in the
+             named module), a FOREIGN_TYPE BIND handle, or a class's PRIVATE nested ENUM or
+             STRUCT.
+    When:    template_qualifier_diagnostics (the E2114 guard), call_type_arg_diagnostics,
+             group_diagnostics and recovery_diagnostics; tests/test_undefined_type.py. This
+             module's own check now reads the resolver's refusals instead.
+    Expects: name: a bare type name, possibly "" or "?". namespace: its module qualifier, or
+             None. symbols: the symbol tables, or None.
+    Returns: True when it resolves, and for "" or "?" (the multi-assign placeholder); False
+             otherwise, and for any non-builtin name when symbols is None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Does NOT consider template type parameters in scope — callers that walk
-    inside a templated body handle those separately (the enclosing class's
-    `type_params`). This is the single source of truth shared with
-    `template_qualifier_diagnostics` so the two passes agree on "known type"."""
+    Template type parameters in scope are NOT considered: a caller inside a templated body
+    handles those itself. FOREIGN_TYPE handles live in `foreign_type_names`, not the
+    declared-type tables (nor `foreign_types`, which holds only handles that declare fields).
+    PRIVATE nested types are not hoisted into the flat tables, which is the privacy boundary;
+    any bare nested-type name is accepted (an over-approximation).
+    """
     if not name or name == "?":
         # `?` is the multi-assign placeholder TypeRef; never a real type ref.
         return True
@@ -87,7 +97,7 @@ def name_resolves(name: str, namespace, symbols) -> bool:
             for kind_table in ("classes", "interfaces", "structs", "enums", "groups")
         )
     ):
-        return True  # that module's declaration (Phase 8 of 11, step 6b)
+        return True  # that module's declaration
     # FOREIGN_TYPE BIND handles (`FOREIGN_TYPE BIND (struct addrinfo *)
     # AddrInfo { ... }`, V1 Part E) name a typed C-struct handle. They live in
     # `foreign_type_names`, not the declared-type tables — and not in
@@ -108,37 +118,35 @@ def name_resolves(name: str, namespace, symbols) -> bool:
     return False
 
 
-# ── DEAD-CANDIDATE 2026-10-13 — the program-wide union of type-parameter names.
-# It made a parameter declared by ONE template a legal type name in every other
-# declaration of the module (gh #417: a non-generic class naming `Elem` compiled,
-# and was emitted as a C++ method template). The walk now asks each slot for the
-# names its own enclosing declarations bind (`type_params_in_scope`). Remove
-# after a clean full-suite run.
-# def _type_param_universe(program: "Program") -> set:
-#     """Every template type-parameter name declared anywhere in the program
-#     (class-, INIT-, method-, and interface-level). Unioned across the whole
-#     program — a safe over-approximation that mirrors
-#     `expr_diagnostics._known_name_universe`: a name used as a type parameter
-#     somewhere is treated as resolvable everywhere, so we never misfire on a
-#     legitimate type-variable reference (`Array[T]` inside Array's own body)."""
-#     tparams: set = set()
-#     for c in program.classes:
-#         tparams.update(getattr(c, "type_params", []) or [])
-#         for init in ([c.init] if c.init is not None else []) + list(
-#                 getattr(c, "extra_inits", []) or []):
-#             tparams.update(getattr(init, "type_params", []) or [])
-#         for m in c.methods:
-#             tparams.update(getattr(m, "type_params", []) or [])
-#     for iface in (getattr(program, "interfaces", []) or []):
-#         tparams.update(getattr(iface, "type_params", []) or [])
-#     return tparams
-
-
 def diagnose_undefined_types(program: "Program", src: str = "", index=None) -> None:
-    """E2103 — walk every TypeRef in a declaration position; report each whose
-    name resolves to no in-scope type. Declaration positions only (field /
-    signature / local types) — the same sites `template_qualifier` visits, so
-    its E2114 guard and this pass cover identical ground."""
+    """Does:    reports E2103 for every declaration-position type and supertype that names no
+             in-scope type, with E2133 / E2171 for a wrong type-argument list, then runs the
+             E2173 check.
+    When:    the analyzer pipeline's `undefined_type` pass (pipeline_definition), the
+             AUTHORITATIVE "type not found"; tests (test_undefined_type, test_resolve_names,
+             test_type_param_scope, test_module_family_reach).
+    Expects: program: the analyzed Program. src: its source file, the fallback. index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the program's names, through ensure_names_resolved; supertype type arguments'
+             spans, through _lend_span; `program._e2103_reported`, the set of reports, which
+             cross_module's walk reads to decline a duplicate.
+    Fails:   does nothing when the program has no symbol tables.
+    Errors:  E2103, E2133 and E2171 per site, each continuing; E2173 through
+             diagnose_backing_class_names, fatal. With no CES engine, a ValueError at the
+             first finding.
+
+    Every declaration-position TypeRef comes off the shared node index. The
+    walk this replaced followed fields, INIT/method signatures and a hand-picked list of
+    statement fields, so a type spelled in a RECOVER arm, a MATCH `NONE`/`DEFAULT` body, a
+    CONVERSIONS operator, CLEANUP, an interface signature or a multi-assign slot was never
+    asked whether it exists. FOREIGN declarations and FOREIGN_TYPE field lists are left out:
+    their types are C-side, owned by the BIND checks. A type parameter is legal only inside
+    the declaration whose `GIVEN` binds it. Supertypes were never
+    walked, so `EXTENDS ENVZN::NoSuchList[T]` built without a word and a wrong argument count
+    reached clang. ONE ERROR, ONE MESSAGE: this pass publishes what it
+    reported, so cross_module's walk does not report E2103 a second time.
+    """
     symbols = getattr(program, "symbols", None)
     if symbols is None:
         return
@@ -147,24 +155,24 @@ def diagnose_undefined_types(program: "Program", src: str = "", index=None) -> N
     # type can reach the walk from several declaration slots.
     seen: set = set()
 
-    # Every declaration-position TypeRef, read off the shared node index
-    # (Phase 7 step 4). The walk this replaces followed fields, INIT/method
-    # signatures and a hand-picked list of statement fields, so a type spelled
-    # in a CATCH/RECOVER arm, a MATCH `NONE`/`DEFAULT` body, a CONVERSIONS
-    # operator, CLEANUP, an interface signature or a multi-assign slot was
-    # never asked whether it exists. FOREIGN declarations and FOREIGN_TYPE
-    # field lists are left out: their types are C-side, owned by the BIND
-    # checks (a bodyless handle such as `FOREIGN_TYPE BIND (struct sockaddr *)
-    # SockAddr` is named only there, and is no entry in the type tables).
+    # Every declaration-position TypeRef, read off the shared node index. The
+    # walk this replaces followed fields, INIT/method signatures and a
+    # hand-picked list of statement fields, so a type spelled in a
+    # CATCH/RECOVER arm, a MATCH `NONE`/`DEFAULT` body, a CONVERSIONS operator,
+    # CLEANUP, an interface signature or a multi-assign slot was never asked
+    # whether it exists. FOREIGN declarations and FOREIGN_TYPE field lists are
+    # left out: their types are C-side, owned by the BIND checks (a bodyless
+    # handle such as `FOREIGN_TYPE BIND (struct sockaddr *) SockAddr` is named
+    # only there, and is no entry in the type tables).
     index = index_for(program, index, base_src)
     ensure_names_resolved(program, index)
-    # The names the resolve-names prepare refused (Phase 8 of 11, step 7) — the
+    # The names the resolve-names prepare refused — the
     # decision this check reports. Node ids, as the prepare recorded them.
     refused = frozenset(getattr(program, "declared_type_refusals", None) or ())
     for entry, t, line in declared_type_slots(index):
         # A type parameter is legal only inside the declaration whose `GIVEN`
         # binds it — the slot's own enclosing CLASS / INTERFACE / STRUCT / generic
-        # METHOD, whatever the parameter is named (gh #403, #417).
+        # METHOD, whatever the parameter is named.
         _check_typeref(
             t,
             line,
@@ -175,7 +183,7 @@ def diagnose_undefined_types(program: "Program", src: str = "", index=None) -> N
             refused=refused,
         )
 
-    # SUPERTYPES (2026-10-19). An EXTENDS / IMPLEMENTS name is a type reference
+    # SUPERTYPES. An EXTENDS / IMPLEMENTS name is a type reference
     # like any other, bare or module-qualified, a template form (`LinkedList[T]`)
     # or a concrete instantiation (`LinkedList[String]`). It was never walked
     # here, so `EXTENDS ENVZN::NoSuchList[T]` built without a word, and a wrong
@@ -206,7 +214,7 @@ def diagnose_undefined_types(program: "Program", src: str = "", index=None) -> N
             )
             _check_supertype_arity(ref, line, d_src, symbols, seen)
 
-    # ONE ERROR, ONE MESSAGE (Brian, 2026-09-03). `cross_module`'s TypeRef walk
+    # ONE ERROR, ONE MESSAGE. `cross_module`'s TypeRef walk
     # reports E2103 for the same fact, so an undeclared type produced TWO
     # messages under the same code. This pass is the AUTHORITATIVE one (see the
     # module header) and runs first, so it PUBLISHES what it reported and the
@@ -229,17 +237,32 @@ def diagnose_undefined_types(program: "Program", src: str = "", index=None) -> N
     diagnose_backing_class_names(program, base_src, index)
 
 
-# E2173 (Brian, 2026-10-30): a value-class-backed primitive is reached only by its own name
+# E2173: a value-class-backed primitive is reached only by its own name
 # — `number`, `complex`, `decimal128`, `opaque` — never by the class that implements it
 # (`Number`, `Complex`, `Decimal128`, `Opaque`), in any type position: a declaration, a
 # signature, a type argument, a CREATE, an IDENTITY. The one exception is the class's own
 # PRIMITIVE body. A module's OWN type of one of those names is its own and is legal.
 def _backing_names() -> frozenset:
+    """Does:    lists the class names that implement a value-class-backed primitive.
+    When:    diagnose_backing_class_names.
+    Expects: nothing.
+    Returns: primitives.value_class_backing_names() plus `Opaque`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return primitives.value_class_backing_names() | frozenset({"Opaque"})
 
 
 def _names_in(t):
-    """Every type name a TypeRef spells, its arguments and element included."""
+    """Does:    yields every type name a TypeRef spells, its arguments and element included.
+    When:    diagnose_backing_class_names, over each declared type and type argument.
+    Expects: t: a TypeRef, or None.
+    Returns: a generator of (TypeRef, name) pairs; nothing for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return
     name = getattr(t, "name", None)
@@ -251,6 +274,25 @@ def _names_in(t):
 
 
 def diagnose_backing_class_names(program: "Program", src: str = "", index=None) -> None:
+    """Does:    reports E2173 where a value-class-backed primitive is reached by its backing
+             class's name (`Number`, `Complex`, `Decimal128`, `Opaque`) instead of its own
+             (`number`, …), or where any primitive is CREATEd (`int32 x = CREATE()`).
+    When:    diagnose_undefined_types, at its end.
+    Expects: program: the analyzed Program. src: its source file, the fallback. index: the
+             node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine. A module's OWN type of one of those names is its
+             own and legal, as is the name inside the class's own body in the kernel.
+    Errors:  E2173, fatal, so the build fails.
+
+    The rule covers every type position — a declaration, a signature, a
+    type argument, a CREATE, an IDENTITY. A primitive is a value, given one (`number x = 0`),
+    never CREATEd: a bare `CREATE()` into such a slot reached the backing class's INIT
+    without naming it, so `number x := CREATE()` compiled. The parser
+    fills a bare CREATE's class from the slot's written type, so the primitive's name is what
+    arrives here.
+    """
     reporter = ces._ces
     if reporter is None:
         return
@@ -263,9 +305,28 @@ def diagnose_backing_class_names(program: "Program", src: str = "", index=None) 
     index = index_for(program, index, src)
 
     def inside_itself(entry, name) -> bool:
+        """Does:    tests whether a node sits inside a declaration of the given name.
+        When:    fire, for the kernel's exemption.
+        Expects: entry: an indexed node. name: a backing class's name.
+        Returns: True when any enclosing declaration has that name.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return any(getattr(d, "name", None) == name for d in entry.declaration_chain)
 
     def fire(entry, name, at, line) -> None:
+        """Does:    reports E2173 for one use of a backing class's name, unless it is exempt.
+        When:    diagnose_backing_class_names, for each declared type name, CREATE / IDENTITY
+                 name and type argument.
+        Expects: entry: the indexed node. name: the type name used. at: the node to span. line:
+                 its line.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing for a name that is not a backing name, a module's own type of that
+                 name, or a use inside the class itself in the kernel.
+        Errors:  E2173, fatal, so the build fails.
+        """
         if name not in backing or name in own or (is_kernel and inside_itself(entry, name)):
             return
         reporter.report_fatal(
@@ -281,18 +342,26 @@ def diagnose_backing_class_names(program: "Program", src: str = "", index=None) 
         for ref, name in _names_in(t):
             fire(entry, name, ref, getattr(ref, "line", 0) or line)
     # The primitives themselves, by their own names: `number`, `complex`, `decimal128`,
-    # `opaque`. A primitive is a value — it is given one (`number x = 0`), never
-    # CREATEd. A bare `CREATE()` into such a slot reached the backing class's INIT
+    # `opaque`, and every other primitive. A primitive is a value — it is given one
+    # (`number x = 0`), never CREATEd. A bare `CREATE()` into such a slot reached the backing class's INIT
     # without naming it, so E2173 never saw it: `number x := CREATE()` compiled, and
     # `complex x := CREATE()` failed only because Complex's INIT takes arguments
     # (E2057). The parser fills a bare CREATE's class from the slot's written type,
-    # so the primitive's name is what arrives here (Brian, 2026-11-30).
+    # so the primitive's name is what arrives here.
     by_primitive = {b.lower(): b for b in backing}
 
     def inside_own_body(entry, cls) -> bool:
-        """In the backing class's own body: the class itself, or the host a consumer
-        declares for its generic-method instances (`opaque[T]->wrap` instanced in a
-        module), which carries `template_id = "ENVZN:<Class>"` (templates/methods.host)."""
+        """Does:    tests whether a node sits in the backing class's own body: the class itself,
+                 or the host a consumer declares for its generic-method instances.
+        When:    diagnose_backing_class_names, before reporting a CREATE of a primitive.
+        Expects: entry: an indexed node. cls: the backing class's name.
+        Returns: True when an enclosing declaration is named cls or carries
+                 `template_id = "ENVZN:<cls>"` (`opaque[T]->wrap` instanced in a module,
+                 templates/methods.host).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return any(
             getattr(d, "name", None) == cls or getattr(d, "template_id", None) == f"ENVZN:{cls}"
             for d in entry.declaration_chain
@@ -305,7 +374,16 @@ def diagnose_backing_class_names(program: "Program", src: str = "", index=None) 
             if entry.kind == "CreateExpr"
             else getattr(n, "subject_name", None)
         )
-        if (
+        # Any other primitive (`int32 x = CREATE()`) is a value with no class behind it
+        # at all; the bare CREATE took the slot's type as its class and reached emit.
+        plain_primitive = (
+            entry.kind == "CreateExpr"
+            and bool(name)
+            and name not in by_primitive
+            and name not in own
+            and primitives.is_primitive(primitives.canonical(name) or name)
+        )
+        if plain_primitive or (
             entry.kind == "CreateExpr"
             and name in by_primitive
             and name not in own
@@ -313,15 +391,32 @@ def diagnose_backing_class_names(program: "Program", src: str = "", index=None) 
         ):
             # (Only the kernel declares a primitive's own body, so "inside itself" needs
             # no kernel test — and `program.module_name` is not "ENVZN" at this pass.)
+            # A bare CREATE into an N-D array slot arrives here too: the parser fills its
+            # class from the element type. Such an array is built by its declaration.
+            slot = entry.parent if entry.field_name == "init" else None
+            nd_slot = type(slot).__name__ == "VarDecl" and bool(
+                getattr(getattr(slot, "type", None), "is_ndarray", False)
+            )
+            if plain_primitive and nd_slot:
+                situation = "create_nd_array"
+                detail = (
+                    f"an N-D array of `{name}` is built by its declaration: write its "
+                    f"dimensions in the type (`{name}[2, 3] {getattr(slot, 'name', 'g')}`) and drop the CREATE"
+                )
+            else:
+                situation = "create_primitive"
+                detail = (
+                    f"`{name}` is a value, not a class: give it one "
+                    f"(`{name} x = …`) instead of CREATE"
+                )
             reporter.report_fatal(
                 2173,
                 entry.source_file or src,
                 getattr(n, "line", 0) or 0,
                 getattr(n, "col", 0) or 0,
                 at=n,
-                situation="create_primitive",
-                detail=f"`{name}` is a value, not a class: give it one "
-                f"(`{name} x = …`) instead of CREATE",
+                situation=situation,
+                detail=detail,
             )
             continue
         if name:
@@ -332,29 +427,29 @@ def diagnose_backing_class_names(program: "Program", src: str = "", index=None) 
 
 
 def _check_type_arg_arity(t, name: str, line: int, src: str, symbols, seen: set) -> None:
-    """E2133 (situation `type_reference`) — a parametric type must be spelled
-    with exactly the number of type arguments it declares.
+    """Does:    reports E2133 (situation `type_reference`) when a parametric type is given a
+             non-empty list of the wrong number of type arguments, after checking each
+             argument for a fixed-size array.
+    When:    _check_typeref, for each type that resolves.
+    Expects: t: the TypeRef. name: its name. line, src: the location. symbols: the symbol
+             tables. seen: the dedup set.
+    Returns: nothing.
+    Mutates: seen, one key per report.
+    Fails:   does nothing for a name that is not parametric, an empty list, or a site already
+             reported.
+    Errors:  E2133, continuing; E2171 through _check_fixed_array_args. With no CES engine, a
+             ValueError naming the code.
 
-    THE POSITION NOTHING CHECKED. The universal call-site checker (2026-09-01)
-    made every call and CREATE prove its name, arity and argument types. A TYPE
-    REFERENCE was not in that set, so a wrong count was carried all the way to
-    the backend and surfaced as clang's "too few template arguments for class
-    template 'Dictionary'", pointing at an emitted header the developer never
-    wrote. Measured 2026-09-02: `Array[int32, int32]`, `Array[]`,
-    `Stack[int32, String]` and `Dictionary[String, int32]` (three params
-    declared, two supplied) every one of them reached clang.
-
-    `symbols.parametric` is the name -> declared-type-param-list map, populated
-    for dependency declarations as well as local ones, so a module gets the
-    kernel's `Array`/`Dictionary` arities without re-deriving them.
-
-    DELIBERATELY SILENT ON ZERO ARGUMENTS. A bare `Array` with no brackets and
-    an `Array[]` both arrive here with `params == []`, and the two are not
-    distinguishable on the node; a parametric name may also appear bare inside
-    its own declaring body. Firing on the empty case would reject legitimate
-    self-reference, so this checks only a NON-EMPTY, WRONG-LENGTH list. The
-    zero case stays uncovered rather than risk a false positive on correct
-    kernel code."""
+    THE POSITION NOTHING CHECKED. The universal call-site checker made every call
+    and CREATE prove its name, arity and argument types; a TYPE REFERENCE was not in that set,
+    so a wrong count surfaced as clang's "too few template arguments for class template
+    'Dictionary'": `Array[int32, int32]`, `Array[]`,
+    `Stack[int32, String]` and `Dictionary[String, int32]` every one reached clang.
+    `symbols.parametric` carries dependency arities too. DELIBERATELY SILENT ON ZERO
+    ARGUMENTS: a bare `Array` and an `Array[]` both arrive with `params == []`, and a
+    parametric name may appear bare inside its own declaring body, so the zero case stays
+    uncovered rather than risk a false positive on correct kernel code.
+    """
     declared = (getattr(symbols, "parametric", None) or {}).get(name)
     if not declared:
         return
@@ -392,11 +487,21 @@ def _check_type_arg_arity(t, name: str, line: int, src: str, symbols, seen: set)
 
 
 def _check_fixed_array_args(name, supplied, src, line, seen) -> None:
-    """E2171 — a fixed-size array (`T[N]`, `T[3,4]`) as a type argument. Its
-    extents are part of its type and inline in its storage, and an instance name
-    has no slot for them, so no instance is made; before this check the template's
-    use reached clang as an undeclared identifier. A runtime-shape array (`T[]`,
-    `T[N+]`, `T[,]`) is a legal argument."""
+    """Does:    reports E2171 for each fixed-size array (`T[N]`, `T[3,4]`) given as a type
+             argument.
+    When:    _check_type_arg_arity, for each parametric type.
+    Expects: name: the template's name. supplied: its type arguments. src, line: the
+             location. seen: the dedup set.
+    Returns: nothing.
+    Mutates: seen, one key per report.
+    Fails:   does nothing for a runtime-shape argument (`T[]`, `T[N+]`, `T[,]`), which is
+             legal, or a site already reported.
+    Errors:  E2171, continuing. With no CES engine, a ValueError naming E2171.
+
+    A fixed array's extents are part of its type and inline in its storage, and an instance
+    name has no slot for them, so no instance is made; before this check the template's use
+    reached clang as an undeclared identifier.
+    """
     for a in supplied:
         fixed = getattr(a, "fixed_dims", None) or (
             getattr(a, "is_ndarray", False) and getattr(a, "nd_dims", None)
@@ -426,9 +531,17 @@ def _check_fixed_array_args(name, supplied, src, line, seen) -> None:
 
 
 def _lend_span(ref) -> None:
-    """A supertype's type ARGUMENTS are built without a span of their own; give
-    each the supertype's, so a diagnostic about one of them carries a caret
-    (spans protocol) instead of `:0`."""
+    """Does:    gives a supertype's type arguments the supertype's span, recursively.
+    When:    diagnose_undefined_types, before checking each supertype.
+    Expects: ref: a supertype TypeRef.
+    Returns: nothing.
+    Mutates: each argument with no line of its own: its line, col, end_line and end_col.
+    Fails:   never.
+    Errors:  never.
+
+    The arguments are built without a span, so a diagnostic about one would otherwise render
+    as `:0` with no caret (spans protocol).
+    """
     for p in getattr(ref, "params", None) or []:
         if not getattr(p, "line", 0):
             for f in ("line", "col", "end_line", "end_col"):
@@ -438,11 +551,22 @@ def _lend_span(ref) -> None:
 
 
 def _check_supertype_arity(ref, line: int, src: str, symbols, seen: set) -> None:
-    """E2133 for a generic supertype given the wrong number of type arguments,
-    ZERO included. `_check_type_arg_arity` stays silent on zero because a bare
-    parametric name may legally refer to its own declaration inside its body; a
-    supertype never does, so `EXTENDS LinkedList` is as wrong as
-    `EXTENDS LinkedList[int32, int32]`, and both reached clang."""
+    """Does:    reports E2133 for a generic supertype given the wrong number of type
+             arguments, ZERO included.
+    When:    diagnose_undefined_types, for each EXTENDS / IMPLEMENTS reference.
+    Expects: ref: the supertype TypeRef. line, src: the location. symbols: the symbol tables.
+             seen: the dedup set.
+    Returns: nothing.
+    Mutates: seen, one key per report.
+    Fails:   does nothing for a supertype that is not parametric, a right count, or a site
+             already reported.
+    Errors:  E2133 (situation `type_reference`), continuing. With no CES engine, a ValueError
+             naming E2133.
+
+    _check_type_arg_arity stays silent on zero because a bare parametric name may refer to its
+    own declaration inside its body; a supertype never does, so `EXTENDS LinkedList` is as
+    wrong as `EXTENDS LinkedList[int32, int32]`, and both reached clang.
+    """
     name = getattr(ref, "name", "")
     declared = (getattr(symbols, "parametric", None) or {}).get(name)
     if not declared:
@@ -483,6 +607,67 @@ def _check_supertype_arity(ref, line: int, src: str, symbols, seen: set) -> None
         raise ValueError(f"line {line}: E2133 — {detail}")
 
 
+# Type names a C, C++ or Java programmer reaches for, and the Envzn spelling of each.
+# `int`, `char` and `float` are absent on purpose: they are Envzn spellings too.
+_FOREIGN_SPELLINGS = {
+    "bool": "boolean",
+    "long": "int64",
+    "short": "int16",
+    "double": "float64",
+    "string": "String",
+    "size_t": "uint64",
+    "int8_t": "int8",
+    "int16_t": "int16",
+    "int32_t": "int32",
+    "int64_t": "int64",
+    "uint8_t": "uint8",
+    "uint16_t": "uint16",
+    "uint32_t": "uint32",
+    "uint64_t": "uint64",
+}
+
+
+def foreign_spelling_hint(t, at_bind: bool = False):
+    """Does:    names the Envzn spelling of a C/C++ type name and builds its detail and fix-it.
+    When:    _check_typeref, for an unresolved name; foreign_bind_diagnostics, for a FOREIGN
+             BIND parameter or return type that cannot cross the boundary.
+    Expects: t: a TypeRef, or None. at_bind: True inside a FOREIGN BIND, where `size_t` is
+             written `C.size_t` (the C type itself) rather than `uint64`.
+    Returns: (detail, fix) when t's bare name is a C/C++ spelling, the fix None when t carries
+             no position; None otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    name = getattr(t, "name", None)
+    if not name or "::" in name or name not in _FOREIGN_SPELLINGS:
+        return None
+    envzn = "C.size_t" if (at_bind and name == "size_t") else _FOREIGN_SPELLINGS[name]
+    detail = f"`{name}` is C/C++ — write `{envzn}`" + (
+        " (`C.size_t` at a FOREIGN BIND)" if name == "size_t" and not at_bind else ""
+    )
+    return detail, _foreign_spelling_fix(t, envzn)
+
+
+def _foreign_spelling_fix(t, envzn: str):
+    """Does:    builds the fix-it that rewrites a foreign type spelling as its Envzn name.
+    When:    _check_typeref, for an unresolved name in _FOREIGN_SPELLINGS.
+    Expects: t: the TypeRef, whose `line` / `col` start at the name. envzn: the Envzn name.
+    Returns: a FixIt over the name alone (an array suffix or type arguments stay put), or
+             None when the TypeRef carries no position.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    from compiler.common.fixits import FixIt, FixSpan
+
+    line, col = getattr(t, "line", 0) or 0, getattr(t, "col", 0) or 0
+    if not line or not col:
+        return None
+    span = FixSpan(line, col, line, col + len(t.name))
+    return FixIt(span=span, replacement=envzn, title=f"replace `{t.name}` with")
+
+
 def _check_typeref(
     t,
     line: int,
@@ -493,11 +678,28 @@ def _check_typeref(
     supertype_of: str | None = None,
     refused: "frozenset[int]" = frozenset(),
 ) -> None:
-    """Check one TypeRef + recurse into its template params (innermost first).
+    """Does:    reports E2103 for a TypeRef the resolver refused, after checking its type
+             arguments the same way, innermost first; a resolved one gets the arity check.
+    When:    diagnose_undefined_types, for each declared type and supertype; itself, for each
+             type argument.
+    Expects: t: a TypeRef, or None. line, src: the location. symbols: the symbol tables.
+             tparams: the type parameter names in scope. seen: the dedup set. supertype_of:
+             the declaring class's name when t is a supertype, else None. refused: the node
+             ids the resolve_names prepare could not resolve.
+    Returns: nothing.
+    Mutates: seen, one `(file, line, qualified-name)` key per E2103.
+    Fails:   does nothing for None, a nameless type, a type parameter in scope, or a site
+             already reported.
+    Errors:  E2103, continuing; its detail names a kernel misspelling, an undeclared type
+             parameter in a supertype, or a missing dependency; a C/C++ spelling
+             (`bool`, `double`, `size_t`, …) gets situation foreign_spelling, its Envzn name
+             and a fix-it. E2133 / E2171 through
+             _check_type_arg_arity. With no CES engine, a ValueError naming the code.
 
-    `refused` is the node ids of the TypeRefs the `resolve_names` prepare could not
-    resolve (Phase 8 of 11, step 7): a node names nothing exactly when it is there,
-    so this check and the resolver cannot disagree about what a name means."""
+    A node names nothing exactly when its id is in `refused`, so this
+    check and the resolver cannot disagree about what a name means. `at=t` puts the caret on
+    the type name: without it, the authoritative report was the one without a caret.
+    """
     if t is None:
         return
     for p in getattr(t, "params", None) or []:
@@ -505,12 +707,6 @@ def _check_typeref(
     name = getattr(t, "name", "")
     if not name or name in tparams:
         return
-    # DEAD-CANDIDATE 2026-10-27 (Phase 8 step 7) — the decision re-derived what a
-    # name means beside the resolver; the prepare's refusals decide now. Remove
-    # after a clean full-suite run.
-    # if name_resolves(name, getattr(t, "namespace", None), symbols):
-    #     _check_type_arg_arity(t, name, line, src, symbols, seen)
-    #     return
     if getattr(t, "nid", None) not in refused:
         _check_type_arg_arity(t, name, line, src, symbols, seen)
         return
@@ -539,6 +735,22 @@ def _check_typeref(
                 f"{supertype_of}[{name}]`; for a concrete instantiation name the "
                 f"type (`LinkedList[String]`)."
             )
+        elif not ns and name in _FOREIGN_SPELLINGS:
+            detail, fix = foreign_spelling_hint(t) or ("", None)
+            try:
+                ces._ces.report_error(
+                    2103,
+                    src,
+                    line,
+                    getattr(t, "col", 0) or 0,
+                    detail=detail,
+                    at=t,
+                    situation="foreign_spelling",
+                    fix=fix,
+                )
+            except RecoverableError:
+                pass
+            return
         else:
             detail = f"type {qualified!r} resolves to no in-scope type" + (
                 f" — is dependency {ns!r} built and declared in this module's manifest?"
@@ -557,62 +769,3 @@ def _check_typeref(
         # Pass-unit harness path (no live CES): surface the code as a raise
         # so the test harness can pluck the `E2103` token.
         raise ValueError(f"line {line}: E2103 — undefined type {qualified!r}")
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walker this pass used before the
-# node index (Phase 7 step 4): the per-class loop in diagnose_undefined_types and
-# its statement walk. Replaced by the index's declaration slots; remove after a
-# clean full-suite run.
-# for c in program.classes:
-#     c_src = getattr(c, "source_file", "") or base_src
-#     for f in (getattr(c, "fields", []) or []):
-#         _check_typeref(f.type, getattr(f, "line", 0), c_src,
-#                        symbols, tparams, seen)
-#     all_inits = ([c.init] if c.init is not None else []) + list(
-#         getattr(c, "extra_inits", []) or [])
-#     for init in all_inits:
-#         _check_signature(init, c_src, symbols, tparams, seen)
-#         _check_body(init.body or [], c_src, symbols, tparams, seen)
-#     for m in c.methods:
-#         _check_signature(m, c_src, symbols, tparams, seen)
-#         _check_body(m.body or [], c_src, symbols, tparams, seen)
-#
-# def _check_body(stmts, src: str, symbols, tparams: set, seen: set) -> None:
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         _check_stmt(s, src, symbols, tparams, seen)
-#
-#
-# def _check_stmt(s, src: str, symbols, tparams: set, seen: set) -> None:
-#     if isinstance(s, VarDecl):
-#         _check_typeref(s.type, getattr(s, "line", 0), src,
-#                        symbols, tparams, seen)
-#     for attr in ("body", "then_body", "else_body", "stmts", "block",
-#                  "try_body", "finally_body"):
-#         v = getattr(s, attr, None)
-#         if isinstance(v, list):
-#             _check_body(v, src, symbols, tparams, seen)
-#     if isinstance(s, IfStmt):
-#         if s.if_clause is not None:
-#             _check_body(s.if_clause.body or [], src, symbols, tparams, seen)
-#         for ec in (s.elif_clauses or []):
-#             _check_body(ec.body or [], src, symbols, tparams, seen)
-#         if s.else_body:
-#             _check_body(s.else_body, src, symbols, tparams, seen)
-#     if isinstance(s, MatchStmt):
-#         for arm in (getattr(s, "when_clauses", None) or []):
-#             body = getattr(arm, "body", None)
-#             if isinstance(body, list):
-#                 _check_body(body, src, symbols, tparams, seen)
-#
-# def _check_signature(m, src: str, symbols, tparams: set, seen: set) -> None:
-#     line = getattr(m, "line", 0)
-#     for p in (getattr(m, "params", []) or []):
-#         _check_typeref(p.type, getattr(p, "line", 0) or line, src,
-#                        symbols, tparams, seen)
-#     rt = getattr(m, "return_type", None)
-#     if rt is not None:
-#         _check_typeref(rt, line, src, symbols, tparams, seen)
-#     for er in (getattr(m, "extra_returns", []) or []):
-#         _check_typeref(er.type, line, src, symbols, tparams, seen)

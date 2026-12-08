@@ -1,149 +1,23 @@
-# parse/parser/support.py — module-level constants + free helpers, verbatim
-# from the pre-split parser.py (no Parser state involved).
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parser.py — recursive-descent parser
+# compiler/parse/parser/support.py — module-level constants and free helpers
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   The parser's state-free pieces: the reserved-keyword table and the helpers
+#   that need no Parser instance, so other phases can lint a format template
+#   or classify a file without building one.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   _RESERVED_UNIMPLEMENTED_KEYWORDS     — reserved words with no V1 meaning
+#   _count_bool_clauses(expr)            — boolean-clause leaf count (W10011)
+#   _scan_format_placeholders(template)  — extract `$N` nums; `$$` literal
+#   _lint_format_template(...)           — E8005 / E8011 / E8017 / E8021
+#   _file_rule(source_file, ...)         — I.N.g file-placement classification
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.support — the parser's state-free constants and helpers."""
 
 from __future__ import annotations
 import os
@@ -152,7 +26,7 @@ from compiler.common import ces
 from compiler.common.ast_nodes import *
 
 
-# #4: failure-vocabulary keywords reserved in the lexer but with no V1
+# Failure-vocabulary keywords reserved in the lexer but with no V1
 # semantics — using any in source is a clean parse error (not an identifier
 # collision). Maps each to the short "why reserved" note shown to the user.
 # An aligned table: its columns are how it reads, so the formatter leaves it alone.
@@ -191,7 +65,7 @@ def _scan_format_placeholders(template: str) -> list[int]:
     When:    _lint_format_template, before it checks the placeholders against the arguments.
     Expects: template: the literal template text.
     Returns: the number after each `$`, duplicates kept; `$$` is an escaped `$` and yields
-             none (stdio-spec.md §4.1).
+             none.
     Mutates: nothing.
     Fails:   never. A lone `$` with no digit after it is skipped and left to the
              dollar-plain handling.
@@ -235,8 +109,7 @@ def _lint_format_template(
              each is fatal, so the build fails.
 
     Every report is anchored on `at`, so `span_of` sizes the caret to the literal rather
-    than the bare point these sites rendered before (#15): the template is the offending
-    text, and a fix-it needs its extent.
+    than a bare point: the template is the offending text, and a fix-it needs its extent.
     """
     if not ces._ces:
         return
@@ -260,7 +133,7 @@ def _lint_format_template(
     #
     # The old test compared the COUNT OF DISTINCT placeholders against the argument
     # count, which is a different question and coincides with the right one only by
-    # accident (gh #199). It accepted `("only: $9")->format(42)` — one distinct
+    # accident. It accepted `("only: $9")->format(42)` — one distinct
     # placeholder, one argument — where `$9` has no ninth argument, so it rendered
     # as the literal text `$9` and the 42 was dropped. `format` returns a String
     # with no failure channel, so nothing downstream could notice: a log line or a
@@ -288,7 +161,7 @@ def _lint_format_template(
 
 
 def _file_rule(source_file: str, headers_mode: bool, single_file_mode: bool = False) -> str | None:
-    """Does:    classifies a source file by name for the §17 file-placement rules.
+    """Does:    classifies a source file by name for the I.N.g file-placement rules.
     When:    parse_program, before it checks where each declaration may appear
              (E9003-E9008, E9031).
     Expects: source_file: the file's path, or "". headers_mode: parsing a `.headers` file.

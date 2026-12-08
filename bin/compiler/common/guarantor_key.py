@@ -1,13 +1,13 @@
-# compiler/common/guarantor_key.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/guarantor_key.py — the one key for `program.handle_guarantors`
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """`guarantor_key` — the one key for `program.handle_guarantors`. Read by the analyzer
-and by build_ir's facts, so it lives in common/; moved out of
-analyze/lifetime_analysis.py in Phase 6 of 11 of the compiler stage restructure
-(experiment E3), unchanged."""
+and by build_ir's facts, so it lives in common/."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def guarantor_key(cls_name: str, decl) -> tuple:
              parameter's type spelling plus mode marker.
     When:    analyze/lifetime_analysis.analyze_program, writing the table;
              analyze/reference_field_diagnostics._validate_reference_returns and
-             evir/build_ir/facts_build._resolve, reading it. One definition, three callers.
+             evir/build_ir/facts_build._guarantors, reading it. One definition, three callers.
     Expects: cls_name: the owning class's name. decl: a MethodDecl or InitDecl node.
     Returns: `(cls_name, name, param_spellings)`; the name is "INIT" for a declaration with
              no name, and param_spellings is a tuple, empty for no parameters.

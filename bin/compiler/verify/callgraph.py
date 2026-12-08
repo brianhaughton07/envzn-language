@@ -23,7 +23,7 @@
 # detail that would surface as a crash on someone's large module, not on ours.
 #
 # LAZY ABOUT DEP BODIES. `cfgs` is the root module's map, built eagerly because
-# verify already has it. `dep_cfgs` is the Phase-3B `DepCfgs`, which builds a
+# verify already has it. `dep_cfgs` is the overlay's `DepCfgs`, which builds a
 # dependency CFG only when an edge actually reaches it — the kernel offers 1,053 and
 # a real walk follows a handful.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -107,8 +107,8 @@ class CallGraph:
                  awaiting monomorphization) is left out: it is not an edge and not an error.
         Errors:  none of its own; an error from cfg propagates.
 
-        There is nothing to descend into for a bodiless callee. P0.8 measured 188 such sites as
-        unresolvable BY DESIGN, and this plan rules they must never trigger a refusal.
+        There is nothing to descend into for a bodiless callee. Such sites are unresolvable BY
+        DESIGN, and they must never trigger a refusal.
         """
         hit = self._callees.get(mid)
         if hit is not None:

@@ -1,147 +1,25 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/typeref.py — recursive-descent parser
+# compiler/parse/parser/typeref.py — type references
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   TypeRefMixin: type references, including N-d array types and fixed
+#   array dimensions.
+#   One of the seven mixins that `shell.Parser` composes. It reads and writes the shared
+#   parser state through `self` (typed for mypy by `_surface.ParserSurface`).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   class TypeRefMixin
+#     parse_typeref() / _parse_typeref_inner()
+#     _ndarray_brackets_ahead() / _ndarray_slots_unambiguous()
+#     _parse_ndarray_type()
+#     _parse_more_fixed_dims() / _reject_fixed_dims_at_position()
+#     _typeref_to_const_dim()
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.typeref — type references."""
 
 from __future__ import annotations
 
@@ -167,7 +45,7 @@ class TypeRefMixin(_MixinBase):
     # absent — `boolean` and `float64` are canonical Envzn.
     _TYPEREF_ALIASES = {alias: p.name for p in primitives.PRIMITIVES for alias in p.aliases}
 
-    # #5: the C-ABI boundary types (`C.size_t` &c.) arrive from the lexer as
+    # The C-ABI boundary types (`C.size_t` &c.) arrive from the lexer as
     # ONE fused KEYWORD token — `C` is NOT a namespace, so there is no
     # qualifier to split and no DOT to consume at type position. Derived from
     # primitives.py's `c_abi` kind so the names live in exactly one place.
@@ -175,17 +53,19 @@ class TypeRefMixin(_MixinBase):
         p.name for p in primitives.all_active() if p.kind == "c_abi"
     )
 
-    # E2030: V2-reserved type names. Now EMPTY — every former member has been
-    # promoted to V1: `int128`/`uint128` (2026-06-02), the `number` primitive
-    # (2026-06-23), and `decimal128` (2026-06-28, DESIGN_QUEUE #40). They are
-    # active primitives in primitives.py and parse like any other type. The set
-    # is kept (rather than deleted) so a future V2-reserved name has a home.
-    # `complex_*` has its own code (2009), `Cursor` / `Stream` likewise
-    # (2027 / 2028).
-    _V2_RESERVED_TYPE_NAMES: frozenset[str] = frozenset()
+    # E2030: type names reserved against use in V1 — the primitives primitives.py
+    # marks `state="reserved"` (`bigint`, `rational`, `bit`), so the names live in
+    # exactly one place. Each has no C++ spelling, so without this refusal it reached
+    # emit and died as the E9039 catch-all. `complex_*` has its own code (2009),
+    # `Cursor` / `Stream` likewise (2027 / 2028).
+    _V2_RESERVED_TYPE_NAMES: frozenset[str] = frozenset(
+        p.name
+        for p in primitives.PRIMITIVES
+        if p.state == "reserved" and not p.name.startswith("complex_")
+    )
 
     def parse_typeref(self):
-        """Does:    parses one type reference and stamps its source span (#15 Phase 2).
+        """Does:    parses one type reference and stamps its source span.
         When:    every production that reads a type: fields, params and RETURNS (decl_class,
                  decl_method, decl_toplevel), locals (stmt_simple, stmt_control), CREATE and casts
                  (expr), and the type parameters inside a type itself.
@@ -206,10 +86,10 @@ class TypeRefMixin(_MixinBase):
         return self.spanned(_node, _start) if _node is not None else _node
 
     def _parse_typeref_unspanned(self) -> TypeRef:
-        # Bug #129: guard type nesting (`Array[Array[ … ]]`) — the recursive
+        # Guard type nesting (`Array[Array[ … ]]`) — the recursive
         # type-param calls below re-enter through this wrapper, so the shared
         # nesting counter tracks bracket depth. Body is `_parse_typeref_inner`.
-        """Does:    parses one type reference under the nesting guard (Bug #129).
+        """Does:    parses one type reference under the nesting guard.
         When:    parse_typeref, which then stamps the span.
         Expects: nothing; the cursor is at the first token of the type.
         Returns: the TypeRef from _parse_typeref_inner.
@@ -231,17 +111,16 @@ class TypeRefMixin(_MixinBase):
 
     def _parse_typeref_inner(self) -> TypeRef:
         # The `{T}` brace-set and `{K: V}` brace-map storage shorthands were
-        # both removed in #16: Set and Dictionary are now ordinary parametric
+        # both gone: Set and Dictionary are ordinary parametric
         # types (Set[V, H] / Dictionary[K, V, H]) backed by pure-Envzn impls,
-        # with no compiler special-casing. A `{` in type position is no longer
-        # a type.
+        # with no compiler special-casing. A `{` in type position is not a type.
 
         # Paren-wrapping for nested OF types — Constitution I.772: "the OF form
         # parenthesizes an inner parameterized type" (e.g. `Foo OF (Bar OF Baz)`).
-        # Restored 2026-06-18: #16 Phase 5 added a second `_parse_typeref_inner`
-        # that silently shadowed the original paren-handling def, disabling this
-        # spec form (regression caught by a first mypy pass — no-redef). The inner
-        # type re-enters through `parse_typeref` so the nest guard still tracks it.
+        # Only one `_parse_typeref_inner` may exist: a second def would silently
+        # shadow this paren handling and disable the spec form (mypy reports it as
+        # no-redef). The inner type re-enters through `parse_typeref` so the nest
+        # guard still tracks it.
         """Does:    parses the body of a type reference: `(T)`, `LAMBDA` and its `LAMBDA(t1) -> r`
                  signature, the `UNSAFE.` adjective, a C-ABI name, `ns::Name`, `Box[T]`, the
                  bracket forms (`T[]`, `T[N]`, `T[N+]`, `T[A, B]`, `T[X][Y]`, N-D `T[,]`) and
@@ -250,26 +129,25 @@ class TypeRefMixin(_MixinBase):
                  nesting guard and span stamp).
         Expects: nothing; the cursor is at the first token of the type.
         Returns: a TypeRef with its name resolved through the source aliases (`i32` -> `int32`).
-                 A single `Foo[X]` with an identifier stays parametric: Phase 2 reclassifies it to a
-                 fixed dim when X is a class-scope CONSTANT, and an all-identifier `Foo[A, B]` to
-                 N-D when Foo is not generic. Only the bare-name and `Foo[]` returns carry the
+                 A single `Foo[X]` with an identifier stays parametric: a later pass reclassifies it
+                 to a fixed dim when X is a class-scope CONSTANT, and an all-identifier `Foo[A, B]`
+                 to N-D when Foo is not generic. Only the bare-name and `Foo[]` returns carry the
                  `UNSAFE` adjective; the other bracket and OF forms drop it.
         Mutates: self.pos: advanced past the type.
         Fails:   never quietly.
         Errors:  E2009 for a `complex_*` name, E2027 for `Cursor`, E2028 for `Stream`, E2070 for
                  `opaque[T]` in type position, E2014 for `Box[T]?`, E1031 for a `?` suffix, and
-                 E2030 for a V2-reserved name (the set is empty, so it cannot fire today); each
+                 E2030 for a reserved primitive (`bigint`, `rational`, `bit`); each
                  fatal, so the build fails, and each reported only when a CES engine is active.
                  SyntaxError from expect on a missing name or bracket, and after E2030. Callees'
                  diagnostics (_parse_ndarray_type, _parse_more_fixed_dims, _typeref_to_const_dim,
                  _consume_opt_q) propagate.
 
-        The `(T)` form, Constitution I.772 ("the OF form parenthesizes an inner parameterized
-        type"), was restored 2026-06-18: #16 Phase 5 added a second `_parse_typeref_inner` that
-        silently shadowed the original paren-handling def, disabling this spec form (regression
-        caught by a first mypy pass, no-redef). The `{T}` and `{K: V}` storage shorthands and the
-        `Dictionary[K: V]` colon spelling were removed in #16. `UNSAFE.HANDLE[]` keeps its adjective
-        (Brian, 2026-11-02): an array of C pointers crosses a FOREIGN BIND as `void **`.
+        The `(T)` form is Constitution I.772 ("the OF form parenthesizes an inner parameterized
+        type"). A second `_parse_typeref_inner` would silently shadow this one and disable it
+        (mypy: no-redef). There are no `{T}` / `{K: V}` storage shorthands and no
+        `Dictionary[K: V]` colon spelling. `UNSAFE.HANDLE[]` keeps its adjective: an array of C
+        pointers crosses a FOREIGN BIND as `void **`.
         """
         if self.peek().kind == TK.LPAREN:
             self.advance()
@@ -302,14 +180,14 @@ class TypeRefMixin(_MixinBase):
             tref.is_optional = self._consume_opt_q()
             return tref
 
-        # V1 Part E Phase 8 — runtime-adjective prefix. `UNSAFE.<NAME>`
+        # Runtime-adjective prefix. `UNSAFE.<NAME>`
         # (e.g. `UNSAFE.HANDLE`, `UNSAFE.MUTEX`, `UNSAFE.CONDVAR`) parses
         # as the bare-name TypeRef plus a `runtime_adjectives=["UNSAFE"]`
         # tag. The keyword + DOT + IDENT shape avoids ambiguity with
         # class field-access. DIRTY / SECRET / ENCRYPTED are reserved
         # keywords today but not yet parsed at type position; their use
-        # falls through to "unexpected KEYWORD" until each adjective's
-        # Part lands.
+        # falls through to "unexpected KEYWORD" until each adjective is
+        # parsed here.
         runtime_adjectives: list = []
         if self.peek().kind == TK.KEYWORD and self.peek().value == "UNSAFE":
             self.advance()  # consume UNSAFE
@@ -317,7 +195,7 @@ class TypeRefMixin(_MixinBase):
             runtime_adjectives.append("UNSAFE")
 
         ident_tok = self.peek()
-        # #5: a fused C-ABI keyword IS the bare name — take it and skip the
+        # A fused C-ABI keyword IS the bare name — take it and skip the
         # IDENT path. Everything downstream (array suffixes, `[]`, fixed dims)
         # then applies unchanged, so `LOAD C.size_t` and a future
         # `C.size_t[]` both fall out without further special-casing.
@@ -348,18 +226,8 @@ class TypeRefMixin(_MixinBase):
             ces._ces.report_fatal(
                 2028, self.source_file, ident_tok.line, getattr(ident_tok, "col", 0), at=ident_tok
             )
-        # 2030: the V2-RESERVED type-name guard. `_V2_RESERVED_TYPE_NAMES` is
-        # EMPTY (see its declaration above), so this branch cannot fire today —
-        # every former member was promoted to V1: `int128`/`uint128`
-        # (2026-06-02), `number` (2026-06-23), `decimal128` (2026-06-28). It is
-        # kept as the landing site for the next name V2 defers.
-        #
-        # This comment used to say those four types were "parser-rejected in V1
-        # typerefs", and it still said so for three months after they were
-        # promoted — describing a retired rule, directly above the `if` that had
-        # stopped enforcing it. It cost a wrong answer to Brian on 2026-09-15
-        # (`int128` reported as unusable in a kernel qualifier). The set is one
-        # line away and definitive; prose beside a guard is not.
+        # 2030: a reserved primitive (`bigint`, `rational`, `bit`) is refused at its
+        # name; see `_V2_RESERVED_TYPE_NAMES`.
         if name in self._V2_RESERVED_TYPE_NAMES:
             if ces._ces:
                 ces._ces.report_fatal(
@@ -415,24 +283,24 @@ class TypeRefMixin(_MixinBase):
                 )
             return TypeRef("Box", params=[inner])
 
-        # Dictionary[K: V] colon spelling removed in #16 — Dictionary is now
+        # There is no Dictionary[K: V] colon spelling — Dictionary is
         # a plain parametric interface (Dictionary[K, V, H]) parsed by the
         # generic `Foo[...]` branch below like any other class.
 
-        # `Foo[]` (array shorthand) OR `Foo[T]` / `Foo[K, V]` (DEMAGIC C1
-        # parametric instantiation) OR `Foo[N]` / `Foo[N1][N2]...` (fixed-size
-        # in-class array, 2026-04-30 plan).
+        # `Foo[]` (array shorthand) OR `Foo[T]` / `Foo[K, V]` (parametric
+        # instantiation) OR `Foo[N]` / `Foo[N1][N2]...` (fixed-size in-class
+        # array).
         #
         # Fixed-array vs parametric disambiguation at parse time:
         #   - `[INT_LIT...]`            ⇒ unambiguously fixed-dim (parametric
         #                                  type args can't be int literals).
         #   - `[X][Y]...` (2+ brackets) ⇒ fixed-dim multi-dim (parametric
         #                                  forms don't chain bracket pairs).
-        #   - `[IDENT]` (single)        ⇒ tentatively parametric; Phase 2
+        #   - `[IDENT]` (single)        ⇒ tentatively parametric; a later pass
         #                                  reclassifies to fixed-dim if IDENT
         #                                  resolves to a class-scope CONSTANT.
         if self.peek().kind == TK.LBRACKET:
-            # #31 dense N-D array: a primitive head with a top-level comma (or
+            # Dense N-D array: a primitive head with a top-level comma (or
             # empty slots) in the brackets is an ND type — primitives are never
             # parametric, so the comma is the unambiguous tell. Covers the type
             # spine `T[,]`, the fixed form `T[3,4]`, and the runtime form
@@ -460,9 +328,9 @@ class TypeRefMixin(_MixinBase):
             self.advance()
             if self.peek().kind == TK.RBRACKET:
                 self.advance()  # `Foo[]` — array
-                # `UNSAFE.HANDLE[]` keeps its adjective (Brian, 2026-11-02): an array of C
-                # pointers crosses a FOREIGN BIND as `void **`. It was dropped here, so the
-                # element read as a bare `HANDLE` and the declaration was E2103.
+                # `UNSAFE.HANDLE[]` keeps its adjective: an array of C pointers crosses a
+                # FOREIGN BIND as `void **`. Dropping it here would make the element read as a
+                # bare `HANDLE`, and the declaration E2103.
                 return TypeRef(
                     name,
                     is_array=True,
@@ -474,7 +342,7 @@ class TypeRefMixin(_MixinBase):
             if self.peek().kind == TK.INT_LIT:
                 first_dim = IntDim(value=int(self.peek().value))
                 self.advance()  # consume the INT_LIT
-                # Phase 8.7 (2026-05-26): SSO marker `T[N+]`. The `+`
+                # SSO marker `T[N+]`. The `+`
                 # immediately after the literal flags small-buffer-
                 # optimized storage. SSO admits exactly one dim — no
                 # multi-dim chaining.
@@ -559,16 +427,7 @@ class TypeRefMixin(_MixinBase):
                 return TypeRef(
                     name, is_optional=self._consume_opt_q(), params=params, namespace=namespace
                 )
-            # DEAD-CANDIDATE 2026-10-12 the colon type-arg form `Foo[K: V]` is
-            # replaced by the comma form `Foo[K, V, H]` (Brian, 2026-10-12; every
-            # Constitution example uses commas). No live .ev writes it.
-            # if self.peek().kind == TK.COLON:
-            #     self.advance()  # consume :
-            #     val = self.parse_typeref()
-            #     self.expect(TK.RBRACKET)
-            #     return TypeRef(name, is_optional=self._consume_opt_q(),
-            #                    params=[first, val], namespace=namespace)
-            # Phase 8.7 (2026-05-26): SSO marker `T[CAP+]` where CAP is a
+            # SSO marker `T[CAP+]` where CAP is a
             # previously-declared CONSTANT. `first` was tentatively parsed
             # as a parametric arg; a trailing `+` reveals it's actually a
             # ConstDim for SSO storage. `_typeref_to_const_dim` enforces
@@ -610,20 +469,11 @@ class TypeRefMixin(_MixinBase):
                     namespace=namespace,
                     fixed_dims=[first_dim] + more,
                 )
-            # Bare `Foo[X]` — leave as parametric. Phase 2 reclassifies
+            # Bare `Foo[X]` — leave as parametric. A later pass reclassifies
             # if X resolves to a class-scope CONSTANT.
             return TypeRef(
                 name, is_optional=self._consume_opt_q(), params=[first], namespace=namespace
             )
-
-        # DEAD-CANDIDATE 2026-10-12 `Array<T>` is angle-bracket template syntax,
-        # which Envzn does not have (Brian, 2026-10-12: the spelling is `T[]`). The
-        # Constitution names no `<>` type form; no file in the corpus writes it.
-        # if name == "Array" and self.peek().kind == TK.LT:
-        #     self.advance()
-        #     elem_name = self.expect(TK.IDENT).value
-        #     self.expect(TK.GT)
-        #     return TypeRef(elem_name, is_array=True, is_optional=self._consume_opt_q())
 
         # X OF Y forms
         if self.peek().kind == TK.KEYWORD and self.peek().value == "OF":
@@ -634,8 +484,8 @@ class TypeRefMixin(_MixinBase):
                 return TypeRef(elem.name, is_array=True, is_optional=is_opt, params=elem.params)
             else:
                 # Set/Queue/Stack/Deque/LinkedList/SortedList/Iterator/BidirectionalIterator OF T
-                # (`Dictionary OF K AND V` removed in #16 — Dictionary is now a
-                # comma-form parametric interface Dictionary[K, V, H].)
+                # (there is no `Dictionary OF K AND V` — Dictionary is a comma-form
+                # parametric interface Dictionary[K, V, H].)
                 elem = self._parse_typeref_inner()
                 return TypeRef(name, is_optional=self._consume_opt_q(), params=[elem])
 
@@ -655,7 +505,7 @@ class TypeRefMixin(_MixinBase):
                 )
             self.advance()
 
-        # V1 Part E Phase 8 — bare-name return path is the only legal
+        # The bare-name return path is the only legal
         # landing for a `UNSAFE.<NAME>` prefix today (UNSAFE applies to
         # primitive type names only — UNSAFE.HANDLE / MUTEX / CONDVAR).
         # The parametric/array/OF branches above don't propagate
@@ -666,11 +516,11 @@ class TypeRefMixin(_MixinBase):
         # because the surface is intentionally narrow).
         return TypeRef(name, namespace=namespace, runtime_adjectives=runtime_adjectives)
 
-    # ── ND-array type parsing (#31) ─────────────────────────────────────────
+    # ── ND-array type parsing ───────────────────────────────────────────────
 
     def _ndarray_brackets_ahead(self) -> bool:
         """Does:    looks ahead from the current `[` for a top-level comma before the matching
-                 `]`, the dense N-D tell (`T[,]`, `T[m,n]`, `T[3,4]`) (#31).
+                 `]`, the dense N-D tell (`T[,]`, `T[m,n]`, `T[3,4]`).
         When:    _parse_typeref_inner, at a `[` after a type name.
         Expects: nothing; self.peek() is the `[`.
         Returns: True when a comma appears at bracket depth 1 before the bracket closes; False when
@@ -774,8 +624,7 @@ class TypeRefMixin(_MixinBase):
         return False
 
     def _parse_ndarray_type(self, name, namespace) -> TypeRef:
-        """Does:    parses a dense N-D array type's `[ ... ]`, one axis per comma-separated slot
-                 (#31).
+        """Does:    parses a dense N-D array type's `[ ... ]`, one axis per comma-separated slot.
         When:    _parse_typeref_inner, once the brackets hold a top-level comma and the head is a
                  primitive or the slots are unambiguously N-D.
         Expects: name: the head type name. namespace: its namespace, or None.
@@ -828,7 +677,7 @@ class TypeRefMixin(_MixinBase):
             nd_dim_exprs=slots,
         )
 
-    # ── Fixed-array dim helpers (2026-04-30 plan) ───────────────────────────
+    # ── Fixed-array dim helpers ─────────────────────────────────────────────
 
     def _parse_more_fixed_dims(self) -> list:
         """Does:    parses zero or more trailing `[INT_LIT]` / `[IDENT]` brackets as
@@ -846,7 +695,7 @@ class TypeRefMixin(_MixinBase):
                  identifier; then a SyntaxError.
 
         This routine only handles the syntactic shapes. Diagnostics for malformed dims (a negative
-        INT_LIT, an unresolved IDENT) fire later in Phase 3 with their own E-codes.
+        INT_LIT, an unresolved IDENT) fire later, in the analyzer, with their own E-codes.
         """
         dims: list = []
         while self.peek().kind == TK.LBRACKET:
@@ -913,7 +762,7 @@ class TypeRefMixin(_MixinBase):
                  fails; then a SyntaxError, so the parser never continues past the illegal shape.
 
         A single `[IDENT]` dim is not caught here: at parse time it cannot be told from a
-        parametric argument, and Phase 2 reclassification handles it.
+        parametric argument, and a later pass reclassifies it.
         """
         if not tr.fixed_dims:
             return
@@ -943,18 +792,19 @@ class TypeRefMixin(_MixinBase):
         Fails:   never quietly.
         Errors:  E1179 (situation complex_typeref) through report_error, which stops the pass, so
                  the build fails, when `tr` is not a bare name: namespaced (`ns::Const`),
-                 parametric, an array, optional or itself fixed-dim; then a SyntaxError. The report
-                 carries no location (line 0, col 0).
+                 parametric, an array, optional or itself fixed-dim, spanning that type; then a
+                 SyntaxError.
         """
         if tr.namespace is not None or tr.params or tr.is_array or tr.is_optional or tr.fixed_dims:
             if ces._ces:
                 ces._ces.report_error(
                     1179,
                     self.source_file,
-                    0,
-                    0,
+                    getattr(tr, "line", 0) or 0,
+                    getattr(tr, "col", 0) or 0,
                     situation="complex_typeref",
                     detail=f"got '{tr.name}'",
+                    at=tr,
                 )
             raise SyntaxError(
                 f"fixed-array dim must be a bare CONSTANT name or "

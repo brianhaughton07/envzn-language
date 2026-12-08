@@ -1,15 +1,17 @@
-# compiler/parse/driver.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/parse/driver.py — the parse stage's driver
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The parse stage's driver: a module's `.ev` files in, parsed Programs out. Owns tokenizing and
 parsing each file, reporting a parser escape as the located E1032, and merging the per-file Programs
-into one. Finding the files is the build's job (driver/source_files.py). The module-structure checks
-that run on each parsed file are the analyzer's; the build hands them in as `after_each_file`, so this
-stage imports nothing from analyze/ and the diagnostics keep their order. Phase 4 of 11 of the compiler
-stage restructure."""
+into one. Finding the files is the build's job (driver/source_files.py). The module-structure
+checks that run on each parsed file are the analyzer's; the build hands them in as
+`after_each_file`, so this stage imports nothing from analyze/ and the diagnostics keep their
+order."""
 
 from __future__ import annotations
 
@@ -50,7 +52,7 @@ def parse_source_files(source_files, *, after_each_file=None) -> "list[Program]"
     """
     programs = []
     for source_file in source_files:
-        # P1a: absolute path so `#line` directives + CES diagnostics are
+        # Absolute path so `#line` directives + CES diagnostics are
         # editor-clickable from the terminal. source_file is a Path; str() is absolute.
         absolute_path = str(source_file.resolve())
         try:
@@ -59,9 +61,8 @@ def parse_source_files(source_files, *, after_each_file=None) -> "list[Program]"
                 source_file=absolute_path,
             )
         except SyntaxError as syntax_error:
-            # Bug #79: a parser grammar mismatch must surface as a clean,
-            # located error — never an uncaught Python traceback.
-            # #30 Phase 2 (2026-08-09): and never as BARE PROSE either. This is
+            # A parser grammar mismatch must surface as a clean, located error —
+            # never an uncaught Python traceback, and never as bare prose. This is
             # the escape hatch `expect` names — the one place a parser
             # SyntaxError becomes user-facing — so it reports through CES as
             # E1032. A parse failure stops the build with status 1.
@@ -106,7 +107,7 @@ def _syntax_error_location(exc: SyntaxError) -> tuple[int, int]:
 
 
 class _SyntaxErrorSpan:
-    """A span carrier for an escaping parser `SyntaxError` (#15 spans).
+    """A span carrier for an escaping parser `SyntaxError`.
 
     The reporter takes `at=<node>` and reads its coordinates by `getattr`, never
     by type. A SyntaxError is not a node and there is no AST to point at — the
@@ -155,11 +156,11 @@ def _report_parse_escape(path: str, line: int, col: int, exc: SyntaxError) -> No
     # to a location line that already states it. `msg` is the raw text.
     detail = getattr(exc, "msg", None) or str(exc)
     detail = re.sub(r"^Line \d+:\s*", "", detail)
-    # #15 spans — E1032 rendered a ONE-COLUMN point until 2026-09-15: it passed
-    # an explicit line/col and no `at=`, so `_frame_rows` drew a single `^` with
-    # no extent, and `_display_location` had no range to widen to. `expect` now
-    # carries the offending token's END through SyntaxError's six-element
-    # location tuple, so the caret can cover the whole token.
+    # E1032 reports a span, not a one-column point: with only a line/col and no
+    # `at=`, `_frame_rows` would draw a single `^` with no extent, and
+    # `_display_location` would have no range to widen to. `expect` carries the
+    # offending token's END through SyntaxError's six-element location tuple, so
+    # the caret covers the whole token.
     #
     # `at=` is duck-typed — `ces.span_of` reads `.line/.col/.end_line/.end_col`
     # off anything — so a plain carrier is enough here and no AST node has to be
@@ -200,7 +201,7 @@ def _merge_programs(programs: list[Program]) -> Program:
     structs: list[StructDecl] = []
     unions: list = []
     groups: list[GroupDecl] = []
-    # V1 Part E: the merged program must carry the FOREIGN declarations so
+    # The merged program must carry the FOREIGN declarations so
     # the emitter can tell a `FOREIGN BIND` call site (lowered to a direct
     # `::name(...)` C call) from a legacy `FOREIGN` one.
     foreigns: list = []
@@ -227,7 +228,7 @@ def _merge_programs(programs: list[Program]) -> Program:
         foreign_constants.extend(getattr(p, "foreign_constants", []))
         foreign_type_binds.extend(getattr(p, "foreign_type_binds", []))
         conversions.extend(getattr(p, "conversions", []) or [])
-        # #48 — carry aliases through the merge (already rewritten per-file; kept so
+        # Carry aliases through the merge (already rewritten per-file; kept so
         # the second-pass existence check in _validate_namespaces can validate each
         # ALIAS target against the dep universe).
         aliases.extend(getattr(p, "aliases", []) or [])

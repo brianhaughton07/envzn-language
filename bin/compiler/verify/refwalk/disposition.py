@@ -28,11 +28,11 @@
 # holding unmet obligations is correct. A CONSUMER that cannot discharge one is the
 # failure, and that is where the refusal belongs.
 #
-# WHY `BY_DESIGN` IS NOT A REFUSAL. P0.8 measured 188 sites unresolvable before
+# WHY `BY_DESIGN` IS NOT A REFUSAL. 188 sites are unresolvable before
 # monomorphization — a type-param receiver has nothing to follow YET, which is not the
 # same as failing to follow. Refusing them rejects every generic program.
 # ─────────────────────────────────────────────────────────────────────────────
-"""Decide one suspicious reference: safe, unsafe, undecided, by-design, conditional."""
+"""Decide one suspicious reference: safe, unsafe, undecided, by design, conditional."""
 
 from __future__ import annotations
 
@@ -63,9 +63,9 @@ class Disposition:
     verdict: str
     reason: str
     obligation: "str | None" = None
-    # THE DIAGNOSTIC CODE A REFUSAL FIRES AS (gh #445), decided HERE, where the
+    # THE DIAGNOSTIC CODE A REFUSAL FIRES AS, decided HERE, where the
     # verdict's cause is in hand, and never re-derived downstream from `reason`'s
-    # wording. §10's mapping: PROVEN UNSAFE -> 3040; CANNOT_DECIDE -> 3045 when the
+    # wording. The mapping: PROVEN UNSAFE -> 3040; CANNOT_DECIDE -> 3045 when the
     # verdict rests on a callee that could not be read, 3046 when the walk could not
     # name the owner or follow the reference in this frame. `None` on every verdict
     # that does not refuse — a code on a SAFE site would be a diagnostic waiting for
@@ -142,7 +142,7 @@ def decide(site, origin, cfg=None, by_design: bool = False) -> Disposition:
                 "rooted in a temporary — no name, no scope, freed at the end of the statement",
                 code=3040,
             )
-        # A RETURNED BORROW OF THIS FRAME'S OWN LOCAL IS ALWAYS A DANGLE (gh #445).
+        # A RETURNED BORROW OF THIS FRAME'S OWN LOCAL IS ALWAYS A DANGLE.
         # The lifetime comparison below asks whether a USE of the reference is
         # reachable from the owner's drop — inside this body. A RETURN site's uses
         # are not inside this body: they are in the CALLER, after the frame and every

@@ -29,7 +29,7 @@ from .support import (
     _cpp_int_literal,
 )
 
-# ── MIXED-SIGN spellings (Phase 8 family #2) ────────────────────────────────
+# ── MIXED-SIGN spellings ────────────────────────────────────────────────────
 # Pure SPELLING lookups, not decisions: `IrBinary.sign_mode` already carries the
 # verdict from build_ir, and these only turn it into the shim's name. The
 # arithmetic halves are the raise wrappers inside `namespace ENVZN`. (The
@@ -62,17 +62,35 @@ class ExprOperatorMixin(_MixinBase):
     # ── operators ─────────────────────────────────────────────────────────────
     # IrBinary / IrUnary / IrPrimCast / the #1b transition nodes (IrGetPointee /
     # IrAddressOf / IrDeref) lower via the canonical node_lowering table — their
-    # `_e_Ir*` stubs are retired (#3); the emitter methods below are the computed
+    # `_e_Ir*` stubs are retired; the emitter methods below are the computed
     # slots + shared helpers those table rows delegate to.
     def _binary_default(self, e):
-        # #3: FALLBACK arm of the IrBinary node_lowering table. Every op now carries
+        """Does:    lowers a binary operator by its op: `#` to `ev_hash_combine`, then power,
+                 rotate, bit-equality, set algebra and floor division to their helpers, and
+                 anything else to _checked_or_infix.
+        When:    the IrBinary row's default arm (`{rest}`) in node_lowering.py, for an op no
+                 explicit variant claims; in practice the class-operand `* == !=` case.
+        Expects: e: the IrBinary.
+        Returns: the C++ text of the chosen helper.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; NotImplementedError from _checked_or_infix or
+                 _emit_power propagates.
+
+        Every op now carries an explicit table variant (pure-template or computed
+        slot), so this is reached only through the table's default. Class `+`/`-` are
+        desugared to operator-method IrCalls upstream and never reach the emitter. Kept
+        complete and DRY (each op in one helper, shared with the table's computed
+        slots) so it stays a valid fallback for any op a variant fails to claim.
+        """
+        # FALLBACK arm of the IrBinary node_lowering table. Every op now carries
         # an explicit table variant (pure-template or computed-slot), so this op
         # dispatch is reached only through the table's `{rest}` default — in practice
         # the class-operand `* == !=` case the value-operand variants exclude (class
         # `+`/`-` are desugared to operator-method IrCalls upstream and never reach
         # the emitter). Kept complete + DRY (each op in one helper, shared with the
         # table's computed slots) so it stays a valid fallback for any op a variant
-        # fails to claim. emit/emitter.py:_emit_BinaryExpr.
+        # fails to claim.
         op = e.op
         if op == "#":
             return (
@@ -92,18 +110,36 @@ class ExprOperatorMixin(_MixinBase):
         return self._checked_or_infix(e)
 
     def _emit_set_op(self, e):
-        # Bug #28 set algebra: |+|/|&|/|-| dispatch to the Set wrapper's
+        """Does:    lowers set algebra `|+|` / `|&|` / `|-|` to a call of the Set's
+                 unionWith / intersectionWith / differenceWith, reached by name as a free
+                 function.
+        When:    node_lowering._bin_setop, the IrBinary row for those ops; and
+                 _binary_default.
+        Expects: e: the IrBinary; its left operand is a Set.
+        Returns: the call's C++ text, re-wrapped into `_ev_unique<Set<…>>` when the left
+                 type is a `Set[T]` instance: the methods return a raw `Set<T>*`,
+                 as clone() does.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an operand propagates.
+
+        The right operand is the callee's BORROW param (`unionWith(Set[V,H] other)`),
+        so it arrives as a `Set<…>*`. This path builds the call itself
+        rather than going through the param-aware shaper, so it shapes the operand
+        itself with _emit_borrow_arg.
+        """
+        # Set algebra: |+|/|&|/|-| dispatch to the Set wrapper's
         # unionWith/intersectionWith/differenceWith. The methods return
         # Set[T] → raw Set<T>* (covariant, like clone()), re-wrapped into the
-        # owning _ev_unique<Set<T>>. emit/emitter.py:2034 (binary-set-algebra).
-        # #3: the sole definition of set-algebra lowering (table computed slot).
+        # owning _ev_unique<Set<T>>.
+        # The sole definition of set-algebra lowering (table computed slot).
         method = _SET_OP_METHOD[e.op]
         # The right operand is the callee's BORROW param (`unionWith(Set[V,H]
-        # other)`), so since Bug #292 it arrives as a `Set<…>*`. This path
+        # other)`), so it arrives as a `Set<…>*`. This path
         # builds the call itself rather than going through the param-aware
         # shaper, so it has to shape the operand itself.
         lt = e.left.type
-        # Phase 3: a Set instance's methods are free functions, reached by name.
+        # A Set instance's methods are free functions, reached by name.
         call = self._call_by_name(
             self._receiver_class_start(e.left),
             method,
@@ -114,13 +150,24 @@ class ExprOperatorMixin(_MixinBase):
         )
         if (
             lt is not None and lt.decl is not None and sq.template_name_of(lt.decl.name) == "Set"
-        ):  # a `Set[T]` instance too (#76)
+        ):  # a `Set[T]` instance too
             return f"_ev_unique<{tl.lower_class_name(lt, self.u)}>({call})"
         return call
 
     def _emit_floordiv(self, e):
+        """Does:    lowers floor division `~/` (Part F) to the kernel's `_ev_floordiv<T>`,
+                 which floors toward -inf; it is not a C++ operator.
+        When:    node_lowering._bin_floordiv, the IrBinary row for `~/`; and
+                 _binary_default.
+        Expects: e: the IrBinary.
+        Returns: `ENVZN::_ev_floordiv<T>(left, right)`, T the result type's C++ name, or
+                 `int64_t` when the result type is unknown.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an operand propagates.
+        """
         # Part F floor-division → kernel helper (floors toward -inf; not a
-        # C++ operator). emit/emitter.py:2084. `/` keeps raw infix. #3: the sole
+        # C++ operator). `/` keeps raw infix. The sole
         # definition of `~/` lowering (table computed slot).
         res = e.type.decl.name if (e.type is not None and e.type.decl is not None) else None
         res_cxx = (primitives.lower(res) if res else None) or "int64_t"
@@ -129,20 +176,43 @@ class ExprOperatorMixin(_MixinBase):
         )
 
     def _checked_or_infix(self, e):
-        # The checked-arith / infix tail of IrBinary (#3: the sole definition, table
+        """Does:    lowers an arithmetic, shift or bitwise binary: a wrapping op through
+                 _wrap_infix, an op that cannot be PROVEN safe through _checked_arith's
+                 kernel helper, and anything else as parenthesized raw infix.
+        When:    node_lowering._bin_checked, the IrBinary rows for `/`, `%`, the shifts
+                 and BAND / BOR / BXOR; and the endpoint of _binary_default.
+        Expects: e: the IrBinary.
+        Returns: the C++ text. The octet materialization a result needs is not applied
+                 here: it is the `IrCoerce(OCTET_RESULT)` coerce_pass stamps on the node,
+                 lowered by _coerce_cast_text.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  NotImplementedError ("class-operator dispatch (<op>): later 49d") for a
+                 class-operand binary with no infix lowering, such as `*`, `==` or `!=`
+                 on a class.
+
+        PROVE OR CHECK. Raw C++ `/`, `%`, `<<`, `>>` carry undefined
+        behaviour (zero divisor, INT_MIN/-1, over-width count). They route to the
+        kernel's checked helpers ONLY where the operand cannot be proven safe; a
+        constant non-zero divisor or a constant in-range shift count still emits the
+        raw infix operator. Same prove-or-check model as the
+        array bounds check / HOTLOOP (I.H.iii(f)). Class `+`/`-` are desugared to the
+        operator-method IrCall in build_ir, so they never reach here.
+        """
+        # The checked-arith / infix tail of IrBinary (the sole definition, table
         # computed slot for `/` `%` and the shifts; also the default arm's endpoint;
-        # ALSO now BAND/BOR/BXOR's slot, node_lowering.py; the octet
+        # also BAND/BOR/BXOR's slot, node_lowering.py; the octet
         # materialization every one of those results needs is
         # `IrCoerce(OCTET_RESULT)` on the node, lowered by `_e_IrCoerce`/
         # `_coerce_cast_text` by kind, never applied here).
         #
-        # Bug #288 / #289 — PROVE OR CHECK. Raw C++ `/`, `%`, `<<`, `>>` carry undefined
+        # PROVE OR CHECK. Raw C++ `/`, `%`, `<<`, `>>` carry undefined
         # behaviour (zero divisor, INT_MIN/-1, over-width count) and we were emitting them
         # bare, inheriting it. Route to the kernel's checked helpers ONLY where the operand
         # cannot be proven safe; a constant non-zero divisor or a constant in-range shift
-        # count still emits the raw infix operator, byte-for-byte as before. Same
+        # count still emits the raw infix operator. Same
         # prove-or-check model as the array bounds check / HOTLOOP (I.H.iii(f)).
-        # Phase 4d.3 — the octet-materialization cast that used to be applied
+        # The octet-materialization cast that used to be applied
         # at all three of these return points is now `IrCoerce(OCTET_RESULT)`,
         # stamped by `coerce_pass._wrap_octet_result` on the node itself.
         wrap = self._wrap_infix(e)
@@ -166,7 +236,18 @@ class ExprOperatorMixin(_MixinBase):
     _INT_ARITH_KINDS = frozenset({"signed_int", "unsigned_int", "binary", "char"})
 
     def _int_prim(self, t):
-        """The `Primitive` for an INTEGER-shaped primitive type, else None."""
+        """Does:    finds the `Primitive` of an INTEGER-shaped primitive type: signed,
+                 unsigned, `binary` or char. FLOAT is deliberately absent: float division
+                 is not undefined, so it never reaches a checked helper.
+        When:    the arithmetic lowerings here: _arith_result_prim, _checked_arith,
+                 _emit_rotate, _maybe_cast_octet and _coerce_cast_text.
+        Expects: t: a ResolvedType, or None.
+        Returns: the Primitive; None for None, a type with no declaration, an unknown
+                 name, or a kind outside _INT_ARITH_KINDS.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if t is None or t.decl is None:
             return None
         p = primitives.get(primitives.canonical(t.decl.name) or "")
@@ -176,9 +257,18 @@ class ExprOperatorMixin(_MixinBase):
 
     @staticmethod
     def _const_int(x):
-        """The compile-time value of an integer literal, peeling a unary minus (a negative
-        literal arrives as IrUnary('-', IrIntLit), not a negative IrIntLit). None when the
-        operand is not a literal — i.e. when we cannot PROVE anything about it."""
+        """Does:    reads the compile-time value of an integer literal, peeling a unary
+                 minus (a negative literal arrives as IrUnary('-', IrIntLit), not a
+                 negative IrIntLit).
+        When:    _checked_arith, to prove a divisor, a shift count or an identity
+                 operand safe.
+        Expects: x: an IR expression.
+        Returns: the int value; None when the operand is not a literal, that is, when
+                 nothing about it can be PROVEN.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if (
             isinstance(x, ir.IrUnary)
             and x.op == "-"
@@ -212,10 +302,20 @@ class ExprOperatorMixin(_MixinBase):
     }
 
     def _arith_result_prim(self, e):
-        """The integer primitive the C++ operation is computed in — the wider of the two
-        operands (equal width → unsigned), matching C++ usual-arithmetic-conversion. NOT
-        `e.type`: a `literal OP wide-var` (e.g. `0 &- mag` / `-1 * w`) mis-types to the
-        literal\'s int32, which would size the checked/wrapping helper wrong."""
+        """Does:    picks the integer primitive the C++ operation is computed in: the wider
+                 of the two operands, unsigned on equal width, matching C++ usual
+                 arithmetic conversion.
+        When:    _wrap_infix, to choose the wrapping intrinsic's suffix.
+        Expects: e: the IrBinary.
+        Returns: the Primitive; the other side's when only one side is integer-shaped;
+                 None when neither is.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        NOT `e.type`: a `literal OP wide-var` (e.g. `0 &- mag` / `-1 * w`) mis-types to
+        the literal's int32, which would size the checked/wrapping helper wrong.
+        """
         lp = self._int_prim(getattr(e.left, "type", None))
         rp = self._int_prim(getattr(e.right, "type", None))
         if lp is None:
@@ -224,11 +324,32 @@ class ExprOperatorMixin(_MixinBase):
             return lp
 
         def rank(p):
+            """Does:    ranks a primitive for the widening choice: bit width first (8 when
+                     unset), then unsigned over signed.
+            When:    _arith_result_prim, comparing the two operands.
+            Expects: p: an integer Primitive.
+            Returns: a `(width, signedness)` tuple; signed ranks 0, everything else 1.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ((p.bit_width or 8), 0 if p.kind == "signed_int" else 1)
 
         return lp if rank(lp) >= rank(rp) else rp
 
     def _wrap_infix(self, e):
+        """Does:    lowers a wrapping op `&+` / `&-` / `&*` (I.F.ii(a.iv)), the explicit
+                 modular escape from the overflow-PANIC default, to its
+                 `ev_wrap<op>_<suffix>` C intrinsic.
+        When:    _checked_or_infix, before any checked lowering.
+        Expects: e: the IrBinary.
+        Returns: `ev_wrap<op>_<suffix>(left, right)`, the suffix from the operation's
+                 integer width; None when the op is not a wrapping op or the width has no
+                 suffix.
+        Mutates: nothing.
+        Fails:   returns None when this binary is not one it lowers.
+        Errors:  never.
+        """
         op = self._WRAP_OP.get(e.op)
         if op is None:
             return None
@@ -239,11 +360,32 @@ class ExprOperatorMixin(_MixinBase):
         return f"ev_wrap{op}_{suffix}({self.emit_expr(e.left)}, {self.emit_expr(e.right)})"
 
     def _checked_arith(self, e):
-        """`+` `-` `*` `/` `%` `LSHIFT` `RSHIFT` `ASHIFT` → the kernel's checked helper,
-        unless the operation is PROVABLY safe (a constant divisor / in-range shift count /
-        identity `+ - *`), which stays raw infix at zero cost. Returns None when this binary
-        is not one we police. This is the overflow-PANIC default of I.F.ii(a.iii); the
-        explicit modular escape is `&+ &- &*` (routed earlier, in _wrap_infix)."""
+        """Does:    lowers `+ - * / % LSHIFT RSHIFT ASHIFT` to the kernel's checked helper,
+                 unless the operation is PROVABLY safe (a constant divisor, an in-range
+                 shift count, an identity `+ - *`), which stays raw infix at zero cost.
+                 This is the overflow-PANIC default of I.F.ii(a.iii).
+        When:    _checked_or_infix, after _wrap_infix declines.
+        Expects: e: the IrBinary.
+        Returns: the helper call's C++ text: `ev_fmod_f64` / `ev_fmod_f32` for a float
+                 `%`; `_ev_proven_*` when build_ir stamped `overflow_proven`;
+                 `_ev_checkadd/sub/mul` at the widest of the result and operand widths,
+                 through `uint8_t` and back for a `binary` result; the mixed-sign
+                 `ev_check_intsign_*` shim when `sign_mode` is set; `_ev_checkdiv` /
+                 `_ev_checkmod`; `_ev_shl` / `_ev_shr`, with the unsigned round-trip that
+                 makes RSHIFT logical on a signed operand. None when the op is
+                 not policed or is proven safe, so the caller emits raw infix.
+        Mutates: nothing.
+        Fails:   returns None for a non-integer left operand (float, number, decimal,
+                 class), and for a `+ - * / %` whose right operand is not an integer
+                 (an `overflow_proven` `+ - *` excepted).
+        Errors:  none of its own; an error emitting an operand propagates.
+
+        The explicit modular escape is `&+ &- &*`, routed earlier in _wrap_infix. The
+        overflow-proven arm is deliberately scoped to `+ - *`: `/ % LSHIFT RSHIFT ASHIFT`
+        guard UB, not overflow, and no overflow proof may switch them off.
+        `_ev_proven_*` rather than raw `a + b` gives the elision a RUNTIME ORACLE under
+        -DEV_VERIFY_ELISION (EV_numeric.hpp).
+        """
         op = e.op
         if op not in ("+", "-", "*", "/", "%", "LSHIFT", "RSHIFT", "ASHIFT"):
             return None
@@ -251,7 +393,7 @@ class ExprOperatorMixin(_MixinBase):
         # integer-primitive guard below, which returns early for a float operand.
         # That early return is right for every other op here (a float `+ - * /` is
         # a valid C++ infix), and it is what let `a % b` on two doubles reach clang
-        # as "invalid operands to binary expression" wrapped in E9028 (gh #216).
+        # as "invalid operands to binary expression" wrapped in E9028.
         # `%` is defined on int AND float by I.F.ii(a.ii); this is its float form,
         # the libm binding in `kernel/native/EV_floatmod_native.h`.
         #
@@ -316,18 +458,17 @@ class ExprOperatorMixin(_MixinBase):
             # any result narrower than `int` is WIDER than the type Envzn gave the
             # expression. The check then passes and the store truncates silently:
             # `int8 a = 100  int8 c = a + a` produced -56 with no PANIC. The
-            # analyzer already decided this width (receiver-driven widening,
-            # 2026-08-25); the emitter's job is to say it out loud.
+            # analyzer already decided this width (receiver-driven widening);
+            # the emitter's job is to say it out loud.
             # WIDEST OF (result, left, right) — not the result type alone.
             # `build_ir` defaults an untyped IntLit to int32 independently of what
             # the analyzer decided, so an IR result type can be NARROWER than its
             # own operands. Naming that as the check width truncates the operands
             # before checking them: `int64 lim = -9223372036854775807 - 1` emitted
             # `_ev_checksub<int32_t>` and PANICked on every call, which took
-            # `String INTO int64` down entirely (measured 2026-08-25 — even "123"
-            # failed). Taking the widest preserves the case this exists for —
-            # `int8 c = a + a`, where operands and result are all int8, still
-            # checks at 8 — while never checking narrower than the inputs.
+            # `String INTO int64` down entirely (even "123" failed). Taking the widest preserves
+            # the case this exists for — `int8 c = a + a`, where operands and result are all
+            # int8, still checks at 8 — while never checking narrower than the inputs.
             _cands = [self._int_prim(getattr(x, "type", None)) for x in (e, e.left, e.right)]
             _cands = [p for p in _cands if p is not None and p.bit_width is not None]
             rp = max(_cands, key=lambda p: p.bit_width) if _cands else None
@@ -339,7 +480,7 @@ class ExprOperatorMixin(_MixinBase):
             # the octet's own width as `uint8_t` (`0xFF + 0x01` PANICs, exactly as
             # `int8 c = a + a` checks at 8) and the result is wrapped back into
             # the octet through its explicit constructor. Surfaced the moment the
-            # analyzer began typing `0x30 + nibble` as `binary` (2026-09-08).
+            # analyzer began typing `0x30 + nibble` as `binary`.
             # The operands are cast to the integer TOO: the helper's `W`
             # selection spells `decltype(a - b)` even when R is given, and
             # `binary - binary` is ambiguous in C++ (the struct declares no
@@ -351,7 +492,7 @@ class ExprOperatorMixin(_MixinBase):
                     f"static_cast<uint8_t>({self._emit_value_operand(e.right)}))"
                 )
                 return f"static_cast<binary>({checked})"
-            # MIXED-SIGN `+ - *` (Brian's ruling 2). The helper above casts BOTH
+            # MIXED-SIGN `+ - *`. The helper above casts BOTH
             # operands to the check width before checking, so it is exact only
             # when both fit it; where they do not, the cast destroys the value
             # the check was meant to range-check. build_ir stamped that case.
@@ -404,7 +545,6 @@ class ExprOperatorMixin(_MixinBase):
         # the unsigned round-trip: shift as the unsigned counterpart, cast back.
         # On an UNSIGNED operand `>>` already zero-fills, so nothing changes
         # there, and `ASHIFT` keeps the plain `>>` that is its whole meaning.
-        # (gh #161)
         logical_on_signed = op == "RSHIFT" and lp.kind == "signed_int"
         if nv is not None and 0 <= nv < width and not logical_on_signed:
             return None  # PROVEN safe → raw infix (the common case:
@@ -425,11 +565,22 @@ class ExprOperatorMixin(_MixinBase):
         return f"ENVZN::{helper}<{t_cxx}>({self.emit_expr(e.left)}, {self.emit_expr(e.right)})"
 
     def _emit_rotate(self, e):
-        """`LROTATE` / `RROTATE` → `std::rotl` / `std::rotr`, which take only an
-        unsigned operand. A signed operand rotates as its unsigned counterpart and is
-        cast back (I.F.ii(c.iii)'s `int32 rot = value LROTATE 8`); emitting the bare
-        call handed clang `std::rotl(int32_t, …)`, which it refuses (Phase 9 of 11,
-        step 4). Every count is defined: a rotate wraps modulo the width."""
+        """Does:    lowers `LROTATE` / `RROTATE` to `std::rotl` / `std::rotr`, which take only
+                 an unsigned operand: a signed operand rotates as its unsigned counterpart
+                 and is cast back.
+        When:    node_lowering._bin_rotate, the IrBinary row for the rotates; and
+                 _binary_default.
+        Expects: e: the IrBinary.
+        Returns: the bare call for an unsigned or non-integer left operand; otherwise
+                 the call wrapped in the unsigned round-trip.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an operand propagates.
+
+        I.F.ii(c.iii)'s `int32 rot = value LROTATE 8`: emitting the bare call handed
+        clang `std::rotl(int32_t, …)`, which it refuses. Every
+        count is defined: a rotate wraps modulo the width.
+        """
         fn = "std::rotl" if e.op == "LROTATE" else "std::rotr"
         L, R = self.emit_expr(e.left), self.emit_expr(e.right)
         lp = self._int_prim(getattr(e.left, "type", None))
@@ -439,18 +590,30 @@ class ExprOperatorMixin(_MixinBase):
         return f"static_cast<{t_cxx}>({fn}(static_cast<{u_cxx}>({L}), {R}))"
 
     def _emit_power(self, e):
-        """`base ^ exp` → std::pow (float64) / ev_ipow (integer), by RESULT type
-        (e.type). emit/emitter.py:_emit_power."""
+        """Does:    lowers `base ^ exp` by its RESULT type: `_ev_pow` at double for float64
+                 and float32, `ev_ipow` at the result's C++ type for an integer.
+        When:    node_lowering._bin_power, the IrBinary row for `^`; and _binary_default.
+        Expects: e: the IrBinary.
+        Returns: the C++ call text.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  NotImplementedError ("power on non-numeric (analyzer should reject)")
+                 for any other result type: a compiler bug, never a user error.
+
+        float32 lands here too: a FLOAT slot widens an integer power to
+        that slot's type (`float32 c = a ^ b`). `_ev_pow` is double-only (the libm
+        binding), so the computation is done at double and the narrowing to float is
+        the ordinary C++ conversion at the assignment.
+        """
         rname = e.type.decl.name if (e.type is not None and e.type.decl is not None) else None
         lhs, rhs = self.emit_expr(e.left), self.emit_expr(e.right)
         if rname in ("float64", "float32"):
-            # float32 lands here since 2026-08-25: a FLOAT slot widens an integer
-            # power to that slot's type (`float32 c = a ^ b`), so the result type
-            # can now be float32 and this used to fall through to the raise below
-            # as E9039. `_ev_pow` is double-only (the libm binding), so the
-            # computation is done at double and the narrowing to float is the
-            # ordinary C++ conversion at the assignment — exact for every value a
-            # float32 can hold.
+            # float32 lands here too: a FLOAT slot widens an integer power to
+            # that slot's type (`float32 c = a ^ b`), so the result type can be
+            # float32 and must not fall through to the raise below as E9039. `_ev_pow` is
+            # double-only (the libm binding), so the computation is done at double and the
+            # narrowing to float is the ordinary C++ conversion at the assignment — exact for
+            # every value a float32 can hold.
             return f"ENVZN::_ev_pow(static_cast<double>({lhs}), static_cast<double>({rhs}))"
         if rname in _INTEGER_PRIMITIVES:
             cpp = primitives.lower(rname)
@@ -458,14 +621,23 @@ class ExprOperatorMixin(_MixinBase):
         raise NotImplementedError("power on non-numeric (analyzer should reject)")
 
     def _emit_beq(self, e):
-        """BEQUALS/BNEQUALS → std::bit_cast<uintNN> bit-equality for float32/
-        float64 (so `NaN BEQUALS NaN` is true, `0.0 BEQUALS -0.0` is false),
-        else ==/!= (ints: BEQUALS ≡ ==, Bug #15). WART-SWEEP (above-floor #1):
-        bin falls back to `==` whenever EITHER operand type is unknown, silently
-        degrading float bit-equality to value-equality on an unresolved operand.
-        build_ir resolves operand types, so evir matches on a single known float
-        width — a BEQUALS the analyzer accepted has same-typed operands, so one
-        known float side fixes the width even if the other was left unresolved."""
+        """Does:    lowers BEQUALS / BNEQUALS: bit equality through `std::bit_cast<uintNN>` for
+                 float32 / float64, so `NaN BEQUALS NaN` is true and `0.0 BEQUALS -0.0` is
+                 false; plain `==` / `!=` otherwise (for integers BEQUALS is `==`).
+        When:    node_lowering._bin_beq, the IrBinary row for those ops; and
+                 _binary_default.
+        Expects: e: the IrBinary.
+        Returns: the parenthesized comparison. One known float side fixes the width; a
+                 float32 and a float64 together fall back to `==` / `!=`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an operand propagates.
+
+        Falling back to `==` whenever EITHER operand type is unknown would silently degrade
+        float bit-equality to value equality on an unresolved operand. A BEQUALS the analyzer
+        accepted has same-typed operands, so one known float side fixes the width even if the
+        other was left unresolved.
+        """
         cpp_op = "==" if e.op == "BEQUALS" else "!="
         ln = (
             e.left.type.decl.name
@@ -486,15 +658,46 @@ class ExprOperatorMixin(_MixinBase):
         return f"({L} {cpp_op} {R})"
 
     def _neg_bigint_literal(self, e):
+        """Does:    folds the sign into the literal of `-(<literal past INT64_MAX>)`, whose
+                 `ull` / __int128 form would negate with the wrong sign in unsigned
+                 arithmetic.
+        When:    node_lowering._un_bigint, the IrUnary row for that negation.
+        Expects: e: the IrUnary; its operand is an integer literal.
+        Returns: _cpp_int_literal's text for the negated value.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         # `-(<literal past INT64_MAX>)`: the literal alone takes a `ull`/__int128
         # form that negates with the WRONG sign in unsigned arithmetic (mod 2^64).
-        # Fold the sign into a correctly-typed literal instead of prefixing `-`. #3:
+        # Fold the sign into a correctly-typed literal instead of prefixing `-`. This is
         # the sole definition of this sign-fold (table computed slot).
         return _cpp_int_literal(-e.operand.value)
 
     def _e_IrDuplicate(self, e):
+        """Does:    lowers `DUPLICATE x` to the kernel deep-copy helper that fits the
+                 operand's shape.
+        When:    lower_node's IrDuplicate row, through emit_expr.
+        Expects: e: the IrDuplicate; `e.type` is the referent's type (build_ir already
+                 peeled any REFERENCE).
+        Returns: `_ev_duplicate_borrow<T>(x)` for a type-parameter borrow (a
+                 `REFERENCE K`, or a bare type-param param in
+                 self._cur_borrowed_class_params), which defers the handle-or-value
+                 choice to instantiation;
+                 `_ev_duplicate_ref<T>(x)` for a BORROW-shaped operand; otherwise the
+                 by-value `_ev_duplicate(x)`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the operand propagates.
+
+        The value-vs-reference SHAPE decision is made UPSTREAM in build_ir: a `=@` REFERENCE
+        local, a handle-ABI borrow param, or the IrElementRef build_ir inserts for `DUPLICATE
+        arr[i]` is a BORROW. The type-parameter test is keyed on the operand's TYPE, not its
+        value_shape: the shape stays VALUE_REF because the C++ form is not known until
+        instantiation.
+        """
         # `DUPLICATE x` → the kernel deep-copy helper. The value-vs-reference SHAPE
-        # decision is made UPSTREAM in build_ir (#48 cluster 5), not here: a BORROW
+        # decision is made UPSTREAM in build_ir, not here: a BORROW
         # operand — a `=@` REFERENCE local, a handle-ABI borrow param, or the
         # IrElementRef transition build_ir inserts for a `DUPLICATE arr[i]` storage
         # cell — routes to the sister `_ev_duplicate_ref<T>` (T explicit, non-deduced
@@ -504,7 +707,7 @@ class ExprOperatorMixin(_MixinBase):
         # Every other operand (owning handle / value / `const T&` reference) binds the
         # by-value `_ev_duplicate`.
         v = e.value
-        # gh #151 — `DUPLICATE` of a TYPE-PARAMETER borrow (`REFERENCE K`, lowered
+        # `DUPLICATE` of a TYPE-PARAMETER borrow (`REFERENCE K`, lowered
         # to `_ev_borrow_t<K>`). Keyed on the operand's TYPE, not its value_shape:
         # the shape stays VALUE_REF because the C++ form is not known until
         # instantiation, so only the type says "this is a borrowed K".
@@ -541,20 +744,37 @@ class ExprOperatorMixin(_MixinBase):
 
     @staticmethod
     def _conv_from_is_handle_abi(conv_fn: str) -> bool:
-        """True when a conversion free function's resolved FROM type is a handle-ABI
-        class. `conv_fn` is `_cv_<into|as>__<From>__<To>` (build_ir's registry name),
-        so the FROM name is the middle `__`-segment."""
+        """Does:    tests whether a conversion free function's resolved FROM type is a
+                 handle-ABI class (String or ByteBuffer).
+        When:    _e_IrConvert, for a source that is a REFERENCE to a type parameter.
+        Expects: conv_fn: build_ir's registry name `_cv_<into|as>__<From>__<To>`, or ""
+                 or None.
+        Returns: True when the middle `__` segment is `String` or `ByteBuffer`; False
+                 otherwise, including for a name with fewer than three segments.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         parts = (conv_fn or "").split("__")
         return len(parts) >= 3 and parts[1] in ("String", "ByteBuffer")
 
     def _emit_conv_source(self, value) -> str:
-        """The source argument of an `AS`/`INTO` conversion. Since the borrow-ABI
-        unification a heap-class conversion FROM param is a `T*` borrow, so a
-        class/interface source routes through the borrow adapter — a handle becomes
-        `.get()`, a `=@`-bound REFERENCE String passes straight through, an array
-        element yields its slot pointer. This is exactly what lets a `REFERENCE T r
-        =@ arr[i]` reach a conversion operator (Bug #302). A primitive / value-class
-        source keeps its own by-value shape. (Object-shape adapter.)"""
+        """Does:    emits the source argument of an `AS` / `INTO` conversion: a class or
+                 interface source (or a REFERENCE to one) through the borrow adapter, any
+                 other source by its own by-value shape.
+        When:    _e_IrConvert, for a registry conversion and for the decimal128 parse.
+        Expects: value: the source IR expression.
+        Returns: the argument's C++ text: _emit_borrow_arg's for a class source (a handle
+                 becomes `.get()`, a `=@`-bound REFERENCE String passes through, an array
+                 element yields its slot pointer), otherwise emit_expr's.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the source propagates.
+
+        Since the borrow-ABI unification a heap-class conversion FROM param is a `T*`
+        borrow; this is what lets a `REFERENCE T r =@ arr[i]` reach a conversion
+        operator.
+        """
         t = getattr(value, "type", None)
         inner = t.inner if (t is not None and t.kind is TypeKind.REFERENCE) else t
         if (
@@ -566,8 +786,7 @@ class ExprOperatorMixin(_MixinBase):
         return self.emit_expr(value)
 
     def _emit_foreign_scalar_convert(self, e) -> str:
-        """Does:    renders a conversion into or out of a FOREIGN_TYPE scalar
-                 (foreign-scalar-type-design §4).
+        """Does:    renders a conversion into or out of a FOREIGN_TYPE scalar.
         When:    _e_IrConvert, for an IrConvert build_ir tagged FOREIGN_SCALAR_FN.
         Expects: e: the IrConvert; its `type` is the destination, `fallible` true for AS.
         Returns: C++ text: a widening cast for the total `INTO int128`; for an `AS`, a
@@ -598,6 +817,29 @@ class ExprOperatorMixin(_MixinBase):
         )
 
     def _e_IrConvert(self, e):
+        """Does:    lowers `value AS T` / `value INTO T` to the conversion build_ir resolved.
+        When:    lower_node's IrConvert row, through emit_expr.
+        Expects: e: the IrConvert; `conv_fn`, `conv_ns` and `conv_module` name the
+                 resolved conversion.
+        Returns: the C++ text: _emit_foreign_scalar_convert's for FOREIGN_SCALAR_FN; for
+                 DECIMAL_PARSE_FN, a lambda that calls the parts helper named in
+                 `conv_ns` and builds `Decimal128(coeff, exp)` into a `(decimal128 |
+                 STATUS)` tuple, or passes the STATUS on; otherwise
+                 `<ns>::<host>::<fn>(source)`, qualified by the host's module unless it
+                 is the kernel, wrapped into `_ev_unique<T>` for a TOTAL class or
+                 interface target (the raw `T*` class-return rule). A fallible
+                 conversion reaches here only in a pipe condition, as a bare call.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the source propagates.
+
+        A source that is a REFERENCE to a type parameter whose FROM type is a
+        handle-ABI class (`WHEN K IS String` in `SipHasher.hashKey`) passes straight
+        through: `REFERENCE K` lowers to `_ev_borrow_t<K>`, already a
+        `const String*`. A FROM type of `binary` casts the source to `binary`, read off
+        the conversion's NAME, since the IR type can say `binary` while the C++ says
+        `int`.
+        """
         # Compiler-assembled conversion INTO decimal128 (DECIMAL_PARSE_FN
         # sentinel): the kernel can't construct a value-class primitive, so build
         # it inline — call the kernel parts-helper named in conv_ns (String →
@@ -627,22 +869,17 @@ class ExprOperatorMixin(_MixinBase):
         # `value AS T` / `value INTO T` → the resolved conversion free function
         # `<ns>::<fn>(value)` (build_ir already resolved the registry entry).
         # A TOTAL class/interface-target conversion returns a raw T* (universal
-        # class-return rule) → wrap into the owning handle. emit/emitter.py:
-        # _emit_ConvertExpr. Fallible conversions reach here only in a pipe
-        # condition (bare call). [conversions]
+        # class-return rule) → wrap into the owning handle. Fallible conversions reach
+        # here only in a pipe condition (bare call). [conversions]
         src = self._emit_conv_source(e.value)
         # A GENERIC `REFERENCE K` source whose resolved FROM type (encoded in conv_fn
         # `_cv_<kind>__<From>__<To>`) is a handle-ABI class — the `WHEN K IS String`
         # narrowing in a generic like `SipHasher.hashKey`.
         #
-        # This USED to append `.get()`, because `REFERENCE K` lowered to `const K&`
-        # (an owning handle by const-ref) and the conversion host wanted a pointer.
-        # gh #151 changed that: `REFERENCE K` now lowers to `_ev_borrow_t<K>`, which
-        # at a heap-class instantiation IS ALREADY `const String*`. Calling `.get()`
-        # on it asked for a member of a pointer — "member reference type ... is a
-        # pointer; did you mean to use '->'?" / "no member named 'get' in String"
-        # (SipHasher.ev:161, sipHashSmoke). The borrow is the value itself now, so
-        # it passes straight through.
+        # `REFERENCE K` lowers to `_ev_borrow_t<K>`, which at a heap-class
+        # instantiation IS ALREADY `const String*`. Calling `.get()` on it would ask
+        # for a member of a pointer ("no member named 'get' in String"). The borrow
+        # is the value itself, so it passes straight through.
         vt = getattr(e.value, "type", None)
         if (
             vt is not None
@@ -691,10 +928,10 @@ class ExprOperatorMixin(_MixinBase):
             and t.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
         ):
             base = tl.lower_class_name(t, self.u)
-            # qualify an explicit-dep target but NOT the kernel (bin's
-            # _emit_class_name leaves kernel String/etc bare, in scope via
-            # `using namespace ENVZN`).
-            if t.decl is not None and not t.decl.namespace:
+            # qualify an explicit-dep target but NOT the kernel (kernel
+            # String/etc stay bare, in scope via `using namespace ENVZN`).
+            # (A type of another module is already qualified by lower_class_name.)
+            if t.decl is not None and tl.cxx_qualifier(t.decl, self.u) is None:
                 ns = self._wrap_namespace(t.decl.name, include_kernel=False, module=t.decl.module)
                 if ns:
                     base = f"{ns}::{base}"
@@ -702,9 +939,22 @@ class ExprOperatorMixin(_MixinBase):
         return call
 
     def _binary_infix(self, e: ir.IrBinary) -> str | None:
-        """`L op R` (no outer parens) for an infix binary op, or None when `op`
-        is a function-form / class-operator that has no bare-infix lowering.
-        Shared by _e_IrBinary (wraps in parens) and _emit_cond (uses bare)."""
+        """Does:    builds `L op R` (no outer parens) for an infix binary op.
+        When:    _checked_or_infix, for the raw-infix tail.
+        Expects: e: the IrBinary.
+        Returns: the infix text. A bit op keeps its operands bare; an arithmetic,
+                 comparison or logical op emits each operand through _octet_operand. None
+                 for a function-form op (`#`, `^`, `~/`, the rotates, BEQUALS, BNEQUALS),
+                 and for `+ - * / % == !=` with a class operand.
+        Mutates: nothing.
+        Fails:   returns None when the op has no bare-infix lowering.
+        Errors:  none of its own; an error emitting an operand propagates.
+
+        Arithmetic and comparison widen an octet to a number: `binary` is a scoped
+        enum and combines with nothing but itself, so a bare `c >= 0x41` would be
+        rejected for a comparison the analyzer accepted. Bit ops stay
+        octet-to-octet, the distinction I.D.i(b.i) draws.
+        """
         op = e.op
         if op in (
             "#",
@@ -714,13 +964,13 @@ class ExprOperatorMixin(_MixinBase):
             "RROTATE",
             "BEQUALS",
             "BNEQUALS",
-        ):  # `??` left 2026-10-27 (not Envzn)
+        ):  # `??` is not Envzn
             return None
         if op in ("+", "-", "*", "/", "%", "==", "!=") and sq.has_class_operand(e):
             return None
         # bitwise ops emit operands bare; arithmetic/comparison/logical operands
         # go through _emit_value_operand (deref handle locals; static_cast value-
-        # array primitive subscripts). emit/emitter.py:1934 vs :2090.
+        # array primitive subscripts).
         if op in _BIT_BINARY:
             return f"{self.emit_expr(e.left)} {_BIT_BINARY[op]} {self.emit_expr(e.right)}"
         cpp = _BINOP_CPP.get(op, op)
@@ -736,14 +986,34 @@ class ExprOperatorMixin(_MixinBase):
         )
 
     def _octet_operand(self, side, other) -> str:
-        """One arithmetic/comparison operand, widened out of the octet when the
-        OTHER side is not one. Casting to the other operand's type mirrors the
-        widening the analyzer performed; when both are octets nothing happens."""
+        """Does:    emits one arithmetic or comparison operand, widened out of the octet when
+                 the OTHER side is not one.
+        When:    _binary_infix, for each operand.
+        Expects: side: the operand to emit. other: the opposite operand.
+        Returns: the operand's text, cast to `uint8_t` when it is a `binary` and the
+                 other is not; otherwise as _emit_value_operand gives it.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the operand propagates.
+
+        The cast is to the octet's OWN underlying type, not the other operand's: the
+        other side is often a literal whose IR type is unreadable here, and `uint8_t`
+        combines with any integer under the ordinary promotions, which is exactly the
+        widening the analyzer applied.
+        """
         out = self._emit_value_operand(side)
         st = getattr(side, "type", None)
         ot = getattr(other, "type", None)
 
         def _octet(t) -> bool:
+            """Does:    tests whether a type is the octet `binary`.
+            When:    _octet_operand, for both operands.
+            Expects: t: a ResolvedType, or None.
+            Returns: True for a non-wrapper PRIMITIVE named `binary`; else False.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return (
                 t is not None
                 and t.kind is TypeKind.PRIMITIVE
@@ -761,14 +1031,24 @@ class ExprOperatorMixin(_MixinBase):
         return out
 
     def _emit_value_operand(self, e) -> str:
-        """An operand in a value-consuming context. The BORROW→VALUE deref of a
-        raw-pointer reference (`=@` ref-local / REFERENCE-returning call / mirror
-        accessor) now rides the IrDeref transition inserted upstream by build_ir's
-        normalize_value_derefs (#48 cluster 6), so the ONLY residue here is the
-        value-array `_Ref` proxy decay: a CONCRETE-PRIMITIVE value-array subscript
-        casts past the C++ write-proxy with `static_cast<T>(...)` (Bug #168). This
-        is a C++ materialization detail (the proxy is a C++-only construct — an
-        LLVM element read is a direct load), NOT a shape decision, so it stays."""
+        """Does:    emits an operand in a value-consuming context; a concrete-primitive
+                 element read from a value array casts past the C++ write proxy.
+        When:    the operator lowerings here, node_lowering's operand slots (_vo_left,
+                 _vo_right, _uo), and _emit_call_arg_with_param (call_args.py).
+        Expects: e: the operand's IR expression.
+        Returns: `static_cast<T>(...)` around an IrIndex or IrProvenReadAt whose type is
+                 a non-wrapper primitive and whose array (through a REFERENCE) is an
+                 array, fixed array or SSO array; otherwise emit_expr's text.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the operand propagates.
+
+        The BORROW→VALUE deref of a raw-pointer reference (`=@` ref-local /
+        REFERENCE-returning call / mirror accessor) now rides the IrDeref transition
+        build_ir's normalize_value_derefs inserts upstream, so the ONLY
+        residue here is the `_Ref` proxy decay. That is a C++ materialization detail
+        (an LLVM element read is a direct load), NOT a shape decision, so it stays.
+        """
         if isinstance(e, (ir.IrIndex, ir.IrProvenReadAt)):
             et = e.type
             ot = getattr(e.obj, "type", None)
@@ -785,19 +1065,32 @@ class ExprOperatorMixin(_MixinBase):
         return self.emit_expr(e)
 
     def _emit_cond(self, e: ir.IrExpr) -> str:
-        """A condition in IF/WHILE/FOR position — strip ONE redundant outer paren
-        layer (the IF/WHILE `(...)` supplies the grouping). Uniform string-level
-        strip, exactly bin's emit_cond (emit/emitter.py:4382): handles binary,
-        unary-NOT, predicate, etc. the same way. Exception: a GCC stmt-expr
-        `({ … })` (FINAL-inliner) keeps its parens — `{…}` alone is a brace block."""
+        """Does:    emits a condition for IF / WHILE / FOR / MATCH position, stripping ONE
+                 outer paren pair the statement's own `(...)` makes redundant.
+        When:    _s_IrIf, _s_IrLoop_form and _s_IrMatch (stmt_control.py).
+        Expects: e: the condition's IR expression.
+        Returns: the condition text, its outer pair removed only when the first `(`
+                 closes at the last character; a GCC statement expression `({ … })` (the
+                 FINAL inliner) keeps its parens, since `{…}` alone is a brace block.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the condition propagates.
+
+        STRIP ONLY A GENUINELY MATCHING PAIR: `(*items)[i]->equals(want)`
+        opens and closes with parens that are not partners, and stripping them made
+        `if (…)` read as `if (*items)` followed by a lambda. Latent until a condition
+        could BEGIN with a deref: `REFERENCE T[]` params became pointers. A condition
+        is value-consuming; build_ir's normalize_value_derefs already wrapped a
+        whole-condition reference in IrDeref.
+        """
         # A condition is value-consuming: a raw-pointer reference (`IF refBool`)
         # must deref to its value. build_ir's normalize_value_derefs wrapped a
-        # whole-condition reference in the IrDeref transition upstream (#48 cluster
-        # 6); a compound condition (IrBinary/IrUnary) derefs its operands instead.
+        # whole-condition reference in the IrDeref transition upstream; a compound condition
+        # (IrBinary/IrUnary) derefs its operands instead.
         s = self.emit_expr(e)
         if s.startswith("({") and s.endswith("})"):
             return s
-        # STRIP ONLY A GENUINELY MATCHING PAIR (2026-09-16). The test was
+        # STRIP ONLY A GENUINELY MATCHING PAIR. The test was
         # `startswith("(") and endswith(")")`, which is NOT the same question:
         #
         #     (*items)[i]->equals(want)
@@ -827,13 +1120,23 @@ class ExprOperatorMixin(_MixinBase):
     def _octet_offset_shim(
         self, op: str, octet_expr, octet_is_left: bool, partner_expr, partner_prim
     ) -> str | None:
-        """The fused `ENVZN::ev_check_binary_*` call for a `binary +/- integer`
-        OFFSET landing in an octet slot (Brian's rule, 2026-09-08, #2: overflow
-        into `+`, underflow into `-`, checked directly against the octet's own
-        0x00..0xFF rather than at the partner's checked-arithmetic width and
-        then silently truncated). Returns None when the partner primitive has
-        no known suffix — defensive; every INTEGER primitive `_checked_arith`
-        can produce one for (see `_WRAP_SUFFIX`)."""
+        """Does:    builds the fused `ENVZN::ev_check_binary_*` call for a `binary +/- integer`
+                 OFFSET landing in an octet slot, checked directly against the octet's own
+                 0x00..0xFF rather than at the partner's width and then silently truncated
+                 (overflow into `+`, underflow into `-`).
+        When:    _coerce_cast_text, for an OCTET_OFFSET_ADD / SUB / RSUB coercion.
+        Expects: op: `+` or `-`. octet_expr: the octet operand. octet_is_left: whether the
+                 octet is the left operand. partner_expr: the integer operand.
+                 partner_prim: the partner's Primitive, or None.
+        Returns: `ev_check_binary_add_<sfx>` for `+`, `ev_check_binary_sub_<sfx>` for
+                 `binary - n`, `ev_check_binary_rsub_<sfx>` for `n - binary`, the octet
+                 cast to `uint8_t`; None when the partner has no known suffix.
+        Mutates: nothing.
+        Fails:   returns None when the partner primitive has no suffix: defensive, since
+                 every integer primitive _checked_arith can produce has one
+                 (_WRAP_SUFFIX).
+        Errors:  none of its own; an error emitting an operand propagates.
+        """
         sfx = self._WRAP_SUFFIX.get(partner_prim.name) if partner_prim is not None else None
         if sfx is None:
             return None
@@ -845,31 +1148,36 @@ class ExprOperatorMixin(_MixinBase):
             return f"ENVZN::ev_check_binary_sub_{sfx}({octet_cpp}, {partner_cpp})"
         return f"ENVZN::ev_check_binary_rsub_{sfx}({partner_cpp}, {octet_cpp})"
 
-    # 2026-09-09 — Phase 4d.2 RESTORED this as a LIVE fallback (not
-    # dead): items 1-3 stamp `IrCoerce` for every crossing `coercion.
-    # coercion_kind` can name, but `coerce_pass._map_conversion_op`
-    # deliberately leaves `declaring_target=None` (see that function's
-    # own docstring) — a conversion-operator body's `value = v` writes
-    # (PrimitiveConversions.ev's eight AS-into-`binary` operators) are
-    # legality Phase 4d.3 has not verified yet, so `coercion_kind`
-    # correctly REFUSES them (an "unstated" crossing, `coerce.unstated`
-    # in the fallback census) and no `IrCoerce` is ever stamped there.
-    # Retiring this helper on the assumption items 1-3 covered
-    # everything left `value = v;` with NO cast at all for those eight
-    # sites — `binary`'s constructor is EXPLICIT, so that is a clang
-    # error, not a behavior change (confirmed: `error: no viable
-    # overloaded '='`). This function's own `isinstance(rhs_expr, ir.
-    # IrCoerce)` guard at the top makes it a pure no-op on every
-    # crossing `IrCoerce` already cast, so it is safe to keep active
-    # alongside the node — it only still fires on the residual
-    # `coerce.unstated` shape this phase does not close.
+    # A LIVE fallback. `IrCoerce` is stamped for every crossing
+    # `coercion.coercion_kind` can name, but `coerce_pass._map_conversion_op`
+    # deliberately leaves `declaring_target=None` (see that function's own
+    # docstring): a conversion-operator body's `value = v` writes
+    # (PrimitiveConversions.ev's eight AS-into-`binary` operators) are not
+    # verified there, so `coercion_kind` REFUSES them (an "unstated" crossing,
+    # `coerce.unstated` in the fallback census) and no `IrCoerce` is stamped.
+    # Without this helper those eight sites emit `value = v;` with NO cast, and
+    # `binary`'s constructor is EXPLICIT, so clang rejects it (`error: no viable
+    # overloaded '='`). The `isinstance(rhs_expr, ir.IrCoerce)` guard at the top
+    # makes it a no-op on every crossing `IrCoerce` already cast, so it fires
+    # only on the residual `coerce.unstated` shape.
     def _maybe_cast_handle(self, lhs_type, rhs_expr, rhs_emitted: str) -> str | None:
-        """A typed C handle read out of an untyped `UNSAFE.HANDLE` (`opaque`'s `h`
-        arm, `none = d.store.h` in `peek[H]` / `unwrap[H]`): the analyzer admitted
-        it inside UNSAFE; C++ needs the pointer converted back to its type, which
-        `_UnsafeHandle<void>` does not do implicitly. (The other direction, a typed
-        pointer into the handle, converts implicitly.) LLVM: one opaque `ptr` —
-        no conversion at all. None when this is not that crossing."""
+        """Does:    converts a typed C handle read out of an untyped `UNSAFE.HANDLE` (`opaque`'s
+                 `h` arm, `none = d.store.h` in `peek[H]` / `unwrap[H]`) back to its
+                 pointer type, which `_UnsafeHandle<void>` does not do implicitly.
+        When:    _maybe_cast_octet, first.
+        Expects: lhs_type: the destination ResolvedType, or None. rhs_expr: the source IR
+                 expression. rhs_emitted: its emitted text.
+        Returns: `static_cast<T>(static_cast<void*>(rhs))` when the destination is a
+                 FOREIGN_CONCRETE or FOREIGN_OPAQUE type and the source is the `HANDLE`
+                 primitive; None otherwise.
+        Mutates: nothing.
+        Fails:   returns None when this is not that crossing.
+        Errors:  never.
+
+        The analyzer admitted the crossing inside UNSAFE. The other direction, a typed
+        pointer into the handle, converts implicitly. LLVM: one opaque `ptr`, no
+        conversion at all.
+        """
         if lhs_type is None or lhs_type.kind not in (
             TypeKind.FOREIGN_CONCRETE,
             TypeKind.FOREIGN_OPAQUE,
@@ -886,47 +1194,50 @@ class ExprOperatorMixin(_MixinBase):
         return f"static_cast<{self._ty(lhs_type)}>(static_cast<void*>({rhs_emitted}))"
 
     def _maybe_cast_octet(self, lhs_type, rhs_expr, rhs_emitted: str) -> str:
-        """`binary` <-> number: wrap `static_cast<lhs>(rhs)` across the octet
-        boundary (and the one pointer crossing, `_maybe_cast_handle`).
+        """Does:    casts a value into an octet (`binary`) slot that coerce_pass left
+                 unstated, and converts an `UNSAFE.HANDLE` read into a typed foreign
+                 handle (_maybe_cast_handle).
+        When:    _s_IrLet and _s_IrAssign (stmt_assign.py), and _emit_call_arg_with_param
+                 (call_args.py): the residual `coerce.unstated` crossings, such as the
+                 eight AS-into-`binary` operator bodies in PrimitiveConversions.ev.
+        Expects: lhs_type: the slot's ResolvedType, or None. rhs_expr: the value's IR
+                 expression, or None. rhs_emitted: the value's emitted text.
+        Returns: _maybe_cast_handle's text for a handle crossing. `rhs_emitted` unchanged
+                 when either type is missing, the value is an IrCoerce (already cast),
+                 an IrNone or IrEmpty (`{}` is already a `binary`), the slot
+                 is not `binary`, or the value is not a known scalar. For an integer
+                 scalar of a width other than 8 that is not a wrapping op result,
+                 `static_cast<binary>(ev_check_binary_<sfx>(v))`, the runtime
+                 0x00..0xFF check. Otherwise a plain `static_cast<binary>(v)`.
+        Mutates: nothing.
+        Fails:   returns `rhs_emitted` unchanged when no cast applies.
+        Errors:  never.
 
-        The reason is `binary`'s C++ shape: it lowers to `enum class binary :
-        uint8_t`, and a scoped enum neither widens to its underlying type nor
-        accepts one. So
-        `uint32 w = buf[i]` and the conversion operators' own `char8 result = v`
-        emit as bare assignments that clang rejects — while being conversions the
-        ANALYZER has already sanctioned (docs/CONVERSIONS.md 2e.i).
+        `binary` lowers to a scoped enum, which neither widens to its underlying type
+        nor accepts one, so `uint32 w = buf[i]` and the conversion operators' own
+        `char8 result = v` emit as bare assignments clang rejects, while being
+        conversions the ANALYZER has already sanctioned.
+        Legality was settled upstream; choosing the C++ shape is the emitter's job.
+        This adds no rule and rejects nothing. Only the inbound direction needs a
+        cast, unconditionally: `binary` converts implicitly out. A HANDLE fed to an
+        octet slot is left uncast, so the real overload mismatch is what clang
+        reports.
 
-        That is the whole of it: legality was settled upstream, and choosing the
-        C++ shape that realises it is the emitter's job. This adds no rule and
-        rejects nothing — a crossing the analyzer refuses never reaches here.
-
-        Bare scalars only, and only when exactly ONE side is the octet: two
-        `binary`s need no cast, and two numbers are not this function's business.
-
-        One more crossing needs more than a bare cast: a `binary +/- integer`
-        OFFSET (`binary r = b + n`, `b - n`, `n - b`) is IR-typed at the integer
-        partner's width, so `_checked_arith` above already emitted a
-        partner-width overflow-checked helper (`_ev_checkadd<int32_t>(b, n)`) —
-        and the plain `static_cast<binary>(...)` this function used to fall
-        through to just TRUNCATES that already-checked value into the octet
-        (`0xFF + 1` passes the int32 check, then truncates to `0x00` with no
-        PANIC). This is the one place that knows the destination is an octet
-        slot, so the fused `ev_check_binary_*` range check (against the octet's
-        OWN 0x00..0xFF, not the partner's width) belongs here — the `+`/`-`
-        operator's own lowering never sees the slot; the IR type of `b + n` is
-        the partner's, never `binary`. The same hole exists for any plain
-        integer-typed scalar landing in an octet slot (a value the analyzer
-        admits but never range-checked), which routes through the bare-narrow
-        form of the same shim; the wrapping operators `&+`/`&-`/`&*` are exempt
-        on purpose — a truncating cast there IS the intended wrap mod 256
-        (I.F.ii(a.iv)), not a bug.
+        A `binary +/- integer` OFFSET (`binary r = b + n`, `b - n`, `n - b`) is IR-typed
+        at the integer partner's width, so a plain cast would TRUNCATE the
+        already-checked value (`0xFF + 1` passes the int32 check, then truncates to
+        `0x00` with no PANIC). That crossing is now stamped OCTET_OFFSET_ADD / SUB /
+        RSUB and lowered by _coerce_cast_text through the fused `ev_check_binary_*`
+        shim, not here. The wrapping operators `&+`/`&-`/`&*` are exempt on purpose —
+        a truncating cast there IS the intended wrap mod 256 (I.F.ii(a.iv)). An 8-bit
+        source is exempt too: every int8 / uint8 bit pattern IS an octet.
         """
         if lhs_type is None or rhs_expr is None:
             return rhs_emitted
         _handle = self._maybe_cast_handle(lhs_type, rhs_expr, rhs_emitted)
         if _handle is not None:
             return _handle
-        # Phase 4d.1: an `IrCoerce`-wrapped value has ALREADY been cast by
+        # An `IrCoerce`-wrapped value has ALREADY been cast by
         # `_e_IrCoerce`/`_coerce_cast_text` when `rhs_emitted` was produced
         # (via `self.emit_expr(rhs_expr)`) — the NODE did the work this time,
         # not this helper re-deriving it from `rhs_expr`'s raw shape. A
@@ -937,7 +1248,7 @@ class ExprOperatorMixin(_MixinBase):
         # `EMPTY` into an octet slot is the type default, value-initialisation
         # `{}` (`_e_IrNone`), which already IS a `binary` and is no expression a
         # cast can take: `static_cast<binary>({})` is a parse error. Reached by an
-        # instance's `.value = EMPTY` with T := binary (LinkedListNode, #433/#76).
+        # instance's `.value = EMPTY` with T := binary (LinkedListNode).
         if isinstance(rhs_expr, (ir.IrNone, ir.IrEmpty)):
             return rhs_emitted
         _oct = (
@@ -1006,15 +1317,13 @@ class ExprOperatorMixin(_MixinBase):
         # chosen the cast.
         return f"static_cast<{self._ty(lhs_type)}>({rhs_emitted})"
 
-    # ── IrCoerce (Phase 4d.1/4d.2) — the node lowering, `kind`-keyed ─────────
+    # ── IrCoerce — the node lowering, `kind`-keyed ─────────────────────────────
     # The set of `kind`s `coercion.coercion_kind`'s own invariant GUARANTEES a
     # `binary` destination for (`_octet_offset_kind` refuses to return any of
-    # these unless `dprim.kind == "binary"`). Phase 4d.1 used this set to
-    # decide whether `_coerce_cast_text` should even consider the octet
-    # branches; Phase 4d.2's `_coerce_cast_text` instead branches on the
-    # destination's own primitive kind (equivalent, since the invariant makes
-    # them agree on every kind `coerce_pass` ever stamps) so this is no longer
-    # read from code — kept as the one place that NAMES the set, for a reader asking
+    # these unless `dprim.kind == "binary"`). `_coerce_cast_text` branches on
+    # the destination's own primitive kind instead (equivalent, since the
+    # invariant makes them agree on every kind `coerce_pass` ever stamps), so
+    # no code reads this set — kept as the one place that NAMES the set, for a reader asking
     # "which kinds are octet-shaped".
     _OCTET_COERCE_KINDS: ClassVar[tuple] = (
         ir.CoerceKind.OCTET_RANGE,
@@ -1025,45 +1334,64 @@ class ExprOperatorMixin(_MixinBase):
     )
 
     def _e_IrCoerce(self, node: "ir.IrCoerce") -> str:
-        """The `IrCoerce` lowering (node_lowering.py's `_delegate` row) — Phase
-        4d.2's EXPLICIT LOWERING. The `kind` on the node, not a re-derivation
-        in the emitter, decides the C++ shape here:
-        `_coerce_cast_text` casts every kind explicitly, keyed
-        off `kind` (already computed by `coerce_pass`) instead of re-deriving
-        it from `node.value`'s raw shape — factored out so
-        `_emit_call_arg_with_param`'s Bug #168 `_Ref`-proxy-decay override can
-        apply the SAME cast to ALREADY-decayed text without re-emitting
-        `node.value` a second time."""
+        """Does:    lowers an IrCoerce (EXPLICIT LOWERING): the node's `kind`,
+                 not a re-derivation in the emitter, decides the C++ cast.
+        When:    lower_node's IrCoerce row, through emit_expr.
+        Expects: node: the IrCoerce.
+        Returns: _coerce_cast_text's text over the emitted value.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the value propagates.
+
+        The cast selection is factored out into _coerce_cast_text so
+        _emit_call_arg_with_param's `_Ref`-proxy-decay override can apply the
+        SAME cast to ALREADY-decayed text without emitting `node.value` a second time.
+        """
         return self._coerce_cast_text(node, self.emit_expr(node.value))
 
     def _coerce_cast_text(self, node: "ir.IrCoerce", value_text: str) -> str:
-        """The cast-selection half of `_e_IrCoerce`, taking the value's
-        ALREADY-EMITTED text rather than re-emitting `node.value` — so a caller
-        that emitted it through a DIFFERENT path (the array-subscript `_Ref`
-        proxy decay) can still get the coercion's cast applied on top.
+        """Does:    applies an IrCoerce's cast to the value's ALREADY-EMITTED text, choosing
+                 the C++ shape by `node.kind`.
+        When:    _e_IrCoerce; and _emit_call_arg (its nested _wrap) and
+                 _emit_call_arg_with_param (call_args.py), over text emitted another way
+                 (the array-subscript `_Ref` proxy decay); tests/test_cxx_instances.py.
+        Expects: node: the IrCoerce; its type is the destination. value_text: the value's
+                 C++ text.
+        Returns: `value_text` unchanged for an IrNone or IrEmpty value (`{}`, which no
+                 cast can take). For CHAR_OFFSET_ADD / SUB, the fused
+                 `ev_check_char<width>_<add|sub>_<sfx>` shim (I.D.i(b.ii)), which
+                 range-checks 0..0x10FFFF and raises MathError outside it. For
+                 MIXED_SIGN_ARITH, the `ev_check_intsign_*` shim checked against the
+                 SLOT's type. For OCTET_OFFSET_ADD / SUB / RSUB, _octet_offset_shim's
+                 call. For OCTET_RANGE, `ev_check_binary_<sfx>` unless the source is 8
+                 bits wide. Every other kind, and any of these whose shim does not apply,
+                 is a plain `static_cast` to the destination.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an operand propagates.
 
-        Phase 4d.2: EVERY kind this node carries casts explicitly — the
-        destination's own C++ spelling, unconditionally, for a non-octet
-        destination (WIDEN / REINTERPRET / NARROW_PROVEN / NARROW_BY_OPERATOR /
-        CONST_FITS / ENUM_TO_INT — `coerce_pass` never stamps IDENTITY,
-        CONST_ADOPTS or DEFER_UPSTREAM onto a node, see `_wrap_for_slot`).
-        4d.1 left this branch a bare-value no-op (C++ still widens a scalar
-        implicitly); this is what flips it.
+        EVERY kind casts explicitly — the destination's own C++ spelling,
+        unconditionally, for a non-octet destination (WIDEN / REINTERPRET /
+        NARROW_PROVEN / NARROW_BY_OPERATOR / CONST_FITS / ENUM_TO_INT — coerce_pass
+        never stamps IDENTITY, CONST_ADOPTS or DEFER_UPSTREAM onto a node, see
+        `_wrap_for_slot`). 4d.1 left this branch a bare-value no-op (C++ still widens a
+        scalar implicitly); this is what flips it.
 
         Nesting this outer cast around an already-self-typed literal
-        (`static_cast<int64_t>(5)`, a char literal's own `U'x'` prefix, an
-        octet literal's own inner `static_cast<binary>(...)` from
-        `_e_IrIntLit`) is always legal C++ — a `static_cast` chain never
-        changes meaning or gets rejected, it only ever adds a redundant outer
-        layer — so no literal-class special-casing is needed here; the one
-        node that DOES self-wrap (an octet-typed `IrIntLit`) simply nests,
-        exactly as the SAME-TYPE octet case already nests today (an
-        `IrCoerce(OCTET_RESULT)` cast around an already-`static_cast<binary>`-
-        typed checked-arith result — see `_checked_or_infix`).
+        (`static_cast<int64_t>(5)`, a char literal's own `U'x'` prefix, an octet
+        literal's own inner `static_cast<binary>(...)` from `_e_IrIntLit`) is always
+        legal C++ — a `static_cast` chain never changes meaning or gets rejected, it
+        only ever adds a redundant outer layer — so no literal-class special-casing is
+        needed here; the one node that DOES self-wrap (an octet-typed `IrIntLit`)
+        simply nests, exactly as the SAME-TYPE octet case already nests (an
+        `IrCoerce(OCTET_RESULT)` cast around an already-`static_cast<binary>`-typed
+        checked-arith result — see `_checked_or_infix`).
 
-        An OCTET destination casts by `node.kind` (`coerce_pass` already
-        decided which crossing this is) rather than re-deriving the branch from
-        `node.value`'s operator/operand shape."""
+        An OCTET destination casts by `node.kind` (coerce_pass already decided which
+        crossing this is) rather than re-deriving the branch from `node.value`'s
+        operator/operand shape. Which SIDE of a commutative `+` carries the octet or
+        char is read off the operands' own IR types: data on the node, not a rule.
+        """
         dst = node.type
         value = node.value
         # `EMPTY` is value-initialisation `{}`, already the destination type and
@@ -1118,7 +1446,7 @@ class ExprOperatorMixin(_MixinBase):
                 )
             return f"static_cast<{self._ty(dst)}>({value_text})"
         if node.kind is ir.CoerceKind.MIXED_SIGN_ARITH and isinstance(value, ir.IrBinary):
-            # MIXED-SIGN `+ - *` (Brian's ruling 2), delegating exactly as the
+            # MIXED-SIGN `+ - *`, delegating exactly as the
             # octet offset below does: `value.left`/`value.right` are lowered
             # straight into the shim, so the inner `IrBinary` never emits its
             # own checked op and the value is never computed twice.
@@ -1162,7 +1490,7 @@ class ExprOperatorMixin(_MixinBase):
             # distinguish `+` from `binary - int` from `int - binary` but not
             # which SIDE of a `+` carries the octet — commutative in Envzn,
             # NOT in the shim, whose first argument is the octet. So the side
-            # is read off the operand's own IR type. (Phase 4d.3: this is the
+            # is read off the operand's own IR type. (This is the
             # last octet fact the emitter reads, and it is data on the node,
             # not a decision — `def _is_octet` is gone.)
             _lp = self._int_prim(getattr(left, "type", None))

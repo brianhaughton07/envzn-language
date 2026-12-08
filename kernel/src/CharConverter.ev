@@ -1,5 +1,5 @@
 /*
- CharConverter.ev — CONVERSIONS host for char→String.
+ CharConverter.ev — the INTO conversions between characters and String.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,43 +8,50 @@
 
 MODULE ENVZN
 
-/// CONVERSIONS host for char→String.
+/// The INTO conversions from a character or a code-point array to String, and
+/// from a one-character String back to a code point.
 ///
-/// A single code point rendered as a one-character String. char8/char16 widen to
-/// a char32 code point (via PrimitiveConversions) before encoding; char32 is
-/// already a code point. DynamicString.append(char32) UTF-8-encodes it and runs
-/// the Tier-1 text check — a non-text code point yields an empty String (the
-/// append FAILURE is benign here, matching the legacy behavior).
-///
-///   char8/char16/char32 INTO String — lossless, total
-///   char32[]            INTO String — lossless, total
-///   String INTO char32              — exact-or-FAILURE (one code point)
-///
-/// Depends only on String + DynamicString, so it orders early. The char32[]→String
-/// operator backs the compiler-inserted error-message auto-conversion (args.py
-/// wraps a `char[]`-typed print/format argument as `arg INTO String`); the
-/// conversion registry is array-aware so it coexists with the scalar char32→String
-/// above rather than colliding on the key.
+/// A char8 or char16 widens to its code point first. A single character that
+/// is not valid text becomes U+FFFD, so INTO stays total; `char32[]` INTO
+/// String copies without a check. A `char32[]` printed or formatted, such as
+/// an error message, converts to String through this host.
 CONVERSIONS CharConverter {
+    /// Returns a one-character String holding v's code point, or U+FFFD when
+    /// that code point fails UTFCodec.isStringSafeCodePoint.
+    ///
+    /// Fails:   never.
     OPERATOR INTO (FROM char8 v) RETURNS String {
-        char32[] arr := [(v INTO char32)]
+        char32 c = v INTO char32
+        IF NOT UTFCodec.isStringSafeCodePoint(c) THEN {
+            c = 0xFFFD
+        }
+        char32[] arr := [c]
         String result := CREATE(arr)
         RETURN (result)        
     }
+    /// As INTO String from char8, for char16.
     OPERATOR INTO (FROM char16 v) RETURNS String {
-        char32[] arr := [(v INTO char32)]
+        char32 c = v INTO char32
+        IF NOT UTFCodec.isStringSafeCodePoint(c) THEN {
+            c = 0xFFFD
+        }
+        char32[] arr := [c]
         String result := CREATE(arr)
         RETURN (result)        
     }
+    /// As INTO String from char8, for char32.
     OPERATOR INTO (FROM char32 v) RETURNS String {
-        char32[] arr := [v]
+        char32 c = v
+        IF NOT UTFCodec.isStringSafeCodePoint(c) THEN {
+            c = 0xFFFD
+        }
+        char32[] arr := [c]
         String result := CREATE(arr)
         RETURN (result)
     }
-    /// String → char32: the inverse of the scalar encode above. A code point is a
-    /// ONE-character String, so this is exact-or-FAILURE (INTO, not AS): exactly
-    /// one code point converts, any other length is a FAILURE. Backs the serde
-    /// char32 cell (a JSON string decoding back to a code point).
+    /// Returns the code point of a one-character String.
+    ///
+    /// Fails:   STATUS FAILURE when v does not hold exactly one code point.
     OPERATOR INTO (FROM String v) RETURNS (char32 result | STATUS status) {
         IF (v->length() == 1) THEN {
             result = v[0]
@@ -53,10 +60,10 @@ CONVERSIONS CharConverter {
         status = FAILURE("String INTO char32: expected exactly one code point")
         RETURN (status)
     }
-    /// char32[] → String: wrap a code-point array into an immutable String.
-    /// Backs the print/format auto-conversion the compiler inserts when a
-    /// `char32[]` value (most commonly `error.message` from the Error chain)
-    /// flows into a print-family or `.format(...)` site expecting a String.
+    /// Returns a String holding a copy of the code points in data.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     OPERATOR INTO (FROM char32[] data) RETURNS String {
         char32[] copy := CREATE(data.length)
         FOR i = 0 UNTIL data.length {

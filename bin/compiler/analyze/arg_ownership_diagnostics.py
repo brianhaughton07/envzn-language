@@ -18,7 +18,7 @@
 #   names the fix: clone the element (`arr[i]->clone()`), deep-copy it
 #   (`arr[i]->clone()`), or change the parameter to `REFERENCE T`.
 #
-#   Bug #150 case (a). Depends on expr_typing marking an `Array[T]` /
+#   Depends on expr_typing marking an `Array[T]` /
 #   operator[]-`RETURNS REFERENCE T` subscript result `is_reference=True`.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
@@ -57,32 +57,56 @@ if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 
 
-# Value classes (Bug #55) emit as bare VALUES, not owning handles, so a borrow
+# Value classes emit as bare VALUES, not owning handles, so a borrow
 # binds — exclude them so the check targets only the owning-handle param.
 #
 # PER-TYPE, for the text family, below. A by-value `String` / `ByteBuffer` /
 #     `Dynamic*` parameter lowers to a borrow *by its own ABI*, in any method,
 #     override or not.
 #
-# The prose that stood here until 2026-08-13 asserted (1) was the ONLY axis and
-# that "there is only ONE String param ABI — `const _ev_unique<String>&`". That
-# was true when written and is now false: the borrow-ABI unification (#292,
-# 2026-08-10) flipped String/ByteBuffer to `const T*`, which
-# `docs/ir_spec_appendix.md:22` records as "a plain, read-only borrow" and I.I(c.i)
-# states as the language rule. With only (1) in force the check rejected the
-# constitution's own example — the one whose comment reads "no copy, no E3038"
-# (gh #207) — and blocked the Data module.
+# (1) is not the only axis: a String / ByteBuffer parameter lowers to `const T*`,
+# "a plain, read-only borrow", and I.I(c.i) states that as the language rule. With
+# only (1) in force the check would reject the constitution's own example — the one
+# whose comment reads "no copy, no E3038".
 #
 # READ the shared set, never redeclare it: a name list encoding an ABI fact goes
-# stale silently the moment the ABI moves, which is exactly what happened here.
+# stale silently the moment the ABI moves.
 # See type_lowering._ALWAYS_PRESENT — a function, not an import-time snapshot.
 def _NON_OWNING_CLASS_NAMES() -> frozenset:
+    """Does:    lists the class names whose parameter binds a read-only borrow when it does not own
+             (the text family and value classes), read from the shared set.
+    When:    _param_takes_owned_class.
+    Expects: nothing.
+    Returns: primitives.borrow_param_class_names(), read on every call, never an import-time
+             snapshot.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return primitives.borrow_param_class_names()
 
 
 def diagnose_arg_ownership(program: "Program", index=None) -> None:
-    """Walk every executable body; for each call, fire E3038 on any
-    argument that is a borrow bound to a by-value owning-class parameter."""
+    """Does:    checks every call's arguments against the callee's parameter modes: a borrow passed
+             to an owning parameter, a read-only borrow passed to a MUTABLE REFERENCE, an owned
+             field moved out by a method that may not change SELF; then checks FOREIGN BIND LOAD
+             arguments.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers with
+             ctx.node_index; tests/test_passes.py and several tests/test_*.py pass tests.
+    Expects: program: the analyzed Program, with symbols and resolved types. index: the node index,
+             or None to build one through index_for.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing without symbol tables or resolved types.
+    Errors:  E3038, E6067 and E1098 through _check_call; E2102 and E6067 through
+             _check_foreign_load_args. Each is fatal, so the build fails.
+
+    Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and CLEANUP — comes off
+    the node index. The loop this replaced read a nonexistent `additional_inits`, so a call in a
+    second INIT was never checked, and it skipped operators and CLEANUP. An
+    INIT, a MODIFY or AUTO method and CLEANUP may change SELF's fields; any other METHOD may not
+    (E1098, param-modes G4).
+    """
     tables = getattr(program, "symbols", None)
     expr_types = resolved_table(program, index)
     if tables is None or expr_types is None:
@@ -91,10 +115,10 @@ def diagnose_arg_ownership(program: "Program", index=None) -> None:
     # Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and
     # CLEANUP — off the node index. The loop this replaces read a nonexistent
     # `additional_inits` (the field is `extra_inits`), so a call in a second INIT
-    # was never checked, and it skipped operators and CLEANUP (Phase 7 of 11,
-    # step 11). `may_mutate_self`: an INIT, a MODIFY or AUTO method and CLEANUP
-    # may change SELF's fields; an operator has none to move; any other METHOD
-    # may not (E1098), which the field-move check below needs (param-modes G4).
+    # was never checked, and it skipped operators and CLEANUP. `may_mutate_self`:
+    # an INIT, a MODIFY or AUTO method and CLEANUP may change SELF's fields; an
+    # operator has none to move; any other METHOD may not (E1098), which the
+    # field-move check below needs (param-modes G4).
     index = index_for(program, index, source_file)
     for owner, cls, body in executable_bodies(index):
         may_mutate = type(owner).__name__ != "MethodDecl" or bool(
@@ -103,13 +127,26 @@ def diagnose_arg_ownership(program: "Program", index=None) -> None:
         _walk(body, getattr(cls, "name", None), tables, expr_types, source_file, may_mutate)
     # E2102 — a FOREIGN BIND LOAD call-arg must be a named variable (the C function
     # writes through the buffer's storage; a temporary's storage isn't observable
-    # after the call). RELOCATED from the first-gen emitter
-    # (_emit_foreign_bind_call, emit/emitter.py:2593; the evir emitter is
-    # error-code-free). Fires at analysis time for both backends.
+    # after the call). Checked here, at analysis time, for both backends: the
+    # evir emitter carries no error codes.
     _check_foreign_load_args(program, source_file, index)
 
 
 def _check_foreign_load_args(program, source_file, index) -> None:
+    """Does:    requires each FOREIGN BIND LOAD argument to be a named variable the C function can
+             write through, or an `opaque` self-field inside UNSAFE for a typed C handle
+             (I.I.viii (c.i)).
+    When:    diagnose_arg_ownership, after the call checks.
+    Expects: program: the analyzed Program. source_file: the fallback file. index: the node index.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the program declares no FOREIGN. With no CES engine an E2102 case is
+             found but reported nowhere.
+    Errors:  E6067 (situation `argument`) for a read-only borrow passed to a LOAD; E2102
+             for any other argument that is not a named variable, spanning the argument. Both fatal.
+
+    E2102 fires at analysis time for both backends: the evir emitter carries no error codes.
+    """
     foreigns = {getattr(fd, "name", None): fd for fd in (getattr(program, "foreigns", None) or [])}
     if not foreigns:
         return
@@ -124,6 +161,14 @@ def _check_foreign_load_args(program, source_file, index) -> None:
     )
 
     def opaque_field(arg, cls) -> bool:
+        """Does:    tests whether an argument is `.f`, a field of SELF typed `opaque`.
+        When:    walk, for a LOAD argument of a typed C handle.
+        Expects: arg: the argument. cls: the enclosing class.
+        Returns: True when the field exists and its type is `opaque`; False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if not (isinstance(arg, FieldAccess) and isinstance(arg.obj, SelfRef)):
             return False
         for f in getattr(cls, "fields", None) or []:
@@ -132,6 +177,15 @@ def _check_foreign_load_args(program, source_file, index) -> None:
         return False
 
     def walk(node, cls, in_unsafe) -> None:
+        """Does:    walks an AST value, judging every FOREIGN call's LOAD arguments.
+        When:    _check_foreign_load_args, once per executable body; recursively.
+        Expects: node: any AST value. cls: the enclosing class. in_unsafe: whether an UNSAFE block
+                 encloses node.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  E6067 and E2102, as _check_foreign_load_args describes.
+        """
         if node is None or isinstance(node, (str, int, float, bool)):
             return
         if isinstance(node, (list, tuple)):
@@ -158,7 +212,7 @@ def _check_foreign_load_args(program, source_file, index) -> None:
                         continue
                     if isinstance(arg, VarRef):
                         # The C function WRITES a LOAD argument: a read-only borrow
-                        # would be written through (gh #556) — E6067, as for a
+                        # would be written through — E6067, as for a
                         # MUTABLE REFERENCE parameter.
                         if _arg_is_readonly_borrow(arg, resolved_table(program) or {}):
                             _report_load_through_borrow(node, arg, param, source_file)
@@ -195,45 +249,18 @@ def _check_foreign_load_args(program, source_file, index) -> None:
         walk(body, cls, False)
 
 
-# DEAD-CANDIDATE 2026-10-08 — the class-by-class loops replaced by `executable_bodies`
-# (Phase 7 of 11, step 11). Both read `additional_inits`, a field no class has.
-#     source_file = getattr(program, "source_file", "")
-#     for c in program.classes:
-#         # (body, may_mutate_self) — an INIT and a MODIFY method may change the
-#         # fields of `self`; any other method may not (E1098), which is what the
-#         # field-move check below needs to know (param-modes G4).
-#         bodies = []
-#         # BIND then test — `getattr(...) is not None` narrows the temporary,
-#         # not `c.init`. Same shape as over_retention_diagnostics.
-#         _init = getattr(c, "init", None)
-#         if _init is not None:
-#             bodies.append((_init.body, True))
-#         for ii in (getattr(c, "additional_inits", None) or []):
-#             bodies.append((ii.body, True))
-#         for m in c.methods:
-#             bodies.append((getattr(m, "body", None) or [],
-#                            bool(getattr(m, "is_modify", False) or getattr(m, "is_auto", False))))
-#         for body, may_mutate in bodies:
-#             _walk(body, c.name, tables, expr_types, source_file, may_mutate)
-#     for c in program.classes:
-#         bodies = []
-#         # BIND then test — `getattr(...) is not None` narrows the temporary,
-#         # not `c.init`. Same shape as over_retention_diagnostics.
-#         _init = getattr(c, "init", None)
-#         if _init is not None:
-#             bodies.append(_init.body)
-#         for ii in (getattr(c, "additional_inits", None) or []):
-#             bodies.append(ii.body)
-#         for m in c.methods:
-#             bodies.append(getattr(m, "body", None) or [])
-#         for b in bodies:
-#             walk(b)
-
-
 def _walk(node, current_class, tables, expr_types, source_file, may_mutate_self=True) -> None:
-    """Generic recursive AST walk — visits every node, checks each call
-    expression, and recurses into all child fields (so nested-call args are
-    checked too)."""
+    """Does:    walks any AST value and checks every MethodCallExpr and CreateExpr in it, nested
+             calls included.
+    When:    diagnose_arg_ownership, once per executable body; recursively.
+    Expects: node: any AST value. current_class: the enclosing class's name. tables: the symbol
+             tables. expr_types: the resolved types. source_file: the fallback file.
+             may_mutate_self: whether the body may change SELF's fields.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; _check_call's diagnostics propagate.
+    """
     if node is None or isinstance(node, (str, int, float, bool)):
         return
     if isinstance(node, (list, tuple)):
@@ -248,6 +275,21 @@ def _walk(node, current_class, tables, expr_types, source_file, may_mutate_self=
 
 
 def _check_call(call, current_class, tables, expr_types, source_file, may_mutate_self=True) -> None:
+    """Does:    checks each argument of one call against its parameter.
+    When:    _walk, for each call and CREATE.
+    Expects: call: a MethodCallExpr or CreateExpr. current_class, tables, expr_types, source_file,
+             may_mutate_self: as for _walk.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the callee or its arguments cannot be resolved; skips a variadic
+             parameter.
+    Errors:  E6067 for a read-only borrow into a MUTABLE REFERENCE; E1098 for an owned field moved
+             into a consuming parameter where SELF may not change; E3038 for a borrow into an owning
+             slot. Each is fatal, so the build fails; with no CES engine, a ValueError.
+
+    E3038's file is the argument's, then the call's, then the enclosing class's, and only
+    then the program's, which is empty on a merged multi-file module.
+    """
     params, args, cls_name, mname = _callee_params(call, current_class, tables, expr_types)
     if not params or not args:
         return
@@ -274,7 +316,7 @@ def _check_call(call, current_class, tables, expr_types, source_file, may_mutate
             pname = getattr(param, "name", "?")
             tname = getattr(getattr(param, "type", None), "name", "?")
             if ces._ces:
-                # gh #208. `source_file` is the PROGRAM's, which is EMPTY on a
+                # `source_file` is the PROGRAM's, which is EMPTY on a
                 # merged multi-file module (driver/module_build.py merges one Program from
                 # many files), so this reported `at :284:0` — a line and column
                 # against no file at all, precise and unnavigable. Worse, the
@@ -296,7 +338,7 @@ def _check_call(call, current_class, tables, expr_types, source_file, may_mutate
                     or source_file
                 )
                 # `at=` so the caret sizes to the offending ARGUMENT rather than
-                # rendering the bare point this site produced before (#15).
+                # rendering the bare point this site produced before.
                 ces._ces.report_fatal(3038, _src, line, 0, at=arg)
             # CES-unset (pass-unit-test) path — surface the code as a
             # ValueError so the harness sees it (mirrors the family
@@ -309,18 +351,32 @@ def _check_call(call, current_class, tables, expr_types, source_file, may_mutate
 
 
 def _arg_is_readonly_borrow(arg, expr_types) -> bool:
-    """True when `arg` is a READ-ONLY borrow: expr_typing marks a `REFERENCE`
-    binding `is_reference` and a `MUTABLE REFERENCE` one `is_mutable_reference`,
-    never both, so the first flag alone identifies the read-only case. An element
-    of a read-only array (`frozen[0]`) is read through the array's borrow and is
-    read-only too."""
+    """Does:    tests whether an argument is a READ-ONLY borrow.
+    When:    _check_call; _check_foreign_load_args; ownership_proofs.
+    Expects: arg: an argument expression. expr_types: the resolved types.
+    Returns: is_read_only_borrow(expr_types, arg): True for a `REFERENCE` binding (expr_typing marks
+             it `is_reference`, never both flags) and for an element of a read-only array
+             (`frozen[0]`), read through the array's borrow.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return is_read_only_borrow(expr_types, arg)
 
 
 def _report_load_through_borrow(call, arg, param, source_file) -> None:
-    """E6067 (situation `argument`) for a FOREIGN `LOAD` parameter: the C function
-    writes the buffer and the call resets its filled length, so a read-only
-    `REFERENCE` argument would be written through (gh #556)."""
+    """Does:    reports a read-only `REFERENCE` passed to a FOREIGN `LOAD` parameter: the C function
+             writes the buffer and the call resets its filled length, so the borrow would be
+             written through.
+    When:    _check_foreign_load_args.
+    Expects: call: the FOREIGN call. arg: the argument. param: the LOAD parameter. source_file: the
+             fallback file.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6067 (situation `argument`), fatal, so the build fails; with no CES engine, a
+             ValueError.
+    """
     line = getattr(call, "line", 0) or getattr(arg, "line", 0)
     pname = getattr(param, "name", "?")
     if ces._ces:
@@ -341,11 +397,20 @@ def _report_load_through_borrow(call, arg, param, source_file) -> None:
 
 
 def _report_loosening(call, arg, param, current_class, tables, source_file) -> None:
-    """E6067 (situation `argument`) — param-modes G2, I.I.vi(a.ii). A read-only
-    `REFERENCE` handed to a `MUTABLE REFERENCE` parameter WIDENS the borrow: the
-    callee could write what the caller was only allowed to read. `=@` already
-    rejected this (I.I.ix(c)); the call boundary did not, and the value reached
-    C++ as a `const T*` passed where `T*` was expected."""
+    """Does:    reports a read-only `REFERENCE` handed to a `MUTABLE REFERENCE` parameter, which
+             WIDENS the borrow (param-modes G2, I.I.vi(a.ii)).
+    When:    _check_call.
+    Expects: call, arg, param: the call, argument and parameter. current_class, tables, source_file:
+             for the file the report names.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6067 (situation `argument`), fatal, so the build fails; with no CES engine, a
+             ValueError.
+
+    `=@` already rejected this (I.I.ix(c)); the call boundary did not, and the value reached C++ as
+    a `const T*` passed where `T*` was expected.
+    """
     line = getattr(call, "line", 0) or getattr(arg, "line", 0)
     pname = getattr(param, "name", "?")
     tname = getattr(getattr(param, "type", None), "name", "?")
@@ -381,16 +446,30 @@ def _report_loosening(call, arg, param, current_class, tables, source_file) -> N
 
 
 def _param_consumes(param) -> bool:
-    """True when the parameter takes ownership of its argument, so a field
-    handed to it is moved OUT of the object: a plain non-blittable parameter
-    (param-modes Phase 2)."""
+    """Does:    tests whether a parameter takes ownership of its argument (a plain non-blittable
+             parameter), so a field handed to it is moved OUT.
+    When:    _check_call.
+    Expects: param: a parameter.
+    Returns: its `owns` flag, as a bool.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(getattr(param, "owns", False))
 
 
 def _self_owned_field(arg, current_class, tables):
-    """The field name when `arg` is `.f` — a field of `self` that `self` OWNS:
-    not a REFERENCE field (moving a borrow is E3038's business) and not a
-    blittable value (moving one is a copy that leaves the field untouched)."""
+    """Does:    names the field when an argument is `.f`, a field SELF OWNS: not a CONSTANT (copied,
+             never moved), not a REFERENCE field (moving a borrow is E3038's business), and not a
+             blittable value class (moving one is a copy).
+    When:    _check_call, for E1098.
+    Expects: arg: an argument. current_class: the enclosing class's name. tables: the symbol tables.
+    Returns: the field name for an array, an interface, an ordinary class or a non-blittable value
+             class; None otherwise, including an unknown field or type.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     if not (isinstance(arg, FieldAccess) and isinstance(getattr(arg, "obj", None), SelfRef)):
         return None
     owner = (
@@ -440,9 +519,18 @@ def _self_owned_field(arg, current_class, tables):
 
 
 def _report_field_move(call, arg, param, current_class, tables, source_file) -> None:
-    """E1098 (situation `field_move`) — param-modes G4, I.I.vi(a.ii). Handing an
-    owned field to a parameter that consumes it leaves the field `EMPTY`: a change
-    to `self`, which only an INIT or a `MODIFY` method may make."""
+    """Does:    reports an owned field handed to a parameter that consumes it, which leaves the
+             field EMPTY: a change to SELF only an INIT or a MODIFY method may make (param-modes
+             G4, I.I.vi(a.ii)).
+    When:    _check_call, in a body that may not change SELF.
+    Expects: call, arg, param: the call, argument and parameter. current_class, tables, source_file:
+             for the file the report names.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E1098 (situation `field_move`), fatal, so the build fails; with no CES engine, a
+             ValueError.
+    """
     line = getattr(call, "line", 0) or getattr(arg, "line", 0)
     fname = getattr(arg, "field", "?")
     pname = getattr(param, "name", "?")
@@ -478,10 +566,22 @@ def _report_field_move(call, arg, param, current_class, tables, source_file) -> 
 
 
 def _param_takes_owned_class(param, tables) -> bool:
-    """True when `param` takes ownership of a heap class by value — the one
-    shape a borrow cannot satisfy. Excludes REFERENCE / MUTABLE REFERENCE
-    params (they accept a borrow), arrays / optionals, primitives, and the
-    non-owning class set (String + the value classes)."""
+    """Does:    tests whether a parameter takes ownership of a heap class by value, the one shape a
+             borrow cannot satisfy.
+    When:    _check_call.
+    Expects: param: a parameter. tables: the symbol tables.
+    Returns: True when the type is a class; False for no type, an array, a type flagged is_optional,
+             a REFERENCE or MUTABLE REFERENCE parameter, a primitive, and a non-owning class (the
+             text family, value classes) when the parameter does not own.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The text family binds a read-only borrow ONLY when the param does not own: `METHOD
+    byref(REFERENCE String s)` lowers to `const String*`, `METHOD owned(String s)` to
+    `_ev_unique<String>`. Exempting the type without the owning condition SILENCES E3038 on a real
+    ownership violation, which then reaches emit as the E9039 catch-all (measured).
+    """
     t = getattr(param, "type", None)
     if t is None or getattr(t, "is_array", False) or getattr(t, "is_optional", False):
         return False
@@ -513,18 +613,22 @@ def _param_takes_owned_class(param, tables) -> bool:
 
 
 def _type_param_borrow_into_move(param, arg, current_class, tables, expr_types) -> bool:
-    """True when a generic body passes a borrow typed as one of its OWN type
-    parameters into an owning slot of that same type parameter.
+    """Does:    tests whether a generic body passes a borrow typed as one of its class's OWN type
+             parameters into an owning slot of that same type parameter.
+    When:    _check_call.
+    Expects: param: the parameter. arg: the argument. current_class: the enclosing class's name.
+             tables, expr_types: the symbol tables and resolved types.
+    Returns: True when the parameter owns, its type matches the argument's resolved head, and that
+             head is a type parameter of the enclosing class; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `_param_takes_owned_class` asks `tables.is_class`, which is False for a
-    type parameter, so `T` never counted as owning and this reached clang
-    only when someone instantiated with an object: `ProHashDictionary.insertCopy`
-    passed its borrowed `value` to `insertSlice(…, V value)`, which built
-    for every `V` the smokes used (`int64`) and failed at the first `String`.
-    The body does not know its instantiation, so it is checked against the
-    stricter case — an object, where the borrow cannot become an owner
-    (param-modes-design §7 risk 3). At a blittable instantiation the copy would
-    have been free; the remedy, `DUPLICATE`, costs nothing there either."""
+    `_param_takes_owned_class` asks `tables.is_class`, which is False for a type parameter, so
+    `ProHashDictionary.insertCopy` passing its borrowed `value` to `insertSlice(…, V value)` built
+    for `int64` and failed at the first `String`. The body does not know its instantiation, so it is
+    checked against the stricter case, an object.
+    """
     if not getattr(param, "owns", False):
         return False
     pt = getattr(param, "type", None)
@@ -543,14 +647,21 @@ def _type_param_borrow_into_move(param, arg, current_class, tables, expr_types) 
 
 
 def _instantiated_move_takes_object(param, call, cls_name, tables, expr_types) -> bool:
-    """True when a `T` slot of an INSTANTIATED generic receives an object.
+    """Does:    tests whether a `T` slot of an INSTANTIATED generic receives an object, via the
+             receiver's type argument: `.members->append(p)` on `Array[Person]`.
+    When:    _check_call.
+    Expects: param: the parameter. call: the call. cls_name: the receiver's class name. tables,
+             expr_types: the symbol tables and resolved types.
+    Returns: True when the parameter owns, its type is one of the class's type parameters, and the
+             receiver's matching type argument is an object; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `.members->append(p)` on `Array[Person]`: the slot is `T`, and T is only
-    `Person` through the receiver's type argument. `_param_takes_owned_class`
-    sees the bare `T` and answers no, so a borrowed `Person` reached clang
-    (cloneSmoke, param-modes Phase 1). Before Phase 1 the same call compiled
-    because a plain borrowed parameter was silently cloned into the slot; spec
-    §4.3 makes that copy the developer's to write — `append(DUPLICATE p)`."""
+    Unchecked, a borrowed `Person` would reach clang (cloneSmoke). A plain borrowed parameter is
+    never silently cloned into the slot: that copy is the developer's to write —
+    `append(DUPLICATE p)`.
+    """
     if not getattr(param, "owns", False) or not cls_name:
         return False
     pt = getattr(param, "type", None)
@@ -571,9 +682,16 @@ def _instantiated_move_takes_object(param, call, cls_name, tables, expr_types) -
 
 
 def _type_arg_is_object(targ, tables) -> bool:
-    """Is this type argument an object — something a borrow cannot become the
-    owner of? An array, an interface, a class, a non-blittable value class.
-    `targ` is the receiver's resolved type argument."""
+    """Does:    tests whether a type argument is an object, something a borrow cannot become the
+             owner of.
+    When:    _instantiated_move_takes_object and _method_type_arg_move_takes_object.
+    Expects: targ: a resolved type argument. tables: the symbol tables.
+    Returns: True for an array, an interface, an ordinary class, or a non-blittable value class;
+             False for anything else, including an unknown name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     tname = head_name(targ)
     if not tname or is_dynamic_array(targ):
         return is_dynamic_array(targ)
@@ -590,12 +708,21 @@ def _type_arg_is_object(targ, tables) -> bool:
 
 
 def _method_type_arg_move_takes_object(param, call, cls_name, mname, tables) -> bool:
-    """True when a slot typed by the CALLED METHOD's own type parameter receives an
-    object through an explicit call-site type argument: `b->put[Dot](r)` into
-    `METHOD put[T](T value)`. The two checks above ask about the CLASS's type
-    parameters (the enclosing one, or the receiver's), so this slot was never
-    checked; the borrow went on to move analysis, which reported the wrong code
-    (E3026, "left invalidated through a REFERENCE parameter")."""
+    """Does:    tests whether a slot typed by the CALLED METHOD's own type parameter receives an
+             object through an explicit call-site type argument: `b->put[Dot](r)` into `METHOD
+             put[T](T value)`.
+    When:    _check_call.
+    Expects: param: the parameter. call: the call. cls_name, mname: the receiver's class and the
+             method. tables: the symbol tables, with a type universe.
+    Returns: True when the parameter owns and the matching written type argument resolves to an
+             object; False otherwise, or with no type universe.
+    Mutates: nothing.
+    Fails:   returns False when the method or its type parameter cannot be found.
+    Errors:  never.
+
+    The other two checks ask about the CLASS's type parameters, so this slot was never checked; the
+    borrow went on to move analysis, which reported the wrong code (E3026).
+    """
     if not getattr(param, "owns", False) or not cls_name or not mname:
         return False
     targs = list(getattr(call, "type_args", None) or [])
@@ -620,21 +747,32 @@ def _method_type_arg_move_takes_object(param, call, cls_name, mname, tables) -> 
 
 
 def _arg_is_borrow(arg, expr_types) -> bool:
-    """True when `arg`'s resolved type is a borrow — an `Array[T]` / operator[]
-    element read, a REFERENCE or MUTABLE REFERENCE local / field / param, etc.
-    A MUTABLE REFERENCE is a borrow too: until 2026-11-30 only the read-only
-    shape counted, so `store(w)` with `MUTABLE REFERENCE Widget w` reached the
-    emitter and crashed as E9039 instead of E3038."""
+    """Does:    tests whether an argument's resolved type is a borrow: an `Array[T]` / operator[]
+             element read, a REFERENCE or MUTABLE REFERENCE local, field or param.
+    When:    _check_call.
+    Expects: arg: an argument. expr_types: the resolved types.
+    Returns: True for a REFERENCE or MUTABLE REFERENCE type; False otherwise or when untyped.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A MUTABLE REFERENCE is a borrow too, so `store(w)` with `MUTABLE REFERENCE Widget w` is
+    E3038 here rather than a crash in the emitter (E9039).
+    """
     t = resolved_of(expr_types, arg)
     return t is not None and (is_reference(t) or is_mutable_reference(t))
 
 
 def _select_create_init(decl, args, expr_types):
-    """Pick the INIT overload a `CREATE` binds to, from `[init] + extra_inits`.
-    Filter by arity; when arity alone is ambiguous, prefer the overload whose
-    param type names best match the args' resolved types — mirroring the
-    overload the rest of the compiler resolves. Returns an InitDecl, or None
-    when the class declares no arity-matching constructor."""
+    """Does:    picks the INIT overload a CREATE binds to: by arity, then by how many parameter type
+             names match the arguments' resolved types.
+    When:    _callee_params, for a CreateExpr.
+    Expects: decl: the class. args: the CREATE's arguments. expr_types: the resolved types.
+    Returns: the InitDecl; the first best-scoring one on a tie; None when no INIT has the arity.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     cands = [i for i in _all_inits(decl) if len(getattr(i, "params", None) or []) == len(args)]
     if not cands:
         return None
@@ -642,6 +780,15 @@ def _select_create_init(decl, args, expr_types):
         return cands[0]
 
     def _score(init):
+        """Does:    scores an INIT by how many parameter type names equal the arguments' resolved
+                 head names.
+        When:    _select_create_init, among the arity-matching INITs.
+        Expects: init: an InitDecl.
+        Returns: the count.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         s = 0
         for p, a in zip(init.params, args):
             pt = getattr(getattr(p, "type", None), "name", None)
@@ -654,13 +801,22 @@ def _select_create_init(decl, args, expr_types):
 
 
 def _callee_params(call, current_class, tables, expr_types):
-    """Resolve the callee's parameter list and the call's argument list.
-    Returns (params, args, class_name, method_name) — the last two so the caller
-    can look up the interface-override const-ref exemption by position. All None
-    when the callee can't be resolved (FOREIGN calls, built-in receivers,
-    unresolved receiver types)."""
+    """Does:    resolves a call's callee parameter list and argument list.
+    When:    _check_call; status_exhaustiveness_diagnostics.
+    Expects: call: a MethodCallExpr or CreateExpr. current_class: the enclosing class's name, for a
+             SELF receiver. tables, expr_types: the symbol tables and resolved types.
+    Returns: (params, args, class_name, method_name); class and method are None for a CREATE. All
+             four None when the callee cannot be resolved (FOREIGN calls, built-in receivers,
+             unresolved receiver types).
+    Mutates: nothing.
+    Fails:   returns the all-None tuple as above.
+    Errors:  never.
+
+    A CREATE resolves the INIT overload THIS call binds to: reading only `decl.init` missed every
+    non-primary overload, so `CREATE DynamicString(<borrow>)` slipped through to a bad emit.
+    """
     if isinstance(call, CreateExpr):
-        # The target in the module its qualifier names (Phase 8 of 11, step 6b).
+        # The target in the module its qualifier names.
         decl = tables.lookup_class(
             (call.class_name, call.class_namespace) if call.class_namespace else call.class_name
         )
@@ -671,7 +827,7 @@ def _callee_params(call, current_class, tables, expr_types):
         # (arity + arg-type names) — reading only `decl.init` missed every
         # non-primary overload (e.g. DynamicString's INIT(String) sitting behind
         # the no-arg INIT()), which silently skipped the borrow check so
-        # `CREATE DynamicString(<borrow>)` slipped through to a bad emit (#326).
+        # `CREATE DynamicString(<borrow>)` slipped through to a bad emit.
         init = _select_create_init(decl, call.args, expr_types)
         if init is None:
             return None, None, None, None

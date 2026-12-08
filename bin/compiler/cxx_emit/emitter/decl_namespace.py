@@ -28,17 +28,36 @@ else:
 
 class DeclNamespaceMixin(_MixinBase):
     def _ns_reset(self) -> None:
+        """Does:    clears any class context left over from the last class emitted, since a
+                 namespace member belongs to no class.
+        When:    _ns_decl_lines and _ns_def_lines, before they emit any member.
+        Expects: nothing.
+        Returns: nothing.
+        Mutates: self._cur_class_tparams (emptied), self._cur_class (None) and
+                 self._cur_field_renames (emptied).
+        Fails:   never.
+        Errors:  never.
+        """
         # Clear any leaked class context before emitting namespace members.
         self._cur_class_tparams = ()
         self._cur_class = None
         self._cur_field_renames = {}
 
     def _ns_decl_lines(self, ns: ir.IrNamespace) -> list:
-        """Inner DECLARATION lines (no `namespace { }` wrapper): nested types,
-        CONSTANT data, and free-function forward-declarations. Safe to emit
-        before the module's classes — a class may read `Name::CONST` or call
-        `Name::fn(...)`, and a CONSTANT is a primitive/String literal that never
-        references a class."""
+        """Does:    builds a namespace's inner DECLARATION lines, without the `namespace { }`
+                 wrapper: its nested enums and structs, its CONSTANT data, then a forward
+                 declaration of each free function.
+        When:    emit_namespace and emit_namespace_decl.
+        Expects: ns: the IrNamespace, with nested types, constants and methods lowered.
+        Returns: the lines, in that order; an empty list for an empty namespace.
+        Mutates: the emitter's class context, cleared by _ns_reset.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a member propagates.
+
+        Safe to emit before the module's classes — a class may read `Name::CONST` or
+        call `Name::fn(...)`, and a CONSTANT is a primitive/String literal that never
+        references a class.
+        """
         self._ns_reset()
         lines = []
         # PRIVATE nested enums/structs (e.g. UTFCodec's DFA tables) lead.
@@ -56,30 +75,60 @@ class DeclNamespaceMixin(_MixinBase):
         return lines
 
     def _ns_def_lines(self, ns: ir.IrNamespace) -> list:
-        """Inner free-function DEFINITION lines (bodies, no wrapper). Must be
-        emitted *after* the module's classes — a namespace body may call a
-        sibling class's method (Bug #235), so the class must be complete first."""
+        """Does:    builds a namespace's inner free-function DEFINITION lines (bodies, no
+                 wrapper).
+        When:    emit_namespace and emit_namespace_defs.
+        Expects: ns: the IrNamespace, with its methods lowered.
+        Returns: one definition per method; an empty list when it has none.
+        Mutates: the emitter's class context, cleared by _ns_reset.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a method propagates.
+
+        Must be emitted *after* the module's classes — a namespace body may call a
+        sibling class's method, so the class must be complete first.
+        """
         self._ns_reset()
         return [self.emit_method(m, ns, free_fn=True) for m in ns.methods]
 
     def emit_namespace(self, ns: ir.IrNamespace) -> str:
-        """IrNamespace → `namespace Name { constants; inline fn-decls; inline
-        fn-defs; }` in ONE block — the combined form (used by the kernel's
-        per-namespace-header path). Byte-identical to the pre-split output:
-        decl lines (nested, constants, fn-decls) then def lines (fn-defs)."""
+        """Does:    emits a namespace as ONE C++ block, `namespace Name { nested; constants;
+                 fn-decls; fn-defs; }`: the declaration lines, then the definition lines.
+        When:    kernel_emit._render_kernel_header, for the kernel's per-namespace header.
+        Expects: ns: the IrNamespace, fully lowered.
+        Returns: the block's C++ text, declarations and definitions together.
+        Mutates: the emitter's class context, cleared by _ns_reset.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a member propagates.
+        """
         inner = self._ns_decl_lines(ns) + self._ns_def_lines(ns)
         return "\n".join([f"namespace {ns.id.name} {{", *inner, "}"])
 
     def emit_namespace_decl(self, ns: ir.IrNamespace) -> str:
-        """The DECLARATION half — `namespace Name { nested; constants; fn-decls; }`
-        — emitted BEFORE the module's classes (Bug #235 split)."""
+        """Does:    emits a namespace's DECLARATION half, `namespace Name { nested;
+                 constants; fn-decls; }`.
+        When:    _emit_decls (shell), for each module namespace, BEFORE the module's
+                 classes: a class may call a namespace free function.
+        Expects: ns: the IrNamespace, fully lowered.
+        Returns: the block's C++ text; an empty namespace yields an empty block.
+        Mutates: the emitter's class context, cleared by _ns_reset.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a member propagates.
+        """
         return "\n".join([f"namespace {ns.id.name} {{", *self._ns_decl_lines(ns), "}"])
 
     def emit_namespace_defs(self, ns: ir.IrNamespace) -> str:
-        """The DEFINITION half — `namespace Name { fn-defs; }` — emitted AFTER the
-        module's classes (Bug #235 split). Returns "" when the namespace has no
-        methods, so a constants-only namespace emits no second block (its output
-        stays byte-identical to the pre-split form)."""
+        """Does:    emits a namespace's DEFINITION half, `namespace Name { fn-defs; }`.
+        When:    _emit_decls (shell), for each module namespace, AFTER the module's
+                 classes: a namespace body may call a sibling
+                 class's method.
+        Expects: ns: the IrNamespace, fully lowered.
+        Returns: the block's C++ text; "" when the namespace has no methods, so a
+                 constants-only namespace emits no second block (its output stays
+                 byte-identical to the pre-split form).
+        Mutates: the emitter's class context, cleared by _ns_reset.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a method propagates.
+        """
         if not ns.methods:
             return ""
         return "\n".join([f"namespace {ns.id.name} {{", *self._ns_def_lines(ns), "}"])

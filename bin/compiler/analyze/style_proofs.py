@@ -20,7 +20,17 @@ _BODIES = ("MethodDecl", "InitDecl")
 
 
 def prove_style(program, context) -> None:
-    """Vouch for every SNAPSHOT and STACKTRACE that sits inside a method body."""
+    """Does:    vouches for every SNAPSHOT and STACKTRACE statement that sits inside a method or
+             INIT body (SNAPSHOT_IN_METHOD, STACKTRACE_IN_METHOD).
+    When:    the analyzer pipeline's style_proofs pass (pipeline_definition), once the verdict
+             ledger is open; also tests/test_style_proofs.py.
+    Expects: program: the analyzed Program. context: the pass context, carrying node_index.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   leaves the claim owed for a statement with no MethodDecl or InitDecl in its
+             declaration chain; vouches nothing when no ledger is open.
+    Errors:  never.
+    """
     for kind, claim in (
         ("SnapshotStmt", owed.SNAPSHOT_IN_METHOD),
         ("StacktraceStmt", owed.STACKTRACE_IN_METHOD),

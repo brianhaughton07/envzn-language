@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: MIT
 
 """Writing `<Module>.headers` — the Envzn-syntax declaration file a dependent module reads in
-place of the source. Moved out of module_driver.py in Phase 3 of 11 of the compiler stage restructure."""
+place of the source."""
 
 from __future__ import annotations
 
@@ -27,7 +27,15 @@ from compiler.common.supertype_edges import (
 
 
 def _constraint_atom_to_str(a) -> str:
-    """One ConstraintAtom → qualifier syntax: a name with optional `(EXCEPT …)`."""
+    """Does:    renders one ConstraintAtom in qualifier syntax: its name, with an
+             `(EXCEPT …)` list when it excludes members.
+    When:    _type_constraint_to_str, for each atom of a constraint.
+    Expects: a: the ConstraintAtom (name, except_members).
+    Returns: the text, e.g. `PRIMITIVE (EXCEPT boolean)`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     s = a.name
     if a.except_members:
         s += " (EXCEPT " + ", ".join(a.except_members) + ")"
@@ -35,8 +43,15 @@ def _constraint_atom_to_str(a) -> str:
 
 
 def _type_constraint_to_str(tc) -> str:
-    """RHS of one `T IS <alternatives>` — the OR list joined by commas; a
-    multi-atom conjunction renders as a parenthesized `(X AND Y …)` group."""
+    """Does:    renders the right-hand side of one `T IS <alternatives>` constraint.
+    When:    _qualifier_to_str, for each type parameter's constraint.
+    Expects: tc: the TypeConstraint, its `alternatives` each a conjunction of atoms.
+    Returns: the alternatives joined by commas; a multi-atom conjunction renders as a
+             parenthesized `(X AND Y …)` group.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     parts: list[str] = []
     for conj in tc.alternatives:
         if len(conj.atoms) == 1:
@@ -47,11 +62,21 @@ def _type_constraint_to_str(tc) -> str:
 
 
 def _method_generic_lines(m, indent: str = "    ") -> list[str]:
-    """3C — the `TEMPLATE: GIVEN …:` preamble of a GENERIC METHOD, for `.headers`.
+    """Does:    renders the `TEMPLATE: GIVEN …:` preamble of a GENERIC METHOD for `.headers`
+             (3C).
+    When:    write_headers_file, before each interface and class method line.
+    Expects: m: the MethodDecl or MethodSig. indent: the line's indent.
+    Returns: a one-line list holding the preamble; empty when the method has no type
+             params or no qualifier.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
     Without it a consumer parses `METHOD parse(String) RETURNS (T | STATUS)` — a
     non-generic method returning an unknown type — so every `Codec.parse[T](…)`
     call site fires E2129 and the qualifier (E2114) is never enforced across the
-    module boundary. Mirrors the class-qualifier round-trip of Bug #128."""
+    module boundary. Mirrors the class-qualifier round-trip.
+    """
     q = getattr(m, "qualifier", None)
     if not getattr(m, "type_params", None) or q is None:
         return []
@@ -59,19 +84,36 @@ def _method_generic_lines(m, indent: str = "    ") -> list[str]:
 
 
 def _method_type_params(m) -> str:
-    """`[T]` / `[K, V]` on a generic METHOD name — the post-name form (I.K.vi.f)."""
+    """Does:    renders a generic METHOD's type parameters in the post-name form (I.K.vi.f).
+    When:    write_headers_file, on each interface and class method line.
+    Expects: m: the MethodDecl or MethodSig.
+    Returns: `[T]` / `[K, V]`; "" for a non-generic method.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     tps = getattr(m, "type_params", None) or []
     return f"[{', '.join(tps)}]" if tps else ""
 
 
 def _qualifier_to_str(q) -> str:
-    """Reconstruct a templated class's `TEMPLATE: GIVEN …:` preamble line from
-    its Qualifier AST so the qualifier round-trips through `.headers`. Bug #128:
-    a consuming module must see kernel-collection qualifiers (`Array`'s
+    """Does:    rebuilds a templated declaration's `TEMPLATE: GIVEN …:` preamble line from
+             its Qualifier AST, so the qualifier round-trips through `.headers`.
+    When:    write_headers_file, above a templated class or interface written
+             signature-only; _method_generic_lines, for a generic method.
+    Expects: q: the Qualifier, its constraints one per type param, in order.
+    Returns: `GIVEN TYPE T IS <alts>:` for one param; `GIVEN TYPES K, V; K IS …; V IS …:`
+             for several, each after `TEMPLATE: `.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an IndexError propagates for a single-param qualifier
+             with no constraint.
+
+    A consuming module must see kernel-collection qualifiers (`Array`'s
     `GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean)`, etc.) to enforce
     E2114 on the element type — without this they arrive with `.qualifier=None`
-    and the instantiation is never checked. Single-param form is
-    `GIVEN TYPE T IS <alts>:`; multi-param is `GIVEN TYPES K, V; K IS …; V IS …:`."""
+    and the instantiation is never checked.
+    """
     if len(q.type_params) == 1:
         return (
             f"TEMPLATE: GIVEN TYPE {q.type_params[0]} IS "
@@ -83,9 +125,16 @@ def _qualifier_to_str(q) -> str:
 
 
 def _ref_marker(t: TypeRef) -> str:
-    """The `REFERENCE` / `MUTABLE REFERENCE` declaration marker carried by a
-    FIELD's TypeRef, or "" — the field-side counterpart of the marker
-    `_param_to_str` reconstructs from the Param flags.
+    """Does:    renders the `REFERENCE` / `MUTABLE REFERENCE` declaration marker carried by
+             a FIELD's TypeRef: the field-side counterpart of the marker _param_to_str
+             rebuilds from the Param flags.
+    When:    write_headers_file, on each STRUCT, UNION and class field line.
+    Expects: t: the field's TypeRef.
+    Returns: `MUTABLE REFERENCE ` or `REFERENCE ` (trailing space), MUTABLE winning
+             when both are set; "" otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     A field has no separate flag: `PRIVATE REFERENCE char32[] source` parks its
     marker on the TypeRef alone. `_typeref_to_str` renders the type EXPRESSION
@@ -111,7 +160,8 @@ def _ref_marker(t: TypeRef) -> str:
     fields reference heap classes, which reach the same _OWNING answer down the
     "heap CLASS field" fallback. It goes live the moment one of those referents
     becomes a VALUE CLASS or STRUCT — the verdicts then diverge exactly the way
-    DynamicString's did."""
+    DynamicString's did.
+    """
     if getattr(t, "is_mutable_reference", False):
         return "MUTABLE REFERENCE "
     if getattr(t, "is_reference", False):
@@ -120,15 +170,24 @@ def _ref_marker(t: TypeRef) -> str:
 
 
 def _param_to_str(p: Param) -> str:
-    """Serialize a Param back to Envzn declaration syntax.
+    """Does:    serializes a Param back to Envzn declaration syntax: its mode marker, type,
+             `...` when variadic, and name.
+    When:    write_headers_file, for every CONVERSIONS operator, interface method,
+             INIT and class method parameter.
+    Expects: p: the Param.
+    Returns: e.g. `MUTABLE REFERENCE Foo x`, `REFERENCE String s`, `int32... xs`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     Reconstructs the three parameter modes (plain, REFERENCE, MUTABLE
     REFERENCE) so downstream modules loading the dep's `.headers` re-parse
     the declaration as written. An OWNING parameter is written plain — that is
-    what plain means (param-modes Phase 2); `MOVE` is retired and the parser
+    what plain means; `MOVE` is retired and the parser
     rejects it (E1164). The consumer re-derives ownership with its own
     `param_ownership` pass, which walks dependency declarations too, so
-    cross-module consumption is still poisoned (`analyze/move_analysis.py`)."""
+    cross-module consumption is still poisoned (`analyze/move_analysis.py`).
+    """
     if getattr(p, "is_mutable_reference", False):
         marker = "MUTABLE REFERENCE "
     elif getattr(p, "is_reference", False):
@@ -143,26 +202,48 @@ _PARENT_GENERIC_RE = re.compile(r"^([^<]+)<(.+)>$")
 
 
 def _format_type_params(type_params: list[str]) -> str:
-    """Render a list of declared type-parameter names as `[T]` / `[K, V]`,
-    or "" when empty. Headers always use the bracket form (modern canonical
-    per DEMAGIC C1); the parser still accepts `OF T` as a synonym."""
+    """Does:    renders declared type-parameter names in the bracket form: `[T]` / `[K, V]`.
+    When:    write_headers_file, after an interface, STRUCT or class name.
+    Expects: type_params: the names, possibly empty.
+    Returns: the bracketed list; "" when empty.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Headers always use the bracket form (modern canonical per DEMAGIC C1); the
+    parser still accepts `OF T` as a synonym.
+    """
     if not type_params:
         return ""
     return f"[{', '.join(type_params)}]"
 
 
 def _format_parent(name: str | None) -> str:
-    """Render a parent class / interface name for the .headers file.
-    The parser stores parent bases in Envzn form with C++ angle
-    brackets (`Foo<binary>`), so this only swaps `<...>` for the
-    headers `[...]` bracket form. Bare names pass through unchanged."""
+    """Does:    renders a parent class or interface name for the `.headers` file, swapping
+             the stored `<...>` for the headers `[...]` form.
+    When:    write_headers_file, on each EXTENDS and IMPLEMENTS edge, rendered from the
+             edge ref by render_edge.
+    Expects: name: the parent name, possibly with angle brackets (`Foo<binary>`), or
+             None.
+    Returns: the bracketed name; a bare name unchanged; "" for None or "".
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not name:
         return ""
     return _angles_to_brackets(name)
 
 
 def _angles_to_brackets(name: str) -> str:
-    """`Foo<Bar<T>>` -> `Foo[Bar[T]]` — EVERY level, not just the outermost.
+    """Does:    swaps every angle bracket for a square one: `Foo<Bar<T>>` -> `Foo[Bar[T]]`,
+             EVERY level, not just the outermost.
+    When:    _format_parent.
+    Expects: name: a type name in the internal angle-bracket storage form.
+    Returns: the name in Envzn bracket form; unchanged when it holds no angle bracket.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     The `.headers` file is ENVZN source: it is re-read by the ordinary parser,
     so anything written into it must be spellable in Envzn. Angle brackets are
@@ -171,7 +252,7 @@ def _angles_to_brackets(name: str) -> str:
     This replaced a regex that matched one `Base<args>` and comma-split the
     tail, which handled a flat argument list and silently passed a NESTED one
     through with its angles intact. Once a type argument could itself be
-    parameterised (2026-09-15), that wrote
+    parameterised, that wrote
     `Equatable[Dictionary<K, V, H>]` into the headers — not Envzn, and not
     re-parseable. The parse failure was then swallowed by the caller's
     `except Exception: pass`, so the kernel silently stopped being a dep
@@ -183,21 +264,29 @@ def _angles_to_brackets(name: str) -> str:
 
 
 def _format_returns(m) -> str:
-    """Render the RETURNS clause for a MethodDecl/MethodSig in headers form.
-    Three shapes:
-      - void:                                   ""                (no RETURNS)
-      - unnamed type (interface convention):    "RETURNS T"       or
-                                                "RETURNS REFERENCE T"
-      - named return (canonical method form):   "RETURNS (T name[, U name2, ...])"
-    Returns the string starting with a leading space (for direct concat) or
-    "" when there is no return."""
+    """Does:    renders the RETURNS clause of a MethodDecl, MethodSig or CONVERSIONS operator
+             in headers form, keeping a `REFERENCE` / `MUTABLE REFERENCE` return
+             and the pipe-vs-comma distinction of a multi-return.
+    When:    write_headers_file, on each CONVERSIONS operator, interface method and
+             class method line.
+    Expects: m: the declaration, with return_type, return_name, extra_returns and the
+             returns-reference / return_is_pipe flags.
+    Returns: the clause with a leading space, for direct concatenation:
+             ` RETURNS T` / ` RETURNS REFERENCE T` for an unnamed return (the interface
+             convention); ` RETURNS (T name)`, ` RETURNS (T a, U b)` or, for a pipe,
+             ` RETURNS (T a | STATUS s)` for a named return. "" for no return type or
+             void.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     rt = m.return_type
     if rt is None:
         return ""
     if rt.name == "void":
         return ""
     rname = m.return_name or ""
-    # Bug #178: a `MUTABLE REFERENCE T` return must serialize its qualifier
+    # A `MUTABLE REFERENCE T` return must serialize its qualifier
     # too — not just `REFERENCE`. Dropping it (the old behaviour) made a
     # consumer see `mutableAt` / `lookupMutableReference` as a plain-value
     # pipe slot, so the `=@ $=` bind re-took the slot's address (`T**`).
@@ -205,7 +294,7 @@ def _format_returns(m) -> str:
     is_ref = getattr(m, "returns_is_reference", False)
     ref_prefix = "MUTABLE REFERENCE " if is_mut_ref else "REFERENCE " if is_ref else ""
     if rname:
-        # Phase 8 / pipe-XOR (2026-05-14): preserve the pipe-vs-comma
+        # Pipe-XOR: preserve the pipe-vs-comma
         # distinction in the .headers emission. Comma form means "all
         # slots populated on every return" (legacy multi-return);
         # pipe form (`|`) means "mutually-exclusive — exactly one slot
@@ -233,10 +322,18 @@ def _format_returns(m) -> str:
 
 
 def _doc_lines(doc: str, indent: str = "") -> list[str]:
-    """Render a doc-comment payload (newline-joined prose, possibly empty) as a
-    list of `/// ...` lines at the given indent. Each source line gets its own
-    `///` prefix, so multi-line @-tag prose round-trips faithfully. Empty
-    payloads produce no lines."""
+    """Does:    renders a doc-comment payload as `/// ...` lines at the given indent; each
+             source line gets its own `///` prefix, so multi-line @-tag prose
+             round-trips faithfully.
+    When:    write_headers_file, above every published declaration and member;
+             _verbatim_template, above a template's source.
+    Expects: doc: newline-joined prose, possibly empty. indent: the line prefix.
+    Returns: the lines as a new list; an empty source line renders as a bare `///`;
+             empty for an empty payload.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not doc:
         return []
     out: list[str] = []
@@ -248,7 +345,7 @@ def _doc_lines(doc: str, indent: str = "") -> list[str]:
     return out
 
 
-# D-b (#76 §7.4, R18): the publication closure. A consumer re-lowers a
+# D-b: the publication closure. A consumer re-lowers a
 # dependency's template from its PUBLISHED declaration, so a template is written
 # whole — verbatim source, from its `TEMPLATE:` line to its closing brace — with
 # its source path as a doc tag the reader turns back into `source_file` and the
@@ -259,9 +356,20 @@ SOURCE_TAG = "@source"
 
 
 def _source_base(program) -> str | None:
-    """The common ancestor of the module's source files — `normalize_spans`'s rule
-    for the `.evir`, applied to `.headers`: a published path is MODULE-RELATIVE, so
-    the artifact is the same bytes on every machine and leaks no home directory."""
+    """Does:    finds the common ancestor directory of the module's class and interface
+             source files: `normalize_spans`'s rule for the `.evir`, applied to
+             `.headers`.
+    When:    write_headers_file, once, before any template is written.
+    Expects: program: the Program being published.
+    Returns: the common directory of the absolute source paths.
+    Mutates: nothing.
+    Fails:   returns None when no class or interface carries an absolute source path,
+             or when the paths share no common ancestor (a ValueError, caught).
+    Errors:  never.
+
+    A published path is MODULE-RELATIVE, so the artifact is the same bytes on every
+    machine and leaks no home directory.
+    """
     import os
 
     files = {
@@ -278,12 +386,25 @@ def _source_base(program) -> str | None:
 
 
 def _verbatim_template(decl, base: str | None = None) -> list[str] | None:
-    """The template's own source lines, with its doc and `@source` tag, or None
-    when it is not a template or its source cannot be read (then it is written
-    signature-only, as before)."""
-    # A NAMESPACE holding generic METHODS publishes whole too (§11): a consumer
+    """Does:    reads a template's own source lines, from its `TEMPLATE:` line to its
+             closing brace, to publish it whole (D-b).
+    When:    write_headers_file, for each interface and class, before writing it
+             signature-only.
+    Expects: decl: the class or interface. base: the module's source base from
+             _source_base, or None.
+    Returns: its doc lines, a `/// @source <path>:<line>` tag (the path relative to
+             `base` when both are absolute), then the verbatim source lines. A generic
+             type qualifies, and so does a NAMESPACE or PRIMITIVE holding a generic
+             METHOD (`Opaque.wrap[T]`).
+    Mutates: nothing.
+    Fails:   returns None, so the declaration is written signature-only as before, when
+             it is not a template, has no source path or line range, the file cannot be
+             read, or the last line read does not end with `}`.
+    Errors:  never.
+    """
+    # A NAMESPACE holding generic METHODS publishes whole too: a consumer
     # instantiates `Mda.row[int64]` from the body, as it does a class template.
-    # So does a PRIMITIVE holding them (`Opaque.wrap[T]`, Brian 2026-10-29): the
+    # So does a PRIMITIVE holding them (`Opaque.wrap[T]`): the
     # source re-parses as the PRIMITIVE it is, so the consumer knows its owner.
     generic_ns = (
         getattr(decl, "is_namespace", False) or getattr(decl, "is_primitive", False)
@@ -312,8 +433,20 @@ def _verbatim_template(decl, base: str | None = None) -> list[str] | None:
 
 
 def _restore_authored_types(node, seen=None) -> None:
-    """Every retargeted `TypeRef` under `node`, back to its authored spelling
-    (`origin` = template, arguments as written, namespace as written)."""
+    """Does:    puts every retargeted TypeRef under `node` back to its authored spelling
+             taken from its `origin`: the template's name, the arguments and the
+             namespace as written.
+    When:    write_headers_file, on its deep copies of the classes and interfaces, when
+             the program carries template instances (RETARGET renamed every ground use
+             to its instance; a header publishes what the author wrote).
+    Expects: node: any AST value: a dataclass, list, tuple or scalar. seen: the ids
+             already visited, or None on the first call.
+    Returns: nothing.
+    Mutates: each TypeRef with an origin (name, params, namespace, origin cleared), and
+             `seen`.
+    Fails:   never; scalars, non-dataclass objects and nodes already seen are skipped.
+    Errors:  never.
+    """
     import dataclasses
     from compiler.common.ast_nodes import TypeRef
 
@@ -334,53 +467,43 @@ def _restore_authored_types(node, seen=None) -> None:
         node.origin = None
     for f in dataclasses.fields(node):
         _restore_authored_types(getattr(node, f.name, None), seen)
-    # DEAD-CANDIDATE 2026-10-26 — see `_restore_edge_strings`.
-    # _restore_edge_strings(node)
-
-
-# DEAD-CANDIDATE 2026-10-26 — the writer renders EXTENDS / IMPLEMENTS from the edge
-# REFS (Phase 8 of 11, step 6a), which `_restore_authored_types` has already put back
-# to their authored spelling, so rebuilding the instance-named edge STRINGS is dead
-# work. Remove after a clean full-suite run.
-# def _restore_edge_strings(decl) -> None:
-#     """RETARGET also renamed a declaration's edge STRINGS (`IMPLEMENTS
-#     ENVZN:Equatable[m:Widget]`), which the writer prints as they are. Each one that
-#     names an instance is re-rendered from its edge ref, restored just above."""
-#     from compiler.common.template_names import is_instance_name
-#     from compiler.analyze.templates.substitute import _edge_str
-#     from compiler.common.ast_nodes import ClassDecl, InterfaceDecl
-#     if isinstance(decl, ClassDecl):
-#         refs = list(decl.implements_refs or ())
-#         if refs and len(refs) == len(decl.implements or ()):
-#             decl.implements = [_edge_str(r) if is_instance_name(s) else s
-#                                for s, r in zip(decl.implements, refs)]
-#         if decl.extends and is_instance_name(decl.extends) and decl.extends_ref is not None:
-#             decl.extends = _edge_str(decl.extends_ref)
-#     elif isinstance(decl, InterfaceDecl):
-#         refs = list(decl.extends_refs or ())
-#         if refs and len(refs) == len(decl.extends or ()):
-#             decl.extends = [_edge_str(r) if is_instance_name(s) else s
-#                             for s, r in zip(decl.extends, refs)]
 
 
 def write_headers_file(
     program: Program, version: str, path: Path, module_name: str | None = None
 ) -> None:
-    """Write a .headers file from a parsed Program: declarations, and — for a
-    template — its full verbatim source (D-b, #76 §7.4).
-    §17 Visibility: INTERNAL-marked enums/structs are module-private and omitted
-    from .headers. An INTERNAL CLASS is published WITH its marker (D-b), so a
+    """Does:    writes a module's `.headers` file from its Program: declarations, and, for a
+             template, its full verbatim source (D-b).
+    When:    driver/module_build.compile_module, after run_stages, with the analyzed
+             program; also the header tests (test_headers_publication.py and others).
+    Expects: program: the analyzed Program. version: the manifest version. path: the
+             file to write. module_name: the module's name, or None.
+    Returns: nothing.
+    Mutates: the file at `path`, replaced whole. The headers context
+             (set_headers_own_ctx) is set during the write and cleared after it.
+             `program` itself is left alone: instances are dropped from a deep copy.
+    Fails:   never.
+    Errors:  none of its own; an OSError writing the file propagates, and then the
+             headers context is not cleared.
+
+    A template INSTANCE is never published, and an archetype is
+    analysis-only; both are left out. A `<module>.headers-template` banner beside
+    the file is prepended verbatim. A PRIVATE method and a CONVERSIONS host class
+    (written by the CONVERSIONS block instead) are left out.
+    Visibility (I.N.f): INTERNAL-marked enums/structs are module-private and
+    omitted from .headers. An INTERNAL CLASS is published WITH its marker, so a
     consumer can resolve what a template body reaches and reject naming it (E2157).
-    Bug #24: INTERNAL fields and methods inside otherwise-public classes ARE
+    INTERNAL fields and methods inside otherwise-public classes ARE
     listed (with the INTERNAL marker preserved) so the cross-module analyzer
-    check can reject accesses with a §17 diagnostic — the marker is the
+    check can reject accesses with an I.N.f diagnostic — the marker is the
     enforcement signal, not the absence of the line. Also emits `MODULE <name>`
-    above `VERSION` when a module_name is supplied (§17 MODULE Declaration).
+    above `VERSION` when a module_name is supplied (I.N.c.ii).
     Doc-comments captured by the parser as `///` runs are re-emitted verbatim
     above each declaration so consumers (and tooling) see the same prose the
-    author wrote in the source `.ev` files."""
-    # #76 Phase 6: a template INSTANCE is never published — consumers instantiate
-    # from the template itself (§7) — and an archetype is analysis-only. Under
+    author wrote in the source `.ev` files.
+    """
+    # A template INSTANCE is never published — consumers instantiate from the
+    # template itself — and an archetype is analysis-only. Under
     # `EV_MONO_EMIT` the analyzed program carries both; the surface is the rest.
     import dataclasses as _dc
 
@@ -414,7 +537,7 @@ def write_headers_file(
 
     lines: list[str] = []
     source_base = _source_base(program)
-    # Bug #301 — serialize this module's OWN type references fully-qualified
+    # Serialize this module's OWN type references fully-qualified
     # (`mda::TextColumn`) so a consumer that declares a same-named type still
     # resolves them to this module. NON-KERNEL only: kernel types are universally
     # in scope and unshadowable (E9040), so `String` / `ENVZN::String` name the
@@ -484,12 +607,12 @@ def write_headers_file(
             # One or more parents, comma-separated — the same spelling the
             # source uses, so `parse_headers_file` round-trips through the
             # ordinary INTERFACE production with no headers-only branch.
-            # Rendered from the edge refs (Phase 8 of 11, step 6a; E12).
+            # Rendered from the edge refs.
             header += " EXTENDS " + ", ".join(
                 _format_parent(render_edge(e)) for e in interface_parent_refs(iface)
             )
-        # #342: persist a templated INTERFACE's qualifier exactly as Bug #128 does
-        # a class's. Without it `Dictionary[K, V, H]` reached every consumer with
+        # Persist a templated INTERFACE's qualifier exactly as a class's is
+        # persisted. Without it `Dictionary[K, V, H]` reached every consumer with
         # `.qualifier=None`, so `V IS (Cloneable AND Equatable[V])` was
         # unenforceable outside the kernel.
         if getattr(iface, "qualifier", None) is not None:
@@ -513,7 +636,7 @@ def write_headers_file(
         tparams = _format_type_params(getattr(s, "type_params", []) or [])
         lines.extend(_doc_lines(getattr(s, "doc_comment", "")))
         lines.append(f"STRUCT {s.name}{tparams} {{")
-        # Bug #61: nested GROUP / ENUM declarations inside a STRUCT body
+        # Nested GROUP / ENUM declarations inside a STRUCT body
         # (e.g. `STRUCT STATUS { GROUP Kind { SUCCESS, PARTIAL_SUCCESS,
         # FAILURE } ; Kind kind }`). Emit them first so consumer-side
         # parsing sees the nested type before the field that uses it.
@@ -569,24 +692,24 @@ def write_headers_file(
             mods.append("FINAL")
         if getattr(c, "is_singleton", False):
             mods.append("SINGLETON")
-        # ARC (2026-05-29): carry the SHARED-CLASS marker cross-module so a
+        # ARC: carry the SHARED-CLASS marker cross-module so a
         # consumer's E2117 referent check and shared-eligibility analysis can
         # see that an imported class is a monitor.
         if getattr(c, "is_shared", False):
             mods.append("SHARED")
-        # Carry the IMMUTABLE marker cross-module (2026-11-23, I.K.i(c)): a consumer's
+        # Carry the IMMUTABLE marker cross-module (I.K.i(c)): a consumer's
         # class may hold an imported IMMUTABLE class as a field (rule 3) or extend
         # one (rule 5), and both are judged from the dependency's declaration.
         if getattr(c, "is_immutable", False):
             mods.append("IMMUTABLE")
-        # Carry the VALUE-CLASS marker cross-module (2026-06-24): a consumer must
+        # Carry the VALUE-CLASS marker cross-module: a consumer must
         # re-derive value semantics (inline storage, bare `.`-access, value copy)
         # for an imported VALUE CLASS — without this the dependency parses as a
         # regular heap class and lowers it to `_ev_unique<T>`. Replaces the former
         # hardcoded DynamicString/DynamicByteBuffer name list.
         if getattr(c, "is_value_class", False):
             mods.append("VALUE")
-        # Carry the HIDDEN marker cross-module (2026-09-16). Without it E1131 —
+        # Carry the HIDDEN marker cross-module. Without it E1131 —
         # "a HIDDEN class name may only be a CREATE target" — was enforceable
         # ONLY inside the module that declares the class, because the use-site
         # pass builds its name set from `program.classes` and the exported
@@ -606,7 +729,7 @@ def write_headers_file(
             header = ("INTERNAL " if c.is_internal else "") + f"NAMESPACE {c.name}"
         else:
             header = f"{prefix}CLASS {c.name}{tparams}"
-        # The edges rendered from their refs (Phase 8 of 11, step 6a; E12).
+        # The edges rendered from their refs.
         parent_ref = class_parent_ref(c)
         if parent_ref is not None:
             header += f" EXTENDS {_format_parent(render_edge(parent_ref))}"
@@ -614,7 +737,7 @@ def write_headers_file(
             header += " IMPLEMENTS " + ", ".join(
                 _format_parent(render_edge(p)) for p in class_interface_refs(c)
             )
-        # Bug #128: persist the templated class's qualifier so a consuming
+        # Persist the templated class's qualifier so a consuming
         # module can enforce E2114 on the element type. Emitted immediately
         # above the class (the parser attaches the qualifier to the following
         # declaration); the decl owns the doc comment, so the preamble goes
@@ -624,15 +747,14 @@ def write_headers_file(
         lines.extend(_doc_lines(getattr(c, "doc_comment", "")))
         lines.append(f"{header} {{")
         for f in c.fields:
-            # Bug #24: INTERNAL members ARE listed in .headers (with the INTERNAL
+            # INTERNAL members ARE listed in .headers (with the INTERNAL
             # marker preserved) so the cross-module analyzer check can reject
-            # accesses with a §17 diagnostic. The marker tells consumers they
+            # accesses with an I.N.f diagnostic. The marker tells consumers they
             # exist but are not accessible from outside the declaring module.
             field_mods = list(f.modifiers)
             # A CONSTANT stays a CONSTANT to a consumer: without the marker a
             # namespace's `CONSTANT String K` read as a plain field, and
-            # `Fields.DATE_TIME_PATTERN` from another module lowered to a field read
-            # (serde plan Phase 10).
+            # `Fields.DATE_TIME_PATTERN` from another module lowered to a field read.
             if getattr(f, "is_constant", False) and "CONSTANT" not in field_mods:
                 field_mods.insert(0, "CONSTANT")
             if getattr(f, "is_internal", False):
@@ -661,9 +783,9 @@ def write_headers_file(
             # call satisfies neither purpose — it is implementation detail in an
             # artifact that ships through `public-sync.sh`.
             #
-            # This is NOT the INTERNAL case. Bug #24 keeps INTERNAL members listed
+            # This is NOT the INTERNAL case. INTERNAL members stay listed
             # WITH their marker precisely because the marker is the enforcement
-            # signal: a consumer that touches one gets a §17 diagnostic naming the
+            # signal: a consumer that touches one gets an I.N.f diagnostic naming the
             # visibility, which it could not get from an absent line. PRIVATE bought
             # no such thing — measured before removing it, a module called the kernel's
             # `PRIVATE METHOD String.matchesAt(...)` and it compiled, linked and RAN.
@@ -685,7 +807,7 @@ def write_headers_file(
                 method_mods.append("FINAL")
             if getattr(m, "is_modify", False):
                 method_mods.append("MODIFY")
-            # AUTO survives the seam (gh #488 census, 2026-10-25). Without it a
+            # AUTO survives the seam. Without it a
             # consumer read `AUTO METHOD clone() { }` as `METHOD clone()` returning
             # VOID, while the producer's sidecar keyed the synthesized clone as
             # returning the class — so the body was unreachable from every consumer.

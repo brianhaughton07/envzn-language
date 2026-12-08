@@ -10,7 +10,7 @@
 # operation passes it: BORROW, BORROW_OF, MOVE, DUPLICATE, ADDRESS_OF, PASS, … It
 # was `_argop_classify` in `cxx_emit/emitter/call_args.py`, where the emitter
 # re-derived it for every argument `normalize_arg_ops` left unstamped — 114,382
-# times over the census corpus once template instances were emitted (#76). The
+# times over the census corpus once template instances were emitted. The
 # decision is portable: every input is on the IR or follows from a parameter's
 # modes. Only its MATERIALIZATION (`.get()`, `&x`, `std::move`) is C++, and that
 # stays in the emitter's `_argop_materialize`.
@@ -136,7 +136,7 @@ def param_is_borrow_slot(p, u) -> bool:
     Returns: True for a REFERENCE / MUTABLE REFERENCE over a class or interface (unless the
              parameter's value shape is the owning handle itself), a value class, an array or a type
              parameter; for a plain, non-owning class or interface parameter (a READ borrow); and
-             for a plain, non-owning type parameter (gh #151). False for a LOAD parameter, an
+             for a plain, non-owning type parameter. False for a LOAD parameter, an
              untyped one, a variadic one, and everything else.
     Mutates: nothing.
     Fails:   never.
@@ -271,7 +271,7 @@ def classify(
             or isinstance(a, ir.IrSelf)
         ):
             return "BORROW"
-    # gh #151 — an immutable `REFERENCE K` param on a TYPE PARAMETER now lowers
+    # An immutable `REFERENCE K` param on a TYPE PARAMETER lowers
     # to `_ev_borrow_t<K>` (type_lowering), which at a heap-class instantiation
     # is `const C*`. Feed it the same borrow bridge concrete-class borrow params
     # get, so an owning handle yields `.get()`, a value ref `&name`, and an
@@ -280,7 +280,7 @@ def classify(
     # `_ev_borrow_t<K>` param and must pass through untouched, while at a
     # concrete call site the arg type tells us whether K instantiated to a
     # handle (adapt) or a primitive / VALUE CLASS (`const K&`, pass through).
-    # param-modes §4.2 — a `MUTABLE REFERENCE K` slot on a TYPE PARAMETER is
+    # A `MUTABLE REFERENCE K` slot on a TYPE PARAMETER is
     # `_ev_mut_borrow_t<K>`: `X*` at an object instantiation, `K&` at a
     # primitive. Which applies is decided at instantiation, so hand the trait
     # the REFERENT and let `_ev_mut_borrow_of`'s `if constexpr` choose — the
@@ -363,7 +363,7 @@ def classify(
             # Restricting this to IrVarRef left field reads to fall through and
             # hand the owning handle straight to a `const String*` parameter.
             #
-            # An ARRAY SLOT counts too (2026-09-24). `result->appendCopy(.keys[s])`
+            # An ARRAY SLOT counts too. `result->appendCopy(.keys[s])`
             # in ShallowDictionary.keys() passes a `K[]` element, which reaches
             # here as `IrDeref(IrElementRef)` — build_ir's deref transition over
             # the slot's borrow. Left out, it classified PASS and emitted
@@ -403,7 +403,7 @@ def classify(
         and param_is_ref_var(param)
     ):
         return "DEREF_REF"
-    # THE MIRROR BRIDGE: a BORROW reaching a VALUE-REFERENCE slot (2026-09-16).
+    # THE MIRROR BRIDGE: a BORROW reaching a VALUE-REFERENCE slot.
     #
     # `normalize_borrow_transitions` bridges value -> borrow (`&x`). This is the
     # other direction, and it only became reachable when `REFERENCE T[]` joined
@@ -428,7 +428,7 @@ def classify(
         and getattr(param, "ref_shape", None) in (None, RefShape.NONE)
     ):
         return "DEREF_REF"
-    # AN OWNED ARRAY INTO A `REFERENCE T[]` SLOT — take its address (2026-09-16).
+    # AN OWNED ARRAY INTO A `REFERENCE T[]` SLOT — take its address.
     #
     # `normalize_borrow_transitions` inserts this bridge for METHOD CALLS, but
     # that pass walks `IrCall` only; a CREATE's arguments never reach it and are
@@ -452,7 +452,7 @@ def classify(
         and _a3.kind in _ARRAY_KINDS
     ):
         return "ADDRESS_OF"
-    # THE SAME BRIDGE FOR A VALUE-CLASS REFERENT (2026-09-16). The array arm
+    # THE SAME BRIDGE FOR A VALUE-CLASS REFERENT. The array arm
     # above is the only one that existed, so `REFERENCE K` with K bound to a
     # VALUE CLASS had no bridge: `_ev_borrow_t<BinaryWord>` is
     # `const BinaryWord*` and the named value was passed straight in
@@ -489,8 +489,8 @@ def classify(
         # A TYPE-PARAMETER slot spells `_ev_borrow_t<K>`, which is a pointer
         # for a NON-blittable value class (BinaryWord) and the VALUE for a
         # blittable one (Money). Let the trait decide: `_ev_borrow_of` yields
-        # whichever form it resolves to. `&` was right only for the first —
-        # `appendCopy(REFERENCE T)` on `Array[Money]` got `&part` (Phase 1).
+        # whichever form it resolves to. `&` is right only for the first —
+        # `appendCopy(REFERENCE T)` on `Array[Money]` would get `&part`.
         if _i4.kind is TypeKind.TYPE_PARAM:
             return "BORROW_OF"
         return "ADDRESS_OF"

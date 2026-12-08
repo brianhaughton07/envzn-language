@@ -1,6 +1,6 @@
 {
   "name": "Json",
-  "version": "3.0.2+2c",
+  "version": "3.0.3+2e",
   "target": "shared_library",
   "dependencies": []
 }

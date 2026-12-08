@@ -46,7 +46,15 @@ _TERMINATORS = frozenset(
 
 
 def _first_terminator(block) -> int:
-    """Position of the first terminator in a statement list, or -1."""
+    """Does:    finds the first unconditional terminator (RETURN, THROW, UNREACHABLE!, BREAK,
+             CONTINUE and their kin) in a statement list.
+    When:    _is_live and diagnose_unreachable.
+    Expects: block: a statement list.
+    Returns: its position; -1 when the list holds none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for i, s in enumerate(block):
         if type(s).__name__ in _TERMINATORS:
             return i
@@ -54,9 +62,18 @@ def _first_terminator(block) -> int:
 
 
 def _is_live(index, entry, owner) -> bool:
-    """True when nothing on the path from `entry` up to its body `owner` follows
-    a terminator in its own list — so `entry` itself can run, and dead code
-    nested inside dead code is reported once, at the outermost dead statement."""
+    """Does:    tests whether a statement can run: nothing on the path from it up to its body
+             follows a terminator in its own list.
+    When:    diagnose_unreachable, so dead code nested inside dead code is reported once, at the
+             outermost dead statement.
+    Expects: index: the node index. entry: the statement's index entry. owner: the executable body
+             it belongs to (body_owner).
+    Returns: True when no list on the path has a terminator before the path's statement and the walk
+             reaches `owner`; False otherwise.
+    Mutates: nothing.
+    Fails:   returns False when the walk runs out of parents before reaching `owner`.
+    Errors:  never.
+    """
     current = entry
     while current is not None and current.node is not owner:
         if current.container is not None and current.position is not None:
@@ -68,19 +85,25 @@ def _is_live(index, entry, owner) -> bool:
 
 
 def diagnose_unreachable(program: "object", src: str = "", index=None) -> None:
-    """Fire E4001 on every statement that directly follows an unconditional
-    terminator in its block — in every executable body (METHODs, INITs,
-    CONVERSIONS operators, CLEANUP), every block within it, at any depth.
-
-    Two run contexts (the analyzer convention): a real compile routes each
-    offender through `ces._ces.report_error` (stop_compilation default, caught
-    per-offender so the whole program's offenders surface); the pass-unit
-    harness runs with `ces._ces is None` and RAISES a `ValueError` naming the
-    fired codes.
+    """Does:    reports E4001 on every statement that directly follows an unconditional terminator
+             in its block, in every executable body (METHODs, INITs, CONVERSIONS operators, CLEANUP)
+             and every block within it, at any depth.
+    When:    the analyzer pipeline's `unreachable` pass (pipeline_definition).
+    Expects: program: the parsed Program. src: the source file, or "" for the program's own. index:
+             the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no statement follows a terminator. A terminator outside any
+             executable body, or one that is not the first in its list, is skipped; a statement
+             already dead is not reported again.
+    Errors:  E4001 per dead statement, an error that fails the build; each RecoverableError is
+             caught so every offender in the program is reported. With no CES engine (the pass-unit
+             harness), a ValueError naming the codes it found.
 
     Phase 7 of 11, step 3: the terminators come from the node index, so a block
     the old walker's field list did not name (an IF's THEN arm, a MATCH arm, a
-    CONVERSIONS operator body, a CLEANUP block) is checked like any other."""
+    CONVERSIONS operator body, a CLEANUP block) is checked like any other.
+    """
     source = src or getattr(program, "source_file", "") or ""
     findings: list = []
     index = index_for(program, index, source)
@@ -109,50 +132,3 @@ def diagnose_unreachable(program: "object", src: str = "", index=None) -> None:
             ces._ces.report_error(4001, f, line, 0)
         except RecoverableError:
             continue
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walker this pass used before
-# the node index (compiler stage restructure, Phase 7 of 11, step 3). Replaced,
-# not merely unused: the pass now reads its statements from `ctx.node_index`
-# (common/ast_node_index) scoped by `analyze/control_flow_scope`. Kept, commented
-# out, until a clean full-suite run — then removed on Brian's call
-# (comment-out-before-delete).
-#
-#     def _sub_blocks(stmt):
-#         """Yield each immediate child block (a list of statements) owned by `stmt`."""
-#         for attr in ("body", "else_body", "finally_body", "none_body",
-#                      "default_body", "if_body"):
-#             sub = getattr(stmt, attr, None)
-#             if isinstance(sub, list):
-#                 yield sub
-#         ic = getattr(stmt, "if_clause", None)
-#         if ic is not None and isinstance(getattr(ic, "body", None), list):
-#             yield ic.body
-#         for coll in ("elif_clauses", "when_clauses", "catch_clauses"):
-#             for clause in getattr(stmt, coll, None) or []:
-#                 if isinstance(getattr(clause, "body", None), list):
-#                     yield clause.body
-#
-#     def _walk_block(stmts, findings: list, fallback_src: str) -> None:
-#         """Recurse reachable statements; report the first statement that follows a
-#         direct terminator in this block, then stop (the rest of the block is dead)."""
-#         for i, s in enumerate(stmts):
-#             for sub in _sub_blocks(s):
-#                 _walk_block(sub, findings, fallback_src)
-#             if type(s).__name__ in _TERMINATORS:
-#                 if i + 1 < len(stmts):
-#                     dead = stmts[i + 1]
-#                     f = getattr(dead, "source_file", "") or fallback_src
-#                     findings.append((f, getattr(dead, "line",
-#                                                 getattr(s, "line", 0))))
-#                 return  # everything after a terminator is unreachable
-#
-#     def _bodies(cls):
-#         """Every executable body on a class: INIT(s) + methods."""
-#         init = getattr(cls, "init", None)
-#         if init is not None:
-#             yield getattr(init, "body", None) or []
-#         for ei in getattr(cls, "extra_inits", None) or []:
-#             yield getattr(ei, "body", None) or []
-#         for m in getattr(cls, "methods", None) or []:
-#             yield getattr(m, "body", None) or []

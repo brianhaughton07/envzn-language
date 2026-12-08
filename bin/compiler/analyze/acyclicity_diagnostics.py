@@ -1,6 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/analyze/acyclicity_diagnostics.py — ARC acyclicity / no-leak theorem
-# (V1 ARC, 2026-05-29)
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -10,7 +9,7 @@
 #   Refcounting's only leak source is a cycle of strong references: two (or
 #   more) objects that keep each other alive never reach a last-strong-drop,
 #   so their `_ev_shared` refcounts never hit zero. This pass makes "no leaks"
-#   a COMPILE-TIME theorem (ENVZN_CONSTITUTION.md §9.1 / §9.5) by rejecting
+#   a COMPILE-TIME theorem (ENVZN_CONSTITUTION.md I.I.i.b.i) by rejecting
 #   such a cycle outright:
 #
 #       E3033  memory:strong-ref-cycle
@@ -28,10 +27,10 @@
 #                          to `_ev_shared<X>`, so the collection holds a
 #                          refcounted, cycle-capable edge, NOT unique ownership.
 #   "SHARED-lowered" is the UNIFIED predicate `shared_lowered` — exactly the
-#   emitter's `TypeUniverse.is_shared_eligible`: shared-eligible (Phase 2's
+#   emitter's `TypeUniverse.is_shared_eligible`: shared-eligible (the
 #   `shared_eligible_types`, the SMR-referenced subset) OR carrying the per-class
 #   `is_shared` marker (any `SHARED CLASS`, SMR-referenced or not). Keying the
-#   seed on this — not the SMR-only subset — is the Bug #275 fix (below).
+#   seed on this, not the SMR-only subset, closes the leak seam described below.
 #   Plain `REFERENCE` / borrow fields keep nothing alive and are NOT edges.
 #
 #   A cycle in the combined (owning ∪ strong) graph is a leak ONLY when it
@@ -41,15 +40,15 @@
 #   runtime cycle. So the check starts only from strong edges: for each strong
 #   edge A → B, if B can reach A again through any keep-alive edge, that strong
 #   edge closes a cycle → E3033. Owning recursion over non-eligible types,
-#   never being a strong-edge source, is exempt by construction (the spike's
-#   `owns_star` self-loop test). NOTE the SHARED carve-out: a collection of a
-#   `SHARED CLASS` monitor (`Array[Channel]`, `OwnedList[NodeH]`) is a strong
-#   edge (b) — whether or not the monitor is SMR-referenced — so a cycle through
-#   it IS caught: the runtime stores `_ev_shared` there, and a `_ev_shared` cycle
-#   is precisely what leaks. (Soundness-first, per the P0 phasing: this seeds a
-#   strong edge for every SHARED-lowered owner, so a self-referential SHARED tree
-#   that is acyclic at the INSTANCE level is conservatively rejected too — the
-#   E5 false-positive that only the P2 instance-level strong-DAG resolves.)
+#   never being a strong-edge source, is exempt by construction. NOTE the
+#   SHARED carve-out: a collection of a `SHARED CLASS` monitor (`Array[Channel]`,
+#   `OwnedList[NodeH]`) is a strong edge (b) — whether or not the monitor is
+#   SMR-referenced — so a cycle through it IS caught: the runtime stores
+#   `_ev_shared` there, and a `_ev_shared` cycle is precisely what leaks.
+#   (Soundness first: this seeds a strong edge for every SHARED-lowered owner,
+#   so a self-referential SHARED tree that is acyclic at the INSTANCE level is
+#   conservatively rejected too — a false positive only an instance-level
+#   strong-DAG check, not built yet, would resolve.)
 # ─────────────────────────────────────────────────────────────────────────────
 """ARC acyclicity pass — strong-reference-cycle detection (E3033)."""
 
@@ -70,13 +69,13 @@ def _base_name(name: str) -> str:
     When:    matching field types and class names against the class universe.
     Expects: name: a type name as written, possibly "".
     Returns: the bare name; "" for ""; a template instance's generated name unchanged,
-             since an instance keeps its whole name (M1, §6.3.1 — declaration_key).
+             since an instance keeps its whole name (declaration_key).
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
     """
     if template_names.is_instance_name(name):
-        return name  # M1 (§6.3.1): an instance keeps its whole name — declaration_key
+        return name  # an instance keeps its whole name — declaration_key
     if not name:
         return ""
     if "::" in name:
@@ -153,9 +152,9 @@ def _reaches(start: str, target: str, edges: dict) -> bool:
 
 def diagnose_acyclicity(program: "Program", dep_programs: Optional[dict] = None) -> None:
     """Does:    rejects a strong-reference cycle, the one leak refcounting can never reclaim
-             (ENVZN_CONSTITUTION.md §9.1, §9.5).
+             (ENVZN_CONSTITUTION.md I.I.i.b.i).
     When:    the analyzer pipeline's acyclicity pass (pipeline_definition._acyclicity).
-    Expects: program: the analyzed Program, carrying Phase 2's shared_eligible_types.
+    Expects: program: the analyzed Program, carrying its shared_eligible_types.
              dep_programs: the dependencies' Programs by name, or None.
     Returns: nothing.
     Mutates: nothing.
@@ -172,18 +171,16 @@ def diagnose_acyclicity(program: "Program", dep_programs: Optional[dict] = None)
         for dep in dep_programs.values():
             universe |= {c.name for c in getattr(dep, "classes", None) or ()}
 
-    # Unified strong-edge predicate (Bug #275 — the "walk, don't infer" P0 seam
-    # closure). The emitter lowers ANY `SHARED CLASS` owned/collected as a value
-    # to a refcounted `_ev_shared<T>` (type_lowering `_owning_handle` →
-    # TypeUniverse.is_shared_eligible, which is `shared_eligible ∪ {is_shared}`),
-    # NOT only the SMR-referenced subset that Phase 2's `shared_eligible_types`
-    # holds. Seeding strong edges from the SMR-only set left a leak seam: a
-    # `SHARED CLASS` with no `SHARED MUTABLE REFERENCE` anywhere still emits an
-    # `_ev_shared` cycle yet was never rejected (NodeG <-> NodeH). Seed from the
-    # SAME predicate the emitter refcounts on — eligibility OR the per-class
-    # `is_shared` marker — so the leak cycle is caught at compile time. (A dep's
-    # imported `SHARED CLASS` carries `is_shared` too, matching is_shared_eligible's
-    # dep fallback.)
+    # Unified strong-edge predicate: walk, don't infer. The emitter lowers ANY `SHARED
+    # CLASS` owned/collected as a value to a refcounted `_ev_shared<T>` (type_lowering
+    # `_owning_handle` → TypeUniverse.is_shared_eligible, which is `shared_eligible ∪
+    # {is_shared}`), NOT only the SMR-referenced subset that `shared_eligible_types`
+    # holds. Seeding strong edges from the SMR-only set left a leak seam: a `SHARED
+    # CLASS` with no `SHARED MUTABLE REFERENCE` anywhere still emits an `_ev_shared`
+    # cycle yet was never rejected (NodeG <-> NodeH). Seed from the SAME predicate the
+    # emitter refcounts on — eligibility OR the per-class `is_shared` marker — so the
+    # leak cycle is caught at compile time. (A dep's imported `SHARED CLASS` carries
+    # `is_shared` too, matching is_shared_eligible's dep fallback.)
     shared_lowered: set = set(shared_eligible)
     shared_lowered |= {c.name for c in program.classes if getattr(c, "is_shared", False)}
     if dep_programs:
@@ -227,7 +224,7 @@ def diagnose_acyclicity(program: "Program", dep_programs: Optional[dict] = None)
                 # now uses the unified predicate (`shared_lowered`), so a no-SMR
                 # `SHARED CLASS` element (NodeH in an `OwnedList[NodeH]`) — which
                 # the emitter still refcounts — is a strong edge too, not silently
-                # skipped (Bug #275). A non-shared owned element (plain class /
+                # skipped. A non-shared owned element (plain class /
                 # owning recursion such as `Node[] kids`) lowers to `_ev_unique`
                 # and stays keepalive-only — unique ownership cannot cycle, so it
                 # is exempt by construction.

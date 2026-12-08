@@ -74,7 +74,6 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 - **`IrStaticValue`** — a compile-time-constant value built once and read by reference — `IDENTITY(…)` (A13)
 - **`IrIdentityThroughLens`** — `IDENTITY(x)` of an object held through a class lens — the lens's static record, re-named from the object's tag at run time (Q20)
 - **`IrNdAlloc`** — an implicit dense N-D construction `float64[m,n]` / `float64[3,4]` — `ENVZN::EvNdArray<elem, RANK>(dims…)`, a selector resolving to `_NdArray` (blittable) or `_NdObjectArray` (object)
-- **`IrNdWiden`** — a fixed→spine N-D widening — a compile-time fixed-shape array (`EvNdArrayFixed`) materialized as a runtime spine `EvNdArray<elem, RANK>` when it flows into a `float64[,]` binding; total, one-directional
 - **`IrInit`** — an `INIT` constructor — its initializer list and body
 - **`IrSuperInit`** — a `SUPER(...)` base-constructor call, emitted in the initializer list *(sub-node)*
 - **`IrLambda`** — a lambda — expression form, block form, or no-parameter task body
@@ -96,7 +95,6 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 - **`IrIf`** — a conditional with its then / else-if / else clauses
 - **`IrClause`** — a single condition-and-body clause within an `IF` or `WHEN` chain *(sub-node)*
 - **`IrLoop`** — a loop — counted `FOR`, range `FOR IN`, `WHILE`, or `LOOP`
-- **`IrNdForEach`** — a dense N-D coordinate walk `FOR (i, j) IN grid` — nested loops, contiguous axis innermost. No producer since 2026-11-05: build_ir writes the walk as nested `IrLoop`s over the array's own extents
 - **`IrBreak`** — a `BREAK` out of the enclosing loop
 - **`IrContinue`** — a `CONTINUE` to the next iteration
 - **`IrMatch`** — a `MATCH` over a class, `STATUS`, or enum with exhaustive arms
@@ -494,6 +492,7 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 | number | `drift.isClose(Number(static_cast<double>(0.3)), 1.5e-08, 1e-12)` | I.F.ii.c |
 | number | `sum.equals(Number(static_cast<int64_t>(7)))` | I.D.i(g), I.F.ii.c |
 | number | `n.kind()` | I.D.i(g) |
+| ndarray | `ENVZN::EvNdArray<elem, RANK, _GROWABLE>(<fixed>) — kernel converting ctor, element-wise (clone for object cells); NOT a memcpy` | I.J.i |
 
 **`IrCreate`** — a heap-class `CREATE` — allocation reached through an owning handle
 
@@ -520,12 +519,6 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 | Variant / concept | C++ lowering | Const. |
 |---|---|---|
 | ndarray | `ENVZN::EvNdArray<double, 2, ENVZN::EvArrayMode::_GROWABLE>(m, n)` | I.J |
-
-**`IrNdWiden`** — a fixed→spine N-D widening — a compile-time fixed-shape array (`EvNdArrayFixed`) materialized as a runtime spine `EvNdArray<elem, RANK>` when it flows into a `float64[,]` binding; total, one-directional
-
-| Variant / concept | C++ lowering | Const. |
-|---|---|---|
-| ndarray | `ENVZN::EvNdArray<elem, RANK, _GROWABLE>(<fixed>) — kernel converting ctor, element-wise (clone for object cells); NOT a memcpy` | I.J.i |
 
 **`IrInit`** — an `INIT` constructor — its initializer list and body
 
@@ -688,11 +681,6 @@ Envzn compiles through its own intermediate representation, the **EvIR**. The fr
 | forin virtual iterator | `while ((i + 3) <= n) {` | — |
 | loop iter | `while ((i + 3) <= n) {` | — |
 | until loop | `while ((i + 3) <= n) {` | — |
-
-**`IrNdForEach`** — a dense N-D coordinate walk `FOR (i, j) IN grid` — nested loops, contiguous axis innermost. No producer since 2026-11-05: build_ir writes the walk as nested `IrLoop`s over the array's own extents
-
-| Variant / concept | C++ lowering | Const. |
-|---|---|---|
 | ndarray | `nested for-loops, axis 0 innermost (column-major)` | I.J |
 
 **`IrBreak`** — a `BREAK` out of the enclosing loop
@@ -1278,4 +1266,4 @@ The kernel is authored as Envzn source — roughly one hundred ten `.ev` files �
 
 ---
 
-*End of specification. Section A specifies 108 EvIR nodes in 14 groups; Section B records 519 TSV-traced lowering rows; Section C is curated narrative. Regenerate Sections A and B with the spec-spec generator.*
+*End of specification. Section A specifies 106 EvIR nodes in 14 groups; Section B records 519 TSV-traced lowering rows; Section C is curated narrative. Regenerate Sections A and B with the spec-spec generator.*

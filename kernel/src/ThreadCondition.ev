@@ -1,6 +1,5 @@
 /*
- ThreadCondition.ev — INTERNAL kernel class wrapping a single OS
- condition variable.
+ ThreadCondition.ev — the ThreadCondition class, lets a thread sleep until another signals it.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -18,91 +17,23 @@ FOREIGN BIND ev_cond_notify_one(UNSAFE.CONDVAR c)
 FOREIGN BIND ev_cond_notify_all(UNSAFE.CONDVAR c)
 
 
-/// INTERNAL kernel class wrapping a single OS condition variable.
+/// A condition variable for kernel code: a thread holding the partner Lock sleeps in wait()
+/// until another thread signals that the state it waits on may have changed. Channel and
+/// Future use it instead of polling.
 ///
-/// ──────────────────────────────────────────────────────────────────
-/// KERNEL-ONLY
-/// ──────────────────────────────────────────────────────────────────
-///
-/// ThreadCondition is INTERNAL to the ENVZN module — kernel
-/// implementation detail, never user-facing. Used by Channel (and
-/// future kernel concurrency primitives) to let a thread sleep
-/// until another thread signals that some predicate has changed,
-/// instead of busy-polling.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// UNSAFE.CONDVAR over pthread
-/// ──────────────────────────────────────────────────────────────────
-///
-/// The single backing field is `UNSAFE.CONDVAR native` — the Envzn
-/// primitive that lowers to `_UnsafeHandle<pthread_cond_t>`. wait /
-/// waitFor / notifyOne / notifyAll dispatch through ev_cond_*
-/// FOREIGN BIND shims to pthread_cond_*.
-///
-/// No `_cxxcondvar` magic — the UNSAFE adjective family replaces the
-/// compiler-known type. The pthread layer is
-/// the single home for the actual condition semantics.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// PARTNER-LOCK PATTERN
-/// ──────────────────────────────────────────────────────────────────
-///
-/// A ThreadCondition is always paired with a Mutex (its "partner
-/// lock"). The pairing is structural: the predicate the waiter
-/// sleeps on is some piece of state that the partner lock
-/// protects. Without the lock, the predicate could change between
-/// the test and the sleep, and the waiter would miss the signal
-/// forever (the classic "lost wakeup" race).
-///
-/// The standard pattern, used inside Channel:
-///
-///     SYNCHRONIZED .queueLock {
-///         WHILE (.queue->size() == 0) AND (NOT .closed->load()) DO {
-///             .notEmpty->wait()      // releases queueLock during sleep,
-///                                    // re-acquires before returning
-///         }
-///         ... read message from queue ...
-///     }
-///
-/// Key invariants the kernel relies on:
-///
-///   - The waiter holds the partner lock when it calls wait() /
-///     waitFor(). pthread_cond_wait atomically releases the lock
-///     and sleeps; on return the lock is re-acquired.
-///   - The signaller typically holds the partner lock while
-///     mutating the predicate state, then signals, then releases
-///     the lock. The signal can be sent either inside or outside
-///     the lock; inside is safer for teardown ordering.
-///   - The waiter ALWAYS re-tests the predicate inside a loop
-///     (`WHILE` not `IF`), because spurious wakeups are permitted
-///     by pthread and because a signal may arrive concurrently
-///     with a state change that no longer satisfies the predicate.
+/// The partner Lock guards the waited-on state, so a signal cannot slip between the test and
+/// the sleep. Wait only while holding that lock, and re-test the state in a WHILE loop, never
+/// an IF: wakeups can be spurious. A signal with no waiter is lost, not queued.
 INTERNAL CLASS ThreadCondition {
 
-    // The underlying OS condition variable handle. UNSAFE.CONDVAR
-    // lowers to `_UnsafeHandle<pthread_cond_t>` — a `void*` wrapper
-    // that null-checks on Envzn-side dereference. Heap-allocated by
-    // ev_cond_create() in INIT, freed by ev_cond_destroy() in CLEANUP.
+    // The system condition variable, created in INIT and destroyed at CLEANUP.
     PRIVATE UNSAFE.CONDVAR native
 
-    // Non-owning REFERENCE to the partner Mutex. wait() and
-    // waitFor() pass this Mutex's `.native` UNSAFE.MUTEX field to
-    // pthread_cond_wait via the FOREIGN BIND shim, which releases
-    // the mutex during sleep and re-acquires it before returning.
-    // Set in INIT; never reassigned. Structural condition 2
-    // (mutation-locked at INIT) keeps the partner alive for the
-    // lifetime of this ThreadCondition.
-    // Partner lock — non-owning REFERENCE. ThreadCondition is itself
-    // an INTERNAL substrate primitive; callers (Future, Channel)
-    // construct it with a kernel `Lock` (bare synchronisation, no
-    // protected data). Only the lock's `.native` UNSAFE.MUTEX handle
-    // is touched by the wait path.
+    // The partner lock, owned by the caller; wait releases and retakes it.
     PRIVATE REFERENCE Lock partnerLock
 
 
-    // Class-instance params pass by const reference (LOCKED 2026-05-12 —
-    // constitution §Memory Model → Parameter Passing). The partner
-    // Lock stays owned by the caller; `=@` binds the REFERENCE field.
+    /// Creates a condition paired with partnerLock, which must outlive it.
     INIT(REFERENCE Lock partnerLock) {
         .partnerLock =@ partnerLock
         .native = FOREIGN::ev_cond_create()
@@ -114,59 +45,26 @@ INTERNAL CLASS ThreadCondition {
     }
 
 
-    /// Atomically release the partner lock and sleep until another
-    /// thread calls notifyOne() or notifyAll() on this condition.
-    /// Re-acquires the partner lock before returning.
-    ///
-    /// MUST be called while holding the partner lock — typically
-    /// from inside a SYNCHRONIZED .partnerLock { ... } block. The
-    /// emitter generates a `_ev_lock_guard` that takes ownership
-    /// of the lock; pthread_cond_wait releases + re-acquires
-    /// transparently.
-    ///
-    /// Spurious wakeups are allowed by pthread — callers MUST
-    /// re-test their predicate in a WHILE loop, not an IF.
+    /// Releases the partner lock and sleeps until signaled, retaking the lock before it returns; call it holding the lock.
     MODIFY METHOD wait() {
-        // .partnerLock is a non-optional REFERENCE Mutex; always
-        // valid by reference-checker guarantee.
         FOREIGN::ev_cond_wait(.native, .partnerLock.native)
     }
 
 
-    /// Timed variant of wait(). Sleeps for at most `millis`
-    /// milliseconds. Returns TRUE if the wait was signalled (the
-    /// caller should re-test its predicate); FALSE if the wait
-    /// timed out without a signal. Same partner-lock requirement
-    /// as wait() — must be called while holding the partner lock.
-    ///
-    /// Spurious wakeups are still possible, so callers should
-    /// structure timeouts as a deadline check inside the WHILE
-    /// loop, not as a single waitFor() call whose return value
-    /// is treated as authoritative.
+    /// As wait, for at most millis milliseconds: TRUE when signaled, FALSE on timeout; keep a deadline in the loop, as wakeups can be spurious.
     MODIFY METHOD waitFor(int32 millis) RETURNS boolean {
         boolean signaled = FOREIGN::ev_cond_wait_for(.native, .partnerLock.native, millis)
         RETURN (signaled)
     }
 
 
-    /// Wake exactly one thread blocked in wait() / waitFor() on
-    /// this condition. If multiple threads are waiting, pthread
-    /// chooses which one to wake. If no threads are waiting, the
-    /// signal is dropped — condition variables don't queue
-    /// signals.
-    ///
-    /// Use when only one waiter could possibly make progress on
-    /// the new state (e.g. one message arrived, exactly one
-    /// receiver should consume it).
+    /// Wakes one waiting thread, if any; use it when only one waiter can act on the change.
     MODIFY METHOD notifyOne() {
         FOREIGN::ev_cond_notify_one(.native)
     }
 
 
-    /// Wake every thread blocked in wait() / waitFor() on this
-    /// condition. Use when a state change could potentially unblock
-    /// multiple waiters (e.g. channel close — every receiver
-    /// should observe the closed state and exit its loop).
+    /// Wakes every waiting thread; use it when the change may matter to all, as on close.
     MODIFY METHOD notifyAll() {
         FOREIGN::ev_cond_notify_all(.native)
     }

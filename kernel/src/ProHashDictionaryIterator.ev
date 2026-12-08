@@ -1,6 +1,6 @@
 /*
- ProHashDictionaryIterator.ev — the ReferenceIterator OF BinaryWord returned by
- ProHashDictionary.iterator().
+ ProHashDictionaryIterator.ev — the ProHashDictionaryIterator[V, H] class, the key
+ iterator of ProHashDictionary.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,22 +10,12 @@
 MODULE ENVZN
 
 
-/// Walks the ENTRY ARENA, yielding one `BinaryWord` per live entry.
+/// The key iterator of ProHashDictionary: walks the entry arena in order,
+/// yielding a BinaryWord for each live entry, in no particular key order.
 ///
-/// WHY THE ARENA AND NOT THE BUCKETS. ProHash stores entries in flat parallel
-/// arrays and threads them into buckets — a chain when shallow, a red-black
-/// tree once a bucket passes the treeify threshold. Walking the buckets would
-/// mean two traversal shapes and a recursion for the tree tier; walking the
-/// arena is one linear pass that is correct for both, and it touches each array
-/// in order rather than chasing indices. Iteration order is arena order, which
-/// is neither insertion nor hash order — a dictionary promises no order, and
-/// this one says so rather than implying one it would have to keep.
-///
-/// Freed entries are recycled through `freeHead`, so a dead slot may sit
-/// anywhere in the arena; `entLive` is the only thing that decides.
-///
-/// Like its StringKeyed sibling, the window is one VALUE field re-assigned per
-/// step — no allocation per key.
+/// One linear pass over the arena serves chain and tree buckets alike. It
+/// borrows the dictionary's arrays, so the dictionary cannot change while it
+/// is held.
 TEMPLATE: GIVEN TYPES V, H;
             V IS Cloneable, PRIMITIVE (EXCEPT boolean);
             H IS Hasher[BinaryWord]:
@@ -33,14 +23,20 @@ FINAL CLASS ProHashDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF Bina
 
     PRIVATE CONSTANT int8 ENTRY_LIVE = 1
 
+    // The dictionary's pool and entry arrays, borrowed for the iterator's life.
     PRIVATE REFERENCE binary[] keyPool
     PRIVATE REFERENCE int64[] entOff
     PRIVATE REFERENCE int64[] entLen
     PRIVATE REFERENCE int8[] entLive
     PRIVATE int64 arena
     PRIVATE int64 pos
+    // The current key's window, repointed at each step, so no key allocates.
     PRIVATE BinaryWord cur
+    // The lookahead window: the key at pos, which peek() returns.
+    PRIVATE BinaryWord ahead
 
+    /// Creates an iterator over the first arenaSize entries, borrowing the
+    /// dictionary's pool and entry arrays.
     INIT(REFERENCE binary[] pool, REFERENCE int64[] offs, REFERENCE int64[] lens,
          REFERENCE int8[] live, int64 arenaSize) {
         .keyPool =@ pool
@@ -50,9 +46,12 @@ FINAL CLASS ProHashDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF Bina
         .arena = arenaSize
         .pos = 0
         .cur := CREATE BinaryWord(pool, 0, 0)
+        .ahead := CREATE BinaryWord(pool, 0, 0)
         advanceToLive()
     }
 
+    /// Moves pos to the next live entry, or to the end, and points the
+    /// lookahead window at its key.
     PRIVATE MODIFY METHOD advanceToLive() {
         boolean settled = FALSE
         WHILE NOT settled DO {
@@ -68,16 +67,28 @@ FINAL CLASS ProHashDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF Bina
                 }
             }
         }
+        // peek() is read-only, so the lookahead is kept pointed here.
+        IF .pos < .arena THEN {
+            .ahead := CREATE BinaryWord(.keyPool, .entOff[.pos], .entLen[.pos])
+        }
     }
 
+    /// Points the window at the key of entry pos.
     PRIVATE MODIFY METHOD openWindow() {
         .cur := CREATE BinaryWord(.keyPool, .entOff[.pos], .entLen[.pos])
     }
 
+    /// Whether a key remains ahead of the cursor.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.pos < .arena)
     }
 
+    /// Returns the next key and advances past it.
+    ///
+    /// Returns: a reference to the window, which the next step reuses.
+    /// Fails:   STATUS FAILURE at the end.
     MODIFY METHOD next() RETURNS (REFERENCE BinaryWord value | STATUS s) {
         IF .pos >= .arena THEN {
             s = FAILURE("end of iteration")
@@ -90,19 +101,34 @@ FINAL CLASS ProHashDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF Bina
         RETURN (value)
     }
 
+    /// The next key, without advancing.
+    ///
+    /// Returns: a reference to the lookahead window, which the next step reuses.
+    /// Fails:   STATUS FAILURE at the end.
     METHOD peek() RETURNS (REFERENCE BinaryWord value | STATUS s) {
         IF .pos >= .arena THEN {
             s = FAILURE("end of iteration")
             RETURN (s)
         }
-        value =@ .cur
+        value =@ .ahead
         RETURN (value)
     }
 
+    /// Moves the cursor forward n keys and returns the key there, without
+    /// stepping past it.
+    ///
+    /// Returns: a reference to the key at the new position.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the new position is past the end; the cursor
+    ///          is then unchanged.
     MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        int64 start = .pos
         uint64 stepsTaken = 0
         WHILE stepsTaken < n DO {
             IF .pos >= .arena THEN {
+                // start is a live position or the end, so this re-points the lookahead only.
+                .pos = start
+                advanceToLive()
                 s = FAILURE("skip past end")
                 RETURN (s)
             }
@@ -111,6 +137,8 @@ FINAL CLASS ProHashDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF Bina
             stepsTaken = stepsTaken + 1
         }
         IF .pos >= .arena THEN {
+            .pos = start
+            advanceToLive()
             s = FAILURE("skip landed past end")
             RETURN (s)
         }

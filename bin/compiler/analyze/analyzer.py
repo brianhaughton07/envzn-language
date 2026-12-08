@@ -17,10 +17,9 @@
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   `analyze_module` (analyze/module_checks.py) is the target-aware analyzer entry; it and
 #   the module-mode pipeline reach in for `_analyze_stmts` (the per-method
-#   walker). The old symbol-free `analyze(program)` `--single` entry was retired
-#   once single-file mode moved onto the full pipeline. State
+#   walker). Single-file mode (`--single`) runs the full pipeline too. State
 #   thread: `declared` (name -> TypeRef), `declared_names` (set of names
-#   in scope), `moved` (names already consumed via MOVE), `locked` (source
+#   in scope), `moved` (vestigial, always empty), `locked` (source
 #   name -> list[IteratorOrigin]).
 #
 #   `_analyze_stmts` is a dispatch over NodeType — every statement node
@@ -29,11 +28,11 @@
 #   in place; nested blocks recurse via `_sub`, which deep-copies the
 #   ambient state so nested mutation doesn't leak.
 #
-#   MOVE / MODIFY / move-eligible-class / STRUCT name tables are
-#   computed once per analyze run via the `_collect_*` helpers and
-#   stashed in module-level globals; the per-statement code consults
-#   them. The corresponding `set_*` setters let module-mode pre-seed
-#   the registries from the merged kernel + module + dep programs.
+#   The MODIFY method-name table is computed once per analyze run by
+#   `_collect_modify_method_names` and stashed in a module-level global;
+#   the per-statement code consults it. `set_modify_method_names` and
+#   `set_active_program` let module-mode pre-seed that state from the
+#   merged kernel + module + dep programs.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
 #   `_on_<NodeType>` — per-NodeType handler closures inside `_analyze_stmts`.
@@ -49,10 +48,13 @@
 #     _find_borrow_accesses(expr)            — {source: kind} for `->iterator()` / `->view()`
 #     _find_iterator_accesses(expr)          — back-compat: the source names only
 #     _check_locked(expr, locked, loc, line) — flag mutation of locked source
+#     _check_locked_deep / _lock_key        — nested receivers, the lock-map key
+#     _fresh / _vouch_fresh / _vouch_not_locked — name freshness + positive verdicts
 #
 #   ─ Registry builders / setters
 #     _collect_modify_method_names(program, …)
 #     set_modify_method_names(names)
+#     set_active_program(program)
 #     (the MOVE / class-name / STRUCT registries were removed with the linear
 #      MOVE mechanism — move tracking lives in analyze/move_analysis.py)
 #
@@ -67,7 +69,7 @@
 #   ─ Public entries
 #     _analyze_stmts(...)                    — per-method move/lock walker
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.analyzer — move/lock/iterator-invalidation analysis.
+"""compiler.analyze.analyzer — move/lock/iterator-invalidation analysis.
 Entry: `_analyze_stmts` (the per-method walker), driven by module_checks'
 `analyze_module` for every build (module and single-file alike).
 """
@@ -83,7 +85,7 @@ from compiler.common.ast_nodes import *  # AST classes — pure data, no undersc
 from compiler.analyze.control_flow_scope import statement_blocks
 
 
-# Bug #26: per-source origin record for the mutation-lock map. Multiple
+# Per-source origin record for the mutation-lock map. Multiple
 # iterators on the same source produce a list of origins. Reassignment of
 # an explicit iterator var releases (refcount-style) all entries whose
 # iter_var matches; the source key is removed when its list empties.
@@ -91,14 +93,23 @@ from compiler.analyze.control_flow_scope import statement_blocks
 # can't be reassigned (their lock lifetime is the surrounding block).
 @dataclass
 class IteratorOrigin:
-    """One entry in the per-source mutation-lock map (Bug #26)."""
+    """One entry in the per-source mutation-lock map."""
 
     label: str  # display string used in the diagnostic
     iter_var: str | None = None  # iterator's var name; None for synthetic origins
 
 
 def _expr_varrefs(e) -> list:
-    """Collect all VarRef nodes in an expression (depth-first)."""
+    """Does:    collects every VarRef node in an expression, depth-first, through operators,
+             field reads, indexes, calls, CREATEs, array literals, STATUS literals and IS
+             STATUS tests.
+    When:    no caller in the compiler or its tests.
+    Expects: e: an expression node.
+    Returns: the VarRefs in order; empty for any other node kind.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     match e:
         case VarRef():
             return [e]
@@ -124,9 +135,8 @@ def _expr_varrefs(e) -> list:
             return []
 
 
-# Bug #26 / Phase E: the mutation-lock check rejects mutating method calls
-# on a locked (iterated) collection. The set of "mutating method names" was
-# previously a hardcoded frozenset baked into the compiler; it now derives
+# The mutation-lock check rejects mutating method calls on a locked
+# (iterated) collection. The set of "mutating method names" derives
 # from the kernel `.ev` declarations themselves — every method declared
 # `MODIFY METHOD` contributes its name. Built per-analyze() call from
 # `program.classes` (and any dep_programs the caller threads in via
@@ -137,7 +147,7 @@ def _expr_varrefs(e) -> list:
 # class.
 
 
-# Phase E single-file-mode safety net. `analyze()` (single-file mode)
+# Single-file-mode safety net. `analyze()` (single-file mode)
 # has no `dep_programs` visibility, so kernel collection MODIFY methods
 # (`append`, `popLast`, `clear`, etc. from Array.ev / LinkedList.ev /
 # Set.ev / Dictionary.ev / etc.) aren't reachable when the user's .ev
@@ -185,20 +195,20 @@ _KERNEL_COLLECTION_MUTATION_BASELINE: frozenset = frozenset(
 
 
 def _collect_modify_method_names(program, dep_programs=None) -> frozenset:
-    """Build the name-set of methods that, when called on an iterated
-    receiver, invalidate the iterator. Sources:
+    """Does:    builds the set of method names that, called on a locked receiver, invalidate its
+             iterator or view: every `MODIFY METHOD` in `program.classes`, every one in a
+             class of `dep_programs` (the kernel's collection methods, for module builds),
+             and the _KERNEL_COLLECTION_MUTATION_BASELINE safety net.
+    When:    module_checks.analyze_module, at entry, before set_modify_method_names.
+    Expects: program: the Program. dep_programs: dependency name -> Program, or None.
+    Returns: the names as a frozenset.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-      1. Every method declared `MODIFY METHOD` in `program.classes`.
-      2. Every `MODIFY METHOD` in any class from `dep_programs` (the
-         kernel's collection methods land here for module builds).
-      3. The `_KERNEL_COLLECTION_MUTATION_BASELINE` safety net — kept
-         to guarantee correct flagging in `--single` mode (where the
-         caller has no `dep_programs` visibility, so kernel `.ev`
-         declarations of collection MODIFY methods aren't reachable).
-
-    The check in `_check_locked` is gated on the receiver var being
-    iterated (`->iterator()` recorded in `locked`), so the coarse
-    name-only matching only fires on the collection-method case."""
+    The check in `_check_locked` is gated on the receiver being locked, so the coarse
+    name-only matching only fires on the collection-method case.
+    """
     names: set[str] = set(_KERNEL_COLLECTION_MUTATION_BASELINE)
     for c in program.classes:
         for m in c.methods:
@@ -220,14 +230,14 @@ def _collect_modify_method_names(program, dep_programs=None) -> frozenset:
 # many call sites.
 _modify_method_names: frozenset = frozenset()
 
-# Bug #143 follow-up: source file of the class whose method body `_analyze_stmts`
+# Source file of the class whose method body `_analyze_stmts`
 # is currently walking. Set at every `_analyze_stmts` entry from its
 # `source_file` arg (module_checks' `analyze_module` passes the enclosing
 # class's file) so the move / lock / shadow diagnostics below report a real
 # `file:line` instead of an empty file (`:line:0` / `:0:0`).
 _active_source_file: str = ""
 
-# gh #256 — the parameter names of the method `_analyze_stmts` is currently
+# The parameter names of the method `_analyze_stmts` is currently
 # walking. E3044 has to tell a view over a METHOD-LOCAL (whose storage dies at
 # method exit, so returning the view dangles) from a view over a PARAM (whose
 # storage is the caller's and outlives the call, so returning it is sound).
@@ -242,21 +252,37 @@ _active_source_file: str = ""
 _active_param_names: frozenset = frozenset()
 
 
-# The program under check (Phase 9 of 11, step 4), so the walk's rules can vouch
+# The program under check, so the walk's rules can vouch
 # for a node through it (`acceptance/proof.vouch`); installed with the MODIFY names.
 _active_program: Any = None
 
 
 def set_active_program(program) -> None:
-    """Install the program the statement walk is checking."""
+    """Does:    installs the program the statement walk is checking, so the walk's rules can
+             vouch for a node through it.
+    When:    module_checks.analyze_module, at entry.
+    Expects: program: the Program.
+    Returns: nothing.
+    Mutates: the module global `_active_program`.
+    Fails:   never.
+    Errors:  never.
+    """
     global _active_program
     _active_program = program
 
 
 def _fresh(name: str, field_names, declared_names, compiler_named: bool = False) -> bool:
-    """A declared name is FRESH when no field (E3011) and no binding in this or an
-    enclosing scope, the method's parameters included (E3012), holds it, and it does
-    not take the leading `_` reserved for the compiler's own names (E1020)."""
+    """Does:    tests whether a declared name is FRESH: no field (E3011) and no binding in this or
+             an enclosing scope, the method's parameters included (E3012), holds it, and it
+             does not take the leading `_` reserved for the compiler's own names (E1020).
+    When:    _analyze_stmts' VarDecl and MultiAssign handlers, for the positive branch.
+    Expects: name: the declared name. field_names: the class's field names. declared_names:
+             the names in scope. compiler_named: True for a name the compiler made.
+    Returns: True for a fresh name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         name not in field_names
         and name not in declared_names
@@ -265,6 +291,15 @@ def _fresh(name: str, field_names, declared_names, compiler_named: bool = False)
 
 
 def _vouch_fresh(node, obligation_name: str) -> None:
+    """Does:    vouches a freshness claim for a node in the active program's ledger.
+    When:    _analyze_stmts' VarDecl and MultiAssign handlers.
+    Expects: node: the declaring statement. obligation_name: the claim's name in
+             acceptance/obligations (NAME_FRESH, NAMES_FRESH).
+    Returns: nothing.
+    Mutates: the active program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open.
+    Errors:  AttributeError for an obligation name that does not exist: a compiler bug.
+    """
     from compiler.analyze.acceptance import obligations
     from compiler.analyze.acceptance.proof import vouch
 
@@ -272,31 +307,39 @@ def _vouch_fresh(node, obligation_name: str) -> None:
 
 
 def set_modify_method_names(names: frozenset) -> None:
-    """Install the program-derived MODIFY method-name set. Called by
-    `analyze()` and (from analyze/module_checks.py) `analyze_module()` at entry."""
+    """Does:    installs the program-derived MODIFY method-name set _check_locked consults.
+    When:    module_checks.analyze_module, at entry; tests save and restore the global
+             directly.
+    Expects: names: the set from _collect_modify_method_names.
+    Returns: nothing.
+    Mutates: the module global `_modify_method_names`.
+    Fails:   never.
+    Errors:  never.
+    """
     global _modify_method_names
     _modify_method_names = names
 
 
 def _find_borrow_accesses(expr) -> "dict[str, str]":
-    """Return {var name: borrow kind} for every non-owning borrow taken out of a
-    named variable in this expression. Two kinds arm the same mutation lock:
+    """Does:    finds every non-owning borrow taken out of a named variable in an expression:
+             `x->iterator()` (kind "iterator"; the trigger is a call, and a field form is
+             rejected at parse time) and `x->view(start, length)`
+             (kind "view": a View stores `REFERENCE T[] source` exactly as an iterator does,
+             so it takes exactly the same lock).
+    When:    _analyze_stmts' handlers, to arm locks; _find_iterator_accesses.
+    Expects: expr: an expression node.
+    Returns: {variable name: borrow kind}, searched through field reads, call receivers and
+             arguments, and binary operands; empty when there is none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-      "iterator"  — `x->iterator()`.  Bug #25: the trigger flipped from
-                    FieldAccess(field='iterator') to MethodCallExpr(args=[]);
-                    the field form is rejected at parse time.
-      "view"      — `x->view(start, length)`.  A View class stores
-                    `REFERENCE T[] source` into the receiver's storage exactly
-                    as an iterator does, so it has exactly the same hazard and
-                    takes exactly the same lock.
-
-    The kind is carried out rather than discarded because the diagnostic has to
-    name what armed the lock — telling a developer their buffer is "locked for
-    iteration" when they wrote `view()` sends them looking for a loop.
-
-    A later borrow on the same variable overwrites the kind in this mapping;
-    that only affects the LABEL, and `_arm_lock` still appends one origin per
-    borrow, so the refcount stays right."""
+    The kind is carried out because the diagnostic has to name what armed the lock: telling
+    a developer their buffer is "locked for iteration" when they wrote `view()` sends them
+    looking for a loop. A later borrow on the same variable overwrites the kind; that only
+    affects the LABEL, and `_arm_lock` still appends one origin per borrow, so the refcount
+    stays right.
+    """
     match expr:
         case MethodCallExpr(obj=VarRef(name=n), method="iterator", args=[]):
             return {n: "iterator"}
@@ -318,8 +361,15 @@ def _find_borrow_accesses(expr) -> "dict[str, str]":
 
 
 def _find_iterator_accesses(expr) -> set[str]:
-    """Back-compat shim: the source NAMES only, no kinds. Kept because the
-    analyzer unit tests call it directly."""
+    """Does:    gives the source NAMES of the borrows in an expression, without their kinds.
+    When:    _analyze_stmts' LoopIterStmt and MatchStmt handlers. (Its old docstring said the
+             analyzer unit tests call it; none does today.)
+    Expects: expr: an expression node.
+    Returns: the variable names as a set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return set(_find_borrow_accesses(expr).keys())
 
 
@@ -328,6 +378,14 @@ _active_program = None
 
 
 def _vouch_not_locked(call) -> None:
+    """Does:    vouches RECEIVER_NOT_LOCKED for a call whose receiver no lock holds.
+    When:    _check_locked, in its positive branch.
+    Expects: call: the MethodCallExpr.
+    Returns: nothing.
+    Mutates: the active program's verdict ledger, through vouch.
+    Fails:   does nothing with no ledger open or no ledger entry for the call.
+    Errors:  never.
+    """
     ledger = getattr(_active_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(call):
         return
@@ -338,8 +396,15 @@ def _vouch_not_locked(call) -> None:
 
 
 def _lock_key(expr) -> "str | None":
-    """The name a lock is armed under: a local's name, or `.field` for a field of
-    SELF (gh #530). Any other receiver no lock names."""
+    """Does:    names the key a lock is armed under: a local's name, or `.field` for a field of
+             SELF.
+    When:    _check_locked and _analyze_stmts' FOR handler.
+    Expects: expr: a receiver or iterable expression.
+    Returns: the key; None for any other receiver, which no lock names.
+    Mutates: nothing.
+    Fails:   returns None for an unnamed receiver.
+    Errors:  never.
+    """
     if isinstance(expr, VarRef):
         return expr.name
     if isinstance(expr, FieldAccess) and isinstance(expr.obj, SelfRef):
@@ -348,9 +413,18 @@ def _lock_key(expr) -> "str | None":
 
 
 def _check_locked_deep(expr, locked, loc: str, line: int = 0) -> None:
-    """`_check_locked` on every outermost call anywhere inside `expr` — a condition
-    or a RETURN value, where a call sits inside a comparison or an operator rather
-    than at the top (gh #530). A lambda body is its own scope and is not entered."""
+    """Does:    runs _check_locked on every outermost call anywhere inside `expr`: a condition or
+             a RETURN value, where a call sits inside a comparison or an operator rather than
+             at the top.
+    When:    _analyze_stmts' handlers, for every initializer, expression, condition, value and
+             index; _check_locked, for a call's receiver and arguments.
+    Expects: expr: an AST value, or a list or tuple of them. locked: the lock map. loc: the
+             location prefix for the fallback message. line: the statement's line.
+    Returns: nothing.
+    Mutates: the active program's verdict ledger, through _check_locked.
+    Fails:   does not enter a lambda body, which is its own scope.
+    Errors:  E5003 from _check_locked.
+    """
     from dataclasses import fields, is_dataclass
 
     if isinstance(expr, MethodCallExpr):
@@ -369,13 +443,22 @@ def _check_locked_deep(expr, locked, loc: str, line: int = 0) -> None:
 
 
 def _check_locked(expr, locked: "dict[str, list[IteratorOrigin]]", loc: str, line: int = 0) -> None:
-    """Raise if expr mutates a collection that is locked for iteration. The
-    locked map is per-source: source-name → non-empty list of IteratorOrigins.
-    Bug #26: diagnostic now names the iterator (or FOR/LOOP synthetic label)
-    that armed the lock, not just the source. Routes through CES as E5003
-    (collections:mutation-lock) when the catalog is wired in; falls back to
-    a bare ValueError for legacy direct callers (analyzer unit tests that
-    bypass CES init)."""
+    """Does:    rejects a call that mutates a collection locked by an iterator or a view, after
+             checking the calls nested in its receiver and arguments.
+    When:    _check_locked_deep, for each outermost call.
+    Expects: expr: an expression; only a MethodCallExpr is judged. locked: source key ->
+             non-empty list of IteratorOrigin. loc: the location prefix for the fallback
+             message. line: the statement's line.
+    Returns: nothing.
+    Mutates: the active program's verdict ledger: RECEIVER_NOT_LOCKED for a receiver no lock
+             holds.
+    Fails:   does nothing for a non-call, or a call that is not a MODIFY method of a locked
+             receiver.
+    Errors:  E5003 (collections:mutation-lock), fatal, so the build fails; its detail names the
+             first borrow that armed the lock and the mutation attempted. With no CES
+             engine (a unit test that bypasses CES init), or if the code were missing from the
+             catalog, a ValueError.
+    """
     if isinstance(expr, MethodCallExpr):
         # A call inside the receiver or an argument, under an operator too
         # (`.next64() RSHIFT 11`), is checked as one at the top would be.
@@ -384,9 +467,9 @@ def _check_locked(expr, locked: "dict[str, list[IteratorOrigin]]", loc: str, lin
             _check_locked_deep(a, locked, loc, line)
         key = _lock_key(expr.obj)
         if key not in locked:
-            # The positive branch (Phase 9 of 11, step 4): a receiver no lock
+            # The positive branch: a receiver no lock
             # holds, or one no lock can name — a lock is armed on a named local or
-            # on a field of SELF (gh #530).
+            # on a field of SELF.
             _vouch_not_locked(expr)
         if expr.method in _modify_method_names and key in locked:
             origins = locked[key]
@@ -394,7 +477,7 @@ def _check_locked(expr, locked: "dict[str, list[IteratorOrigin]]", loc: str, lin
             if ces._ces:
                 # E5003: route through CES so the user sees a clean
                 # `error [E5003]: ...` line and the multi-error gate
-                # (Bug #64) can decide whether to keep going.
+                # can decide whether to keep going.
                 #
                 # The catalog text speaks of iteration, which was the only way
                 # to arm this lock until views did too. The detail below names
@@ -428,18 +511,36 @@ def _analyze_stmts(
     locked: "dict[str, list[IteratorOrigin]] | None" = None,
     source_file: str = "",
 ) -> None:
-    """Per-NodeType walk over a statement block; threads move/lock/iterator state.
-
-    `source_file` is the enclosing class's file; it sets the module-level
-    `_active_source_file` so the move/lock/shadow diagnostics report a real
-    `file:line` (Bug #143 follow-up). Both callers pass it."""
-    # Bug #143 follow-up: record the class file for the diagnostics below.
+    """Does:    walks a statement block per node type, threading scope and lock state: shadowing
+             and redeclaration (E3011, E3012), mutation of a locked collection and rebinding a
+             locked source (E5003), and a view escaping its storage (E3044).
+    When:    module_checks.analyze_module, once per method body (every build, module and
+             single-file alike); itself, through `_sub`, for nested blocks;
+             tests/test_floor_rules_2026_11_19.py.
+    Expects: body: the statements. field_names: the class's field names. declared: name ->
+             TypeRef in scope. declared_names: the names in scope, parameters first. moved:
+             vestigial, always empty since the linear MOVE mechanism was removed. impl: passed
+             through unread. loc: the location prefix for fallback messages. locked: the lock
+             map, or None on the outermost entry of a method. source_file: the enclosing
+             class's file.
+    Returns: nothing.
+    Mutates: `declared`, `declared_names` and `locked` in place (nested blocks get copies);
+             the module globals `_active_source_file` (when `source_file` is given, so the
+             diagnostics report a real `file:line`) and
+             `_active_param_names` (on the outermost entry); the verdict ledger.
+    Fails:   a statement kind with no handler is descended into through its blocks with the
+             enclosing scope; a SuperInitStmt is skipped.
+    Errors:  E3011 and E3012 (reported; a replayed or pre-answered response may accept the
+             declaration, and X exits); E5003 and E3044, fatal, so the build fails. With no CES
+             engine, a ValueError for each.
+    """
+    # Record the class file for the diagnostics below.
     if source_file:
         global _active_source_file
         _active_source_file = source_file
-    # Bug #26: locked is now a dict of source-name → list[IteratorOrigin].
+    # `locked` is a dict of source-name → list[IteratorOrigin].
     # Multiple iterators on the same source append to the list; reassignment
-    # (Phase 5) pops by label match. Per-block scoping deep-copies the lists.
+    # pops by label match. Per-block scoping deep-copies the lists.
     if locked is None:
         # Outermost entry for this method — see `_active_param_names` above.
         global _active_param_names
@@ -447,7 +548,15 @@ def _analyze_stmts(
         locked = {}
 
     def _copy_locked(lk: "dict[str, list[IteratorOrigin]]") -> "dict[str, list[IteratorOrigin]]":
-        """Deep-copy the lock map so a nested scope can mutate without affecting the parent."""
+        """Does:    deep-copies the lock map so a nested scope can change it without affecting the
+                 parent.
+        When:    _sub and the loop handlers.
+        Expects: lk: the lock map.
+        Returns: a new map with copied origin lists.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return {k: list(v) for k, v in lk.items()}
 
     def _arm_lock(
@@ -456,29 +565,47 @@ def _analyze_stmts(
         label: str,
         iter_var: "str | None" = None,
     ) -> None:
-        """Record one iterator-origin entry for source_name in target."""
+        """Does:    records one borrow origin for `source_name` in a lock map.
+        When:    the VarDecl, ExprStmt, AssignStmt, FOR, LOOP and MATCH handlers.
+        Expects: target: the lock map. source_name: the locked variable's key. label: the
+                 diagnostic's description of the borrow. iter_var: the binding that holds the
+                 borrow, or None for a synthetic origin (FOR, LOOP, MATCH, an unbound call).
+        Returns: nothing.
+        Mutates: `target`.
+        Fails:   never.
+        Errors:  never.
+        """
         target.setdefault(source_name, []).append(IteratorOrigin(label=label, iter_var=iter_var))
 
     def _release_iterator_locks(target: "dict[str, list[IteratorOrigin]]", iter_var: str) -> None:
-        """Bug #26 Phase 5: release every lock entry attributed to iter_var.
-        Used when the iterator variable is reassigned to a new source — the
-        old source's lock drops if no other iterator is still holding it.
-        Synthetic origins (FOR/LOOP/MATCH/unbound) have iter_var=None and
-        are unaffected."""
+        """Does:    releases every lock entry attributed to `iter_var`, dropping a
+                 source's key when no other borrow still holds it.
+        When:    _on_AssignStmt, when the iterator variable is reassigned.
+        Expects: target: the lock map. iter_var: the reassigned variable.
+        Returns: nothing.
+        Mutates: `target`.
+        Fails:   never; synthetic origins (iter_var None) are unaffected.
+        Errors:  never.
+        """
         for src in list(target.keys()):
             target[src] = [o for o in target[src] if o.iter_var != iter_var]
             if not target[src]:
                 del target[src]
 
     def _view_source_of(name: str) -> "str | None":
-        """The variable a view-typed binding borrows from, or None if `name` is
-        not a live view binding.
+        """Does:    finds the variable a view-typed binding borrows from.
+        When:    _check_view_escape, for a view named after it was bound.
+        Expects: name: a variable name.
+        Returns: the source's key; None when `name` is not a live view binding.
+        Mutates: nothing.
+        Fails:   returns None in that case.
+        Errors:  never.
 
-        Read back out of the lock map rather than tracked in a second structure:
-        `_arm_lock` already records one origin per borrow, with `iter_var` naming
-        the binding and a label whose kind prefix separates a view from an
-        iterator. That map is already deep-copied into nested scopes by `_sub`,
-        so a parallel dict would only be a second thing to keep in step."""
+        Read back out of the lock map rather than tracked in a second structure: `_arm_lock`
+        already records one origin per borrow, with `iter_var` naming the binding and a label
+        whose kind prefix separates a view from an iterator. That map is already deep-copied into
+        nested scopes by `_sub`, so a parallel dict would only be a second thing to keep in step.
+        """
         for src, origins in locked.items():
             for o in origins:
                 if o.iter_var == name and o.label.startswith("view "):
@@ -486,19 +613,25 @@ def _analyze_stmts(
         return None
 
     def _check_view_escape(expr, situation: str, line: int, at) -> None:
-        """E3044 — I.J.i(d): a view "must not outlive the container, be stored
-        into a field, or be returned as an escaping value".
+        """Does:    rejects a view that escapes its storage, I.J.i(d): a view "must not outlive the
+                 container, be stored into a field, or be returned as an escaping value".
+        When:    _on_SelfAssignStmt (situation "stored_in_field") and _on_ReturnStmt
+                 ("returned").
+        Expects: expr: the stored or returned value. situation: the CES situation key. line: the
+                 statement's line. at: the node to span.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing when the value is not itself a view (`->copy()` on one is
+                 I.J.i(d)'s sanctioned escape back to owned storage), or when a returned view
+                 borrows a PARAM, whose storage is the caller's and outlives the call.
+        Errors:  E3044, fatal, so the build fails; with no CES engine, a ValueError.
 
-        Two shapes reach here, and both spellings of each are accepted: the
-        borrow taken inline (`RETURN (local->view(0, 5))`) and the borrow bound
-        first and named later (`StringView v := local->view(0, 5)` … `RETURN (v)`).
-
-        The RETURN clause fires only for a view over a method-LOCAL. A view over
-        a PARAM borrows the caller's storage, which outlives the call by
-        construction, so returning it cannot dangle — rejecting it would forbid a
-        provably-safe shape to satisfy the letter of a rule written about locals.
-        The FIELD clause has no such exemption: the field outlives the method on
-        every path, so the source's locality does not redeem it."""
+        Both spellings are accepted: the borrow taken inline (`RETURN (local->view(0, 5))`) and
+        the borrow bound first and named later (`StringView v := local->view(0, 5)` ... `RETURN
+        (v)`). The FIELD clause has no PARAM exemption: the field outlives the method on every
+        path. The value is matched at the TOP LEVEL only: a recursive search would reject the very
+        remedy the rule offers.
+        """
         # The escaping value must BE the view, so match the TOP-LEVEL shape.
         # `_find_borrow_accesses` searches the whole expression, which is right
         # for arming the lock and wrong here: `->copy()` is I.J.i(d)'s sanctioned
@@ -530,7 +663,15 @@ def _analyze_stmts(
         raise ValueError(f"{loc}: {detail}")
 
     def _sub(body, decl=None, decl_names=None, mv=None, lk=None):
-        """Recurse into a nested block, defaulting copies of the ambient state."""
+        """Does:    recurses into a nested block, with copies of the ambient state unless given.
+        When:    the handlers, for every nested body.
+        Expects: body: the statements. decl, decl_names, mv, lk: the declared map, names, moved
+                 set and lock map to use, or None for copies of the enclosing ones.
+        Returns: nothing.
+        Mutates: only the copies (or the maps passed in).
+        Fails:   never.
+        Errors:  whatever _analyze_stmts reports.
+        """
         _analyze_stmts(
             body,
             field_names,
@@ -549,7 +690,18 @@ def _analyze_stmts(
     # (in place of the original `locked |= ...` which would require `nonlocal`).
 
     def _on_VarDecl(vd):
-        """Handle a VarDecl — shadowing + already-declared + move/lock arming."""
+        """Does:    handles a VarDecl: freshness, shadowing a field, redeclaration, the lock check
+                 on its initializer, and a lock armed for each borrow the initializer takes.
+        When:    the dispatch, for each VarDecl.
+        Expects: vd: the VarDecl.
+        Returns: nothing.
+        Mutates: `declared`, `declared_names`, `locked`; the ledger (NAME_FRESH).
+        Fails:   never.
+        Errors:  E3011 (shadows a field; A continues, B treats it as a field update, X exits);
+                 E3012 (already declared; A treats it as reassignment, X exits, anything else a
+                 ValueError); E5003 from the lock check. With no CES engine, a ValueError for
+                 either name error.
+        """
         if _fresh(vd.name, field_names, declared_names, getattr(vd, "compiler_named", False)):
             _vouch_fresh(vd, "NAME_FRESH")  # the positive branch
         if vd.name in field_names:
@@ -589,7 +741,20 @@ def _analyze_stmts(
         declared_names.add(vd.name)
 
     def _on_ExprStmt(es):
-        """Handle an ExprStmt — move/lock checks for the wrapped expression."""
+        """Does:    handles an expression statement: the lock check, then a placeholder lock for a
+                 standalone `->iterator()` / `->view()` with no binding, so the lock is in scope
+                 for downstream rejection.
+        When:    the dispatch, for each ExprStmt.
+        Expects: es: the ExprStmt.
+        Returns: nothing.
+        Mutates: `locked`; the ledger.
+        Fails:   never.
+        Errors:  E5003 from the lock check.
+
+        E5010 is retired: `append` owns and `appendCopy` copies, so the intent of
+        `->append(varRef)` is fixed by the method name typed, and the old prompt only created
+        friction in the kernel-preview path.
+        """
         # E5010 retired: the constitution-level disambiguation lives
         # in the method-name pair (`append` = owns; `appendCopy` =
         # COPY). The earlier prompt asked the developer to confirm the
@@ -605,11 +770,17 @@ def _analyze_stmts(
             _arm_lock(locked, src, f"<unbound {kind}()>")
 
     def _reject_form_b_rebind(target_name: str, line: int = 0, at=None) -> None:
-        """Bug #26 Form B: reject rebinding a locked source variable. Both
-        `name = expr` and `name := expr` trigger — the spec is explicit that
-        :=` is no exception (the iterator's storage pointer is unaffected by
-        either, leaving the variable name and the iterator's view permanently
-        desynchronized)."""
+        """Does:    rejects (Form B) rebinding a locked source variable. Both `name = expr`
+                 and `name := expr` trigger: the iterator's storage pointer is unaffected by either,
+                 leaving the variable and the borrow permanently desynchronized.
+        When:    _on_AssignStmt and _on_MultiAssignStmt.
+        Expects: target_name: the assigned name. line: the statement's line. at: the node to
+                 span, or None.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing when the name is not locked.
+        Errors:  E5003, fatal, so the build fails; with no CES engine, a ValueError.
+        """
         if target_name in locked:
             origins = locked[target_name]
             label = origins[0].label
@@ -623,11 +794,20 @@ def _analyze_stmts(
             raise ValueError(f"{loc}: {detail}")
 
     def _on_AssignStmt(s):
-        """Handle a simple assignment — Form-B rebind reject + lock release/arm."""
+        """Does:    handles a simple assignment: the Form-B rebind reject, the lock check on the
+                 value, releasing the target's own borrows (unconditional), then
+                 arming a lock for each borrow the value takes.
+        When:    the dispatch, for each AssignStmt.
+        Expects: s: the AssignStmt.
+        Returns: nothing.
+        Mutates: `locked`; the ledger.
+        Fails:   skips the rebind and release steps for a target that is not a bare name.
+        Errors:  E5003.
+        """
         if isinstance(s.name, str):
             _reject_form_b_rebind(s.name, getattr(s, "line", 0), at=s)
         _check_locked_deep(s.expr, locked, loc, getattr(s, "line", 0))
-        # Bug #26 Phase 5: if the LHS is an iterator var being reassigned,
+        # If the LHS is an iterator var being reassigned,
         # release its prior source-locks BEFORE arming the new ones. The
         # release is unconditional — locks attributed to s.name drop even
         # if the new RHS doesn't contain a fresh ->iterator() call.
@@ -639,21 +819,43 @@ def _analyze_stmts(
             _arm_lock(locked, src, label, iter_var=iv)
 
     def _on_SelfAssignStmt(s):
-        """Handle `.field = expr` — move/lock check the RHS, and reject storing
-        a view into a field that outlives it (E3044, gh #256)."""
+        """Does:    handles `.field = expr`: the lock check on the value, and rejecting a view
+                 stored into a field that outlives it (E3044).
+        When:    the dispatch, for each SelfAssignStmt.
+        Expects: s: the SelfAssignStmt.
+        Returns: nothing.
+        Mutates: the ledger.
+        Fails:   never.
+        Errors:  E5003, E3044.
+        """
         _check_locked_deep(s.expr, locked, loc, getattr(s, "line", 0))
         _check_view_escape(s.expr, "stored_in_field", getattr(s, "line", 0), s.expr)
 
     def _on_ReturnStmt(s):
-        """Handle RETURN — move-check the optional return expression, and reject
-        a view of a local escaping the method (E3044, gh #256)."""
+        """Does:    handles RETURN: the lock check on the value, and rejecting a view of a local
+                 escaping the method (E3044).
+        When:    the dispatch, for each ReturnStmt.
+        Expects: s: the ReturnStmt.
+        Returns: nothing.
+        Mutates: the ledger.
+        Fails:   does nothing for a RETURN with no value.
+        Errors:  E5003, E3044.
+        """
         if s.expr:
             _check_locked_deep(s.expr, locked, loc, getattr(s, "line", 0))
             _check_view_escape(s.expr, "returned", getattr(s, "line", 0), s.expr)
 
     def _on_IfStmt(s):
-        """Handle IF — move-check conditions and recurse into each branch. A call in
-        a condition can mutate a locked source as surely as a statement (gh #530)."""
+        """Does:    handles IF: the lock check on every condition (a call in a condition can mutate
+                 a locked source as surely as a statement), then each branch in a scope of
+                 its own.
+        When:    the dispatch, for each IfStmt.
+        Expects: s: the IfStmt.
+        Returns: nothing.
+        Mutates: the ledger; the branches' state is copied.
+        Fails:   never.
+        Errors:  E5003, and whatever the branches report.
+        """
         for clause in [s.if_clause, *s.elif_clauses]:
             _check_locked_deep(
                 clause.cond, locked, loc, getattr(clause, "line", 0) or getattr(s, "line", 0)
@@ -665,16 +867,46 @@ def _analyze_stmts(
             _sub(s.else_body)
 
     def _on_WhileStmt(s):
-        """Handle WHILE — move-check the condition and recurse into the body."""
+        """Does:    handles WHILE: the lock check on the condition, then the body in a scope of its
+                 own.
+        When:    the dispatch, for each WhileStmt.
+        Expects: s: the WhileStmt.
+        Returns: nothing.
+        Mutates: the ledger; the body's state is copied.
+        Fails:   never.
+        Errors:  E5003, and whatever the body reports.
+        """
         _check_locked_deep(s.cond, locked, loc, getattr(s, "line", 0))
         _sub(s.body)
 
     def _on_ForStmt(s):
-        """Handle a numeric FOR — move-check bounds and recurse into the body."""
+        """Does:    handles a numeric FOR: walks the body in a scope of its own. The bounds are not
+                 lock-checked.
+        When:    the dispatch, for each ForStmt.
+        Expects: s: the ForStmt.
+        Returns: nothing.
+        Mutates: nothing here; the body's state is copied.
+        Fails:   never.
+        Errors:  whatever the body reports.
+        """
         _sub(s.body)
 
     def _on_ForInLike(s):
-        """Shared handler for ForInStmt + ForEachStmt — arms iterable lock."""
+        """Does:    handles ForInStmt and ForEachStmt alike: locks the iterable for the body (a
+                 local, or a field of SELF iterated in place: `FOR x IN .items {
+                 .items->append(x) }` reallocates under the loop), binds the loop variable of an
+                 array as its element type, and the LOOP index as int32, for the body only.
+        When:    the dispatch, for each ForInStmt and ForEachStmt.
+        Expects: s: the loop statement.
+        Returns: nothing.
+        Mutates: nothing here; the body runs on copies.
+        Fails:   arms no lock for an iterable that no lock can name.
+        Errors:  whatever the body reports.
+
+        The lock is armed for ANY collection-typed VarRef iterable, not just arrays; the array
+        check only gates the loop variable's type. The index's read-only-ness (locked rule 4) is
+        enforced by assign_diagnostics via E4032: it is not expressible as a TypeRef.
+        """
         # Shared between ForInStmt and ForEachStmt — identical analysis logic.
         # Lock-arming (loop_locked.add) fires for ANY collection-typed VarRef
         # iterable, not just arrays — the is_array check only gates loop-var
@@ -689,12 +921,12 @@ def _analyze_stmts(
                 loop_decl_names.add(s.var)
             _arm_lock(loop_locked, s.iterable.name, f"FOR loop over '{s.iterable.name}'")
         elif _lock_key(s.iterable) is not None:
-            # A field of SELF iterated in place is as locked as a local (gh #530):
+            # A field of SELF iterated in place is as locked as a local:
             # `FOR x IN .items { .items->append(x) }` reallocated under the loop.
             _arm_lock(
                 loop_locked, _lock_key(s.iterable), f"FOR loop over '{_lock_key(s.iterable)}'"
             )
-        # #67: the LOOP index binds as an int32 declared for the body only.
+        # The LOOP index binds as an int32 declared for the body only.
         # Read-only-ness (locked rule 4) is enforced by assign_diagnostics via
         # E4032 — it is NOT expressible as a TypeRef, and a writable copy is
         # exactly the off-by-one this form exists to remove.
@@ -704,9 +936,15 @@ def _analyze_stmts(
         _sub(s.body, decl=loop_decl, decl_names=loop_decl_names, lk=loop_locked)
 
     def _on_NdForEach(s):
-        """#31 `FOR (i, j) IN grid` — bind each coordinate as int32 for the body,
-        arm the array lock for the loop's duration. Arity-vs-rank is checked by
-        ndarray_diagnostics (E2122)."""
+        """Does:    handles `FOR (i, j) IN grid`: binds each coordinate as int32 for the body
+                 and locks the array for the loop's duration.
+        When:    the dispatch, for each NdForEachStmt.
+        Expects: s: the NdForEachStmt.
+        Returns: nothing.
+        Mutates: nothing here; the body runs on copies.
+        Fails:   arms no lock for an iterable that is not a local.
+        Errors:  whatever the body reports. Arity-vs-rank is ndarray_diagnostics' (E2122).
+        """
         loop_decl = declared.copy()
         loop_decl_names = declared_names.copy()
         loop_locked = _copy_locked(locked)
@@ -717,16 +955,20 @@ def _analyze_stmts(
             _arm_lock(loop_locked, s.iterable.name, f"FOR coordinates over '{s.iterable.name}'")
         _sub(s.body, decl=loop_decl, decl_names=loop_decl_names, lk=loop_locked)
 
-    # DEAD-CANDIDATE 2026-08-18 (#67) — the LOOP iterator-handle form is WITHDRAWN.
-    # `parse_loop_stmt` no longer constructs this node (it reports E1151 with the
-    # `iterator_handle` situation instead), so nothing downstream can receive one.
-    # NOT removed in this change: ~20 harmless `isinstance` tuples across cfg.py,
-    # facts.py, loop_elision.py, reference_init/fixed_array diagnostics still name
-    # it, and ripping them out is its own comment-out -> full-suite -> delete pass
-    # per the never-delete-in-one-step rule. Left constructible-by-nobody for now.
+    # The parser never builds a LoopIterStmt: the iterator-handle LOOP form is withdrawn and
+    # reports E1151. Kept in case the form returns.
     def _on_LoopIterStmt(s):
-        """Handle `LOOP var = expr->iterator() { body }` — arms source-collection lock."""
-        # Bug #26: LOOP <var> = <expr>->iterator() { body } — explicit-iterator
+        """Does:    handles `LOOP var = expr->iterator() { body }`: locks the source collection for
+                 the body and declares the loop variable.
+        When:    the dispatch, for a LoopIterStmt; the parser no longer builds one (the form is
+                 withdrawn), so it is never reached today.
+        Expects: s: the LoopIterStmt.
+        Returns: nothing.
+        Mutates: nothing here; the body runs on copies.
+        Fails:   never.
+        Errors:  whatever the body reports.
+        """
+        # LOOP <var> = <expr>->iterator() { body } — explicit-iterator
         # form. Arms the same source-collection lock as the other iterator
         # patterns: _find_iterator_accesses extracts the source from
         # iter_expr (typically MethodCallExpr(method="iterator")) and we add
@@ -741,11 +983,26 @@ def _analyze_stmts(
         _sub(s.body, decl=loop_decl, decl_names=loop_decl_names, lk=loop_locked)
 
     def _on_BlockStmt(s):
-        """Handle a nested `{ ... }` block — recurse with a fresh scope copy."""
+        """Does:    handles a nested `{ ... }` block: walks it in a scope of its own.
+        When:    the dispatch, for each BlockStmt.
+        Expects: s: the BlockStmt.
+        Returns: nothing.
+        Mutates: nothing here; the block runs on copies.
+        Fails:   never.
+        Errors:  whatever the block reports.
+        """
         _sub(s.body)
 
     def _on_MatchStmt(s):
-        """Handle MATCH — arm subject's iterator lock and recurse into each WHEN."""
+        """Does:    handles MATCH: locks any collection the subject takes an iterator of, then walks
+                 each WHEN arm with its bound name declared, and the NONE arm.
+        When:    the dispatch, for each MatchStmt.
+        Expects: s: the MatchStmt.
+        Returns: nothing.
+        Mutates: `locked`.
+        Fails:   never.
+        Errors:  whatever the arms report.
+        """
         for src in _find_iterator_accesses(s.expr):
             _arm_lock(locked, src, "<MATCH iterator()>")
         for wc in s.when_clauses:
@@ -758,30 +1015,51 @@ def _analyze_stmts(
             _sub(s.none_body)
 
     def _on_PanicStmt(s):
-        """Handle THROW — now a no-op; kept so the dispatch table still has an
-        entry for this node type."""
-        # DEAD-CANDIDATE 2026-09-05b (#257 phase 6) — this handler's only work
-        # was the move-check deleted with the linear mechanism. The loop was
-        # never commented out, so it is marked, not removed: comment it out and
-        # run the suite before deleting. Whether the whole handler can go
-        # depends on whether the walker tolerates a missing entry.
-        for _a in s.args:
-            pass
+        """Does:    handles THROW: nothing now; kept so the dispatch still has an entry for the
+                 node.
+        When:    the dispatch, for each PanicStmt.
+        Expects: s: the PanicStmt.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        Its only work was the move-check deleted with the linear mechanism.
+        """
+        # DEAD-CANDIDATE 2026-12-03 — a loop whose body is `pass` does nothing; the move-check it
+        # held was deleted with the linear mechanism. Remove after a clean full run:
+        # for _a in s.args:
+        #     pass
 
     def _on_ValueMatchStmt(s):
-        """Handle VALUE MATCH — recurse into each WHEN arm and the default."""
-        # DEAD-CANDIDATE 2026-09-05b (#257 phase 6) — the subject move-check was
-        # deleted with the linear mechanism; this guard is now vestigial. The
-        # recursion below is LIVE and must stay.
-        if s.expr is not None:
-            pass
+        """Does:    handles VALUE MATCH: walks each WHEN arm and the default in a scope of its own.
+        When:    the dispatch, for each ValueMatchStmt.
+        Expects: s: the ValueMatchStmt.
+        Returns: nothing.
+        Mutates: nothing here; the arms run on copies.
+        Fails:   never.
+        Errors:  whatever the arms report.
+        """
+        # DEAD-CANDIDATE 2026-12-03 — a guard whose body is `pass` does nothing; the subject
+        # move-check it held is gone. The recursion below is live and must stay.
+        # Remove after a clean full run:
+        # if s.expr is not None:
+        #     pass
         for wc in s.when_clauses:
             _sub(wc.body)
         if s.default_body:
             _sub(s.default_body)
 
     def _on_TryStmt(s):
-        """Handle TRY/CATCH/FINALLY — recurse into each arm with bound names."""
+        """Does:    handles TRY / CATCH / FINALLY: walks the body, each CATCH arm with its bound
+                 error declared, and the FINALLY body.
+        When:    the dispatch, for each TryStmt.
+        Expects: s: the TryStmt.
+        Returns: nothing.
+        Mutates: nothing here; the arms run on copies.
+        Fails:   never.
+        Errors:  whatever the arms report.
+        """
         _sub(s.body)
         for cc in s.catch_clauses:
             catch_declared = declared.copy()
@@ -793,14 +1071,34 @@ def _analyze_stmts(
             _sub(s.finally_body)
 
     def _on_MultiReturnStmt(s):
-        """Handle multi-return — now a no-op; kept so the dispatch table still
-        has an entry for this node type."""
-        # DEAD-CANDIDATE 2026-09-05b (#257 phase 6) — see _on_PanicStmt above.
-        for _e in s.exprs:
-            pass
+        """Does:    handles a multi-value RETURN: nothing now; kept so the dispatch still has an
+                 entry for the node.
+        When:    the dispatch, for each MultiReturnStmt.
+        Expects: s: the MultiReturnStmt.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        # DEAD-CANDIDATE 2026-12-03 — a loop whose body is `pass` does nothing; see
+        # _on_PanicStmt above. Remove after a clean full run:
+        # for _e in s.exprs:
+        #     pass
 
     def _on_MultiAssignStmt(s):
-        """Handle multi-assign — shadow/declared/lock checks per slot."""
+        """Does:    handles a multi-assignment: the lock check on the value; for the bare-name form
+                 (`name1, name2 := expr`, every name pre-declared) the Form-B rebind reject on
+                 each name; otherwise the shadow and redeclaration checks on the one new name, the
+                 rebind reject on the extra names, and the new name declared. `$?`, the discard,
+                 is exempt throughout.
+        When:    the dispatch, for each MultiAssignStmt.
+        Expects: s: the MultiAssignStmt.
+        Returns: nothing.
+        Mutates: `declared`, `declared_names`; the ledger (NAMES_FRESH).
+        Fails:   never.
+        Errors:  E3011, E3012 (X exits; for E3012 anything but A is a ValueError), E5003. With no
+                 CES engine, a ValueError for either name error.
+        """
         _check_locked_deep(s.rhs, locked, loc, getattr(s, "line", 0))
         # E2067 follow-on: bare-name multi-assign (`name1, name2 := expr`)
         # has all names as PRE-DECLARED — no fresh declaration. Skip the
@@ -845,7 +1143,7 @@ def _analyze_stmts(
                     raise ValueError(
                         f"{loc}: '{s.first_name}' already declared in this or an enclosing scope"
                     )
-        # Bug #26 Form B: extra_names are pre-declared targets being assigned
+        # Form B: extra_names are pre-declared targets being assigned
         # (the first_name is a fresh declaration, exempt). Reject if any
         # extra-name is locked. `$?` discards are exempt.
         for name in s.extra_names:
@@ -899,18 +1197,17 @@ def _analyze_stmts(
             case MultiAssignStmt():
                 _on_MultiAssignStmt(stmt)
             case IndexedAssignStmt():
-                # The calls in the index and the value run like any other (Phase
-                # 9 of 11, step 4) — once unseen by the lock check.
+                # The calls in the index and the value run like any other, so the
+                # lock check sees them.
                 _check_locked_deep([stmt.target, stmt.expr], locked, loc, getattr(stmt, "line", 0))
             case _ if type(stmt).__name__ == "CStyleForStmt" and isinstance(stmt.init, VarDecl):
                 # The counter `FOR (int32 i = 0; …)` is declared in the loop's scope,
-                # shared with the body: shadow / redeclaration rules apply (gh #562).
+                # shared with the body: shadow / redeclaration rules apply.
                 _sub([stmt.init, *(stmt.body or [])])
             case _:
                 # Every other statement kind — CStyleFor, DO-WHILE, REPEAT, UNTIL,
                 # CONCURRENT, PARALLEL, SYNCHRONIZED, UNSAFE, WHEN IMPLEMENTS —
-                # used to fall through this match unseen, so the move, lock and
-                # shadow checks stopped at its door. Descend into the blocks it
-                # carries with the enclosing scope (Phase 7 step 4).
+                # is walked through the blocks it carries, with the enclosing scope,
+                # so the move, lock and shadow checks do not stop at its door.
                 for _blk in statement_blocks(stmt):
                     _sub(_blk)

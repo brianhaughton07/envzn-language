@@ -5,7 +5,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# LENS_LOWERING_DESIGN.md Phase 2. Three facts read off the EvIR by both the plan
+# Three facts read off the EvIR by both the plan
 # that decides an executable's dispatchers (verify/dispatch_plan.py) and the
 # backend that renders them (cxx_emit/emitter/dispatch.py), so the two can never
 # disagree about which class carries a tag or which call a dispatcher decides.
@@ -16,13 +16,13 @@ from . import nodes as ir
 
 
 def is_tagged_class(c) -> bool:
-    """Does:    tests whether a class's values carry a tag: an object class or a value class (§2.1,
-             amended 2026-11-10).
+    """Does:    tests whether a class's values carry a tag: an object class or a value
+             class.
     When:    is_object_class here; verify/dispatch_plan.py and the C++ emitter's decl_class.py.
     Expects: c: any value; an IR class is the meaningful case.
     Returns: True for an IrClass that is not a primitive, has no type parameters and carries a
              `type_hash`; False otherwise. A template declaration is never a value (its instances
-             are, X13). Exactly what a lens can hold, so a dispatcher has a case for each.
+             are). Exactly what a lens can hold, so a dispatcher has a case for each.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.

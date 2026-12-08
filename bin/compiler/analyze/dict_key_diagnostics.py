@@ -16,11 +16,10 @@
 #   which the kernel header provides for those types.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Phase 7 of the analyzer-pass implementation plan.
 #   `diagnose_dict_keys(program, dep_programs)` is the single public
 #   entry. It reads the class catalog from `program.symbols.classes`,
-#   then walks every TypeRef anywhere in the AST (via the local
-#   `_iter_type_refs`). For each TypeRef whose name is `Dictionary`
+#   then reads every TypeRef off the shared node index. For each
+#   TypeRef whose name is `Dictionary`
 #   and whose first param resolves to a known class K, the class's
 #   `implements` list (with template tails stripped — `Hashable<T>` →
 #   `Hashable`) is expanded along interface-parent chains (e.g.
@@ -33,14 +32,9 @@
 #   INTERFACE's EXTENDS clause verbatim).
 #
 #   Class-element machinery (the eventual `_EvHash<K>` / `_EvEqual<K>`
-#   specialised functor templates from Bug #28's spec) lands separately
-#   with L-15.1 / L-15.3. Phase 7 only delivers the analyzer-side
-#   rejection — the emit path for accepted class K is identical to the
+#   specialised functor templates) is not built yet. This pass delivers
+#   only the analyzer-side rejection — the emit path for accepted class K is identical to the
 #   primitive K path until that work happens.
-#
-#   The local `_iter_type_refs` mirrors `analyzer_support`'s helper of the
-#   same name; it was duplicated here to avoid a circular import (the
-#   module driver, where that helper used to live, imported this module).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   ─ Module constants
@@ -50,12 +44,16 @@
 #       diagnose_dict_keys(program, dep_programs=None)
 #
 #   ─ Helpers
+#       _dictionary_key(tr)                    — the key TypeRef of a Dictionary
+#       _implemented_heads(cls)                — a class's IMPLEMENTS heads
+#       _vouch_keys_hashable(program)          — the positive verdict
 #       _strip_type_args(name)                 — `Foo<T>` / `Foo[T]` → `Foo`
-#       _iter_type_refs(obj)                   — local TypeRef walker
+#       _build_interface_parent_map(program, dep_programs)
+#       _transitive_interface_closure(declared, parents)
 # ─────────────────────────────────────────────────────────────────────────────
 """Dictionary key-type diagnostics.
 
-Phase 7 of the analyzer-pass implementation plan: at every
+At every
 `Dictionary[K, V]` TypeRef declaration site, classify K. When K is a
 class type, require it to declare `IMPLEMENTS Hashable` AND
 `IMPLEMENTS Equatable`; reject with E2037 otherwise.
@@ -66,9 +64,8 @@ and `K::operator==`, both of which the kernel header provides for
 those types.
 
 Class-element machinery (the eventual `_EvHash<K>` / `_EvEqual<K>`
-specialised functor templates from Bug #28's spec) lands separately
-with L-15.1 / L-15.3. Phase 7 only delivers the analyzer-side
-rejection; the emit path for accepted class K is identical to the
+specialised functor templates) is not built yet. This pass delivers
+only the analyzer-side rejection; the emit path for accepted class K is identical to the
 primitive K path until that work happens.
 
 Closes L-11.
@@ -87,8 +84,6 @@ from compiler.common.supertype_edges import (
     interface_parent_refs,
     qualified_edge_name,
 )
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired walker below:
-# from compiler.common.ast_nodes import TypeRef
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
@@ -101,8 +96,16 @@ _REQUIRED_IFACES: tuple[str, ...] = ("Hashable", "Equatable")
 
 
 def _dictionary_key(tr):
-    """The key TypeRef of a `Dictionary[K, …]` use, or None. A use RETARGET
-    pointed at an instance is read through its ORIGIN (M2, #76 §6.3.1)."""
+    """Does:    reads the key TypeRef of a `Dictionary[K, ...]` use.
+    When:    diagnose_dict_keys, for every TypeRef in the program; also test_templates_m2.
+    Expects: tr: a TypeRef. A use RETARGET pointed at an instance carries an `origin`
+             (name, params) and is read through it.
+    Returns: the first type parameter; None when the type is not Dictionary or has no
+             parameters.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     origin = getattr(tr, "origin", None)
     name, params = (
         (origin[0], origin[1])
@@ -115,10 +118,19 @@ def _dictionary_key(tr):
 
 
 def _implemented_heads(cls) -> set:
-    """The interfaces a class names in IMPLEMENTS, by template head. An edge
-    RETARGET renamed to an instance answers by its template (M2): M1 keeps the
-    instance name whole in `_strip_type_args`, which is right for a key and wrong
-    for this question, which asks by name."""
+    """Does:    lists the interfaces a class names in IMPLEMENTS, by template head.
+    When:    diagnose_dict_keys, for a class used as a Dictionary key; also
+             test_templates_m2.
+    Expects: cls: a ClassDecl.
+    Returns: the set of interface names: an edge RETARGET renamed to an instance answers by
+             its template's name (M2), any other edge by qualified_edge_name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    M1 keeps an instance name whole in `_strip_type_args`, which is right for a key and wrong
+    for this question, which asks by name.
+    """
     out = set()
     for i in class_interface_refs(cls):
         out.add(
@@ -132,12 +144,27 @@ def _implemented_heads(cls) -> set:
 def diagnose_dict_keys(
     program: "Program", dep_programs: "dict[str, Program] | None" = None, index=None
 ) -> None:
-    """Walk every TypeRef in the program; for each `Dictionary[K, V]`
-    where K is a class type, verify K declares IMPLEMENTS Hashable
-    and IMPLEMENTS Equatable. Interface-parent chains are walked, so
-    `IMPLEMENTS Comparable[K]` satisfies Equatable transitively (the
-    kernel's `INTERFACE Comparable[T] EXTENDS Equatable[T]`). Reject
-    with E2037 otherwise."""
+    """Does:    rejects a class-typed Dictionary key that does not implement both Hashable and
+             Equatable, directly or through an interface's EXTENDS chain, and vouches the
+             positive branch.
+    When:    the analyzer pipeline's `dict_keys` pass (pipeline_definition); also
+             test_passes.
+    Expects: program: the analyzed Program with its `symbols` tables. dep_programs: the
+             dependencies' Programs by name, or None; their interfaces supply the kernel's
+             EXTENDS chains. index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_keys_hashable, once no key is refused.
+    Fails:   does nothing when the program has no symbol tables. A key that is a primitive,
+             String, a type parameter or any name the tables do not hold as a class is not
+             judged: the kernel's std::hash specialisations cover the first two.
+    Errors:  E2037, fatal, so the build fails, attributed to the key class's own declaration
+             (the Dictionary TypeRef carries no location), with situation missing_hashable,
+             missing_equatable or missing_both. With no CES engine, a ValueError.
+
+    `IMPLEMENTS Comparable[K]` satisfies Equatable transitively (the kernel's
+    `INTERFACE Comparable[T] EXTENDS Equatable[T]`). Every TypeRef is read once, off the
+    shared node index.
+    """
     tables = getattr(program, "symbols", None)
     if tables is None:
         return
@@ -146,8 +173,7 @@ def diagnose_dict_keys(
 
     parents = _build_interface_parent_map(program, dep_programs)
 
-    # Every TypeRef once, off the shared node index (Phase 7 step 7) — the
-    # module-local reflective `_iter_type_refs` it replaces reached the same set.
+    # Every TypeRef once, off the shared node index.
     for tr in (
         e.node
         for e in index_for(program, index, getattr(program, "source_file", "") or "").nodes_of_kind(
@@ -205,10 +231,19 @@ def diagnose_dict_keys(
 
 
 def _vouch_keys_hashable(program) -> None:
-    """The positive branch of E2037 (Phase 9 of 11, step 4): the walk refused no
-    key, so every class this module uses as a Dictionary key implements Hashable
-    and Equatable; a key use elsewhere — a template's K, another module's — is
-    held by Dictionary's own qualifier (K IS … Hashable AND Equatable[K])."""
+    """Does:    vouches DICTIONARY_KEY_HASHABLE on every class of this program that owes it: the
+             positive branch of E2037.
+    When:    diagnose_dict_keys, after its walk refused no key.
+    Expects: program: the Program, possibly carrying a verdict_ledger.
+    Returns: nothing.
+    Mutates: the verdict ledger, recording the claim with source "dict_keys".
+    Fails:   does nothing when there is no ledger.
+    Errors:  none of its own; an error from vouch propagates.
+
+    The walk refused no key, so every class this module uses as a Dictionary key implements
+    Hashable and Equatable; a key use elsewhere — a template's K, another module's — is held
+    by Dictionary's own qualifier (K IS ... Hashable AND Equatable[K]).
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
         return
@@ -224,23 +259,49 @@ def _vouch_keys_hashable(program) -> None:
 
 
 def _strip_type_args(name: str) -> str:
-    """Strip `<T>` / `[T]` template tails. `Comparable<DateTime>` /
-    `Comparable[DateTime]` both → `Comparable`."""
+    """Does:    strips a `<T>` / `[T]` template tail: `Comparable<DateTime>` and
+             `Comparable[DateTime]` both become `Comparable`.
+    When:    no caller in the compiler since the node-index walk replaced the local TypeRef
+             walker; test_templates_m1 still checks it.
+    Expects: name: a type name as written.
+    Returns: the bare name, stripped of whitespace; a template instance's generated name
+             unchanged, since an instance keeps its whole name
+             (declaration_key).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if template_names.is_instance_name(name):
-        return name  # M1 (§6.3.1): an instance keeps its whole name — declaration_key
+        return name  # an instance keeps its whole name — declaration_key
     return name.split("<", 1)[0].split("[", 1)[0].strip()
 
 
 def _build_interface_parent_map(program, dep_programs):
-    """Build {interface_bare_name: parent_bare_name | None} from every
-    InterfaceDecl visible to this build — current program +
-    dep_programs values. ENVZN.headers preserves each `INTERFACE …
-    EXTENDS …` clause, so consumer builds pick up the kernel chain
-    (Comparable → Equatable, ReferenceIterator → Iterator, etc.)
-    without any hardcoded table here."""
+    """Does:    maps every interface visible to this build to its EXTENDS parents.
+    When:    diagnose_dict_keys, before its walk.
+    Expects: program: the Program. dep_programs: the dependencies' Programs by name, or None.
+    Returns: {interface name: [parent names]}, each parent by qualified_edge_name; an interface
+             with no EXTENDS maps to an empty list. A dependency's entry replaces a same-named
+             one from the program.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    ENVZN.headers preserves each `INTERFACE ... EXTENDS ...` clause, so consumer builds pick
+    up the kernel chain (Comparable -> Equatable, ReferenceIterator -> Iterator, etc.) without
+    any hardcoded table here.
+    """
     parents: dict[str, list] = {}
 
     def _absorb(ifaces) -> None:
+        """Does:    records each interface's parent list in the enclosing `parents` map.
+        When:    _build_interface_parent_map, once for the program and once per dependency.
+        Expects: ifaces: a list of InterfaceDecls, or None.
+        Returns: nothing.
+        Mutates: parents: one entry per interface, overwriting an earlier one of the same name.
+        Fails:   does nothing for None or an empty list.
+        Errors:  never.
+        """
         for i in ifaces or []:
             parents[i.name] = [qualified_edge_name(e) for e in interface_parent_refs(i)]
 
@@ -251,15 +312,24 @@ def _build_interface_parent_map(program, dep_programs):
 
 
 def _transitive_interface_closure(declared: set, parents: dict) -> set:
-    """Expand a set of declared interface bare names across the parent
-    DAG. Cycle-safe (parent chains can't cycle in well-formed
-    source, but `seen` guards against malformed input regardless)."""
+    """Does:    expands a set of interface names across the parent DAG.
+    When:    diagnose_dict_keys, on a key class's implemented interfaces.
+    Expects: declared: interface names. parents: the map from _build_interface_parent_map.
+    Returns: every declared name plus each ancestor reachable through `parents`; a name
+             `parents` does not hold is kept with no ancestors.
+    Mutates: nothing.
+    Fails:   never; a cycle in malformed input is cut by the `seen` guard.
+    Errors:  never.
+
+    `parents` maps each interface to a LIST of parents (I.K.ii(a)), so this
+    walks a DAG rather than a chain, and `seen` also stops a diamond from walking the same
+    ancestor twice.
+    """
     closure: set = set()
     for name in declared:
-        # `parents` maps each interface to a LIST of parents since 2026-09-14
-        # (I.K.ii(a)), so this walks a DAG rather than a chain. `seen` was
-        # already here as a malformed-input guard and now carries a second,
-        # ordinary job: a diamond reaches the same ancestor twice.
+        # `parents` maps each interface to a LIST of parents (I.K.ii(a)), so
+        # this walks a DAG rather than a chain. `seen` guards against malformed
+        # input and also stops a diamond reaching the same ancestor twice.
         seen: set = set()
         stack = [name]
         while stack:
@@ -273,23 +343,3 @@ def _transitive_interface_closure(declared: set, parents: dict) -> set:
 
 
 # ── TypeRef walker ────────────────────────────────────────────────────────
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the local TypeRef walker E2037 used before the node index
-# (Phase 7 step 7); remove after a clean full-suite run.
-# def _iter_type_refs(obj):
-#     """Recursively yield every TypeRef anywhere in the AST. Mirrors
-#     the `_iter_type_refs` helper in analyzer_support.py — duplicated
-#     here when it lived in module_driver.py, to avoid a circular import
-#     (module_driver imported this module, not vice versa)."""
-#     from dataclasses import fields as dc_fields, is_dataclass
-#     if isinstance(obj, TypeRef):
-#         yield obj
-#     if isinstance(obj, (str, int, float, bool)) or obj is None:
-#         return
-#     if isinstance(obj, (list, tuple)):
-#         for item in obj:
-#             yield from _iter_type_refs(item)
-#     elif is_dataclass(obj):
-#         for f in dc_fields(obj):
-#             yield from _iter_type_refs(getattr(obj, f.name))

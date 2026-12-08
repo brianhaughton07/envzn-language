@@ -16,7 +16,7 @@
 #   chained-LHS where the terminal segment is REFERENCE).
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Codes fired: E1111. Bug #32 helper `_reject_rebind_on_non_reference`
+#   Codes fired: E1111. The helper `_reject_rebind_on_non_reference`
 #   also reports a no-code ValueError for the inverse direction (`=@`
 #   targeting a non-REFERENCE field).
 #
@@ -32,13 +32,13 @@
 #     - `AssignStmt` to a local name in `ref_locals` with op != "=@"
 #       → fire E1111. `ref_locals` starts with the method's REFERENCE return
 #       slots (`RETURNS (REFERENCE K key | …)`), and a MUTABLE REFERENCE slot
-#       until its first `=@` (2026-10-12; `key = node.key` reached clang).
+#       until its first `=@` (else `key = node.key` would reach clang).
 #
 #   Nested statement blocks are walked with a snapshot of `ref_locals` so
 #   the nested scope's additions don't leak back (matches
 #   `reference_init_diagnostics`'s conservative join).
 #
-#   `_reject_rebind_on_non_reference` is the Bug #32 companion: any `=@`
+#   `_reject_rebind_on_non_reference` is the companion rule: any `=@`
 #   whose target is NOT a REFERENCE field is rejected with a
 #   `ValueError` pointing to `=` (primitive/value) or `:=` (ownership
 #   transfer) as the intended operator.
@@ -49,7 +49,7 @@
 #   _walk_block(stmts, c, ref_fields, ref_locals, src) — per-block walker
 #   _walk_stmt(s, c, ref_fields, ref_locals, src)      — per-stmt dispatch
 #   _fire(stmt, src, c)                                 — E1111 reporter
-#   _reject_rebind_on_non_reference(program)            — Bug #32 inverse rule
+#   _reject_rebind_on_non_reference(program)            — the inverse rule
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.reference_op_diagnostics — E1111 enforcement at every
 SelfAssignStmt / AssignStmt site where the LHS resolves to a REFERENCE.
@@ -89,7 +89,6 @@ from compiler.common.ast_nodes import (
 )
 from compiler.analyze.resolve_names import resolved_of, resolved_table
 from compiler.common.type_reading import head_name
-# DEAD-CANDIDATE 2026-10-08 — used only by the retired walk(s) below: IfStmt, MatchStmt
 
 # The program under analysis, for the one check that needs its side-tables
 # (`expr_types` / `symbols`). A one-slot list rather than threading `program`
@@ -98,14 +97,28 @@ _PROGRAM: list = [None]
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 from compiler.analyze.support import _iter_self_assigns
-# DEAD-CANDIDATE 2026-10-08 — used only by the retired walk(s) below: _all_inits
 
 
 def diagnose_reference_op(program: "Program", src: str, index=None) -> None:
-    """Walk every executable body — METHOD, INIT, extra INIT, CONVERSIONS
-    operator, CLEANUP — and check op-discipline on every assignment whose LHS
-    is REFERENCE-typed (class field, local, or chained-final-segment).
-    Operators were never walked (Phase 7 of 11, step 11)."""
+    """Does:    checks the assignment operator at every site whose target is REFERENCE-typed
+             (a class field, a local or return slot, or a chain's last field): only `=@` may
+             rebind one (E1111), and `=@` may not bind a temporary (E3021).
+    When:    the analyzer pipeline's `reference_op` pass (pipeline_definition); tests
+             (test_reference_return_slot_op, test_floor_rules_2026_11_19,
+             test_ownership_proofs).
+    Expects: program: the analyzed Program. src: the module path, the fallback location.
+             index: the pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the module-level `_PROGRAM`, `_UNBOUND_MUTABLE_SLOTS` and `_MUTABLE_LOCALS`,
+             reset per body; the verdict ledger (REFERENCE_TARGET_REBOUND).
+    Fails:   a chained target whose chain does not resolve is not judged.
+    Errors:  none of its own; the first E1111 or E3021 propagates, fatal, so the build fails.
+
+    Every executable body is walked — METHOD, INIT, extra INIT, CONVERSIONS operator, CLEANUP.
+    A body starts knowing its REFERENCE
+    return slots as REFERENCE locals, its MUTABLE REFERENCE parameters as bound (so `=`
+    writes through them), and its other parameters and slots as owned.
+    """
     _PROGRAM[0] = program
     index = index_for(program, index, src)
     for owner, c, body in executable_bodies(index):
@@ -139,13 +152,21 @@ _MUTABLE_LOCALS: "list[set[str]]" = [set()]
 
 
 def _reference_return_slots(owner) -> "tuple[set[str], set[str]]":
-    """The named return slots of `owner` that are REFERENCE: (immutable, mutable).
+    """Does:    names the return slots of a body's owner that are REFERENCE, split into
+             immutable and mutable.
+    When:    diagnose_reference_op, per body.
+    Expects: owner: the body's owner (a method, operator, INIT or class).
+    Returns: `(immutable, mutable)`, two sets of slot names; both empty for an owner with no
+             named REFERENCE slot.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `RETURNS (REFERENCE K key | STATUS s)` names a slot the body binds with
-    `=@`. It was never in `ref_locals`, so `key = node.key` passed this pass
-    and reached clang as an assignment of a value to a pointer. A `MUTABLE
-    REFERENCE` slot has the same hole until it is bound; after its `=@`, `=`
-    is a write through it, which E3039 answers in V1."""
+    `RETURNS (REFERENCE K key | STATUS s)` names a slot the body binds with `=@`. It was never
+    in `ref_locals`, so `key = node.key` passed this pass and reached clang as an assignment
+    of a value to a pointer. A `MUTABLE REFERENCE` slot has the same hole until it is bound;
+    after its `=@`, `=` is a write through it, which E3039 answers in V1.
+    """
     imm: set[str] = set()
     mut: set[str] = set()
     name = getattr(owner, "return_name", None)
@@ -165,12 +186,29 @@ def _reference_return_slots(owner) -> "tuple[set[str], set[str]]":
 
 
 def _owned_slots(owner) -> set[str]:
-    """The parameters and named return slots of `owner` that are no REFERENCE: a
-    bare `name = …` on one writes an owned value, so the walk knows it as owned
-    from the start (Phase 9 of 11, step 4). A REFERENCE parameter is left out —
-    whether one may be written is not this rule's to answer."""
+    """Does:    names the parameters and return slots of a body's owner that are no REFERENCE.
+    When:    diagnose_reference_op, per body, seeding the walk's owned locals.
+    Expects: owner: the body's owner.
+    Returns: the set of names; a lambda's bare-name parameter (a str, no mode) is left out,
+             as is every REFERENCE or MUTABLE REFERENCE parameter or slot.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A bare `name = …` on one writes an owned value. Whether a REFERENCE parameter may be
+    written is not this rule's to answer.
+    """
 
     def _is_ref(p) -> bool:
+        """Does:    tests whether a parameter or slot is a REFERENCE or MUTABLE REFERENCE, by its
+                 own flags or its type's.
+        When:    _owned_slots, for each parameter and extra return slot.
+        Expects: p: a Param.
+        Returns: True when either carries `is_reference` or `is_mutable_reference`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         t = getattr(p, "type", None)
         return any(
             getattr(x, flag, False)
@@ -199,7 +237,15 @@ def _owned_slots(owner) -> set[str]:
 
 
 def _collect_reference_fields(c) -> set[str]:
-    """Return the set of REFERENCE-typed field names declared on class `c`."""
+    """Does:    names the REFERENCE fields a class declares.
+    When:    diagnose_reference_op, per body.
+    Expects: c: a ClassDecl.
+    Returns: the set of field names with `is_reference`; a MUTABLE REFERENCE field is not
+             included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return {f.name for f in c.fields if getattr(f, "is_reference", False)}
 
 
@@ -211,10 +257,17 @@ def _walk_block(
     src: str,
     owned_locals: "set[str] | None" = None,
 ) -> None:
-    """Walk one block. `ref_locals` is mutated as new REFERENCE locals
-    appear in source order; the analyzer follows simple source-order
-    flow (nested blocks see the enclosing scope's locals but their own
-    additions don't leak out)."""
+    """Does:    walks one block's statements in source order.
+    When:    diagnose_reference_op, per body; _walk_stmt, for each nested block.
+    Expects: stmts: a statement list. c: the class. ref_fields: its REFERENCE fields.
+             ref_locals: the REFERENCE locals in scope. src: the fallback file.
+             owned_locals: the owned locals in scope, or None for an empty set.
+    Returns: nothing.
+    Mutates: ref_locals and owned_locals, as declarations appear. A caller passes a nested
+             block copies, so the nested scope's additions do not leak out.
+    Fails:   never.
+    Errors:  none of its own; E1111 and E3021 propagate from _walk_stmt.
+    """
     if owned_locals is None:
         owned_locals = set()
     for s in stmts:
@@ -232,6 +285,29 @@ def _walk_stmt(
     # VarDecl — track REFERENCE locals so subsequent AssignStmts to
     # them can be checked. Parser-side E1111 already enforces `=@` at
     # the declaration itself.
+    """Does:    checks one statement's assignment operator against its target, and walks its
+             nested blocks.
+    When:    _walk_block, for each statement.
+    Expects: s: a statement. c, ref_fields, ref_locals, src, owned_locals: as for
+             _walk_block.
+    Returns: nothing.
+    Mutates: ref_locals, owned_locals and `_MUTABLE_LOCALS`: a VarDecl files its name under
+             exactly one of them by its declared mode, and an `=@` to an unbound MUTABLE
+             REFERENCE slot takes it out of ref_locals. The verdict ledger, through
+             _vouch_rebound.
+    Fails:   never.
+    Errors:  none of its own; E1111 (through _fire, _judge_chained) for `=` or `:=` on a
+             REFERENCE field, local or chained last field; E3021 (through _check_rebind_rhs)
+             for an `=@` declaration or assignment that binds a temporary.
+
+    THREE kinds of local, not two. A REFERENCE local is read-only through the name, so `=` on
+    it is E1111. A MUTABLE REFERENCE local accepts BOTH operators: `m = m + 1` writes THROUGH
+    the borrow to the referent (I.I.iv(b), asserted by smokes/a1_I_I_iv_b_mutableReference)
+    while `=@` rebinds it. An owned local accepts neither `=@` (E6038, another rule) nor a
+    rebind. A chained target is judged at its last field, found through the declared types.
+    Nested blocks are derived from the statement's fields, so every arm is entered once: an
+    IF's ELSE, a VALUE MATCH arm and its DEFAULT, a WHEN IMPLEMENTS arm and a RECOVER arm.
+    """
     if owned_locals is None:
         owned_locals = set()
     if isinstance(s, VarDecl):
@@ -270,11 +346,11 @@ def _walk_stmt(
             elif s.field in ref_fields or s.field in {
                 f.name for f in (getattr(c, "fields", None) or ())
             }:
-                # The positive branch (Phase 9 of 11, step 4): a REFERENCE field
+                # The positive branch: a REFERENCE field
                 # re-bound with `=@`, or a field of this class that is no REFERENCE.
                 _vouch_rebound(s)
         else:
-            # gh #531: the chain's last field, found through the declared types.
+            # The chain's last field, found through the declared types.
             terminal = _terminal_field(_field_named(c, s.field), chain)
             _judge_chained(s, terminal, src, c)
         # Chained-LHS form: the terminal segment's class is resolved by
@@ -288,7 +364,7 @@ def _walk_stmt(
 
     if isinstance(s, AssignStmt):
         if s.chain:
-            # gh #531: a write into another object's field, judged at its last field.
+            # A write into another object's field, judged at its last field.
             bound = (
                 getattr(getattr(_PROGRAM[0], "symbols", None), "bound_assign_targets", None) or {}
             ).get(getattr(s, "nid", None))
@@ -329,45 +405,25 @@ def _walk_stmt(
     # Nested blocks — recurse with a snapshot of `ref_locals` so the
     # nested scope's additions don't leak back to the parent (mirrors
     # `reference_init_diagnostics.py`'s conservative join). Every block the
-    # statement holds, derived from its fields: the hand-listed descent this
-    # replaces walked an IF's ELSE twice and never entered a VALUE MATCH arm,
-    # its DEFAULT, a WHEN IMPLEMENTS arm or a RECOVER arm (Phase 7 of 11,
-    # step 11).
+    # statement holds, derived from its fields, so every arm is entered once: an
+    # IF's ELSE, a VALUE MATCH arm and its DEFAULT, a WHEN IMPLEMENTS arm and a
+    # RECOVER arm.
     for block in statement_blocks(s):
         _walk_block(block, c, ref_fields, set(ref_locals), src, set(owned_locals))
 
 
-# DEAD-CANDIDATE 2026-10-08 — the hand-listed descent replaced above.
-#     for attr in ("body", "else_body", "then_body", "finally_body"):
-#         nested = getattr(s, attr, None)
-#         if isinstance(nested, list):
-#             _walk_block(nested, c, ref_fields, set(ref_locals), src,
-#                         set(owned_locals))
-#     if isinstance(s, IfStmt):
-#         if s.if_clause is not None:
-#             _walk_block(s.if_clause.body or [], c, ref_fields, set(ref_locals),
-#                         src, set(owned_locals))
-#         for ec in (s.elif_clauses or []):
-#             _walk_block(ec.body or [], c, ref_fields, set(ref_locals), src,
-#                         set(owned_locals))
-#         if s.else_body:
-#             _walk_block(s.else_body, c, ref_fields, set(ref_locals), src,
-#                         set(owned_locals))
-#     if isinstance(s, MatchStmt):
-#         for wc in (s.when_clauses or []):
-#             _walk_block(getattr(wc, "body", []) or [], c, ref_fields,
-#                          set(ref_locals), src, set(owned_locals))
-#         if getattr(s, "none_body", None):
-#             _walk_block(s.none_body, c, ref_fields, set(ref_locals), src,
-#                         set(owned_locals))
-
-
 def _returns_a_borrow(call, program) -> "bool | None":
-    """Does this method call yield a BORROW (its declaration RETURNS REFERENCE
-    or MUTABLE REFERENCE), rather than a value the caller must own?
-
-    None when the callee cannot be resolved — an unresolved call is left alone,
-    the conservative default this file keeps everywhere else."""
+    """Does:    tests whether a method call yields a borrow (its declaration RETURNS REFERENCE
+             or MUTABLE REFERENCE) rather than a value the caller must own.
+    When:    _check_rebind_rhs, for an `=@` whose source is a method call.
+    Expects: call: a MethodCallExpr. program: the analyzed Program.
+    Returns: True when any same-named method on the receiver's class returns a reference;
+             False when none does; None when the callee cannot be resolved.
+    Mutates: nothing.
+    Fails:   returns None, so the call is left alone, with no symbol tables, an untyped or
+             lowercase receiver type, or no method of that name.
+    Errors:  never.
+    """
     expr_types = resolved_table(program) or {}
     tables = getattr(program, "symbols", None)
     if tables is None:
@@ -394,17 +450,26 @@ def _returns_a_borrow(call, program) -> "bool | None":
 
 
 def _check_rebind_rhs(rhs, stmt, c, src: str) -> None:
-    """E3021 — the RHS of `=@` must be something the borrow can outlive.
+    """Does:    reports E3021 when the source of an `=@` is a temporary the borrow cannot
+             outlive: a CREATE, or a method call that returns by value.
+    When:    _walk_stmt, for an `=@` declaration or plain `=@` assignment.
+    Expects: rhs: the source expression, or None. stmt: the binding statement. c: the class.
+             src: the fallback file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for None, any other expression kind, a call that returns a borrow
+             or cannot be resolved, or before diagnose_reference_op has set `_PROGRAM`.
+    Errors:  E3021, fatal, so the build fails; with no CES engine, a SyntaxError naming E3021.
 
-    `=@` binds a borrow, and the LHS being owned is NOT the error: the L-8
-    OWNING -> HANDLE mode flip (smokes/modeFlipSmoke) rebinds an owned local to
-    `holder->storedRef()`, which RETURNS MUTABLE REFERENCE, and that is the
-    feature working. What dangles is a by-value RHS: `w =@ src->view(0, 5)`
-    lowers to `_ev_unique<StringView>(...).get()`, a handle to a temporary
-    destroyed at the end of that very statement. In ASSIGNMENT position that
+    The LHS being owned is NOT the error: the L-8 OWNING -> HANDLE mode flip
+    (smokes/modeFlipSmoke) rebinds an owned local to `holder->storedRef()`, which RETURNS
+    MUTABLE REFERENCE, and that is the feature working. What dangles is a by-value RHS:
+    `w =@ src->view(0, 5)` lowers to `_ev_unique<StringView>(...).get()`, a handle to a
+    temporary destroyed at the end of that very statement. In ASSIGNMENT position that
     reached clang ("no viable conversion from 'ENVZN::StringView *' to
-    '_ev_unique<StringView>'"); in DECLARATION position it was worse, compiling
-    and reading freed storage with no diagnostic at all."""
+    '_ev_unique<StringView>'"); in DECLARATION position it was worse, compiling and reading
+    freed storage with no diagnostic at all.
+    """
     if rhs is None or _PROGRAM[0] is None:
         return
     if isinstance(rhs, CreateExpr):
@@ -439,8 +504,18 @@ def _check_rebind_rhs(rhs, stmt, c, src: str) -> None:
 
 
 def _class_of(type_ref):
-    """The class, STRUCT or UNION a declared type names, or None (a primitive, an
-    array, unresolved); the last field's own flags say whether it is a REFERENCE."""
+    """Does:    finds the class, STRUCT or UNION a declared type names.
+    When:    _terminal_field, following a chain; _walk_stmt, for an AssignStmt chain's root.
+    Expects: type_ref: a TypeRef, or None.
+    Returns: the declaration; a primitive with a backing class (`opaque`) names that class,
+             and a class's own PRIVATE STRUCT is found when exactly one has the name. None
+             for a primitive, an array, or a name that does not resolve.
+    Mutates: nothing.
+    Fails:   returns None with no symbol tables in `_PROGRAM`.
+    Errors:  never.
+
+    The last field's own flags then say whether it is a REFERENCE.
+    """
     if (
         type_ref is None
         or getattr(type_ref, "is_array", False)
@@ -470,12 +545,27 @@ def _class_of(type_ref):
 
 
 def _field_named(cls, name):
+    """Does:    finds a declaration's field by name.
+    When:    _walk_stmt and _terminal_field.
+    Expects: cls: a declaration, or None. name: the field name.
+    Returns: the first field of that name, or None.
+    Mutates: nothing.
+    Fails:   returns None for None or a missing field.
+    Errors:  never.
+    """
     return next((f for f in (getattr(cls, "fields", None) or ()) if f.name == name), None)
 
 
 def _terminal_field(field, rest):
-    """Follow `rest` field names from `field` through each field's declared class;
-    the last field, or None where a link does not resolve."""
+    """Does:    follows a chain of field names from a field through each field's declared
+             class.
+    When:    _walk_stmt, for a chained SelfAssignStmt or AssignStmt.
+    Expects: field: the chain's first field, or None. rest: the remaining field names.
+    Returns: the last field, or None where a link does not resolve.
+    Mutates: nothing.
+    Fails:   returns None for an unresolved link.
+    Errors:  never.
+    """
     for name in rest:
         if field is None:
             return None
@@ -484,8 +574,16 @@ def _terminal_field(field, rest):
 
 
 def _judge_chained(stmt, terminal, src: str, c) -> None:
-    """E1111 for a chained target: a REFERENCE last field takes only `=@`. A target
-    whose chain does not resolve is not judged."""
+    """Does:    applies E1111 to a chained target: a REFERENCE last field takes only `=@`.
+    When:    _walk_stmt, for a chained SelfAssignStmt or AssignStmt.
+    Expects: stmt: the assignment. terminal: its last field, or None. src: the fallback file.
+             c: the class.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_rebound, for a last field that is neither a
+             misused REFERENCE nor a MUTABLE REFERENCE.
+    Fails:   does nothing when the chain did not resolve.
+    Errors:  none of its own; E1111 through _fire.
+    """
     if terminal is None:
         return
     if getattr(terminal, "is_reference", False) and stmt.op != "=@":
@@ -495,6 +593,16 @@ def _judge_chained(stmt, terminal, src: str, c) -> None:
 
 
 def _vouch_rebound(stmt) -> None:
+    """Does:    vouches REFERENCE_TARGET_REBOUND for an assignment that writes no REFERENCE
+             with `=` or `:=`.
+    When:    _walk_stmt and _judge_chained, on their positive branches.
+    Expects: stmt: the assignment statement.
+    Returns: nothing.
+    Mutates: the ledger of the program in `_PROGRAM`.
+    Fails:   does nothing when no ledger is open, the node has no entry, or it does not owe
+             the obligation.
+    Errors:  never.
+    """
     program = _PROGRAM[0]
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(stmt):
@@ -507,16 +615,20 @@ def _vouch_rebound(stmt) -> None:
 
 
 def _fire(stmt, src: str, c=None) -> None:
-    """Report E1111 for a single offending assignment.
+    """Does:    reports E1111 for one assignment that writes a REFERENCE without `=@`.
+    When:    _walk_stmt and _judge_chained.
+    Expects: stmt: the assignment. src: the MODULE path, the fallback. c: the class, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E1111, fatal, so the build fails; with no CES engine, a SyntaxError naming
+             E1111.
 
-    `src` is the MODULE path, so a report built on it alone points the
-    developer at a directory rather than at the line. The class's own
-    `source_file` is the file the statement is in (one class per file), and
-    is preferred whenever the caller can supply it — which both call sites
-    now can. `src` remains the fallback for a class carrying no source file."""
-    # #15 Phase 3 — this site's hand-rolled getattr pair was the ONE precedent
-    # for reading a column; `ces.span_of` is now that reader for everyone, so
-    # the one-off becomes the general case.
+    `src` alone would point the developer at a directory rather than the line, so the class's
+    own `source_file` (one class per file) is preferred whenever the caller supplies it, which
+    both call sites do. The column comes from `at=`.
+    """
+    # `ces.span_of` reads the column, as it does for every report.
     line = getattr(stmt, "line", 0)
     _fsrc = (getattr(c, "source_file", "") or src) if c is not None else src
     if ces._ces:
@@ -526,24 +638,31 @@ def _fire(stmt, src: str, c=None) -> None:
     )
 
 
-# ── Bug #32: `=@` LHS must be a REFERENCE field ──────────────────────
-# Extracted from module_driver.py (analyzer-pass / diagnostic-module
-# split).
+# ── `=@` LHS must be a REFERENCE field ──────────────────────────────
 
 
 def _reject_rebind_on_non_reference(program: "Program", index=None) -> None:
-    """Bug #32 — `=@` LHS must be a REFERENCE field (or HANDLE-mode local;
-    that case is handled by Bug #30 in `_validate_local_handles`).
+    """Does:    reports E1122 for an `=@` whose target is a field of this class that is not a
+             REFERENCE or MUTABLE REFERENCE.
+    When:    the analyzer pipeline's `reject_rebind_non_reference` pass (pipeline_definition);
+             tests/test_passes.py, tests/test_mono_census_fixes.py.
+    Expects: program: the analyzed Program. index: the pipeline's node index, or None to
+             build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   a chained target (`.head.next.prev_ref =@ .x`) is trusted, not judged: per-class
+             field lookup along the chain is V2 work.
+    Errors:  E1122, fatal, so the build fails; with no CES engine, a SyntaxError naming E1122.
 
-    Bug #29's `_validate_reference_fields` already verifies REFERENCE-
-    field `=@` sites, but it only walks classes that have at least one
-    REFERENCE field. The remaining gap closed here: `=@` on a non-
-    REFERENCE field in any class — including classes without any
-    REFERENCE fields — must produce a clear diagnostic instead of the
-    silently-broken raw-pointer-into-value-field emit.
+    `_validate_reference_fields` (reference_field_diagnostics) checks REFERENCE-field `=@`
+    sites, but only in classes that have a REFERENCE field; a HANDLE-mode local is checked in
+    `_validate_local_handles`. This closes the rest: `=@` on a plain field in any class, which
+    would emit a raw pointer into a value field. Every executable body is checked. The report
+    names the STATEMENT's own file and span, never the class's: an instance's or an included
+    body can come from another file, and pairing the class's file with the statement's line
+    pointed at an unrelated line (`Array.ev:61`, a doc comment).
     """
-    # Every executable body — CLEANUP and CONVERSIONS operators were never
-    # checked (Phase 7 of 11, step 11).
+    # Every executable body, CLEANUP and CONVERSIONS operators included.
     index = index_for(program, index, getattr(program, "source_file", "") or "")
     for owner, c, mbody in executable_bodies(index):
         ref_field_names = {

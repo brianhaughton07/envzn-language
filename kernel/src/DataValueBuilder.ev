@@ -1,8 +1,5 @@
 /*
- DataValueBuilder.ev — the document Serializer backend. Receives a flat event
- stream (put-scalar / beginArray / putKey / beginObject / ...) and builds a
- DataValue document. The DOM-materialise side of serialization:
- `x->serialize(builder)` yields `x` as a DataValue.
+ DataValueBuilder.ev — the DataValueBuilder class, a Serializer that builds a DataValue.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -12,45 +9,41 @@
 MODULE ENVZN
 
 
-/// The document Serializer backend (ported from benchmarks/s09_json/envzn_newJson,
-/// serde-explicit-codecs design §6).
+/// A Serializer that builds a DataValue: `x->serialize(builder)` turns x into a document.
+/// Read it with result(), which copies, or takeResult(), which moves the document out.
 ///
-/// No frame object per container: one shared scratch stack. A container notes its
-/// base; its children are pushed as they arrive (array: one entry per element;
-/// object: key id, value); at its end they pop back into the document's pools —
-/// last first, so each lands at its final slot — until the scratch is back at base.
-///
-/// The typed events (`putInt64` / `putUint64` / `putFloat64`) store their node
-/// directly, and the byte events (`putStringBytes` / `putKeyBytes`) copy their window
-/// straight into the document's pools; the String forms encode to UTF-8 first.
-///
-/// `result()` hands back a copy and keeps the builder; `takeResult()` MOVES the
-/// document out and leaves the builder empty.
+/// There is no frame object per container. Children pile up on one scratch stack, and the
+/// container's end pops them into the document's pools last first, so each lands in its
+/// final slot. The String events encode to UTF-8 first; the byte events copy straight in.
 FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
     INTERNAL DataValue doc
     INTERNAL int64[] scratch
     INTERNAL int64[] frames          // scratch base of each open container
+    INTERNAL boolean[] frameIsObject // per open container: TRUE for an object, FALSE for an array
     INTERNAL boolean hasRoot
-    INTERNAL binary[] keyTmp         // putKey(String)'s UTF-8, before interning
+    INTERNAL binary[] keyTmp         // a String's UTF-8, before it is copied in
 
+    /// Creates a builder with an empty document.
     INIT() {
         .doc := CREATE DataValue()
         .scratch := CREATE(1024)
         .frames := CREATE(64)
+        .frameIsObject := CREATE(64)
         .hasRoot = FALSE
         .keyTmp := CREATE(64)
     }
 
-    // Pre-sized for about `sizeHint` bytes of JSON text (see DataValue.INIT(int64)).
+    /// Creates a builder whose document is sized for about sizeHint bytes of source text.
     INIT(int64 sizeHint) {
         .doc := CREATE DataValue(sizeHint)
         .scratch := CREATE(1024)
         .frames := CREATE(64)
+        .frameIsObject := CREATE(64)
         .hasRoot = FALSE
         .keyTmp := CREATE(64)
     }
 
-    // A finished value: the document root, or the next child of the open container.
+    /// Places finished node v: as the root, or as the next child of the open container.
     PRIVATE MODIFY METHOD emit(int64 v) {
         IF .frames.length == 0 THEN {
             .doc->setRoot(v)
@@ -59,19 +52,24 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         ELSE { .scratch[.scratch.length] = v }
     }
 
+    /// Removes and returns the top of the scratch stack.
     PRIVATE MODIFY METHOD popScratch() RETURNS int64 {
         RETURN (.scratch->remove(.scratch.length - 1))
     }
 
-    // The typed number events store their node directly: no `number` is built.
+    /// Adds an integer node holding v.
+    ///
+    /// Fails:   never.
     MODIFY METHOD putInt64(int64 v) RETURNS STATUS {
         emit(.doc->addNode(DataNodeKind.JINT, v, 0, 0.0))
         RETURN (SUCCESS)
     }
 
-    // A uint64 that fits int64 is a JINT, so the node kind depends on the value, never
-    // on which event carried it; past INT64_MAX it is a JUINT, its bits in `p`.
+    /// Adds an integer node holding v; past int64 it reads back as an UNSIGNED number.
+    ///
+    /// Fails:   never.
     MODIFY METHOD putUint64(uint64 v) RETURNS STATUS {
+        // The node kind depends on the value, never on which event carried it.
         IF (v AS int64) THEN {
             int64 i = $RETURNED
             emit(.doc->addNode(DataNodeKind.JINT, i, 0, 0.0))
@@ -81,16 +79,25 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (SUCCESS)
     }
 
+    /// Adds a float node holding v.
+    ///
+    /// Fails:   never.
     MODIFY METHOD putFloat64(float64 v) RETURNS STATUS {
         emit(.doc->addNode(DataNodeKind.JFLT, 0, 0, v))
         RETURN (SUCCESS)
     }
 
+    /// Adds a null node.
+    ///
+    /// Fails:   never.
     MODIFY METHOD putNull() RETURNS STATUS {
         emit(.doc->addNode(DataNodeKind.JNULL, 0, 0, 0.0))
         RETURN (SUCCESS)
     }
 
+    /// Adds a boolean node holding v.
+    ///
+    /// Fails:   never.
     MODIFY METHOD putBool(boolean v) RETURNS STATUS {
         int64 b = 0
         IF v THEN { b = 1 }
@@ -98,7 +105,9 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (SUCCESS)
     }
 
-    // The rest of the tower: a boxed number lands as the node its arm names.
+    /// Adds the node v's kind names: integer, unsigned or float.
+    ///
+    /// Fails:   never.
     MODIFY METHOD putNumber(number v) RETURNS STATUS {
         IF v->kind() == NumberKind.INTEGER THEN {
             IF (v AS int64) THEN {
@@ -115,18 +124,30 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (putFloat64(v INTO float64))
     }
 
+    /// Adds a string node, copying the UTF-8 bytes src[off ..< off + len].
+    ///
+    /// Cost:    O(len).
+    /// Fails:   never.
     MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
         int64 at = .doc->addBytes(src, off, len)
         emit(.doc->addNode(DataNodeKind.JSTR, at, len, 0.0))
         RETURN (SUCCESS)
     }
 
+    /// Adds a string node holding v.
+    ///
+    /// Cost:    O(length of v).
+    /// Fails:   never.
     MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS {
         .keyTmp->clear()
         TextEncoding.appendUTF8(.keyTmp, v, 0, v->length())
         RETURN (putStringBytes(.keyTmp, 0, .keyTmp.length))
     }
 
+    /// Names the next member of the open object with the UTF-8 bytes src[off ..< off + len].
+    ///
+    /// Cost:    O(len), interning the key.
+    /// Fails:   STATUS FAILURE when no container is open.
     MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
         IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: putKey with no frame")) }
         int64 id = .doc->internKey(src, off, len)
@@ -134,24 +155,42 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (SUCCESS)
     }
 
+    /// As putKeyBytes, for a String key.
     MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS {
         .keyTmp->clear()
         TextEncoding.appendUTF8(.keyTmp, key, 0, key->length())
         RETURN (putKeyBytes(.keyTmp, 0, .keyTmp.length))
     }
 
+    /// Opens an array; the values that follow are its elements until endArray.
+    ///
+    /// Fails:   never.
     MODIFY METHOD beginArray() RETURNS STATUS {
         .frames[.frames.length] = .scratch.length
+        .frameIsObject[.frameIsObject.length] = FALSE
         RETURN (SUCCESS)
     }
 
+    /// Opens an object; key and value pairs follow until endObject.
+    ///
+    /// Fails:   never.
     MODIFY METHOD beginObject() RETURNS STATUS {
         .frames[.frames.length] = .scratch.length
+        .frameIsObject[.frameIsObject.length] = TRUE
         RETURN (SUCCESS)
     }
 
+    /// Closes the open container as an array of the values added since it opened.
+    ///
+    /// Cost:    O(elements).
+    /// Fails:   STATUS FAILURE when no container is open, or the open one is
+    ///          an object.
     MODIFY METHOD endArray() RETURNS STATUS {
         IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: end with no frame")) }
+        IF .frameIsObject[.frameIsObject.length - 1] THEN {
+            RETURN (FAILURE("DataValueBuilder: endArray with an object open"))
+        }
+        $? = .frameIsObject->remove(.frameIsObject.length - 1)
         int64 base = .frames->remove(.frames.length - 1)
         int64 n = .scratch.length - base
         int64 first = .doc->itemsEnd()
@@ -163,8 +202,22 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (SUCCESS)
     }
 
+    /// Closes the open container as an object of the key and value pairs added since it opened.
+    ///
+    /// Cost:    O(members).
+    /// Fails:   STATUS FAILURE when no container is open, the open one is an
+    ///          array, or its last key has no value.
     MODIFY METHOD endObject() RETURNS STATUS {
         IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: end with no frame")) }
+        IF NOT .frameIsObject[.frameIsObject.length - 1] THEN {
+            RETURN (FAILURE("DataValueBuilder: endObject with an array open"))
+        }
+        // Keys and values alternate on the scratch stack, so an odd count is a key with no value.
+        int64 open = .frames[.frames.length - 1]
+        IF ((.scratch.length - open) % 2) != 0 THEN {
+            RETURN (FAILURE("DataValueBuilder: endObject after a key with no value"))
+        }
+        $? = .frameIsObject->remove(.frameIsObject.length - 1)
         int64 base = .frames->remove(.frames.length - 1)
         int64 n = (.scratch.length - base) / 2
         int64 first = .doc->membersEnd()
@@ -177,8 +230,10 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (SUCCESS)
     }
 
-    // The live surface: result() hands back a copy; takeResult() MOVES the document out
-    // (the builder dies with the call, so a copy would be a full-document clone for nothing).
+    /// Returns a copy of the built document and keeps the builder.
+    ///
+    /// Cost:    O(size of the document).
+    /// Fails:   STATUS FAILURE when nothing has been built.
     METHOD result() RETURNS (DataValue value | STATUS status) {
         IF .hasRoot THEN {
             value := .doc->clone()
@@ -188,10 +243,14 @@ FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
         RETURN (status)
     }
 
+    /// Moves the built document out and leaves the builder empty.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when nothing has been built.
     MODIFY METHOD takeResult() RETURNS (DataValue value | STATUS status) {
         IF .hasRoot THEN {
             value := .doc
-            .doc := CREATE DataValue()                 // small: the builder is done
+            .doc := CREATE DataValue()
             .hasRoot = FALSE
             RETURN (value)
         }

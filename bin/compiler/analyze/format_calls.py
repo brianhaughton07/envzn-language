@@ -6,7 +6,7 @@
 # SPDX-License-Identifier: MIT
 #
 # A format call takes its arguments as `FormatArgument...` (kernel
-# FormatArgument.ev; format-argument-design.md). A developer writes the values —
+# FormatArgument.ev). A developer writes the values —
 # `("$1 of $2")->format(n, name)` — and this pass, between run 1 (which typed the
 # receivers) and run 2 (the analysis), writes the construction the call means:
 #
@@ -23,7 +23,7 @@
 #
 # Every CREATE it writes carries `format_arg`: it is built inside the call's own
 # expression, so what it borrows outlives the call. A `String.format` call is
-# pointed at `Formatter.format`, the one renderer (format-argument-design Q2);
+# pointed at `Formatter.format`, the one renderer;
 # String cannot depend on Formatter in the kernel's header order, so the call is
 # what moves, not the body.
 #
@@ -31,9 +31,10 @@
 # becomes `CREATE FormatArgument(x)` like any other, and run 2 decides it per
 # instance, where the type is concrete.
 #
-# Two diagnostics: E8023, a tenth argument (only `$1`–`$9` can be reached), and —
-# in run 2, `diagnose_format_argument_confinement` — E8024, a FormatArgument named
-# anywhere but as the element of a format parameter.
+# Three diagnostics: E8023, a tenth argument (only `$1`–`$9` can be reached);
+# W10090, a value-class argument that does not implement Formattable (it prints
+# `[??]`); and — in run 2, `diagnose_format_argument_confinement` — E8024, a
+# FormatArgument named anywhere but as the element of a format parameter.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -60,7 +61,16 @@ MAX_ARGUMENTS = 9  # `$1` … `$9`
 
 
 def _span_like(node, src):
-    """Give a synthesized node the span of the source node it stands for."""
+    """Does:    gives a synthesized node the span of the source node it stands for: its
+             source_file, line, col, end_line and end_col, where both have the field.
+    When:    _wrap, _call_site_argument, _value_class_argument and _to_formatter, on every
+             node the rewrite builds.
+    Expects: node: the synthesized node. src: the source node.
+    Returns: `node`.
+    Mutates: the span fields of `node`.
+    Fails:   never.
+    Errors:  never.
+    """
     for f in ("source_file", "col", "end_line", "end_col", "line"):
         if hasattr(src, f) and hasattr(node, f):
             setattr(node, f, getattr(src, f))
@@ -68,7 +78,15 @@ def _span_like(node, src):
 
 
 def _wrap(a, replaced=None):
-    """One `FormatArgument...` argument as the CREATE that builds it."""
+    """Does:    builds one `FormatArgument...` argument as the CREATE that builds it.
+    When:    rewrite_format_calls' rewrite, for each tail argument.
+    Expects: a: the argument to construct from. replaced: the argument it replaced, or None.
+    Returns: a `CREATE FormatArgument(a)` with a's span, `format_arg` set and
+             `format_replaced` holding `replaced`.
+    Mutates: nothing outside the new node.
+    Fails:   never.
+    Errors:  never.
+    """
     c = _span_like(CreateExpr(class_name=FORMAT_ARGUMENT, args=[a]), a)
     c.format_arg = True
     c.format_replaced = replaced
@@ -76,8 +94,17 @@ def _wrap(a, replaced=None):
 
 
 def _format_tail(method_decls, call) -> int | None:
-    """The index where the `FormatArgument...` tail starts, when one of these
-    overloads ends in it and takes this call's fixed arguments; else None."""
+    """Does:    finds the index where the `FormatArgument...` tail starts, when one of these
+             overloads ends in it and takes this call's fixed arguments.
+    When:    rewrite_format_calls' rewrite.
+    Expects: method_decls: the receiver class's methods of the call's name. call: the
+             MethodCallExpr.
+    Returns: the tail's index (the number of fixed parameters) for the first overload that
+             fits; None when none does.
+    Mutates: nothing.
+    Fails:   returns None when no overload ends in a variadic FormatArgument parameter.
+    Errors:  never.
+    """
     n = len(call.args or [])
     for m in method_decls:
         ps = list(getattr(m, "params", None) or [])
@@ -91,6 +118,17 @@ def _format_tail(method_decls, call) -> int | None:
 
 
 def _receiver_class(call, enclosing, expr_types) -> str | None:
+    """Does:    names the class a format call's receiver is.
+    When:    rewrite_format_calls' rewrite.
+    Expects: call: the MethodCallExpr. enclosing: the name of the class the call sits in.
+             expr_types: run 1's types, between runs.
+    Returns: `enclosing` for SELF; "String" for a string literal, typed or not (a
+             dependency's template); otherwise the receiver type's head name, or a VarRef's
+             own name (a singleton or namespace by name); None when none can be read.
+    Mutates: nothing.
+    Fails:   returns None for an untyped receiver that is not a VarRef.
+    Errors:  never.
+    """
     obj = call.obj
     if isinstance(obj, SelfRef):
         return enclosing
@@ -110,10 +148,17 @@ _CHAR_ARRAY_HEADS = ("char", "char32")  # the arrays with an `INTO String` (Char
 
 
 def _call_site_argument(a, expr_types, tables, src):
-    """(the argument to build the FormatArgument from, the one it replaced or None).
-    Two kinds of argument are decided here, where run 1's types are in view: a
-    character array (an error's `message` / `cause`) is formatted as the String
-    `INTO String` makes of it, and a value class as `_value_class_argument` says."""
+    """Does:    decides what one format argument is built from, where run 1's types are in view:
+             a character array (an error's `message` / `cause`) is formatted as the String
+             `INTO String` makes of it, and a value class as _value_class_argument says.
+    When:    rewrite_format_calls' rewrite, for each tail argument.
+    Expects: a: the argument. expr_types: run 1's types. tables: the SymbolTables. src: the
+             source file, for a warning's location.
+    Returns: (the argument to build the FormatArgument from, the one it replaced or None).
+    Mutates: nothing outside the nodes it builds.
+    Fails:   returns (a, None) for any other argument.
+    Errors:  W10090, through _value_class_argument.
+    """
     t = resolved_of(expr_types, a)
     if t is not None and is_dynamic_array(t) and head_name(t) in _CHAR_ARRAY_HEADS:
         from compiler.common.ast_nodes import ConvertExpr
@@ -123,14 +168,25 @@ def _call_site_argument(a, expr_types, tables, src):
 
 
 def _value_class_argument(a, expr_types, tables, src):
-    """A VALUE CLASS argument, decided here (Brian, 2026-10-29: option 1). A value
-    class's static type is its exact type, so no run-time test is needed: one
-    that implements Formattable is formatted as the text its `toString()` makes
-    (a STRING over a temporary that lives for the call), and one that does not
-    is UNKNOWN — `[??]` — with W10090, and the argument it replaces is returned
-    beside it for the CREATE to keep (`format_replaced`). It is not borrowed as `REFERENCE
-    Formattable`: a value class does not bind to a REFERENCE interface parameter
-    (gh #496). Anything else is returned unchanged, with None."""
+    """Does:    decides a VALUE CLASS argument: one that
+             implements Formattable is formatted as the text its `toString()` makes (a STRING
+             over a temporary that lives for the call), and one that does not is UNKNOWN,
+             printed `[??]`.
+    When:    _call_site_argument.
+    Expects: a: the argument. expr_types: run 1's types. tables: the SymbolTables. src: the
+             source file.
+    Returns: (`a->toString()`, None) for a Formattable value class; (`FormatKind.UNKNOWN`, a)
+             for another value class, the replaced argument kept for the CREATE
+             (`format_replaced`); (a, None) for anything else.
+    Mutates: nothing outside the nodes it builds.
+    Fails:   returns (a, None) for a primitive, an array, an untyped argument or a non-value
+             class.
+    Errors:  W10090 for a value class that does not implement Formattable.
+
+    A value class's static type is its exact type, so no run-time test is needed. It is not
+    borrowed as `REFERENCE Formattable`: a value class does not bind to a REFERENCE interface
+    parameter.
+    """
     from compiler.common import primitives
     from compiler.common.ast_nodes import ClassKind, FieldAccess, VarRef
 
@@ -159,6 +215,14 @@ def _value_class_argument(a, expr_types, tables, src):
 
 
 def implements_formattable(class_name: str, tables) -> bool:
+    """Does:    tests whether a class implements Formattable.
+    When:    _value_class_argument and _warn_if_not_formattable.
+    Expects: class_name: the class's name. tables: the SymbolTables.
+    Returns: True when the type hierarchy says the class implements Formattable.
+    Mutates: nothing; builds a hierarchy when the tables carry none, without storing it.
+    Fails:   never.
+    Errors:  none of its own; an error from build_type_hierarchy propagates.
+    """
     from compiler.analyze.type_hierarchy import build_type_hierarchy
 
     h = getattr(tables, "hierarchy", None) or build_type_hierarchy(tables)
@@ -166,6 +230,15 @@ def implements_formattable(class_name: str, tables) -> bool:
 
 
 def report_not_formattable(arg, type_name: str, src: str) -> None:
+    """Does:    warns that a format argument prints `[??]` because its type does not implement
+             Formattable.
+    When:    _value_class_argument and _warn_if_not_formattable.
+    Expects: arg: the argument node. type_name: its type's name. src: the fallback source file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine active.
+    Errors:  W10090, a warning.
+    """
     detail = f"`{type_name}` does not implement Formattable, so this argument prints `[??]`"
     if ces._ces:
         ces._ces.report_warning(
@@ -179,6 +252,16 @@ def report_not_formattable(arg, type_name: str, src: str) -> None:
 
 
 def _report_too_many(call, n: int, src: str) -> None:
+    """Does:    reports a format call with more than nine arguments: a template reaches `$1` to
+             `$9`, so the tenth and every one after could never print.
+    When:    rewrite_format_calls' rewrite.
+    Expects: call: the format call. n: its argument count. src: the fallback source file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E8023, reported with stop_compilation off, so the rewrite goes on and the build
+             fails. With no CES engine, a ValueError naming E8023.
+    """
     detail = (
         f"this format call passes {n} arguments; a template reaches `$1` to "
         f"`$9`, so the tenth and every one after it could never print"
@@ -198,11 +281,21 @@ def _report_too_many(call, n: int, src: str) -> None:
 
 
 def _to_formatter(call, receiver_class, args, tail) -> None:
-    """`s->format(…)` → `CREATE Formatter()->format(s, …)` and
-    `s->formatWith(mode, …)` → `CREATE Formatter(mode)->format(s, …)`: a format
-    call on a String or a DynamicString (whose text is read with `toString()`) is
-    compiled against the one renderer. Their own bodies are unreachable: neither
-    class may depend on Formatter in the kernel's header order."""
+    """Does:    points a String or DynamicString format call at the one renderer:
+             `s->format(...)` becomes `CREATE Formatter()->format(s, ...)` and
+             `s->formatWith(mode, ...)` becomes `CREATE Formatter(mode)->format(s, ...)`, a
+             DynamicString's text read with `toString()`.
+    When:    rewrite_format_calls' rewrite, after the tail is wrapped, or for a forwarded pack.
+    Expects: call: the MethodCallExpr. receiver_class: its receiver's class name. args: the
+             call's arguments. tail: the index where the pack starts.
+    Returns: nothing.
+    Mutates: the call's obj, method and args.
+    Fails:   does nothing for another receiver class or another method.
+    Errors:  never.
+
+    The String and DynamicString bodies are unreachable: neither class may depend on
+    Formatter in the kernel's header order, so the call is what moves.
+    """
     if receiver_class not in ("String", "DynamicString") or call.method not in (
         "format",
         "formatWith",
@@ -220,14 +313,25 @@ def _to_formatter(call, receiver_class, args, tail) -> None:
 
 
 def rewrite_format_calls(program: "Program", dependency_templates=()) -> None:
-    """Rewrite every `FormatArgument...` call's tail in place (see the header).
+    """Does:    rewrites every `FormatArgument...` call's tail in place into the CREATEs it
+             means, and points String / DynamicString format calls at Formatter (see the
+             file header).
+    When:    analyze/driver (analyze_program, analyze_single_file), between run 1 (the
+             resolution prefix, which typed the receivers) and run 2 (the analysis).
+    Expects: program: the Program after run 1, carrying symbols. dependency_templates: the
+             generics a dependency publishes, re-parsed from its source and instantiated
+             here, so their format calls are rewritten here too.
+    Returns: nothing.
+    Mutates: the format calls in every class body, CONVERSIONS host and dependency template.
+    Fails:   does nothing when the program has no symbol tables; leaves a call it cannot
+             place unchanged, and an instance copy already rewritten.
+    Errors:  E8023 for a tenth argument; W10090 for a value class that is not Formattable.
 
-    `dependency_templates`: the generics a dependency publishes, re-parsed from
-    its source and instantiated here, so their format calls are rewritten here
-    too. Run 1 typed none of their nodes; a receiver in one is found only by
-    its shape (a string literal), which is every receiver a published template
-    has today. Their node ids are fresh (restamp_nids), so this program's
-    expr_types answers nothing about them rather than something wrong."""
+    Run 1 typed none of the dependency templates' nodes; a receiver in one is found only by
+    its shape (a string literal), which is every receiver a published template has today.
+    Their node ids are fresh (restamp_nids), so this program's expr_types answers nothing
+    about them rather than something wrong.
+    """
     tables = getattr(program, "symbols", None)
     if tables is None:
         return
@@ -237,12 +341,30 @@ def rewrite_format_calls(program: "Program", dependency_templates=()) -> None:
     decls: dict = {}
 
     def methods_of(name):
+        """Does:    lists a class's methods, cached by name.
+        When:    rewrite, for the receiver class.
+        Expects: name: a class name, or a falsy value.
+        Returns: the class's methods; empty when the name is unknown or empty.
+        Mutates: the closure's cache.
+        Fails:   returns an empty list for an unknown class.
+        Errors:  never.
+        """
         if name not in decls:
             d = tables.lookup_class(name) if name else None
             decls[name] = list(getattr(d, "methods", None) or []) if d is not None else []
         return decls[name]
 
     def rewrite(call, enclosing):
+        """Does:    rewrites one call whose receiver's method ends in a `FormatArgument...` tail.
+        When:    walk, after the call's arguments and receiver are walked.
+        Expects: call: a MethodCallExpr. enclosing: the name of the class it sits in.
+        Returns: nothing.
+        Mutates: the call's args (and obj and method, through _to_formatter).
+        Fails:   does nothing for an unknown receiver, a method with no format tail, or a call
+                 already rewritten. A forwarded pack (a `FormatArgument...` parameter passed on
+                 whole, `f->format(tmpl, args)` inside Stdio.formatPrint) is only re-pointed.
+        Errors:  E8023, through _report_too_many; W10090 through _call_site_argument.
+        """
         rc = _receiver_class(call, enclosing, expr_types)
         if not rc:
             return
@@ -283,6 +405,16 @@ def rewrite_format_calls(program: "Program", dependency_templates=()) -> None:
     }
 
     def walk(node, enclosing):
+        """Does:    walks a node tree depth-first and rewrites every MethodCallExpr in it, innermost
+                 first.
+        When:    rewrite_format_calls, over each class's, template's and CONVERSIONS host's bodies.
+        Expects: node: a node, a list or tuple of nodes, or a scalar. enclosing: the class name.
+        Returns: nothing.
+        Mutates: the calls it rewrites.
+        Fails:   skips scalars, TypeRefs, non-dataclass values, and fields that hold types or
+                 metadata, never code (`origin` / `template_args` share nodes with others).
+        Errors:  none of its own; rewrite's diagnostics.
+        """
         if node is None or isinstance(node, (str, bytes, int, float, bool)):
             return
         if isinstance(node, (list, tuple)):
@@ -330,7 +462,7 @@ def rewrite_format_calls(program: "Program", dependency_templates=()) -> None:
         )
 
 
-# ── E8024 — a FormatArgument outside a format call (format-argument-design §7.5) ─
+# ── E8024 — a FormatArgument outside a format call ──────────────────────────────
 # A FormatArgument may borrow, so it is confined to the format call that built it:
 # the element of a `FormatArgument...` parameter, or a `REFERENCE FormatArgument[]`
 # or `REFERENCE FormatArgument` parameter of a renderer. A field, a local, a return, any other parameter, an
@@ -338,6 +470,14 @@ def rewrite_format_calls(program: "Program", dependency_templates=()) -> None:
 # FormatArgument class (its INITs and accessors) is the one place it is the type
 # of SELF.
 def _names_format_argument(t) -> bool:
+    """Does:    tests whether a TypeRef names FormatArgument, at any depth of its type arguments.
+    When:    diagnose_format_argument_confinement and _format_argument_locals.
+    Expects: t: a TypeRef, or None.
+    Returns: True when it or a type argument is FormatArgument; False for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return False
     if getattr(t, "name", None) == FORMAT_ARGUMENT:
@@ -346,6 +486,16 @@ def _names_format_argument(t) -> bool:
 
 
 def _confine_report(node, src, detail) -> None:
+    """Does:    reports a FormatArgument named outside a format call.
+    When:    diagnose_format_argument_confinement.
+    Expects: node: the field, parameter, method or local. src: the fallback source file.
+             detail: the message's detail line.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E8024, reported with stop_compilation off, so the build fails. With no CES
+             engine, a ValueError naming E8024.
+    """
     if ces._ces:
         ces._ces.report_error(
             8024,
@@ -361,6 +511,25 @@ def _confine_report(node, src, detail) -> None:
 
 
 def diagnose_format_argument_confinement(program: "Program", index=None) -> None:
+    """Does:    confines FormatArgument to the format call that built it: the element of a
+             `FormatArgument...` parameter, or a `REFERENCE FormatArgument[]` or `REFERENCE
+             FormatArgument` parameter of a renderer. A field,
+             a local, a return, or any other parameter could outlive what it borrows.
+    When:    the analyzer pipeline's format_argument_confinement pass (pipeline_definition);
+             tests/test_census_drive_2026_11_29.py, tests/test_obligation_applicability.py.
+    Expects: program: the Program. index: the node index (unused).
+    Returns: nothing.
+    Mutates: the verdict ledger: FORMAT_ARGUMENT_CONFINED on each FormatArgument local of the
+             primitive NativeArray carrier.
+    Fails:   skips the kernel's own FormatArgument class, the one place it is the type of
+             SELF.
+    Errors:  E8024 for each field, parameter, return type or local that names one.
+
+    The carrier of a `FormatArgument...` pack is the primitive NativeArray instance: behind
+    the switch gate the pack IS `NativeArray[FormatArgument]`, whose generic bodies
+    (remove, clone, ...) are the array's, not a developer's escape. The confinement holds at
+    every use of the pack, so the carrier's own FormatArgument locals are vouched confined.
+    """
     from compiler.analyze.acceptance.obligations import FORMAT_ARGUMENT_CONFINED
     from compiler.analyze.acceptance.proof import vouch
 
@@ -372,7 +541,7 @@ def diagnose_format_argument_confinement(program: "Program", index=None) -> None
             c, "is_primitive", False
         ):
             # The carrier of a `FormatArgument...` pack itself: behind the switch
-            # gate the pack IS `NativeArray[FormatArgument]` (§19.2), whose generic
+            # gate the pack IS `NativeArray[FormatArgument]`, whose generic
             # bodies (remove, clone, …) are the array's, not a developer's escape.
             # The confinement holds at every use of the pack, checked above, so
             # the carrier's own FormatArgument locals are proven confined.
@@ -427,7 +596,15 @@ def diagnose_format_argument_confinement(program: "Program", index=None) -> None
 
 
 def _format_argument_locals(method):
-    """Every local declared with a FormatArgument in its type, in `method`'s body."""
+    """Does:    yields every local declared with a FormatArgument in its type, in `method`'s
+             body, nested blocks included.
+    When:    diagnose_format_argument_confinement.
+    Expects: method: a method or INIT declaration, or None.
+    Returns: a generator of VarDecl nodes; nothing for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.ast_nodes import VarDecl
 
     if method is None:
@@ -448,7 +625,7 @@ def _format_argument_locals(method):
                     stack.append(v)
 
 
-# ── run 2: which format arguments are HANDLES (format-argument-design §4) ────
+# ── run 2: which format arguments are HANDLES ────────────────────────────────
 # A format argument that is a class or interface object, a FOREIGN_TYPE pointer,
 # an array, or EMPTY is a handle no FormatArgument INIT takes. It is marked
 # `format_object`, the call-site checker leaves it alone, and build_ir lowers it
@@ -458,6 +635,18 @@ TEXT_TYPES = frozenset({"String", "DynamicString", "ByteBuffer", "DynamicByteBuf
 
 
 def is_format_handle(arg, expr_types, tables) -> bool:
+    """Does:    tests whether a format argument is a handle no FormatArgument INIT takes: EMPTY,
+             an array, a FOREIGN_TYPE pointer, an interface, or a class that is neither a
+             primitive class nor a value class.
+    When:    classify_format_arguments.
+    Expects: arg: the argument expression. expr_types: the resolved expression types.
+             tables: the SymbolTables.
+    Returns: True for a handle; False for text, a primitive, an unknown name or an untyped
+             argument.
+    Mutates: nothing.
+    Fails:   returns False when the argument is untyped.
+    Errors:  never.
+    """
     from compiler.common import primitives
 
     if type(arg).__name__ == "NoneLit":
@@ -490,9 +679,18 @@ def is_format_handle(arg, expr_types, tables) -> bool:
 
 
 def _warn_if_not_formattable(arg, expr_types, tables, src) -> None:
-    """W10090 on a class or interface handle whose static type does not
-    implement Formattable: its object may still (the run-time test), so this
-    is a warning that it may print `[??]` (format-argument-design §4)."""
+    """Does:    warns on a class or interface handle whose static type does not implement
+             Formattable: its object may still (the run-time test), so this is a warning that
+             it may print `[??]`.
+    When:    classify_format_arguments, for each argument marked `format_object`.
+    Expects: arg: the argument. expr_types: the resolved expression types. tables: the
+             SymbolTables. src: the fallback source file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for Formattable itself, an array, an untyped argument, an interface
+             that is or extends Formattable, an unknown class, or a class that implements it.
+    Errors:  W10090, a warning.
+    """
     t = resolved_of(expr_types, arg)
     name = head_name(t) if t is not None else None
     if not name or name == FORMATTABLE or is_dynamic_array(t):
@@ -509,6 +707,19 @@ def _warn_if_not_formattable(arg, expr_types, tables, src) -> None:
 
 
 def classify_format_arguments(program: "Program", index=None) -> None:
+    """Does:    marks each FormatArgument CREATE whose argument is a handle as `format_object`,
+             so the call-site checker leaves it alone and build_ir lowers it to
+             IrFormatObject (ABSENT for a null handle, FORMATTABLE when the object implements
+             Formattable at run time, UNKNOWN otherwise).
+    When:    the analyzer pipeline's format_argument_handles pass (pipeline_definition), in
+             run 2, before the call-site checker resolves INITs.
+    Expects: program: the Program, carrying symbols and expression types. index: the node
+             index, or None.
+    Returns: nothing.
+    Mutates: `format_object` on every CREATE marked `format_arg`.
+    Fails:   does nothing with no symbol tables or no expression types.
+    Errors:  W10090 for a handle whose static type does not implement Formattable.
+    """
     tables = getattr(program, "symbols", None)
     expr_types = resolved_table(program, index)
     if tables is None or expr_types is None:

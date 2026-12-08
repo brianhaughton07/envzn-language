@@ -1,5 +1,5 @@
 /*
- TimeConstants.ev — the fixed conversion factors between time units.
+ TimeConstants.ev — the TimeConstants namespace, the factors between time units.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,22 +9,11 @@
 MODULE ENVZN
 
 
-/// The fixed factors between time units, in one place.
-///
-/// These are not arbitrary tuning numbers — every one is a definition, fixed by
-/// the units themselves and unchanging. They lived as bare literals in
-/// `TimeDuration`, `DurationText` and `MeasuringTimer`, which meant the same
-/// `86400000` appeared in two files with nothing connecting them and nothing
-/// saying which unit pair it converted. A reader met `mag / 86400000` and had to
-/// count the zeroes to learn it was days.
-///
-/// Sibling of `HashConstants` and `NumericLimits` — a namespace whose whole
-/// content is named constants, reached as `TimeConstants.MS_PER_DAY`.
+/// The fixed factors between time units, reached as `TimeConstants.MS_PER_DAY`, so a
+/// conversion names its units instead of making the reader count zeroes.
 NAMESPACE TimeConstants {
 
-    // ── milliseconds per unit ────────────────────────────────────────
-    // The `TimeDuration` substrate counts whole milliseconds, so these are the
-    // factors its arithmetic divides and multiplies by.
+    // Milliseconds per unit: TimeDuration counts whole milliseconds.
 
     /// 1_000 — milliseconds in a second.
     CONSTANT int64 MS_PER_SECOND = 1000
@@ -35,15 +24,11 @@ NAMESPACE TimeConstants {
     /// 3_600_000 — milliseconds in an hour (60 x MS_PER_MINUTE).
     CONSTANT int64 MS_PER_HOUR = 3600000
 
-    /// 86_400_000 — milliseconds in a day (24 x MS_PER_HOUR). A NOMINAL day:
-    /// this is duration arithmetic, which knows nothing of leap seconds or of
-    /// the 23- and 25-hour days a DST transition produces. Calendar-aware
-    /// arithmetic belongs to `DateTime`, not here.
+    /// 86_400_000 — milliseconds in a nominal day (24 x MS_PER_HOUR), with no leap
+    /// seconds and no daylight-saving changes; DateTime handles the calendar.
     CONSTANT int64 MS_PER_DAY = 86400000
 
-    // ── sub-second factors ───────────────────────────────────────────
-    // `MeasuringTimer` reads a nanosecond clock and steps down through these
-    // to choose the unit it prints in.
+    // Below a second: MeasuringTimer steps through these to choose its unit.
 
     /// 1_000 — nanoseconds in a microsecond.
     CONSTANT int64 NS_PER_MICROSECOND = 1000

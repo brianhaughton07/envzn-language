@@ -1,30 +1,28 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/coerce_pass.py — Phase 4d.1 (Part B): stamp every
+# compiler/evir/build_ir/coerce_pass.py — stamp every
 # scalar crossing the analyzer admitted with the CoerceKind that admitted it.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# `docs/specifications-drafted/literal-typing-authority-design.md`, "Phase 4d —
-# the coercion is stated on the IR". Part A (`compiler/common/coercion.py`) already
-# names WHICH clause of the default-deny conversion check admits a `src -> dst`
-# scalar crossing; this pass is the SECOND caller that design promised — it
+# The coercion is stated on the IR. `compiler/common/coercion.py` names WHICH
+# clause of the default-deny conversion check admits a `src -> dst` scalar
+# crossing; this pass is its SECOND caller, after the analyzer — it
 # reads the slot type off the IR itself at each gated position (`IrLet.type`,
 # `IrAssign.target_type`, `IrIndexAssign.target_type`, the enclosing method's
 # `return_type`, `IrCall.callee.params`, a resolved INIT's param types,
 # `IrArrayLit.type.inner`) and wraps the value in `IrCoerce` when both the slot
 # and the value's own `.type` are scalar primitives with different names.
 #
-# WHY A SEPARATE PASS, NOT A LINE IN `lower_expr`. The risk-3 audit (design doc
-# §Phase 4d, "the measurements") found that inserting the wrapper at the
-# `builder.py` stamp point blinds four deref edges in `normalize_value_derefs.py`
+# WHY A SEPARATE PASS, NOT A LINE IN `lower_expr`. Inserting the wrapper at the
+# `builder.py` stamp point would blind four deref edges in `normalize_value_derefs.py`
 # to the mirror-accessor `IrIndex` they pattern-match for. So this pass runs
 # from `driver.py` immediately AFTER `normalize_arg_ops` and BEFORE
-# `insert_module_drops` — after every other #48 shape-transition pass has
+# `insert_module_drops` — after every other shape-transition pass has
 # already run its own pattern matches against the UN-wrapped tree.
 #
-# THE 4d.1 INVARIANT: byte-identical emit. `coerce_stamp` never REJECTS a
+# THE INVARIANT: byte-identical emit. `coerce_stamp` never REJECTS a
 # program — it only NAMES what the analyzer already admitted, or (when the
 # shared `coercion_kind` refuses to answer on the IR's narrower shape) leaves
 # the value unwrapped, which is by construction the OLD, already-green code
@@ -61,7 +59,7 @@ if TYPE_CHECKING:
 _STRICT = bool(_os.environ.get("EV_COERCE_STRICT"))
 # `EV_COERCE_DEBUG=1` — print one line per UNSTATED crossing (position, src,
 # dst, span) to stderr as it is found. Diagnostic aid for auditing the
-# census counts `run_literal_fallback_census.sh` (Phase 5) will ratchet;
+# `coerce.*` fallback-census counts `run_fallback_census.sh` ratchets;
 # never armed in an ordinary build.
 _DEBUG = bool(_os.environ.get("EV_COERCE_DEBUG"))
 
@@ -71,26 +69,49 @@ _DEBUG = bool(_os.environ.get("EV_COERCE_DEBUG"))
 #    `_is_bit_literal`. Mirrors those functions clause for clause, reading an
 #    `IrExpr`'s own `.type`/`.op`/operand fields instead of `expr_types`. ─────
 def _prim_name(t: "ResolvedType | None") -> str | None:
-    """The canonical primitive name of a bare scalar `ResolvedType`, or None
-    when `t` is not a gated position — absent, a structural wrapper
-    (array/N-D/optional/reference/pipe/multi), a non-PRIMITIVE kind
-    (class/interface/struct/enum/group/status/lambda/…), or unresolved. IR
-    primitive names are ALREADY canonical (`resolved_type.py`'s `prim()`
+    """Does:    names the primitive of a bare scalar `ResolvedType`: the test for a gated
+             position.
+    When:    throughout this module: _wrap_for_slot, _crossing_shape_of_ir,
+             _value_upper_bound_bits_ir, _resolve_create_params, _array_create_slot,
+             _multi_slot_crosses, _map_conversion_op, _wrap_octet_result, _wrap_char_offset;
+             also tests/test_coerce_pass.py.
+    Expects: t: a ResolvedType, or None.
+    Returns: the canonical primitive name; None when `t` is not a gated position — absent, a
+             structural wrapper (array/N-D/optional/reference/pipe/multi), a non-PRIMITIVE
+             kind (class/interface/struct/enum/group/status/lambda/…), or unresolved.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+
+    IR primitive names are ALREADY canonical (`resolved_type.py`'s `prim()`
     contract — build_ir canonicalizes before minting), unlike the AST side,
     which calls `primitives.canonical(...)` because a TypeRef spelling may be
-    an alias."""
+    an alias.
+    """
     if t is None or t.kind is not TypeKind.PRIMITIVE or t.is_wrapper or t.decl is None:
         return None
     return t.decl.name
 
 
 def _fold_const_ir(expr):
-    """Fold a compile-time-constant numeric IR expression to its Python value,
-    or None when not foldable. Mirrors `expr_diagnostics._fold_const` minus the
-    postfix-factorial arm (no IR op spells `!post` — `IrUnary`/`IrBinary`'s op
-    vocabulary at this altitude has nothing to peel there; omitting it is
-    conservative; see the module docstring's "the 4d.1 invariant" — an
-    under-fold can only ever leave a value UNSTAMPED, never wrongly cast)."""
+    """Does:    folds a compile-time-constant numeric IR expression to its Python value.
+    When:    _crossing_shape_of_ir (the shape's `folded_const`) and
+             _value_upper_bound_bits_ir; itself, on each operand.
+    Expects: expr: an IR expression.
+    Returns: an integer or float literal's value, or the fold of a unary `-`, a `^` (integer
+             operands, exponent 0 to 64, base at most 2**32 in magnitude), or a `+ - * / ~/ %`.
+             `/` by zero gives an infinity of the dividend's sign, or nan for 0 / 0.
+    Mutates: nothing.
+    Fails:   returns None when not foldable: any other node, an operand that does not fold, a
+             `^` outside those bounds, a `~/` or `%` by zero.
+    Errors:  never; a ZeroDivisionError or ValueError while folding answers None.
+
+    Mirrors `expr_diagnostics._fold_const` minus the postfix-factorial arm (no IR op
+    spells `!post` — `IrUnary`/`IrBinary`'s op vocabulary at this altitude has nothing
+    to peel there; omitting it is conservative; see the module header's "the
+    invariant" — an under-fold can only ever leave a value UNSTAMPED, never wrongly
+    cast).
+    """
     if isinstance(expr, ir.IR_INTEGER_LITERALS):
         return expr.value
     if isinstance(expr, ir.IrFloatLit):
@@ -134,9 +155,18 @@ def _fold_const_ir(expr):
 
 
 def _value_upper_bound_bits_ir(expr):
-    """Mirrors `expr_diagnostics._value_upper_bound_bits`: the provable upper
-    bound on `expr`'s significant bits from a constant mask/modulo/right-shift,
-    or None."""
+    """Does:    bounds an expression's significant bits from a constant mask, modulo or right
+             shift. Mirrors `expr_diagnostics._value_upper_bound_bits`.
+    When:    _crossing_shape_of_ir, for the shape's `value_bits`.
+    Expects: expr: an IR expression.
+    Returns: for `BAND`, the bit length of a non-negative constant operand (the right one
+             tried first); for `%`, the bit length of one less than a positive constant
+             divisor; for `RSHIFT`, the left operand's primitive width less a non-negative
+             constant shift, never below 0.
+    Mutates: nothing.
+    Fails:   returns None for any other node, and when no operand gives a bound.
+    Errors:  never.
+    """
     if not isinstance(expr, ir.IrBinary):
         return None
     if expr.op == "BAND":
@@ -158,14 +188,34 @@ def _value_upper_bound_bits_ir(expr):
 
 
 def _is_bit_literal_ir(node) -> bool:
+    """Does:    tests whether a node is an integer literal.
+    When:    _crossing_shape_of_ir, for the literal side of a `BAND`, `BOR` or `BXOR`.
+    Expects: node: an IR expression.
+    Returns: True for any of ir.IR_INTEGER_LITERALS; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return isinstance(node, ir.IR_INTEGER_LITERALS)
 
 
 def _crossing_shape_of_ir(value: "ir.IrExpr") -> coercion.CrossingShape:
-    """Build the `coercion.CrossingShape` for one VALUE expression read off the
-    IR — the build_ir-side twin of `analyze/expr_diagnostics._crossing_shape_of`
-    Part A already built for the analyzer. Mirrors it clause for clause; see
-    that function for the derivation this reproduces."""
+    """Does:    builds the `coercion.CrossingShape` for one VALUE expression read off the IR —
+             the build_ir-side twin of `analyze/expr_diagnostics._crossing_shape_of`, which
+             `coercion.py` serves for the analyzer.
+    When:    _wrap_for_slot and _wrap_char_offset; also tests/test_coerce_pass.py.
+    Expects: value: an IR expression.
+    Returns: the CrossingShape. Its operator facts (octet, char and mixed-sign operands, a
+             literal mask) are set only for an IrBinary; `folded_const`, `value_bits`,
+             `is_literal` and `literal_is_bit_pattern` for any value, the operand of a unary
+             `-` being the one tested as a literal.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Mirrors it clause for clause; see that function for the derivation this
+    reproduces.
+    """
     op = None
     octet_operands = 0
     octet_on_left = False
@@ -252,13 +302,30 @@ def _wrap_for_slot(
     declaring_target: str | None = None,
     pos: str = "",
 ) -> "ir.IrExpr":
-    """Wrap `value` in an `IrCoerce` targeting `slot_type` iff both are scalar
-    primitives with different names and `coercion.coercion_kind` can name which
-    clause admits the crossing. Every other case — no slot type, identical
-    names, a non-primitive/wrapper on either side, or a crossing
-    `coercion_kind` refuses to answer on the IR's narrower shape — returns
-    `value` UNCHANGED: the old, already-green lowering runs untouched, which is
-    what makes 4d.1 byte-identical by construction rather than by inspection."""
+    """Does:    wraps `value` in an `IrCoerce` targeting `slot_type` when both are scalar
+             primitives (or the source an ENUM) with different names and
+             `coercion.coercion_kind` can name which clause admits the crossing.
+    When:    every gated position funnels through it: _wrap_expr_position (call and CREATE
+             arguments, an array CREATE's capacity, array-literal elements) and _walk_body
+             (Let, Assign, IndexAssign, Return, FOR-range bounds, MultiReturn).
+    Expects: value: an IR expression. slot_type: the destination type, or None. u: the
+             TypeUniverse, for the value-shape stamp. declaring_target: the primitive a
+             conversion operator declares it returns, or None. pos: the position's name,
+             for the debug line and the strict-mode error.
+    Returns: a new IrCoerce of the admitted kind with `value_shape` stamped; `value`
+             UNCHANGED for no slot type, identical names, a non-primitive/wrapper on either
+             side, an `opaque` slot, a crossing `coercion_kind` refuses to answer on the IR's
+             narrower shape, and a DEFER_UPSTREAM or CONST_ADOPTS answer.
+    Mutates: the fallback census: `coerce.unstated`, `coerce.adopted` or `coerce.stamped`.
+             Under EV_COERCE_DEBUG it writes an EV_COERCE_UNSTATED line to stderr per
+             unstated crossing.
+    Fails:   leaves `value` unwrapped as above: the old, already-green lowering runs
+             untouched, which is what makes the pass byte-identical by construction rather
+             than by inspection.
+    Errors:  IrBuildError for an unstated crossing under EV_COERCE_STRICT; for an IDENTITY
+             answer on name-differing types; and for a WIDEN that narrows an integer. Each
+             is a compiler bug, never a user error.
+    """
     if slot_type is None:
         return value
     src_type = getattr(value, "type", None)
@@ -272,7 +339,7 @@ def _wrap_for_slot(
         and src_type.decl is not None
     ):
         # `_prim_name`'s "scalar PRIMITIVE" gate excludes ENUM by design (an
-        # enum names no primitive) — Phase 4d.2's `ENUM_TO_INT` needs this
+        # enum names no primitive) — `ENUM_TO_INT` needs this
         # source admitted anyway, so ask the ENUM question directly rather
         # than widening `_prim_name` itself (which every OTHER caller in this
         # module still wants to answer "not a primitive" for).
@@ -281,7 +348,7 @@ def _wrap_for_slot(
     dst_name = _prim_name(slot_type)
     if src_name is None or dst_name is None or src_name == dst_name:
         return value
-    # AN `opaque` SLOT IS TYPE-ERASED, NOT A SCALAR DESTINATION (2026-09-23). It
+    # AN `opaque` SLOT IS TYPE-ERASED, NOT A SCALAR DESTINATION. It
     # is the variadic `format(...)` parameter: the value is packed as itself and
     # the Formatter renders it by its own type, so there is no width or sign to
     # cross into — `coercion_kind` rightly names no clause, and the emitter's
@@ -345,7 +412,7 @@ def _wrap_for_slot(
         # A WIDEN kind promises a reader of the IR that no value is lost by the
         # width; a typed backend picks its instruction from it. A WIDEN onto a
         # narrower integer is a coercion.py clause labelled wrong, never a
-        # program error (the translate request bitwise_literal_adoption).
+        # program error.
         src_prim, dst_prim = primitives.get(src_name), primitives.get(dst_name)
         if (
             src_prim is not None
@@ -380,22 +447,53 @@ class _StructInits(tuple):
     __slots__ = ()
 
     def __new__(cls, st):
+        """Does:    builds a STRUCT's one-candidate INIT list: a single signature whose params are
+                 the struct's fields.
+        When:    _build_init_index, for each top-level and nested struct.
+        Expects: st: an IrStruct.
+        Returns: a _StructInits holding one signature.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+
         class _Sig:
             __slots__ = ("params",)
 
             def __init__(self, fields):
+                """Does:    holds a struct's fields as the signature's `params`, so
+                         `.params[i].type` reads a field's type.
+                When:    _StructInits.__new__.
+                Expects: fields: the struct's IrFields.
+                Returns: nothing.
+                Mutates: self.params.
+                Fails:   never.
+                Errors:  never.
+                """
                 self.params = tuple(fields)
 
         return super().__new__(cls, (_Sig(st.fields),))
 
 
 def _build_init_index(root: "IrModule", deps) -> dict:
-    """`{TypeId: (IrInit, ...)}` over root + deps — the build_ir-side stand-in
-    for the emitter's `_class_inits` (decl_init.py), which build_ir has no
-    equivalent of. Every declared INIT (the primary + `extra_inits`), so a
-    CREATE's arity can be matched against candidates the same shape as
-    `_init_params` resolves against, at least for the common single-candidate
-    case (see `_resolve_create_params`)."""
+    """Does:    indexes every declared INIT (the primary + `extra_inits`) by TypeId over root +
+             deps, so a CREATE's arity can be matched against candidates of the same shape
+             `_init_params` resolves against, at least for the common single-candidate case
+             (see `_resolve_create_params`).
+    When:    coerce_stamp, once per module.
+    Expects: root: the module's IrModule. deps: the dependency IrModules, or None.
+    Returns: {TypeId: (IrInit, ...)} for each class with an INIT; a _StructInits for each
+             top-level struct and each struct nested in a class, namespace or struct; and
+             under the key "__structs_by_name__", {name: IrStruct} for the struct names that
+             are unique across the build.
+    Mutates: nothing.
+    Fails:   leaves an ambiguous struct name out of the name map; a class with no INIT has
+             no entry.
+    Errors:  never.
+
+    The build_ir-side stand-in for the emitter's `_class_inits`
+    (cxx_emit/emitter/decl_init.py), which build_ir has no equivalent of.
+    """
     idx: dict = {}
     # A CREATE's TypeId may carry no module (`TypeId('FirstUnitInfo', None, None)`)
     # while the declaration's does, so an exact-id lookup misses. A NAME-keyed
@@ -405,7 +503,7 @@ def _build_init_index(root: "IrModule", deps) -> dict:
     by_name: dict = {}
     _dupe: set = set()
     for mod in (root, *(deps or ())):
-        # STRUCTS TOO (2026-09-17). A STRUCT has no INIT — construction is
+        # STRUCTS TOO. A STRUCT has no INIT — construction is
         # POSITIONAL OVER ITS FIELDS — so `init_idx` never held one and every
         # struct CREATE landed in `coerce.unslotted`, unwrapped. Two structs
         # alone (`FirstUnitInfo`, `Pow5Entry`) accounted for 284 of the kernel's
@@ -449,14 +547,26 @@ def _build_init_index(root: "IrModule", deps) -> dict:
 
 
 def _resolve_create_params(node: "ir.IrCreate", init_idx: dict):
-    """The resolved INIT's declared param types for `node`, or None when it
-    cannot be resolved on the IR alone (no indexed class, no arity match, or —
-    unlike the emitter's `_init_params`, which additionally ranks by ARG TYPE
-    when several same-arity overloads exist — more than one same-arity
-    candidate here). The multi-overload case is deliberately left unresolved
-    rather than reimplementing `_param_viable`/`_param_key_matches`'s ranking a
-    second time on the IR: an unresolved position is safe (see `_wrap_for_slot`
-    — no slot type means no wrap), where a WRONG resolution would not be."""
+    """Does:    finds the declared parameter types of the INIT a CREATE calls (a struct's field
+             types).
+    When:    _wrap_expr_position, for each IrCreate that is not an array CREATE.
+    Expects: node: the IrCreate. init_idx: the index _build_init_index built.
+    Returns: the types, as a tuple, from the first rule that decides: the INIT the upstream
+             overload decision chose (`shape_queries.chosen_init`); for a TypeId with no
+             entry, the fields of a uniquely named struct with as many fields as arguments;
+             the one same-arity candidate; among several, the one taking every argument at
+             its own type, else the one viable candidate (_viable).
+    Mutates: nothing.
+    Fails:   returns None when it cannot be resolved on the IR alone: no indexed class, no
+             arity match, or several viable same-arity candidates. An unresolved position is
+             safe (see `_wrap_for_slot` — no slot type means no wrap), where a WRONG
+             resolution would not be.
+    Errors:  none of its own; an error from shape_queries propagates.
+
+    Unlike the emitter's `_init_params`, which ranks by ARG TYPE when several
+    same-arity overloads exist, it does not reimplement `_param_viable` /
+    `_param_key_matches`'s ranking a second time on the IR.
+    """
     inits = init_idx.get(node.cls)
     if inits and not isinstance(inits, _StructInits):
         decided = sq.chosen_init(node, inits)  # the overload decision, made upstream
@@ -487,8 +597,8 @@ def _resolve_create_params(node: "ir.IrCreate", init_idx: dict):
         if len(exact) == 1:
             return tuple(p.type for p in exact[0].params)
 
-        # SAME-ARITY OVERLOADS resolve when exactly ONE is viable by argument
-        # type (2026-09-23): a position matches when the types are the same
+        # SAME-ARITY OVERLOADS resolve when exactly ONE is viable by its argument
+        # types: a position matches when the types are the same
         # (`shape_queries._same_type`, the matcher `normalize_arg_ops` already
         # uses) or when both are bare scalars — a scalar crossing is this pass's
         # own business, decided per slot below. `DynamicString(int64)` beside
@@ -496,6 +606,17 @@ def _resolve_create_params(node: "ir.IrCreate", init_idx: dict):
         # viable candidates still resolve to nothing, as before: the ranking
         # that separates them is the analyzer's, not something to re-derive.
         def _viable(init):
+            """Does:    tests whether a same-arity INIT can take every argument: at each position
+                     the types are the same (`shape_queries._same_type`) or both are bare
+                     scalars.
+            When:    _resolve_create_params, when no single candidate takes every argument at its
+                     own type.
+            Expects: init: a candidate IrInit.
+            Returns: True or False.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return all(
                 sq._same_type(p.type, getattr(a, "type", None))
                 or (
@@ -515,13 +636,21 @@ _ARRAY_CREATE_KINDS = (TypeKind.ARRAY, TypeKind.SSO_ARRAY, TypeKind.FIXED_ARRAY)
 
 
 def _array_create_slot(node):
-    """The slot of an ARRAY `CREATE(x)` (`binary[] out := CREATE(n)`), or None.
+    """Does:    finds the slot of an ARRAY `CREATE(x)` (`binary[] out := CREATE(n)`).
+    When:    _wrap_expr_position, before an INIT is looked up.
+    Expects: node: an IrCreate.
+    Returns: `int64` for a scalar argument, a CAPACITY (the 1-D array surface is 64-bit,
+             I.J.i); the array type itself for an array or REFERENCE argument, an array to
+             COPY.
+    Mutates: nothing.
+    Fails:   returns None when the CREATE's type is not an array, sso or fixed array, when
+             it has other than one argument, and when the argument is untyped or of another
+             kind; it then resolves as before.
+    Errors:  never.
 
     Such a node's `cls` is the ELEMENT type, so there is no INIT to look up — the
-    array constructor is the language's, not a class's. Its one argument is
-    either a CAPACITY, whose slot is `int64` (the 1-D array surface is 64-bit,
-    I.J.i), or an array to COPY, whose slot is the array type itself. Anything
-    else is not this shape and resolves as before."""
+    array constructor is the language's, not a class's.
+    """
     t = getattr(node, "type", None)
     if t is None or t.kind not in _ARRAY_CREATE_KINDS or len(node.args) != 1:
         return None
@@ -536,11 +665,20 @@ def _array_create_slot(node):
 
 
 def _variadic_tail(callee, method_idx) -> bool:
-    """True when the callee's LAST declared parameter is variadic (`opaque... args`).
+    """Does:    tests whether the callee's LAST declared parameter is variadic (`opaque...
+             args`).
+    When:    _wrap_expr_position, when a call has more arguments than declared parameters.
+    Expects: callee: the call's MethodId. method_idx: the index shape_queries.index_methods
+             built, or None.
+    Returns: True when the declaring IrParam is marked `variadic`; False otherwise.
+    Mutates: nothing.
+    Fails:   answers False when `method_idx` is None or the parameters do not resolve.
+    Errors:  none of its own; an error from shape_queries.resolve_params propagates.
 
     Arguments past the declared count then all take that parameter as their slot —
     the rule `normalize_arg_ops` already applies when it stamps them. `MethodId`
-    carries parameter TYPES only, so the flag is read off the declaring IrParam."""
+    carries parameter TYPES only, so the flag is read off the declaring IrParam.
+    """
     params = sq.resolve_params(callee, method_idx) if method_idx is not None else None
     if not params:
         return False
@@ -548,12 +686,22 @@ def _variadic_tail(callee, method_idx) -> bool:
 
 
 def _ops_after_wrap(ops, old_args, new_args):
-    """The argument ops once some arguments are wrapped in an IrCoerce. A `MOVE`
-    names the variable it moves (`std::move(d)`, `normalize_arg_ops`); a coerced
-    argument is no longer that variable but a fresh value converted from it, so its
-    op becomes `MOVE_EXPR`, the move of the expression. Without it `fs->append(d)`
-    with a float32 `d` into a float64[] failed in the backend (E9039), naming a
-    variable that was no longer the argument (2026-11-06)."""
+    """Does:    recomputes the argument ops once some arguments are wrapped in an IrCoerce: a
+             wrapped argument's `MOVE` becomes `MOVE_EXPR`.
+    When:    _wrap_expr_position, after wrapping a call's or a CREATE's arguments.
+    Expects: ops: the node's `arg_ops`, or an empty/None value. old_args: the arguments
+             before wrapping. new_args: the same arguments after it.
+    Returns: a new tuple of ops; `ops` itself when it is empty or None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A `MOVE` names the variable it moves (`std::move(d)`, `normalize_arg_ops`); a
+    coerced argument is no longer that variable but a fresh value converted from it,
+    so its op becomes `MOVE_EXPR`, the move of the expression. Without it
+    `fs->append(d)` with a float32 `d` into a float64[] failed in the backend (E9039),
+    naming a variable that was no longer the argument.
+    """
     if not ops:
         return ops
     out = list(ops)
@@ -564,10 +712,24 @@ def _ops_after_wrap(ops, old_args, new_args):
 
 
 def _wrap_expr_position(node, u, init_idx: dict, method_idx=None):
-    """The three expr-level gated positions, dispatched by node kind — a
-    single `map_exprs` bottom-up walk reaches every one of these anywhere in
-    the tree (call/CREATE args, array-literal elements), mirroring
-    `normalize_shapes.py`'s `fn` shape."""
+    """Does:    wraps the scalar crossings at the three expr-level gated positions, dispatched
+             by node kind: call arguments, CREATE arguments (an array CREATE's capacity
+             included) and array-literal elements.
+    When:    coerce_stamp, through a single `map_exprs` bottom-up walk that reaches every one
+             of these anywhere in the tree, mirroring `normalize_shapes.py`'s `fn` shape.
+    Expects: node: an IR expression. u: the TypeUniverse. init_idx: the index
+             _build_init_index built. method_idx: the index shape_queries.index_methods
+             built, or None.
+    Returns: a copy with the wrapped arguments or elements (and, for a call or CREATE, the
+             ops _ops_after_wrap recomputes); `node` itself when nothing wraps or it is
+             another kind.
+    Mutates: the fallback census: `coerce.unslotted` for an argument with no known slot,
+             plus whatever _wrap_for_slot records.
+    Fails:   leaves an argument unwrapped when its slot is unknown: a callee whose params are
+             not declared, an argument past the declared count with no variadic tail, a
+             CREATE whose INIT does not resolve.
+    Errors:  none of its own; an IrBuildError from _wrap_for_slot propagates.
+    """
     if isinstance(node, ir.IrCall):
         callee = node.callee
         if not getattr(callee, "params_declared", False) or not node.args:
@@ -640,14 +802,22 @@ def _wrap_expr_position(node, u, init_idx: dict, method_idx=None):
 
 # ── statement-level gated positions (need method/scope context) ─────────────
 def _multi_slot_crosses(rhs, slots) -> bool | None:
-    """Whether a destructure `a, b := f()` crosses a scalar width in any slot.
+    """Does:    decides whether a destructure `a, b := f()` crosses a scalar width in any slot.
+    When:    _walk_body, for each IrMultiAssign; also tests/test_coerce_slots.py.
+    Expects: rhs: the destructured expression; its callee's `returns` are the sources.
+             slots: the IrMultiAssign's slots, each carrying its DESTINATION type.
+    Returns: False when every non-discard slot receives exactly its own type, so the
+             position is fully decided and nothing needs stating. True when some slot
+             receives a different scalar, a crossing this pass has no node to state (the
+             value is a tuple element, not an expression).
+    Mutates: nothing.
+    Fails:   returns None when the sources are not known: no callee returns, or a count
+             that differs from the slots'.
+    Errors:  never.
 
-    Each slot already carries its DESTINATION type; the source of position i is
-    the callee's declared return i (`MethodId.returns`, multi-returns included).
-    False: every non-discard slot receives exactly its own type, so the position
-    is fully decided and nothing needs stating. True: some slot receives a
-    different scalar, a crossing this pass has no node to state (the value is a
-    tuple element, not an expression). None: the sources are not known."""
+    The source of position i is the callee's declared return i (`MethodId.returns`,
+    multi-returns included).
+    """
     callee = getattr(rhs, "callee", None)
     returns = tuple(getattr(callee, "returns", ()) or ())
     if not returns or len(returns) != len(slots):
@@ -662,6 +832,25 @@ def _multi_slot_crosses(rhs, slots) -> bool | None:
 
 
 def _walk_body(body, return_type, plain_ret: bool, declaring_target, u, multi_types: tuple = ()):
+    """Does:    wraps the scalar crossings at the statement-level gated positions of one body
+             and every body nested in it: an IrLet's init, an IrAssign's or IrIndexAssign's
+             value, a plain-value RETURN, a FOR-range loop's bounds against its counter, and
+             each value of a multi-value RETURN. It counts a destructure's slots.
+    When:    _map_method, _map_init, _map_conversion_op, and coerce_stamp (a class's
+             cleanup body); itself, through _rebuild_nested, for each nested body.
+    Expects: body: a tuple of statements, or None or empty. return_type: the enclosing
+             method's return type, or None. plain_ret: whether a single-value RETURN fills a
+             plain value slot. declaring_target: the primitive a conversion operator declares
+             it returns, or None. u: the TypeUniverse. multi_types: the declared return slots
+             (`return_type`, then each `extra_returns` type), or () for a single return.
+    Returns: a new tuple of the statements; `body` itself when it is None or empty.
+    Mutates: the fallback census: `coerce.multi_slot` per non-discard slot of a decided
+             destructure, else `coerce.unslotted` per slot, and `coerce.unslotted` per value
+             of a multi-value RETURN whose slots do not line up.
+    Fails:   leaves a value with no known slot unwrapped. A pipe return drops its STATUS
+             slot before the values are lined up.
+    Errors:  none of its own; an IrBuildError from _wrap_for_slot propagates.
+    """
     if not body:
         return body
     out = []
@@ -755,6 +944,15 @@ def _walk_body(body, return_type, plain_ret: bool, declaring_target, u, multi_ty
 
 
 def _map_method(m, u, *, declaring_target=None):
+    """Does:    wraps the scalar crossings in one method body.
+    When:    coerce_stamp, for each class method, namespace method and conversion helper.
+    Expects: m: an IrMethod. u: the TypeUniverse. declaring_target: handed to _walk_body; no
+             caller passes it, so it is always None.
+    Returns: a copy with the new body; `m` itself when it has no body.
+    Mutates: the fallback census, through _walk_body.
+    Fails:   never.
+    Errors:  none of its own; an IrBuildError from _wrap_for_slot propagates.
+    """
     body = getattr(m, "body", None)
     if body is None:
         return m
@@ -766,6 +964,14 @@ def _map_method(m, u, *, declaring_target=None):
 
 
 def _map_init(ii, u):
+    """Does:    wraps the scalar crossings in one INIT body, with no return slot.
+    When:    coerce_stamp, for each class's primary and extra INITs.
+    Expects: ii: an IrInit. u: the TypeUniverse.
+    Returns: a copy with the new body; `ii` itself when it has no body.
+    Mutates: the fallback census, through _walk_body.
+    Fails:   never.
+    Errors:  none of its own; an IrBuildError from _wrap_for_slot propagates.
+    """
     body = getattr(ii, "body", None)
     if body is None:
         return ii
@@ -776,34 +982,42 @@ def _map_init(ii, u):
 
 
 def _map_conversion_op(op, u):
-    """An `IrConversionOp` body. `IrConversionOp` is ALREADY its own distinct
-    node type (never `IrMethod`), so it is its own unambiguous "is this a
-    conversion operator" mark — no extra field on `IrMethod` is needed to ask
-    the question (a deviation from the design doc's suggested
-    `is_conversion_operator` flag; see the report).
+    """Does:    wraps the scalar crossings in an `IrConversionOp` body, with the operator's own
+             declared return type as `declaring_target`.
+    When:    coerce_stamp, for each operator of each conversion host.
+    Expects: op: an IrConversionOp. u: the TypeUniverse.
+    Returns: a copy with the new body; `op` itself when it has no body. A single-value
+             RETURN is a plain slot unless the operator has extra returns, returns a
+             REFERENCE or returns a class-shaped type.
+    Mutates: the fallback census, through _walk_body.
+    Fails:   never.
+    Errors:  none of its own; an IrBuildError from _wrap_for_slot propagates.
 
-    `declaring_target` is the operator's own declared return type (Phase 4d.3,
-    the one-line change 4d.1's version of this docstring deferred). Inside a
+    `IrConversionOp` is ALREADY its own distinct node type (never `IrMethod`), so it
+    is its own unambiguous "is this a conversion operator" mark — no extra field on
+    `IrMethod` (such as an `is_conversion_operator` flag) is needed to ask the question.
+
+    `declaring_target` is the operator's own declared return type. Inside a
     conversion operator, a crossing INTO the type the operator declares it
     RETURNS is admitted as `NARROW_BY_OPERATOR` — the operator IS the
     language's door for that narrowing, and its own preceding range check is
-    the proof (Brian, 2026-09-09). It is the TARGET, not the declared pair: the
+    the proof. It is the TARGET, not the declared pair: the
     source of the final write is usually an intermediate, never the FROM type.
 
     What this changes, measured: `PrimitiveConversions`'s eight
     `AS … RETURNS (binary | STATUS)` operators write `value = v` after their own
-    `IF (v < 0) OR (v > UINT8_MAX)` guard. Until now that write was
-    `coerce.unstated`, and the emitter's `_maybe_cast_octet` re-derived it as
+    `IF (v < 0) OR (v > UINT8_MAX)` guard. Left `coerce.unstated`, that write would
+    be re-derived by the emitter's `_maybe_cast_octet` as
     `static_cast<binary>(ENVZN::ev_check_binary_<w>(v))` — a runtime range shim
-    on a value the operator had ALREADY range-checked one line above. With the
+    on a value the operator has ALREADY range-checked one line above. With the
     target threaded it stamps NARROW_BY_OPERATOR and lowers to
     `static_cast<binary>(v)`. Behaviour-identical (the guard has already
     returned FAILURE for every value the shim would have rejected), and it is
-    what lets `_maybe_cast_octet` retire. The precondition the 4d.1 docstring
-    said had to hold first — that the analyzer walk operator bodies and verify
-    these crossings — is Step 4, and it holds now: `expr_diagnostics`,
+    what lets `_maybe_cast_octet` retire. It rests on the analyzer walking
+    operator bodies and verifying these crossings: `expr_diagnostics`,
     `octet_diagnostics` and `callsite_conformance` all enumerate
-    `_operator_scopes(c)`."""
+    `_operator_scopes(c)`.
+    """
     body = getattr(op, "body", None)
     if body is None:
         return op
@@ -821,16 +1035,24 @@ def _map_conversion_op(op, u):
 
 # ── the octet's C++ PROMOTION, stated ────────────────────────────────────────
 def _wrap_octet_result(node, u):
-    """Wrap an octet-typed `IrBinary`/`IrUnary` in `IrCoerce(OCTET_RESULT)`.
+    """Does:    wraps an octet-typed (`binary`) `IrBinary`/`IrUnary` in
+             `IrCoerce(OCTET_RESULT)`.
+    When:    coerce_stamp, in a `map_exprs` walk that runs LAST, after every slot wrap.
+    Expects: node: an IR expression. u: the TypeUniverse, for the value-shape stamp.
+    Returns: the IrCoerce, with `value_shape` stamped; `node` itself when it is not an
+             IrBinary or IrUnary, or its type is not `binary`.
+    Mutates: the fallback census: `coerce.stamped`, as covered.
+    Fails:   never.
+    Errors:  none of its own; an error from classify_value_shape propagates.
 
     This is the octet-result cast the emitter used to apply for itself at the
     operator's point of emission, moved upstream (the emitter's helper is
-    deleted; the `kind` on this node is what decides now). `_wrap_for_slot` cannot see this crossing: source and destination
-    PRIMITIVE NAMES are both `binary`, so its `src_name == dst_name` early
-    return fires and nothing is stamped — yet the C++ built-in has promoted the
-    result to `int` and it must be narrowed back. That is a MATERIALIZATION
-    fact, which is why it is a kind rather than a slot wrap; see
-    `CoerceKind.OCTET_RESULT`.
+    deleted; the `kind` on this node is what decides now). `_wrap_for_slot`
+    cannot see this crossing: source and destination PRIMITIVE NAMES are both
+    `binary`, so its `src_name == dst_name` early return fires and nothing is
+    stamped — yet the C++ built-in has promoted the result to `int` and it must
+    be narrowed back. That is a MATERIALIZATION fact, which is why it is a kind
+    rather than a slot wrap; see `CoerceKind.OCTET_RESULT`.
 
     UNCONDITIONAL on `node.type is binary`, deliberately — not gated on operand
     octet-ness — because that is exactly what the emitter-side helper did, and
@@ -851,7 +1073,8 @@ def _wrap_octet_result(node, u):
     and the outer `static_cast<int32_t>` disappears from the emit. Running
     last, the slot wrap sees the raw operator node and this wrap lands INSIDE
     it — `static_cast<int32_t>(static_cast<binary>((word & 0xFF)))`, which is
-    byte-for-byte what the two emitter helpers produced between them."""
+    byte-for-byte what the two emitter helpers produced between them.
+    """
     if not isinstance(node, (ir.IrBinary, ir.IrUnary)):
         return node
     t = getattr(node, "type", None)
@@ -869,7 +1092,17 @@ def _wrap_octet_result(node, u):
 
 # ── the code point's OFFSET, stated ──────────────────────────────────────────
 def _wrap_char_offset(node, u):
-    """Wrap a char-typed OFFSET `IrBinary` in `IrCoerce(CHAR_OFFSET_ADD/SUB)`.
+    """Does:    wraps a char-typed OFFSET `IrBinary` in `IrCoerce(CHAR_OFFSET_ADD/SUB)`.
+    When:    coerce_stamp, in a `map_exprs` walk that runs LAST, after the
+             _wrap_octet_result walk.
+    Expects: node: an IR expression. u: the TypeUniverse, for the value-shape stamp.
+    Returns: the IrCoerce of the kind `coercion._char_offset_kind` names, with
+             `value_shape` stamped.
+    Mutates: the fallback census: `coerce.stamped`, as covered.
+    Fails:   returns `node` itself when it is not an IrBinary, its type is not a char, or
+             _char_offset_kind names no kind.
+    Errors:  none of its own; an error from _char_offset_kind or classify_value_shape
+             propagates.
 
     I.D.i(b.ii): `c + n` yields the CHAR operand's own type, so at the SLOT the
     crossing is an identity and `_wrap_for_slot`'s `src_name == dst_name` early
@@ -882,7 +1115,8 @@ def _wrap_char_offset(node, u):
 
     Runs LAST, beside `_wrap_octet_result`, for the same reason its docstring
     gives: a wrapper between `_wrap_for_slot` and the `IrBinary` would hide the
-    crossing SHAPE that `_crossing_shape_of_ir` reads off the operator."""
+    crossing SHAPE that `_crossing_shape_of_ir` reads off the operator.
+    """
     if not isinstance(node, ir.IrBinary):
         return node
     t = getattr(node, "type", None)
@@ -900,13 +1134,26 @@ def _wrap_char_offset(node, u):
 
 # ── the public entry point ────────────────────────────────────────────────────
 def coerce_stamp(root: "IrModule", universe: "TypeUniverse", deps=()) -> "IrModule":
-    """Stamp every scalar crossing `build_ir` already constructed with the
-    `CoerceKind` that admits it (Phase 4d.1, Part B). Runs from `driver.py`
-    immediately AFTER `normalize_arg_ops` and BEFORE `insert_module_drops` —
-    see the module docstring for why the ordering is load-bearing. Deps are
-    NOT rewritten (they are already-lowered `.headers` signatures, never
-    re-emitted), but ARE read for `_build_init_index` so a CREATE targeting a
-    dep class still resolves."""
+    """Does:    stamps every scalar crossing `build_ir` already constructed with the
+             `CoerceKind` that admits it.
+    When:    build_ir's driver, immediately AFTER `normalize_arg_ops` and before
+             stamp_param_slots, so BEFORE `insert_module_drops` — see the module header for
+             why the ordering is load-bearing.
+    Expects: root: the module's IrModule. universe: the TypeUniverse. deps: the dependency
+             IrModules, or None.
+    Returns: a new root: the expr-level positions wrapped across the module; the
+             statement-level positions in every class's INITs, methods and cleanup, every
+             namespace's methods, and every conversion host's operators and helpers; then the
+             octet-result and char-offset wraps.
+    Mutates: the fallback census.
+    Fails:   leaves a crossing it cannot name unwrapped.
+    Errors:  none of its own; an IrBuildError from _wrap_for_slot (EV_COERCE_STRICT, or a
+             coercion.py invariant break) propagates.
+
+    Deps are NOT rewritten (they are already-lowered `.headers` signatures, never
+    re-emitted), but ARE read for `_build_init_index` (and the method index) so a
+    CREATE targeting a dep class still resolves.
+    """
     init_idx = _build_init_index(root, deps)
     method_idx = sq.index_methods((root, *(deps or ())))
     root = map_exprs(root, lambda n: _wrap_expr_position(n, universe, init_idx, method_idx))

@@ -8,16 +8,13 @@
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   Every decision about how a FOREIGN BIND call's arguments and result cross the
 #   C ABI, made ONCE and stated on the EvIR:
-#     - per binding, on `IrForeignBind`: the gh #412 array bounds and the
+#     - per binding, on `IrForeignBind`: the array bounds and the
 #       `count`-return fill rule (`bounds`, `fill_from_count`);
 #     - per call, on `IrCall`: one `ForeignArgOp` per argument and the
 #       `ForeignReturnOp` (`foreign_ops`, `foreign_return`).
-#   Until 2026-11-02 the C++ emitter made each of these inline
-#   (`cxx_emit/emitter/call_core._emit_foreign_call`, `call_args._emit_foreign_arg`,
-#   `call_core._foreign_bounds_prologue`), so a second backend had to re-derive
-#   them, and the bounds verdicts were computed twice (translate/
-#   REQUEST_foreign_marshal_ops-DELIVERED.md; native-array-primitive-design §14.4, Phase 1).
-#   The C++ emitter now reads these ops and decides nothing about a crossing.
+#   Decided inline in the C++ emitter, each would have to be re-derived by a second
+#   backend, and the bounds verdicts computed twice. The C++ emitter reads these ops
+#   and decides nothing about a crossing.
 #
 #   The predicates and their ORDER are the emitter's, branch for branch: the C++
 #   emitted from the ops is byte-identical to what the inline decisions emitted
@@ -59,7 +56,14 @@ _UNIT = {fbounds.Unit.BYTES: ir.ForeignUnit.BYTES, fbounds.Unit.ELEMENTS: ir.For
 
 
 def _name(t: "ResolvedType | None") -> str | None:
-    """The wrapper-peeled head decl name (the emitter's `_type_name`)."""
+    """Does:    names a type's head declaration, wrappers peeled (the emitter's `_type_name`).
+    When:    throughout this file: foreign_bind_facts, arg_op and return_op.
+    Expects: t: a ResolvedType, or None.
+    Returns: the head declaration's name; None when `t` is None or its head has no declaration.
+    Mutates: nothing.
+    Fails:   returns None, as above.
+    Errors:  never.
+    """
     if t is None:
         return None
     h = t.head
@@ -67,7 +71,15 @@ def _name(t: "ResolvedType | None") -> str | None:
 
 
 def _shape(t: "ResolvedType | None") -> fbounds.Shape:
-    """A parameter type's shape for the gh #412 rule."""
+    """Does:    classifies a parameter type's shape for the native-array bounds rule.
+    When:    foreign_bind_facts, on each binding parameter.
+    Expects: t: the parameter's ResolvedType, or None.
+    Returns: Shape.OTHER_ARRAY for an NDARRAY or FIXED_NDARRAY; Shape.ARRAY for an ARRAY,
+             FIXED_ARRAY or SSO_ARRAY; Shape.SCALAR for everything else, None included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return fbounds.Shape.SCALAR
     if t.kind in (TypeKind.NDARRAY, TypeKind.FIXED_NDARRAY):
@@ -78,13 +90,32 @@ def _shape(t: "ResolvedType | None") -> fbounds.Shape:
 
 
 def _peel(e: ir.IrExpr) -> ir.IrExpr:
+    """Does:    sees through every IrCoerce wrapped around an expression.
+    When:    arg_op, to find a `SIZE OF` / `ALIGNMENT OF` value or a module CONSTANT under the
+             coercions coerce_stamp added.
+    Expects: e: an IR expression.
+    Returns: the innermost expression that is not an IrCoerce; `e` itself when it is not one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while isinstance(e, ir.IrCoerce):
         e = e.value
     return e
 
 
 def foreign_bind_facts(fb: ir.IrForeignBind) -> ir.IrForeignBind:
-    """`fb` with its gh #412 bounds and its `count` fill rule stated."""
+    """Does:    returns `fb` with its array bounds and its `count` fill rule stated.
+    When:    normalize_foreign_ops, on each of the module's FOREIGN bindings.
+    Expects: fb: an IrForeignBind.
+    Returns: a copy with `bounds` (one ForeignArrayBound per array foreign_bounds.classify
+             checks: BOUNDED, INT_BUFFER or C_STRING, with its length parameters and units) and
+             `fill_from_count` (True when exactly one LOAD parameter is an array and the result
+             is an integer named `count`); `fb` itself when both already match.
+    Mutates: nothing.
+    Fails:   never; an array the classifier leaves unchecked gets no bound.
+    Errors:  never.
+    """
     params = [
         fbounds.BindParam(p.name, _name(p.type), _shape(p.type), bool(p.is_load)) for p in fb.params
     ]
@@ -114,8 +145,8 @@ def _is_c_scalar(c_type: str | None) -> bool:
     """Does:    says whether the catalog's C type at a binding position is a scalar.
     When:    arg_op, deciding whether a FOREIGN_TYPE parameter takes the checked crossing.
     Expects: c_type: the catalog's C text for the position (`unsigned int`), or None.
-    Returns: True for a scalar; False for a pointer, a function pointer, an aggregate, or
-             None (no catalog).
+    Returns: True for a scalar; False for a pointer, a function pointer, an aggregate, or None
+             (no catalog).
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -127,7 +158,28 @@ def _is_c_scalar(c_type: str | None) -> bool:
 
 
 def arg_op(a: ir.IrExpr, p: ir.IrParam | None, c_type: str | None) -> ir.ForeignArgOp:
-    """How argument `a` crosses into parameter `p` (None past the binding's arity)."""
+    """Does:    decides how argument `a` crosses into parameter `p`; the predicates and their order
+             are the emitter's, branch for branch.
+    When:    stamp_call, once per argument of a FOREIGN call.
+    Expects: a: the argument expression. p: the binding's IrParam at that position, or None past
+             the binding's arity. c_type: the catalog's C type at that position, or None.
+    Returns: a ForeignArgOp carrying `c_type`, the first that applies: LOAD_ELEMENT (a LOAD type
+             parameter); ELEMENT_REF (a REFERENCE or MUTABLE REFERENCE type parameter);
+             ELEMENT_MOVE (a plain `T v`: OWN, so the value's bytes become C's);
+             LOAD_SCALAR (a LOAD `C.*` scalar); STRUCT_PTR (a STRUCT by REFERENCE or MUTABLE
+             REFERENCE); DIRECT for a `SIZE OF` / `ALIGNMENT OF` into `C.size_t`,
+             else C_ABI_CHECKED (a `C.*` value); C_ABI_CHECKED (an Envzn integer into a
+             FOREIGN_TYPE scalar, range-checked on the I.D.x
+             contract); LOAD_STRUCT (a LOAD FOREIGN_TYPE); OPAQUE_ARRAY (a char-family array into an
+             opaque); C_CONSTANT (a module-level CONSTANT); HANDLE (an UNSAFE HANDLE); CSTRING,
+             scoped to the call (a String); ARRAY_PTR (an FFI buffer array, writing when LOAD);
+             ENUM_VALUE (an enum); otherwise DIRECT. A LOAD op and a MUTABLE REFERENCE op are
+             marked as writing.
+    Mutates: nothing.
+    Fails:   never; an argument past the binding's arity passes DIRECT unless it is a module
+             CONSTANT.
+    Errors:  never.
+    """
     pt = p.type if p is not None else None
     load = bool(p is not None and p.is_load)
     if p is not None and load and pt is not None and pt.kind is TypeKind.TYPE_PARAM:
@@ -148,7 +200,7 @@ def arg_op(a: ir.IrExpr, p: ir.IrParam | None, c_type: str | None) -> ir.Foreign
         and pt.kind is TypeKind.TYPE_PARAM
         and p.ref_shape is RefShape.NONE
     ):
-        # a generic bind's plain `T v`: OWN, so the value's bytes become C's (§2.1)
+        # a generic bind's plain `T v`: OWN, so the value's bytes become C's
         return ir.ForeignArgOp(ir.ForeignArg.ELEMENT_MOVE, c_type)
     if (
         p is not None
@@ -164,7 +216,7 @@ def arg_op(a: ir.IrExpr, p: ir.IrParam | None, c_type: str | None) -> ir.Foreign
         and pt.head.kind is TypeKind.STRUCT
         and p.ref_shape in (RefShape.IMMUT, RefShape.MUTABLE)
     ):
-        # a STRUCT by REFERENCE / MUTABLE REFERENCE: its address (§19.6 item 3)
+        # a STRUCT by REFERENCE / MUTABLE REFERENCE: its address
         return ir.ForeignArgOp(
             ir.ForeignArg.STRUCT_PTR, c_type, writes=p.ref_shape is RefShape.MUTABLE
         )
@@ -182,7 +234,7 @@ def arg_op(a: ir.IrExpr, p: ir.IrParam | None, c_type: str | None) -> ir.Foreign
         and _is_c_scalar(c_type)
         and getattr(a, "type", None) != pt
     ):
-        # A FOREIGN_TYPE scalar (`Nfds` for `nfds_t`, foreign-scalar-type-design §4.1):
+        # A FOREIGN_TYPE scalar (`Nfds` for `nfds_t`):
         # an Envzn integer reaches it on the I.D.x contract, range-checked against the
         # platform's width, never C++'s silent truncation. A value already of that
         # type passes as itself.
@@ -231,12 +283,25 @@ def arg_op(a: ir.IrExpr, p: ir.IrParam | None, c_type: str | None) -> ir.Foreign
 
 
 def return_op(fb: ir.IrForeignBind, ops: tuple[ir.ForeignArgOp, ...]) -> ir.ForeignReturnOp:
-    """How the call's result crosses back. The order is the emitter's."""
+    """Does:    decides how a FOREIGN call's result crosses back; the order is the emitter's.
+    When:    stamp_call, once per FOREIGN call that has a binding.
+    Expects: fb: the IrForeignBind called. ops: the call's argument ops, from arg_op.
+    Returns: a ForeignReturnOp carrying the binding's C return type, the first that applies:
+             ELEMENT_REF (writing when MUTABLE) or ELEMENT_MOVE for a generic bind's own `T`;
+             ERRNO_PIPE (checked for a `C.*` result) when the binding sets an errno
+             sentinel; C_ABI_CHECKED or DIRECT when an argument is LOAD_SCALAR (the write-back
+             form); CSTRING, CSTRING_ARRAY or CSTRING_DICT (with the binding's freer) for a
+             String, a String array or a marshalled result; C_ABI_CHECKED for a `C.*` result;
+             OCTET for a `binary`; otherwise DIRECT.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     rt = fb.return_type
     c = fb.c_return
     c_abi = rt is not None and _name(rt) in _C_ABI_NAMES and rt.kind not in _ARRAYS
     if rt is not None and rt.head.kind is TypeKind.TYPE_PARAM and fb.type_params:
-        # a generic bind's own `T` (§2.1): a borrow of C's cell, or the T moved out
+        # a generic bind's own `T`: a borrow of C's cell, or the T moved out
         if fb.returns_ref is not RefShape.NONE:
             return ir.ForeignReturnOp(
                 ir.ForeignReturn.ELEMENT_REF, c, writes=fb.returns_ref is RefShape.MUTABLE
@@ -269,7 +334,17 @@ def return_op(fb: ir.IrForeignBind, ops: tuple[ir.ForeignArgOp, ...]) -> ir.Fore
 
 
 def stamp_call(e: ir.IrExpr, by_name: "dict[str, ir.IrForeignBind]") -> ir.IrExpr:
-    """`e` with its crossings stated when it is a FOREIGN call, else `e` itself."""
+    """Does:    returns `e` with its crossings stated when it is a FOREIGN call, else `e` itself.
+    When:    map_exprs, bottom-up on every expression, from normalize_foreign_ops.
+    Expects: e: an IR expression. by_name: the module's FOREIGN bindings by name, their facts
+             already stated.
+    Returns: a copy of the IrCall with `foreign_ops`, `foreign_return` and `foreign_facts` set;
+             the call itself when they already match; `e` itself when it is not a FOREIGN call.
+    Mutates: nothing.
+    Fails:   a FOREIGN call whose binding is not in `by_name` gets ops decided with no parameters
+             (see arg_op), a DIRECT return and no facts.
+    Errors:  never.
+    """
     if not isinstance(e, ir.IrCall) or not e.is_foreign:
         return e
     fb = by_name.get(e.callee.name)
@@ -287,8 +362,18 @@ def stamp_call(e: ir.IrExpr, by_name: "dict[str, ir.IrForeignBind]") -> ir.IrExp
 
 
 def call_facts(fb: ir.IrForeignBind, e: ir.IrCall) -> tuple[ir.ForeignFact, ...]:
-    """A generic bind's compiler-filled arguments at one call, each fact's type the
-    call's own `[T]` (a concrete type once the call sits in a template instance)."""
+    """Does:    lists a generic bind's compiler-filled arguments at one call, each fact's type the
+             call's own `[T]` (a concrete type once the call sits in a template instance).
+    When:    stamp_call, for a FOREIGN call that has a binding.
+    Expects: fb: the IrForeignBind. e: the IrCall, whose `type_args` line up with the binding's
+             type parameters.
+    Returns: a tuple of the binding's ForeignFacts, each with its type parameter replaced by the
+             call's type argument; a fact whose type is not one of the binding's type parameters
+             keeps its type. Empty when the binding has no facts.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not fb.facts:
         return ()
     by_param = dict(zip(fb.type_params, e.type_args))
@@ -299,7 +384,17 @@ def call_facts(fb: ir.IrForeignBind, e: ir.IrCall) -> tuple[ir.ForeignFact, ...]
 
 
 def normalize_foreign_ops(root: "IrModule") -> "IrModule":
-    """State every FOREIGN crossing of `root` on its EvIR (see the header)."""
+    """Does:    states every FOREIGN crossing of `root` on its EvIR (see the header): the bounds and
+             fill rule on each binding, and the argument and return ops on each FOREIGN call.
+    When:    build_ir, after stamp_symbols and stamp_dep_lens_closures, and before
+             _lift_identities.
+    Expects: root: the IrModule.
+    Returns: the module with its stated bindings and calls; the module by identity when nothing
+             changed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     binds = tuple(foreign_bind_facts(fb) for fb in root.foreign_binds)
     if any(b is not o for b, o in zip(binds, root.foreign_binds)):
         root = dc.replace(root, foreign_binds=binds)

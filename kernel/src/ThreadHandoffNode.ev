@@ -1,5 +1,5 @@
 /*
- ThreadHandoffNode.ev — one piece of work waiting in ThreadHandoff for its thread.
+ ThreadHandoffNode.ev — the ThreadHandoffNode class, one piece of work waiting in ThreadHandoff.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -15,13 +15,14 @@ INTERNAL CLASS ThreadHandoffNode {
     TaskStarter work
     ThreadHandoffNode next
 
-    /// The chain's head sentinel: it holds no work.
+    /// Creates the chain's head sentinel, which holds no work.
     INIT(int64 id) {
         .id = id
         .work = EMPTY
         .next = EMPTY
     }
 
+    /// Creates the node for work, filed under id.
     INIT(int64 id, TaskStarter work) {
         .id = id
         .work := work

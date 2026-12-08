@@ -5,7 +5,6 @@
 # SPDX-License-Identifier: MIT
 #
 # Module:   compiler.analyze.foreign_scalar_diagnostics
-# Design:   docs/specifications-drafted/foreign-scalar-type-design.md §4 (D2–D4)
 #
 # A FOREIGN_TYPE scalar (`FOREIGN_TYPE BIND (nfds_t) Nfds`) is a C integer whose width is
 # the platform's. The program never knows that width, so one principle decides every rule
@@ -69,14 +68,22 @@ def _literal_value(node) -> "int | None":
 
 def diagnose_foreign_scalars(program, src: str = "", index=None) -> None:
     """Does:    fires E10096 and E2181 for every misuse of a FOREIGN_TYPE scalar.
-    When:    the analyzer pipeline, beside the octet pass (it needs operand types).
+    When:    the analyzer pipeline's `foreign_scalar_diagnostics` pass
+             (pipeline_definition), beside the octet pass: it needs operand types.
     Expects: program: the analyzed program, its FOREIGN_TYPE BINDs stamped with a category
-             by check_against_c_catalog. src: the source file. index: the shared node index.
-    Returns: None.
-    Mutates: nothing but the diagnostic stream.
-    Fails:   never quietly; with no CES session it raises ValueError naming the codes.
+             by check_against_c_catalog. src: the source file, or "" for the program's.
+             index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: the program's resolved types, only when the pipeline has not resolved them
+             (a pass-unit test driving it directly); otherwise nothing but the diagnostic
+             stream.
+    Fails:   does nothing when the program declares no foreign scalar, or has no C catalog
+             (`--single`).
     Errors:  E10096 for an implicit landing into or out of a foreign scalar; E2181 for an
-             arithmetic, bitwise or ordering operator on one.
+             arithmetic, bitwise or ordering operator on one. Every finding is reported,
+             each recovering so the next is still reported. With no CES session, a
+             ValueError naming the codes. AssertionError for a finding with no report arm:
+             a compiler bug, never a user error.
     """
     scalars = foreign_scalar_names(program)
     if not scalars:

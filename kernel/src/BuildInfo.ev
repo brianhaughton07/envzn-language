@@ -1,5 +1,5 @@
 /*
- BuildInfo.ev — build-provenance runtime API.
+ BuildInfo.ev — the BuildInfo namespace, the program's own build provenance.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -16,32 +16,22 @@ FOREIGN BIND ev_buildinfo_builtat(LOAD char8[] buf, int64 cap) RETURNS (int64 co
 FOREIGN BIND ev_buildinfo_dirty() RETURNS int32
 FOREIGN BIND ev_buildinfo_counter() RETURNS uint64
 
-/// Build-provenance runtime API.
+/// The program's build provenance: version, source revision, branch, build time,
+/// build counter and whether the source tree had uncommitted changes.
 ///
-/// Surfaces the AUTO-GENERATED C++ `EV_buildinfo_data.hpp` constants (version,
-/// git describe / commit / branch, build counter, dirty flag, build timestamp)
-/// to an Envzn program. The data is computed at build time by the compiler
-/// (compiler/buildinfo.py) and written to the OUTPUT side every build — never to
-/// source — so a program can report its own provenance.
-///
-/// char8[], not String: the data header is C++ #included early (global scope, before
-/// `namespace ENVZN`), so this surface deliberately deals in `char8[]` byte
-/// arrays (UTF-8) and primitives, and never touches `String` — a caller that
-/// wants text converts the bytes itself (`bytes INTO String`, once String is in
-/// scope) at the call site. A NAMESPACE (not a SINGLETON): BuildInfo is a
-/// stateless provider of constants, it performs no behaviour.
-///
-/// The strings cross the FFI via the LOAD fill-buffer idiom — `RETURNS char8[]`
-/// is not a legal FFI return (bind-spec), so each accessor fills a caller-owned
-/// char8[] and returns the byte count.
+/// The values are fixed when the program is built. Text comes back as UTF-8
+/// char8[] rather than String; convert with `bytes INTO String` where text is wanted.
+/// Each accessor fills a scratch buffer through its C binding and returns a copy
+/// sized to the field.
 NAMESPACE BuildInfo {
 
-    /// Scratch for one formatted build-stamp field. Fixed and generous: the
-    /// longest field (the ISO timestamp plus the git hash) is well under half.
+    // Scratch size for one field; every field is well under it.
     PRIVATE CONSTANT int64 FIELD_BUFFER_BYTES = 128
 
-    // The component's version exactly as its manifest states it, e.g. "8.1.4+264"
-    // (MAJOR.MINOR.PATCH+BUILD, SemVer 2.0; BUILD in lowercase hex).
+    /// The component's version as its manifest states it, such as "8.1.4+264".
+    ///
+    /// Returns: MAJOR.MINOR.PATCH+BUILD in SemVer 2.0 form, BUILD in hex with digits a-f.
+    /// Fails:   never.
     METHOD version() RETURNS char8[] {
         char8[] buf = CREATE(FIELD_BUFFER_BYTES)
         int64 n = FOREIGN::ev_buildinfo_version(buf, buf.capacity)
@@ -52,7 +42,11 @@ NAMESPACE BuildInfo {
         RETURN (out)
     }
 
-    // `git describe` of the build commit, e.g. "v1.0-12-gabc1234" (or "...-dirty").
+    /// The version-control description of the built revision, such as "v1.0-12-gabc1234".
+    ///
+    /// Returns: the nearest tag, the commits since it and the short hash, with
+    ///          "-dirty" appended when the tree had uncommitted changes.
+    /// Fails:   never.
     METHOD gitDescribe() RETURNS char8[] {
         char8[] buf = CREATE(FIELD_BUFFER_BYTES)
         int64 n = FOREIGN::ev_buildinfo_describe(buf, buf.capacity)
@@ -63,7 +57,9 @@ NAMESPACE BuildInfo {
         RETURN (out)
     }
 
-    // The full 40-char commit SHA of the build.
+    /// The full 40-character hash of the built revision.
+    ///
+    /// Fails:   never.
     METHOD commit() RETURNS char8[] {
         char8[] buf = CREATE(64)
         int64 n = FOREIGN::ev_buildinfo_commit(buf, buf.capacity)
@@ -74,7 +70,9 @@ NAMESPACE BuildInfo {
         RETURN (out)
     }
 
-    // The branch the build was cut from.
+    /// The branch the build came from.
+    ///
+    /// Fails:   never.
     METHOD branch() RETURNS char8[] {
         char8[] buf = CREATE(FIELD_BUFFER_BYTES)
         int64 n = FOREIGN::ev_buildinfo_branch(buf, buf.capacity)
@@ -85,7 +83,9 @@ NAMESPACE BuildInfo {
         RETURN (out)
     }
 
-    // ISO-8601 UTC build timestamp, e.g. "2026-06-22T18:40:11Z".
+    /// When the program was built, as an ISO 8601 UTC timestamp (YYYY-MM-DDThh:mm:ssZ).
+    ///
+    /// Fails:   never.
     METHOD builtAt() RETURNS char8[] {
         char8[] buf = CREATE(40)
         int64 n = FOREIGN::ev_buildinfo_builtat(buf, buf.capacity)
@@ -96,13 +96,17 @@ NAMESPACE BuildInfo {
         RETURN (out)
     }
 
-    // TRUE when the build came from a dirty working tree (uncommitted changes).
+    /// Whether the build came from a source tree with uncommitted changes.
+    ///
+    /// Fails:   never.
     METHOD isDirty() RETURNS boolean {
         int32 dirty = FOREIGN::ev_buildinfo_dirty()
         RETURN (dirty != 0)
     }
 
-    // The build counter (CI run number, or a local per-checkout count).
+    /// The build counter: a CI run number, or a local per-checkout count.
+    ///
+    /// Fails:   never.
     METHOD buildCounter() RETURNS uint64 {
         uint64 counter = FOREIGN::ev_buildinfo_counter()
         RETURN (counter)

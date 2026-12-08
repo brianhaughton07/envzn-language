@@ -27,8 +27,17 @@ if TYPE_CHECKING:
 
 
 def diagnose_expansive_templates(program: "Program", index=None) -> None:
-    """E2155 at each self-instantiating reference whose argument is constructed
-    from a type parameter. One report per offending reference."""
+    """Does:    reports E2155 at each self-instantiating reference whose argument is
+             constructed from a type parameter (I.K.ix (h)).
+    When:    the analyzer pipeline's `template_expansion` pass (pipeline_definition);
+             tests/test_expansive_template.py.
+    Expects: program: the analyzed Program. index: the pipeline's node index, or None.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_not_expansive.
+    Fails:   does nothing when the module declares no template.
+    Errors:  E2155 per offending reference; each continues, and the errors fail the build
+             when analysis ends. With no CES engine, a ValueError carrying the first finding.
+    """
     templates = templates_of(program)
     if not templates:
         return
@@ -65,9 +74,20 @@ def diagnose_expansive_templates(program: "Program", index=None) -> None:
 
 
 def _vouch_not_expansive(program, index, decls, flagged) -> None:
-    """The positive branch (Phase 9 of 11, step 4): every type the rule examined
-    inside a template it judged, and did not flag, names that template (if at all)
-    with a bare type parameter or a ground type."""
+    """Does:    vouches TEMPLATE_NOT_EXPANSIVE for every type the rule examined and did not flag.
+    When:    diagnose_expansive_templates, after its findings are reported (Phase 9 of 11,
+             step 4: the positive branch).
+    Expects: program: the analyzed Program. index: the node index, or None. decls: the
+             template declarations judged. flagged: a NodeSet of the references reported.
+    Returns: nothing.
+    Mutates: the program's verdict ledger.
+    Fails:   does nothing when no ledger is open or index is None; skips a TypeRef outside a
+             judged template, a flagged one, and one that does not owe the obligation.
+    Errors:  never.
+
+    Each vouched type names its template, if at all, with a bare type parameter or a ground
+    type.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or index is None:
         return

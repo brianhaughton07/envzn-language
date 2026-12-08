@@ -31,16 +31,25 @@ EV_ROOT  := $(abspath $(CURDIR))
 EVC      ?= python3 $(EV_ROOT)/bin/evc
 EVBUILD  := python3 $(EV_ROOT)/epm/tools/evbuild.py
 # The C signature catalog (c-signature-catalog-design.md §3): <module>/build/c-catalog.json,
-# made by the C compiler the build uses. A rule with NO prerequisites, so make generates it only
-# when the file is absent and never regenerates it otherwise: a developer who adds a FOREIGN BIND
-# deletes the file and rebuilds. It is cheap to make, so `make clean all` deletes every module's,
-# not only the three toolchain modules' (whose build/ goes whole), and none can go stale. It is an input to EMIT (the analyzer checks bindings against it),
-# so a regenerated catalog re-emits its module.
+# made by the C compiler the build uses. Its rule runs on EVERY make (FORCE), so the catalog
+# always matches the module's bindings and the compiler's schema; nobody deletes it by hand. The
+# generator replaces the file only when its bytes change, and the catalog is an input to EMIT (the
+# analyzer checks bindings against it), so an unchanged catalog re-emits nothing and a changed one
+# re-emits its module.
 # The compiler is read from build/platform.mk WHEN THE RECIPE RUNS, not from $(EV_CC): after
 # `make clean all` that file is regenerated in the same pass as the plans, before make restarts,
 # so $(EV_CC) is still empty when the first emit asks for a catalog.
 C_CATALOG = CC="$$(sed -n 's/^EV_CC *:= *//p' $(EV_ROOT)/build/platform.mk)" \
             python3 $(EV_ROOT)/epm/tools/c_catalog.py
+# ONCE PER MAKE, NOT ONCE PER RESTART. A cold tree restarts make once for each build plan it
+# makes (GNU make re-reads an included makefile it has just built), and a FORCE rule runs again
+# on every restart: `make clean all` regenerated the kernel's catalog four times. The marker
+# beside the catalog names the make process that last regenerated it ($$PPID is that make, the
+# same process across its restarts), so a restart skips a catalog its own make already made.
+# A new make always regenerates: the skip needs MAKE_RESTARTS, which only a restart sets.
+catalog_once = if [ -n "$(MAKE_RESTARTS)" ] && \
+	    [ "$$(cat $(dir $@).catalog-make 2>/dev/null)" = "$$PPID" ]; then :; \
+	else $(C_CATALOG) $(1) && echo $$PPID > $(dir $@).catalog-make; fi
 LIB_DIR  := $(EV_ROOT)/lib
 PROFILE  ?= dev
 # WHICH EMITTER renders the EvIR (epm publish design §19, §23.7 E2): `EMIT=cxx|llvm`, the spelling
@@ -106,7 +115,6 @@ clean:
 	@$(if $(filter kernel all,$(CLEAN_SUBJECT)),echo "  [clean  ] kernel"; rm -rf $(K_BUILD);)
 	@$(if $(filter Networking all,$(CLEAN_SUBJECT)),echo "  [clean  ] Networking"; rm -rf $(N_BUILD);)
 	@$(if $(filter epm all,$(CLEAN_SUBJECT)),echo "  [clean  ] epm"; rm -rf $(E_BUILD);)
-	@$(if $(filter all,$(CLEAN_SUBJECT)),echo "  [clean  ] every module's C catalog"; find $(EV_ROOT) \( -path $(EV_ROOT)/.git -o -path $(EV_ROOT)/experiments -o -path $(EV_ROOT)/archive -o -path $(EV_ROOT)/.claude \) -prune -o -path '*/build/c-catalog.json' -type f -exec rm -f {} +;)
 	@$(if $(filter all,$(CLEAN_SUBJECT)),echo "  [clean  ] lib/ + build/"; rm -rf $(LIB_DIR) $(EV_ROOT)/build;)
 # The subject is consumed by `clean`; make must not also treat it as a build goal.
 kernel Networking epm all: ; @:
@@ -198,8 +206,8 @@ $(K_BUILD)/.natives: FORCE | $(K_BUILD)
 
 # ONE evc call, MANY outputs — witnessed by a stamp. The only multi-output rule
 # here, which is what keeps -j safe.
-$(K_BUILD)/c-catalog.json: | $(K_BUILD) $(EV_ROOT)/build/platform.mk
-	@$(C_CATALOG) $(K)
+$(K_BUILD)/c-catalog.json: FORCE | $(K_BUILD) $(EV_ROOT)/build/platform.mk
+	@$(call catalog_once,$(K))
 
 $(K_BUILD)/.emit.stamp: $(K_EV) $(K)/ENVZN.json $(K_BUILD)/.profile $(K_BUILD)/.natives \
                         $(K_BUILD)/c-catalog.json $(EV_ROOT)/build/.schema \
@@ -366,8 +374,8 @@ N_NATIVE := $(sort $(wildcard $(N)/*.c $(N)/*.cpp $(N)/native/*.c $(N)/native/*.
 $(N_BUILD)/.natives: FORCE | $(N_BUILD)
 	@printf '%s\n' $(N_NATIVE) | cmp -s - $@ 2>/dev/null || printf '%s\n' $(N_NATIVE) > $@
 
-$(N_BUILD)/c-catalog.json: | $(N_BUILD) $(EV_ROOT)/build/platform.mk
-	@$(C_CATALOG) $(N)
+$(N_BUILD)/c-catalog.json: FORCE | $(N_BUILD) $(EV_ROOT)/build/platform.mk
+	@$(call catalog_once,$(N))
 
 $(N_BUILD)/.emit.stamp: $(N_EV) $(N)/Networking.json $(LIB_DIR)/.kernel-iface.stamp \
                         $(EV_ROOT)/build/.profile $(N_BUILD)/.natives \
@@ -441,10 +449,13 @@ $(N_STAGED_INST): $(LIB_DIR)/_%.hpp: $(N_BUILD)/_%.hpp | $(LIB_DIR)
 # DEAD-CANDIDATE 2026-11-10 — the plain pattern rule; remove after a clean full run:
 # $(LIB_DIR)/_%.hpp: $(N_BUILD)/_%.hpp | $(LIB_DIR) ; @cp -p $< $@
 
-N_STAGED := $(LIB_DIR)/Networking.headers $(LIB_DIR)/Networking.evir \
-            $(LIB_DIR)/Networking.hpp $(LIB_DIR)/libNetworking.$(EV_LIB_EXT) \
-            $(LIB_DIR)/Networking.json \
-            $(N_STAGED_INST)
+# The INTERFACE a consumer's emit reads (evc resolves a dependency by its staged
+# .headers, driver/dependencies.py), apart from the library its link reads — the
+# kernel's K_STAGED_IFACE split, one level down.
+N_STAGED_IFACE := $(LIB_DIR)/Networking.headers $(LIB_DIR)/Networking.evir \
+                  $(LIB_DIR)/Networking.hpp $(LIB_DIR)/Networking.json \
+                  $(N_STAGED_INST)
+N_STAGED := $(N_STAGED_IFACE) $(LIB_DIR)/libNetworking.$(EV_LIB_EXT)
 
 # The same sentinel one level down, and placed AFTER N_STAGED for a reason: a
 # rule's prerequisites are expanded when make READS the rule, so putting this
@@ -452,7 +463,15 @@ N_STAGED := $(LIB_DIR)/Networking.headers $(LIB_DIR)/Networking.evir \
 # not the staging, and epm emitted before lib/Networking.* existed — E9002,
 # dependency not found, on a cold tree. A make variable used in a prerequisite
 # has to be defined above the rule that uses it, not merely somewhere in the file.
-$(LIB_DIR)/.networking-iface.stamp: $(N_BUILD)/.emit.stamp $(N_STAGED) | $(LIB_DIR)
+#
+# It waits for the INTERFACE only, never the library. epm's plan.mk is remade at
+# parse time, and that pulls this sentinel in; on a fresh clone Networking's plan
+# is not yet read, so $(N_OUTPUT) is empty, and the library's staging rule ran
+# `cp -p  lib/libNetworking.so` with no source ("missing destination file
+# operand"). Make ignored the failure and got it right on the restart, but every
+# fresh clone printed it. epm's emit never reads the library; its LINK does, and
+# $(E_OUTPUT) names that edge itself. (2026-12-02.)
+$(LIB_DIR)/.networking-iface.stamp: $(N_BUILD)/.emit.stamp $(N_STAGED_IFACE) | $(LIB_DIR)
 	@touch $@
 
 .PHONY: networking
@@ -470,8 +489,8 @@ E_EV    := $(wildcard $(E)/src/*.ev)
 $(E_BUILD):
 	@mkdir -p $@
 
-$(E_BUILD)/c-catalog.json: | $(E_BUILD) $(EV_ROOT)/build/platform.mk
-	@$(C_CATALOG) $(E)
+$(E_BUILD)/c-catalog.json: FORCE | $(E_BUILD) $(EV_ROOT)/build/platform.mk
+	@$(call catalog_once,$(E))
 
 $(E_BUILD)/.emit.stamp: $(E_EV) $(E)/epm.json \
                         $(LIB_DIR)/.networking-iface.stamp \

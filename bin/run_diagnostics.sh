@@ -52,23 +52,42 @@
 # `dev_t`, ...), whose width is the platform's. It is the run that proves, on
 # Darwin and glibc alike, that the platform's width is the one used
 # (foreign-scalar-type-design §6, L5).
+#
+# LEVEL 4 IS diagnostics/exhaustive, RUN AFTER LEVELS 1, 2 AND 3: the same
+# rules pressed at their boundary values — the minimum of each signed width,
+# the surrogate gap, the exponent past every width, the float that needs every
+# digit. It depends on evTest alone. --clause narrows it as it narrows levels
+# 2 and 3. It has no budget.
+#
+# LEVEL 5 IS diagnostics/robustness, RUN AFTER LEVELS 1, 2, 3 AND 4, like every
+# level before it. Its cases run last and one at a time, so each timing is
+# taken with no other level running. It MEASURES COST, NOT
+# CORRECTNESS — growth ratios (time at 2n over time at n) and termination
+# bounds. A green level 5 says the measured operations grow as their documented
+# Cost: lines say, and nothing more. It has no budget.
 
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# The lint checks every case's clause against the Constitution's headings. The
+# public repo publishes it as docs/constitution.md (public-routing.tsv); this
+# repo keeps it at the root as ENVZN_CONSTITUTION.md. Look in docs/ first.
+CONSTITUTION="$ROOT/docs/constitution.md"
+[ -f "$CONSTITUTION" ] || CONSTITUTION="$ROOT/ENVZN_CONSTITUTION.md"
 LEVEL=1
 BUILD_ONLY=0
 COLD=0
 CLAUSE=""
 
 usage() {
-    sed -n '7,44p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '7,67p' "$0" | sed 's/^# \{0,1\}//'
     cat <<EOF
 
 usage: run_diagnostics.sh [--level N] [--clause I.X[.y]] [--build-only] [-h]
 
-  --level N     which level to run (default 1). Ascending is DEEPER, and
-                levels are cumulative: --level 2 runs level 1 first.
+  --level N     which level to run, 1 to 5 (default 1). Ascending is DEEPER,
+                and every level is cumulative: --level 2 runs level 1 first,
+                and --level 5 runs levels 1 to 4 before level 5.
   --clause C    level 2 and up: run only the cases inside clause C (I.G,
                 I.D.iv), in every tier the level reaches. Everything is still
                 built; level 1 always runs whole.
@@ -187,11 +206,11 @@ corpus_lint() {
 #
 # driver_lint <module-src-dir> <tier-prefix> <driver-file>
 driver_lint() {
-    python3 - "$ROOT/ENVZN_CONSTITUTION.md" "$1" "$2" "$3" <<'PY'
+    python3 - "$CONSTITUTION" "$1" "$2" "$3" <<'PY'
 import os, re, sys
 
 const, srcdir, tier, driver = sys.argv[1:5]
-TIERS = ("func", "core", "surf", "exh")
+TIERS = ("func", "core", "surf", "exh", "rob")
 
 known = set()
 with open(const, encoding="utf-8") as fh:
@@ -245,7 +264,7 @@ for name, where in sorted(declared.items()):
     else:
         clause = "I." + m.group(1) + ("." + m.group(2) if m.group(2) else "")
         if clause not in known:
-            bad.append("%s: %s names %s, which is not a heading of ENVZN_CONSTITUTION.md"
+            bad.append("%s: %s names %s, which is not a heading of the Constitution"
                        % (where[0], name, clause))
 for name in sorted(calls):
     if name not in declared:
@@ -265,14 +284,18 @@ case "$CLAUSE" in
     *) echo "run_diagnostics.sh: --clause takes an Article I clause such as I.G or I.D.iv, got '$CLAUSE'" >&2; exit 2 ;;
 esac
 
-if [ "$LEVEL" -lt 1 ] || [ "$LEVEL" -gt 3 ]; then
+if [ "$LEVEL" -lt 1 ] || [ "$LEVEL" -gt 5 ]; then
     # Say so rather than exiting 0. A level that silently passes because it does
     # not exist is worse than no level: it reports health it never measured.
-    echo "run_diagnostics.sh: level $LEVEL is not built yet."
-    echo "  Levels 1 (functional), 2 (core) and 3 (surface) are implemented."
+    echo "run_diagnostics.sh: there is no level $LEVEL."
+    echo "  Levels 1 (functional), 2 (core), 3 (surface), 4 (exhaustive) and"
+    echo "  5 (robustness) are implemented."
     echo "  The tier map is in docs/specifications-drafted/diagnostics-levels-2-3-design.md."
     exit 2
 fi
+# Every level runs the levels below it first, so the level asked for is the
+# highest one this run reaches.
+CUM=$LEVEL
 if [ -n "$CLAUSE" ] && [ "$LEVEL" -lt 2 ]; then
     echo "run_diagnostics.sh: --clause filters level 2 and up; level 1 always runs whole." >&2
     exit 2
@@ -290,11 +313,16 @@ FM_DIR="$ROOT/diagnostics/foreignmacro"
 FM_BIN="$FM_DIR/build/foreignmacro"
 FS_DIR="$ROOT/diagnostics/foreignscalar"
 FS_BIN="$FS_DIR/build/foreignscalar"
+EXH_DIR="$ROOT/diagnostics/exhaustive"
+EXH_BIN="$EXH_DIR/build/exhaustive"
+ROB_DIR="$ROOT/diagnostics/robustness"
+ROB_BIN="$ROB_DIR/build/robustness"
 # Level 2's budget, build included (design §4). Overrunning it is a WARNING
 # until the number is re-pinned from measurement, not a failure.
 L2_BUDGET=120
 # Level 3's, cumulative over levels 1-3 (design §5, decision 4). Same rule.
 L3_BUDGET=300
+# Levels 4 and 5 have none: BUDGET=0 means no budget line is printed.
 case "$LEVEL" in
     2) BUDGET=$L2_BUDGET ;;
     3) BUDGET=$L3_BUDGET ;;
@@ -305,6 +333,8 @@ case "$LEVEL" in
     1) echo "== Envzn language diagnostics — level 1 (functional) ==" ;;
     2) echo "== Envzn language diagnostics — level 2 (core), with level 1 first ==" ;;
     3) echo "== Envzn language diagnostics — level 3 (surface), with levels 1 and 2 first ==" ;;
+    4) echo "== Envzn language diagnostics — level 4 (exhaustive), with levels 1-3 first ==" ;;
+    5) echo "== Envzn language diagnostics — level 5 (robustness), with levels 1-4 first ==" ;;
 esac
 echo "   ascending levels go deeper; level 1 is the quickest"
 [ -n "$CLAUSE" ] && echo "   levels 2 and up restricted to clause $CLAUSE"
@@ -320,21 +350,37 @@ else
     echo "RESULT: the corpus violates its own rules — nothing was run." >&2
     exit 1
 fi
+if [ ! -f "$CONSTITUTION" ]; then
+    echo
+    echo "RESULT: no Constitution at $ROOT/docs/constitution.md or $ROOT/ENVZN_CONSTITUTION.md," >&2
+    echo "        so no case's clause can be checked — nothing was run." >&2
+    exit 1
+fi
 if ! driver_lint "$L1_DIR/src" func "$L1_DIR/src/Main.ev"; then
     echo
     echo "RESULT: a level 1 case is unnamed, uncalled or mis-cited — nothing was run." >&2
     exit 1
 fi
-if [ "$LEVEL" -ge 2 ] && ! driver_lint "$CORE_DIR/src" core "$CORE_DIR/src/Main.ev"; then
+if [ "$CUM" -ge 2 ] && ! driver_lint "$CORE_DIR/src" core "$CORE_DIR/src/Main.ev"; then
     echo
     echo "RESULT: a level 2 case is unnamed, uncalled or mis-cited — nothing was run." >&2
     exit 1
 fi
-if [ "$LEVEL" -ge 3 ] && { ! driver_lint "$SURF_DIR/src" surf "$SURF_DIR/src/Main.ev" ||
+if [ "$CUM" -ge 3 ] && { ! driver_lint "$SURF_DIR/src" surf "$SURF_DIR/src/Main.ev" ||
                             ! driver_lint "$FM_DIR/src" surf "$FM_DIR/src/Main.ev" ||
                             ! driver_lint "$FS_DIR/src" surf "$FS_DIR/src/Main.ev"; }; then
     echo
     echo "RESULT: a level 3 case is unnamed, uncalled or mis-cited — nothing was run." >&2
+    exit 1
+fi
+if [ "$CUM" -ge 4 ] && ! driver_lint "$EXH_DIR/src" exh "$EXH_DIR/src/Main.ev"; then
+    echo
+    echo "RESULT: a level 4 case is unnamed, uncalled or mis-cited — nothing was run." >&2
+    exit 1
+fi
+if [ "$LEVEL" -eq 5 ] && ! driver_lint "$ROB_DIR/src" rob "$ROB_DIR/src/Main.ev"; then
+    echo
+    echo "RESULT: a level 5 case is unnamed, uncalled or mis-cited — nothing was run." >&2
     exit 1
 fi
 echo
@@ -344,20 +390,30 @@ rc=0
 build "$L1_DIR" "$L1_BIN" "diagnostics (standalone)"    || rc=1
 build "$EV_DIR"  "$EV_BIN" "evtestcheck (needs evTest)" || rc=1
 L1_BUILT=$(date +%s)
-if [ "$LEVEL" -ge 2 ]; then
+if [ "$CUM" -ge 2 ]; then
     build "$CORE_DIR" "$CORE_BIN" "core (level 2)" || rc=1
 fi
 L2_BUILT=$(date +%s)
-if [ "$LEVEL" -ge 3 ]; then
+if [ "$CUM" -ge 3 ]; then
     build "$SURF_DIR" "$SURF_BIN" "surface (level 3, with linkpeer)" || rc=1
     build "$FM_DIR" "$FM_BIN" "foreignmacro (level 3, its own write binding)" || rc=1
     build "$FS_DIR" "$FS_BIN" "foreignscalar (level 3, C typedefs as wide as the platform)" || rc=1
 fi
+L3_BUILT=$(date +%s)
+if [ "$CUM" -ge 4 ]; then
+    build "$EXH_DIR" "$EXH_BIN" "exhaustive (level 4)" || rc=1
+fi
+L4_BUILT=$(date +%s)
+if [ "$LEVEL" -eq 5 ]; then
+    build "$ROB_DIR" "$ROB_BIN" "robustness (level 5)" || rc=1
+fi
 BUILT=$(date +%s)
 [ "$rc" -eq 0 ] || { echo; echo "RESULT: FAILED to build — nothing was run." >&2; exit 1; }
 echo "   level 1 built in $(( L1_BUILT - START ))s"
-[ "$LEVEL" -ge 2 ] && echo "   level 2 built in $(( L2_BUILT - L1_BUILT ))s"
-[ "$LEVEL" -ge 3 ] && echo "   level 3 built in $(( BUILT - L2_BUILT ))s"
+[ "$CUM" -ge 2 ] && echo "   level 2 built in $(( L2_BUILT - L1_BUILT ))s"
+[ "$CUM" -ge 3 ] && echo "   level 3 built in $(( L3_BUILT - L2_BUILT ))s"
+[ "$CUM" -ge 4 ] && echo "   level 4 built in $(( L4_BUILT - L3_BUILT ))s"
+[ "$LEVEL" -eq 5 ] && echo "   level 5 built in $(( BUILT - L4_BUILT ))s"
 echo
 
 if [ "$BUILD_ONLY" -eq 1 ]; then
@@ -415,6 +471,8 @@ run_tier() {
 
 l2rc=0
 l3rc=0
+l4rc=0
+l5rc=0
 if [ "$LEVEL" -ge 2 ]; then
     if [ "$evrc" -ne 0 ]; then
         # The parent's rule: every level above 1 runs through evTest, so a
@@ -423,12 +481,18 @@ if [ "$LEVEL" -ge 2 ]; then
         echo "-- levels 2 and up: NOT RUN --" >&2
         echo "   evtestcheck failed, and every level above 1 reports through evTest." >&2
         echo "   No level above 1 can run until it passes." >&2
-        l2rc=1
-        [ "$LEVEL" -ge 3 ] && l3rc=1
+        [ "$CUM" -ge 2 ] && l2rc=1
+        [ "$CUM" -ge 3 ] && l3rc=1
+        [ "$CUM" -ge 4 ] && l4rc=1
+        [ "$LEVEL" -eq 5 ] && l5rc=1
     else
-        run_tier "$CORE_BIN" core "level 2: the semantics a program leans on daily"
-        l2rc=$_tier_rc; empty=$_tier_empty
-        if [ "$LEVEL" -ge 3 ]; then
+        # empty stays 1 only while every tier run so far matched no case.
+        empty=1
+        if [ "$CUM" -ge 2 ]; then
+            run_tier "$CORE_BIN" core "level 2: the semantics a program leans on daily"
+            l2rc=$_tier_rc; empty=$_tier_empty
+        fi
+        if [ "$CUM" -ge 3 ]; then
             run_tier "$SURF_BIN" surface "level 3: every documented rule, one case each"
             l3rc=$_tier_rc; empty=$(( empty * _tier_empty ))
             run_tier "$FM_BIN" foreignmacro "level 3: the case that binds write its own way"
@@ -438,8 +502,16 @@ if [ "$LEVEL" -ge 2 ]; then
             [ "$_tier_rc" -eq 0 ] || l3rc=1
             empty=$(( empty * _tier_empty ))
         fi
+        if [ "$CUM" -ge 4 ]; then
+            run_tier "$EXH_BIN" exhaustive "level 4: the rules at their boundary values"
+            l4rc=$_tier_rc; empty=$(( empty * _tier_empty ))
+        fi
+        if [ "$LEVEL" -eq 5 ]; then
+            run_tier "$ROB_BIN" robustness "level 5: growth and termination — cost, not correctness"
+            l5rc=$_tier_rc; empty=$(( empty * _tier_empty ))
+        fi
         # A filter that matched nothing measured nothing; never call it a pass.
-        # At level 3 the clause has to match in one of the tiers.
+        # From level 3 up the clause has to match in one of the tiers the run reached.
         if [ "$empty" -eq 1 ]; then
             echo "   no case at level $LEVEL or below is inside clause '$CLAUSE'" >&2
             l2rc=1
@@ -447,13 +519,20 @@ if [ "$LEVEL" -ge 2 ]; then
     fi
     [ "$l2rc" -eq 0 ] || rc=1
     [ "$l3rc" -eq 0 ] || rc=1
+    [ "$l4rc" -eq 0 ] || rc=1
+    [ "$l5rc" -eq 0 ] || rc=1
 fi
 
 ELAPSED=$(( $(date +%s) - START ))
 echo
 if [ "$rc" -eq 0 ]; then
     echo "RESULT: level $LEVEL PASSED in ${ELAPSED}s."
-    if [ "$LEVEL" -ge 3 ]; then
+    if [ "$LEVEL" -eq 5 ]; then
+        echo "  The measured operations grow as their documented Cost: lines say, and the"
+        echo "  inputs that could run away finish${CLAUSE:+ (clause $CLAUSE only)}. This measured COST, not correctness."
+    elif [ "$LEVEL" -ge 4 ]; then
+        echo "  The rules this suite covers hold at their boundary values here${CLAUSE:+ (clause $CLAUSE only)}."
+    elif [ "$LEVEL" -ge 3 ]; then
         echo "  Every documented rule this suite covers holds here${CLAUSE:+ (clause $CLAUSE only)}."
     elif [ "$LEVEL" -ge 2 ]; then
         echo "  The semantics a program leans on daily hold here${CLAUSE:+ (clause $CLAUSE only)}."
@@ -468,8 +547,11 @@ else
     [ "$evrc" -eq 0 ] || echo "  evtestcheck failed: the test substrate is not honest." >&2
     [ "$l2rc" -eq 0 ] || echo "  level 2 failed: see the checks above." >&2
     [ "$l3rc" -eq 0 ] || echo "  level 3 failed: see the checks above." >&2
+    [ "$l4rc" -eq 0 ] || echo "  level 4 failed: see the checks above." >&2
+    [ "$l5rc" -eq 0 ] || echo "  level 5 failed: see the timings above." >&2
 fi
-if [ "$LEVEL" -ge 2 ]; then
+# Levels 4 and 5 carry no budget (BUDGET=0), so they print no budget line.
+if [ "$BUDGET" -gt 0 ]; then
     if [ "$ELAPSED" -le "$BUDGET" ]; then
         if [ "$COLD" -eq 1 ]; then
             echo "  budget: ${ELAPSED}s of ${BUDGET}s, cold build included."

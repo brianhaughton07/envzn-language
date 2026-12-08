@@ -4,7 +4,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""An array allocation's arguments (gh #529).
+"""An array allocation's arguments.
 
 `CREATE(...)` with no class named allocates the 1-D array slot it lands in, so it
 names no class for the CREATE rules to resolve against, and every one of them
@@ -14,7 +14,7 @@ allocated 2 slots. A native array has three INITs, and an allocation is one of t
   CREATE()          an empty array
   CREATE(n)         room for n elements — `n` admitted into int64
   CREATE(source)    a copy of `source`, an array of the slot's own element type, each
-                    element DUPLICATEd (Brian, 2026-11-21: the sanctioned copy)
+                    element DUPLICATEd (the sanctioned copy)
 
 Anything else is refused: E2057 for more than one argument (no INIT of that arity),
 E2074 for one argument of the wrong type. An allocation is judged where
@@ -34,14 +34,35 @@ _ALLOCATED = frozenset({TypeKind.ARRAY, TypeKind.SSO_ARRAY})
 
 
 def _strip(resolved):
+    """Does:    looks through a REFERENCE to the type it refers to.
+    When:    allocation_fits, reading the slot's and the argument's types.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: the REFERENCE's first type argument; any other value, None included, unchanged.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if resolved is not None and resolved.kind is TypeKind.REFERENCE and resolved.args:
         return resolved.args[0]
     return resolved
 
 
 def allocation_fits(program, value, slot, hierarchy=None) -> "bool | None":
-    """Whether the allocation `value` is one of the three INITs of the 1-D array
-    `slot`: True or False, or None when `slot` is no resolved 1-D array (not judged)."""
+    """Does:    judges whether the allocation `value` is one of the three INITs of the 1-D array
+             `slot`: CREATE(), CREATE(n) with n admitted into int64, or CREATE(source) with
+             source an array of the slot's own element types.
+    When:    diagnose_array_allocations, and conversion_proofs proving an allocation's
+             place converts.
+    Expects: program: the analyzed Program. value: the CreateExpr. slot: the resolved type
+             of the slot it lands in, or None. hierarchy: the type hierarchy, or None.
+    Returns: True when it fits; False for more than one argument, an array argument of other
+             element types, or a non-integer (a float such as `2.5` is no count) or one the
+             algebra does not admit into int64; None when not judged.
+    Mutates: nothing.
+    Fails:   returns None when `slot` is no proven `T[]` or `T[N+]` (a fixed `T[N]` is the
+             fixed-array rules'), or when the argument's type is unproven.
+    Errors:  none of its own; an error from resolve_operand or slot_verdict propagates.
+    """
     from compiler.analyze.acceptance.proof import is_proven, proven_type
     from compiler.analyze.resolve_names import resolve_operand
     from compiler.analyze.support import SlotVerdict, slot_verdict
@@ -72,8 +93,17 @@ def allocation_fits(program, value, slot, hierarchy=None) -> "bool | None":
 
 
 def slot_of_allocation(program, entry):
-    """The resolved type of the slot an allocation lands in, where its statement
-    says it: a declaration's type, an assignment's bound target, a field's type."""
+    """Does:    resolves the type of the slot an allocation lands in, where its statement says
+             it: a declaration's type, an assignment's bound target, a SELF field's type.
+    When:    diagnose_array_allocations, for each CREATE that names no class.
+    Expects: program: the analyzed Program, carrying symbols. entry: the CreateExpr's index
+             entry (its parent, field_name and declaration_chain are read).
+    Returns: the resolved slot type, or None.
+    Mutates: nothing.
+    Fails:   returns None anywhere else (a chained assignment, a call argument, ...), when the
+             target or field is not found, or when resolution raises CompilerInvariantError.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import resolve_operand
     from compiler.common.ces import CompilerInvariantError
 
@@ -102,7 +132,17 @@ def slot_of_allocation(program, entry):
 
 
 def diagnose_array_allocations(program, index) -> None:
-    """E2057 on an allocation whose arguments are none of a native array's INITs."""
+    """Does:    rejects a class-less CREATE whose arguments are none of a native array's INITs.
+    When:    the analyzer pipeline's array_allocations pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying symbols and expression types. index: the
+             node index.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine active; skips a CREATE that names a class or
+             whose slot is not judged.
+    Errors:  E2057 for more than one argument (no INIT of that arity), E2074 for one argument
+             of the wrong type; each is fatal, so the build fails.
+    """
     if not ces._ces:
         return
     from compiler.analyze.type_hierarchy import build_type_hierarchy

@@ -17,17 +17,14 @@
 #       (d) the number of returned items matches what the call site consumes
 #       (e) each returned item's TYPE matches
 #
-#   Plan: docs/specifications-drafted/universal-callsite-checker-design.md
+# ── Status: CHECKS (a) AND (b) REPORT ───────────────────────────────────────
+#   Reporting waits on a gate: every NOT_FOUND on compiling code triaged away.
+#   That gate is met.
 #
-# ── Status: PHASE 4 — CHECKS (a) AND (b) REPORT ──────────────────────────────
-#   Phases 1-3 were INERT: the pass recorded and diagnosed nothing while the
-#   resolver was driven to 93% on the kernel and every NOT_FOUND on compiling
-#   code was triaged away. That was the gate on reporting anything, and it has
-#   been passed.
-#
-#   Now live, on RESOLVED-adjacent verdicts only:
+#   Live, on RESOLVED-adjacent verdicts only:
 #     (a) the name does not exist on the receiver   -> E6065  (NOT_FOUND)
-#     (b) no overload takes that many arguments     -> E7018  (WRONG_ARITY)
+#     (a) an array's storage shorthand has no such method -> E2066
+#     (b) a substrate method's fixed arity is wrong -> E7018  (WRONG_ARITY)
 #
 #   RETARGETED, not new codes: E6065 is "method not on the receiver's static
 #   type" and E7018 is "wrong number of arguments" — this pass is simply a
@@ -35,13 +32,9 @@
 #   coverage ratchet does not move.
 #
 #   STILL SILENT on NO_MATCH (right arity, wrong argument TYPES) — that needs
-#   the assignability rule and is check (c), phase 5. Reporting it here would
+#   the assignability rule and is check (c), not built yet. Reporting it here would
 #   reject `append((v RSHIFT 8) BAND 0xFF)`, whose argument is provably masked
 #   and whose call is correct.
-#
-#   The `loop_elision` pass took exactly this shape for its own phase 1
-#   ("registered and walking, rule set empty, gated OFF") and it is the pattern
-#   copied here.
 #
 # ── Why a census before a checker ────────────────────────────────────────────
 #   Resolution already succeeds for ~82% of call sites, but ~18% carry a
@@ -57,13 +50,16 @@
 #   reject a program.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   CallSiteCensus                     — the tallies
-#   census_call_sites(program, ctx)    — the pass entry (inert)
+#   census_call_sites(program, ctx)    — the pass entry; tallies and reports
+#   _substrate_arity / _check_substrate_arity — E7018 on substrate methods
+#   _array_methods                     — an array receiver's method names
+#   _iter_creates / _iter_method_scopes — the walk's sources
 # ─────────────────────────────────────────────────────────────────────────────
-"""Universal call-site conformance — PHASE 1, inert census only.
+"""Universal call-site conformance — checks (a) and (b) report.
 
-Fires no diagnostic. Walks every call and CREATE, asks `analyzer_support`'s
-strict resolver what it can say about the callee, and tallies the answers.
+Walks every call and CREATE, asks `analyze.support`'s strict resolver what it
+can say about the callee, tallies the answers, and reports E6065 / E2066 / E7018
+on the calls it proves wrong.
 """
 
 from __future__ import annotations
@@ -83,6 +79,7 @@ from compiler.analyze.support import (
     build_callee_index,
     resolve_callee,
     resolve_lambda_param,
+    home_of,
     receiver_type_key as _receiver_type_name,
     owner_spelling as _owner_spelling,
     call_arg_types as _arg_types,
@@ -109,11 +106,11 @@ LAST_CENSUS: "Counter | None" = None
 
 # A distinct sentinel so an ARRAY receiver is not silently pooled with a
 # receiver whose type genuinely could not be read. They are different unknowns:
-# one is a modelling gap with a known fix (gh #251/#252), the other is a typing
+# one is a modelling gap with a known fix, the other is a typing
 # blind spot. Reporting them as one number would hide both.
 
 
-# ── substrate ARITY (2026-09-23) ─────────────────────────────────────────────
+# ── substrate ARITY ─────────────────────────────────────────────
 # The name check above stops an invented method; it said nothing about the
 # argument count, and the substrate's C++ is the only thing that did — a
 # `static_assert` or an overload miss, i.e. a clang error. `g->dim()` and
@@ -132,9 +129,17 @@ _ND_ARITY_FIXED = {
 
 
 def _substrate_arity(recv_t, name):
-    """Required argument count for a substrate method, or None if not fixed.
-    An N-D `swap` names two whole cells (2 x rank coordinates); `reshapeTo`
-    takes one extent per axis."""
+    """Does:    finds the argument count the language fixes for an array substrate method.
+    When:    _check_substrate_arity.
+    Expects: recv_t: the receiver's ResolvedType. name: the method name.
+    Returns: for an N-D array, `swap` takes 2 x rank coordinates (two whole cells), `reshapeTo` one
+             extent per axis, the rest from _ND_ARITY_FIXED; for a 1-D array, from _ARRAY_ARITY.
+             None when the arity is not fixed.
+    Mutates: nothing.
+    Fails:   returns None for a method whose arity the language does not fix, or for
+             `swap`/`reshapeTo` at rank 0.
+    Errors:  never.
+    """
     if is_ndarray(recv_t):
         rank = len(array_dims(recv_t))
         if name == "swap":
@@ -146,6 +151,21 @@ def _substrate_arity(recv_t, name):
 
 
 def _check_substrate_arity(call, name, expr_types) -> None:
+    """Does:    checks the argument count of a call to an array substrate method whose arity the
+             language fixes.
+    When:    census_call_sites, once an array receiver's method name is found on the substrate.
+    Expects: call: the method-call node. name: the method name. expr_types: the resolved
+             expression-type table.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the receiver is untyped, the arity is not fixed, the count matches,
+             or no CES engine is active.
+    Errors:  E7018 (too_few / too_many) when the count is wrong; the RecoverableError it raises is
+             caught, so the walk continues; SystemExit at the --max-errors cap.
+
+    `g->dim()` and `g->swap(0, 1)` on a rank-2 array used to reach clang as a `static_assert` or an
+    overload miss.
+    """
     obj = getattr(call, "obj", None)
     recv_t = resolved_of(expr_types, obj) if obj is not None else None
     want = _substrate_arity(recv_t, name) if recv_t is not None else None
@@ -174,9 +194,23 @@ def _check_substrate_arity(call, name, expr_types) -> None:
 
 
 def _array_methods(program=None, ctx=None, called=()) -> frozenset:
-    """The scanned substrate surface. Lazy import so `analyze/` keeps its
-    import shape and the seam module stays the single owner of the scan.
-    Behind the switch gate: the methods NativeArray.ev declares."""
+    """Does:    reads the array substrate's method surface: behind the switch gate, the methods
+             NativeArray.ev declares.
+    When:    census_call_sites, judging an array receiver: with the program for a 1-D array, with no
+             program for an N-D one.
+    Expects: program: the Program, or None for the scanned kernel surface. ctx: the analysis
+             context, carrying `dep_programs`, or None. called: the names being asked about.
+    Returns: a frozenset of method names: native_array_methods of the NativeArray declaration found
+             in the program or its dependencies; else kernel_inventory.active_array_methods().
+             Possibly empty when the substrate is unscanned.
+    Mutates: nothing.
+    Fails:   returns an empty set when nothing was scanned; the caller then counts the call
+             UNDECIDABLE.
+    Errors:  never.
+
+    The imports are lazy so `analyze/` keeps its import shape and the seam module stays the single
+    owner of the scan.
+    """
     if program is not None:
         from compiler.analyze.native_array_surface import native_array_decl, native_array_methods
 
@@ -186,15 +220,25 @@ def _array_methods(program=None, ctx=None, called=()) -> frozenset:
         decl = native_array_decl(classes)
         if decl is not None:
             return native_array_methods(decl, called)
+    # POSSIBLE DEAD-CANDIDATE — nothing sets the active array substrate any more, so this
+    # fallback always answers the empty set.
     from compiler.common.kernel_inventory import active_array_methods
 
     return active_array_methods()
 
 
 def _iter_creates(obj):
-    """Every `CreateExpr` in a subtree. `_iter_class_name_refs` yields only the
-    NAME, and a constructor call needs its ARGUMENTS too — the whole point of
-    treating CREATE as a call site is checking what is passed to the INIT."""
+    """Does:    yields every CreateExpr in a subtree, outer ones first.
+    When:    census_call_sites, over the whole program.
+    Expects: obj: any AST value: a dataclass node, a list or tuple, a scalar, or None.
+    Returns: a generator of CreateExpr nodes.
+    Mutates: nothing.
+    Fails:   yields nothing for a scalar or None.
+    Errors:  never.
+
+    `_iter_class_name_refs` yields only the NAME, and a constructor call needs its ARGUMENTS too —
+    the whole point of treating CREATE as a call site is checking what is passed to the INIT.
+    """
     if isinstance(obj, CreateExpr):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -208,11 +252,19 @@ def _iter_creates(obj):
 
 
 def _iter_method_scopes(program):
-    """(class, method_or_init, "Class.method") for every callable body.
+    """Does:    yields (class, body, "Class.member") for every callable body: each method, each
+             INIT, each CONVERSIONS operator, and the CLEANUP block.
+    When:    census_call_sites, to walk calls per enclosing method.
+    Expects: program: the Program.
+    Returns: a generator of triples; the body is the method or INIT node, or the CLEANUP block's
+             statement list.
+    Mutates: nothing.
+    Fails:   skips a class's CLEANUP when it has no body.
+    Errors:  never.
 
-    The label is the owner a LAMBDA parameter reports (Brian's ruling: a
-    lambda's owner is the fully-qualified method it lives in), which is what
-    makes lambda call sites countable per-owner like every other kind.
+    The label is the owner a LAMBDA parameter reports (by rule, a lambda's owner is the
+    fully-qualified method it lives in), which is what makes lambda call sites countable per-owner
+    like every other kind.
     """
     for c in getattr(program, "classes", []) or []:
         cname = getattr(c, "name", "?")
@@ -220,7 +272,7 @@ def _iter_method_scopes(program):
             yield c, m, f"{cname}.{getattr(m, 'name', '?')}"
         for ini in _all_inits(c):
             yield c, ini, f"{cname}.INIT"
-        # Phase 4d.3 — a CONVERSIONS host's OPERATOR bodies. The recursive
+        # A CONVERSIONS host's OPERATOR bodies. The recursive
         # `_iter_method_calls` this census pairs with already reaches an
         # operator body when handed the whole program, so scoping the walk
         # per-callable was the ONLY thing hiding those call sites from the
@@ -229,10 +281,9 @@ def _iter_method_scopes(program):
         # stops under-reporting the kernel's conversion hosts.
         for op_m, _target in _operator_scopes(c):
             yield c, op_m, f"{cname}.{getattr(op_m, 'name', '?')}"
-        # Phase 7 step 9 — the CLEANUP block, the one executable body this list
-        # still skipped. It has no parameters, so it is handed over as its
-        # statement list (the lambda-parameter fallback reads `params` with a
-        # default, and a list has none).
+        # The CLEANUP block, an executable body like the others. It has no parameters,
+        # so it is handed over as its statement list (the lambda-parameter fallback
+        # reads `params` with a default, and a list has none).
         cleanup = getattr(c, "cleanup", None)
         body = cleanup if isinstance(cleanup, list) else getattr(cleanup, "body", None)
         if body:
@@ -240,11 +291,25 @@ def _iter_method_scopes(program):
 
 
 def census_call_sites(program, ctx) -> None:
-    """Walk every call site; tally what the resolver can say. Diagnoses nothing.
+    """Does:    resolves every method call and CREATE against the callee's declaration, tallies what
+             the resolver can say, and reports the calls it proves wrong.
+    When:    the analyzer pipeline's call-site pass (pipeline_definition), after `callee_index`.
+    Expects: program: the analyzed Program, ideally carrying `callee_index`. ctx: the analysis
+             context, carrying `dep_programs`.
+    Returns: nothing.
+    Mutates: the module global LAST_CENSUS: the tally, for a harness to read; stdout, under
+             EV_CALLSITE_CENSUS, with the counts and the top 15 unresolved calls.
+    Fails:   a receiver whose type cannot be read, an unscanned substrate, a bare LAMBDA, and an
+             AMBIGUOUS or NO_MATCH resolution are only counted, never reported; with no CES engine
+             nothing is reported.
+    Errors:  E6065 when a method is NOT_FOUND on the receiver; E2066 when an array's storage
+             shorthand declares no such method; E7018 when a substrate method's fixed arity is
+             wrong. Each RecoverableError is caught, so the walk continues; SystemExit at the
+             --max-errors cap.
 
-    The tally keys are deliberately coarse — this phase answers 'how much is
-    knowable', not 'what is wrong'. The per-owner detail needed to triage the
-    residue is printed only under the env flag.
+    The tally keys are deliberately coarse: they answer 'how much is knowable', not 'what is wrong'.
+    The per-owner detail needed to triage the residue is printed only under the env flag. With no
+    `callee_index` on the program (a pass-unit test with a bare program) the index is built here.
     """
     global LAST_CENSUS
     # Produced by the `callee_index` pass (`populate_callee_index`), which the
@@ -265,12 +330,9 @@ def census_call_sites(program, ctx) -> None:
     for _cls, enclosing, label in _iter_method_scopes(program):
         for call in _iter_method_calls(enclosing):
             name = getattr(call, "method", None)
-            owner = _receiver_type_name(call, expr_types)
+            owner = _receiver_type_name(call, expr_types, home_of(program))
             if owner is _ARRAY_RECEIVER:
-                # gh #251/#252 — RESOLVED 2026-09-15. The bailout below used to
-                # read "there is nothing to resolve against yet", and that was
-                # true only because the array's surface lived as a flat
-                # name-keyed dict in `expr_typing`. It now has a DECLARATION:
+                # The array's surface has a DECLARATION:
                 # `kernel_inventory.scan_array_substrate` reads the substrate's
                 # own C++ headers at the lexer/analyzer seam, so a storage
                 # receiver can be resolved like any other.
@@ -330,18 +392,14 @@ def census_call_sites(program, ctx) -> None:
                 _arg_types(call, expr_types),
                 list(getattr(call, "args", None) or []),
             )
-            # RESTORED 2026-09-01. M6 commented out the reporting arm, and the
-            # commented region swallowed the whole tail of this loop with it —
-            # the LAMBDA-parameter fallback, the ambiguity/no-match detail, and
-            # the tally. From that commit until now the pass resolved every
-            # method call in the program and threw the answer away: a census
-            # that had silently stopped counting, which reads exactly like a
-            # census with nothing to count. The give-away was `Array->func`,
-            # `Array->pred` and `Array->acc` reporting as NOT_FOUND — the three
-            # lambda parameters of map/filter/reduce, which this fallback exists
-            # to resolve.
+            # The tail of this loop — the LAMBDA-parameter fallback, the
+            # ambiguity/no-match detail, and the tally — is what makes this a
+            # census: without it the pass resolves every call and throws the
+            # answer away, which reads exactly like a census with nothing to
+            # count. The fallback resolves `Array->func`, `Array->pred` and
+            # `Array->acc`, the lambda parameters of map/filter/reduce.
             #
-            # LAMBDA LAST (Brian, 2026-08-28): only once every declaration-based
+            # LAMBDA LAST: only once every declaration-based
             # path has failed do we ask whether the name is a lambda parameter
             # of THIS method. A real method of the same name always wins.
             if why is Resolution.NOT_FOUND:
@@ -368,26 +426,23 @@ def census_call_sites(program, ctx) -> None:
                 unresolved[f"[{why.value}] {_owner_spelling(owner)}->{name}"] += 1
             # CHECK (a) REPORTS — E6065, the name does not exist on the receiver.
             #
-            # This file's header has claimed check (a) was "now live" since the
-            # phase-4 note, and it was not: M6 commented the reporting arm out,
-            # and the 2026-09-01 restore brought back the census tail without
-            # it. So the pass resolved every call, tallied the answer, and threw
-            # away the one verdict it was built to act on. The visible cost was
-            # that a call to a method that does not exist — including a BARE
+            # Without this arm the pass resolves every call, tallies the answer,
+            # and throws away the one verdict it was built to act on. A call to
+            # a method that does not exist — including a BARE
             # `noSuchFunction("x")`, which parses as an implicit-SELF call and
-            # therefore has a perfectly readable receiver — fell through the
-            # analyzer, through build_ir, and surfaced as the E9039 emit
+            # therefore has a perfectly readable receiver — would fall through
+            # the analyzer, through build_ir, and surface as the E9039 emit
             # catch-all: "could not lower this construct to C++", naming no
             # method and offering no remedy.
             #
             # NOT_FOUND ONLY. no_match and ambiguous stay silent: they are
-            # check (c) and need the assignability rule (phase 5), and the
+            # check (c) and need the assignability rule, and the
             # kernel census carries 15 no_match + 3 ambiguous on code that
             # compiles and is correct. WRONG_ARITY (check b) likewise stays out
             # until its own residue is triaged. The gate for turning THIS one on
             # is the gate the header names — every NOT_FOUND over compiling code
             # triaged away — and it is met: the kernel censuses 2468 sites with
-            # ZERO NOT_FOUND, as does every module (measured 2026-09-02).
+            # ZERO NOT_FOUND, as does every module.
             if why is Resolution.NOT_FOUND and ces._ces:
                 from compiler.common.ces import RecoverableError
 
@@ -410,15 +465,15 @@ def census_call_sites(program, ctx) -> None:
                     )
                 except RecoverableError:
                     pass
-    # CREATE sites resolve to an INIT — a call like any other (Brian, 2026-08-28).
+    # CREATE sites resolve to an INIT — a call like any other.
     # A shortcut `CREATE(args)` whose class_name the parser never filled has no
     # target to resolve against; that is UNDECIDABLE, not a missing constructor.
     for cx in _iter_creates(program):
         if not cx.class_name:
             tally["CREATE undecidable"] += 1
             continue
-        # The target's callee-index key, `(name, module)` when qualified (Phase 8
-        # of 11, step 6b); `cname` is its spelling, for the report.
+        # The target's callee-index key, `(name, module)` when qualified;
+        # `cname` is its spelling, for the report.
         target_key = (cx.class_name, cx.class_namespace) if cx.class_namespace else cx.class_name
         cname = cx.qualified_class_name
         _sig, why = resolve_callee(

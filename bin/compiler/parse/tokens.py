@@ -10,7 +10,7 @@
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   Lexer and token definitions for the Envzn compiler. Owns the `TK`
 #   enum (every token kind the parser recognises), the `KEYWORDS`
-#   frozenset, the `Token` dataclass, and `tokenize()` — the lexer
+#   set, the `Token` dataclass, and `tokenize()` — the lexer
 #   state machine that converts source text into a Token stream.
 #   Reports lex errors via the CES global `ces._ces`.
 #
@@ -29,7 +29,7 @@
 #   `_check_no_numeric_literal_suffix` is the E8019 gate: it fires when
 #   a numeric literal is followed by a C / Rust / C# numeric suffix
 #   (`u`, `i64`, `f32`, `m`, …) — Envzn uses LHS-type-driven literal
-#   polymorphism (constitution §28.3) and rejects the suffix idiom.
+#   polymorphism (Constitution I.D.ii) and rejects the suffix idiom.
 #
 #   Doc comments emit one `DOC_COMMENT` token per `///` line during
 #   tokenization. The post-tokenize collation pass at the end of
@@ -55,7 +55,7 @@
 # ── Table of contents ────────────────────────────────────────────────────────
 #   ─ Token taxonomy
 #     class TK(str, Enum)                  — every token kind
-#     KEYWORDS                             — reserved keyword frozenset
+#     KEYWORDS                             — reserved keyword set
 #     class Token                          — kind/value/line/col/doc_comment
 #
 #   ─ Lexer guards
@@ -65,7 +65,7 @@
 #   ─ Lexer entry
 #     tokenize(source, source_file="")     — public lex function
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.tokens — TK enum, KEYWORDS set, Token dataclass, tokenize().
+"""compiler.parse.tokens — TK enum, KEYWORDS set, Token dataclass, tokenize().
 The tokenizer reports lex errors via the CES global ces._ces.
 """
 
@@ -107,7 +107,7 @@ class TK(str, Enum):
     # whole, because its identifiers are not Envzn tokens: build metadata is a
     # lowercase hex count with no padding (`+2c`, `+e`, `+264`), which read as
     # Envzn would split at its first letter, and a zero-padded one (`+000264`,
-    # the shape builds wrote before 2026-11-13) is refused as octal (E1034).
+    # an older build shape) is refused as octal (E1034).
     # Only ever produced right after a VERSION triple (`_version_tail_follows`).
     # An aligned table: its columns are how it reads, so the formatter leaves it alone.
     # fmt: off
@@ -120,17 +120,17 @@ class TK(str, Enum):
     LBRACKET       = "LBRACKET"
     RBRACKET       = "RBRACKET"
     COMMA          = "COMMA"
-    PIPE           = "PIPE"          # |   (Phase 1e — result-style RETURNS separator)
+    PIPE           = "PIPE"          # |   (result-style RETURNS separator)
     COLON          = "COLON"
     QUESTION       = "QUESTION"
     DOT            = "DOT"
     ARROW          = "ARROW"         # ->
     ASSIGN         = "ASSIGN"        # =
     DEEP_ASSIGN    = "DEEP_ASSIGN"   # :=
-    REBIND         = "REBIND"        # =@  (Bug #30 — non-owning rebind)
-    SET_UNION      = "SET_UNION"     # |+| (Bug #28 — set algebra)
-    SET_INTER      = "SET_INTER"     # |&| (Bug #28 — set algebra)
-    SET_DIFF       = "SET_DIFF"      # |-| (Bug #28 — set algebra)
+    REBIND         = "REBIND"        # =@  (non-owning rebind)
+    SET_UNION      = "SET_UNION"     # |+| (set algebra)
+    SET_INTER      = "SET_INTER"     # |&| (set algebra)
+    SET_DIFF       = "SET_DIFF"      # |-| (set algebra)
     PLUS_ASSIGN    = "PLUS_ASSIGN"   # +=
     MINUS_ASSIGN   = "MINUS_ASSIGN"  # -=
     STAR_ASSIGN    = "STAR_ASSIGN"   # *=
@@ -160,21 +160,21 @@ class TK(str, Enum):
     BANG           = "BANG"          # !   (postfix factorial; `!=` is lexed first as NEQ)
     ELLIPSIS       = "ELLIPSIS"      # ...
     DOUBLE_COLON   = "DOUBLE_COLON"  # ::
-    PLUSPLUS       = "PLUSPLUS"      # ++  (Bug #11)
-    MINUSMINUS     = "MINUSMINUS"    # --  (Bug #11)
-    SEMICOLON      = "SEMICOLON"     # ;   (Bug #10 — only valid inside C-style FOR header)
-    FAT_ARROW      = "FAT_ARROW"     # =>  (Bug #14 — reserved for ASSERT)
+    PLUSPLUS       = "PLUSPLUS"      # ++
+    MINUSMINUS     = "MINUSMINUS"    # --
+    SEMICOLON      = "SEMICOLON"     # ;   (only valid inside C-style FOR header)
+    FAT_ARROW      = "FAT_ARROW"     # =>  (reserved for ASSERT)
     # fmt: on
     # `$?` — multi-return discard slot. Lets a caller intentionally drop
     # a return position without inventing a throw-away local. Valid only
     # on the LHS of a multi-assign destructure. The standalone `$` or any
     # other `$X` form is rejected as E1003 (unexpected character).
     DISCARD = "DISCARD"  # $?
-    # `$=` — Phase 4 pipe-return caller token. Inside the qualifying
+    # `$=` — pipe-return caller token. Inside the qualifying
     # THEN / ELSE / WHILE-DO body of a pipe-call condition, `$=` reads
     # the populated non-STATUS slot from the call result. RHS-only.
     PIPE_RESULT = "PIPE_RESULT"  # $=
-    # `$!` — Phase 4 companion. Reads the STATUS slot's `message` field
+    # `$!` — companion of `$=`. Reads the STATUS slot's `message` field
     # (a String). Useful for logging the error in the ELSE arm. RHS-only.
     PIPE_STATUS = "PIPE_STATUS"  # $!
     # `$#` — multi-value pipe-XOR companion. Reads the STATUS slot's
@@ -216,7 +216,7 @@ KEYWORDS = {
     "NONE",
     "EMPTY",
     # FEATURE — reserved for `WHEN FEATURE "name"` conditional compilation
-    # (Article V; held for future expansion — Brian, conformance disposition).
+    # (Article V; held for future expansion).
     "FEATURE",
     "ENUM",
     "INIT",
@@ -226,7 +226,7 @@ KEYWORDS = {
     # binding facts (name/home/fullname/modifier/type-kind/generic/internal/
     # currentLens/lenses/blittable). The keyword is the ONLY producer of an
     # Identity — the developer cannot construct one. Family of CREATE/DUPLICATE
-    # (uppercase value operators). See identity-reflection-design.md.
+    # (uppercase value operators).
     "IDENTITY",
     # DUPLICATE — prefix value-operator producing a deep copy of its operand
     # (T -> T). Lowers to ENVZN::_ev_duplicate(operand): an owning handle
@@ -246,7 +246,7 @@ KEYWORDS = {
     # value-copyable types. Reserved (like PRIMITIVE) so it's recognized as a
     # qualifier atom, not a user type name. CLASS is already reserved.
     "BLITTABLE",
-    # `PANIC` is the V1 spelling of the handleable/unwinding raise (#4 rename);
+    # `PANIC` is the V1 spelling of the handleable/unwinding raise (renamed from THROW);
     # `THROW` is retained as a reserved word ONLY so the parser can emit a
     # targeted "renamed to PANIC" diagnostic — it no longer parses as a raise.
     "PANIC",
@@ -261,10 +261,9 @@ KEYWORDS = {
     "VOLATILE",
     "SHARED",
     "PROTECTED",
-    # PUBLIC — access modifier reserved for future expansion (Article V I.K(e);
-    # held per Brian's conformance disposition).
+    # PUBLIC — access modifier reserved for future expansion (Article V I.K(e)).
     "PUBLIC",
-    # `RECOVER` is the V1 spelling of the TRY-handler clause (#4 rename);
+    # `RECOVER` is the V1 spelling of the TRY-handler clause (renamed from CATCH);
     # `CATCH` stays reserved ONLY for the "renamed to RECOVER" diagnostic.
     # `TRY` / `FINALLY` are unchanged.
     "TRY",
@@ -274,7 +273,7 @@ KEYWORDS = {
     "SUCCESS",
     "FAILURE",
     "PARTIAL_SUCCESS",
-    # Bug #31: Optional presence test (`IS VALID` / `IS NOT VALID`) and
+    # Optional presence test (`IS VALID` / `IS NOT VALID`) and
     # STATUS narrowing aliases (`IS OK` / `IS PARTIAL` paired with the
     # existing `IS SUCCESS` / `IS PARTIAL_SUCCESS`). `NONE` is the legacy
     # Optional spelling — kept as a working synonym.
@@ -287,7 +286,7 @@ KEYWORDS = {
     # V1 Part F piece 4 — conversion operators. `CONVERSIONS Name { OPERATOR
     # AS/INTO (FROM <src>) RETURNS <tgt> { ... } }` declares conversions
     # (lowers to a C++ namespace); `x AS T` (lossy) / `x INTO T` (lossless)
-    # are the use-site operators. See conversion-operators-design.md.
+    # are the use-site operators.
     "CONVERSIONS",
     "OPERATOR",
     "AS",
@@ -304,33 +303,33 @@ KEYWORDS = {
     # the analyzer proves each affine array access in-range once up front, then
     # the body runs unchecked. Floor-safe (OOB still caught, just once per run).
     "HOTLOOP",
-    # #67 (2026-08-18): LOOP has EXACTLY ONE form — `LOOP e IN c WITH INDEX i`,
+    # LOOP has EXACTLY ONE form — `LOOP e IN c WITH INDEX i`,
     # collection iteration carrying the element's POSITION. Both clauses are
     # mandatory. The three prior forms are WITHDRAWN: the iterator-handle form
     # (I.H.iii(d)) named a kernel type whose surface is methods and carries no
-    # position, and contradicted I.A.i(c.i)'s ban on phantom computed fields
-    # (gh #158); the named for-in `LOOP x IN c` was `FOR ... IN` under another
+    # position, and contradicted I.A.i(c.i)'s ban on phantom computed fields;
+    # the named for-in `LOOP x IN c` was `FOR ... IN` under another
     # name, an I.A.f one-obvious-way violation; the anonymous `LOOP $_ IN` never
-    # tokenized (gh #159). Design: docs/specifications-implemented/loop-with-index-design.md
+    # tokenized.
     "LOOP",
-    # #69 (2026-08-18): LABEL — the prefix modifier that names a block or loop so
+    # LABEL — the prefix modifier that names a block or loop so
     # `BREAK <name>` / `CONTINUE <name>` can target it. Shape follows HOTLOOP: it
     # prefixes the statement rather than wrapping it, so the common case gains no
-    # nesting. Spelled LABEL (not the design's NAMED, and not LABELED) — a noun
+    # nesting. Spelled LABEL (not NAMED, and not LABELED) — a noun
     # introducing a name, and the term Go/Java/Swift/JS all use, so a developer's
     # vocabulary transfers. Attaches to every loop form AND to a bare block; the
     # bare-block form is the structured early-exit ladder that replaces C's
-    # `goto cleanup`. Design: docs/specifications-implemented/label-block-exit-design.md
+    # `goto cleanup`.
     "LABEL",
-    # `WITH` + `INDEX` are RESERVED SEPARATELY, not as one two-word token
-    # (Brian, 2026-08-18). `WITH` stays open for future modifiers, and LOOP v3's
+    # `WITH` + `INDEX` are RESERVED SEPARATELY, not as one two-word token.
+    # `WITH` stays open for future modifiers, and LOOP v3's
     # parallel form `LOOP a IN xs, b IN ys WITH INDEX i` keeps composing — which
     # is the whole reason `WITH INDEX` was chosen over the comma pair nine of
     # ten peer languages use. Neither word was a keyword before, and neither
-    # appears as an identifier anywhere in the corpus (verified 2026-08-18).
+    # appears as an identifier anywhere in the corpus.
     "WITH",
     "INDEX",
-    # Failure-vocabulary (#4, assertion-family-design.md). The assertion
+    # Failure vocabulary. The assertion
     # family — all three HALT on failure; the `!` suffix means "fires in
     # production" (always-on), NOT "halts". `ASSERT` is dev-only (stripped
     # under -prod); `ASSERT!` survives -prod; `UNREACHABLE!` is the
@@ -345,7 +344,7 @@ KEYWORDS = {
     "UNREACHABLE",
     # Reserved-only failure-vocabulary names (no V1 semantics; using any of
     # them fires a reserved-not-implemented diagnostic). `NO_RETURN` = the
-    # verified-divergence method modifier deferred to V3 (no-return-design.md);
+    # verified-divergence method modifier deferred to V3;
     # `FREEZE` / `POISON` / `FENCE` = faithful low-level LLVM vocabulary whose
     # names are claimed now so future features can adopt them and programs
     # can't bind them as identifiers.
@@ -353,25 +352,25 @@ KEYWORDS = {
     "FREEZE",
     "POISON",
     "FENCE",
-    # FOREACH — WITHDRAWN from V1 2026-08-18 (Brian) and reserved for V3.
+    # FOREACH — WITHDRAWN from V1 and reserved for V3.
     # It was specified as a bare SYNONYM of `FOR ... IN` (I.H.iii(a)), which is
     # the plainest violation of "one way to do things" in the language, and it
-    # never lowered anyway (E9039, gh #160). `FOR ... IN` is the one spelling.
+    # never lowered anyway (E9039). `FOR ... IN` is the one spelling.
     # The keyword stays claimed so no program can bind it as an identifier and
-    # so DESIGN_QUEUE #68 (strided `FOREACH ... STEP`) can adopt it post-LLVM.
+    # so a strided `FOREACH ... STEP` can adopt it post-LLVM.
     # NOTE: `STEP` is NOT reserved — it is a shipped feature of the counted
     # `FOR` range form (I.H.iii(b), stmt_control.py, smokes/forStepSmoke).
     "FOREACH",
-    # §28.7: point-local debug aids. Bare statements (no args). Active only
+    # II.M.a: point-local debug aids. Bare statements (no args). Active only
     # under `-debug` (and not `-prod`); no-op otherwise. SNAPSHOT dumps the
     # in-scope variables at its location; STACKTRACE dumps the call chain.
     "SNAPSHOT",
     "STACKTRACE",
     # Group 3 — operators (nothing; # and ... are lexed as operators)
-    # Bug #15: bit-pattern equality (== for ints; std::bit_cast for floats)
+    # Bit-pattern equality (== for ints; std::bit_cast for floats)
     "BEQUALS",
     "BNEQUALS",
-    # Bug #17: bitwise + shift + rotate operators (9 total)
+    # Bitwise + shift + rotate operators (9 total)
     "BAND",
     "BOR",
     "BXOR",
@@ -396,15 +395,15 @@ KEYWORDS = {
     # direction. See ENVZN_CONSTITUTION.md §Singleton Classes
     # (rules E1099–E1103).
     "SINGLETON",
-    # IMMUTABLE — class modifier (I.K.i(c), Brian 2026-11-23): no MODIFY method,
+    # IMMUTABLE — class modifier (I.K.i(c)): no MODIFY method,
     # every field set in every INIT and never EMPTY, every field deeply immutable,
     # and every subclass IMMUTABLE too (E6114–E6118).
     "IMMUTABLE",
-    # HIDDEN — class-prefix modifier (V1 #16) marking a concrete impl that
+    # HIDDEN — class-prefix modifier (V1) marking a concrete impl that
     # lives only behind an interface. A HIDDEN class name may appear solely
     # as the target of CREATE; every other type position is a compile error
     # (E1131). HIDDEN requires a non-empty IMPLEMENTS or EXTENDS (E1130).
-    # See ENVZN_CONSTITUTION.md §11.10.
+    # See ENVZN_CONSTITUTION.md I.K.ii.
     "HIDDEN",
     # VALUE — class-prefix modifier marking a value-semantics class: the third
     # type-kind (`VALUE CLASS Name[T] IMPLEMENTS I {…}`). Value identity, stored
@@ -412,7 +411,7 @@ KEYWORDS = {
     # Generalizes the number/complex value-classes + the DynamicString carve-out.
     # See ENVZN_CONSTITUTION.md §I.J (VALUE CLASS).
     "VALUE",
-    # Bug #23: AUTO — method modifier that triggers compiler-generated
+    # AUTO — method modifier that triggers compiler-generated
     # body emit. V1 restricted to `AUTO METHOD clone() RETURNS <Self> { }`.
     "AUTO",
     "DERIVED",  # I.P — a computed field: skipped on serialize,
@@ -426,10 +425,10 @@ KEYWORDS = {
     # Module system
     "VERSION",
     "MODULE",
-    "ALIAS",  # #48: file-scoped dep import — `ALIAS Mod::Type` / `ALIAS Ns.func`
+    "ALIAS",  # file-scoped dep import — `ALIAS Mod::Type` / `ALIAS Ns.func`
     "INTERNAL",
     "FOREIGN",
-    # Bug #22: kernel-only inline binding to native C++ types.
+    # Kernel-only inline binding to native C++ types.
     # `FOREIGN_TYPE (<cpp-type>) <field>` declares an opaque-from-Envzn
     # field whose layout matches the captured C++ type verbatim. The
     # `FOREIGN { ... }` block (statement or expression form) embeds raw
@@ -444,7 +443,7 @@ KEYWORDS = {
     # declares a write-through out-parameter the C call fills. SHIPPED in V1
     # (constitution I.N(h.i); IV.A.ii(d)): three storage shapes — fill-buffer
     # value-array -> void*, FOREIGN_TYPE value -> X*, FOREIGN_TYPE pointer ->
-    # X** — lowering per bind-spec.md §4.1.
+    # X**.
     # `CALLED_BY_EMITTER` marks a FOREIGN BIND whose only caller is
     # compiler-synthesized C++ (e.g. `_value_array_throw_oob`, which the
     # emitter writes into every bounds check). It suppresses the
@@ -454,11 +453,11 @@ KEYWORDS = {
     "SETS_ERRNO",
     "LOAD",
     "CALLED_BY_EMITTER",
-    # Bug #29: REFERENCE — non-owning class-instance reference. Legal only on
+    # REFERENCE — non-owning class-instance reference. Legal only on
     # class instance fields (rejected on locals, params, return types, struct
     # fields, globals). Composes with PRIVATE/INTERNAL/PROTECTED/SHARED.
     #
-    # 2026-05-13 (language_version 2.0): REFERENCE is redefined as a
+    # In language_version 2.0, REFERENCE is redefined as a
     # reference under the reference checker. `REFERENCE T` is a non-owning,
     # immutable reference with statically-checked lifetime; works uniformly
     # across all T. Pairs with MUTABLE (below) for mutable references.
@@ -471,8 +470,7 @@ KEYWORDS = {
     # identifier is a tokenization error in 2.0 mode and already disallowed
     # in 1.x by general identifier-shape rules.
     "MUTABLE",
-    # MOVE — RETIRED as a parameter marker (param-modes Phase 2,
-    # 2026-10-01): a plain parameter owns. Still reserved, so the parser
+    # MOVE — RETIRED as a parameter marker: a plain parameter owns. Still reserved, so the parser
     # can name it (E1164 `move_param`) instead of reading it as a type.
     "MOVE",
     # CONSTANT — class-level compile-time constant field modifier, SHIPPED
@@ -481,12 +479,12 @@ KEYWORDS = {
     # order (bare = public); does NOT compose with VOLATILE/PROTECTED/
     # REFERENCE/FOREIGN_TYPE. Kernel uses it throughout.
     "CONSTANT",
-    # Bug #38: SYNCHRONIZED <mutex-expr> { ... } — scoped mutex acquire.
+    # SYNCHRONIZED <mutex-expr> { ... } — scoped mutex acquire.
     # Lowers to a C++ block containing `std::lock_guard<std::mutex>` over
     # the mutex's `native` _cxxmutex field. Body executes with the lock
     # held; release is automatic on every exit path (RETURN, BREAK, THROW).
     "SYNCHRONIZED",
-    # V1 Part H (2026-05-26, updated 2026-05-27): structured-concurrency
+    # Structured-concurrency
     # block keywords. CONCURRENT { ... } opens a structured scope — body
     # executes on the calling thread; each PARALLEL { ... } block within
     # the body spawns a task; the block does not exit until every spawned
@@ -495,7 +493,7 @@ KEYWORDS = {
     # cancellation token created inside. `currentTask` is reachable inside
     # any PARALLEL body. DETACHED CONCURRENT { ... } is deferred to V2 —
     # the keyword stays reserved (parser rejects with V2-reserved diagnostic).
-    # Spec at ENVZN_CONSTITUTION.md §12 + §28.6.
+    # Spec at ENVZN_CONSTITUTION.md I.L.
     "CONCURRENT",
     "DETACHED",
     "PARALLEL",
@@ -510,12 +508,12 @@ KEYWORDS = {
     "ATTACHED",
     "LONG_LIVED",
     "TEMPORARY",
-    # V1 Part E Phase 8 — runtime-adjective family. Sticky type modifier
+    # Runtime-adjective family. Sticky type modifier
     # that propagates through the type system and gates certain operations
     # at compile time. UNSAFE is the first implemented adjective: prefixes
     # the primitive type names HANDLE / MUTEX / CONDVAR (e.g. UNSAFE.HANDLE)
     # which lower to a safety-wrapper C++ struct that null-checks before
-    # dereference. DIRTY (Part C), SECRET, ENCRYPTED follow the same
+    # dereference. DIRTY, SECRET, ENCRYPTED follow the same
     # family machinery — names reserved now so user code can't bind them.
     "UNSAFE",
     "DIRTY",
@@ -535,14 +533,14 @@ KEYWORDS = {
     "EXCEPT",
 }
 
-# #4: keywords whose trailing `!` fuses into the keyword token (`ASSERT!`,
+# Keywords whose trailing `!` fuses into the keyword token (`ASSERT!`,
 # `UNREACHABLE!`) — see the keyword-scan in `tokenize`. The `!` means
 # "fires in production" (always-on), not factorial.
 _BANG_FUSED_KEYWORDS = frozenset({"ASSERT", "UNREACHABLE"})
 
-# #5: the C-ABI boundary types — `C.size_t`, `C.ssize_t`, `C.long`,
+# The C-ABI boundary types — `C.size_t`, `C.ssize_t`, `C.long`,
 # `C.unsignedLong`, `C.mode_t`. Each is ONE atomic reserved word that happens to contain a
-# dot; **`C` is not a namespace** (Brian, 2026-08-06). The keyword-scan in
+# dot; **`C` is not a namespace**. The keyword-scan in
 # `tokenize` fuses `C` + `.` + tail into a single KEYWORD token, but ONLY on an
 # exact match against this set — every other `C.<word>` falls through and lexes
 # as IDENT DOT IDENT exactly as before, so `CLASS C` and any `C.field`
@@ -559,7 +557,7 @@ class Token:
     value: str
     line: int
     col: int
-    # END POSITION — #15 Phase 1, the ratified spike-2 decision.
+    # END POSITION.
     #
     # RECORDED HERE, NEVER DERIVED. `col + len(value)` is wrong for 2.92% of the
     # corpus (7,136 / 244,471 tokens, re-measured at HEAD): every char literal,
@@ -568,8 +566,8 @@ class Token:
     # value is 1, and no rule over the value recovers the extent. A "carve-out"
     # would mean re-lexing at every span site.
     #
-    # Defaulted to 0 so an unpopulated token reads as a POINT (Phase 1 keeps
-    # every consumer working); the lexer fills them where `start_col` and the
+    # Defaulted to 0 so an unpopulated token reads as a POINT (every consumer
+    # keeps working); the lexer fills them where `start_col` and the
     # running `col` are both in hand, which is where the true extent is free.
     end_line: int = 0
     end_col: int = 0
@@ -583,7 +581,6 @@ class Token:
     # nothing — and emitting the decimal form into C++ loses that intent at
     # exactly the sites where it carries the most meaning (codecs, bit layouts,
     # UTF-8 encoders). Carried Token -> IntLit -> IrIntLit -> emitter.
-    # (2026-08-25, Brian: "we need to pass through the hex value directly".)
     fmt: str = ""
     # The SOURCE DIGITS of that literal, `0x`/`0b` prefix removed and `_`
     # separators stripped, exactly as written otherwise: "0A" for `0x0A`, "3F"
@@ -611,7 +608,7 @@ class Token:
     # bits because the developer wrote 32 bits' worth of zeros, and `0x0A` is 8
     # because the padding says "one byte". Value-fit and written-width disagree on
     # 7 of the 954 hex literals in kernel/src, all of them padded forms where the
-    # padding is the intent. (2026-08-25, Brian: "carry written-width".)
+    # padding is the intent.
     bits: int = 0
     # Doc-comment(s) immediately preceding this token, joined by newlines.
     # Populated by the post-tokenize doc-comment collation pass below;
@@ -622,7 +619,7 @@ class Token:
 
 
 # C / C++ / Rust / C# numeric-literal suffixes. Envzn does not use any of
-# them — the LHS type provides the shape via literal polymorphism (§28.3) —
+# them — the LHS type provides the shape via literal polymorphism (I.D.ii) —
 # so when the lexer sees a digit run immediately followed by one of these
 # patterns it fires E8019 at the suffix's start rather than letting the
 # parser misdiagnose downstream (which it will: the suffix lexes as a
@@ -687,17 +684,17 @@ _NUMERIC_LITERAL_SUFFIXES: frozenset[str] = frozenset(
 @dataclass
 class _LexSpan:
     """A bare span for a LEXER diagnostic, so it can pass `at=` like every other
-    reporter (#15).
+    reporter.
 
     `ces.span_of` is duck-typed — it reads `.line/.col/.end_line/.end_col` off
     whatever it is handed and never raises — so a diagnostic does NOT need an AST
     node to carry a range. It needs the four numbers, and the scanner has them:
     it knows where a literal started and where it stopped.
 
-    That matters because gh #211 records 23 lexer sites rendering zero-width
-    spans, blocked on `Token` having no end position. True of `Token`; not true
-    of the lexer. Any of those sites can pass one of these instead, computed from
-    the coordinates already in hand at the point of failure.
+    That matters because lexer sites otherwise render zero-width spans, for want
+    of an end position on `Token`. True of `Token`; not true of the lexer. Any
+    of those sites can pass one of these instead, computed from the coordinates
+    already in hand at the point of failure.
     """
 
     line: int
@@ -723,7 +720,7 @@ def _check_no_numeric_literal_suffix(
              ...); with no CES engine, a SyntaxError.
 
     Envzn relies on literal polymorphism, the left-hand type driving the literal's shape
-    (§28.3), and rejects the suffix idiom.
+    (I.D.ii), and rejects the suffix idiom.
     """
     if i >= len(source):
         return
@@ -743,7 +740,7 @@ def _check_no_numeric_literal_suffix(
         raise SyntaxError(
             f"Line {line}, col {col}: numeric literal followed by C/Rust-style "
             f"suffix `{suffix}` — Envzn uses LHS-type-driven literal "
-            f"polymorphism (§28.3); drop the suffix."
+            f"polymorphism (I.D.ii); drop the suffix."
         )
 
 
@@ -835,7 +832,7 @@ def _scan_exponent(
 # ── Lexer ──────────────────────────────────────────────────────────────────────
 
 # Kinds whose `Token.value` is DECODED and therefore shorter/different from the
-# source lexeme — the exact set spike 2 measured as underivable (2.92% of the
+# source lexeme — the exact set measured as underivable (2.92% of the
 # corpus). `_push` never derives an end for these.
 _VALUE_NOT_SOURCE = frozenset(
     {
@@ -876,7 +873,7 @@ def _version_tail_follows(tokens: list, source: str, i: int) -> bool:
     )
 
 
-# ── Escape sequences: ONE set for "…" and '…' (I.C, unified 2026-11-30) ──────
+# ── Escape sequences: ONE set for "…" and '…' (I.C) ─────────────────────────
 # A string literal and a char literal decode the same escapes, so a code point
 # can be written by number in either: the controls, the two quotes and the
 # backslash, and \xHH / \uHHHH / \UHHHHHHHH over the full scalar range. Before
@@ -898,7 +895,7 @@ _CODE_POINT_ESCAPES = {"x": 2, "u": 4, "U": 8}
 
 def _decode_escape(source: str, i: int) -> "tuple[str | None, int]":
     """Does:    decodes the escape whose letter is at `source[i]`, just past the backslash, for
-             string and char literals alike (I.C, one set since 2026-11-30).
+             string and char literals alike (I.C).
     When:    tokenize, for each backslash inside a `"..."` string or a `'...'` char literal.
     Expects: source: the whole source text. i: the index just past the backslash.
     Returns: `(the character, the index past the escape)`; or `(None, i + 1)` when the escape is
@@ -942,8 +939,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
     i, line, col = 0, 1, 1
 
     def _push(t: Token) -> None:
-        """Does:    appends a token, stamping its end from the scanner's live position
-                 (#15 Phase 1).
+        """Does:    appends a token, stamping its end from the scanner's live position.
         When:    tokenize, for every token it makes.
         Expects: t: a Token whose start `line` / `col` are set.
         Returns: nothing.
@@ -954,7 +950,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
         Errors:  never.
 
         Every `Token(...)` in tokenize is built AFTER the scanner has consumed the lexeme, so
-        `line`/`col` at push time ARE the end: the true extent, free, as spike 2 argued. Reading
+        `line`/`col` at push time ARE the end: the true extent, free. Reading
         them through a closure means a new token form cannot silently ship without an end: it
         goes through here or it is not a token. For a token pushed before advancing whose value
         is its source text verbatim (operators, punctuation, `$?`, `...`, fused keywords),
@@ -970,7 +966,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
             # fused keywords — so `col + len(value)` is exact, not a guess.
             t.end_line, t.end_col = t.line, t.col + len(t.value)
         else:
-            # A literal whose value is DECODED (spike 2): `"\n"` is 4 source
+            # A literal whose value is DECODED: `"\n"` is 4 source
             # chars and 1 value char, `0x1F` is 4 and 2. There is no rule over
             # the value that recovers the extent, so refuse to invent one and
             # leave a point. Every such site already advances first, so this is
@@ -982,7 +978,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
     while i < len(source):
         c = source[i]
 
-        # A SemVer tail flush against a `VERSION M.m.p` triple (SemVer §9, §10):
+        # A SemVer tail flush against a `VERSION M.m.p` triple (per SemVer):
         # `-` starts a pre-release, `+` the build metadata. Both are runs of
         # `[0-9A-Za-z-]` identifiers joined by `.`, and only here are they one token.
         if c in "+-" and _version_tail_follows(tokens, source, i):
@@ -1102,10 +1098,6 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     chars.append(decoded)
                     col += after - i
                     i = after
-                # DEAD-CANDIDATE 2026-11-30 — the string literal's own six-escape table,
-                # replaced by _decode_escape; remove after a clean full-suite run.
-                # legal_esc = {'n': '\n', 't': '\t', '\\': '\\', '"': '"',
-                #              'r': '\r', '0': '\0'}
                 elif source[i] == "\n":
                     # Subgroup 8 (8009): regular "..." string with literal
                     # newline — must use /"…"/ delimiter for multi-line.
@@ -1165,34 +1157,6 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 char_val = decoded
                 col += after - i
                 i = after
-            # DEAD-CANDIDATE 2026-11-30 — the char literal's own escape table, replaced by
-            # _decode_escape (one set for strings and chars). It read an unknown escape
-            # `\q` as `q`; remove after a clean full-suite run.
-            # i += 1; col += 1
-            # esc = source[i] if i < len(source) else ''
-            # i += 1; col += 1
-            # if esc in ('x', 'u', 'U'):
-            #     # \xHH / \uHHHH / \UHHHHHHHH — decode to a Unicode
-            #     # code point. `char` is a 32-bit code point, so the
-            #     # full scalar range is admissible.
-            #     _ndig = {'x': 2, 'u': 4, 'U': 8}[esc]
-            #     _hex = source[i:i + _ndig]
-            #     _ok = (len(_hex) == _ndig
-            #            and all(ch in '0123456789abcdefABCDEF' for ch in _hex))
-            #     _cp = int(_hex, 16) if _ok else -1
-            #     if not _ok or _cp > 0x10FFFF:
-            #         if ces._ces:
-            #             ces._ces.report_fatal(1002, source_file, line, start_col,
-            #                 at=_LexSpan(line, start_col, line, col))
-            #         raise SyntaxError(
-            #             f"Malformed \\{esc} escape in char literal at "
-            #             f"line {line}, col {start_col}")
-            #     char_val = chr(_cp)
-            #     i += _ndig; col += _ndig
-            # else:
-            #     char_val = {'n': '\n', 't': '\t', '\\': '\\', "'": "'",
-            #                 'r': '\r', '0': '\0', 'v': '\v',
-            #                 'f': '\f'}.get(esc, esc)
             else:
                 char_val = source[i] if i < len(source) else ""
                 i += 1
@@ -1211,7 +1175,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
 
         if c.isdigit():
             start_col = col
-            # Bug #16: hex / binary / underscore-decimal literals.
+            # Hex / binary / underscore-decimal literals.
             # Hex: 0x[0-9a-fA-F_]+   Binary: 0b[01_]+   Decimal: [0-9](_[0-9])*
             # Underscores are separators, stripped before parsing. Reject
             # leading/trailing/consecutive underscores in decimal; reject
@@ -1226,8 +1190,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     if ch == "_":
                         if not hex_chars or last_was_underscore:
                             # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                            # literal base. It had no fire site at all until 2026-08-04; the lexer
-                            # hand-wrote the rule as prose at eight separate sites instead.
+                            # literal base.
                             if ces._ces:
                                 ces._ces.report_fatal(
                                     1028,
@@ -1266,8 +1229,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     )
                 if last_was_underscore:
                     # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                    # literal base. It had no fire site at all until 2026-08-04; the lexer
-                    # hand-wrote the rule as prose at eight separate sites instead.
+                    # literal base.
                     if ces._ces:
                         ces._ces.report_fatal(
                             1028,
@@ -1303,8 +1265,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     if ch == "_":
                         if not bin_chars or last_was_underscore:
                             # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                            # literal base. It had no fire site at all until 2026-08-04; the lexer
-                            # hand-wrote the rule as prose at eight separate sites instead.
+                            # literal base.
                             if ces._ces:
                                 ces._ces.report_fatal(
                                     1028,
@@ -1357,8 +1318,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     )
                 if last_was_underscore:
                     # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                    # literal base. It had no fire site at all until 2026-08-04; the lexer
-                    # hand-wrote the rule as prose at eight separate sites instead.
+                    # literal base.
                     if ces._ces:
                         ces._ces.report_fatal(
                             1028,
@@ -1370,8 +1330,8 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     raise SyntaxError(
                         f"Line {line}, col {start_col}: binary literal ends with `_` — underscores must appear between digits."
                     )
-                # Recorded but NOT yet re-emitted — Brian scoped this change to hex
-                # (2026-08-25). Capturing it here costs one argument and means the
+                # Recorded but NOT yet re-emitted — only hex is re-emitted so far.
+                # Capturing it here costs one argument and means the
                 # base is not thrown away a second time; the emitter ignores "bin"
                 # until asked, so `0b1010` still emits as decimal 10 today.
                 _bn = "".join(bin_chars)
@@ -1398,8 +1358,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 if ch == "_":
                     if not chars or last_was_underscore:
                         # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                        # literal base. It had no fire site at all until 2026-08-04; the lexer
-                        # hand-wrote the rule as prose at eight separate sites instead.
+                        # literal base.
                         if ces._ces:
                             ces._ces.report_fatal(
                                 1028, source_file, line, col, at=_LexSpan(line, col, line, col + 1)
@@ -1416,8 +1375,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 col += 1
             if last_was_underscore:
                 # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                # literal base. It had no fire site at all until 2026-08-04; the lexer
-                # hand-wrote the rule as prose at eight separate sites instead.
+                # literal base.
                 if ces._ces:
                     ces._ces.report_fatal(
                         1028, source_file, line, start_col, at=_LexSpan(line, start_col, line, col)
@@ -1425,7 +1383,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 raise SyntaxError(
                     f"Line {line}, col {start_col}: numeric literal ends with `_` — underscores must appear between digits."
                 )
-            # Float-literal extension (CONSTANT plan Phase 3): if the
+            # Float-literal extension: if the
             # integer chunk is followed by `.<digit>`, it's a FLOAT_LIT
             # of the form `<int>.<frac>`. The disambiguation requires a
             # digit immediately after the dot — otherwise `obj.method`
@@ -1433,7 +1391,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
             # would mistokenise. Trailing-dot form (`1.`) is rejected;
             # users must write `1.0`. Scientific notation (`1.0e5`, and the
             # no-dot `1e5`) is scanned by `_scan_exponent` at both emit sites
-            # below (float-literal-and-reading Phase 3).
+            # below.
             #
             # Version-triple disambiguation: `1.0.0` (semver style in
             # `VERSION 1.0.0`) must NOT lex as FLOAT_LIT(1.0) + DOT +
@@ -1480,8 +1438,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                         if ch == "_":
                             if not frac_chars or last_was_underscore:
                                 # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                                # literal base. It had no fire site at all until 2026-08-04; the lexer
-                                # hand-wrote the rule as prose at eight separate sites instead.
+                                # literal base.
                                 if ces._ces:
                                     ces._ces.report_fatal(
                                         1028,
@@ -1502,8 +1459,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                         col += 1
                     if last_was_underscore:
                         # E1028 (parse:numeric-underscore) is exactly this rule, across every
-                        # literal base. It had no fire site at all until 2026-08-04; the lexer
-                        # hand-wrote the rule as prose at eight separate sites instead.
+                        # literal base.
                         if ces._ces:
                             ces._ces.report_fatal(
                                 1028,
@@ -1553,8 +1509,8 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 _digits = "".join(chars)
                 if len(_digits) > 1 and _digits[0] == "0":
                     if ces._ces:
-                        # #15 spans: the lexer has no AST node to hand to
-                        # `span_of`, which is why the 23 sites of gh #211 render
+                        # Spans: the lexer has no AST node to hand to
+                        # `span_of`, which is why its sites can render
                         # as bare points. It does not need one — `span_of` is
                         # duck-typed over `.line/.col/.end_line/.end_col`, and
                         # the scanner knows the literal's exact extent here
@@ -1592,7 +1548,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 i += 1
                 col += 1
             word = "".join(chars)
-            # ── identifiers are ASCII-only (I.C, 2026-08-13) ──────────────────
+            # ── identifiers are ASCII-only (I.C) ──────────────────────────────
             # `str.isalpha()`/`isalnum()` above are UNICODE-aware, so this scan
             # accepted `café`, `π`, and `Ａ` (U+FF21) — the last being a
             # homoglyph of `A` that is a DIFFERENT identifier, i.e. two names
@@ -1613,7 +1569,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     start_col,
                     at=_LexSpan(line, start_col, line, start_col + len(word)),
                 )
-            # #4: `ASSERT!` / `UNREACHABLE!` — the trailing `!` fuses to the
+            # `ASSERT!` / `UNREACHABLE!` — the trailing `!` fuses to the
             # keyword (an always-on assertion that "fires in production"),
             # lexically distinct from postfix factorial `!`. Safe because
             # these are statement-leading keywords, never integer operands.
@@ -1629,7 +1585,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 i += 1
                 col += 1
                 continue
-            # #5: `C.size_t` &c. — a C-ABI boundary type is ONE atomic keyword
+            # `C.size_t` &c. — a C-ABI boundary type is ONE atomic keyword
             # that contains a dot; `C` is not a namespace. Fuse only on an
             # EXACT match, so every other `C.<word>` falls through below and
             # lexes as IDENT DOT IDENT exactly as before (`CLASS C` is safe).
@@ -1656,7 +1612,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
             col += 3
             continue
 
-        # Bug #28: 3-char set algebra operators `|+|` / `|&|` / `|-|`.
+        # 3-char set algebra operators `|+|` / `|&|` / `|-|`.
         # Greedy match before any other punctuation; if the bare `|` isn't
         # followed by `+|` / `&|` / `-|`, fall through to the existing
         # "unrecognized character" path.
@@ -1698,12 +1654,12 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 (':', '='): (TK.DEEP_ASSIGN,    ":="),
                 (':', ':'): (TK.DOUBLE_COLON,   "::"),
                 ('?', '?'): (TK.QCOALESCE,      "??"),
-                # Bug #11: increment / decrement (longest-match: prefer over PLUS PLUS).
+                # Increment / decrement (longest-match: prefer over PLUS PLUS).
                 ('+', '+'): (TK.PLUSPLUS,       "++"),
                 ('-', '-'): (TK.MINUSMINUS,     "--"),
-                # Bug #14: fat arrow — reserved for ASSERT(cond) => "msg".
+                # Fat arrow — reserved for ASSERT(cond) => "msg".
                 ('=', '>'): (TK.FAT_ARROW,      "=>"),
-                # Bug #30: =@ — non-owning rebind (REFERENCE-field write +
+                # =@ — non-owning rebind (REFERENCE-field write +
                 # local handle binding). No whitespace between = and @ — the
                 # tokenizer handles that automatically (longest-match here).
                 ('=', '@'): (TK.REBIND,         "=@"),
@@ -1734,14 +1690,13 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
         }
         # fmt: on
         if c in singles:
-            # Advance BEFORE pushing so `_push` sees the true end (#15 Phase 1).
+            # Advance BEFORE pushing so `_push` sees the true end.
             # The push must still precede the `FOREIGN {` lookback below, which
             # reads `tokens[-2]` and needs this token already present.
             _sc = col
             i += 1
             col += 1
             _push(Token(singles[c], c, line, _sc))
-            # Bug #22 follow-on (E1003 cluster fix, 2026-05-02):
             # `FOREIGN { ... }` block content is verbatim C++ that
             # may use chars Envzn doesn't tokenise (e.g. `|` for
             # bitwise OR, `>>` for right-shift). When we just emitted
@@ -1875,7 +1830,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                     )
             continue
 
-        # Bug #10: emit SEMICOLON tokens; parse_stmt fires 1026 when one
+        # Emit SEMICOLON tokens; parse_stmt fires 1026 when one
         # appears at statement position (the only valid use is inside the
         # C-style FOR header, which consumes them directly).
         if c == ";":
@@ -1885,11 +1840,11 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
             continue
 
         # `$?` — multi-return discard token. Lex as a single 2-char token.
-        # `$=` — Phase 4 pipe-result populated-slot read.
-        # `$!` — Phase 4 pipe-result status.message read.
-        # `$#` — Phase 4 pipe-result status.code read.
+        # `$=` — pipe-result populated-slot read.
+        # `$!` — pipe-result status.message read.
+        # `$#` — pipe-result status.code read.
         # `$RETURNED` / `$ERR_MESSAGE` / `$ERR_CODE` — verbose aliases for
-        # `$=` / `$!` / `$#` respectively (§13.1). Same token kind, same
+        # `$=` / `$!` / `$#` respectively (I.M.i). Same token kind, same
         # downstream handling; only the source spelling differs.
         # Standalone `$` and other `$X` forms continue to error as E1003.
         if c == "$" and i + 1 < len(source):
@@ -1926,7 +1881,7 @@ def tokenize(source: str, source_file: str = "") -> list[Token]:
                 col += 2
                 continue
             # Verbose aliases for the pipe-XOR caller tokens. `$RETURNED`
-            # ≡ `$=`, `$ERR_MESSAGE` ≡ `$!`, `$ERR_CODE` ≡ `$#` per §13.1.
+            # ≡ `$=`, `$ERR_MESSAGE` ≡ `$!`, `$ERR_CODE` ≡ `$#` per I.M.i.
             # Emit the canonical token kind so analyzer/emitter passes are
             # alias-agnostic; the source spelling is preserved in `value`
             # for diagnostic messages.

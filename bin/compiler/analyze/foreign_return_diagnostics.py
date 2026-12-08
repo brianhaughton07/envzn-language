@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.foreign_return_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   I.N(h.ix) (Brian, 2026-11-24): the result of a `FOREIGN::` call is bound to a
+#   I.N(h.ix): the result of a `FOREIGN::` call is bound to a
 #   declared local before it leaves a method. A `RETURN` whose expression holds a
 #   `FOREIGN::` call anywhere in it — directly, as an operand, inside `FAILURE(…)`
 #   — is E3052, and so is an expression-form lambda whose body holds one, since
@@ -47,14 +47,24 @@ _STATEMENT_KINDS = tuple(get_args(Stmt))
 
 
 def diagnose_foreign_results_returned(program: "Program", src: str = "", index=None) -> None:
-    """Fire E3052 at every `FOREIGN::` call whose value is returned unnamed.
+    """Does:    reports E3052 at every `FOREIGN::` call whose value is returned unnamed
+             (I.N(h.ix)).
+    When:    the analyzer pipeline's `foreign_result_returned` pass (pipeline_definition).
+    Expects: program: the analyzed Program. src: its source file, the fallback location.
+             index: the pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a call written inside a template instance, or one bound to a
+             local first.
+    Errors:  E3052 per offending call; it continues, so later calls are still checked. With
+             no CES engine, a ValueError at the first one.
 
-    A call is returned unnamed when the nearest enclosing statement is a `RETURN`,
-    or when an expression-form lambda encloses it before any statement does. Reads
-    the node index, so every body is reached, a CONVERSIONS operator's and a
-    lambda's included. A template's body is judged once, where it is written: its
-    instances copy the same lines, and an error has no once-per-place rule to fold
-    their reports together (a warning does)."""
+    A call is returned unnamed when the nearest enclosing statement is a `RETURN`, or when an
+    expression-form lambda encloses it before any statement does. Reads the node index, so
+    every body is reached, a CONVERSIONS operator's and a lambda's included. A template's body
+    is judged once, where it is written: its instances copy the same lines, and an error has
+    no once-per-place rule to fold their reports together (a warning does).
+    """
     index = index_for(program, index, src)
     for entry in index.nodes_of_kind("MethodCallExpr"):
         if _inside_instance(entry):
@@ -67,7 +77,16 @@ def diagnose_foreign_results_returned(program: "Program", src: str = "", index=N
 
 
 def _returned_unnamed(index, entry) -> bool:
-    """True when the call's value leaves through a RETURN or a lambda's expression body."""
+    """Does:    tests whether a call's value leaves through a RETURN or a lambda's expression
+             body.
+    When:    diagnose_foreign_results_returned, for each `FOREIGN::` call.
+    Expects: index: the node index. entry: the call's indexed node.
+    Returns: True when an expression-form lambda, or a ReturnStmt as the nearest statement,
+             encloses the call; False when the nearest statement is any other kind, or none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for ancestor in index.ancestors(entry):
         node = ancestor.node
         # An expression-form lambda's body is its return value; a block lambda's
@@ -80,6 +99,14 @@ def _returned_unnamed(index, entry) -> bool:
 
 
 def _fire(call, src: str) -> None:
+    """Does:    reports E3052 at one `FOREIGN::` call.
+    When:    diagnose_foreign_results_returned, for each call returned unnamed.
+    Expects: call: the MethodCallExpr. src: its source file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E3052, which continues. With no CES engine, a ValueError naming E3052.
+    """
     line = getattr(call, "line", 0)
     if ces._ces:
         ces._ces.report_error(

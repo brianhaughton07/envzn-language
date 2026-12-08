@@ -1,8 +1,5 @@
 /*
- AtomicChar32.ev — INTERNAL kernel class wrapping a single lock-free
- atomic `char32` (UTF-32 code point). Part of the 
- concrete-types-per-T atomic family. See AtomicBoolean.ev for the
- design rationale.
+ AtomicChar32.ev — the AtomicChar32 class, a lock-free atomic char32.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -19,15 +16,17 @@ FOREIGN BIND ev_atomic_char32_store(UNSAFE.HANDLE h, uint32 v)
 FOREIGN BIND ev_atomic_char32_cas(UNSAFE.HANDLE h, uint32 expected, uint32 desired) RETURNS boolean
 
 
-/// INTERNAL kernel class wrapping a single lock-free atomic `char32` (UTF-32 code point). 
+/// One char32 value (a Unicode code point) that threads read and write atomically, without a lock.
+/// Kernel concurrency classes build on it; application code reaches for Channel, Future or Mutex.
 ///
-/// FFI signatures use `uint32` (E2090 forbids `char32` at the C
-/// boundary); the AtomicChar32 method surface uses `char32` and the
-/// conversion is a free bit-cast since `char32` ≡ `uint32` at storage.
+/// The value lives in a native cell the object owns and frees at CLEANUP.
+/// Every operation is sequentially consistent.
+/// The C side takes uint32, which has the same storage as char32.
 CLASS AtomicChar32 {
 
     PRIVATE UNSAFE.HANDLE native
 
+    /// Creates an atomic holding initialValue.
     INIT(char32 initialValue) {
         uint32 raw = initialValue
         .native = FOREIGN::ev_atomic_char32_create(raw)
@@ -37,17 +36,28 @@ CLASS AtomicChar32 {
         FOREIGN::ev_atomic_char32_destroy(.native)
     }
 
+    /// Reads the current value.
+    ///
+    /// Fails:   never.
     METHOD load() RETURNS char32 {
         uint32 raw = FOREIGN::ev_atomic_char32_load(.native)
         char32 result = raw
         RETURN (result)
     }
 
+    /// Replaces the current value with newValue.
+    ///
+    /// Fails:   never.
     METHOD store(char32 newValue) {
         uint32 raw = newValue
         FOREIGN::ev_atomic_char32_store(.native, raw)
     }
 
+    /// Sets the value to desired when it currently equals expected, in one indivisible step.
+    ///
+    /// Returns: TRUE when the swap happened; on FALSE the value is unchanged.
+    ///          A FALSE always means the value differed: it never fails spuriously.
+    /// Fails:   never.
     METHOD compareExchange(char32 expected, char32 desired) RETURNS boolean {
         uint32 e = expected
         uint32 d = desired

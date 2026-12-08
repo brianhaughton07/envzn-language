@@ -1,4 +1,5 @@
-/* Base64Codec.ev 
+/*
+ Base64Codec.ev — the Base64Codec namespace, bytes to and from Base64 text.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -7,13 +8,11 @@
 
 MODULE ENVZN
 
-/// Base64Codec.ev — base64 text<->bytes encoding (RFC 4648 standard alphabet).
-/// Parameterized, multi-form transforms — NOT AS/INTO operators — hosted in a
-/// NAMESPACE of free functions (no instance), called as `Base64Codec.toBase64(bb)`.
-
+/// Bytes as Base64 text and back, in the standard RFC 4648 alphabet with
+/// padding. Choose it to carry binary data through a text-only channel.
 NAMESPACE Base64Codec {
 
-    /// Base64 alphabet character for a 6-bit value (RFC 4648: A-Z a-z 0-9 + /).
+    /// The alphabet character, as a code, for a 6-bit value.
     PRIVATE METHOD base64DigitOf(int32 v) RETURNS int32 {
         IF v < 26 THEN {
             RETURN (0x41 + v)
@@ -30,8 +29,7 @@ NAMESPACE Base64Codec {
         RETURN (0x2F)
     }
 
-    /// Decode one base64 character. 0..63 for an alphabet character, -1 for an
-    /// invalid character, -2 for the padding character '=', -3 for whitespace.
+    /// The 6-bit value of a character: 0..63, or -1 invalid, -2 for '=', -3 for whitespace.
     PRIVATE METHOD base64ValueOf(binary c) RETURNS int32 {
         IF (c >= 0x41) AND (c <= 0x5A) THEN {
             RETURN ((c - 0x41) INTO int32)
@@ -57,14 +55,16 @@ NAMESPACE Base64Codec {
         RETURN (-1)
     }
 
-    /// ByteBuffer -> base64 String (RFC 4648 standard alphabet). Padding ('=')
-    /// is included so the output is always a multiple of 4 characters. No line
-    /// wrapping.
+    /// Returns bb as Base64 text, padded with '=' to a multiple of four
+    /// characters, on one line.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD toBase64(REFERENCE ByteBuffer bb) RETURNS String {
         DynamicString result := CREATE DynamicString()
         int64 n = bb->size()
         int64 i = 0
-        // Full 3-byte groups -> 4 base64 characters.
+        // Each full group of 3 bytes gives 4 characters.
         WHILE (i + 3) <= n DO {
             int32 b0 = 0
             int32 b1 = 0
@@ -83,7 +83,7 @@ NAMESPACE Base64Codec {
             result->append(c3)
             i = i + 3
         }
-        // A trailing 1 or 2 bytes -> 2 or 3 characters plus '=' padding.
+        // A trailing 1 or 2 bytes give 2 or 3 characters, then padding.
         int64 remaining = n - i
         char32 pad = 0x3D
         IF remaining == 1 THEN {
@@ -114,11 +114,14 @@ NAMESPACE Base64Codec {
         RETURN (result->toString())
     }
 
-    /// Base64 String -> ByteBuffer (RFC 4648 standard alphabet). Standard '+/'
-    /// alphabet only (no URL-safe variant in V1). Padding required. Skips ASCII
-    /// whitespace. Pipe-XOR — FAILURE on any invalid character or wrong padding.
+    /// Reads padded Base64 text in the standard alphabet as bytes, skipping
+    /// space, tab, LF and CR. The URL-safe alphabet is not accepted.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on an invalid character, missing or misplaced
+    ///          padding, or a length that is not a multiple of four.
     METHOD fromBase64(REFERENCE String s) RETURNS (ByteBuffer result | STATUS status) {
-        // E2082: the value slot must be populated before any RETURN.
+        // The value slot must be set before any RETURN (E2082).
         result := CREATE ByteBuffer()
         DynamicByteBuffer acc_out := CREATE DynamicByteBuffer()
         int64 quadCount = 0     // characters collected in the current 4-group
@@ -132,7 +135,7 @@ NAMESPACE Base64Codec {
                 binary c = $RETURNED
                 int32 v = base64ValueOf(c)
                 IF v == -3 THEN {
-                    // ASCII whitespace — skip it entirely.
+                    // Whitespace is skipped.
                 }
                 ELSE IF v == -1 THEN {
                     status = FAILURE("fromBase64: invalid character")

@@ -7,8 +7,8 @@
 #
 # THE WHOLE INSTALL IS THREE STEPS:
 #
-#     git clone https://github.com/brianhaughton07/envzn-language.git
-#     cd envzn-language
+#     curl -fsSL https://envzn-lang.org/download -o envzn-language.tar.gz
+#     tar xzf envzn-language.tar.gz && cd envzn-language-*
 #     ./install.sh          # 1. prepare the machine: probe, and acquire with consent
 #     ./install2.sh         # 2. build, verify, install
 #
@@ -326,6 +326,9 @@ if [ "$DRY_RUN" -eq 0 ]; then
   cp "$EVROOT/bin/evc" "$PREFIX/bin/"
   rm -rf "$PREFIX/bin/compiler"
   cp -R "$EVROOT/bin/compiler" "$PREFIX/bin/compiler"
+  # evc reads its version from bin/compiler.version beside compiler/; without it
+  # the installed copy reports 0.0.0.
+  cp "$EVROOT/bin/compiler.version" "$PREFIX/bin/"
   cp "$EVROOT/epm/build/epm" "$PREFIX/bin/epm"
   chmod +x "$PREFIX/bin/evc" "$PREFIX/bin/epm"
   cp "$LIBDIR"/* "$PREFIX/lib/"
@@ -366,9 +369,9 @@ fi
 step "Verifying the toolchain runs"
 if [ "$DRY_RUN" -eq 0 ]; then
   "$PREFIX/bin/evc" --version || die "evc did not run from $PREFIX/bin"
-  "$PREFIX/bin/epm" --version || die "epm did not run from $PREFIX/bin"
+  "$PREFIX/bin/epm" version || die "epm did not run from $PREFIX/bin"
 else
-  say "  [dry-run] would run evc --version and epm --version"
+  say "  [dry-run] would run evc --version and epm version"
 fi
 
 step "Verifying the language (diagnostics, level 1)"

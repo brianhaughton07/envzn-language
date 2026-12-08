@@ -43,12 +43,40 @@ _ARRAY_KINDS = (TypeKind.ARRAY, TypeKind.FIXED_ARRAY, TypeKind.SSO_ARRAY)
 
 
 def _ref_shaped(t) -> bool:
+    """Does:    tests whether a type is a REFERENCE.
+    When:    _ref_source, on a pipe read's type and on a source's type.
+    Expects: t: a ResolvedType, or None.
+    Returns: True when `t` is a REFERENCE; False for None and every other kind.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return t is not None and t.kind is TypeKind.REFERENCE
 
 
 def _ref_source(src, u):
-    """The `=@` reference-source shape dispatch, producing transition NODES — the
-    exact branch order/conditions of the retired `_emit_reference_source`."""
+    """Does:    dispatches an `=@` reference source on its shape and returns the transition node
+             that borrows it, in the exact branch order and on the exact conditions of the
+             retired emitter adapter `_emit_reference_source`.
+    When:    _walk_body, at an IrLet REFBIND init, a non-SHARED IrAssign REFBIND value and a
+             RETURN in a REFERENCE-returning method; lower_expr, borrowing a subscript operand of
+             DUPLICATE the way `=@` does.
+    Expects: src: the source expression, already stamped with its value_shape. u: the
+             TypeUniverse, for the mirror-accessor test.
+    Returns: `src` itself for an already-a-pointer producer (EMPTY, IrSelf, a reference-returning
+             call, a REFERENCE-typed pipe read, a mirror accessor subscript, and any other
+             REFERENCE-typed source that is not VALUE_REF, such as a BORROW `=@` local); an
+             IrAddressOf for a pipe read of a value, an array, or any type not named here; an
+             IrRefOf for a HOTLOOP-proven cell (its proof kept, G3), a TYPE_PARAM, or a subscript
+             of anything else; an IrElementRef for a native-array element (seen through a
+             REFERENCE receiver), which keeps the subscript's own guard; an IrPipeSlotRef
+             for an Array-wrapper subscript; an IrMutRefCast for a VALUE_REF value-reference,
+             whose address is const-stripped; an IrGetPointee for a bare CLASS or INTERFACE
+             handle.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     # Already-a-pointer producers → pass through (nullptr / this / ref-returning
     # call / mirror accessor / a `=@`-local BORROW).
     if isinstance(src, (ir.IrNone, ir.IrSelf)):
@@ -72,7 +100,7 @@ def _ref_source(src, u):
             recv = ir.IrDeref(inner=recv, type=ot.inner, span=src.span)
             ot = ot.inner
         if ot is not None and ot.kind in _ARRAY_KINDS:
-            # The borrow keeps the subscript's own guard (#19).
+            # The borrow keeps the subscript's own guard.
             return ir.IrElementRef(recv=recv, index=src.index, type=src.type, span=src.span)
         if sq.is_array_subscript(src):
             return ir.IrPipeSlotRef(inner=src, type=src.type, span=src.span)
@@ -97,10 +125,20 @@ def _ref_source(src, u):
 
 
 def _shared_source(src):
-    """The source of an SMR `=@` bind, as a new strong handle: `IrShared` over a
-    BORROW of it. A `MUTABLE REFERENCE` parameter or `=@` local already is one;
-    an owning handle (a SHARED CLASS owner, or another holder's SMR field) is
-    bridged with `.get()` first, so `IrShared` has one input shape everywhere."""
+    """Does:    builds the source of an SMR `=@` bind as a new strong handle: an IrShared over a
+             BORROW of it.
+    When:    _walk_body, at a REFBIND assignment to a SHARED MUTABLE REFERENCE
+             self-field.
+    Expects: src: the source expression, stamped with its value_shape.
+    Returns: an IrShared typed as the referent (a REFERENCE type is unwrapped to its inner). An
+             OWNING source (a SHARED CLASS owner, or another holder's SMR field) is bridged with
+             an IrGetPointee (`.get()`) first, so IrShared has one input shape everywhere; a
+             `MUTABLE REFERENCE` parameter or `=@` local already is a borrow and is used as it
+             is.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     t = getattr(src, "type", None)
     inner = src
     if getattr(src, "value_shape", None) is ValueShape.OWNING:
@@ -116,6 +154,18 @@ def _shared_source(src):
 
 
 def _walk_body(body, ret_ref: bool, shared_fields, u):
+    """Does:    inserts the reference-source transition at each `=@` and reference-return edge of
+             one body and of every body nested in it.
+    When:    normalize_reference_sources, on each INIT, extra INIT and CLEANUP body; _map_method,
+             on a method body; itself, through _rebuild_nested.
+    Expects: body: a tuple of IR statements, or None or empty. ret_ref: whether the enclosing
+             method returns a single REFERENCE (_ret_ref). shared_fields: the names of the
+             class's SHARED fields. u: the TypeUniverse.
+    Returns: the rebuilt body as a tuple; a None or empty body as given.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not body:
         return body
     out = []
@@ -124,7 +174,7 @@ def _walk_body(body, ret_ref: bool, shared_fields, u):
             s = dc.replace(s, init=_ref_source(s.init, u))
         elif isinstance(s, ir.IrAssign) and s.kind is ir.AssignKind.REFBIND:
             # A SHARED MUTABLE REFERENCE self-field `=@` takes a NEW STRONG
-            # COUNT on the referent (shared-arc-design.md R3): `IrShared` over
+            # COUNT on the referent: `IrShared` over
             # a borrow of the source. Every other `=@` is a plain reference-
             # source edge.
             if s.self_root and s.name in shared_fields:
@@ -138,9 +188,18 @@ def _walk_body(body, ret_ref: bool, shared_fields, u):
 
 
 def _ret_ref(m) -> bool:
-    """Matches the emitter's `_cur_ret_reference` (decl_method.py:75/99): a MULTI-
-    slot / pipe-return method (extra_returns) assembles `_EvMakeTuple`, NOT a
-    reference-source — only a SINGLE-position REFERENCE return routes through it."""
+    """Does:    tests whether a method's RETURN goes through a reference-source; matches the
+             emitter's `_cur_ret_reference` (set in cxx_emit/emitter/decl_method.py).
+    When:    _map_method, once per method.
+    Expects: m: an IR method.
+    Returns: False for a MULTI-slot or pipe-return method (`extra_returns`), which assembles
+             `_EvMakeTuple`, NOT a reference-source; otherwise True when the return type is a
+             REFERENCE or the first `ref_return_positions` entry is set, so only a
+             SINGLE-position REFERENCE return routes through it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if getattr(m, "extra_returns", None):
         return False
     rt = getattr(m, "return_type", None)
@@ -150,10 +209,28 @@ def _ret_ref(m) -> bool:
 
 
 def _shared_field_names(c) -> frozenset:
+    """Does:    collects the names of a class's SHARED fields.
+    When:    normalize_reference_sources, once per class.
+    Expects: c: an IrClass.
+    Returns: a frozenset of the names of fields whose `ref_shape` is SHARED; empty when there are
+             none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return frozenset(f.name for f in c.fields if getattr(f, "ref_shape", None) is RefShape.SHARED)
 
 
 def _map_method(m, shared_fields, u):
+    """Does:    walks one method's body with its own return context.
+    When:    normalize_reference_sources, on each class and namespace method.
+    Expects: m: an IR method. shared_fields: the class's SHARED field names (empty for a
+             namespace). u: the TypeUniverse.
+    Returns: a copy with the walked body; `m` itself when it has no body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     body = getattr(m, "body", None)
     if body is None:
         return m
@@ -161,10 +238,17 @@ def _map_method(m, shared_fields, u):
 
 
 def normalize_reference_sources(root: "IrModule", u: "TypeUniverse") -> "IrModule":
-    """Insert the reference-source transition at every `=@` / reference-return edge
-    of every class + namespace method/init/cleanup body. INIT and cleanup bodies
-    never return a reference (ret_ref=False); a SHARED self-field `=@` bind gets
-    `IrShared` — a new strong count — instead of a reference-source."""
+    """Does:    inserts the reference-source transition at every `=@` and reference-return edge of
+             every class and namespace method, INIT and CLEANUP body.
+    When:    build_ir, after normalize_borrow_transitions and before normalize_value_derefs.
+    Expects: root: the IrModule, value_shape already stamped. u: the TypeUniverse.
+    Returns: a new module with every class, and every namespace when there are any, rebuilt. INIT
+             and CLEANUP bodies never return a reference (ret_ref False); a SHARED self-field
+             `=@` bind gets IrShared, a new strong count, instead of a reference-source.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     new_classes = []
     for c in root.classes:
         sf = _shared_field_names(c)

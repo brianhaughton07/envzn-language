@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import bisect
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 # The cap the server passes. Well above any honest file's error count and well
 # below the 9,999 a parse storm produces.
@@ -167,8 +168,33 @@ def unanalyzable_diagnostic(reason: str) -> dict:
 
 
 # ── running the compiler ──────────────────────────────────────────────────────
+def ensure_c_catalog(folder: Path, root: Path | None = None,
+                     log: Callable[[str], None] | None = None) -> None:
+    """Make the module's C catalog before evc reads it.
+
+    evc never makes `<module>/build/c-catalog.json`, and a module analysed without
+    one gets only E9064. epm and make make it before they call evc; this server
+    calls evc directly, so it runs the same product tool they do,
+    `epm/tools/c_catalog.py <folder>`. Any failure here (no tool, a crash, a
+    timeout) is left for evc to report: analysis must still run. A failure's
+    message goes to `log` (the server's window/logMessage) when one is given.
+    """
+    tool = (root or repo_root()) / "epm" / "tools" / "c_catalog.py"
+    try:
+        r = subprocess.run([sys.executable, str(tool), str(folder)],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        if log is not None:
+            log(f"C catalog for {folder} not made: {exc}")
+        return
+    if r.returncode != 0 and log is not None:
+        log(f"C catalog for {folder} not made (exit {r.returncode}):\n"
+            f"{(r.stderr or r.stdout).strip()}")
+
+
 def run_lint(folder: Path, out_path: Path, root: Path | None = None,
-             timeout: float = 60.0, symbols_out: Path | None = None) -> list[dict]:
+             timeout: float = 60.0, symbols_out: Path | None = None,
+             log: Callable[[str], None] | None = None) -> list[dict]:
     """`evc --lint --diagnostics=json` over a module folder → its records.
 
     `--lint` runs parse + analyze and stops before emit, which is the pipeline
@@ -177,6 +203,7 @@ def run_lint(folder: Path, out_path: Path, root: Path | None = None,
     readable answer — that totality is what this whole path rests on.
     """
     root = root or repo_root()
+    ensure_c_catalog(folder, root, log)
     cmd = [sys.executable, str(evc_path(root)), str(folder), "--lint",
            "--diagnostics=json", f"--diagnostics-out={out_path}",
            f"--max-issues={MAX_ISSUES}", "--non-interactive"]
@@ -600,10 +627,13 @@ def document_symbols(doc: dict | None, path: Path) -> list[dict]:
     return out
 
 
-def _location(decl: dict) -> dict:
+def _location(decl: dict) -> dict | None:
+    """The LSP Location of a declaration; None when its file names nothing that exists."""
+    uri = to_uri(decl["file"])
+    if uri is None:
+        return None
     pos = decl.get("position") or {}
-    return {"uri": to_uri(decl["file"]),
-            "range": {"start": dict(pos), "end": dict(pos)}}
+    return {"uri": uri, "range": {"start": dict(pos), "end": dict(pos)}}
 
 
 def _type_locations(doc: dict, name: str) -> list[dict]:
@@ -613,8 +643,9 @@ def _type_locations(doc: dict, name: str) -> list[dict]:
     THROUGH a member to its declared type: folding members into this lookup
     made `out` resolve to the field itself instead of to `DynamicString`.
     """
-    return [_location(d) for d in doc.get("declarations", [])
-            if d.get("name") == name and d.get("file")]
+    found = [_location(d) for d in doc.get("declarations", [])
+             if d.get("name") == name and d.get("file")]
+    return [loc for loc in found if loc is not None]
 
 
 def definitions(doc: dict | None, name: str) -> list[dict]:
@@ -639,8 +670,10 @@ def definitions(doc: dict | None, name: str) -> list[dict]:
         for member in decl.get("members", []):
             if member.get("name") == name:
                 pos = member.get("position") or {}
-                hits.append({"uri": to_uri(decl["file"]),
-                             "range": {"start": dict(pos), "end": dict(pos)}})
+                uri = to_uri(decl["file"])
+                if uri is not None:
+                    hits.append({"uri": uri,
+                                 "range": {"start": dict(pos), "end": dict(pos)}})
     return hits
 
 
@@ -666,7 +699,45 @@ def type_definitions(doc: dict | None, name: str) -> list[dict]:
     return []
 
 
-def to_uri(path: str | Path) -> str:
+# A copy of the compiler's `common/spans.is_module_location` test (this server
+# imports only the PROD compiler in bin/, which may not carry it yet): an
+# identifier of two or more characters, a colon, and no slash right after it, so a
+# Windows drive letter (`C:/...`) is never one.
+_MODULE_LOCATION = re.compile(r"^([A-Za-z_][A-Za-z0-9_]+):(?![/\\])(.+)$")
+
+
+def module_location_path(path: str | Path, root: Path | None = None) -> Path | None:
+    """The source file a module-qualified location names, or None.
+
+    The compiler prints a kernel template's location as `ENVZN:Array.ev` and a
+    dependency's as `<module>:<file>`, never as a path. `ENVZN:<file>` is
+    `<root>/kernel/src/<file>`; `<module>:<file>` is `<root>/<module>/src/<file>`
+    or, for a flat module, `<root>/<module>/<file>`. Anything that names no
+    existing file is None, so the editor gets no location rather than a fake one.
+    Not a module location at all: None too (the caller treats it as a path).
+    """
+    m = _MODULE_LOCATION.match(str(path))
+    if not m:
+        return None
+    module, rel = m.group(1), m.group(2)
+    base = root or repo_root()
+    if module == "ENVZN":
+        candidates = [base / "kernel" / "src" / rel]
+    else:
+        candidates = [base / module / "src" / rel, base / module / rel]
+    for c in candidates:
+        if c.is_file():
+            return c.resolve()
+    return None
+
+
+def to_uri(path: str | Path) -> str | None:
+    """The file uri for a span's file: a path as itself, a module-qualified location
+    (`ENVZN:Array.ev`) as the source file it names, or None when that file does not
+    exist."""
+    if _MODULE_LOCATION.match(str(path)):
+        found = module_location_path(path)
+        return found.as_uri() if found is not None else None
     return Path(path).resolve().as_uri()
 
 

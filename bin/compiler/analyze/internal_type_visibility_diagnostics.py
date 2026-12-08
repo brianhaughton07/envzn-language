@@ -9,12 +9,12 @@
 #
 # Constitution I.N (f): naming another module's INTERNAL type is a compile error,
 # wherever the name appears. Code instantiated from a template is judged as
-# belonging to the TEMPLATE's home module (design §7.4 D-a): a kernel template's
+# belonging to the TEMPLATE's home module: a kernel template's
 # body may use the kernel's INTERNAL types even when its instance is analyzed in
 # a consumer.
 #
-# Unreachable until D-b (Phase 5): today `.headers` omits an INTERNAL class, so a
-# consumer's name resolves to nothing and E2103 answers first. The rule is in
+# Unreachable while `.headers` omits an INTERNAL class: a consumer's name then
+# resolves to nothing, and E2103 answers first. The rule is in
 # place so that publishing INTERNAL classes with their marker never widens what
 # a consumer may name.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -33,8 +33,16 @@ if TYPE_CHECKING:
 
 
 def _home(entry, current: str) -> str:
-    """The module a node's code belongs to: its enclosing declaration's template
-    home when it is an instance, else the module being compiled (D-a)."""
+    """Does:    names the module a node's code belongs to (D-a): an instance's code is its
+             template's home module's.
+    When:    diagnose_internal_type_visibility, before judging a use of an INTERNAL class.
+    Expects: entry: a node-index entry. current: the module being compiled.
+    Returns: the home module from the first enclosing ClassDecl or InterfaceDecl that carries a
+             `template_id` (`home:Name`); `current` when none does.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for decl in entry.declaration_chain:
         if isinstance(decl, (ClassDecl, InterfaceDecl)) and decl.template_id:
             return decl.template_id.split(":", 1)[0]
@@ -42,9 +50,17 @@ def _home(entry, current: str) -> str:
 
 
 def _arguments(entry) -> set:
-    """Every type name the enclosing INSTANCE was given as a template argument. Its
-    body names them because the consumer supplied them — `Array[JsonFrame]` in
-    Json — and the consumer's own use is where naming them is judged."""
+    """Does:    collects every type name the enclosing instance was given as a template argument,
+             nested arguments included.
+    When:    diagnose_internal_type_visibility, so a name the consumer supplied (`Array[JsonFrame]`
+             in Json) is judged at the consumer's own use, not inside the instance body.
+    Expects: entry: a node-index entry.
+    Returns: the set of argument names of the first enclosing ClassDecl or InterfaceDecl that
+             carries a `template_id`; empty when there is none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for decl in entry.declaration_chain:
         if isinstance(decl, (ClassDecl, InterfaceDecl)) and decl.template_id:
             out: set = set()
@@ -60,8 +76,23 @@ def _arguments(entry) -> set:
 
 
 def diagnose_internal_type_visibility(program: "Program", index=None) -> None:
-    """E2157 at each declaration-position type and CREATE naming another module's
-    INTERNAL class."""
+    """Does:    rejects each declaration-position type and each CREATE that names another module's
+             INTERNAL class (I.N (f)).
+    When:    the analyzer pipeline, through the pass pipeline_definition registers with
+             ctx.node_index; tests/test_internal_type_visibility.py.
+    Expects: program: the analyzed Program; its `symbols` must be a SymbolTables. index: the node
+             index, or None to build one through index_for.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when `program.symbols` is not a SymbolTables. A name is let through when
+             its class is unknown or not INTERNAL, when it belongs to the code's own home module, or
+             when the enclosing instance was given it as a template argument.
+    Errors:  E2157 for each such name; it reports and continues (stop_compilation=False). With no
+             CES engine, one ValueError naming the first.
+
+    Unreachable until D-b (Phase 5): today `.headers` omits an INTERNAL class, so E2103 answers
+    first (see the file header).
+    """
     from compiler.analyze.symbols import SymbolTables
 
     symbols = program.symbols
@@ -107,9 +138,16 @@ def diagnose_internal_type_visibility(program: "Program", index=None) -> None:
 
 
 def _names(node):
-    """(name, namespace, node) for a TypeRef and every type argument inside it, or
-    for a CREATE's class and its type arguments. The namespace is the module
-    qualifier, stored apart (None when unqualified)."""
+    """Does:    yields each type name a TypeRef or a CREATE names, with its module qualifier.
+    When:    diagnose_internal_type_visibility, for every declared-type slot and CREATE.
+    Expects: node: a TypeRef, a CreateExpr, or None.
+    Returns: a generator of (name, namespace, node) triples: the CREATE's class or the TypeRef's own
+             name first, then every type argument's, recursively. The namespace is the module
+             qualifier, stored apart (None when unqualified).
+    Mutates: nothing.
+    Fails:   yields nothing for None or a node with no `name`.
+    Errors:  never.
+    """
     from compiler.common.ast_nodes import CreateExpr
 
     if isinstance(node, CreateExpr):

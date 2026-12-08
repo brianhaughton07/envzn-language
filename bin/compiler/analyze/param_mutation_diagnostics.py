@@ -10,8 +10,7 @@
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   Fire W10070 when a method body calls a MODIFY (mutating) method on a
 #   class-typed VALUE parameter. A class BORROW param is a raw pointer at the
-#   C++ ABI — `T*`, or `const T*` for the text family (memory
-#   `project_param_abi_borrow_pointer`, LOCKED 2026-08-10), so a mutating call
+#   C++ ABI — `T*`, or `const T*` for the text family, so a mutating call
 #   on it is the latent "can fail to emit" bug the cheat-sheet warns about. The
 #   readable intent is either a `MUTABLE REFERENCE` param (mutate the caller's
 #   object) or a local copy (`:=`). Lint-only advisory.
@@ -41,11 +40,6 @@ from compiler.common.ast_nodes import (
     AssignStmt,
 )
 
-# DEAD-CANDIDATE 2026-09-24 — ruff F401: imported by 617b966e, never referenced
-# in this module, and no caller imports them through it (module_driver and
-# tests/test_lint_detectors.py take only the diagnose_* functions). Remove
-# after a clean full-suite run.
-#                               MethodCallExpr, ExprStmt
 from compiler.common.mutation import STRUCTURAL_MUTATION_METHODS
 from compiler.analyze.type_hierarchy import build_type_hierarchy
 from compiler.common.supertype_edges import edge_table_key, interface_parent_refs
@@ -60,36 +54,53 @@ class _Body:
     __slots__ = ("params", "body")
 
     def __init__(self, params, body):
+        """Does:    holds one executable body as these passes read it.
+        When:    _bodies_by_class, once per body.
+        Expects: params: the parameters the body opens with (none for CLEANUP). body: its
+                 statements.
+        Returns: nothing.
+        Mutates: the new instance's slots.
+        Fails:   never.
+        Errors:  never.
+        """
         self.params = params
         self.body = body
 
 
 def _bodies_by_class(program, index):
-    """`(class, [_Body, ...])` for every class with an executable body — METHOD,
-    INIT, extra INIT, CONVERSIONS operator and CLEANUP — in source order. The
-    METHOD-and-INIT walk this replaces never saw an operator or CLEANUP, where a
-    `REFERENCE` local is as read-only as anywhere (Phase 7 of 11, step 11)."""
+    """Does:    groups every executable body by its class, in source order.
+    When:    each of the four passes in this module.
+    Expects: program: the analyzed Program. index: the pipeline's node index, or None to
+             build one.
+    Returns: a generator of `(class, [_Body, ...])`, covering METHOD, INIT, extra INIT,
+             CONVERSIONS operator and CLEANUP.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The METHOD-and-INIT walk this replaced never saw an operator or CLEANUP, where a
+    `REFERENCE` local is as read-only as anywhere.
+    """
     index = index_for(program, index, getattr(program, "source_file", "") or "")
     for cls, bodies in group_by_node(executable_bodies(index), key=lambda b: b[1]):
         yield cls, [_Body(owner_params(owner), body) for owner, _cls, body in bodies]
 
 
-# DEAD-CANDIDATE 2026-10-08 — replaced by `_bodies_by_class` above.
-# def _methods_and_inits(cls):
-#     init = getattr(cls, "init", None)
-#     if init is not None:
-#         yield init
-#     for ei in getattr(cls, "extra_inits", None) or []:
-#         yield ei
-#     for m in getattr(cls, "methods", None) or []:
-#         yield m
-
-
 def _method_is_modify(class_name: str, method_name: str, h) -> bool:
-    """True if `method_name` resolves to a MODIFY method on `class_name` or an
-    ancestor. Conservative: an unresolved class/method returns False (so the
-    advisory never fires on something it can't prove is mutating). Phase 2b:
-    self-inclusive resolution via the owned hierarchy."""
+    """Does:    tests whether a method name resolves to a MODIFY method on a class or an
+             ancestor.
+    When:    diagnose_param_mutation and diagnose_readonly_ref_mutation.
+    Expects: class_name: the receiver's class. method_name: the called method. h: the type
+             hierarchy, or None.
+    Returns: True when the resolved method is MODIFY; False when it is not, or does not
+             resolve.
+    Mutates: nothing.
+    Fails:   returns False for an unresolved class or method, so nothing fires on a call it
+             cannot prove mutating; and with no hierarchy.
+    Errors:  never.
+
+    Self-inclusive resolution through the owned hierarchy.
+    """
     if h is None:
         return False
     m = h.resolve_method(class_name, method_name)
@@ -97,12 +108,23 @@ def _method_is_modify(class_name: str, method_name: str, h) -> bool:
 
 
 def _interface_method_is_modify(iface_name: str, method_name: str, symbols) -> bool:
-    """The interface half of `_method_is_modify`: the hierarchy resolves CLASS
-    methods only, so a `REFERENCE Shuffler rng` receiver calling the interface's
-    `MODIFY METHOD nextInt` was never flagged and reached clang as a const
-    violation (param-modes Phase 1, Array.shuffle). Walks EXTENDS."""
+    """Does:    tests whether a method name resolves to a MODIFY method on an interface or
+             one it EXTENDS.
+    When:    diagnose_readonly_ref_mutation, after _method_is_modify, which resolves CLASS
+             methods only.
+    Expects: iface_name: the receiver's interface. method_name: the called method. symbols:
+             the symbol tables, or None.
+    Returns: the first same-named method's MODIFY flag; False when no interface declares it.
+    Mutates: nothing.
+    Fails:   returns False for an unknown interface or no symbol tables.
+    Errors:  never.
+
+    Without it a `REFERENCE Shuffler rng` receiver calling the interface's
+    `MODIFY METHOD nextInt` would go unflagged and reach clang as a const violation
+    (Array.shuffle). Parents are found by their `(name, module)` table key.
+    """
     seen: set = set()
-    # Bare names, then each parent's `(name, module)` key (Phase 8 of 11, step 6b).
+    # Bare names, then each parent's `(name, module)` key.
     todo: list = [iface_name]
     while todo:
         n = todo.pop()
@@ -121,11 +143,23 @@ def _interface_method_is_modify(iface_name: str, method_name: str, symbols) -> b
 
 
 def diagnose_param_mutation(program: "object", src: str = "", index=None) -> None:
-    """Fire W10070 on every `classParam->modifyMethod()` call.
+    """Does:    warns W10070 on every `classParam->modifyMethod()` call on a class-typed value
+             parameter.
+    When:    the `param_mutation` lint pass, only under `envzn lint` (pipeline_definition);
+             tests/test_lint_detectors.py.
+    Expects: program: the analyzed Program. src: its source file, or "". index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a parameter that owns, is a REFERENCE or MUTABLE REFERENCE, is
+             an array or a VALUE CLASS, or whose class is unknown; nor for a call whose
+             method does not resolve to MODIFY.
+    Errors:  W10070 per finding, a warning. With no CES engine (the pass-unit harness), a
+             ValueError naming every fired code.
 
-    Two run contexts: a real compile routes each finding through
-    `ces._ces.report_warning`; the pass-unit harness (`ces._ces is None`)
-    RAISES a `ValueError` naming the fired codes."""
+    A VALUE CLASS parameter (DynamicString, DynamicByteBuffer, …) is value-semantic, so
+    mutating one is idiomatic (an accumulator parameter), not the "can fail to emit" bug.
+    """
     source = src or getattr(program, "source_file", "") or ""
     symbols = getattr(program, "symbols", None)
     classes = symbols.classes if symbols is not None else {}  # direct decl lookups (is_value_class)
@@ -191,13 +225,31 @@ def diagnose_param_mutation(program: "object", src: str = "", index=None) -> Non
 
 
 def _root_name(expr) -> "str | None":
-    """The name a receiver is reached through: `x` for `x`, `x.f`, `x[i].g`."""
+    """Does:    names the variable a receiver is reached through: `x` for `x`, `x.f`,
+             `x[i].g`.
+    When:    diagnose_readonly_ref_mutation, testing whether a call's receiver is reached
+             through a read-only REFERENCE.
+    Expects: expr: a receiver expression, or None.
+    Returns: the root VarRef's name; None when the root is not a VarRef.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while type(expr).__name__ in ("FieldAccess", "IndexExpr", "MultiIndexExpr"):
         expr = getattr(expr, "obj", None)
     return getattr(expr, "name", None) if isinstance(expr, VarRef) else None
 
 
 def _vouch_not_read_only(program, call) -> None:
+    """Does:    vouches RECEIVER_NOT_READ_ONLY for a call whose receiver is no read-only
+             REFERENCE binding.
+    When:    diagnose_readonly_ref_mutation, on its positive branch.
+    Expects: program: the analyzed Program. call: the MethodCallExpr.
+    Returns: nothing.
+    Mutates: the program's verdict ledger.
+    Fails:   does nothing when no ledger is open or the call has no entry.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(call):
         return
@@ -208,13 +260,28 @@ def _vouch_not_read_only(program, call) -> None:
 
 
 def diagnose_readonly_ref_mutation(program: "object", src: str = "", index=None) -> None:
-    """Bug #309: calling a MODIFY method through a READ-ONLY `REFERENCE` receiver
-    is illegal (I.I.vi.a — a REFERENCE is read-only observation) but had NO located
-    diagnostic — it rode the const-pointer lowering (type_lowering.py) into a raw
-    clang const-violation (E9028). Fire E6071 on a MODIFY-method call whose receiver
-    is a read-only reference binding: a `REFERENCE T` PARAMETER or a `REFERENCE T`
-    LOCAL (never a MUTABLE REFERENCE, which is legitimately writable). Field / cell
-    writes through a read-only reference are a follow-up tier."""
+    """Does:    reports E6071 on a MODIFY-method call through a read-only receiver: a
+             `REFERENCE T` parameter or local, or an element of a read-only array
+             (I.I.vi.a).
+    When:    the analyzer pipeline's `readonly_ref_mutation` pass (pipeline_definition);
+             tests/test_param_modes_phase1_checks.py, tests/test_ownership_proofs.py.
+    Expects: program: the analyzed Program. src: its source file, or "". index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through _vouch_not_read_only.
+    Fails:   does nothing with no symbol tables. A MUTABLE REFERENCE is legitimately
+             writable and never judged; a field or cell of a read-only REFERENCE is a
+             follow-up tier this rule does not judge.
+    Errors:  E6071 per site; the RecoverableError is caught so every site is reported, and
+             SystemExit at the --max-errors cap propagates. With no CES engine, a ValueError
+             for the first.
+
+    Before this rule the call had no located diagnostic: it rode the const-pointer lowering
+    (type_lowering.py) into a raw clang const violation (E9028). A fatal on the first site
+    made a module with N read-only receivers take N builds to learn about them. An element of
+    a read-only array is read through the array's borrow, so it is read-only too
+    (`frozen[0]->bump()`, I.I.ix (c)).
+    """
     symbols = getattr(program, "symbols", None)
     if symbols is None:
         return
@@ -261,7 +328,7 @@ def diagnose_readonly_ref_mutation(program: "object", src: str = "", index=None)
                 if (not getattr(call, "used_arrow", False) or cls_name is None) and _root_name(
                     obj
                 ) not in ro_refs:
-                    # The positive branch (Phase 9 of 11, step 4): the receiver is no
+                    # The positive branch: the receiver is no
                     # read-only REFERENCE binding, nor reached through one (a field or
                     # cell of one is the follow-up tier this rule does not judge).
                     _vouch_not_read_only(program, call)
@@ -304,8 +371,15 @@ def diagnose_readonly_ref_mutation(program: "object", src: str = "", index=None)
 
 
 def _readonly_array_elements(m) -> dict:
-    """The read-only REFERENCE ARRAY bindings in `m` — `REFERENCE T[]` params and
-    `REFERENCE T[] x =@ …` locals — mapped to their element type's name."""
+    """Does:    maps the read-only REFERENCE array bindings in a body to their element types.
+    When:    diagnose_readonly_ref_mutation, per body.
+    Expects: m: a _Body.
+    Returns: name -> element type name, for each `REFERENCE T[]` parameter and each
+             `REFERENCE T[] x =@ …` local; never a MUTABLE REFERENCE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: dict = {}
     for p in getattr(m, "params", None) or []:
         param_type: Any = getattr(p, "type", None)
@@ -331,7 +405,7 @@ def _readonly_array_elements(m) -> dict:
     return out
 
 
-# ── writes THROUGH a read-only ARRAY (the "cell writes" tier, 2026-09-23) ─────
+# ── writes THROUGH a read-only ARRAY (the "cell writes" tier) ─────
 # A read-only array is a plain array PARAMETER (it lowers to `const EvArray&` —
 # the caller's array, borrowed for reading), a `REFERENCE T[]` parameter, or a
 # `REFERENCE T[]` local. Writing one of its elements, or calling a mutating
@@ -342,6 +416,14 @@ _ARRAY_MUTATORS = STRUCTURAL_MUTATION_METHODS | frozenset({"fill", "reshapeTo"})
 
 
 def _is_array_type(t) -> bool:
+    """Does:    tests whether a written type is an array: dynamic, fixed or N-D.
+    When:    _readonly_array_elements and diagnose_readonly_array_write.
+    Expects: t: a TypeRef, or None.
+    Returns: True for `is_array`, `fixed_dims` or `is_ndarray`; False for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(
         t is not None
         and (
@@ -353,14 +435,38 @@ def _is_array_type(t) -> bool:
 
 
 def _index_root(e):
+    """Does:    peels subscripts off an expression to reach the array it indexes.
+    When:    diagnose_readonly_ref_mutation and diagnose_readonly_array_write.
+    Expects: e: an expression.
+    Returns: the first object that is not an IndexExpr or MultiIndexExpr.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while isinstance(e, (IndexExpr, MultiIndexExpr)):
         e = e.obj
     return e
 
 
 def diagnose_readonly_array_write(program: "object", src: str = "", index=None) -> None:
-    """E6071 on every element write / mutating substrate call through a
-    read-only array binding. Every site is reported."""
+    """Does:    reports E6071 on every element write, and every mutating substrate call,
+             through a read-only array binding.
+    When:    the analyzer pipeline's `readonly_array_write` pass (pipeline_definition).
+    Expects: program: the analyzed Program. src: its source file, or "". index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a body with no read-only array.
+    Errors:  E6071 per site (situation `element_write` or `array_mutation`); the
+             RecoverableError is caught so every site is reported, and SystemExit at the
+             --max-errors cap propagates. With no CES engine, a ValueError for the first.
+
+    A read-only array is a plain array parameter that does not own (it lowers to `const
+    EvArray&`), a `REFERENCE T[]` parameter, or a `REFERENCE T[]` local; an owned or MUTABLE
+    REFERENCE array is writable. The mutators are STRUCTURAL_MUTATION_METHODS plus `fill` and
+    `reshapeTo`. These writes rode the const lowering into a clang const violation (E9028)
+    until the cell-writes tier.
+    """
     source = src or getattr(program, "source_file", "") or ""
     sites: list = []
     for c, members in _bodies_by_class(program, index):
@@ -444,7 +550,7 @@ def diagnose_readonly_array_write(program: "object", src: str = "", index=None) 
             pass
 
 
-# ── field writes THROUGH a read-only REFERENCE (param-modes G1, 2026-09-26) ───
+# ── field writes THROUGH a read-only REFERENCE ─────────────────────────────────
 # `REFERENCE Tally t` is a read: I.I.vi(a) makes calling a MODIFY method through
 # it an error (E6071, above) and says the same of writing one of its fields —
 # but nothing enforced the second half. `t.n = 5` compiled, and emitted a write
@@ -454,8 +560,15 @@ def diagnose_readonly_array_write(program: "object", src: str = "", index=None) 
 # the same violation. Arrays have no fields; their element writes are the tier
 # above (`diagnose_readonly_array_write`).
 def _readonly_refs(m) -> set:
-    """Names of the read-only REFERENCE bindings in `m`: `REFERENCE T` params
-    and `REFERENCE T x =@ …` locals (never MUTABLE REFERENCE)."""
+    """Does:    names the read-only REFERENCE bindings in a body.
+    When:    diagnose_readonly_field_write, per body.
+    Expects: m: a _Body.
+    Returns: the names of its `REFERENCE T` parameters and `REFERENCE T x =@ …` locals; never
+             a MUTABLE REFERENCE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     ro: set = set()
     for p in getattr(m, "params", None) or []:
         if getattr(p, "is_reference", False) and not getattr(p, "is_mutable_reference", False):
@@ -473,9 +586,28 @@ def _readonly_refs(m) -> set:
 
 
 def diagnose_readonly_field_write(program: "object", src: str = "", index=None) -> None:
-    """E6071 (`field_write`) on every field assignment rooted at a read-only
-    REFERENCE binding — `r.f = v`, `r.f := v`, `r.a.b = v`. Every site is
-    reported."""
+    """Does:    reports E6071 on every write through a read-only REFERENCE binding: a field
+             assignment (`r.f = v`, `r.f := v`, `r.a.b = v`) or a write of the whole value
+             (`v = 99`), and any write to a lambda's parameter.
+    When:    the analyzer pipeline's `readonly_field_write` pass (pipeline_definition);
+             tests/test_readonly_field_write.py.
+    Expects: program: the analyzed Program. src: its source file, or "". index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when nothing writes through a read-only binding; an `=@` rebind of
+             the whole value is legal.
+    Errors:  E6071 per site (situation `field_write` or `value_write`); the RecoverableError
+             is caught so every site is reported, and SystemExit at the --max-errors cap
+             propagates. With no CES engine, a ValueError for the first.
+
+    `REFERENCE Tally t` is a read: I.I.vi(a) makes writing one of its fields an error, but
+    nothing enforced it. `t.n = 5` compiled and emitted a write through a `const Tally*` that
+    clang rejected (E9028) or, where the lowering happened to be a mutable pointer, succeeded
+    silently. The rule is the mode, not the type: a blittable `REFERENCE Point p` is a `const
+    Point&`. A lambda's parameters are REFERENCE: a write would reach the caller's element
+    through the `auto&&` it is lowered to.
+    """
     source = src or getattr(program, "source_file", "") or ""
     sites: list = []
     for c, members in _bodies_by_class(program, index):
@@ -502,7 +634,7 @@ def diagnose_readonly_field_write(program: "object", src: str = "", index=None) 
                     and st.op != "=@"
                 ):
                     # The whole value (`v = 99`): a REFERENCE parameter or local is
-                    # re-bound with `=@`, never written (gh #568).
+                    # re-bound with `=@`, never written.
                     sites.append(
                         (
                             getattr(st, "source_file", "") or c_src,
@@ -512,7 +644,7 @@ def diagnose_readonly_field_write(program: "object", src: str = "", index=None) 
                             None,
                         )
                     )
-    # A lambda's parameters are REFERENCE (Brian, 2026-11-21, gh #568): the lambda
+    # A lambda's parameters are REFERENCE: the lambda
     # is handed the caller's value to read, and a write would reach the caller's
     # element through the `auto&&` it is lowered to.
     index = index_for(program, index, source)

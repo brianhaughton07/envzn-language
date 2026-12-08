@@ -1,9 +1,5 @@
 /*
- CompileError.ev — kernel error class. Raised by tooling that
- performs compilation at runtime (the self-hosted Envzn compiler,
- opaque-evaluation helpers). Not expected to be raised by ordinary
- application code, but reserved as a kernel type so compiler-using
- modules don't have to invent their own.
+ CompileError.ev — the CompileError class, raised by code that compiles Envzn at run time.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -13,14 +9,10 @@
 MODULE ENVZN
 
 
-/// Kernel error class. Raised by tooling that performs compilation at 
-/// runtime (the self-hosted Envzn compiler, opaque-evaluation helpers). 
-/// Not expected to be raised by ordinary application code, but reserved 
-/// as a kernel type so compiler-using modules don't have to invent their 
-/// own.
-///
-/// Subclass of Error; adds no new fields.
+/// Raised by code that compiles Envzn at run time, such as the self-hosted compiler.
+/// Ordinary programs do not raise it; it lives in the kernel so such modules share one type.
 CLASS CompileError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

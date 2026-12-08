@@ -59,7 +59,8 @@ FINAL CLASS JsonReader IMPLEMENTS Reconstructor {
     PRIVATE CONSTANT binary LOWER_L = 0x6C
     PRIVATE CONSTANT binary LOWER_S = 0x73
     PRIVATE CONSTANT binary LOWER_B = 0x62
-    PRIVATE CONSTANT binary ASCII_LIMIT = 0x80
+    // DEAD-CANDIDATE 2026-12-07 — no body reads it; remove after a clean full run.
+    // PRIVATE CONSTANT binary ASCII_LIMIT = 0x80
 
     // The live constructor: the text, encoded to UTF-8 once.
     INIT(REFERENCE String source) {

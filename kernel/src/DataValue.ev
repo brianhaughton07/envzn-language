@@ -1,6 +1,5 @@
 /*
- DataValue.ev — the kernel's neutral, format-independent value model: a whole
- document as ONE object.
+ DataValue.ev — the DataValue class, a whole structured document in one object.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,40 +9,14 @@
 MODULE ENVZN
 
 
-/// The kernel's neutral, format-independent value model — the abstract shape shared
-/// by JSON, BSON, CBOR, MessagePack and DB rows — as a whole DOCUMENT in one object
-/// (the two-layer cake, ENVZN_USER_GUIDE §2e): a storage layer of primitive arrays,
-/// and the public face composed over it. No object per node: no DataValue, String,
-/// Dictionary or frame per value. Ported from benchmarks/s09_json/envzn_newJson
-/// (serde-explicit-codecs design §6).
+/// A whole structured document, of the shape JSON, BSON, CBOR, MessagePack and database
+/// rows share, held in one object. DataValueBuilder builds it; anyone reads it by node index.
 ///
-/// Storage:
-///   nodes          every node, a tagged slot (`DataNode`, structs.ev); a node is its
-///                  int64 index
-///   items          an array's elements, one contiguous run per array
-///   keys / vals    an object's members, one contiguous run per object: the member's
-///                  interned key id and its value node
-///   bytes          every string value, UTF-8, as (offset, length) windows
-///   kOff / kLen /  the interned keys — each distinct key stored ONCE in kBytes and
-///   kHash /        found through an open-addressed hash (slots); a member lookup
-///   kBytes / slots compares integer ids, not bytes
-///
-/// Face: the reading surface, with the node as an explicit argument — a document
-/// cannot hand out handles to itself, so the caller holds the document and passes
-/// node indices. `root()` is where a walk starts (-1 for an empty document).
-///
-///   - `kind(v)`, `isNull(v)` … `isObject(v)`          — the node's kind
-///   - `asBool(v)`, `asNumber(v)`, `asString(v)`        — by value, `(T | STATUS)`
-///   - `asStringBytes(v)` + `bytesRef()`                — the string as a UTF-8 window
-///   - `count(v)`, `element(a, i)`, `lookupReference(o, key)` — containers
-///
-/// An object keeps every member in the order it was written, duplicate keys
-/// included; `lookupReference` finds the FIRST. An integer past int64 is its own
-/// node kind (JUINT) and reads back as an UNSIGNED `number`.
-///
-/// Built by DataValueBuilder through the INTERNAL MODIFY methods below (kernel only);
-/// read by anyone through the face; walked into any Serializer by `serialize()`, or
-/// pulled from by DataValueReader (a Reconstructor).
+/// There is no object per node: nodes, array elements, object members and string bytes
+/// live in flat pools, and a node is its int64 index. Every reading method takes a node
+/// of this document; any other index PANICs IndexOutOfBoundsError. Object keys are interned
+/// once, so a member lookup compares integer ids. An object keeps its members in written
+/// order, duplicates included; an integer past int64 is a JUINT node and reads as UNSIGNED.
 FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
     INTERNAL DataNode[] nodes
     INTERNAL int64[] items
@@ -54,10 +27,10 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
     INTERNAL int64[] kLen
     INTERNAL int64[] kHash
     INTERNAL binary[] kBytes
-    INTERNAL int64[] slots           // key id + 1 per occupied slot; 0 = empty
+    INTERNAL int64[] slots           // the key hash table: key id + 1, or 0 when empty
     INTERNAL int64 rootNode
 
-    // An empty document, sized small; it grows as it is built.
+    /// Creates an empty document, sized small; it grows as it is built.
     INIT() {
         .nodes := CREATE(16)
         .items := CREATE(16)
@@ -68,8 +41,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         .rootNode = -1
     }
 
-    // An empty document pre-sized for about `sizeHint` bytes of JSON text, so building
-    // it does not reallocate the pools: a node per ~8 bytes, a member or element per ~16.
+    /// Creates an empty document sized for about sizeHint bytes of source text, so building it does not reallocate.
     INIT(int64 sizeHint) {
         .nodes := CREATE((sizeHint / 8) + 16)
         .items := CREATE((sizeHint / 16) + 16)
@@ -80,6 +52,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         .rootNode = -1
     }
 
+    /// Creates the empty key pools and a 64-slot hash table.
     PRIVATE MODIFY METHOD initKeys() {
         .kOff := CREATE(64)
         .kLen := CREATE(64)
@@ -89,6 +62,10 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         FOR (int64 i = 0; i < 64; i++) { .slots[.slots.length] = 0 }
     }
 
+    /// Returns a deep copy of the document.
+    ///
+    /// Cost:    O(size of the document).
+    /// Fails:   never.
     METHOD clone() RETURNS DataValue {
         DataValue c := CREATE DataValue()
         c->adopt(DUPLICATE .nodes, DUPLICATE .items, DUPLICATE .keys, DUPLICATE .vals, DUPLICATE .bytes)
@@ -96,6 +73,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (c)
     }
 
+    /// Takes ownership of the node, element, member and byte pools.
     INTERNAL MODIFY METHOD adopt(DataNode[] n, int64[] it, int64[] k, int64[] v, binary[] b) {
         .nodes := n
         .items := it
@@ -104,6 +82,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         .bytes := b
     }
 
+    /// Takes ownership of the key pools and hash table, and sets the root.
     INTERNAL MODIFY METHOD adoptKeys(int64[] o, int64[] l, int64[] h, binary[] kb, int64[] sl, int64 r) {
         .kOff := o
         .kLen := l
@@ -113,11 +92,17 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         .rootNode = r
     }
 
-    // ── the face: reading ───────────────────────────────────────────────────
+    // Reading.
 
-    // The node a walk starts at; -1 for an empty document.
+    /// The node a walk starts at.
+    ///
+    /// Returns: -1 for an empty document.
+    /// Fails:   never.
     METHOD root() RETURNS int64 { RETURN (.rootNode) }
 
+    /// The kind of node v.
+    ///
+    /// Fails:   never.
     METHOD kind(int64 v) RETURNS DataKind {
         DataNodeKind k = .nodes[v].k
         IF k == DataNodeKind.JNULL THEN { RETURN (DataKind.NULL_KIND) }
@@ -128,16 +113,27 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (DataKind.OBJECT_KIND)
     }
 
+    /// Whether node v is null.
+    ///
+    /// Fails:   never.
     METHOD isNull(int64 v) RETURNS boolean   { RETURN (.nodes[v].k == DataNodeKind.JNULL) }
+    /// As isNull, for a boolean.
     METHOD isBool(int64 v) RETURNS boolean   { RETURN (.nodes[v].k == DataNodeKind.JBOOL) }
+    /// As isNull, for a number of any kind.
     METHOD isNumber(int64 v) RETURNS boolean {
         DataNodeKind k = .nodes[v].k
         RETURN ((k == DataNodeKind.JINT) OR (k == DataNodeKind.JUINT) OR (k == DataNodeKind.JFLT))
     }
+    /// As isNull, for a string.
     METHOD isString(int64 v) RETURNS boolean { RETURN (.nodes[v].k == DataNodeKind.JSTR) }
+    /// As isNull, for an array.
     METHOD isArray(int64 v) RETURNS boolean  { RETURN (.nodes[v].k == DataNodeKind.JARR) }
+    /// As isNull, for an object.
     METHOD isObject(int64 v) RETURNS boolean { RETURN (.nodes[v].k == DataNodeKind.JOBJ) }
 
+    /// The boolean node v holds.
+    ///
+    /// Fails:   STATUS FAILURE when v is not a boolean.
     METHOD asBool(int64 v) RETURNS (boolean value | STATUS status) {
         IF .nodes[v].k != DataNodeKind.JBOOL THEN {
             status = FAILURE("DataValue: not a bool")
@@ -147,6 +143,9 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (value)
     }
 
+    /// The number node v holds: INTEGER, FLOAT, or UNSIGNED for an integer past int64.
+    ///
+    /// Fails:   STATUS FAILURE when v is not a number.
     METHOD asNumber(int64 v) RETURNS (number value | STATUS status) {
         REFERENCE DataNode j =@ .nodes[v]
         IF j.k == DataNodeKind.JINT THEN {
@@ -166,8 +165,10 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (status)
     }
 
-    // The string as a UTF-8 window into the document: bytes()[off, off + len).
-    // No allocation (asString makes the String when one is wanted).
+    /// The string node v holds, as a window into bytesRef() without allocating.
+    ///
+    /// Returns: off and len, so the UTF-8 bytes are bytesRef()[off ..< off + len].
+    /// Fails:   STATUS FAILURE when v is not a string.
     METHOD asStringBytes(int64 v) RETURNS (int64 off, int64 len | STATUS status) {
         IF .nodes[v].k != DataNodeKind.JSTR THEN {
             status = FAILURE("DataValue: not a string")
@@ -178,20 +179,33 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (off, len)
     }
 
-    // The bytes asStringBytes windows into.
+    /// The string pool that asStringBytes windows into.
+    ///
+    /// Returns: a reference into the document, valid while it is.
+    /// Fails:   never.
     METHOD bytesRef() RETURNS REFERENCE binary[] { RETURN (.bytes) }
 
-    // ≈ asStringReference: the string as a String — one allocation.
+    /// The string node v holds, as a new String.
+    ///
+    /// Cost:    O(length), one allocation.
+    /// Fails:   STATUS FAILURE when v is not a string, or its bytes are not
+    ///          valid UTF-8 text.
     METHOD asString(int64 v) RETURNS (String value | STATUS status) {
         IF .nodes[v].k != DataNodeKind.JSTR THEN {
             status = FAILURE("DataValue: not a string")
             RETURN (status)
         }
-        value := utf8Text(.bytes, .nodes[v].p, .nodes[v].n)
-        RETURN (value)
+        IF utf8Text(.bytes, .nodes[v].p, .nodes[v].n) THEN {
+            value := $RETURNED
+            RETURN (value)
+        }
+        status = FAILURE("DataValue: not valid UTF-8")
+        RETURN (status)
     }
 
-    // The element / member count of an array / object node.
+    /// The number of elements of array v, or members of object v.
+    ///
+    /// Fails:   STATUS FAILURE when v is neither an array nor an object.
     METHOD count(int64 v) RETURNS (int64 n | STATUS status) {
         DataNodeKind k = .nodes[v].k
         IF (k != DataNodeKind.JARR) AND (k != DataNodeKind.JOBJ) THEN {
@@ -202,7 +216,9 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (n)
     }
 
-    // ≈ asArrayReference[i]: element `i` of array node `a`.
+    /// The node of element i of array a.
+    ///
+    /// Fails:   STATUS FAILURE when a is not an array, or i is outside 0 ..< count(a).
     METHOD element(int64 a, int64 i) RETURNS (int64 node | STATUS status) {
         IF .nodes[a].k != DataNodeKind.JARR THEN {
             status = FAILURE("DataValue: not an array")
@@ -216,9 +232,10 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (node)
     }
 
-    // lookupReference: the member of object `o` named `key`. The name is hashed ONCE
-    // to its key id (no allocation — ASCII code points hash as their bytes); the
-    // members are then compared by id.
+    /// The value node of the first member of object o named key.
+    ///
+    /// Cost:    O(length of key) to find its id, plus O(members of o), comparing ids.
+    /// Fails:   STATUS FAILURE when o is not an object, or has no member named key.
     METHOD lookupReference(int64 o, REFERENCE String key) RETURNS (int64 value | STATUS status) {
         IF .nodes[o].k != DataNodeKind.JOBJ THEN {
             status = FAILURE("DataValue: not an object")
@@ -239,14 +256,21 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (status)
     }
 
-    // ── serialize (the Serializable side) ───────────────────────────────────
+    // Serializing.
 
+    /// Writes the whole document into s.
+    ///
+    /// Cost:    O(size of the document).
+    /// Fails:   STATUS FAILURE when the document is empty, or s fails.
     METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS {
         IF .rootNode < 0 THEN { RETURN (FAILURE("DataValue: empty document")) }
         RETURN (serializeNode(.rootNode, s))
     }
 
-    // One node and everything under it — what DataValueReader drives.
+    /// Writes node v and everything under it into s.
+    ///
+    /// Cost:    O(size of the subtree).
+    /// Fails:   STATUS FAILURE when s fails.
     METHOD serializeNode(int64 v, MUTABLE REFERENCE Serializer s) RETURNS STATUS {
         REFERENCE DataNode j =@ .nodes[v]
         MATCH j.k {
@@ -278,8 +302,9 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (FAILURE("DataValue: unknown node kind"))
     }
 
-    // ── the storage layer's write side (INTERNAL: DataValueBuilder only) ──
+    // Building, for DataValueBuilder.
 
+    /// Appends a node and returns its index.
     INTERNAL MODIFY METHOD addNode(DataNodeKind k, int64 p, int64 n, float64 d) RETURNS int64 {
         int64 at = .nodes.length
         DataNode v := CREATE DataNode(k, p, n, d)
@@ -287,35 +312,39 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (at)
     }
 
-    // Copies `src[off, off + len)` into the string pool; returns where it landed.
+    /// Copies src[off ..< off + len] into the string pool and returns where it landed.
     INTERNAL MODIFY METHOD addBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
         int64 at = .bytes.length
         FOR i = 0 UNTIL len { .bytes[.bytes.length] = src[off + i] }
         RETURN (at)
     }
 
-    // An array's elements land at items[at]; the run is written last element first,
-    // so the first write (the highest index) extends the pool and the rest fill in.
+    /// The end of the element pool, where the builder writes an array's run, last element first.
     INTERNAL METHOD itemsEnd() RETURNS int64 { RETURN (.items.length) }
+    /// Sets slot at of the element pool to node v.
     INTERNAL MODIFY METHOD setItem(int64 at, int64 v) { .items[at] = v }
 
+    /// The end of the member pool.
     INTERNAL METHOD membersEnd() RETURNS int64 { RETURN (.keys.length) }
+    /// Sets slot at of the member pool to key keyId and value node v.
     INTERNAL MODIFY METHOD setMember(int64 at, int64 keyId, int64 v) {
         .keys[at] = keyId
         .vals[at] = v
     }
 
+    /// Makes node v the root.
     INTERNAL MODIFY METHOD setRoot(int64 v) { .rootNode = v }
 
-    // ── key interning ───────────────────────────────────────────────────────
+    // Key interning.
 
-    // A polynomial hash of the key bytes (wrapping on purpose: a hash is modular).
+    /// A polynomial hash of the key bytes; it wraps on purpose.
     PRIVATE METHOD hashBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
         int64 h = len
         HOTLOOP FOR i = 0 UNTIL len { h = (h &* 31) &+ (src[off + i] INTO int64) }
         RETURN (h)
     }
 
+    /// Whether interned key id has exactly the bytes src[off ..< off + len].
     PRIVATE METHOD keyBytesAre(int64 id, REFERENCE binary[] src, int64 off, int64 len) RETURNS boolean {
         IF .kLen[id] != len THEN { RETURN (FALSE) }
         int64 at = .kOff[id]
@@ -325,7 +354,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (TRUE)
     }
 
-    // The id of key `src[off, off + len)`, adding it on first sight.
+    /// The id of key src[off ..< off + len], interning it on first sight.
     INTERNAL MODIFY METHOD internKey(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
         int64 h = hashBytes(src, off, len)
         int64 mask = .slots.length - 1
@@ -345,7 +374,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (id)
     }
 
-    // Double the table and re-seat every key (load factor kept <= 1/2).
+    /// Doubles the hash table and re-seats every key, keeping it at most half full.
     PRIVATE MODIFY METHOD growSlots() {
         int64 size = .slots.length * 2
         .slots := CREATE(size)
@@ -358,9 +387,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         }
     }
 
-    // The id of a String key, or -1. An ASCII key hashes and compares code point by
-    // code point against the key bytes — no encode, no allocation. A non-ASCII key
-    // is encoded once.
+    /// The id of a String key, or -1; an ASCII key is compared in place, a non-ASCII one encoded once.
     PRIVATE METHOD findKeyText(REFERENCE String key) RETURNS int64 {
         int64 len = key->length()
         int64 h = len
@@ -400,6 +427,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (-1)
     }
 
+    /// The id of key src[off ..< off + len], or -1.
     PRIVATE METHOD findKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
         int64 h = hashBytes(src, off, len)
         int64 mask = .slots.length - 1
@@ -412,9 +440,7 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (-1)
     }
 
-    // Whether interned key `id` spells `name`: its UTF-8 bytes compared against the
-    // name in place. An ASCII name compares code point to byte, with no allocation; a
-    // name with a non-ASCII code point is encoded once. (DataValueReader.nextField.)
+    /// Whether interned key id spells name; an ASCII name is compared in place, a non-ASCII one encoded once.
     INTERNAL METHOD keyIs(int64 id, REFERENCE String name) RETURNS boolean {
         int64 len = name->length()
         int64 at = .kOff[id]
@@ -433,12 +459,12 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
         RETURN (klen == len)
     }
 
-    // A UTF-8 window as a String. ASCII: one char32[] filled byte-for-byte and adopted.
-    // Otherwise the kernel's UTF-8 decode.
-    PRIVATE METHOD utf8Text(REFERENCE binary[] src, int64 off, int64 n) RETURNS String {
+    /// The UTF-8 bytes src[off ..< off + n] as a String, or FAILURE when they are not valid text.
+    PRIVATE METHOD utf8Text(REFERENCE binary[] src, int64 off, int64 n) RETURNS (String text | STATUS status) {
         boolean ascii = TRUE
         HOTLOOP FOR i = 0 UNTIL n {
-            IF src[off + i] >= 0x80 THEN {
+            binary b = src[off + i]
+            IF (b < 0x20) OR (b > 0x7E) THEN {
                 ascii = FALSE
                 BREAK
             }
@@ -449,16 +475,17 @@ FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
                 binary b = src[off + i]
                 cps[cps.length] = b INTO char32
             }
-            String t := CREATE String(cps, n)
-            RETURN (t)
+            text := CREATE String(cps, n)
+            RETURN (text)
         }
         binary[] part := CREATE(n)
         FOR (int64 i = 0; i < n; i++) { part[part.length] = src[off + i] }
         ByteBuffer bb := CREATE ByteBuffer(part)
         IF (bb INTO String) THEN {
-            String u := $RETURNED
-            RETURN (u)
+            text := $RETURNED
+            RETURN (text)
         }
-        RETURN ("")
+        status = FAILURE("DataValue: not valid UTF-8")
+        RETURN (status)
     }
 }

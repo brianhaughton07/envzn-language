@@ -10,7 +10,7 @@
 #   reference that ESCAPES its creation scope, does its referent OUTLIVE the
 #   holder? Escape is the one region structural AST-shape rules provably cannot
 #   decide (it is a flow/instance fact) — so the guarantee has a hole exactly at
-#   escapes unless they are walked (design §F).
+#   escapes unless they are walked.
 #
 #   THIS increment: shape (1) FIELD-STORE only — `.field =@ src`, a single
 #   `IrAssign(kind=REFBIND, self_root=True)`. The holder is `self` (the field
@@ -20,18 +20,16 @@
 #   question (a param-rooted referent) is whole-program / sidecar-gated — first-
 #   party classifies it PARAM and leaves the structural verdict untouched.
 #
-#   INERT (Part A): computes + records a lifetime classification per escape site;
-#   fires NO diagnostic. Mirrors ownership_flow's inert move lattice — running it
-#   on every real build proves the classifier survives the whole corpus (kernel +
-#   every module), which the pass-unit tests cannot. The CLEAR (Part B) and REJECT
-#   (Part C) dispositions consume this classification; neither is wired yet.
+#   RECORDS, NEVER FIRES: computes + records a lifetime classification
+#   per escape site; this module fires NO diagnostic. Running it on every real
+#   build proves the classifier survives the whole corpus (kernel + every
+#   module), which the pass-unit tests cannot. verify/driver.run_verify consumes
+#   the classification: it fires E3040 on a METHOD_LOCAL field-store.
 #
 #   The classifier CONSUMES ownership_flow's move lattice: a method-local that is
 #   `:=`-MOVED into a self-field in the same method co-lives with self
 #   (MOVED_LOCAL, safe) — distinct from a local that merely dies at method exit
 #   (METHOD_LOCAL, a would-dangle). This is the borrow/move ↔ escape synergy.
-#
-#   Design: docs/specifications-drafted/whole-program-memory-safety-design.md.
 # ─────────────────────────────────────────────────────────────────────────────
 """OFA Layer 2 — escape / outlives classification for field-store escapes."""
 
@@ -71,7 +69,7 @@ BORROWED_RETURN = "borrowed_return"
 class EscapeSite:
     """One field-store escape (`.field =@ src`) and the outlives verdict for its
     source. `lifetime` is one of the classes above; `source_key` is the provenance
-    key of `src` (for the eventual Part-B/C disposition + diagnostic)."""
+    key of `src` (for the disposition + diagnostic)."""
 
     node: ir.IrAssign
     field_path: str
@@ -80,7 +78,7 @@ class EscapeSite:
 
 
 # ── provenance helpers ───────────────────────────────────────────────────────
-from compiler.evir.shape_peel import peel as _peel  # see through #48 shape transitions
+from compiler.evir.shape_peel import peel as _peel  # see through shape transitions
 
 
 def _root_name(expr) -> str | None:
@@ -167,10 +165,10 @@ def _classify(
              rather than a finding invented from a failed lookup.
     Errors:  never.
 
-    An OWNED parameter (plain non-blittable; param-modes Phase 2) is a local of this body:
+    An OWNED parameter (plain non-blittable) is a local of this body:
     dropped when it returns, unless it was moved into self.
     """
-    src = _peel(src)  # see through the #48 reference-source / shape transitions
+    src = _peel(src)  # see through the reference-source / shape transitions
     if isinstance(src, ir.IrSelf):
         return SELF_ROOTED
     if isinstance(src, ir.IrCall):
@@ -212,8 +210,8 @@ def _classify(
         if src.binding == ir.Binding.PARAM:
             if src.name not in owned_params:
                 return PARAM
-            # An OWNED parameter (plain non-blittable; param-modes
-            # Phase 2) is a local of this body: dropped when it returns, unless
+            # An OWNED parameter (plain non-blittable) is a local of this
+            # body: dropped when it returns, unless
             # it was moved into self.
             if src.name in moved_into_self and src.name in moved_set:
                 return MOVED_LOCAL
@@ -430,8 +428,7 @@ def classify_cfg_ref_returns(cfg: IrCfg, returns_ref=None) -> list[EscapeSite]:
 
     THE 107-SITE BLIND SPOT, CLOSED. `classify_cfg_escapes` walks `_is_field_store` only, so
     of the kernel's 130 indexed escape sites it sees the 23 field stores and **none** of the
-    107 `ESCAPE_REF_RETURN`. P0.9 measured this and said so: the stamp "closes a 59-site blind
-    spot that exists now". The sites were stamped in 2e and nothing has ever read them.
+    107 `ESCAPE_REF_RETURN`, though those sites are stamped. This reads them.
 
     The question a ref-return asks is the SAME one a field store asks, about a different
     holder: a field store asks whether the source outlives `self`; a ref return asks whether
@@ -533,7 +530,7 @@ def analyze_module_escapes(module: "IrModule", cfgs: dict | None = None, evir=No
 
     INERT here: it fires no diagnostic; run_verify decides what to report from it.
 
-    Item #5: `cfgs` is the shared cache the verify driver builds ONCE and threads into every flow
+    `cfgs` is the shared cache the verify driver builds ONCE and threads into every flow
     pass — `build_module_ir_cfgs` enumerates INIT/extra-inits/methods/cleanup in exactly this
     order, so iterating it is identical to the old per-method build. Passed None (the
     standalone test path) it builds its own. The key is now a `MethodId`, not the

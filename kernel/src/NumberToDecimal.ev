@@ -1,26 +1,35 @@
-// NumberToDecimal.ev — number/complex → decimal (coefficient, exponent) parts for
-// `number AS decimal128` and `complex AS decimal128`. Orders after Number,
-// Complex, and FloatToDecimal (the float arm reuses its Ryu parts).
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// Like the String / float producers, these return only the PARTS — the kernel
-// can't construct a value-class primitive, so the compiler's `… AS decimal128`
-// lowering assembles Decimal128(coeff, exp) from them.
+/*
+ NumberToDecimal.ev — the NumberToDecimal namespace, decimal parts for converting numbers to decimal128.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+/// Turns a number, complex, int128 or uint128 into the coefficient and exponent a decimal128
+/// is built from; the conversions to decimal128 use it.
+///
+/// It returns parts rather than a decimal128 because the kernel cannot construct one.
 NAMESPACE NumberToDecimal {
 
-    /// number → decimal parts. An INTEGER subtype is exact (coefficient = store.i,
-    /// exponent 0); a FLOAT subtype takes the Ryu shortest-decimal route (and so
-    /// inherits its only failure mode — a non-finite float).
+    /// The decimal parts of v: an integer, signed or UNSIGNED, exactly; a float by its shortest
+    /// decimal form.
+    ///
+    /// Fails:   STATUS FAILURE when v is a float that is infinite or NaN.
     METHOD numberParts(number v) RETURNS (DecimalParts parts | STATUS status) {
         IF v.tag == NumberKind.INTEGER THEN {
             DecimalParts result
             result.coefficient = v.store.i INTO int128
+            result.exponent = 0
+            parts = result
+            RETURN (parts)
+        }
+        IF v.tag == NumberKind.UNSIGNED THEN {
+            // A uint64 has at most 20 digits, well inside a decimal128 coefficient.
+            DecimalParts result
+            result.coefficient = v.store.u INTO int128
             result.exponent = 0
             parts = result
             RETURN (parts)
@@ -35,10 +44,9 @@ NAMESPACE NumberToDecimal {
         }
     }
 
-    /// int128 → decimal parts (Bug #269). Exact when the value fits decimal128's
-    /// 34 significant digits (|v| < 10^34); a wider value FAILS rather than
-    /// silently rounding — the exact-or-fail `INTO` contract that keeps decimal128
-    /// from ever losing precision. coefficient = v directly (int128 → int128).
+    /// The decimal parts of v, exactly.
+    ///
+    /// Fails:   STATUS FAILURE when v has more than 34 digits; it never rounds.
     METHOD int128Parts(int128 v) RETURNS (DecimalParts parts | STATUS status) {
         int128 limit = 1
         int32 i = 0
@@ -57,11 +65,7 @@ NAMESPACE NumberToDecimal {
         RETURN (parts)
     }
 
-    /// uint128 → decimal parts (Bug #269). Exact when < 10^34; wider FAILS. The
-    /// magnitude (< 2^113, so it fits a positive int128) is reassembled into the
-    /// signed coefficient from its 64-bit halves — there is no uint128→int128
-    /// operator, and the low half is halved-then-doubled so the int64 reinterpret
-    /// never goes negative (the DecimalCodec.bidToParts shape).
+    /// As int128Parts, for uint128.
     METHOD uint128Parts(uint128 v) RETURNS (DecimalParts parts | STATUS status) {
         uint128 limit = 1
         int32 i = 0
@@ -73,6 +77,8 @@ NAMESPACE NumberToDecimal {
             status = FAILURE("uint128 INTO decimal128: value exceeds 34 significant digits")
             RETURN (status)
         }
+        // Rebuild the magnitude as int128 from its halves; the low half is halved and
+        // doubled so it passes through int64 without going negative.
         uint64 lo = NumericUtilities.truncateToUint64(v)
         uint64 hi = NumericUtilities.truncateToUint64(v RSHIFT 64)
         int128 twoTo64 = 1
@@ -87,10 +93,9 @@ NAMESPACE NumberToDecimal {
         RETURN (parts)
     }
 
-    /// complex → decimal parts. A complex projects onto a real decimal128 only
-    /// when its imaginary part is zero (there is no ordering or real embedding of
-    /// a genuinely-complex value); otherwise FAILURE. The real part is a `number`,
-    /// so it routes through numberParts.
+    /// The decimal parts of v's real part, when its imaginary part is zero.
+    ///
+    /// Fails:   STATUS FAILURE when the imaginary part is not zero, or the real part is not finite.
     METHOD complexParts(complex v) RETURNS (DecimalParts parts | STATUS status) {
         number zero = 0
         IF NOT (v.imag == zero) THEN {

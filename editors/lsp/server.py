@@ -158,7 +158,7 @@ class Server:
                 symbols_path = Path(tmp) / "symbols.json"
                 records = analysis.run_lint(
                     folder, Path(tmp) / "diagnostics.json", self.root,
-                    symbols_out=symbols_path)
+                    symbols_out=symbols_path, log=self.log)
                 symbols = analysis.load_symbols(symbols_path)
             if symbols is not None:
                 # Keep the previous document if this run produced none: a file
@@ -171,11 +171,11 @@ class Server:
 
         by_path = analysis.group_by_uri(records)
 
-        # Not every record names a FILE. A module-scope diagnostic (E9015
-        # "executable module has no entry class") is reported against the
-        # module — `data['evzn.uri']` is the module NAME — and publishing that
-        # to a made-up uri means the developer never sees it. Anything that is
-        # not a real file rides along with the buffer that triggered the run.
+        # Not every record names a FILE. A module-scope diagnostic (E9032
+        # "executable module requires an entry point") is reported against the
+        # module — `data['evzn.uri']` is the module FOLDER — and publishing that
+        # to a uri no document has means the developer never sees it. Anything
+        # that is not a real file rides along with the buffer that triggered the run.
         orphans: list[dict] = []
         for key in [k for k in by_path if not Path(k).is_file()]:
             orphans.extend(by_path.pop(key))
@@ -184,8 +184,8 @@ class Server:
         # keys can land on one uri — the compiler reports resolved paths while
         # the orphan bucket is keyed by the buffer's own spelling — and
         # `publish` overwrites, so a second call for the same uri would drop the
-        # first one's diagnostics entirely. That cost E1031 its squiggle: the
-        # module-scope E9015 published second and erased it.
+        # first one's diagnostics entirely. That cost E1031 its squiggle: a
+        # module-scope record published second and erased it.
         by_uri: dict[str, list[dict]] = {}
         source: dict[str, Path] = {}
         for file_path, diags in by_path.items():
@@ -325,11 +325,14 @@ class Server:
         See `open_docs`: the compiler resolves symlinks and the editor may not,
         and a mismatch means the editor quietly ignores the publish.
         """
+        # Only real files reach here (a non-file key is an orphan, published under the
+        # buffer), so a missing module location falls back to the path's own uri.
         try:
             resolved = str(Path(path).resolve())
         except OSError:
-            return analysis.to_uri(path)
-        return self.open_docs.get(resolved) or analysis.to_uri(path)
+            return analysis.to_uri(path) or Path(path).as_uri()
+        return (self.open_docs.get(resolved) or analysis.to_uri(path)
+                or Path(resolved).as_uri())
 
     def publish(self, uri: str, diagnostics: list[dict]) -> None:
         self.conn.notify("textDocument/publishDiagnostics",

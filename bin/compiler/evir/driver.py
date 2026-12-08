@@ -1,8 +1,10 @@
-# compiler/evir/driver.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/evir/driver.py — the lowering stage's driver: one analyzed program in, one EvIR out.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The lowering stage's driver: one analyzed program in, one EvIR out.
 

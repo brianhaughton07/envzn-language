@@ -1,5 +1,5 @@
 /*
- Array.ev — opaque-size, ordered, indexable collection.
+ Array.ev — the Array[T] class, a growable indexed array.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,124 +9,66 @@
 MODULE ENVZN
 
 
-/// Opaque-size, ordered, indexable collection.
+/// A growable array indexed by position in 0 ..< size(). Choose it as the
+/// general-purpose ordered collection; choose a bare `T[]` when only
+/// subscripting, `.length` and iteration are needed.
 ///
-/// The foundation collection class. Stack, Queue, Deque, LinkedList,
-/// Set, and SortedList all compose on top of Array's storage; the
-/// hash-based collections (Dictionary) keep their own backing.
-///
-/// Element access is by integer index in 0..length-1. Out-of-bounds
-/// reads raise a PANIC IndexOutOfBoundsError; out-of-bounds writes raise
-/// the same. Mutation methods come in move and copy pairs:
-///
-///   - append(value)     — move; consumes value
-///   - appendCopy(value) — DEEP COPY; value stays valid
-///   - setAt(i, value)   — move
-///   - setAtCopy(i, v)   — DEEP COPY
-///   - insertAt(i, v)    — move
-///   - insertAtCopy(i,v) — DEEP COPY
-///
-/// For class-typed T, COPY routes through Cloneable.clone(); T must
-/// implement Cloneable for any *Copy method to be reachable.
-///
-/// Removal:
-///
-///   - popFirst() / popLast() — return the removed element as T;
-///                               EMPTY if empty; ownership transfers
-///                               to the caller.
-///   - remove(i)               — destroys the element in place.
-///   - clear()                 — destroys all elements.
-///
-/// Inspection without removal:
-///
-///   - peekFirst() / peekLast() — return REFERENCE T handles into
-///                                 the underlying storage along with
-///                                 a STATUS. The handle is valid only
-///                                 while no mutation occurs.
-///
-/// Iteration:
-///
-///   - iterator() returns a BidirectionalIterator OF T at position 0.
-///     Multiple iterators on the same Array are independent.
-///
-/// Sorting and search:
-///
-///   - sort()      — in-place; requires T IMPLEMENTS Comparable[T].
-///   - contains(v) — linear scan; requires T IMPLEMENTS Equatable[T].
-///
-/// Functional transforms (map / filter / reduce) are pure-Envzn loops
-/// over the element domain and return new Arrays.
-///
-/// The storage shorthand `T[]` is the same physical layout as
-/// Array[T]; the difference is API surface. `T[]` exposes only the
-/// minimal value-array surface (subscript read + HWM write proxy,
-/// `.length`, `.capacity`, `clear()`, `remove(i)`, `iterator()`);
-/// Array[T] does the richer work (append / insertAt / count / sort …)
-/// on top of that surface and maintains a public `length` field. The
-/// sole developer-visible difference between `int32[]` and an object
-/// `T[]` is that object elements must relocate with `:=` (a move),
-/// never a plain `=`.
-TEMPLATE: GIVEN TYPE T IS Cloneable, 
+/// Array[T] wraps a `T[]` and adds the richer surface. Every store comes as
+/// a pair: the plain form takes ownership of its argument, the *Copy form
+/// stores a deep copy and leaves the caller's value valid.
+TEMPLATE: GIVEN TYPE T IS Cloneable,
                           PRIMITIVE (EXCEPT opaque,boolean):
 CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
 
-    // The single storage field. Declared INTERNAL (not PRIVATE) so
-    // ArrayIterator (a sibling class in the ENVZN module) can hold
-    // a REFERENCE handle directly into it.
+    // The elements. INTERNAL so ArrayIterator can hold a reference into it.
     INTERNAL T[] data
 
-    /// Default constructor
+    /// Creates an empty array.
     INIT() {
     }
 
-    /// Presized constructor to reduce the malloc activity 
+    /// Creates an empty array with room for presized elements before it grows.
     INIT(int64 presized) {
         .data := CREATE(presized)
      }
 
     CLEANUP {
-        // Drop every element explicitly before the storage is freed; 
-        // for a class-typed T each element's own CLEANUP runs here.
+        // Drops every element, running each one's CLEANUP, before the storage goes.
         .data->clear()
     }
 
-    /// Returns a fresh ArrayIterator[T] at position 0 — the FINAL
-    /// concrete iterator class (covariant against the inherited
-    /// `Iterable.iterator()` shape). Each call returns an independent
-    /// iterator; multiple may exist concurrently on the same Array.
-    /// The concrete return type lets the emitter inline `hasNext()` /
-    /// `next()` on FOR/IN loops over Array; callers binding to
-    /// `BidirectionalIterator OF T` still typecheck via class-to-
-    /// interface upcast.
+    /// Returns an iterator over the elements, first to last.
+    ///
+    /// Expects: the array is not changed while the iterator is in use.
+    /// Fails:   never.
     METHOD iterator() RETURNS ArrayIterator[T] {
         ArrayIterator[T] result := CREATE ArrayIterator[T](.data)
         RETURN (result)
     }
 
-    /// Number of elements currently stored. Read-only, O(1).
+    /// The number of elements.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         RETURN (.data->length())
     }
 
-    /// Countable — the other half of `size()`. Array carries the whole
-    /// Collection contract now (`size`, `isEmpty`, `iterator`), and none of
-    /// the three asks anything of T: that is what lets Array join Collection
-    /// while keeping its qualifier at Cloneable-or-primitive.
+    /// Whether the array holds no elements.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (.data->length() == 0)
     }
 
-    /// Deep copy. Each element is cloned via T->clone(); T must
-    /// implement Cloneable when T is a class type.
-    /// For T IS Inoperative (`opaque` only today): returns
-    /// an empty Array — Inoperative values are opaque so we can't
-    /// preserve them on clone.
+    /// Returns a deep copy, cloning every element in order.
+    ///
+    /// Returns: a new array that shares nothing with this one.
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS Array[T] {
         int64 len = size()
         Array[T] result := CREATE Array[T](len)
-        // Direct index walk (no heap iterator): bind each element by reference
-        // and deep-copy it in. `.data[i]` by-reference + DUPLICATE is exactly
-        // the per-element op the iterator performed, minus the allocation.
+        // An index walk: no iterator to allocate.
         FOR i = 0 UNTIL len {
             REFERENCE T value =@ .data[i]
             result->append(DUPLICATE value)
@@ -134,19 +76,10 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (result)
     }
 
-    /// Append `value` to the end. Per §10.2 the bare-named form
-    /// **consumes** the source — `value` is moved into the array and
-    /// the caller's source is poisoned (post-call use is a compile
-    /// error). For a deep-copy variant that leaves the caller's source
-    /// valid, use `appendCopy`. O(1) amortised.
+    /// Adds value at the end, taking ownership of it.
     ///
-    /// EMPTY-reject (class-typed T only): an EMPTY class-handle
-    /// `value` is refused with FAILURE before any state change — the
-    /// collection only ever holds real owned objects, so every
-    /// subsequent peek/pop/at sees a populated slot. Per §9.3 IS VALID
-    /// is meaningful only on class handles; the check is gated via
-    /// `WHEN T IMPLEMENTS Cloneable` (the kernel's proxy for
-    /// "class-shaped T") and elided for primitive / struct T.
+    /// Cost:    O(1) amortized.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
     MODIFY METHOD append(T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
@@ -154,57 +87,36 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
             }
         }
         ELSE {
-            // primitive / struct T — no EMPTY state, no check needed
+            // A primitive or struct T has no EMPTY state.
         }
-        // Append via the storage HWM write proxy: writing at index
-        // `.length` (== the backing's current length) grows it by one.
-        // `:=` MOVES `value` into the new slot (consume; §10.2).
+        // Writing at index size() grows the storage by one.
         .data[size()] := value
         RETURN (SUCCESS)
     }
 
-    /// Append a deep copy of `value` to the end. `value` stays fully
-    /// valid for the caller after the call. For class-typed T, the
-    /// copy goes through T->clone(); T must implement Cloneable. For
-    /// primitive/struct T, value-copy. O(1) amortised. Returns SUCCESS,
-    /// or FAILURE if backing storage rejected the insert.
+    /// Adds a deep copy of value at the end; value stays valid.
+    ///
+    /// Cost:    O(1) amortized, plus the copy.
+    /// Fails:   never.
     MODIFY METHOD appendCopy(REFERENCE T value) RETURNS STATUS {
-        // THE clone lives here, and here only (gh #151).
-        //
-        // History worth keeping, because it inverted twice. Originally the call
-        // site cloned AND this body cloned — two deep copies per append, one
-        // immediately discarded; the counter read 10 for 5 appendCopy calls
-        // (27072c54 removed the one here). At that time a plain type-parameter
-        // param arrived BY VALUE, so the caller's clone was what delivered the
-        // contract and the parameter was ours to consume.
-        //
-        // `value` is now a `REFERENCE T`, a BORROW (`_ev_borrow_t<T>`), so
-        // there is no call-site copy to inherit and nothing to consume. The
-        // *Copy contract — the caller's value stays valid, the container gets an
-        // independent one — is delivered by cloning HERE. Still exactly one deep
-        // copy per call, just owned by the side that promises it.
+        // The one deep copy: value is borrowed, so the array clones it here.
         .data[size()] := DUPLICATE value
         RETURN (SUCCESS)
     }
 
-    /// Reference to element at index `i`. Throws IndexOutOfBoundsError if `i` is out
-    /// of range — bounds check lives in `_EvArray<char32_t>::operator[]`. A
-    /// borrow-propagating ("mirror") accessor: the result mirrors the receiver's
-    /// mutability (mutable array -> MUTABLE REFERENCE, const -> read-only REFERENCE).
+    /// The element at index, for reading or, on a mutable array, writing.
+    ///
+    /// Returns: a reference that is read-only when the array is.
+    /// Fails:   PANIC IndexOutOfBoundsError when index is outside 0 ..< size().
     OPERATOR [](int64 index) RETURNS MUTABLE REFERENCE T {
         RETURN (.data[index])
     }
 
-    /// Bounds-checked reference into the element at `index` — the lowering
-    /// target for `arr[idx]` syntax on Array[T] receivers, and a borrow-
-    /// propagating ("mirror") accessor: SUCCESS populates `result` with a
-    /// reference that mirrors the receiver's mutability (a mutable array
-    /// yields a MUTABLE REFERENCE for in-place modification, a const array a
-    /// read-only REFERENCE); out-of-bounds populates `s` with FAILURE. Caller
-    /// pattern: `IF arr[i] THEN {` binding `REFERENCE T r =@ $RETURNED`, then using `r`,
-    /// `} ELSE { log($ERR_MESSAGE) }`. The
-    /// reference is valid only while the Array is not mutated (mutation lock).
-    /// Replaces the former at / subscript / mutableAt accessor set.
+    /// The element at index, or a STATUS when index is out of range.
+    ///
+    /// Expects: the array is not changed while the reference is held.
+    /// Returns: a reference that is read-only when the array is.
+    /// Fails:   STATUS FAILURE when index is outside 0 ..< size().
     METHOD subscript(int64 index) RETURNS (MUTABLE REFERENCE T result | STATUS s) {
         IF (index < 0) OR (index >= size()) THEN {
             s = FAILURE(("subscript $1 out of bounds for length $2")->format(
@@ -215,10 +127,11 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (result)
     }
 
-    /// Replace the element at `index`. Per §10.2 the bare-named form
-    /// **consumes** the source — `value` is moved into the array and
-    /// the caller's source is poisoned. The previous element is
-    /// destroyed. Returns FAILURE on out-of-bounds.
+    /// Replaces the element at index with value, taking ownership of value
+    /// and dropping the old element.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when value is EMPTY or index is outside 0 ..< size().
     MODIFY METHOD setAt(int64 index, T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
@@ -226,7 +139,7 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
             }
         }
         ELSE {
-            // primitive - so we do nothing here
+            // A primitive or struct T has no EMPTY state.
         }
         STATUS status = SUCCESS
         IF (index < 0) OR (index >= size()) THEN {
@@ -234,15 +147,15 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
                 index, size()))
         }
         ELSE {
-            // destroys the element at index and replaces it with 'value'
             .data[index] := value
         }
         RETURN (status)
     }
 
-    /// Replace the element at `index` with a deep copy of `value`.
-    /// `value` stays valid for the caller. Throws IndexOutOfBoundsError
-    /// on bad index.
+    /// As setAt, with a deep copy of value; value stays valid.
+    ///
+    /// Cost:    O(1), plus the copy.
+    /// Fails:   STATUS FAILURE when index is outside 0 ..< size().
     MODIFY METHOD setAtCopy(int64 index, REFERENCE T value) RETURNS STATUS {
         int64 len = size()
         STATUS status = SUCCESS
@@ -251,7 +164,6 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         }
         ELSE {
             T copied := DUPLICATE value
-            // destroys the element at index and replaces it with 'copied'
              .data[index] := copied
         }
         RETURN (status)
@@ -259,20 +171,20 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
 
 
 
-    /// Insert `value` at `index`, shifting subsequent elements right
-    /// by one. Per §10.2 the bare-named form **consumes** the source —
-    /// `value` is moved into the array and the caller's source is
-    /// poisoned. Valid index is 0..length inclusive (index == length
-    /// appends). Returns FAILURE on out-of-bounds. O(n) — shifts
-    /// everything to the right of the insertion point.
+    /// Inserts value at index, taking ownership of it and shifting later
+    /// elements one place right.
+    ///
+    /// Expects: index in 0 ... size(); index == size() appends.
+    /// Cost:    O(n - index).
+    /// Fails:   STATUS FAILURE when value is EMPTY or index is out of range.
     MODIFY METHOD insertAt(int64 index, T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
                 RETURN (FAILURE("Array.insertAt: cannot store EMPTY value"))
             }
         }
-        ELSE { 
-            // primitive - so we do nothing here
+        ELSE {
+            // A primitive or struct T has no EMPTY state.
         }
         int64 len = size()
         STATUS status = SUCCESS
@@ -281,10 +193,9 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
                 index, len))
         }
         ELSE {
-            // Move `value` in at the tail (the HWM write grows the backing by
-            // one), then walk it down to `index` with swaps. Every slot stays
-            // occupied throughout: the old shift (`.data[k] := .data[k - 1]`)
-            // moved out of a slot the array kept owning, which is E6040.
+            // Place value at the end, then swap it down to index. Swapping
+            // keeps every slot occupied; moving out of a slot the array still
+            // owns is not allowed.
             .data[len] := value
             int64 k = len
             WHILE k > index DO {
@@ -295,8 +206,10 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (status)
     }
 
-    /// Insert a deep copy of `value` at `index`. `value` stays valid.
-    /// Same index rules and complexity as insertAt.
+    /// As insertAt, with a deep copy of value; value stays valid.
+    ///
+    /// Cost:    O(n - index), plus the copy.
+    /// Fails:   STATUS FAILURE when index is out of range.
     MODIFY METHOD insertAtCopy(int64 index, REFERENCE T value) RETURNS STATUS {
         int64 len = size()
         STATUS status = SUCCESS
@@ -306,8 +219,7 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         }
         ELSE {
             T copied := DUPLICATE value
-            // Same walk as insertAt: move the owned copy in at the tail, then
-            // swap it down to `index`.
+            // As insertAt: place at the end, then swap down.
             .data[len] := copied
             int64 k = len
             WHILE k > index DO {
@@ -318,10 +230,12 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (status)
     }
 
-    /// Exchange the elements at `i` and `j` in place. Nothing is copied and no
-    /// slot is ever empty — this is how an element moves WITHIN an array, since
-    /// `arr[k] := arr[j]` is E6040 (a subscript is a reference to a slot the
-    /// array keeps owning). Returns FAILURE if either index is out of bounds.
+    /// Exchanges the elements at i and j in place, copying nothing. This is
+    /// how an element moves within an array, since `arr[k] := arr[j]` is not
+    /// allowed.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when i or j is outside 0 ..< size().
     MODIFY METHOD swap(int64 i, int64 j) RETURNS STATUS {
         int64 len = size()
         IF (i < 0) OR (i >= len) OR (j < 0) OR (j >= len) THEN {
@@ -332,12 +246,11 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (SUCCESS)
     }
 
-    /// Put `value` at `index` and hand back the element it displaced. Per
-    /// §10.2 `value` is consumed. Unlike setAt, which destroys the previous
-    /// element, this returns it — the owned counterpart of reading `arr[i]`.
-    /// Pipe-XOR: FAILURE on out-of-bounds. O(1): the new element is parked at
-    /// the tail, swapped into place, and the old one is removed from the tail,
-    /// where removal shifts nothing.
+    /// Puts value at index, taking ownership of it, and returns the element
+    /// it displaces. The owned counterpart of reading `arr[i]`.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when index is outside 0 ..< size().
     MODIFY METHOD replace(int64 index, T value) RETURNS (T previous | STATUS status) {
         int64 len = size()
         IF (index < 0) OR (index >= len) THEN {
@@ -345,16 +258,19 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
                 index, len))
             RETURN (status)
         }
+        // Park value at the end, swap it in, and remove the old element from
+        // the end, where removal shifts nothing.
         .data[len] := value
         .data->swap(index, len)
         previous := .data->remove(len)
         RETURN (previous)
     }
 
-    /// Remove the element at `index` and return it. Pipe-XOR:
-    /// SUCCESS populates `removed` with the value moved out of the
-    /// array; FAILURE populates `status` with the bounds violation.
-    /// Subsequent elements shift down. O(n). `index` is `int64`.
+    /// Removes the element at index and returns it; later elements shift
+    /// one place left.
+    ///
+    /// Cost:    O(n - index).
+    /// Fails:   STATUS FAILURE when index is outside 0 ..< size().
     MODIFY METHOD remove(int64 index) RETURNS (T removed | STATUS status) {
         int64 len = size()
         IF ((index <0) OR (index >= len)) THEN {
@@ -365,28 +281,22 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (removed)
     }
 
-    /// Remove all elements; the array becomes empty.
+    /// Removes every element.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD clear() {
         .data->clear()
         T[] fresh
         .data := fresh
     }
 
-    // ──────────────────────────────────────────────────────────────
-    // Functional transforms — pure-Envzn loops returning new Arrays.
-    // The original Array is unchanged in every case.
-    //
-    // Bug #59 (LAMBDA-typed parameter invocation) — UNBLOCKED + shipped
-    // 2026-06-26. The analyzer now accepts a `LAMBDA` parameter and
-    // infers its signature from how the method invokes it; the literal
-    // lowers to a C++ `[&](auto …){…}` and the param to `auto`. These
-    // three bodies returned unchanged when the gap closed (see
-    // lambda-implementation-design.md).
-    // ──────────────────────────────────────────────────────────────
+    // Functional transforms. Each returns a new Array and leaves this one unchanged.
 
-    /// Apply `func` to every element; return a new Array with the
-    /// transformed values, in the same order. (Bug #59 / I.J.iii — unblocked
-    /// 2026-06-26 when LAMBDA-param invocation landed.)
+    /// Returns a new array holding func applied to each element, in order.
+    ///
+    /// Cost:    O(n) calls of func.
+    /// Fails:   never.
     METHOD map(LAMBDA func) RETURNS Array[T] {
         Array[T] result := CREATE()
         int64 len = size()
@@ -397,36 +307,32 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (result)
     }
 
-    /// Return a new Array containing only the elements for which
-    /// `pred(elem)` is TRUE, in their original order.
+    /// Returns a new array holding deep copies of the elements for which
+    /// pred is TRUE, in order.
+    ///
+    /// Cost:    O(n) calls of pred, plus a copy per match.
+    /// Fails:   never.
     METHOD filter(LAMBDA pred) RETURNS Array[T] {
         Array[T] result := CREATE()
         int64 len = size()
         FOR i = 0 UNTIL len {
-            // Pass the stored element straight to `pred` (like map's `func`): for a
-            // class-typed T this is the owning handle, which the lambda body
-            // observes via `->`. Binding it to a local first would either copy a
-            // deleted-copy-ctor handle (`:=`) or deref to a value the body can't
-            // `->` through (`=@`). Matches are deep-copied in.
+            // pred sees the stored element itself, so a class-typed element
+            // is read through `->` without a copy.
             IF pred(.data[i]) THEN {
-                // append(T) the DUPLICATE — one clone moved in. `appendCopy`
-                // takes `T value` BY VALUE (the generic form has no const-ref), so
-                // for a class-typed T it would copy the move-only handle here.
                 result->append(DUPLICATE .data[i])
             }
         }
         RETURN (result)
     }
 
-    /// Fold left: starting with `initial`, repeatedly apply
-    /// `acc(accumulator, elem)` for each element in order. Returns
-    /// the final accumulator value.
-    MODIFY METHOD reduce(REFERENCE T initial, LAMBDA acc) RETURNS T {
-        // `initial` is a BORROW (a bare type-param param lowers to
-        // `_ev_borrow_t<T>`), so the owning accumulator needs its own deep copy —
-        // a borrow cannot initialize an owning local. DUPLICATE is the operator
-        // that says so, and it lowers per instantiation: a clone for a heap class,
-        // a value copy for a blittable one.
+    /// Folds left: starts from a copy of initial and replaces it with
+    /// acc(accumulator, element) for each element in order.
+    ///
+    /// Returns: the final accumulator.
+    /// Cost:    O(n) calls of acc.
+    /// Fails:   never.
+    METHOD reduce(REFERENCE T initial, LAMBDA acc) RETURNS T {
+        // initial is borrowed, so the accumulator starts as its own copy.
         T accumulator := DUPLICATE initial
         int64 len = size()
         FOR i = 0 UNTIL len {
@@ -435,17 +341,11 @@ CLASS Array[T] IMPLEMENTS Cloneable, Collection OF T, Shuffleable OF T {
         RETURN (accumulator)
     }
 
-    /// Shuffleable OF T — in-place Fisher-Yates.
+    /// Shuffles the elements in place with a Fisher-Yates walk, drawing from
+    /// rng. Elements move by swap; nothing is cloned.
     ///
-    /// Lives on Array, not OrderedArray, so every subclass inherits it. It
-    /// costs Array nothing: the storage's `swap` works for every T Array's
-    /// qualifier admits, so no interface requirement is added by its being here. It
-    /// was also the one method whose presence on OrderedArray contradicted
-    /// that class: shuffling destroys exactly the ordering the name promises. Walks from the last index
-    /// down, swapping each element with a uniformly-chosen earlier-or-equal
-    /// slot drawn from `rng`. The exchange is the storage's own `swap`: no
-    /// clones, one form for every T. (It used to clone both elements of a
-    /// class T and move the clones back in — two deep copies per step.)
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD shuffle(MUTABLE REFERENCE Shuffler rng) {
         int64 i = size() - 1
         WHILE i > 0 DO {

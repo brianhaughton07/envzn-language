@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.expr_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Consume the `expr_types` side table built by Phase 1's
+#   Consume the `expr_types` side table built by
 #   `expr_typing.type_program` and fire the type-driven operand-validity
 #   diagnostics for the bitwise / shift / float-equality / set-algebra /
 #   increment families. Each fires only when the operand's type is
@@ -36,16 +36,12 @@
 #   `program.expr_types`, `program.symbols.cloneable_classes`, and
 #   `program.symbols.classes` for the per-class-name lookup, and uses
 #   `compiler.common.ces.RecoverableError` at the method boundary so one
-#   bad method doesn't hide errors in sibling methods (Bug #98 follow-up).
+#   bad method doesn't hide errors in sibling methods.
 #
 #   The numeric / integer primitive sets are sourced from the canonical
 #   `primitives` table — `_INTEGER_TYPES` covers signed_int /
 #   unsigned_int / byte / binary / char (the latter to support UTF-8
 #   bit-twiddling); `_NUMERIC_TYPES` adds floats.
-#
-#   Bug #57 (operator +/- overload) noted in `_check_binary` is now
-#   handled elsewhere; the in-line comment documents the historical
-#   anchor.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   ─ Module constants
@@ -56,8 +52,12 @@
 #       _SET_ALGEBRA_OPS                  — |+| / |&| / |-|
 #       _INCDEC_UNARY_OPS                 — ++pre/++post/--pre/--post/++/--
 #
-#   ─ Public entry
+#   ─ Public entries
 #       diagnose_expr_types(program)      — per-class, per-method walk
+#       foreign_scalar_names(program)     — FOREIGN scalar type names
+#       diagnose_arg_coercion(program, index)
+#       adopt_octet_literal_arguments(program)
+#       diagnose_literal_fit(program, index)
 #
 #   ─ Statement / expression walkers
 #       _walk_block(stmts, ctx)
@@ -79,12 +79,14 @@
 #
 #   ─ Helper
 #       _format_type(t)                   — TypeRef → user-facing string
+#
+#   The file holds many more private rule checks; the entries above are the
+#   spine they hang off.
 # ─────────────────────────────────────────────────────────────────────────────
 """Type-driven expression diagnostics.
 
-Phase 2 + Phase 6 of the analyzer-pass implementation plan: consume
-`program.expr_types` (populated by Phase 1's `expr_typing.type_program`)
-to fire the operand-type checks that were previously deferred:
+Consumes `program.expr_types` (populated by `expr_typing.type_program`) to
+fire the operand-type checks that need resolved types:
 
   - L-1 — float `BEQUALS` / `BNEQUALS` lowering happens in the emitter
     (see `_emit_BinaryExpr`), but the analyzer-side rejection of
@@ -105,8 +107,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace as _SimpleNamespace
 
-# DEAD-CANDIDATE 2026-10-08 — only the field helpers moved to control_flow_scope used it:
-# import dataclasses
 import math
 from compiler.common import template_names
 from compiler.analyze.templates import uses as template_uses
@@ -140,8 +140,6 @@ from compiler.common import primitives
 # call site — a NameError that only shows up when that diagnostic fires.
 from compiler.common.ces import file_of
 
-# DEAD-CANDIDATE 2026-10-08 — only the field helpers moved to control_flow_scope used it:
-# from compiler.common.ast_node_index import EXCLUDED_FIELDS
 from compiler.analyze.control_flow_scope import index_for
 from compiler.analyze import int_range
 from compiler.common.ast_nodes import (
@@ -181,6 +179,10 @@ from compiler.common.ast_nodes import (
     IntLit,
     BinaryLit,
     TypeRef,
+    WhileStmt,
+    DoWhileStmt,
+    CStyleForStmt,
+    ExprStmt,
     qualifier_param_admits_owning,
     qualifier_pins_param_to_primitive,
 )
@@ -189,11 +191,11 @@ from compiler.common import coercion
 from compiler.common.coercion import CoerceKind, CrossingShape
 from compiler.analyze.support import _operator_scopes
 
-# The VALUE-CLASS operator table and its type lookup (Phase 8 family #3). Module
-# level is safe in THIS direction — `expr_typing` imports `analyze`'s siblings but
-# never this file, so the edge diagnostics -> typing closes no cycle (verified
-# 2026-09-19); the reverse edge is the one that does, which is why the argument
-# arm's callee resolution is still imported lazily above.
+# The VALUE-CLASS operator table and its type lookup. Module level is safe in THIS
+# direction — `expr_typing` imports `analyze`'s siblings but never this file, so
+# the edge diagnostics -> typing closes no cycle; the reverse edge is the one that
+# does, which is why the argument arm's callee resolution is still imported lazily
+# above.
 from compiler.analyze.expr_typing import VALUE_CLASS_ARITH_OPS, _value_class_of_name
 from compiler.common.supertype_edges import (
     parent_declaration,
@@ -207,8 +209,8 @@ if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 
 # Integer primitive type names — the only legal operand kinds for
-# bitwise / shift / rotate operators. `byte` and `binary` (Bug #56,
-# both lower to uint8_t) participate in bitwise/shift because the
+# bitwise / shift / rotate operators. `byte` and `binary` (both
+# lower to uint8_t) participate in bitwise/shift because the
 # kernel's UTF-8 validators, hex en/decoders, and byte-level packing
 # all rely on masking and shifting them. `char` is a 32-bit Unicode
 # code point; UTF-8 encoding/decoding masks its bits, so it joins
@@ -281,7 +283,7 @@ _ORDER_OPS: frozenset[str] = frozenset({"<", "<=", ">", ">="})
 # relational (constitution I.F.ii.c). A non-numeric operand is E2119.
 _APPROX_OPS: frozenset[str] = frozenset({"≈", "≉"})
 
-# Operators on which a `decimal128` operand must stay "clean" (Bug #271): the
+# Operators on which a `decimal128` operand must stay "clean": the
 # arithmetic and comparison/equality ops all lower to a `Decimal128` method call,
 # so a `float`/`number`/`complex` counterpart would emit a mis-typed arg that
 # clang rejects. The counterpart must be `decimal128` or a widening integer
@@ -304,7 +306,7 @@ _DECIMAL_APPROX_WIDEN: frozenset[str] = frozenset(
     p.name
     for p in primitives.all_active()
     if p.kind in {"signed_int", "unsigned_int"}
-    and (p.bit_width is None or p.bit_width <= 64)  # int128/uint128 are INTO-fallible (Bug #269)
+    and (p.bit_width is None or p.bit_width <= 64)  # int128/uint128 are INTO-fallible
 )
 
 # Real numeric primitive names — the targets of `complex AS <real>`, which is a
@@ -320,20 +322,19 @@ _REAL_NUMERIC_TYPES: frozenset[str] = frozenset(
 # (parse), and ByteBuffer (IEEE BID decode via DecimalCodec.bidToParts). Used to
 # exempt the pair from the E2086 "no operator" check.
 #
-# SPLIT BY FALLIBILITY 2026-09-19 (Phase 8 family #3, Brian's ruling R5). The set
-# used to be one blanket exemption that skipped the E2086 check AND the AS/INTO
-# coherence verdict with it — so `f32 INTO decimal128` was admitted, lowered to
-# the FALLIBLE assembled sequence, and emitted a `_EvTuple<Decimal128,_EvStatus>`
-# into a `Decimal128` slot for clang to refuse. The registry knows a declared
-# operator's fallibility; an ASSEMBLED pair has no registry entry, so the split
-# has to be stated, and `primitives.admission_kind` already states which half is
-# which: "INTEGER -> decimal128 is total; float -> decimal128 is NOT (fallible)".
-# An integer widens exactly into decimal128's 34 digits and owes an `INTO`;
-# everything else rounds, signals `inexact`, or parses, and owes an `AS`.
-# ≤64 BITS, exactly as `_DECIMAL_APPROX_WIDEN` above draws the same line and for
-# the same reason: `docs/CONVERSIONS.md` §5 records `int128`/`uint128 INTO
-# decimal128` as fallible — exact below 10^34, FAILURE above it (Bug #269) — so
-# the two widest integers belong in the FALLIBLE half despite their kind.
+# SPLIT BY FALLIBILITY. One blanket exemption would skip the E2086 check AND the
+# AS/INTO coherence verdict with it — so `f32 INTO decimal128` would be admitted,
+# lowered to the FALLIBLE assembled sequence, and emit a
+# `_EvTuple<Decimal128,_EvStatus>` into a `Decimal128` slot for clang to refuse.
+# The registry knows a declared operator's fallibility; an ASSEMBLED pair has no
+# registry entry, so the split has to be stated, and `primitives.admission_kind`
+# already states which half is which: "INTEGER -> decimal128 is total; float ->
+# decimal128 is NOT (fallible)". An integer widens exactly into decimal128's 34
+# digits and owes an `INTO`; everything else rounds, signals `inexact`, or
+# parses, and owes an `AS`. ≤64 BITS, exactly as `_DECIMAL_APPROX_WIDEN` above
+# draws the same line and for the same reason: `int128`/`uint128 INTO decimal128`
+# is fallible — exact below 10^34, FAILURE above it — so the two widest integers
+# belong in the FALLIBLE half despite their kind.
 _TOTAL_DECIMAL_SRC: frozenset[str] = frozenset(
     p.name
     for p in primitives.all_active()
@@ -397,19 +398,20 @@ _INCDEC_UNARY_OPS: frozenset[str] = frozenset(
 # Kernel collection classes that the iteration-shape detectors
 # (E5012 / E5013) treat as iterable. Mirrors the GROUP Collectable
 # set in `kernel/src/interfaces.ev`.
-# DEAD-CANDIDATE 2026-09-15 — hand-copied from `GROUP Collectors`
-# (kernel/src/interfaces.ev). The kernel declares that group; the compiler now
-# READS it (`kernel_inventory.active_group("Collectors")`) instead of mirroring
-# it. Three of the four mirrors in the compiler had already drifted from the
-# original — all three were missing `OwnedList`.
-# _COLLECTION_CLASS_NAMES: frozenset[str] = frozenset({
-#     "Array", "LinkedList", "Stack", "Queue", "Deque",
-#     "SortedList", "Set", "Dictionary", "Box",
-# })
 
 
 def _collection_class_names() -> frozenset:
-    """The kernel's collection classes — `GROUP Collectors`, read not copied."""
+    """Does:    lists the kernel's collection classes, `GROUP Collectors`, read from the
+             kernel inventory rather than copied.
+    When:    _check_iterable_receiver, admitting a kernel collection as a FOR IN receiver;
+             ownership_proofs._collection_element.
+    Expects: nothing.
+    Returns: the group's members as a frozenset; empty when no kernel inventory is active.
+    Mutates: nothing.
+    Fails:   answers empty when no headers were scanned, and the callers then fall back
+             to their own checks.
+    Errors:  never.
+    """
     from compiler.common.kernel_inventory import active_group
 
     return active_group("Collectors")
@@ -423,14 +425,33 @@ _program: Any = None
 
 
 def _set_program(program) -> None:
-    """Publish the program under check (see `_program`)."""
+    """Does:    publishes the program under check in the module global `_program`.
+    When:    the start of diagnose_expr_types, diagnose_arg_coercion and
+             adopt_octet_literal_arguments; tests that call this module's checks directly.
+    Expects: program: the Program being analyzed.
+    Returns: nothing.
+    Mutates: the module global `_program`, read by _vouch, _declared, _written_is_storage,
+             _check_convert_expr, _interface_exposes_iterator and _vouch_iterable.
+    Fails:   never.
+    Errors:  never.
+    """
     global _program
     _program = program
 
 
 def _vouch(node, obligation_name: str) -> None:
-    """A rule here vouches for `node` from its positive branch (Phase 9 of 11,
-    step 4), through the program under check."""
+    """Does:    records that a rule in this file proved an obligation for `node`, from that
+             rule's positive branch.
+    When:    _walk_stmt (STRING_NOT_MUTATED), _walk_expr (FORMAT_CALL_WELLFORMED) and
+             _check_print_builtin_arity (PRINT_ARITY).
+    Expects: node: the AST node the obligation is owed on. obligation_name: the name of an
+             obligation in acceptance.obligations.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, under the rule name "expr_diagnostics".
+    Fails:   does nothing when no verdict ledger is open.
+    Errors:  AttributeError for a name acceptance.obligations does not define: a compiler
+             bug, never a user error.
+    """
     from compiler.analyze.acceptance import obligations
     from compiler.analyze.acceptance.proof import vouch
 
@@ -438,13 +459,31 @@ def _vouch(node, obligation_name: str) -> None:
 
 
 def _declared(type_ref, scope=()):
-    """The resolved type of a DECLARED TypeRef (a local's, a parameter's, a return
-    slot's) — the other side of every conversion question (`resolve_operand`)."""
+    """Does:    resolves a DECLARED TypeRef (a local's, a parameter's, a return slot's), the
+             other side of every conversion question.
+    When:    _check_convert_expr (the target), the RETURN arm of _walk_stmt, and the
+             coercion and argument checks further down this file.
+    Expects: type_ref: a TypeRef, an already resolved type, or None. scope: the
+             type-parameter names bound where it is read.
+    Returns: the ResolvedType through resolve_names.resolve_operand; None for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; resolve_operand's CompilerInvariantError for a name nothing
+             declares propagates.
+    """
     return resolve_operand(_program, type_ref, scope)
 
 
 def _parameter_names(owner) -> set:
-    """The type-parameter names a declaration binds."""
+    """Does:    collects the type-parameter names a declaration binds.
+    When:    _check_arg_coercion and _argument_slots, working out the caller's scope.
+    Expects: owner: a class or method declaration, or None. Each type parameter is a name
+             or an object carrying `name`.
+    Returns: the names as a set; empty when it binds none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     names = set()
     for parameter in getattr(owner, "type_params", None) or ():
         names.add(parameter if isinstance(parameter, str) else getattr(parameter, "name", ""))
@@ -453,8 +492,16 @@ def _parameter_names(owner) -> set:
 
 
 def _ctx_scope(ctx) -> tuple:
-    """The type-parameter names bound where a walk context sits: its enclosing
-    method's (slot 4) and class's (slot 5)."""
+    """Does:    collects the type-parameter names bound where a walk context sits: its
+             enclosing method's (slot 4) and class's (slot 5).
+    When:    _walk_stmt, for the assignment and RETURN coercion checks; _check_convert_expr,
+             resolving the conversion target.
+    Expects: ctx: the walk context tuple diagnose_expr_types builds.
+    Returns: the names, sorted, as a tuple; empty when neither owner binds any.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     names = set()
     for owner in (ctx[4] if len(ctx) > 4 else None, ctx[5] if len(ctx) > 5 else None):
         for parameter in getattr(owner, "type_params", None) or ():
@@ -464,29 +511,62 @@ def _ctx_scope(ctx) -> tuple:
 
 
 def _written_is_storage(node) -> bool:
-    """Was `node`'s type written in storage form? A written-form fact the resolved
-    type does not carry (Brian, 2026-11-02: kept on the TypeRef), so it is read
-    from the analyzer's TypeRef table."""
+    """Does:    tests whether `node`'s type was written in storage form.
+    When:    _check_iterable_receiver and the receiver checks (_check_index_receiver,
+             _check_string_method_on_non_string and their neighbours).
+    Expects: node: an expression node of the program under check.
+    Returns: True when the TypeRef recorded for the node carries `is_storage`; False when it
+             does not, or when no TypeRef is recorded.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The written form is a fact the resolved type does not carry (it is kept on
+    the TypeRef), so it is read from the analyzer's TypeRef table, `program.expr_types`.
+    """
     written = type_by_nid(getattr(_program, "expr_types", None) or {}, node)
     return bool(getattr(written, "is_storage", False))
 
 
 def diagnose_expr_types(program: "Program") -> None:
-    """Walk every method/INIT body; fire L-1 / L-3 / L-4 / L-15.2
-    diagnostics based on `program.expr_types`. No-op when the side
-    table is missing (e.g. single-file mode or programs that bypassed
-    Phase 1). Cloneable-class lookups (for L-15.2) read from
-    `program.symbols.cloneable_classes` when the symbol tables are
-    attached; without them, the Cloneable check is skipped (the L-15.2
-    cascade still fires elsewhere)."""
+    """Does:    walks every INIT, CLEANUP, method and conversion OPERATOR body, and every
+             class CONSTANT initializer, firing the type-driven expression and statement
+             diagnostics (L-1, L-3, L-4, L-15.2 and the rest of this file) off
+             `program.expr_types`.
+    When:    the analyzer pipeline's `expr_diagnostics` pass (pipeline_definition); tests
+             test_types_family_reach and test_conversion_proofs.
+    Expects: program: the typed Program. Its symbol tables, when attached, supply the class,
+             interface and Cloneable sets; without them those sets are empty and the
+             Cloneable half of L-15.2 is skipped.
+    Returns: nothing.
+    Mutates: the module globals `_program` and the value-class name set; the verdict ledger
+             (every positive branch vouches); `ConvertExpr.is_fallible` on each fallible
+             conversion, which pipe_caller reads; a top-level complex literal's
+             `_complex_rhs_ok` mark.
+    Fails:   does nothing when `program.expr_types` is None, i.e. expression typing never
+             ran. An empty table still runs: a body with no expressions has RETURN-shape
+             and undefined-variable checks to make.
+    Errors:  the drains report E2051, E7027, E7028, E7030, E7032 and E4009; the walk reports
+             every code its checks fire. Each body's first RecoverableError is absorbed at
+             the body boundary, so later bodies still report; the error
+             was already printed and counted. SystemExit at the --max-errors cap, and a
+             check's ValueError when no CES engine is active, propagate.
+
+    Undefined-variable references are filtered against the whole known-name
+    universe so enum members, CONSTANTs, FOREIGN constants and type parameters do not
+    false-fire. A CLEANUP and a CONSTANT initializer walk with no enclosing callable in
+    slot 4. Each conversion OPERATOR enters as the MethodDecl
+    _operator_scopes makes of it, carrying its declared target in slot 14, so a crossing
+    INTO that type is admitted as NARROW_BY_OPERATOR.
+    """
     # Run whenever expression typing executed — including when it produced an
     # empty side table (a body with no expressions still has RETURN-shape and
     # undefined-var checks to make). Only bail when typing never ran at all
-    # (expr_types attribute absent / None), e.g. a path that bypassed Phase 1.
+    # (expr_types attribute absent / None), e.g. a path that bypassed typing.
     if getattr(program, "expr_types", None) is None:
         return
-    # Every reader below reads RESOLVED expression types (Phase 8 of 11, steps
-    # 11–16): `expr_types` is the program's resolved table, same node ids.
+    # Every reader below reads RESOLVED expression types: `expr_types` is the program's
+    # resolved table, same node ids.
     expr_types = ensure_expression_types_resolved(program, None)
     _set_program(program)
     assign_targets = getattr(program, "assign_target_types", None) or {}
@@ -511,14 +591,14 @@ def diagnose_expr_types(program: "Program") -> None:
     # coherence pass (which has the dependency programs); consumed by the
     # use-site E2086/E2087 check below.
     conv_registry = getattr(program, "conversion_registry", None) or {}
-    # Per-method recovery (Bug #98 follow-up): wrap each method / INIT
+    # Per-method recovery: wrap each method / INIT
     # walk in try/except RecoverableError so a single error in method A
     # doesn't hide errors in method B. Each RecoverableError absorbs at
     # the per-method boundary; the error was already printed at its
     # origin so we continue silently to the next method.
     from compiler.common.ces import RecoverableError
 
-    # Bug #133: report undefined-variable references (E2051) collected during
+    # report undefined-variable references (E2051) collected during
     # typing, filtered against the full known-name universe so legitimate
     # bare references (enum members, CONSTANTs, FOREIGN constants, type params)
     # don't false-fire. Each report is wrapped so one undefined var doesn't
@@ -537,9 +617,9 @@ def diagnose_expr_types(program: "Program") -> None:
     local_class_names = {c.name: c for c in program.classes}
     # STRUCT names — E2002's residue check needs them. A struct is an object
     # instance like a class for assignment purposes ("assigning a primitive to
-    # an object or struct instance is always an error, and vice versa" —
-    # Brian, 2026-09-03), but `classes_by_name` holds classes only, so a
-    # struct-typed declaration was invisible to the check and reached clang.
+    # an object or struct instance is always an error, and vice versa"), but
+    # `classes_by_name` holds classes only, so a struct-typed declaration was
+    # invisible to the check and reached clang.
     struct_names = {
         sd.name for sd in (getattr(program, "structs", None) or []) if getattr(sd, "name", None)
     }
@@ -559,7 +639,7 @@ def diagnose_expr_types(program: "Program") -> None:
             # enclosing METHOD in the loop below, and every consumer indexes it
             # positionally rather than unpacking by type. Inferring the shape
             # from this first construction made the second one an error.
-            # Slot 14 (Phase 4d.3) is `declaring_target`: the primitive type a
+            # Slot 14 is `declaring_target`: the primitive type a
             # conversion OPERATOR declares it returns, and `None` for every
             # ordinary body. Appended rather than inserted precisely because
             # every consumer indexes positionally.
@@ -584,7 +664,7 @@ def diagnose_expr_types(program: "Program") -> None:
                 _walk_block(ii.body, ctx)
             except RecoverableError:
                 pass
-        # CLEANUP (Phase 6, 2026-09-10): the same arms, with no enclosing
+        # CLEANUP: the same arms, with no enclosing
         # callable in slot 4 — a CLEANUP has no parameters and no return, and
         # every return-shaped arm already gates on `isinstance(ctx[4],
         # MethodDecl)`. Until now no CLEANUP body was checked at all.
@@ -632,14 +712,13 @@ def diagnose_expr_types(program: "Program") -> None:
                 _walk_block(m.body, ctx)
             except RecoverableError:
                 pass
-        # Phase 4d.3 — the OPERATOR bodies of a CONVERSIONS host. Until now
-        # `c.methods` reached only the host's PRIVATE helpers, so every
-        # declaration, assignment and RETURN inside an `OPERATOR AS|INTO` body
-        # was unchecked: 122 findings in the kernel alone. Each operator enters
+        # The OPERATOR bodies of a CONVERSIONS host. `c.methods` reaches only the
+        # host's PRIVATE helpers, so without this every declaration, assignment and
+        # RETURN inside an `OPERATOR AS|INTO` body would go unchecked. Each operator enters
         # as the `MethodDecl` it already almost is (see `_operator_scopes`),
         # carrying its declared target so a crossing INTO that type is admitted
         # as NARROW_BY_OPERATOR — the operator IS the door for that narrowing,
-        # and its own preceding range check is the proof (Brian, 2026-09-09).
+        # and its own preceding range check is the proof.
         for op_m, op_target in _operator_scopes(c):
             ctx = (
                 expr_types,
@@ -662,7 +741,7 @@ def diagnose_expr_types(program: "Program") -> None:
                 _walk_block(op_m.body, ctx)
             except RecoverableError:
                 pass
-        # gh #528 (Phase 9 of 11, step 4): a class CONSTANT's initializer. The typer
+        # a class CONSTANT's initializer. The typer
         # types it in the class scope; until now no expression rule judged it, so a
         # wrong-arity STRUCT literal in a CONSTANT table reached clang. No enclosing
         # callable, as for CLEANUP.
@@ -693,12 +772,21 @@ def diagnose_expr_types(program: "Program") -> None:
 
 
 def _known_name_universe(program: "Program", tables) -> set:
-    """Every bare name a VarRef may legitimately resolve to *outside* the
-    lexical scope (which `expr_typing` already checked): declared types
-    (class/interface/struct/enum/group, incl. deps), enum members, class-scope
-    CONSTANTs, FOREIGN constants, and type parameters. Used to filter the
-    undefined-variable check (Bug #133) so it fires only on genuine typos /
-    out-of-scope references."""
+    """Does:    gathers every bare name a VarRef may legitimately resolve to outside the
+             lexical scope: declared types (class, interface, struct, enum, group,
+             dependencies included), enum members, class-scope CONSTANTs, PRIVATE nested
+             enums and their members, PRIVATE nested structs, FOREIGN constants, and class
+             and method type parameters.
+    When:    _report_undefined_vars, filtering the undefined-variable check so it
+             fires only on genuine typos and out-of-scope references.
+    Expects: program: the Program. tables: its symbol tables, or None.
+    Returns: the names as a set; only FOREIGN constants and type parameters when tables is
+             None.
+    Mutates: nothing.
+    Fails:   an exception from `tables.all_declared_names` is swallowed, and the declared
+             type names are then left out.
+    Errors:  never.
+    """
     known: set = set()
     if tables is not None:
         try:
@@ -734,8 +822,19 @@ def _known_name_universe(program: "Program", tables) -> set:
 
 
 def _report_undefined_vars(program: "Program", tables) -> None:
-    """Drain `tables.unresolved_varrefs` (recorded by expr_typing) and fire
-    E2051 for each name that isn't in the known-name universe."""
+    """Does:    reports E2051 for each unresolved VarRef expr_typing recorded whose name is
+             not in the known-name universe, and vouches NAME_RESOLVED for a read that is.
+    When:    diagnose_expr_types, before the body walk.
+    Expects: program: the Program. tables: its symbol tables, carrying
+             `unresolved_varrefs` records of (name, source file, line, node[, situation]).
+    Returns: nothing.
+    Mutates: the verdict ledger. The record list itself is read, not cleared.
+    Fails:   does nothing with no CES engine, no tables, or no records.
+    Errors:  E2051, fatal, so the build fails; each report's RecoverableError is caught so
+             the rest still report. A `bare_field` record always reports, with a detail
+             line naming the field; an `assign_target` record carries a detail
+             saying the name is declared nowhere in this scope.
+    """
     if not ces._ces or tables is None:
         return
     unresolved = getattr(tables, "unresolved_varrefs", None)
@@ -747,7 +846,7 @@ def _report_undefined_vars(program: "Program", tables) -> None:
     for name, source_file, line, node, *rest in unresolved:
         situation = rest[0] if rest else None
         # A bare field name RESOLVED — to the field, through the lookup's
-        # fallback — so the known-name filter does not apply to it (gh #337).
+        # fallback — so the known-name filter does not apply to it.
         if situation == "bare_field":
             try:
                 ces._ces.report_fatal(
@@ -782,7 +881,7 @@ def _report_undefined_vars(program: "Program", tables) -> None:
         # not misspelled, it was never declared, and the remedy is a TYPE. The
         # catalog carries one example per CODE, not per situation, so the
         # situation-specific remedy rides in `detail` — which renders on its own
-        # line above Example (ces.py:530).
+        # line above Example (the CES error renderer in common/ces.py).
         # HOUSE STYLE for `detail`: the dynamic FACT, not the teaching — the
         # corpus median is 6 words. This ran to 24 and restated the remedy the
         # catalog's `corrected` line already carries.
@@ -801,15 +900,26 @@ def _report_undefined_vars(program: "Program", tables) -> None:
 
 
 def _report_lambda_findings(program: "Program", tables) -> None:
-    """Drain `tables.lambda_findings` (recorded by expr_typing's §D inference) and
-    fire each — E7027 (arity) / E7028 (return mismatch) / E7030 (uninferable) /
-    E7032 (result type). Bug #59 / I.F.v.
+    """Does:    reports each LAMBDA finding expr_typing's inference recorded: E7027 (arity),
+             E7028 (return mismatch), E7030 (uninferable), E7032 (result type).
+             I.F.v.
+    When:    diagnose_expr_types, before the body walk.
+    Expects: program: the Program. tables: its symbol tables, carrying `lambda_findings`
+             records of (code, source file, line[, node]).
+    Returns: nothing.
+    Mutates: nothing. The finding list is read, not cleared.
+    Fails:   does nothing with no CES engine, no tables, or no findings; a finding with any
+             other code is skipped.
+    Errors:  E7027, E7028, E7030 or E7032, fatal, so the build fails; each report's
+             RecoverableError is caught so the rest still report. Each passes the node as
+             `at=`, so it renders a caret.
 
-    Each code is written OUT as a literal. `run_diagnostic_protocol.sh` CHECK E
-    ratchets reporting calls whose code is a VARIABLE, because CHECK B then has
-    no code to verify against the catalog. A drain loop is the natural place to
-    pass the loop variable straight through, and that is exactly the shape the
-    ratchet exists to prevent, so the dispatch is spelled out instead."""
+    Each code is written OUT as a literal. `run_diagnostic_protocol.sh` CHECK E ratchets
+    reporting calls whose code is a VARIABLE, because CHECK B then has no code to verify
+    against the catalog. A drain loop is the natural place to pass the loop variable
+    straight through, and that is exactly the shape the ratchet exists to prevent, so the
+    dispatch is spelled out instead.
+    """
     if not ces._ces or tables is None:
         return
     findings = getattr(tables, "lambda_findings", None)
@@ -823,13 +933,12 @@ def _report_lambda_findings(program: "Program", tables) -> None:
         # 4-tuple lets a newer one pass `at=` so the developer gets a caret over
         # the expression that is wrong rather than a bare coordinate.
         code, src, line = finding[0], finding[1], finding[2]
-        # EVERY finding carries the offending node, so every report passes
-        # `at=` and renders a caret. The three older codes recorded only a line
-        # until 2026-09-01 — they now carry the LAMBDA itself, which is the
-        # construct all three are complaining about, and E7032 carries the
-        # return expression that actually mismatched. `run_span_census.sh`
-        # CHECK A ratchets reporter sites that omit `at=`; a drain loop is where
-        # they accumulate, so there is deliberately no no-span branch here.
+        # EVERY finding carries the offending node, so every report passes `at=` and
+        # renders a caret. The three older codes carry the LAMBDA itself, which is the
+        # construct all three are complaining about, and E7032 carries the return
+        # expression that actually mismatched. `run_span_census.sh` CHECK A ratchets
+        # reporter sites that omit `at=`; a drain loop is where they accumulate, so
+        # there is deliberately no no-span branch here.
         node = finding[3] if len(finding) > 3 else None
         ln = (getattr(node, "line", 0) or line or 0) if node is not None else (line or 0)
         col = (getattr(node, "col", 0) or 0) if node is not None else 0
@@ -847,18 +956,37 @@ def _report_lambda_findings(program: "Program", tables) -> None:
 
 
 def _report_statement_lambda_calls(program: "Program") -> None:
-    """E7030 — a LAMBDA parameter invoked as a statement, `job()`, whose result
-    nothing uses. A lambda's signature is inferred from how its receiving method
-    invokes it (I.F.v), and a bare statement call says nothing about what it
-    returns. The form is a lambda that returns nothing, which is coming in V2
-    (I.F.v (b)). Until 2026-11-30 it reached IR build with no type and crashed as
-    E9039."""
+    """Does:    reports E7030 for a LAMBDA parameter invoked as a statement, `job()`, whose
+             result nothing uses.
+    When:    diagnose_expr_types, before the body walk.
+    Expects: program: the Program.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine. Only method bodies are searched, and only a
+             call on a parameter declared LAMBDA, written as `.name()` on self.
+    Errors:  E7030, fatal, so the build fails; each report's RecoverableError is caught so
+             the rest still report. The detail says a lambda that returns nothing is coming
+             in V2.
+
+    A lambda's signature is inferred from how its receiving method invokes it (I.F.v), and a
+    bare statement call says nothing about what it returns. The form is a lambda that
+    returns nothing, which is coming in V2 (I.F.v (b)). Unrefused, it would reach IR build
+    with no type and crash as E9039.
+    """
     if not ces._ces:
         return
     from compiler.common.ast_node_index import _child_field_names, _children_of
     from compiler.common.ces import RecoverableError
 
     def _walk(node):
+        """Does:    yields `node` and then every node below it, depth first in field order.
+        When:    _report_statement_lambda_calls, searching each method statement for ExprStmts.
+        Expects: node: an AST node.
+        Returns: a generator of nodes; LAMBDA bodies included.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         yield node
         for field in _child_field_names(type(node)):
             for child, _holder, _pos in _children_of(getattr(node, field, None)):
@@ -903,17 +1031,36 @@ def _report_statement_lambda_calls(program: "Program") -> None:
 
 
 def _report_finally_exits(program: "Program") -> None:
-    """E4009 — a `RETURN` or `PANIC` inside a `FINALLY` block. FINALLY runs on
-    every exit path, so it may not begin one of its own: a RETURN there would
-    replace the value or failure already leaving, and a PANIC would replace the
-    error being unwound. The catalog carried E4009 with no fire site, and both
-    forms compiled. A LAMBDA inside the block is its own body and is not judged."""
+    """Does:    reports E4009 for a RETURN, a multi-value RETURN or a PANIC inside a
+             FINALLY block.
+    When:    diagnose_expr_types, before the body walk.
+    Expects: program: the Program.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine. Only method bodies are searched, and a LAMBDA
+             inside the block is its own body and is not judged.
+    Errors:  E4009, fatal, so the build fails, with the `return` situation for a RETURN;
+             each report's RecoverableError is caught so the rest still report.
+
+    FINALLY runs on every exit path, so it may not begin one of its own: a RETURN there
+    would replace the value or failure already leaving, and a PANIC would replace the error
+    being unwound. The catalog carried E4009 with no fire site, and both forms compiled.
+    """
     if not ces._ces:
         return
     from compiler.common.ast_node_index import _child_field_names, _children_of
     from compiler.common.ces import RecoverableError
 
     def _walk(node):
+        """Does:    yields `node` and then every node below it, depth first in field order,
+                 without entering a LAMBDA's body.
+        When:    _report_finally_exits, both to find each TRY and to search its FINALLY block.
+        Expects: node: an AST node.
+        Returns: a generator of nodes; a LambdaExpr is yielded but nothing under it.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         yield node
         if type(node).__name__ == "LambdaExpr":
             return
@@ -951,66 +1098,35 @@ def _report_finally_exits(program: "Program") -> None:
                                 pass
 
 
-# ── Field-derived descent (Phase 7 step 9) ───────────────────────────────────
+# ── Field-derived descent ───────────────────────────────────
 # The statement and expression walks below used to name the fields they descend
 # through, and the names went stale as the AST grew. These read the node's own
 # dataclass fields instead, skipping the same back-references the shared node
 # index skips (`ast_node_index.EXCLUDED_FIELDS`: the hoist plans alias nodes
 # already in the tree). A TypeRef is not walked: it is a type, not a value.
 
-# Moved to `control_flow_scope` in Phase 7 step 12, so the other ordered walks
-# share one definition; the local names stay so this module's walks read as before.
+# Defined in `control_flow_scope`, so every ordered walk shares one definition;
+# the local names keep this module's walks readable.
 from compiler.analyze.control_flow_scope import (  # noqa: E402
     child_values as _child_values,
     expression_children as _expression_children,
     is_clause_node as _is_clause_node,
     is_expression_node as _is_expression_node,
     is_statement_node as _is_statement_node,
+    statement_blocks as _statement_blocks,
 )
-
-# DEAD-CANDIDATE 2026-10-08 — moved verbatim to control_flow_scope (above).
-# _LEAF_FIELDS = frozenset({"nid", "line", "col", "end_line", "end_col",
-#                           "source_file", "was_parenthesized"})
-#
-#
-# def _is_statement_node(v) -> bool:
-#     return (dataclasses.is_dataclass(v) and not isinstance(v, type)
-#             and (type(v).__name__.endswith("Stmt") or type(v).__name__ == "VarDecl"))
-#
-#
-# def _is_clause_node(v) -> bool:
-#     return (dataclasses.is_dataclass(v) and not isinstance(v, type)
-#             and type(v).__name__.endswith("Clause"))
-#
-#
-# def _is_expression_node(v) -> bool:
-#     return (dataclasses.is_dataclass(v) and not isinstance(v, type)
-#             and not _is_statement_node(v) and not _is_clause_node(v)
-#             and type(v).__name__ not in ("TypeRef", "Token"))
-#
-#
-# def _child_values(node) -> list:
-#     """The node's field values, in field order, minus leaves and back-references."""
-#     kind = type(node).__name__
-#     return [getattr(node, f.name, None) for f in dataclasses.fields(node)
-#             if f.name not in _LEAF_FIELDS and (kind, f.name) not in EXCLUDED_FIELDS]
-#
-#
-# def _expression_children(stmt) -> list:
-#     """Every expression a statement holds directly — single or in a list."""
-#     out: list = []
-#     for v in _child_values(stmt):
-#         if _is_expression_node(v):
-#             out.append(v)
-#         elif isinstance(v, list):
-#             out.extend(e for e in v if _is_expression_node(e))
-#     return out
 
 
 def _walk_nested(node, ctx) -> None:
-    """A statement's nested statements, blocks and clauses, in field order; a
-    clause's own expressions (an IF's condition, a VALUE MATCH arm's pattern)
-    are walked before its body."""
+    """Does:    walks a statement's nested statements, blocks and clauses, in field order.
+    When:    _walk_stmt, after the statement's own checks; _walk_clause, after the clause's
+             own expressions.
+    Expects: node: a statement or clause node. ctx: the walk context tuple.
+    Returns: nothing.
+    Mutates: nothing of its own; the checks it reaches stamp and vouch.
+    Fails:   a list mixing statements with other values walks only its clauses.
+    Errors:  none of its own; every check _walk_stmt and _walk_clause reach can report.
+    """
     for v in _child_values(node):
         if _is_statement_node(v):
             _walk_stmt(v, ctx)
@@ -1026,6 +1142,15 @@ def _walk_nested(node, ctx) -> None:
 
 
 def _walk_clause(clause, ctx) -> None:
+    """Does:    walks a clause: its own expressions first (an IF's condition, a VALUE MATCH
+             arm's pattern), then its body.
+    When:    _walk_nested, for each clause a statement holds.
+    Expects: clause: a clause node. ctx: the walk context tuple.
+    Returns: nothing.
+    Mutates: nothing of its own; the checks it reaches stamp and vouch.
+    Fails:   never.
+    Errors:  none of its own; every check _walk_expr and _walk_nested reach can report.
+    """
     for e in _expression_children(clause):
         _walk_expr(e, ctx)
     _walk_nested(clause, ctx)
@@ -1040,27 +1165,80 @@ _IN_LAMBDA_SLOT = 15
 
 
 def _lambda_ctx(ctx):
+    """Does:    marks a walk context as inside a LAMBDA, by setting slot 15.
+    When:    _walk_expr, on entering a LambdaExpr's children.
+    Expects: ctx: the walk context tuple.
+    Returns: ctx itself when it already has slot 15; otherwise a copy padded with None up to
+             slot 15, which holds True.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Inside a lambda a RETURN answers to the lambda, so the enclosing method's return
+    contract is not consulted; every other check keeps the enclosing body's context.
+    """
     if len(ctx) > _IN_LAMBDA_SLOT:
         return ctx
     return tuple(ctx) + (None,) * (_IN_LAMBDA_SLOT - len(ctx)) + (True,)
 
 
 def _in_lambda(ctx) -> bool:
+    """Does:    tests whether a walk context is inside a LAMBDA body.
+    When:    _walk_stmt, before applying the enclosing method's RETURN checks.
+    Expects: ctx: the walk context tuple.
+    Returns: True when slot 15 exists and is set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return len(ctx) > _IN_LAMBDA_SLOT and bool(ctx[_IN_LAMBDA_SLOT])
 
 
 def _walk_block(stmts: list, ctx) -> None:
-    """Dispatch each statement in `stmts` to `_walk_stmt`."""
+    """Does:    walks each statement of a block in order.
+    When:    diagnose_expr_types for every body; _walk_nested and _walk_expr for nested
+             blocks.
+    Expects: stmts: a list of statements. ctx: the walk context tuple.
+    Returns: nothing.
+    Mutates: nothing of its own; the checks it reaches stamp and vouch.
+    Fails:   never.
+    Errors:  none of its own; every check _walk_stmt reaches can report.
+    """
     for s in stmts:
         _walk_stmt(s, ctx)
 
 
 def _walk_stmt(stmt, ctx) -> None:
-    """Walk every expression-bearing attribute and every nested block on
-    `stmt`, recursing into sub-expressions and sub-blocks. Fires the
-    family checks via `_walk_expr` on each visited BinaryExpr/UnaryExpr.
-    Statement-level type checks (E4014 FOR bounds) fire here before
-    the generic recursion."""
+    """Does:    checks one statement: marks an exempt complex-literal RHS, walks every
+             expression it holds, runs the statement-level checks, then recurses into its
+             nested blocks and clauses.
+    When:    _walk_block, _walk_nested, and _walk_expr for a statement inside an expression.
+    Expects: stmt: a statement node. ctx: the walk context tuple diagnose_expr_types builds
+             (0 expression types, 2 class names, 3 source file, 4 enclosing callable, 5
+             class, 6 classes by name, 7 local classes, 8 interface names, 9 conversion
+             registry, 10 assignment targets, 11 callee index, 12 type hierarchy, 13 struct
+             names, 14 a conversion OPERATOR's target, 15 the in-LAMBDA flag).
+    Returns: nothing.
+    Mutates: `_complex_rhs_ok` on a complex literal at the top of a declaration, assignment
+             or RETURN; the verdict ledger (STRING_NOT_MUTATED); whatever its checks stamp.
+    Fails:   the RETURN checks are skipped outside a method and inside a LAMBDA.
+    Errors:  E8014 for a write through a subscript of a bare String, fatal, so the build
+             fails. Its checks report their own codes, among them E4014 (FOR bounds), E5025,
+             E4115 (loop counter width), E2020/E3023, W10096, W10097, E2017, E2052/E2053,
+             E2151, E5013/E5022/E5009,
+             E4012, E4013, E4031, E2057/E2074 for PANIC arguments, E2002, E1027 and E2007.
+
+    Operator legality runs first: every expression the statement holds is checked before any
+    destination-conformance check, so `int32 r = f32 BAND i32` reports the missing operator
+    (E2031), not a narrowing it cannot fix (E2007). An operator that does not exist has no
+    result, and a result that does not exist cannot conform to anything. Only the expression
+    walk moved; the nested-block recursion stays last, so an enclosing statement still
+    reports before the statements inside it. The expressions and nested parts are read from
+    the node's own fields: the named lists this replaced missed an indexed assignment's
+    target, a REPEAT count, a SYNCHRONIZED mutex, a C-style FOR's condition, init and step,
+    VALUE MATCH's DEFAULT arm, both WHEN IMPLEMENTS arms and every VALUE MATCH arm's
+    pattern.
+    """
     expr_types = ctx[0]
     source_file = ctx[3] if len(ctx) > 3 else ""
     # E2120 (SCAFFOLD, number/complex) — a bare two-part complex literal is
@@ -1081,11 +1259,10 @@ def _walk_stmt(stmt, ctx) -> None:
     elif isinstance(stmt, MultiReturnStmt):
         for _e in getattr(stmt, "exprs", None) or []:
             _mark_complex_rhs_ok(_e)
-    # ── OPERATOR LEGALITY RUNS FIRST (Phase 8 family #3, Brian's ruling R4,
-    # 2026-09-19) ────────────────────────────────────────────────────────────
+    # ── OPERATOR LEGALITY RUNS FIRST ──────────────────────────────────────────
     #
-    # This block used to sit at the BOTTOM of this function, after every
-    # statement-level destination-conformance check. That order told the
+    # This block does not sit at the BOTTOM of this function, after every
+    # statement-level destination-conformance check. That order would tell the
     # developer to convert their way out of an operator that does not exist:
     #
     #     int32   r = f32 BAND i32     ->  E2007  "narrowing conversion requires…"
@@ -1098,20 +1275,22 @@ def _walk_stmt(stmt, ctx) -> None:
     # is answered BEFORE the destination is consulted, at every position — a
     # declaration, an assignment, a return, an indexed write.
     #
-    # Only the EXPRESSION attributes moved. The nested-BLOCK recursion stays at
+    # Only the EXPRESSION attributes run first. The nested-BLOCK recursion stays at
     # the bottom, so an enclosing statement is still reported before the
     # statements inside it — moving that too would have an error deep in an `IF`
     # body outrank the condition that guards it.
     #
-    # Every expression the statement holds, in field order (Phase 7 step 9). The
-    # list this replaces named ten fields and three list fields, so an indexed
+    # Every expression the statement holds, in field order, so an indexed
     # assignment's TARGET, a REPEAT count, a SYNCHRONIZED mutex and a C-style FOR's
-    # condition were never checked.
+    # condition are checked too.
     for e in _expression_children(stmt):
         _walk_expr(e, ctx)
     # E4014 — a FOR loop counts, so its bounds must be whole numbers.
     if isinstance(stmt, ForStmt):
         _check_for_bounds(stmt, expr_types, source_file)
+    # E4115 — a loop counter narrower than the bound it runs to.
+    if isinstance(stmt, (WhileStmt, DoWhileStmt, CStyleForStmt)):
+        _check_loop_counter_width(stmt, expr_types, source_file)
     # E5025 — object-array slot relocation must use `:=` (move), not `=`.
     if isinstance(stmt, IndexedAssignStmt):
         _check_object_array_slot_relocation(stmt, ctx)
@@ -1148,14 +1327,14 @@ def _walk_stmt(stmt, ctx) -> None:
         _check_assign_init_form(
             stmt, expr_types, cn, inames, source_file, ctx[5] if len(ctx) > 5 else None
         )
-    # E2020 / E3023 — the indexed-target arm (`arr[i] = owning`; Bug #144).
+    # E2020 / E3023 — the indexed-target arm (`arr[i] = owning`).
     if isinstance(stmt, IndexedAssignStmt):
         cn = ctx[2] if len(ctx) > 2 else set()
         inames = ctx[8] if len(ctx) > 8 else set()
         _check_indexed_assign_init_form(
             stmt, expr_types, cn, inames, source_file, ctx[5] if len(ctx) > 5 else None
         )
-    # W10096 (#56) — the ASSIGNMENT arm of the conversion rule. All three scalar
+    # W10096 — the ASSIGNMENT arm of the conversion rule. All three scalar
     # forms; the declaration arm is `_check_numeric_coercion` under `VarDecl`.
     if isinstance(stmt, (AssignStmt, SelfAssignStmt, IndexedAssignStmt, MultiAssignStmt)):
         _check_assign_coercion(
@@ -1180,17 +1359,17 @@ def _walk_stmt(stmt, ctx) -> None:
             stmt.expr, _tgt, ctx[4] if len(ctx) > 4 else None, expr_types, source_file
         )
     # E2017 — RETURN expression type must match declared return type.
-    # E2052/E2053 (Bug #134) — RETURN value-presence + arity vs declared return.
+    # E2052/E2053 — RETURN value-presence + arity vs declared return.
     if isinstance(stmt, ReturnStmt):
         method_or_init = ctx[4] if len(ctx) > 4 else None
         # A RETURN inside a LAMBDA returns from the lambda, not from the method
-        # that holds it; the method's return contract does not apply (Phase 7
-        # step 9 — the walk began entering lambda bodies).
+        # that holds it; the method's return contract does not apply (the walk
+        # enters lambda bodies).
         if isinstance(method_or_init, MethodDecl) and not _in_lambda(ctx):
             _check_return_type(stmt, method_or_init, expr_types, source_file)
             _check_return_shape(stmt, method_or_init, source_file)
-            # W10095 — returning a char of a different code-unit type than the
-            # declared return (clang -Wcharacter-conversion parity). Skip the
+            # E2151 — a returned char literal must fit the declared char return's
+            # code unit; nothing else is checked here. Skip the
             # pipe/multi/reference return shapes (as _check_return_type does).
             if not (
                 getattr(method_or_init, "extra_returns", None)
@@ -1220,14 +1399,7 @@ def _walk_stmt(stmt, ctx) -> None:
         method_or_init = ctx[4] if len(ctx) > 4 else None
         if isinstance(method_or_init, MethodDecl) and not _in_lambda(ctx):
             _check_return_shape(stmt, method_or_init, source_file)
-    # E5012 — FOREACH requires an iterable receiver (collection or
-    # collection-storage shorthand). E5013 — FOR IN requires an
-    # array-shaped receiver in V1.
-    # DEAD-CANDIDATE 2026-08-18 — FOREACH was withdrawn from V1 on 2026-08-18 and is rejected at parse (E1163), so nothing can construct a ForEachStmt and this code is unreachable.
-    # Restore with the E5012 catalog entry when #68 relights FOREACH (V3).
-    # if isinstance(stmt, ForEachStmt):
-    #     _check_foreach_iterable(stmt, expr_types, source_file,
-    #                             ctx[6] if len(ctx) > 6 else {})
+    # E5013 — FOR IN requires an array-shaped receiver in V1.
     if isinstance(stmt, ForInStmt):
         _check_for_in_array(stmt, expr_types, source_file, ctx[6] if len(ctx) > 6 else {})
     # E4012/E4020 — MATCH target must produce a value. E4013 —
@@ -1238,6 +1410,8 @@ def _walk_stmt(stmt, ctx) -> None:
         _check_match_target_value(stmt, expr_types, source_file)
         _check_match_duplicate_when(stmt, source_file)
     if isinstance(stmt, ValueMatchStmt):
+        if stmt.expr is not None:
+            _check_match_target_value(stmt, expr_types, source_file)
         _check_value_match_duplicate(stmt, source_file)
         _check_value_match_type_arm(stmt, ctx[2] if len(ctx) > 2 else (), source_file)
     # E2057 / E2074 — `PANIC Cls(args)` constructs the error it raises, so its
@@ -1288,15 +1462,15 @@ def _walk_stmt(stmt, ctx) -> None:
             ctx[5] if len(ctx) > 5 else None,
             expr_types,
         )
-        # Part F: numeric coercion — constant range (E1027, extends Bug #131
+        # Numeric coercion — constant range (E1027, extended
         # to folded literal arithmetic) + implicit-widening / narrowing-or-
         # sign-mix (E2007). Subsumes the old bare-literal-only range check.
         _check_numeric_coercion(
             stmt, expr_types, ctx[3] if len(ctx) > 3 else "", ctx[14] if len(ctx) > 14 else None
         )
-        # W10095 — implicit cross-char-type conversion (clang -Wcharacter-conversion
-        # parity). `char16 u = someChar8` → use an explicit AS/INTO. Variable/expr
-        # RHS only (literals context-type to the target). Bug-handoff Part-F site.
+        # E2151 — a char literal bound to a char slot must fit the slot's code
+        # unit; that is all this call checks now (a cross-width char conversion
+        # is E10096, from _check_numeric_coercion above).
         _check_char_conversion(
             stmt.type,
             stmt.init,
@@ -1307,7 +1481,7 @@ def _walk_stmt(stmt, ctx) -> None:
         )
     # Statements with nested blocks and clauses — recursed AFTER the statement's
     # own checks, so an enclosing statement still reports before the statements
-    # inside it. Derived from the node's fields (Phase 7 step 9): the names this
+    # inside it. Derived from the node's fields: the names this
     # replaces missed VALUE MATCH's DEFAULT arm, both WHEN IMPLEMENTS arms, a
     # C-style FOR's init and step, and every VALUE MATCH arm's pattern (a
     # `WhenValueClause` holds `pattern`; the walk read `cond`).
@@ -1315,9 +1489,30 @@ def _walk_stmt(stmt, ctx) -> None:
 
 
 def _walk_expr(expr, ctx) -> None:
-    """Recurse through an expression tree; fire diagnostics on the
-    relevant BinaryExpr/UnaryExpr ops + receiver-type expression
-    checks (E2024)."""
+    """Does:    checks an expression tree: operands before their operator, then the per-kind
+             checks (field access, subscript, CREATE, method call, collection literal,
+             conversion, complex literal), then every child.
+    When:    _walk_stmt and _walk_clause for each expression they hold; diagnose_expr_types
+             for a CONSTANT initializer; itself, recursively.
+    Expects: expr: an expression node, or None. ctx: the walk context tuple.
+    Returns: nothing.
+    Mutates: the verdict ledger (FORMAT_CALL_WELLFORMED, COMPLEX_PARENTHESIZED); whatever its
+             checks stamp (`ConvertExpr.is_fallible` among them).
+    Fails:   does nothing for None. A LAMBDA's children are walked with the in-LAMBDA
+             context.
+    Errors:  E2120 for a nested, unparenthesized two-part complex literal, reported without
+             stopping and carrying a parenthesise fix. Its checks report their own codes,
+             among them E2024, E2056, E5018, E2057, E8008, E2062, E2023, E7018, E5015, E2021,
+             E8020, E8022, E5026, E2022, E2086, E2087, E2105, E2106 and every operand code of
+             _check_binary and _check_unary.
+
+    E2120 (number/complex): a two-part complex literal (`real +- coeff im`) found here is a
+    nested sub-operand, since the bare top-level RHS is marked exempt in _walk_stmt, and it
+    must be parenthesized so its boundary is unambiguous under a tighter operator
+    (constitution I.C(f)). Pure-imaginary literals (`4im`, `im`) and parenthesized ones
+    are fine. The children are read from the node's fields, so a LAMBDA's body and an N-D
+    subscript's coordinates are reached too.
+    """
     if expr is None:
         return
     if isinstance(expr, BinaryExpr):
@@ -1337,13 +1532,13 @@ def _walk_expr(expr, ctx) -> None:
         # primitives are legal (`5->toString()`); field access is not.
         _check_non_object_field(expr, ctx[0], src)
     if isinstance(expr, IndexExpr):
-        # E2056 (Bug #134) — subscript on a scalar primitive (non-indexable).
+        # E2056 — subscript on a scalar primitive (non-indexable).
         _check_index_receiver(expr, ctx[0], src)
-        # E5018 (Bug #285) — statically-negative literal subscript on a GENUINE
+        # E5018 — statically-negative literal subscript on a GENUINE
         # indexed sequence (array / String / ByteBuffer), NOT a user operator[] key.
         _check_negative_index(expr, ctx[0], src)
     if isinstance(expr, CreateExpr):
-        # E2057 (Bug #134) — CREATE arg count must match an INIT (local classes).
+        # E2057 — CREATE arg count must match an INIT (local classes).
         local_classes = ctx[7] if len(ctx) > 7 else {}
         _check_create_args(
             expr,
@@ -1358,11 +1553,11 @@ def _walk_expr(expr, ctx) -> None:
         # Runs first so the String-method case gets its more-specific message
         # before the general method-on-primitive check below fires.
         _check_string_method_on_non_string(expr, ctx[0], src)
-        # E2062 (Bug #132) — Stdio print-builtin argument-count check.
+        # E2062 — Stdio print-builtin argument-count check.
         _check_print_builtin_arity(expr, ctx[0], src)
-        # E2023 (Bug #134 callPrimitive) — any method call on a primitive.
+        # E2023 — any method call on a primitive.
         _check_method_on_primitive(expr, ctx[0], src)
-        # E7018 (Bug #218) — method-call arg-count mismatch (local classes).
+        # E7018 — method-call arg-count mismatch (local classes).
         _check_method_call_args(
             expr, ctx[0], ctx[7] if len(ctx) > 7 else {}, ctx[11] if len(ctx) > 11 else None
         )
@@ -1377,7 +1572,7 @@ def _walk_expr(expr, ctx) -> None:
             ctx[6] if len(ctx) > 6 else None,
         )
         _check_method_arg_kinds(expr, ctx[0], ctx[7] if len(ctx) > 7 else {})
-        # E2021 (Bug #247) — wrong-type arg to a TYPE-PARAM param of an
+        # E2021 — wrong-type arg to a TYPE-PARAM param of an
         # instantiated generic (`Set[int32,…]->add("string")`); kernel/dep
         # generics that the local-class E2021 path skips.
         _check_generic_method_arg_type(expr, ctx[0], ctx[6] if len(ctx) > 6 else {}, src)
@@ -1396,7 +1591,7 @@ def _walk_expr(expr, ctx) -> None:
         # E2022 — collection-literal elements must be the same type.
         _check_array_lit_uniformity(expr, ctx[0], src)
         # E10096/E2139/E2145/E2002 — each ELEMENT crosses into the slot's
-        # element type and takes the scalar arm's admission (Phase 8).
+        # element type and takes the scalar arm's admission.
         _check_array_lit_elements(expr, ctx[0], src, ctx[14] if len(ctx) > 14 else None)
     if isinstance(expr, ConvertExpr):
         # E2086/E2087 — `value AS/INTO T` use-site resolution.
@@ -1406,7 +1601,7 @@ def _walk_expr(expr, ctx) -> None:
         # (`real ± coeff im`) found here is a nested sub-operand (the bare
         # top-level RHS is marked exempt in _walk_stmt) and must be
         # parenthesized so its boundary is unambiguous under a tighter operator
-        # (constitution I.C(f), Brian 2026-06-24). Pure-imaginary literals
+        # (constitution I.C(f)). Pure-imaginary literals
         # (`4im` / `im`, real is None) and parenthesized ones are fine.
         if (
             getattr(expr, "real", None) is None
@@ -1415,8 +1610,8 @@ def _walk_expr(expr, ctx) -> None:
         ):
             _vouch_claim(expr, "COMPLEX_PARENTHESIZED")
         elif ces._ces:
-            # #15 Phase 5 — `at=expr` supplies the real column and the
-            # literal's extent (this site passed a hardcoded col 0), and the
+            # `at=expr` supplies the real column and the
+            # literal's extent (not a hardcoded col 0), and the
             # extent is what makes the fix possible: parenthesising needs to
             # know exactly where the literal starts and ends.
             from compiler.common.fixits import wrap_node
@@ -1431,7 +1626,7 @@ def _walk_expr(expr, ctx) -> None:
                 at=expr,
                 fix=_fix,
             )
-    # Recurse into every child, derived from the node's fields (Phase 7 step 9).
+    # Recurse into every child, derived from the node's fields.
     # The six names this replaces (`obj`, `expr`, `index`, `value`, `args`,
     # `elements`) never reached a LAMBDA's body, an N-D subscript's coordinates,
     # or any expression kind that keeps its children under another name.
@@ -1451,20 +1646,28 @@ def _walk_expr(expr, ctx) -> None:
 
 
 # ── E2086 / E2087 conversion use-site resolution ──────────────────────────
-# RELOCATED from the first-gen emitter (_emit_ConvertExpr, emit/emitter.py:9063;
-# the evir emitter is error-code-free). A `value AS/INTO T` use site resolves
-# against the merged (src,tgt)->kind registry built by the conversion-coherence
-# pass. E2086: no conversion declared for the pair. E2087: `INTO` (lossless)
-# demanded, but only an `AS` (lossy) conversion is declared. Both non-fatal
-# (report_error), matching first-gen. Conservative on an unresolved source type
-# (skip rather than risk a false E2086) — e.g. a method-call-return source or a
-# WHEN-IS-narrowed type-parameter source that expr_typing didn't reduce to the
-# narrowed class. (The emitter's extra resolution fallbacks aren't replicated;
-# their absence only ever suppresses a report, never invents one.)
+# Checked here because the evir emitter carries no error codes. A `value AS/INTO T` use
+# site resolves against the merged (src,tgt)->kind registry built by the
+# conversion-coherence pass. E2086: no conversion declared for the pair. E2087: `INTO`
+# (lossless) demanded, but only an `AS` (lossy) conversion is declared. Both non-fatal
+# (report_error). Conservative on an unresolved source type (skip rather than risk a
+# false E2086) — e.g. a method-call-return source or a WHEN-IS-narrowed type-parameter
+# source that expr_typing didn't reduce to the narrowed class. (The emitter's extra
+# resolution fallbacks aren't replicated; their absence only ever suppresses a report,
+# never invents one.)
 
 
 def _vouch_conversion(expr, form_matches: bool) -> None:
-    """CONVERSION_EXISTS, and CONVERSION_FORM_MATCHES when the form is right."""
+    """Does:    vouches CONVERSION_EXISTS for a conversion, and CONVERSION_FORM_MATCHES
+             when its AS/INTO keyword is the right one.
+    When:    _check_convert_expr and _check_foreign_scalar_convert, on their positive
+             branches.
+    Expects: expr: the ConvertExpr. form_matches: whether the keyword fits the pair.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, under the rule name "expr_diagnostics".
+    Fails:   does nothing when no verdict ledger is open.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.obligations import CONVERSION_EXISTS, CONVERSION_FORM_MATCHES
     from compiler.analyze.acceptance.proof import vouch
 
@@ -1478,8 +1681,8 @@ _INTEGER_NAMES = primitives.names_of_kind("signed_int", "unsigned_int")
 
 def foreign_scalar_names(program) -> frozenset:
     """Does:    names every FOREIGN_TYPE the C catalog classified as a scalar (`nfds_t`).
-    When:    the conversion check and the foreign-scalar rule pass, deciding whether a type
-             is a foreign scalar.
+    When:    _check_convert_expr, deciding whether either side of a conversion is a foreign
+             scalar; foreign_scalar_diagnostics.diagnose_foreign_scalars.
     Expects: program: the analyzed program, or None.
     Returns: the set of Envzn names; empty with no program or no catalog (`--single`).
     Mutates: nothing.
@@ -1496,18 +1699,18 @@ def foreign_scalar_names(program) -> frozenset:
 def _check_foreign_scalar_convert(
     expr, src: "str | None", tgt: "str | None", kind, scalars, source_file: str = ""
 ) -> None:
-    """Does:    rules on `x AS F`, `x INTO F`, `f AS T` and `f INTO T` for a foreign scalar F
-             (foreign-scalar-type-design §4.1, §4.2; decisions D2).
+    """Does:    rules on `x AS F`, `x INTO F`, `f AS T` and `f INTO T` for a foreign scalar F.
     When:    _check_convert_expr, when either side is a foreign scalar.
     Expects: expr: the ConvertExpr. src, tgt: the two head names. kind: "AS" | "INTO".
              scalars: every foreign scalar's name. source_file: where the expression is.
-    Returns: None.
+    Returns: nothing.
     Mutates: expr.is_fallible for an AS; the acceptance ledger through _vouch_conversion.
-    Fails:   never.
+    Fails:   a pair of the same type is admitted at once.
     Errors:  E2086 for a pair with no conversion: INTO a foreign scalar (its width is
              unknown, so no INTO can promise totality), INTO any integer but int128 out of
              one, or a partner that is not an integer. E2105 for `f AS int128`, which is
-             total and owes INTO.
+             total and owes INTO. Both are reported without stopping, and only when a CES
+             engine is active.
 
     The one principle: a conversion is legal or illegal the same way on every platform;
     only its runtime outcome may depend on the platform.
@@ -1550,6 +1753,36 @@ def _check_foreign_scalar_convert(
 
 
 def _check_convert_expr(expr, ctx) -> None:
+    """Does:    resolves a `value AS T` / `value INTO T` use site against the conversion
+             registry, stamps its fallibility, and checks that the keyword fits the pair.
+    When:    _walk_expr, on each ConvertExpr.
+    Expects: expr: the ConvertExpr. ctx: the walk context tuple; slot 9 is the merged
+             (source, target) -> kind registry the conversion-coherence pass built.
+    Returns: nothing.
+    Mutates: expr.is_fallible for a fallible registered pair and for a fallible assembled
+             decimal128 source; the verdict ledger through _vouch_conversion.
+    Fails:   does nothing with no registry, an unresolved source type, an empty type token,
+             or a type parameter its qualifier does not pin (the check is deferred to each
+             template instance, never waived).
+    Errors:  E2106 for `complex AS <real>`; E2086 for a pair with no registered operator;
+             E2105 for a lossless pair spelled AS (a widening, a declared INTO, or a total
+             decimal128 source); E2087 for INTO on a pair only an AS operator converts. Each
+             is reported without stopping. A foreign-scalar pair goes to
+             _check_foreign_scalar_convert. A CompilerInvariantError from _declared
+             propagates.
+
+    A type parameter pinned by its qualifier to one primitive IS that primitive inside the
+    template, and the registry is keyed on concrete names, so it is resolved first: without
+    that, `K IS binary` would make every `buf[i] INTO uint64` in StringKeyedDictionary an
+    E2086. The enclosing method's qualifier is consulted before the class's (I.K.ix).
+    A widening still needs a registered operator: an explicit conversion always lowers to an
+    operator call, so an unregistered pair fails closed as E2086. Conversions
+    INTO decimal128 are compiler-assembled and have no registry entry; the fallible half is
+    stamped before returning, and only the total half's AS is refused. The conversions
+    reference tabulates the fallible half as INTO, which disagrees with this code and with
+    decimal128Smoke; that open question is not settled here. The evir emitter carries no
+    error codes, so the check lives here.
+    """
     registry = ctx[9] if len(ctx) > 9 else None
     if not registry:
         return
@@ -1561,7 +1794,7 @@ def _check_convert_expr(expr, ctx) -> None:
     # primitive inside the template, and the registry is keyed on concrete names
     # — so resolve before the lookup. Without this, `K IS binary` made every
     # `buf[i] INTO uint64` in StringKeyedDictionary an E2086, while the same
-    # expression on a literal `binary` compiled (2026-09-15).
+    # expression on a literal `binary` compiled.
     #
     # Both the enclosing CLASS and the enclosing METHOD are consulted: a generic
     # method carries its own qualifier (I.K.ix), and its parameter shadows the
@@ -1570,6 +1803,16 @@ def _check_convert_expr(expr, ctx) -> None:
     _encl_c = ctx[5] if len(ctx) > 5 else None
 
     def _resolve_param(nm):
+        """Does:    maps a type parameter its qualifier pins to one primitive onto that
+                 primitive's name.
+        When:    _check_convert_expr and _unbound_param, before the registry lookup.
+        Expects: nm: a head type name, or None or "".
+        Returns: the pinned primitive's name when the enclosing method, or failing that the
+                 class, binds `nm` with a pinning qualifier; otherwise `nm` unchanged.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if not nm:
             return nm
         for _owner in (_encl_m, _encl_c):
@@ -1583,10 +1826,19 @@ def _check_convert_expr(expr, ctx) -> None:
 
     # A type parameter its qualifier does NOT pin has no conversion of its own:
     # which operator `src[i] INTO T` binds depends on what T is. The generic body
-    # is never emitted (#76) — each instance is a concrete copy analyzed in the
+    # is never emitted — each instance is a concrete copy analyzed in the
     # full run, where this check sees the real pair and fails closed there. So
-    # the check is deferred to the instance, never waived (Brian, 2026-11-03).
+    # the check is deferred to the instance, never waived.
     def _unbound_param(nm):
+        """Does:    tests whether a name is a type parameter of the enclosing method or class
+                 that no qualifier pins to a primitive.
+        When:    _check_convert_expr, to defer the check to each template instance.
+        Expects: nm: a head type name, or None or "".
+        Returns: True for such a parameter; False otherwise, and for None or "".
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (
             bool(nm)
             and _resolve_param(nm) == nm
@@ -1607,7 +1859,7 @@ def _check_convert_expr(expr, ctx) -> None:
     source_file = ctx[3] if len(ctx) > 3 else ""
     line = getattr(expr, "line", 0) or 0
     kind = getattr(expr, "kind", None)
-    # A FOREIGN_TYPE scalar (`Nfds`, foreign-scalar-type-design §4). Its width is the
+    # A FOREIGN_TYPE scalar (`Nfds`). Its width is the
     # platform's, so the program cannot know it, and a conversion must be legal or
     # illegal the same way everywhere. Compiler-assembled, like decimal128 above:
     # a module-local type has no kernel CONVERSIONS host.
@@ -1631,10 +1883,10 @@ def _check_convert_expr(expr, ctx) -> None:
     # from needing a registered operator: an explicit `x INTO T` / `x AS T`
     # ALWAYS lowers to a `<ns>::<fn>(value)` conversion-operator call (the
     # emitter has no intrinsic widening path), so a widening with no registered
-    # OPERATOR INTO would emit malformed C++ (Bug #233 — int8 INTO int32 →
-    # E9028). Fail closed: an unregistered pair is a located E2086 at analysis
-    # time, never reaching emit. The lossless integer/float widenings are now
-    # registered as total operators in PrimitiveConversions.ev (Bug #233/#234).
+    # OPERATOR INTO would emit malformed C++ (int8 INTO int32 → E9028). Fail
+    # closed: an unregistered pair is a located E2086 at analysis time, never
+    # reaching emit. The lossless integer/float widenings are registered as total
+    # operators in PrimitiveConversions.ev.
     is_widening = primitives.widens_to(head_name(src_t) or "", head_name(tgt_t) or "")
     # Conversions INTO decimal128 are compiler-assembled (no registry operator):
     # the kernel can't construct a value-class primitive, so build_ir lowers each
@@ -1642,48 +1894,45 @@ def _check_convert_expr(expr, ctx) -> None:
     # the AS/INTO coherence below): String (fallible parse) and the integer
     # primitives (exact widen). float/number/complex land here as they're added.
     if tgt == "decimal128" and src in _ASSEMBLED_DECIMAL_SRC:
-        # STAMP THE FALLIBILITY, then return — Brian's ruling R5, 2026-09-19.
-        # The KEYWORD is right as written: `docs/CONVERSIONS.md` §5 states the
-        # inbound decimal set deliberately as the LOSSLESS-FALLIBLE cell —
+        # STAMP THE FALLIBILITY, then return. The KEYWORD is right as written: the
+        # inbound decimal set is deliberately the LOSSLESS-FALLIBLE cell —
         # "exact-when-representable, else FAILURE, never a silent round" — so it
-        # is `INTO`, not `AS`, and that axis is not what was broken.
+        # is `INTO`, not `AS`.
         #
-        # What was broken is the SHAPE. A fallible conversion returns the
+        # What matters here is the SHAPE. A fallible conversion returns the
         # pipe-XOR `(T value | STATUS status)` of I.M.i and must be consumed as
         # the condition of an `IF`/`WHILE`; using it as a plain value is E6064,
         # fired by `pipe_caller_diagnostics` off exactly this `is_fallible`
         # stamp. A REGISTERED pair gets stamped ~20 lines below, from
-        # `entry.fallible`. An ASSEMBLED pair has no registry entry, and this
-        # exemption returned BEFORE the stamp — so `decimal128 d = (f INTO
-        # decimal128)` passed analysis and emitted a
+        # `entry.fallible`. An ASSEMBLED pair has no registry entry, so this
+        # exemption stamps it itself — otherwise `decimal128 d = (f INTO
+        # decimal128)` would pass analysis and emit a
         # `_EvTuple<Decimal128,_EvStatus>` into a bare `Decimal128` slot for
-        # clang to refuse. Same finding, same code and same walk as family #1's
-        # FALLIBLE-conversion-as-a-value row: a conversion is the same shape as
+        # clang to refuse. Same finding, same code and same walk as a fallible
+        # conversion used as a value anywhere: a conversion is the same shape as
         # a call. The TOTAL half (a ≤64-bit integer widening exactly) is not
         # stamped, because it genuinely returns a plain value.
         if src in _FALLIBLE_DECIMAL_SRC:
             expr.is_fallible = True
-        # The positive branches (Phase 9 of 11, step 4): a decimal is assembled
+        # The positive branches: a decimal is assembled
         # from this source, and the form matches unless a total one is spelled AS.
         _vouch_conversion(expr, form_matches=not (kind == "AS" and src in _TOTAL_DECIMAL_SRC))
-        # KEYWORD COHERENCE, which this arm used to skip on its way out — and
-        # skipping it is what made `i AS decimal128` compile into a shape with no
-        # meaning (Phase 8 family #2's full matrix, 2026-09-21: 8 BROKEN rows,
-        # clang reporting `no matching function for call to '_EvGet'`).
+        # KEYWORD COHERENCE, checked on the way out — skipping it would let
+        # `i AS decimal128` compile into a shape with no meaning (clang reporting
+        # `no matching function for call to '_EvGet'`).
         #
         # ONLY THE TOTAL HALF. The split above is the authority and it states the
         # keyword directly: an integer widens exactly into decimal128's 34 digits
         # and owes an `INTO`; everything else rounds, signals `inexact`, or
         # parses, and owes an `AS`. So `AS` is wrong for the eight ≤64-bit
         # members — and RIGHT for the fallible half, which is why int128/uint128
-        # ADMITTED in the same matrix where the other eight were BROKEN, and why
+        # are admitted where the other eight are refused, and why
         # `decimal128Smoke` spends a whole section on `float* AS decimal128`.
         #
-        # NOTE, unresolved: `docs/CONVERSIONS.md` §5 (hand-authored, outside the
-        # generated §2a region) tabulates the fallible half as `INTO`, which
-        # disagrees with both this code and that smoke. Flagged for Brian rather
-        # than settled here — deciding it either way is a language-rule change
-        # that moves a designed feature, not a bug fix.
+        # NOTE, unresolved: the conversions reference tabulates the fallible half
+        # as `INTO`, which disagrees with both this code and that smoke. It is not
+        # settled here — deciding it either way is a language-rule change that
+        # moves a designed feature, not a bug fix.
         if kind == "AS" and src in _TOTAL_DECIMAL_SRC and ces._ces:
             ces._ces.report_error(2105, source_file or "", line, 0, stop_compilation=False, at=expr)
         return
@@ -1702,8 +1951,7 @@ def _check_convert_expr(expr, ctx) -> None:
         if ces._ces:
             # `at=expr` — the ConvertExpr IS the offending construct, so the
             # caret covers `value INTO T` rather than pointing at column 0.
-            # Mandatory per adding-a-diagnostic.md Step 5; run_span_census
-            # CHECK A ratchets at=-less sites downward. (2026-08-25.)
+            # Mandatory; run_span_census CHECK A ratchets at=-less sites downward.
             ces._ces.report_error(2086, source_file or "", line, 0, stop_compilation=False, at=expr)
         return
     # The pair is convertible. Check AS/INTO coherence against its losslessness:
@@ -1726,18 +1974,33 @@ def _check_convert_expr(expr, ctx) -> None:
 
 
 # ── E5025 object-array slot relocation (`:=`-for-objects) ─────────────────
-# RELOCATED from the first-gen emitter (_emit_stmt_IndexedAssignStmt,
-# emit/emitter.py:5330; the evir emitter is error-code-free). An object-array
+# Checked here because the evir emitter carries no error codes. An object-array
 # cell is handle-stored (`_ObjectArray` backing — element is String / a class /
 # an interface), so `arr[i] = src` for an existing lvalue `src` would silently
 # clone the owning handle; the relocation must use `:=` (move). Construction
 # (`= CREATE`), clearing (`= NONE`), and rvalue results stay on `=` — they are
 # genuine moves, not relocations of an existing object. This `:=`-for-objects
-# rule is the one outward difference between `int32[]` and an object `T[]`
-# (Brian ruling, object-array migration 2026-06-08).
+# rule is the one outward difference between `int32[]` and an object `T[]`.
 
 
 def _check_object_array_slot_relocation(stmt, ctx) -> None:
+    """Does:    rejects `arr[i] = src` that relocates an existing object into an
+             object-array cell with `=`; the move is `:=`.
+    When:    _walk_stmt, on each IndexedAssignStmt.
+    Expects: stmt: the IndexedAssignStmt. ctx: the walk context tuple (slots 0, 2, 3, 8).
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for `:=`, for a right side that is not a VarRef, subscript, N-D
+             subscript or field access (CREATE, NONE and rvalue results are genuine moves),
+             or for a receiver that is not a growable (`T[]`, `T[N+]`) or N-D array of
+             String, a class or an interface; a fixed `T[N]` receiver is not checked.
+    Errors:  E5025, fatal, so the build fails.
+
+    An object-array cell is handle-stored, so `=` from an existing lvalue would silently
+    clone the owning handle. This `:=`-for-objects rule is the one outward difference between
+    `int32[]` and an object `T[]`. 1-D and N-D cells carry the identical rule (I.J.i(d)).
+    The evir emitter carries no error codes, so the check lives here.
+    """
     if getattr(stmt, "op", "=") != "=":
         return
     expr = getattr(stmt, "expr", None)
@@ -1774,15 +2037,12 @@ def _check_object_array_slot_relocation(stmt, ctx) -> None:
 
 
 # ── E8020 format-template spec/type-letter linter ─────────────────────────
-# RELOCATED from the first-gen emitter (_lint_format_template /
-# _scan_format_spec_type_letter / _check_spec_type_compat, emit/emitter.py:1148;
-# the evir emitter is error-code-free). The parser's E8005/E8011/E8017 family
-# already catches placeholder-index / arg-count mismatches on a literal
-# template; this is the *type-aware* check the parser can't make. stdio-spec.md
-# §4.5 / §4.4.1.
-# The arg types the integer-base letters (d/x/X/o/b) accept. DERIVED — the
-# hand-written set carried `char`, which is not a primitive (the characters are
-# char8/char16/char32).
+# Checked here because the evir emitter carries no error codes. The parser's
+# E8005/E8011/E8017 family already catches placeholder-index / arg-count
+# mismatches on a literal template; this is the *type-aware* check the parser
+# can't make. The arg types the integer-base letters (d/x/X/o/b) accept.
+# DERIVED — the hand-written set carried `char`, which is not a primitive (the
+# characters are char8/char16/char32).
 _FMT_NUMERIC_INT_TYPES: frozenset[str] = primitives.names_of_kind(*primitives.INT_KINDS, "char")
 # `binary`/`ByteBuffer`/`DynamicByteBuffer` accept the integer-base letters
 # (render each byte in that base).
@@ -1799,8 +2059,15 @@ _FMT_INT_ONLY_TYPE_LETTERS: frozenset[str] = frozenset({"d", "x", "X", "o", "b"}
 
 
 def _format_argument_count(expr) -> int:
-    """The arguments a format call hands its template — after the rewrite to
-    `CREATE Formatter(…)->format(template, args…)` the template is the first."""
+    """Does:    counts the arguments a format call hands its template.
+    When:    _walk_expr, vouching FORMAT_CALL_WELLFORMED only for at most nine ($1..$9).
+    Expects: expr: a MethodCallExpr.
+    Returns: the argument count; after the rewrite to `CREATE Formatter(...)->format(template,
+             args...)` the template, the first argument, is not counted.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     args = list(getattr(expr, "args", None) or [])
     obj = getattr(expr, "obj", None)
     if isinstance(obj, CreateExpr) and obj.class_name == "Formatter":
@@ -1809,14 +2076,27 @@ def _format_argument_count(expr) -> int:
 
 
 def _check_format_template(expr, expr_types: dict, source_file: str) -> bool:
-    """E8020 — fire when a literal `format()` template's spec type-letter is
-    incompatible with the corresponding arg's static type (e.g. `:x` on a
-    `float64`). Only literal (`StringLit`) receivers are linted; the runtime
-    `format` path on a dynamic template can't be checked statically.
+    """Does:    checks a literal `format()` template's specs against its arguments: a `:` that
+             opens no spec (E8022), and a type letter the argument's static type cannot take
+             (E8020, e.g. `:x` on a float64).
+    When:    _walk_expr, on each MethodCallExpr; tests/test_format_linter.
+    Expects: expr: a MethodCallExpr, before or after the format rewrite to
+             `CREATE Formatter()->format("...", <FormatArgument a>...)`. expr_types: the
+             resolved expression types. source_file: where the call is.
+    Returns: True when the template is well formed as far as can be known here: every spec
+             judged and fitting, or a dynamic template, which the runtime formats. False
+             for a method other than `format`, and for a spec that did not fit or could
+             not be judged.
+    Mutates: nothing.
+    Fails:   a non-literal template, an empty one, and the placeholder errors the parser
+             already reports (E8005, E8011, E8017) are passed over.
+    Errors:  E8022, reported with stop_compilation left on, so it raises
+             RecoverableError like a fatal and the build fails. E8020 through
+             _check_spec_type_compat, reported without stopping.
 
-    True when the template is well formed as far as it can be known here: every
-    spec judged and fitting its argument, or a dynamic template, which the runtime
-    formats (Phase 9 of 11, step 4)."""
+    Only a literal (StringLit) template is linted. This is the type-aware check the parser
+    cannot make. The evir emitter carries no error codes, so the check lives here.
+    """
     if getattr(expr, "method", None) != "format":
         return False
     obj = getattr(expr, "obj", None)
@@ -1864,7 +2144,7 @@ def _check_format_template(expr, expr_types: dict, source_file: str) -> bool:
         if i + 2 >= n or tmpl[i + 2] != ":":  # no `:spec`
             i += 2
             continue
-        # E8022 (gh #289): the `:` opens a spec, and nothing after it parses as
+        # E8022: the `:` opens a spec, and nothing after it parses as
         # one — the runtime would swallow the colon and print nothing for it. A
         # literal colon after a placeholder is `$:`.
         if _format_spec_length(tmpl, i + 3, n) == 0 and ces._ces:
@@ -1882,9 +2162,17 @@ def _check_format_template(expr, expr_types: dict, source_file: str) -> bool:
 
 
 def _walk_format_spec(tmpl: str, start: int, end: int):
-    """`(end position, type letter or None)` — `Formatter.parseSpec`'s states in
-    order: fill+align or align, sign, width, grouping separator, type letter. ONE
-    mirror, so the length (E8022) and the letter (E8020) cannot drift apart."""
+    """Does:    scans one format spec the way `Formatter.parseSpec` does: fill and align or
+             align, sign, width, grouping separator, type letter.
+    When:    _format_spec_length and _scan_format_spec_type_letter, the one mirror both
+             read, so the length (E8022) and the letter (E8020) cannot drift apart.
+    Expects: tmpl: the template. start: the index just past the spec's `:`. end: the
+             template's length.
+    Returns: (the index where the spec ends, its type letter or None).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     p = start
     if p + 1 < end and tmpl[p + 1] in ("<", ">", "^"):  # fill+align
         p += 2
@@ -1904,18 +2192,40 @@ def _walk_format_spec(tmpl: str, start: int, end: int):
 
 
 def _format_spec_length(tmpl: str, start: int, end: int) -> int:
-    """How many characters `Formatter.parseSpec` consumes from `start`. 0 means
-    the `:` before `start` opened an empty spec (E8022)."""
+    """Does:    counts the characters `Formatter.parseSpec` consumes from `start`.
+    When:    _check_format_template, to find a `:` that opens an empty spec (E8022).
+    Expects: tmpl, start, end: as _walk_format_spec takes them.
+    Returns: the spec's length; 0 when the spec is empty.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _walk_format_spec(tmpl, start, end)[0] - start
 
 
 def _scan_format_spec_type_letter(tmpl: str, start: int, end: int):
-    """The spec's type letter, or None (E8020)."""
+    """Does:    reads a format spec's type letter.
+    When:    _check_format_template, before the E8020 type check.
+    Expects: tmpl, start, end: as _walk_format_spec takes them.
+    Returns: one of d, x, X, o, b, s; None when the spec has no type letter.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _walk_format_spec(tmpl, start, end)[1]
 
 
 def _format_argument_value(a):
-    """The value a `FormatArgument` CREATE the format rewrite built was made from."""
+    """Does:    recovers the value a format argument was written as, from the FormatArgument
+             CREATE the format rewrite built around it.
+    When:    _check_format_template, reading the rewritten call's arguments.
+    Expects: a: one argument of the rewritten format call.
+    Returns: `format_replaced` when a value class became its `toString()`, else the CREATE's
+             first argument; `a` itself when it is not such a CREATE or has no arguments.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(a, CreateExpr) and getattr(a, "format_arg", False):
         replaced = getattr(a, "format_replaced", None)
         if replaced is not None:
@@ -1928,9 +2238,19 @@ def _format_argument_value(a):
 def _check_spec_type_compat(
     letter: str, arg, expr_types: dict, source_file: str, line: int
 ) -> bool:
-    """E8020 gate. Conservative: returns without firing when the arg's static
-    type can't be resolved. True only when it judged the letter and it fits —
-    the positive branch a proof reads (Phase 9 of 11, step 4)."""
+    """Does:    checks that a format spec's type letter fits its argument's static type: the
+             integer-base letters d, x, X, o, b take an integer, a char or a binary-family
+             value; `s` takes anything.
+    When:    _check_format_template, for each spec with a type letter.
+    Expects: letter: the spec's type letter. arg: the argument expression. expr_types: the
+             resolved expression types. source_file, line: where the call is.
+    Returns: True only when it judged the letter and it fits, the positive branch a proof
+             reads; False otherwise.
+    Mutates: nothing.
+    Fails:   returns False without reporting when the argument's type is unresolved,
+             unknown, or an array.
+    Errors:  E8020 for a letter the type cannot take, reported without stopping.
+    """
     at = resolved_of(expr_types, arg)
     if at is None or is_dynamic_array(at):
         return False
@@ -1952,10 +2272,17 @@ def _check_spec_type_compat(
 
 
 def _mark_complex_rhs_ok(expr) -> None:
-    """Mark a bare two-part complex literal at a sanctioned top-level-RHS
-    position exempt from the E2120 parens rule (SCAFFOLD, number/complex). Only
-    the literal *directly* at the RHS is exempted; a complex literal nested
-    inside a larger RHS expression is not."""
+    """Does:    exempts a bare two-part complex literal at a whole-value position from the
+             E2120 parenthesis rule.
+    When:    _walk_stmt, on a declaration's init, an assignment's value and each RETURN
+             value, before the expressions are walked.
+    Expects: expr: the value expression, or None.
+    Returns: nothing.
+    Mutates: sets `_complex_rhs_ok` on the literal, which _walk_expr reads.
+    Fails:   does nothing unless `expr` itself is an unparenthesized complex literal with a
+             real part; a literal nested inside a larger expression is not exempted.
+    Errors:  never.
+    """
     if (
         isinstance(expr, ComplexLit)
         and getattr(expr, "real", None) is not None
@@ -1968,13 +2295,20 @@ _COMPLEX_ARITH_OPS: frozenset[str] = frozenset({"+", "-", "*", "/"})
 
 
 def _produces_complex(expr, expr_types) -> bool:
-    """True if `expr` evaluates to a `complex` (SCAFFOLD, number/complex). Used by
-    the E2118 ordering check. Covers the cases the analyzer cannot type on its own
-    because `complex` literals stay untyped until build_ir fills them: a direct
-    `ComplexLit` (`(3 + 4im)`), a typed-complex expression (a variable / accessor
-    resolving to `complex`), and complex-producing arithmetic / unary-minus built
-    from those. A fully numeric expression that never touches a complex term is
-    not complex, so this stays narrow."""
+    """Does:    tests whether an expression evaluates to a `complex`.
+    When:    _check_binary, for the E2118 ordering check; itself, recursively.
+    Expects: expr: an expression, or None. expr_types: the resolved expression types.
+    Returns: True for an expression typed `complex`, a complex literal, `+ - * /` with a
+             complex side, or unary minus on a complex; False otherwise and for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Complex literals stay untyped until build_ir fills them, so the analyzer cannot type
+    them on its own. A fully numeric expression that never touches a complex term is not
+    complex, so this stays narrow. Unary minus once read a field no node has, so `-c < x`
+    escaped E2118 to clang.
+    """
     if expr is None:
         return False
     t = resolved_of(expr_types, expr)
@@ -1985,17 +2319,22 @@ def _produces_complex(expr, expr_types) -> bool:
     if isinstance(expr, BinaryExpr) and expr.op in _COMPLEX_ARITH_OPS:
         return _produces_complex(expr.left, expr_types) or _produces_complex(expr.right, expr_types)
     if isinstance(expr, UnaryExpr) and getattr(expr, "op", None) == "-":
-        # A UnaryExpr holds its operand in `expr`; this read `operand`, which no
-        # node has, so `-c` was never complex and `-c < x` escaped E2118 to clang
-        # (Phase 7 of 11, step 16).
-        # return _produces_complex(getattr(expr, "operand", None), expr_types)   # DEAD-CANDIDATE 2026-10-10
+        # A UnaryExpr holds its operand in `expr`: `-c` is complex when `c` is, so
+        # `-c < x` is refused by E2118 rather than reaching clang.
         return _produces_complex(expr.expr, expr_types)
     return False
 
 
 def _fixed_nd_dims(resolved) -> list:
-    """The written extents of a FIXED N-D array (`T[3,4]` -> [3, 4]); [] for the
-    type spine `T[,]`, which names a rank and no extents."""
+    """Does:    reads the written extents of a FIXED N-D array: `T[3,4]` -> [3, 4].
+    When:    _check_ndarray_arith, comparing two fixed operands' shapes.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: the extents as a list; [] for anything but a fixed N-D array, including the
+             type spine `T[,]`, which names a rank and no extents.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import _unreferenced
 
     current = _unreferenced(resolved)
@@ -2005,10 +2344,19 @@ def _fixed_nd_dims(resolved) -> list:
 
 
 def _check_ndarray_arith(e: BinaryExpr, expr_types: dict, source_file: str) -> None:
-    """#31 E2125: `b + c` / `b - c` / `b * c` element-wise arithmetic requires both
-    operands to be N-D arrays of equal rank (and equal dims for the compile-time
-    fixed form). No scalar broadcast in V1 (stride-0 broadcast is V2). Fires only
-    when at least one operand is N-D, so plain scalar arithmetic is untouched."""
+    """Does:    checks element-wise `+`, `-`, `*` on N-D arrays: a numeric element, both sides
+             N-D, equal rank, and equal extents when both are fixed.
+    When:    _check_binary, for `+`, `-` and `*`.
+    Expects: e: the BinaryExpr. expr_types: the resolved expression types. source_file:
+             where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when neither side is N-D, so scalar arithmetic is untouched, and
+             reports nothing with no CES engine.
+    Errors:  E2132 for a non-primitive element, asked first since it is the more basic
+             complaint; E2125 for a shape mismatch, including an N-D array against a scalar
+             (no broadcast in V1; stride-0 broadcast is V2). Both fatal, so the build fails.
+    """
     lt = resolved_of(expr_types, e.left)
     rt = resolved_of(expr_types, e.right)
     l_nd = lt is not None and is_ndarray(lt)
@@ -2053,11 +2401,36 @@ def _check_ndarray_arith(e: BinaryExpr, expr_types: dict, source_file: str) -> N
 
 
 def _check_binary(e: BinaryExpr, ctx) -> None:
-    """Dispatch a BinaryExpr to the per-family operand check (L-1 / L-3 /
-    L-15.2). No-op when `op` matches none of the tracked families."""
+    """Does:    sends a BinaryExpr to the operand checks of its operator family: N-D
+             arithmetic, bitwise and shift, `#`, wrapping, BEQUALS/BNEQUALS, set algebra,
+             comparison, approximate equality, value-class and class arithmetic, `^`.
+    When:    _walk_expr, after both operands have been walked.
+    Expects: e: the BinaryExpr. ctx: the walk context tuple (slots 0, 1, 2, 3, 6, 7).
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an operator no family tracks, and reports nothing with no
+             CES engine.
+    Errors:  directly, each fatal so the build fails: E2118 (ordering on a complex or a
+             boolean), E2025 (a char against a number, complex, decimal or float; a boolean
+             equated with another primitive), E8013 (String `==`), E2168 (array `==`),
+             E2069 (`==` on a module class), E2060 (ordering on a module class with no
+             ordering operator), E2119 (a non-numeric or not decimal-clean `≈`/`≉`
+             operand), E2019 (an arithmetic operator the value class does not define),
+             E2084 (non-numeric `^`). Through its checks: E2125, E2132, E2031, E2153, E2134,
+             E2034-E2036, E2121, E2060, E2061 and the comparison and operator-validity
+             codes.
+
+    Comparison: E2118 for complex comes first so it gets its dedicated message; `number` is
+    ordered (I.D.g.v) and must not be re-added there. A char compares only with a code point
+    or an integer (I.D.i(b.ii)), so a float is a refused partner. A boolean has no order and
+    equals only a boolean (I.D.i(b.iii)). String `==` is rejected (I.E.iii.c). E2069
+    and E2060 key on the module's own classes, not kernel ones. The value-class arithmetic
+    refusal is asked before E2121 ("decimal stays clean"),
+    since an operator that does not exist cannot have a clean counterpart.
+    """
     expr_types, cloneable, class_names, source_file = ctx[:4]
     op = e.op
-    # #31 N-D element-wise arithmetic conformance (E2125) — keep clang from ever
+    # N-D element-wise arithmetic conformance (E2125) — keep clang from ever
     # seeing a `+`/`-`/`*` between mismatched `_NdArray<…>` types.
     if op in ("+", "-", "*"):
         _check_ndarray_arith(e, expr_types, source_file)
@@ -2090,8 +2463,8 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
     # E2025: comparison operands must be type-compatible at the
     # "obvious-mismatch" tier (primitive↔String, primitive↔class,
     # String↔class). Primitive↔primitive and class↔class are skipped
-    # — Part F (implicit widening) and C2 (inheritance dispatch) own
-    # those compatibility checks respectively.
+    # — implicit widening and inheritance dispatch own those compatibility
+    # checks respectively.
     if op in _COMPARISON_BINARY_OPS:
         # E2118 — ordering `<`/`<=`/`>`/`>=` on a `complex` operand is a compile
         # error: ℂ has no canonical total order (I.D.g.v). Fires before
@@ -2099,12 +2472,9 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
         # message rather than the generic clang catch-all (E9028). `==`/`!=`
         # stay valid (complex is Equatable).
         #
-        # COMPLEX ONLY — this comment said "SCAFFOLD, number/complex" until
-        # 2026-09-02, but the predicate was always `_produces_complex` alone, so
-        # `number` ordering was never checked here and fell through to clang as
-        # `invalid operands to binary expression ('Number' and 'int')`. It is now
-        # deliberately not checked, because `number` IS ordered (I.D.g.v, split
-        # from complex that day): it lowers to Number.isLessThan /
+        # COMPLEX ONLY — the predicate is `_produces_complex` alone. `number`
+        # ordering is deliberately not checked, because `number` IS ordered
+        # (I.D.g.v): it lowers to Number.isLessThan /
         # isLessThanOrEqual via _NUMBER_OP_METHOD. Do not re-add `number` here.
         if op in _ORDER_OPS and (
             _produces_complex(e.left, expr_types) or _produces_complex(e.right, expr_types)
@@ -2122,7 +2492,7 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
         # defines. I.D.i(b.ii) gives a char "the six comparisons, which order
         # code points"; a `number` is not a code point, and the lowering does
         # not exist — `Number::isLessThan(char32_t)` has no overload — so all
-        # 42 of these cases were admitted here and refused by clang (Phase 8).
+        # 42 of these cases were admitted here and refused by clang.
         # E2118 keeps the `complex` ORDERING sentence (ℂ has no order at all);
         # everything else reaching here is "incompatible types in comparison".
         _lt = resolved_of(expr_types, e.left)
@@ -2137,13 +2507,11 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
             if _rt is not None
             else None
         )
-        # `float` JOINED the partner set 2026-09-19 (Phase 8 family #3, Brian's
-        # ruling R7b). I.D.i(b.ii) enumerates a code point's comparison partners
+        # `float` is in the partner set: I.D.i(b.ii) enumerates a code point's comparison partners
         # as "another code point of the same width or an integer" — a float is
         # neither, and `char32_t < double` is a C++ arithmetic comparison over a
-        # code-unit number, not a question about text. All six operators against
-        # all three char widths were admitted; the rule already named the legal
-        # set, so this is the same refusal the value classes take, under the
+        # code-unit number, not a question about text. The rule
+        # names the legal set, so this is the same refusal the value classes take, under the
         # same code.
         _vc = ("number", "complex", "decimal", "float")
         if (
@@ -2164,7 +2532,7 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
                     2025, source_file or "", _line, getattr(e, "col", 0) or 0, at=e
                 )
         # ── I.D.i(b.iii) — a BOOLEAN has no ORDER, and its equality is
-        # boolean-to-boolean only (Phase 8 family #4, Brian 2026-09-19).
+        # boolean-to-boolean only.
         #
         # The matrix measured all six comparisons ADMITTED against every
         # integer width, both floats and all three chars — 96 rows of a
@@ -2217,18 +2585,16 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
                     )
         # E2069 — `==`/`!=` on a (module) class LHS is unsupported: pointer-
         # identity is rarely intended; value-equality belongs on a named method
-        # (`recv->equals(other)`). RELOCATED from the first-gen emitter (the
-        # second-gen evir emitter carries no error codes by design); fires at
-        # analysis time so both backends reject it. Keyed on the module's own
-        # classes (class_names) exactly like the emitter (emit/emitter.py:2067).
+        # (`recv->equals(other)`). The evir emitter carries no error codes by
+        # design, so this fires at analysis time and both backends reject it.
+        # Keyed on the module's own classes (class_names).
         if op in ("==", "!="):
             lt = resolved_of(expr_types, e.left)
             lname = head_name(lt) if lt is not None else None
             # E8013 — `==`/`!=` on a String compares references, not content;
-            # this is a compile error (use `->equals()`). Brian's ruling
-            # 2026-06-20: String `==` is rejected, and the constitution (I.E.iii.c)
-            # is amended to match. Previously this slipped to the emit catch-all
-            # (E9039); now it fails closed at analysis. Keyed on either operand
+            # this is a compile error (use `->equals()`), as the constitution
+            # states (I.E.iii.c). It fails closed at analysis rather than at the emit
+            # catch-all (E9039). Keyed on either operand
             # being a String.
             rt = resolved_of(expr_types, e.right)
             rname = head_name(rt) if rt is not None else None
@@ -2292,10 +2658,9 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
                         getattr(e.left, "col", 0) or 0,
                         at=e.left,
                     )  # raises
-        # E2121 — the COMPARISON half of "decimal stays clean" (Phase 8 family
-        # #3, ruling R1). `_DECIMAL_CLEAN_OPS` has named the six comparisons
-        # since Bug #271, but the arithmetic call site sits below this branch's
-        # `return`, so a comparison never reached it. One door, two callers.
+        # E2121 — the COMPARISON half of "decimal stays clean". `_DECIMAL_CLEAN_OPS`
+        # names the six comparisons, but the arithmetic call site sits below this
+        # branch's `return`, so a comparison is checked here. One door, two callers.
         _check_decimal_clean(e, op, expr_types, source_file)
         _check_comparison_operands(e, expr_types, source_file)
         return
@@ -2347,12 +2712,11 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
                         at=operand,
                     )  # raises
         return
-    # E2019 — an arithmetic operator the VALUE CLASS DOES NOT DEFINE (Phase 8
-    # family #3, Brian's ruling R1, 2026-09-19). Asked BEFORE E2121 because an
-    # operator that does not exist cannot have a clean counterpart: "which
-    # counterpart does `%` want" is unanswerable when `%` is not an operation on
-    # a `Decimal128` at all. Same precedence R4 states for the destination —
-    # legality first, conformance second.
+    # E2019 — an arithmetic operator the VALUE CLASS DOES NOT DEFINE. Asked BEFORE
+    # E2121 because an operator that does not exist cannot have a clean
+    # counterpart: "which counterpart does `%` want" is unanswerable when `%` is
+    # not an operation on a `Decimal128` at all. Same precedence as for the
+    # destination — legality first, conformance second.
     #
     # `expr_typing.VALUE_CLASS_ARITH_OPS` is the one table, mirroring build_ir's
     # three operator maps, so the typer and this refusal cannot disagree. Today
@@ -2375,28 +2739,26 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
                         2019, source_file or "", _vcline, getattr(e, "col", 0) or 0, at=e
                     )
                 break
-    # E2121 — "decimal stays clean" (Bug #271). A decimal128 operand on an
+    # E2121 — "decimal stays clean". A decimal128 operand on an
     # arithmetic/comparison op combines only with another decimal128 or a widening
     # integer; a float/number/complex counterpart would emit `d.__op_plus__(double)`
     # (etc.) that clang rejects. Mirror the E2119 ≈-clean check. Integer operands
     # widen in (build_ir `_widen_into_decimal`); decimal128 op decimal128/int falls
     # through to the normal operator handling below.
     _check_decimal_clean(e, op, expr_types, source_file)
-    # E2019: arithmetic operator not valid for the operand type.
-    # Narrow scope — fires only on String operands for ops other than
-    # `+` (which is concatenation). Class-typed operands are covered
-    # by E2060 (Bug #57) in the emitter; numeric-on-numeric is fine.
-    # Bug #57: arithmetic ops (+, -, *, /, %) on a class-typed LHS require an
-    # operator method on that class. V1 supports `+`/`-` only via `OPERATOR
-    # +/-(...)` (→ __op_plus__/__op_minus__); *,/,% are never overloadable.
-    # RELOCATED from the first-gen emitter (emit/emitter.py:2084 — the second-gen
-    # evir emitter carries no error codes). Runs BEFORE _check_operator_validity so
-    # a class LHS gets E2060/E2061; a String/non-class LHS falls through to the
-    # E2019 path. Fires (raises) for a class LHS; a no-op otherwise.
+    # E2019: arithmetic operator not valid for the operand type. Narrow scope —
+    # fires only on String operands for ops other than `+` (which is
+    # concatenation). Class-typed operands are covered by E2060 in the emitter;
+    # numeric-on-numeric is fine. arithmetic ops (+, -, *, /, %) on a
+    # class-typed LHS require an operator method on that class. V1 supports
+    # `+`/`-` only via `OPERATOR +/-(...)` (→ __op_plus__/__op_minus__); *,/,%
+    # are never overloadable. Checked here because the evir emitter carries no
+    # error codes. Runs BEFORE _check_operator_validity so a class LHS gets
+    # E2060/E2061; a String/non-class LHS falls through to the E2019 path.
+    # Fires (raises) for a class LHS; a no-op otherwise.
     if op in {"+", "-", "*", "/", "%"}:
         _check_class_arith_operand(e, ctx)
-    # E2084 — `^` (power) requires numeric operands. RELOCATED from the first-gen
-    # emitter (_emit_power, emit/emitter.py:2183; evir emitter is error-code-free).
+    # E2084 — `^` (power) requires numeric operands.
     if op == "^":
         for operand in (e.left, e.right):
             t = resolved_of(expr_types, operand)
@@ -2420,12 +2782,24 @@ def _check_binary(e: BinaryExpr, ctx) -> None:
 
 
 def _class_declares_method(lname, method_name, classes_by_name, _seen=None) -> bool:
-    """True if class `lname` or its EXTENDS chain declares `method_name`. Used by
-    the E2060 operator-method skip (`__op_plus__`/`__op_minus__`)."""
+    """Does:    tests whether a class or its EXTENDS chain declares a method of a given name.
+    When:    _class_declares_ordering, and _check_class_arith_operand for the operator
+             methods (`__op_plus__` and the rest).
+    Expects: lname: the class name. method_name: the method to find. classes_by_name: the
+             class table. _seen: declaration ids already visited, or None.
+    Returns: True when found; False when the class is unknown or no declaration in the chain
+             has it.
+    Mutates: _seen, when passed.
+    Fails:   an EXTENDS cycle stops at the first repeated declaration.
+    Errors:  never.
+
+    Each parent is resolved by module from its edge ref, never by
+    a joined name looked up again.
+    """
     _seen = _seen if _seen is not None else set()
     cd = classes_by_name.get(lname)
-    # Walk the declarations, each parent resolved by module from its edge ref
-    # (Phase 8 of 11, step 6b) — never a joined name looked up again.
+    # Walk the declarations, each parent resolved by module from its edge ref — never a joined name
+    # looked up again.
     while cd is not None and cd.nid not in _seen:
         _seen.add(cd.nid)
         if any(
@@ -2436,7 +2810,8 @@ def _class_declares_method(lname, method_name, classes_by_name, _seen=None) -> b
     return False
 
 
-# Overloadable arithmetic operators → their mangled method name (parser.py:2840).
+# Overloadable arithmetic operators → their mangled method name (the parser's
+# operator table, parse/parser/decl_method.py `_parse_method_unspanned`).
 # A class LHS is valid for one of these iff it (or its EXTENDS chain) declares the
 # method; otherwise E2060. `%` has no operator-method form (the parser can't name
 # one), so it stays non-overloadable → E2061.
@@ -2458,34 +2833,56 @@ _ORDERING_METHODS = ("__op_lt__", "__op_gt__", "__op_lte__", "__op_gte__")
 
 
 def _is_native_array_type(t) -> bool:
-    """A native array — `T[]`, `T[N]`, `T[N+]` or N-D — as opposed to an element of
-    one or an `Array[T]` wrapper class."""
+    """Does:    tests whether a type is a native array: `T[]`, `T[N]`, `T[N+]` or N-D, not
+             an element of one or an `Array[T]` wrapper class.
+    When:    _check_binary, for the E2168 array `==` refusal.
+    Expects: t: a ResolvedType, or None.
+    Returns: resolve_names.is_array_like's answer.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return is_array_like(t)
 
 
 def _class_declares_ordering(lname, classes_by_name) -> bool:
-    """TRUE when the class (or its EXTENDS chain) declares ANY ordering operator.
+    """Does:    tests whether a class or its EXTENDS chain declares any ordering operator.
+    When:    _check_binary, before E2060 on `<`, `<=`, `>`, `>=`.
+    Expects: lname: the class name. classes_by_name: the class table.
+    Returns: True when any of `__op_lt__`, `__op_gt__`, `__op_lte__`, `__op_gte__` is found.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Declaring `operator <` alone is the recommended form — the emitter derives the
-    other three from it — so validity for `>`/`<=`/`>=` cannot be keyed on the
-    exact method name. Keying it on "any ordering operator present" is what lets
-    `Money`, which declares `<` and `>`, answer `<=` and `>=` as well."""
+    Declaring `operator <` alone is the recommended form; the emitter derives the other
+    three from it, so validity cannot be keyed on the exact method name. Keying it on any
+    ordering operator is what lets `Money`, which declares `<` and `>`, answer `<=` and `>=`.
+    """
     return any(_class_declares_method(lname, m, classes_by_name) for m in _ORDERING_METHODS)
 
 
 def _check_class_arith_operand(e, ctx) -> None:
-    """E2060/E2061 — arithmetic `+`/`-`/`*`/`/`/`%` on a class-typed LHS.
-    RELOCATED from the first-gen emitter (emit/emitter.py:2084; the second-gen evir
-    emitter is error-code-free). `+`/`-`/`*`/`/` need the matching `operator` method
-    (`__op_plus__`/`__op_minus__`/`__op_times__`/`__op_divide__`) on the class or its
-    EXTENDS chain (so `DateTime + TimeDuration` and `Matrix * Matrix` are allowed);
-    `%` has no operator-method form and stays non-overloadable (E2061). Keyed on a
-    GENUINE class type (in the class table, incl. deps). NOTE, corrected 2026-09-20:
-    an earlier version of this line claimed String was "left to the E2019 path". It
-    is not — `String` IS in the class table (it is a kernel class), so `a + b` on
-    text reaches here and takes E2060, which is correct: String declares no
-    `__op_plus__`. That is why E2060 carries the `text-concat` situation naming
-    `->format()`. Fires at analysis time for both backends."""
+    """Does:    checks arithmetic `+ - * / %` with a class operand: the class, or its
+             EXTENDS chain, must declare the matching operator method.
+    When:    _check_binary, for `+`, `-`, `*`, `/`, `%`.
+    Expects: e: the BinaryExpr. ctx: the walk context tuple (slots 0, 3, 6).
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the operator method is declared, when neither side is a
+             class, or with no CES engine. A class on the right is judged only when the
+             left is not a class, and only for `+ - * /`.
+    Errors:  E2060 for a class with no matching operator method, on whichever side holds
+             it, with the `text-concat` situation and a `->format()` detail for String or
+             DynamicString `+`; E2061 for `%` on a class LHS, which has no operator-method
+             form. Both fatal, so the build fails.
+
+    The check keys on a genuine class type, dependencies included, so
+    `DateTime + TimeDuration` and `Matrix * Matrix` are allowed. String IS in the class
+    table, so text `+` takes E2060. A primitive left with a class right, `n + s`, would reach
+    the emitter as E9039 at column 0; the operator method lives on the class and the class is
+    not the receiver, so it is a legality question and is refused here. The evir emitter
+    carries no error codes.
+    """
     expr_types = ctx[0]
     source_file = ctx[3] if len(ctx) > 3 else ""
     classes_by_name = ctx[6] if len(ctx) > 6 else {}
@@ -2502,11 +2899,9 @@ def _check_class_arith_operand(e, ctx) -> None:
         #
         # It cannot be made to work by any lowering — the operator method lives
         # on the class and the class is not the receiver — so this is a legality
-        # question, which means it belongs here and not in the backend. Phase 8
-        # family #2's full matrix, 2026-09-21: 12 E9039 rows, and the FLOAT bank
-        # carries the identical rows, so this was never integer-specific; it is
-        # the hole family #4 found as `boolean + String` and closed with E2152,
-        # still open for every other numeric.
+        # question, which means it belongs here and not in the backend. It is not
+        # integer-specific: a float takes the same refusal, and `boolean + String`
+        # takes E2152.
         _rt = resolved_of(expr_types, e.right)
         _rname = head_name(_rt) if _rt is not None else None
         _ropm = _ARITH_OP_METHOD.get(op)
@@ -2582,12 +2977,20 @@ def _check_class_arith_operand(e, ctx) -> None:
 
 
 def _check_class_unary_operand(e, ctx) -> None:
-    """E2061 — unary `-`/`+` on a class-typed operand. The parser declares only
-    BINARY operator methods (`__op_plus__`…), so unary arithmetic on a class is
-    never overloadable — a named method (e.g. `->negate()`) is the surface. Without
-    this guard the emitter would emit C++ `-a` on the class's owning handle, which
-    clang rejects. Keyed on a GENUINE class type (in the class table), so
-    number/complex/decimal (their own desugar paths) and primitives are untouched."""
+    """Does:    rejects unary `-` or `+` on a class-typed operand.
+    When:    _walk_expr, on each UnaryExpr.
+    Expects: e: the UnaryExpr. ctx: the walk context tuple (slots 0, 3, 6).
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for other operators, for an operand whose type is unknown or not
+             in the class table (number, complex, decimal and the primitives), or with no
+             CES engine.
+    Errors:  E2061, fatal, so the build fails.
+
+    The parser declares only BINARY operator methods, so unary arithmetic on a class is
+    never overloadable; a named method such as `->negate()` is the surface. Without this the
+    emitter would apply C++ `-` to the class's owning handle, which clang rejects.
+    """
     op = getattr(e, "op", None)
     if op not in ("-", "+"):
         return
@@ -2617,8 +3020,19 @@ def _check_unary(
     source_file: str = "",
     class_names: frozenset | set = frozenset(),
 ) -> None:
-    """Dispatch a UnaryExpr — BNOT to the integer check, ++/-- to the
-    numeric + lvalue checks (L-4), `#` to the WordKey check (E2153)."""
+    """Does:    sends a UnaryExpr to its operand check: `#` to the WordKey check, BNOT to the
+             integer check, `++`/`--` to the numeric and lvalue checks (L-4), postfix `!`
+             to the integer check.
+    When:    _walk_expr, after the operand has been walked.
+    Expects: e: the UnaryExpr. expr_types: the resolved expression types. source_file: where
+             it is. class_names: the class names, for `#`.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for any other operator, or for a `!` operand of unknown type.
+    Errors:  E2153, E2031, E2032, E2033 through its checks; E2085 for a factorial `!` on a
+             non-integer, fatal, so the build fails. A check's ValueError with no CES engine
+             propagates.
+    """
     op = e.op
     if op == "#":
         _check_hash_operand(e.expr, expr_types, "operand", source_file, class_names)
@@ -2630,8 +3044,7 @@ def _check_unary(
         _check_numeric_operand(e.expr, expr_types, op, source_file)
         _check_lvalue_operand(e.expr, op, source_file)
         return
-    # E2085 — postfix factorial `!` requires an INTEGER operand. RELOCATED from
-    # the first-gen emitter (_emit_UnaryExpr `!post`, emit/emitter.py:2201).
+    # E2085 — postfix factorial `!` requires an INTEGER operand.
     if op == "!post":
         t = resolved_of(expr_types, e.expr)
         name = head_name(t) if t is not None else None
@@ -2646,13 +3059,24 @@ def _check_unary(
 def _check_hash_operand(
     operand, expr_types: dict, side: str, source_file: str, class_names
 ) -> None:
-    """E2153: both forms of `#` (I.F.ii(a)) take a WordKey operand — an integer,
-    a char or an octet, whose value IS a bit pattern, so mod 2^64 is a fold and
-    not a reinterpretation. A float, `decimal128`, `number`, `complex`,
-    `boolean`, an array or a class is refused. A type parameter is not judged
-    here: its body is checked against its instantiations, and `WordKey` is the
-    constraint that admits it. Skip on unknown type — never fire on
-    uncertainty."""
+    """Does:    checks that a `#` operand (both forms, I.F.ii(a)) is a WordKey: an integer,
+             a char or an octet.
+    When:    _check_binary for binary `#`; _check_unary for prefix `#`.
+    Expects: operand: the operand expression. expr_types: the resolved expression types.
+             side: the words naming it in the detail. source_file: where it is.
+             class_names: the class names.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an unresolved or unknown type, for a type parameter or any
+             other non-primitive that is not a class, or with no CES engine.
+    Errors:  E2153 for an array, a non-WordKey primitive (a float, decimal128, number,
+             complex, boolean) or a class, fatal, so the build fails; the detail names the
+             operand's type.
+
+    A WordKey's value IS a bit pattern, so mod 2^64 is a fold and not a reinterpretation. A
+    type parameter's body is checked against its instantiations, and `WordKey` is the
+    constraint that admits it.
+    """
     t = resolved_of(expr_types, operand)
     if t is None:
         return
@@ -2683,11 +3107,21 @@ def _check_hash_operand(
 def _check_wrap_operand(
     operand, expr_types: dict, op: str, side: str, source_file: str = ""
 ) -> None:
-    """E2134: the wrapping operators &+ &- &* require a fixed-width integer
-    operand. Float has no wrap (IEEE ±inf); `number` promotes; `decimal128`
-    rounds — so a non-integer operand is a compile error here, caught in the
-    analyzer rather than reaching the emitter (phase-responsibility contract).
-    Skip on unknown type — never fire on uncertainty."""
+    """Does:    checks that an operand of the wrapping operators `&+ &- &*` is a fixed-width
+             integer (int8..int128, uint8..uint128, byte).
+    When:    _check_binary, for each side of a wrapping operator.
+    Expects: operand: the operand expression. expr_types: the resolved expression types. op:
+             the operator. side: "left" or "right". source_file: where it is.
+    Returns: nothing.
+    Mutates: writes a detail line naming the operand's type to stderr.
+    Fails:   does nothing for an unresolved or unknown type.
+    Errors:  E2134, fatal, so the build fails, with the `<side>_operand` situation; with no
+             CES engine only the stderr line is written.
+
+    Float has no wrap (IEEE +-inf), `number` promotes and `decimal128` rounds, so a
+    non-integer operand is a compile error caught here rather than in the emitter
+    (phase-responsibility contract).
+    """
     t = resolved_of(expr_types, operand)
     if t is None:
         return
@@ -2714,8 +3148,18 @@ def _check_wrap_operand(
 def _check_integer_operand(
     operand, expr_types: dict, op: str, side: str, source_file: str = ""
 ) -> None:
-    """L-3: reject when `operand`'s type isn't an integer primitive.
-    Skip when type is unknown — never fire on uncertainty."""
+    """Does:    checks that an operand of a bitwise, shift or rotate operator, or of BNOT, is
+             an integer primitive (L-3).
+    When:    _check_binary for BAND, BOR, BXOR and the shifts and rotates; _check_unary for
+             BNOT.
+    Expects: operand: the operand expression. expr_types: the resolved expression types. op:
+             the operator. side: "left", "right" or "operand". source_file: where it is.
+    Returns: nothing.
+    Mutates: writes a detail line naming the operator, side and type to stderr.
+    Fails:   does nothing for an unresolved type or the `?` sentinel.
+    Errors:  E2031, fatal, so the build fails, with the `<side>_operand` situation; with no
+             CES engine, a ValueError carrying the same facts.
+    """
     t = resolved_of(expr_types, operand)
     if t is None:
         return
@@ -2755,9 +3199,17 @@ def _check_integer_operand(
 def _check_primitive_operand(
     operand, expr_types: dict, op: str, side: str, source_file: str = ""
 ) -> None:
-    """L-1 anchor: BEQUALS / BNEQUALS only valid on primitives. Reject
-    String / class / struct operands at the analyzer instead of letting
-    clang catch them."""
+    """Does:    checks that a BEQUALS / BNEQUALS operand is an active primitive (the L-1
+             anchor), rejecting String, class and struct operands before clang sees them.
+    When:    _check_binary, for each side of BEQUALS and BNEQUALS.
+    Expects: operand: the operand expression. expr_types: the resolved expression types. op:
+             the operator. side: "left" or "right". source_file: where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an unresolved type or the `?` sentinel.
+    Errors:  E2031, fatal, so the build fails, with the `<side>_operand` situation; with no
+             CES engine, a ValueError.
+    """
     t = resolved_of(expr_types, operand)
     if t is None:
         return
@@ -2783,7 +3235,15 @@ def _check_primitive_operand(
 
 
 def _check_numeric_operand(operand, expr_types: dict, op: str, source_file: str = "") -> None:
-    """L-4: reject ++/-- when operand isn't a numeric primitive."""
+    """Does:    checks that a `++` / `--` operand is a numeric primitive (L-4).
+    When:    _check_unary, for the increment and decrement operators.
+    Expects: operand: the operand expression. expr_types: the resolved expression types. op:
+             the operator. source_file: where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an unresolved type or the `?` sentinel.
+    Errors:  E2032, fatal, so the build fails; with no CES engine, a ValueError.
+    """
     t = resolved_of(expr_types, operand)
     if t is None:
         return
@@ -2800,9 +3260,16 @@ def _check_numeric_operand(operand, expr_types: dict, op: str, source_file: str 
 
 
 def _check_lvalue_operand(operand, op: str, source_file: str = "") -> None:
-    """L-4: reject ++/-- on non-lvalue operands (literals, computed
-    expressions, method calls, CREATE expressions). Lvalues for V1:
-    VarRef, FieldAccess, IndexExpr."""
+    """Does:    checks that a `++` / `--` operand is an lvalue (L-4): a variable, a field, a
+             1-D subscript or self.
+    When:    _check_unary, after the numeric check.
+    Expects: operand: the operand expression. op: the operator. source_file: where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E2033 for anything else (a literal, a computed expression, a method call, a
+             CREATE), fatal, so the build fails; with no CES engine, a ValueError.
+    """
     if isinstance(operand, (VarRef, FieldAccess, IndexExpr, SelfRef)):
         return
     if ces._ces:
@@ -2813,14 +3280,21 @@ def _check_lvalue_operand(operand, op: str, source_file: str = "") -> None:
     )
 
 
-def _check_match_target_value(stmt: MatchStmt, expr_types: dict, source_file: str = "") -> None:
-    """E4012 + E4020: MATCH target must produce a value — void
-    expressions cannot be matched. Fires when the target's static
-    type resolves to `void` (e.g. matching a method-call whose
-    `RETURNS void` / no-return form). E4012 and E4020 cover the
-    same semantic from two catalog categories (`control:match-void`
-    and `control:match-on-non-value`); detector emits E4012 as the
-    canonical code."""
+def _check_match_target_value(
+    stmt: "MatchStmt | ValueMatchStmt", expr_types: dict, source_file: str = ""
+) -> None:
+    """Does:    checks that a MATCH target produces a value, not `void`.
+    When:    _walk_stmt, on each MatchStmt and each ValueMatchStmt that has a subject.
+    Expects: stmt: the MatchStmt or ValueMatchStmt. expr_types: the resolved expression
+             types. source_file: where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an unresolved target type.
+    Errors:  E4012, fatal, so the build fails; with no CES engine, a ValueError.
+
+    E4012 and E4020 cover the same rule from two catalog categories (`control:match-void`
+    and `control:match-on-non-value`); E4012 is the one reported.
+    """
     t = resolved_of(expr_types, stmt.expr)
     if t is None:
         return
@@ -2828,7 +3302,14 @@ def _check_match_target_value(stmt: MatchStmt, expr_types: dict, source_file: st
     if name != "void":
         return
     if ces._ces:
-        ces._ces.report_fatal(4012, source_file, getattr(stmt, "line", 0) or 0, 0)
+        # At the subject, the expression that produces nothing.
+        ces._ces.report_fatal(
+            4012,
+            file_of(stmt.expr) or source_file,
+            getattr(stmt.expr, "line", 0) or getattr(stmt, "line", 0) or 0,
+            getattr(stmt.expr, "col", 0) or 0,
+            at=stmt.expr,
+        )
     raise ValueError(
         "[E4012] MATCH target expression has type `void` — "
         "only a value-producing expression may be matched."
@@ -2836,18 +3317,24 @@ def _check_match_target_value(stmt: MatchStmt, expr_types: dict, source_file: st
 
 
 def _check_value_match_type_arm(stmt: ValueMatchStmt, class_names, source_file: str = "") -> None:
-    """E4031: a MATCH arm that names a TYPE must bind it — `WHEN Circle c:`.
+    """Does:    rejects a value-MATCH arm that names a TYPE without binding it, `WHEN Circle:`.
+    When:    _walk_stmt, on each ValueMatchStmt.
+    Expects: stmt: the ValueMatchStmt. class_names: the known class names. source_file:
+             where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E4031 for the first arm whose pattern is a bare VarRef naming a known class,
+             fatal, so the build fails; with no CES engine, a ValueError.
 
-    A well-formed GROUP match parses as a `MatchStmt` (type + bind name). The
-    bind-LESS spelling `WHEN Circle:` is the ENUM arm form, so it parses as a
-    `ValueMatchStmt` and the type name is lowered as an EXPRESSION — emitting
-    `if (subject == Circle)`, which clang rejects with "'Circle' does not refer
-    to a value". The developer never wrote a comparison and never named a C++
-    type, so that error is unreadable (gh #163).
-
-    The rule is exact and needs no group registry: an enum case is never a class
-    name, and a STATUS kind parses as a StatusLit. So a value-arm whose pattern
-    is a bare VarRef naming a KNOWN CLASS can only be the bind-less type arm.
+    A well-formed GROUP match parses as a `MatchStmt` (type + bind name). The bind-less
+    spelling `WHEN Circle:` is the ENUM arm form, so it parses as a `ValueMatchStmt` and the
+    type name is lowered as an EXPRESSION, emitting `if (subject == Circle)`, which clang
+    rejects with "'Circle' does not refer to a value". The developer never wrote a comparison
+    and never named a C++ type, so that error is unreadable. The rule needs no
+    group registry: an enum case is never a class name, and a STATUS kind parses as a
+    StatusLit, so a value arm whose pattern names a known class can only be the bind-less
+    type arm.
     """
     for wc in getattr(stmt, "when_clauses", None) or []:
         pat = getattr(wc, "pattern", None)
@@ -2867,12 +3354,18 @@ def _check_value_match_type_arm(stmt: ValueMatchStmt, class_names, source_file: 
 
 
 def _check_match_duplicate_when(stmt: MatchStmt, source_file: str = "") -> None:
-    """E4013: a WHEN pattern appears more than once in the same
-    type-pattern MATCH. The duplicate is unreachable because the
-    earlier occurrence already matches it. Compares by `type_name`
-    (the parser-stringified pattern). Conservative: only fires on
-    exact-string duplicates (alpha-equivalence / generic-arg
-    variants are not normalized)."""
+    """Does:    rejects a WHEN type that appears twice in one type-pattern MATCH; the second
+             arm is unreachable.
+    When:    _walk_stmt, on each MatchStmt.
+    Expects: stmt: the MatchStmt. source_file: where it is.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with fewer than two arms. Arms compare by the type as written
+             (`qualified_type_name`), so `a::X` and `b::X` differ, and generic-argument
+             variants are not normalized.
+    Errors:  E4013, fatal, so the build fails; with no CES engine, a ValueError naming both
+             clauses.
+    """
     clauses = getattr(stmt, "when_clauses", None) or []
     if len(clauses) < 2:
         return
@@ -2894,14 +3387,21 @@ def _check_match_duplicate_when(stmt: MatchStmt, source_file: str = "") -> None:
 
 
 def _check_value_match_duplicate(stmt: ValueMatchStmt, source_file: str = "") -> None:
-    """E4013 (value-pattern form): a WHEN pattern expression
-    appears more than once in the same ValueMatchStmt. Patterns
-    are stringified via a conservative repr — IntLit / StringLit /
-    BoolLit / CharLit / VarRef literal-flavored patterns compare
-    by their literal value; other expression shapes (BinaryExpr,
-    MethodCallExpr, etc.) skip the check (those are condition-form
-    WHENs, where structural equality is too risky to claim
-    "unreachable" without evaluation)."""
+    """Does:    rejects a WHEN pattern that appears twice in one value MATCH, and vouches
+             WHEN_UNIQUE when every arm was keyed and none repeats.
+    When:    _walk_stmt, on each ValueMatchStmt.
+    Expects: stmt: the ValueMatchStmt. source_file: where it is.
+    Returns: nothing.
+    Mutates: the verdict ledger (WHEN_UNIQUE).
+    Fails:   condition-form arms and patterns _pattern_key cannot key are skipped, and then
+             nothing is vouched.
+    Errors:  E4013, fatal, so the build fails; with no CES engine, a ValueError naming both
+             clauses.
+
+    Only literal-flavored patterns compare; a computed or method-call pattern is a
+    condition-form WHEN, where structural equality is too risky to call unreachable without
+    evaluation.
+    """
     clauses = getattr(stmt, "when_clauses", None) or []
     judged_all = all(
         not getattr(cl, "is_condition", False)
@@ -2934,10 +3434,16 @@ def _check_value_match_duplicate(stmt: ValueMatchStmt, source_file: str = "") ->
 
 
 def _pattern_key(pat) -> str | None:
-    """Conservative pattern-key extractor for value-form WHEN
-    duplicate detection. Only literal-flavored patterns get a key —
-    expressions that may evaluate differently per call (method
-    calls, computed binaries) return None and are skipped."""
+    """Does:    makes a comparison key for a value-MATCH pattern, for duplicate detection.
+    When:    _check_value_match_duplicate.
+    Expects: pat: the arm's pattern expression, or None.
+    Returns: a tagged key ("int:", "float:", "str:", "char:", "bool:", "status:", "ref:")
+             for a literal, a STATUS kind or a bare name (usually an enum case); None for
+             anything else, which may evaluate differently per call, and for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if pat is None:
         return None
     if isinstance(pat, INTEGER_LITERALS):
@@ -2960,14 +3466,19 @@ def _pattern_key(pat) -> str | None:
 
 
 def _class_exposes_iterator(name: "str | None", classes_by_name: dict) -> "bool | None":
-    """Iterability of a class = it exposes a `METHOD iterator()` (the
-    convention the emitter lowers FOR-IN / FOREACH to — `x->iterator()`).
-    Walks the EXTENDS chain so an inherited `iterator()` still counts.
+    """Does:    tests whether a class, or an ancestor on its EXTENDS chain, declares
+             `METHOD iterator()`, the method FOR IN lowers to.
+    When:    _check_iterable_receiver.
+    Expects: name: the class name, or None. classes_by_name: the class table.
+    Returns: True when found; False when the whole chain resolves without it; None when
+             the chain reaches a name not in the table, the class itself included, which
+             is undecidable, so the caller stays silent.
+    Mutates: nothing.
+    Fails:   an EXTENDS cycle ends the walk with False.
+    Errors:  never.
 
-    Returns True if `iterator()` is found on the class or an ancestor,
-    False if the whole chain is resolved and none has it, and None when
-    the chain hits a parent that isn't in the table (undecidable — the
-    caller must stay silent rather than risk a false positive)."""
+    Each parent is followed by its bare name: never qualified, never argued.
+    """
     seen: set[str] = set()
     cur = name
     while cur is not None and cur not in seen:
@@ -2987,9 +3498,18 @@ def _class_exposes_iterator(name: "str | None", classes_by_name: dict) -> "bool 
 
 
 def _interface_exposes_iterator(t) -> bool:
-    """An INTERFACE receiver (`Dictionary[K,V,H] d`) iterates when it declares or
-    inherits `iterator()` — what the class table, which holds no interface, cannot
-    answer."""
+    """Does:    tests whether an INTERFACE receiver (`Dictionary[K,V,H] d`) declares or
+             inherits `iterator()`, which the class table, holding no interface, cannot
+             answer.
+    When:    _check_iterable_receiver, after the class check.
+    Expects: t: the receiver's ResolvedType.
+    Returns: True when `iterator` is among the interface's visible methods; False for a
+             type that is not an interface, an interface the tables do not know, and when
+             no program or symbol tables are published.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.type_hierarchy import build_type_hierarchy
 
     tables = getattr(_program, "symbols", None)
@@ -3006,9 +3526,20 @@ def _interface_exposes_iterator(t) -> bool:
 
 
 def _vouch_iterable(stmt) -> None:
-    """The positive branch of the FOR-IN gate (Phase 9 of 11, step 4): an array, a
-    kernel collection, or a class that exposes `iterator()` is iterable, and its
-    element type is what the typer binds the loop variable to."""
+    """Does:    vouches the FOR IN gate's positive branch:
+             LOOP_ITERABLE_IS_ITERABLE and LOOP_VARIABLE_BOUND.
+    When:    _check_iterable_receiver, on an array, a kernel collection, or a class or
+             interface that exposes `iterator()`.
+    Expects: stmt: the loop statement.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, for each of the two claims still outstanding on
+             the statement.
+    Fails:   does nothing when no ledger is open or it holds no entry for the statement.
+    Errors:  never.
+
+    The element type of such a receiver is what the typer binds the loop variable to, which
+    is why the second claim rides on the first.
+    """
     from compiler.analyze.acceptance import obligations
     from compiler.analyze.acceptance.proof import vouch
 
@@ -3030,13 +3561,22 @@ def _check_iterable_receiver(
     kw: str,
     hint: str,
 ) -> None:
-    """Shared iterability gate for FOR IN (E5013). (It also served
-    FOREACH/E5012 until 2026-08-18; that arm is commented out — see #68.)
-    Accepts array-shaped storage, the known kernel collection classes,
-    and any class that exposes `iterator()`; rejects scalar primitives
-    (E5013/E5012) and — the Bug #330 gap — a class that is definitively
-    NOT iterable (no `iterator()` anywhere in its EXTENDS chain), which
-    previously slipped past analysis to a clang reject (E9028)."""
+    """Does:    checks that a loop's receiver can be iterated: array-shaped storage, a kernel
+             collection class, or a class or interface exposing `iterator()`.
+    When:    _check_for_in_array, for FOR IN (code 5013).
+    Expects: stmt: the loop statement. expr_types: the resolved expression types.
+             source_file: where it is. classes_by_name: the class table. code, kw, hint:
+             the scalar-primitive code, the loop keyword and the message tail.
+    Returns: nothing.
+    Mutates: the verdict ledger through _vouch_iterable.
+    Fails:   does nothing for an unresolved or unknown type, for String under any keyword
+             but FOR IN, and for a class whose iterability is undecidable or a name that is
+             no class.
+    Errors:  E5022 for FOR IN over a String; E<code> for a scalar primitive; E5009
+             for a class whose whole EXTENDS chain has no `iterator()`, which
+             used to reach clang as E9028. All fatal, so the build fails; with no CES
+             engine, a ValueError.
+    """
     t = resolved_of(expr_types, stmt.iterable)
     if t is None:
         return
@@ -3049,8 +3589,6 @@ def _check_iterable_receiver(
         or is_sso_array(t)
         or _written_is_storage(stmt.iterable)
     ):
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        #   or getattr(t, "is_brace", False)):
         _vouch_iterable(stmt)
         return
     _cc = _collection_class_names()
@@ -3058,7 +3596,7 @@ def _check_iterable_receiver(
         _vouch_iterable(stmt)
         return
     if name == "String":
-        # FOR IN over String is E5022 (Bug #217); FOREACH accepts it.
+        # FOR IN over String is E5022; FOREACH accepts it.
         if kw == "FOR IN":
             if ces._ces:
                 ces._ces.report_fatal(5022, source_file, getattr(stmt, "line", 0) or 0, 0)
@@ -3070,7 +3608,7 @@ def _check_iterable_receiver(
         if ces._ces:
             ces._ces.report_fatal(code, source_file, getattr(stmt, "line", 0) or 0, 0)
         raise ValueError(f"[E{code}] {kw} {hint}; `{name}` is a scalar primitive.")
-    # E5009 (Bug #330) — a known class that exposes no `iterator()` is not
+    # E5009 — a known class that exposes no `iterator()` is not
     # iterable. Only fire when the class's iterability is DEFINITIVELY False
     # (its whole EXTENDS chain is resolved and carries no `iterator()`); an
     # undecidable chain (None) or an unknown/non-class name stays silent so
@@ -3086,35 +3624,23 @@ def _check_iterable_receiver(
         )
 
 
-# DEAD-CANDIDATE 2026-08-18 — FOREACH was withdrawn from V1 on 2026-08-18 and is rejected at parse (E1163), so nothing can construct a ForEachStmt and this code is unreachable.
-# Its only caller is commented out above. Restore with the E5012 catalog entry
-# when DESIGN_QUEUE #68 relights FOREACH (V3, post-LLVM).
-# The body is commented out, not merely orphaned: the live `code=5012` below
-# would be a fire site naming a code the catalog no longer carries, which is a
-# HARD-ZERO failure of run_diagnostic_protocol.sh CHECK D.
-# def _check_foreach_iterable(stmt: ForEachStmt, expr_types: dict,
-#                              source_file: str = "",
-#                              classes_by_name: dict | None = None) -> None:
-#     """E5012: FOREACH requires the iterable to be a collection — array-
-#     shaped storage (`T[]`, `T[N]`, `T[N+]`, `{T}`, `{K:V}`), a known
-#     kernel collection class (Array / LinkedList / Stack / Queue /
-#     Deque / SortedList / Set / Dictionary / Box), `String`, or a class
-#     exposing `iterator()`. Fires E5012 on a scalar primitive and E5009
-#     on a class that is definitively non-iterable (Bug #330)."""
-#     _check_iterable_receiver(stmt, expr_types, source_file,
-#                              classes_by_name or {}, code=5012, kw="FOREACH",
-#                              hint="requires a collection type")
-
-
 def _check_for_in_array(
     stmt: ForInStmt, expr_types: dict, source_file: str = "", classes_by_name: dict | None = None
 ) -> None:
-    """E5013: FOR IN expects an array-shaped iterable or a class exposing
-    `iterator()`. Types accepted: open `T[]`, fixed `T[N]`, SSO `T[N+]`,
-    set-storage `{T}`, dict-storage `{K:V}`, the kernel collection
-    classes, or an `iterator()`-bearing class. Fires E5013 on a scalar
-    primitive, E5022 on String (Bug #217), and E5009 on a class that is
-    definitively non-iterable (Bug #330)."""
+    """Does:    checks that a FOR IN iterates something iterable: an open `T[]`, a fixed
+             `T[N]`, an SSO `T[N+]`, set storage `{T}`, dict storage `{K:V}`, a kernel
+             collection class, or a class exposing `iterator()`.
+    When:    _walk_stmt, on every ForInStmt.
+    Expects: stmt: the ForInStmt. expr_types: the resolved expression table. source_file:
+             the file reported in. classes_by_name: class name -> declaration, or None.
+    Returns: nothing.
+    Mutates: nothing of its own; the shared gate vouches an iterable receiver.
+    Fails:   does nothing when the iterable's type is unknown, or its class's iterability
+             cannot be decided.
+    Errors:  through _check_iterable_receiver: E5013 for a scalar primitive, E5022 for
+             String, E5009 for a class that is definitively not iterable; each is fatal, so the
+             build fails. With no CES engine, a ValueError naming the code.
+    """
     _check_iterable_receiver(
         stmt,
         expr_types,
@@ -3127,22 +3653,31 @@ def _check_for_in_array(
 
 
 def _check_decimal_clean(e, op: str, expr_types: dict, source_file: str) -> None:
-    """E2121 — "decimal stays clean" (Bug #271). A `decimal128` operand on an
-    arithmetic or comparison operator combines only with another `decimal128` or
-    an integer that widens exactly into one; a `float`/`number`/`complex`
-    counterpart would emit `d.__op_plus__(double)` (or, for a comparison, a
-    `float < Decimal128` with no overload) that clang rejects. Mirrors the E2119
-    ≈-clean check. An integer operand widens in (build_ir `_widen_into_decimal`),
+    """Does:    enforces "decimal stays clean": a `decimal128` operand of an
+             arithmetic or comparison operator combines only with another `decimal128`
+             or an integer that widens exactly into one.
+    When:    _check_binary, from TWO positions: its comparison branch and its arithmetic
+             path.
+    Expects: e: the BinaryExpr. op: its operator. expr_types: the resolved expression
+             table. source_file: the file reported in.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an operator outside _DECIMAL_CLEAN_OPS, when neither side
+             is `decimal128`, for an unknown (`?`) counterpart, or with no CES engine.
+    Errors:  E2121 on a `float`/`number`/`complex` (or any other non-widening)
+             counterpart; it is fatal, so the build fails.
+
+    A `float`/`number`/`complex` counterpart would emit `d.__op_plus__(double)` (or, for a
+    comparison, a `float < Decimal128` with no overload) that clang rejects. Mirrors the
+    E2119 ≈-clean check. An integer operand widens in (build_ir `_widen_into_decimal`),
     and `decimal128 op decimal128/int` falls through to the normal handling.
 
-    A FUNCTION, called from TWO positions (Phase 8 family #3, Brian's ruling R1,
-    2026-09-19). `_DECIMAL_CLEAN_OPS` has named the six comparisons since Bug
-    #271, but `_check_binary_expr`'s comparison branch `return`s ~180 lines
-    ABOVE the arithmetic call site, so a comparison never reached the check: all
-    twelve `float32/float64 <cmp> decimal128` rows of the float matrix were
-    admitted and refused by clang. The rule was already written; the door was
-    the thing that was missing, which is why this needs no new code and no new
-    text — just the second caller."""
+    Called from two positions.
+    `_DECIMAL_CLEAN_OPS` names the six comparisons, but the comparison branch of
+    `_check_binary` `return`s ~180 lines ABOVE the arithmetic call site, so the comparison
+    branch calls this too; otherwise `float32/float64 <cmp> decimal128` would be admitted
+    and refused by clang.
+    """
     if op not in _DECIMAL_CLEAN_OPS:
         return
     lt = resolved_of(expr_types, e.left)
@@ -3159,27 +3694,33 @@ def _check_decimal_clean(e, op: str, expr_types: dict, source_file: str) -> None
 
 
 def _check_for_bounds(stmt: ForStmt, expr_types: dict, source_file: str = "") -> None:
-    """E4014: FOR range bounds (`FROM` and `TO` expressions) must be
-    integer primitives. Skip when either bound's type is unknown
-    (TypeRef("?")) — never fire on uncertainty. STEP is checked the
-    same way when present.
+    """Does:    checks that a counted FOR's `FROM`, `TO` and (when present) `STEP`
+             bounds are whole numbers: integer primitives, not arrays.
+    When:    _walk_stmt, on every ForStmt.
+    Expects: stmt: the ForStmt. expr_types: the resolved expression table. source_file:
+             the file reported in.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   skips a bound whose type is unknown (None or `?`), never firing on
+             uncertainty; skips a `char` or `binary` bound, deferred to E2144.
+    Errors:  E4014 for a float, boolean, array or other non-integer bound; it is fatal,
+             so the build fails. With no CES engine, a ValueError naming E4014.
 
-    THE CODE HAS ALWAYS CHECKED FOR AN INTEGER; the catalog text said "must be
-    numeric", and the two disagreed in a way that read as nonsense from either
-    side (Phase 8 family #3, Brian's ruling R7c, 2026-09-19). A `float` bound —
-    which IS numeric — was refused with the sentence "FOR loop bounds must be
+    THE CODE HAS ALWAYS CHECKED FOR AN INTEGER; the catalog text said "must be numeric",
+    and the two disagreed in a way that read as nonsense from either side. A `float`
+    bound, which IS numeric, was refused with the sentence "FOR loop bounds must be
     numeric", while a `char8` bound, which is not numeric at all, satisfied
-    `_INTEGER_TYPES` and passed this check. The text is now "a FOR loop counts,
-    so its bounds must be whole numbers", which is what the code has always
-    enforced and which answers the float case honestly.
+    `_INTEGER_TYPES` and passed this check. The text is now "a FOR loop counts, so its
+    bounds must be whole numbers", which is what the code has always enforced and which
+    answers the float case honestly.
 
-    The CHAR/OCTET half now agrees with that sentence rather than contradicting
-    it: a code point and a bit pattern are not whole numbers either, and they are
-    deferred to E2144 ("an octet, code point, boolean or float is neither counter
-    nor index") — the one code that already says this about a counter position,
-    from `octet_diagnostics`. So both halves of the old contradiction are closed
-    by one rule: the bound must be a whole number, and whichever code owns the
-    offending kind says so in its own words."""
+    The CHAR/OCTET half now agrees with that sentence rather than contradicting it: a code
+    point and a bit pattern are not whole numbers either, and they are deferred to E2144
+    ("an octet, code point, boolean or float is neither counter nor index"), the one code
+    that already says this about a counter position, from `octet_diagnostics`. So both
+    halves of the old contradiction are closed by one rule: the bound must be a whole
+    number, and whichever code owns the offending kind says so in its own words.
+    """
     for label, side in (("from", stmt.from_expr), ("to", stmt.to_expr), ("step", stmt.step)):
         if side is None:
             continue
@@ -3209,10 +3750,190 @@ def _check_for_bounds(stmt: ForStmt, expr_types: dict, source_file: str = "") ->
             )
 
 
+_COUNTER_COMPARISONS = frozenset({"<", "<=", ">", ">=", "!="})
+
+
+def _check_loop_counter_width(stmt, expr_types: dict, source_file: str = "") -> None:
+    """Does:    rejects a WHILE, DO … WHILE / DO … UNTIL or C-style FOR whose condition compares
+             a stepped counter with a bound whose type can hold a value the counter's cannot,
+             and vouches LOOP_COUNTER_SPANS_BOUND when no comparison does.
+    When:    _walk_stmt, on every WhileStmt, DoWhileStmt and CStyleForStmt. A counted
+             `FOR i = 0 UNTIL n` types its counter from its bounds and is not checked.
+    Expects: stmt: the loop. expr_types: the resolved expression table. source_file: the file
+             reported in.
+    Returns: nothing.
+    Mutates: the verdict ledger: LOOP_COUNTER_SPANS_BOUND, when every comparison was judged and
+             none fired.
+    Fails:   judges only a comparison (`<`, `<=`, `>`, `>=`, `!=`) that is the whole condition
+             or a conjunct of an `AND` chain, one of whose operands is a bare variable of a
+             fixed-width integer type that the loop body (or the C-style FOR's step) steps by an
+             integer literal: `c = c + k`, `c = c - k`, `c += k`, `c -= k`, `c++`, `c--`. A
+             counter compared through a helper call, or stepped by a non-literal, is not seen.
+             When either operand's type is unknown it does not fire and does not vouch.
+    Errors:  E4115, fatal, so the build fails. With no CES engine, a ValueError naming E4115.
+
+    The verdict follows the step's direction. A counter stepped up must reach the bound's
+    largest value, so it fires when the bound's type has a larger maximum: a wider bound,
+    int64 against uint32, an unsigned bound against a signed counter of the same width. A
+    counter stepped down must reach the bound's smallest value, so it fires when the bound's
+    type has a smaller minimum. An integer-literal bound is judged by its value, not its type.
+    """
+    steps = list(stmt.body or [])
+    if isinstance(stmt, CStyleForStmt) and stmt.step is not None:
+        steps.append(stmt.step)
+
+    def _conjuncts(cond) -> list:
+        """Does:    lists the comparisons a condition requires: itself, or each conjunct of
+                 an AND chain.
+        When:    the enclosing check, on the loop condition.
+        Expects: cond: the condition expression, or None.
+        Returns: the BinaryExpr comparisons; [] for any other shape.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        if not isinstance(cond, BinaryExpr):
+            return []
+        if cond.op in ("&&", "AND"):
+            return _conjuncts(cond.left) + _conjuncts(cond.right)
+        return [cond] if cond.op in _COUNTER_COMPARISONS else []
+
+    def _directions(block, name: str) -> set:
+        """Does:    names the directions a block steps the variable `name` by a literal.
+        When:    the enclosing check, once per candidate counter.
+        Expects: block: a statement list (or a C-style step statement). name: the counter.
+        Returns: a subset of {"up", "down"}; empty when the block never steps it so.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        found: set = set()
+        for st in block:
+            if (
+                isinstance(st, AssignStmt)
+                and st.name == name
+                and not st.chain
+                and st.op == "="
+                and isinstance(st.expr, BinaryExpr)
+                and st.expr.op in ("+", "-")
+                and isinstance(st.expr.left, VarRef)
+                and st.expr.left.name == name
+                and isinstance(st.expr.right, IntLit)
+                and st.expr.right.value != 0
+            ):
+                up = (st.expr.op == "+") == (st.expr.right.value > 0)
+                found.add("up" if up else "down")
+            if (
+                isinstance(st, ExprStmt)
+                and isinstance(st.expr, UnaryExpr)
+                and st.expr.op in ("++post", "++pre", "--post", "--pre")
+                and isinstance(st.expr.expr, VarRef)
+                and st.expr.expr.name == name
+            ):
+                found.add("up" if st.expr.op.startswith("++") else "down")
+            for inner in _statement_blocks(st):
+                found |= _directions(inner, name)
+        return found
+
+    def _fixed_width(resolved):
+        """Does:    reads a resolved type as a fixed-width integer primitive.
+        When:    the enclosing check, on each operand's type.
+        Expects: resolved: a ResolvedType, or None.
+        Returns: "?" when the type is unknown; the Primitive for a scalar signed or unsigned
+                 integer; None for anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        name = head_name(resolved)
+        if resolved is None or name in (None, "?"):
+            return "?"
+        if is_dynamic_array(resolved):
+            return None
+        prim = primitives.get(primitives.canonical(str(name)) or str(name))
+        if prim is None or prim.kind not in ("signed_int", "unsigned_int"):
+            return None
+        return prim
+
+    def _text(e) -> str:
+        """Does:    renders a bound for the diagnostic's detail.
+        When:    the enclosing check, when it fires.
+        Expects: e: the bound expression.
+        Returns: `name`, `.field`, `obj.field`, `obj->method()` or a literal's text; "the
+                 bound" for any other shape.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        if isinstance(e, VarRef):
+            return e.name
+        if isinstance(e, SelfRef):
+            return ""
+        if isinstance(e, FieldAccess):
+            return f"{_text(e.obj)}.{e.field}"
+        if isinstance(e, MethodCallExpr):
+            return f"{_text(e.obj)}->{e.method}()"
+        if isinstance(e, IntLit):
+            return str(e.text or e.value)
+        return "the bound"
+
+    judged_all = True
+    for cmp in _conjuncts(stmt.cond):
+        for counter, bound in ((cmp.left, cmp.right), (cmp.right, cmp.left)):
+            if not isinstance(counter, VarRef):
+                continue
+            directions = _directions(steps, counter.name)
+            if not directions:
+                continue
+            counter_prim = _fixed_width(resolved_of(expr_types, counter))
+            bound_prim = _fixed_width(resolved_of(expr_types, bound))
+            if counter_prim == "?" or bound_prim == "?":
+                judged_all = False
+                continue
+            if counter_prim is None or bound_prim is None:
+                continue
+            low, high = primitives.int_range(counter_prim)
+            bound_low: int | None
+            bound_high: int | None
+            if isinstance(bound, IntLit):
+                bound_low, bound_high = bound.value, bound.value
+            else:
+                bound_low, bound_high = primitives.int_range(bound_prim)
+            if low is None or high is None or bound_low is None or bound_high is None:
+                continue
+            if not (
+                ("up" in directions and bound_high > high)
+                or ("down" in directions and bound_low < low)
+            ):
+                continue
+            line = getattr(cmp, "line", 0) or getattr(stmt, "line", 0) or 0
+            detail = (
+                f"`{counter.name}` is {counter_prim.name}; `{_text(bound)}` is {bound_prim.name}"
+            )
+            if ces._ces:
+                ces._ces.report_fatal(4115, source_file, line, 0, at=cmp, detail=detail)
+            raise ValueError(
+                f"[E4115] a loop counter is narrower than the bound it runs to: {detail}."
+            )
+    if judged_all:
+        _vouch(stmt, "LOOP_COUNTER_SPANS_BOUND")
+
+
 _VALUE_CLASS_NAMES: set = set()
 
 
 def _set_value_class_names(names: set) -> None:
+    """Does:    publishes the program's VALUE CLASS names for the `=`/`:=` operator rule.
+    When:    diagnose_expr_types, once per program before any body is walked, so
+             _check_assignment_op_form (reached from call sites that carry only name
+             sets) can tell a value class from an owning one.
+    Expects: names: the VALUE CLASS names, or None / empty.
+    Returns: nothing.
+    Mutates: the module-level _VALUE_CLASS_NAMES, replaced by `names` (an empty set for
+             None).
+    Fails:   never.
+    Errors:  never.
+    """
     global _VALUE_CLASS_NAMES
     _VALUE_CLASS_NAMES = names or set()
 
@@ -3230,34 +3951,51 @@ def _check_assignment_op_form(
     indexed=False,
     rhs_type_name=None,
 ) -> bool:
-    """Unified `=` / `:=` operator rule (constitution §7 — *operator IS the
-    meaning*). `=` assigns a VALUE; `:=` establishes OWNERSHIP of an object.
-    An owning object (a class / interface handle) is therefore bound with
-    `:=`, never `=` — with exactly two value-like `=` exceptions:
+    """Does:    applies the unified `=` / `:=` operator rule (constitution I.G.b, *operator IS
+             the meaning*) to one binding: `=` assigns a VALUE, `:=` establishes
+             OWNERSHIP, so an owning object is bound with `:=`, never `=`.
+    When:    _check_vardecl_init_form (a declaration), _check_assign_init_form (a
+             reassignment, a field write, the RETURNS-result form) and
+             _check_indexed_assign_init_form (`arr[i] = rhs`).
+    Expects: name: the resolved LHS type name, or None. op: `=`, `:=` or `=@`. init: the
+             RHS node, or None. is_array: whether the LHS is an array. class_names,
+             interface_names: the known class and interface names. source_file, line:
+             the fallback location. class_decl: the enclosing class, or None.
+             indexed: True for an indexed target. rhs_type_name: the RHS's own type
+             name, or None.
+    Returns: True where it judged the binding and found it fits (VALUE_FORM_FITS): an
+             array literal; a primitive-element array; `:=` / `=@`
+             (this rule restricts only `=`); EMPTY on an object; or `=` of a value it
+             recognises: a String literal, a primitive, STATUS, an enum, a STRUCT (the
+             class's own PRIVATE ones too), a type parameter that admits no owning type,
+             or a C pointer between a FOREIGN_TYPE handle and UNSAFE.HANDLE.
+    Mutates: nothing.
+    Fails:   returns False with no CES engine, for a None `init`, for `=` on an array or
+             an unresolved type, and for a name it cannot classify; these stay owed.
+    Errors:  through report_error, which stops the method's walk, so the build fails:
+             E5006 for EMPTY on a primitive, String, ByteBuffer, STATUS, enum or STRUCT;
+             E3023 for `=` from a move-only `opaque`, of a VALUE CLASS (copy it with
+             `:= value->clone()`), of a class or interface handle (not indexed), or of a
+             type parameter that admits an owning type; E2020 for `=` of a
+             non-literal String (not indexed). It returns False after each when the
+             reporter returns.
 
-      * a String LITERAL   — `String s = "x"`           (String is the only
-        object with a literal; computed/copy String → E2020, use `:=`);
-      * EMPTY on an object  — `MyClass c = EMPTY`        (absence, not a copy).
+    The two value-like `=` exceptions on an owning object are a String LITERAL
+    (`String s = "x"`; String is the only object with a literal) and EMPTY on an object
+    (`MyClass c = EMPTY`; absence, not a copy). This closes two holes at once: a String `=`
+    field-copy that would slip to a `std::move` clang reject, and E3023, the
+    object-multi-owner code, which fires here.
 
-    So `=` from a non-literal String, or from a `CREATE` / `clone()` / copy of
-    any owning object, is rejected (E2020 for String, E3023 for other objects).
-    `:=` and `=@` are the ownership / reference operators and are unrestricted
-    here. `name` is the resolved LHS type name; `init` the RHS expr node.
-
-    This closes two holes at once: Bug #232 (a String `=` field-copy that
-    slipped to a `std::move` clang reject) and Bug #229 (E3023, the
-    object-multi-owner code that was catalogued but never fired).
-
-    Returns True where it judged the binding and found it fits (VALUE_FORM_FITS,
-    Phase 9 of 11, step 4): `:=` / `=@` (this rule restricts only `=`), EMPTY, or
-    `=` of a value it RECOGNISES — a primitive, a value class, a String literal, or a
-    type parameter that admits no owning type. An array, an unresolved type, or a
-    name it cannot classify is not judged: False."""
+    An array literal is built in place, so either operator binds it (the `:=` rule is
+    CREATE's). A VALUE CLASS takes `:=` too (I.J(b)), in an indexed target as well as a
+    named one. A C
+    pointer has no Envzn owner, so `=` copies it.
+    """
     if not ces._ces or init is None:
         return False
     if is_array and type(init).__name__ == "ArrayLit":
         # An array literal is built in place, so either operator binds it: `=` fits
-        # for any element type (Brian, 2026-11-24 — the `:=` ruling is CREATE's).
+        # for any element type (the `:=` rule is CREATE's).
         return True
     if (
         is_array
@@ -3324,14 +4062,14 @@ def _check_assignment_op_form(
             at=init,
         )
         return False
-    # For an INDEXED target (`arr[i] = rhs`, Bug #144) only the GENERIC arm below
+    # For an INDEXED target (`arr[i] = rhs`) only the GENERIC arm below
     # applies: a CONCRETE `VALUE CLASS Pt[]` element is legally `=`-copied, and a
     # concrete owning-class element move-constructs from an rvalue `CREATE` —
     # neither is the copy-of-a-deleted-handle this rule guards. So skip the concrete
     # String / class arms for indexed and check only owning-admitting type-params.
-    # A VALUE CLASS takes `:=` too (Brian, 2026-11-19; I.J(b)): `=` would make a
-    # copy of a class implicit. A copy is written `:= v->clone()`. This reverses
-    # the 2026-09-16 carve-out, in an indexed target as well as a named one.
+    # A VALUE CLASS takes `:=` too (I.J(b)): `=` would make a copy of a class
+    # implicit. A copy is written `:= v->clone()`, in an indexed target as well as
+    # a named one.
     if base in _VALUE_CLASS_NAMES:
         ces._ces.report_error(
             3023,
@@ -3352,7 +4090,7 @@ def _check_assignment_op_form(
         # An owning object (class / interface handle, incl. ByteBuffer): a non-EMPTY
         # `=` RHS — a CREATE / clone() / copy, or a `""` literal into a ByteBuffer
         # (which has no literal form) — is ownership and must use `:=`.
-        # A VALUE CLASS IS A VALUE, and `=` is its operator (2026-09-16).
+        # A VALUE CLASS IS A VALUE, and `=` is its operator.
         #
         # The rule this arm enforces is about OWNERSHIP: `=` on an owning class
         # handle would copy a deleted handle, so `:=` is required. A VALUE CLASS
@@ -3379,7 +4117,7 @@ def _check_assignment_op_form(
                 at=init,
             )
             return False
-    # Bug #144 — the GENERIC arm of the same rule. `base` is a template
+    # The GENERIC arm of the same rule. `base` is a template
     # type-param whose constraint ADMITS an owning object (e.g. `GIVEN V IS
     # Cloneable, PRIMITIVE`): for the object instantiations, `=` copy-constructs
     # the deleted owning handle → clang reject (E9028) an instantiation the
@@ -3408,7 +4146,7 @@ def _check_assignment_op_form(
         return True
     # A C pointer between a typed FOREIGN_TYPE handle and the untyped UNSAFE.HANDLE
     # slot, either way (`o.store.h = value`, `value = d.store.h` inside `opaque`):
-    # a pointer value with no Envzn owner, so `=` copies it (Brian, 2026-11-24).
+    # a pointer value with no Envzn owner, so `=` copies it.
     c_pointers = {"HANDLE"} | {
         getattr(b, "name", "") for b in (getattr(_program, "foreign_type_binds", None) or ())
     }
@@ -3438,9 +4176,30 @@ def _check_vardecl_init_form(
     class_decl=None,
     expr_types: "dict | None" = None,
 ) -> None:
-    """W8001 / E8016 + the unified `=`/`:=` operator rule (E2020 / E3023) —
-    type-aware variable-init form checks, driven by the declared LHS type +
-    the `=`/`:=` op + the init expression's *shape*.
+    """Does:    checks a declaration's initializer form against its declared type, its
+             `=`/`:=` operator and the initializer's shape: a named array CREATE's
+             element, a one-character string into a char, an UNSAFE handle store, and
+             the unified `=`/`:=` rule.
+    When:    _walk_stmt, on every VarDecl, after _check_vardecl_type.
+    Expects: stmt: the VarDecl. class_names, interface_names: the known class and
+             interface names. source_file: the file reported in. class_decl: the
+             enclosing class, or None. expr_types: the resolved expression table, or
+             None.
+    Returns: nothing.
+    Mutates: vouches VALUE_FORM_FITS on `stmt` where the form fits: a blittable array
+             bound by `=` from an array literal, CREATE or EMPTY; an admitted `=` into
+             an UNSAFE handle; a binding _check_assignment_op_form judged to fit.
+    Fails:   does nothing with no CES engine, or when the declaration has no type or no
+             initializer.
+    Errors:  a refused conversion (E10096, or an octet's E2139/E2145/E2147/E2149) when
+             `CREATE U[](n)` does not match the declared `T[]`; E8016 for a
+             one-character string literal into a char, through report_error, which
+             stops the method's walk; through _check_unsafe_handle_store, E3051 or a
+             refused conversion; through _check_assignment_op_form, E5006, E2020 or
+             E3023. Each fails the build.
+
+    W8001 is retired: its material moved into E2060's
+    `text-concat` situation, since every `String + String` is already refused by E2060.
     """
     if not ces._ces:
         return
@@ -3451,22 +4210,6 @@ def _check_vardecl_init_form(
     op = getattr(stmt, "op", "=")
     line = getattr(stmt, "line", 0)
     is_array = getattr(t, "is_array", False)
-    # DEAD-CANDIDATE 2026-09-20 — W8001 retired; its material moved into E2060's
-    # `text-concat` situation (Brian's call). Evidence that it can never be the
-    # operative diagnostic: `kernel/src/String.ev` declares only
-    # `OPERATOR [](int64 i)` and NO `operator +`, so every `String + String`
-    # is unconditionally refused by E2060 at
-    # `_check_class_arith_operand` — measured on two locals, two literals, and both
-    # `=` and `:=`, under both the PROD and DEV compilers. W8001 therefore only ever
-    # printed BESIDE a build-failing error, advising the developer to prefer an
-    # alternative to the operator they had just been denied; its own CES prompt
-    # ("(Y) Noted, continue") was unreachable for the same reason. `run_compiler_battery.sh`
-    # surfaced it as "expected warning W8001, NOT emitted" once ruling R4 let the
-    # error reach its exit before this statement-level check ran.
-    # Remove after a clean full-suite run. Coverage impact: none — the battery
-    # ratchet is errors-only and warnings are advisory (run_battery_coverage.sh:7).
-    #     if t.name == "String" and isinstance(init, BinaryExpr) and init.op == "+":
-    #         ces._ces.report_warning(8001, source_file, line, 0, at=stmt)
     # `T[] xs := CREATE U[](n)` — the named array CREATE (CreateExpr.array_element)
     # allocates a `U[]`, so it lands only in a declared array of the same element.
     _elem = getattr(init, "array_element", None) if isinstance(init, CreateExpr) else None
@@ -3553,16 +4296,37 @@ def _check_assign_init_form(
     source_file: str,
     class_decl=None,
 ) -> None:
-    """The reassignment arm of the unified `=`/`:=` rule (E2020 / E3023).
-    `_check_vardecl_init_form` covers the declaration form (`String s = expr`,
-    `MyClass o = CREATE …`); this covers a later bare-name reassignment
-    (`s = expr`) and the RETURNS-result form (`result = .source`), where the
-    LHS type isn't on the node — so the type is inferred from the RHS (an `=`
-    object-to-object copy is the signal). A chained LHS (`a.b = …`) is judged
-    the same way (gh #532). Closes the Bug #232 reassignment hole."""
+    """Does:    applies the unified `=`/`:=` rule (E2020 / E3023) to a reassignment: a
+             bare-name write (`s = expr`), a field write (`.field = CREATE ...`), the
+             RETURNS-result form (`result = .source`) and a chained target
+             (`a.b = ...`).
+    When:    _walk_stmt, on every AssignStmt and SelfAssignStmt.
+    Expects: stmt: the AssignStmt or SelfAssignStmt. expr_types: the resolved expression
+             table. class_names, interface_names: the known class and interface names.
+             source_file: the file reported in. class_decl: the enclosing class, or
+             None.
+    Returns: nothing.
+    Mutates: vouches VALUE_FORM_FITS on `stmt` where the form fits: an admitted `=` into
+             an UNSAFE handle; `=` of a PRIMITIVE value (not an UNSAFE handle);
+             EMPTY into a slot typed by a type parameter (I.D.iv(c)); a
+             primitive FOREIGN result; a C handle into an `opaque` field (I.I.viii(c.i));
+             a pipe slot into a primitive field; a binding _check_assignment_op_form
+             judged to fit.
+    Fails:   does nothing with no CES engine or no RHS. A value it cannot type stays
+             owed.
+    Errors:  through _check_unsafe_handle_store, E3051 or a refused conversion; through
+             _check_assignment_op_form, E5006 (EMPTY into a String, ByteBuffer or
+             primitive field, I.D.vii(b)), E2020 or E3023. Each fails the build.
+
+    The LHS type is not on the node, so it is inferred from the RHS (an `=`
+    object-to-object copy is the signal); EMPTY, a pipe slot (`$=`, `$RETURNED`, `$=[1]`),
+    a class-less CREATE and a FOREIGN call instead take the target's declared type (a
+    FOREIGN call: its BIND's return type). Skipping a chained target would let the copy
+    through as a silent move that left `b` readable.
+    """
     if not ces._ces:
         return
-    # A chained target (`h.owned = b`) is judged the same way (gh #532): the LHS
+    # A chained target (`h.owned = b`) is judged the same way: the LHS
     # type is inferred from the RHS here for every form, and `=` of an owning
     # object is a copy whichever field receives it. Skipping the chain let the
     # copy through as a silent move that left `b` readable.
@@ -3594,14 +4358,14 @@ def _check_assign_init_form(
         and not _targets_unsafe_handle(stmt, class_decl)
     ):
         # A value the resolver types PRIMITIVE is bound by `=`. An `UNSAFE` handle is
-        # assigned like an owned object handle (Brian, 2026-11-20, gh #563): its form
+        # assigned like an owned object handle: its form
         # waits on that rule, so it is left owed here.
         _vouch_value_form(stmt)
         return
     if isinstance(init, NoneLit) and not getattr(stmt, "chain", None):
         # EMPTY has no type of its own; its target's declared type decides it. A
         # String / ByteBuffer field is always present, so `.name = EMPTY` is E5006,
-        # as `String s = EMPTY` is (I.D.vii(b), gh #582) — and so is a primitive's.
+        # as `String s = EMPTY` is (I.D.vii(b)) — and so is a primitive's.
         declared = None
         if isinstance(stmt, SelfAssignStmt) and class_decl is not None:
             field = next((f for f in class_decl.fields if f.name == stmt.field), None)
@@ -3615,7 +4379,7 @@ def _check_assign_init_form(
             )
         if declared is not None and vars(declared).get("_type_parameter"):
             # A slot declared with a type parameter, in an instance body: EMPTY there
-            # is T's default (I.D.iv(c), gh #423) — a String instance's `.value =
+            # is T's default (I.D.iv(c)) — a String instance's `.value =
             # EMPTY` is `""`, not absence. Whether it lands is the T-slot rule's
             # (EMPTY_SLOT_IS_HANDLE); its form fits under either operator, as
             # EMPTY's does everywhere, being no copy of anything.
@@ -3671,7 +4435,7 @@ def _check_assign_init_form(
                 and returned.kind is TypeKind.PRIMITIVE
                 and not _is_unsafe_handle(returned)
             ):
-                # A primitive value (an `UNSAFE` handle waits on gh #563).
+                # A primitive value (the `UNSAFE` handle rule is not built yet).
                 _vouch_value_form(stmt)
                 return
             name = bind.return_type.name
@@ -3700,7 +4464,7 @@ def _check_assign_init_form(
             ):
                 # A primitive field. An `UNSAFE` handle field from a pipe slot is left
                 # owed: whether the slot's call hands over an owning handle is not
-                # seen here (gh #563).
+                # seen here.
                 _vouch_value_form(stmt)
                 return
         if field is not None:  # the field's declared TypeRef
@@ -3735,7 +4499,19 @@ def _check_assign_init_form(
 
 
 def _vouch_claim(node, claim_name: str) -> None:
-    """Vouch `claim_name` on `node` from a rule's positive branch, where it is owed."""
+    """Does:    vouches the obligation `claim_name` on `node` from a rule's positive branch,
+             where the node owes it.
+    When:    the expression walk and its checks: COMPLEX_PARENTHESIZED in _walk_expr,
+             WHEN_UNIQUE in the MATCH duplicate check, ASSIGNMENT_TYPES_COMPATIBLE in the
+             numeric coercion arms.
+    Expects: node: an AST node. claim_name: an obligation's name in
+             acceptance.obligations.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when the program has no ledger, the node has no entry, or the
+             entry does not owe the claim.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(node) or not ledger.entry_of(node).owes(claim_name):
         return
@@ -3746,8 +4522,18 @@ def _vouch_claim(node, claim_name: str) -> None:
 
 
 def _is_unsafe_handle(resolved) -> bool:
-    """`UNSAFE.HANDLE` / `UNSAFE.MUTEX` / `UNSAFE.CONDVAR` (I.I.viii(b)): only an
-    owning handle may be assigned to one."""
+    """Does:    tests whether a resolved type is an `UNSAFE.HANDLE`, `UNSAFE.MUTEX` or
+             `UNSAFE.CONDVAR` (I.I.viii(b)), to which only an owning handle may be
+             assigned.
+    When:    the `=`/`:=` form checks and the UNSAFE handle helpers below, deciding
+             whether a value or a target is such a handle.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: True when its declaration is named HANDLE, MUTEX or CONDVAR; False for None
+             or a type with no declaration.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         resolved is not None
         and resolved.decl is not None
@@ -3756,7 +4542,18 @@ def _is_unsafe_handle(resolved) -> bool:
 
 
 def _targets_unsafe_handle(stmt, class_decl) -> bool:
-    """The place `stmt` writes is declared an `UNSAFE` handle (or is not known)."""
+    """Does:    tests whether the place `stmt` writes is declared an `UNSAFE` handle, or
+             is not known.
+    When:    _check_assign_init_form, before vouching `=` of a primitive value.
+    Expects: stmt: an AssignStmt or SelfAssignStmt. class_decl: the enclosing class, or
+             None.
+    Returns: True for a handle target, and also (conservatively) for a chained target,
+             a field write with no class, or a target whose declared type is not found;
+             False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import resolve_operand
 
     if isinstance(stmt, SelfAssignStmt):
@@ -3777,11 +4574,26 @@ def _targets_unsafe_handle(stmt, class_decl) -> bool:
 
 
 def _check_unsafe_handle_store(stmt, target, init, expr_types, class_decl, src: str) -> bool:
-    """An `UNSAFE` handle is assigned with `=` from another `UNSAFE` handle, an owned
-    handle, a `FOREIGN::` call, or EMPTY (Brian, 2026-11-20, gh #563) — never a
-    borrow (REFERENCE / MUTABLE REFERENCE / SHARED MUTABLE REFERENCE) and never a
-    primitive. True where it admitted the value; a refused one is E10096 (a
-    reinterpretation of the value); an unknown one is left unjudged."""
+    """Does:    judges a value stored into an `UNSAFE` handle: it takes another `UNSAFE`
+             handle, an owned handle, a `FOREIGN::` call or EMPTY, never a
+             borrow (REFERENCE / MUTABLE REFERENCE / SHARED MUTABLE
+             REFERENCE) and never a primitive.
+    When:    _check_vardecl_init_form and _check_assign_init_form, when the target is an
+             UNSAFE handle.
+    Expects: stmt: the declaration or assignment. target: the handle's resolved type.
+             init: the RHS node. expr_types: the resolved expression table, or None.
+             class_decl: the enclosing class, or None. src: the fallback file.
+    Returns: True where it admitted the value: EMPTY, a FOREIGN call, a pipe slot (its
+             type is the slot rule's, E10096), an unborrowed UNSAFE handle, or a fresh
+             owned object (a call's result, a CREATE, a DUPLICATE), whose release is
+             then the developer's (I.I.viii(b)).
+    Mutates: nothing.
+    Fails:   returns False for a value whose type is not proven, left unjudged.
+    Errors:  E3051 for an owned object read from a place (a variable, field or element)
+             that still owns it and will free it; a refused conversion (E10096, or an
+             octet's code) for a borrow, a primitive or anything else. Each is fatal,
+             so the build fails. With no CES engine, E3051 is a ValueError.
+    """
     from compiler.analyze.acceptance.proof import is_proven
     from compiler.analyze.arg_ownership_diagnostics import _arg_is_borrow
     from compiler.common.resolved_type import TypeKind
@@ -3812,7 +4624,7 @@ def _check_unsafe_handle_store(stmt, target, init, expr_types, class_decl, src: 
     if not borrowed and value.kind in (TypeKind.CLASS, TypeKind.VALUE_CLASS, TypeKind.INTERFACE):
         if isinstance(init, (VarRef, FieldAccess, IndexExpr, MultiIndexExpr)):
             # A place that still owns its object destroys it; the handle would hold
-            # freed memory (Brian, 2026-11-20). The handle takes a fresh copy.
+            # freed memory. The handle takes a fresh copy.
             what = (
                 f"`{init.name}`"
                 if isinstance(init, VarRef)
@@ -3851,7 +4663,19 @@ def _check_unsafe_handle_store(stmt, target, init, expr_types, class_decl, src: 
 
 
 def _unsafe_handle_target(stmt, class_decl):
-    """The resolved type of the place `stmt` writes, when it is an `UNSAFE` handle."""
+    """Does:    resolves the type of the place `stmt` writes, when that place is declared
+             an `UNSAFE` handle.
+    When:    _check_vardecl_init_form and _check_assign_init_form, before the `=`/`:=`
+             rule, to route a handle store to _check_unsafe_handle_store.
+    Expects: stmt: a VarDecl, AssignStmt or SelfAssignStmt. class_decl: the enclosing
+             class, or None.
+    Returns: the handle's ResolvedType; None when the target is chained, a field write
+             has no class, the declared type is unknown, an array, or not written
+             `HANDLE` / `MUTEX` / `CONDVAR`, or does not resolve to an UNSAFE handle.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import resolve_operand
 
     if isinstance(stmt, SelfAssignStmt):
@@ -3885,6 +4709,15 @@ _UNSAFE_HANDLE_NAMES = frozenset({"HANDLE", "MUTEX", "CONDVAR"})
 
 
 def _is_foreign_call(expr) -> bool:
+    """Does:    tests whether an expression is a `FOREIGN::name(...)` call.
+    When:    _check_unsafe_handle_store, which admits a FOREIGN call's result into an
+             UNSAFE handle.
+    Expects: expr: any expression node.
+    Returns: True for a MethodCallExpr whose receiver is the VarRef `FOREIGN`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         isinstance(expr, MethodCallExpr)
         and isinstance(expr.obj, VarRef)
@@ -3893,7 +4726,17 @@ def _is_foreign_call(expr) -> bool:
 
 
 def _vouch_value_form(stmt) -> None:
-    """VALUE_FORM_FITS, where the form rule judged the binding and it fits."""
+    """Does:    vouches VALUE_FORM_FITS on a statement, where the form rule judged the
+             binding and it fits.
+    When:    _check_vardecl_init_form and _check_assign_init_form, on each positive
+             branch.
+    Expects: stmt: the declaration or assignment.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when the program has no ledger, the statement has no entry,
+             or its entry does not owe VALUE_FORM_FITS.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(stmt):
         return
@@ -3907,11 +4750,23 @@ def _vouch_value_form(stmt) -> None:
 def _check_indexed_assign_init_form(
     stmt, expr_types: dict, class_names, interface_names, source_file: str, class_decl=None
 ) -> None:
-    """The indexed-target arm of the unified `=`/`:=` rule (E2020/E3023, Bug #144).
-    `arr[i] = rhs` that copies an owning object — a concrete class/interface value
-    OR a generic type-param that admits one — must use `:= DUPLICATE`, never `=`
-    (which copy-constructs the deleted owning handle). LHS type inferred from the
-    RHS, as in `_check_assign_init_form`."""
+    """Does:    applies the unified `=`/`:=` rule (E2020/E3023) to an indexed
+             target: `arr[i] = rhs` that copies an owning object must use
+             `:= DUPLICATE`, never `=`, which copy-constructs the deleted owning handle.
+    When:    _walk_stmt, on every IndexedAssignStmt.
+    Expects: stmt: the IndexedAssignStmt. expr_types: the resolved expression table.
+             class_names, interface_names: the known class and interface names.
+             source_file: the file reported in. class_decl: the enclosing class, or
+             None.
+    Returns: nothing; the rule's verdict is not used, so nothing is vouched here.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine or no RHS.
+    Errors:  through _check_assignment_op_form with `indexed` set: E3023 for a VALUE
+             CLASS, a move-only `opaque`, or a type parameter that admits an owning type;
+             E5006 for a misplaced EMPTY. Each fails the build.
+
+    As in _check_assign_init_form, the LHS type is inferred from the RHS.
+    """
     if not ces._ces:
         return
     init = getattr(stmt, "expr", None)
@@ -3935,35 +4790,65 @@ def _check_indexed_assign_init_form(
     )
 
 
-def _char_norm(name: "str | None") -> "str | None":
-    """Canonicalize the `char` alias to `char32` (owned `char` ≡ `char32`)."""
-    return "char32" if name == "char" else name
-
-
-def _char_conversion_warns(src: "str | None", dst: "str | None") -> bool:
-    """W10095 trigger — does an implicit `src`→`dst` char-type conversion change the
-    code unit? Mirrors clang's `-Wcharacter-conversion` (verified empirically
-    2026-06-30): EVERY distinct char-type pair warns EXCEPT `char16→char32` (a
-    non-surrogate UTF-16 unit is the same UTF-32 scalar). Non-char or same-type
-    pairs never warn."""
-    s, d = _char_norm(src), _char_norm(dst)
-    chars = {"char8", "char16", "char32"}
-    if s not in chars or d not in chars or s == d:
-        return False
-    return not (s == "char16" and d == "char32")
+# DEAD-CANDIDATE 2026-12-03 — no caller: the W10095 check that used _char_conversion_warns
+# is retired (E10096 refuses every cross-width char conversion), and _char_norm's only
+# caller was _char_conversion_warns. Remove after a clean full run:
+# def _char_norm(name: "str | None") -> "str | None":
+#     """Does:    canonicalizes the `char` alias to `char32` (an owned `char` is a `char32`).
+#     When:    _char_conversion_warns, its only caller.
+#     Expects: name: a type name, or None.
+#     Returns: "char32" for "char"; any other name, or None, unchanged.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  never.
+#     """
+#     return "char32" if name == "char" else name
+#
+#
+# def _char_conversion_warns(src: "str | None", dst: "str | None") -> bool:
+#     """Does:    tests whether an implicit `src` -> `dst` char-type conversion changes the
+#              code unit, the W10095 trigger.
+#     When:    no caller: the W10095 check in _check_char_conversion that used it is retired.
+#     Expects: src, dst: type names, or None.
+#     Returns: True for every distinct char-type pair except `char16 -> char32` (a
+#              non-surrogate UTF-16 unit is the same UTF-32 scalar); False for a non-char
+#              or same-type pair.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  never.
+#
+#     Mirrors clang's `-Wcharacter-conversion` (verified empirically).
+#     """
+#     s, d = _char_norm(src), _char_norm(dst)
+#     chars = {"char8", "char16", "char32"}
+#     if s not in chars or d not in chars or s == d:
+#         return False
+#     return not (s == "char16" and d == "char32")
 
 
 def _check_char_literal_fits(target_type, lit, source_file: str, line: int) -> None:
-    """E2151 — a char LITERAL whose code point the declared slot cannot hold
-    WHOLE. The question is the LOCKED one `primitives.smallest_char_for` answers
-    (docs/CONVERSIONS.md): a `char8` is a UTF-8 code unit, so its boundary is
-    U+007F, not 0xFF — `'ç'` (U+00E7) is two UTF-8 bytes and no single char8 —
-    and a `char16` holds one non-surrogate BMP unit. Read from the SLOT because a
-    literal that did not fit kept char32, so its own stamp no longer says what
-    was asked of it. Before this check the case was SILENT: the literal stayed
-    char32, and W10095 skips a literal RHS, so `char8 c = 'ç'` emitted
-    `char8_t c = U'\U000000e7'` — a code point where a code unit was declared
-    (pre-existing; closed 2026-09-10 with Phase 4d.3b)."""
+    """Does:    refuses a char LITERAL whose code point the declared char slot cannot hold
+             WHOLE.
+    When:    _check_char_conversion and _check_numeric_coercion, on a char literal bound
+             to a char slot.
+    Expects: target_type: the declared slot's TypeRef. lit: the CharLit. source_file,
+             line: the location.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine, for a non-char slot, or for a literal that
+             is not one character.
+    Errors:  E2151 when the narrowest char that holds the code point is wider than the
+             slot; it reports and continues (the RecoverableError is caught), and the
+             error fails the build.
+
+    The question is the LOCKED one `primitives.smallest_char_for` answers: a `char8` is a
+    UTF-8 code unit, so its boundary is U+007F, not 0xFF (`'ç'`, U+00E7, is two UTF-8 bytes
+    and no single char8), and a `char16` holds one non-surrogate BMP unit. Read from the
+    SLOT because a literal that did not fit keeps char32, so its own stamp no longer says
+    what was asked of it. Without this check the case is SILENT: the literal stays char32,
+    and no other check looks at a literal RHS, so `char8 c = 'ç'` would emit the code point U+00E7
+    into a `char8_t`, a code point where a code unit was declared.
+    """
     if not ces._ces:
         return
     tp = primitives.get(
@@ -3995,16 +4880,29 @@ def _check_char_conversion(
     line: int,
     declaring_target: "str | None" = None,
 ) -> None:
-    """W10095 — implicit cross-char-type conversion may change the code unit; use
-    an explicit `AS`/`INTO`. `target_type` = the declared LHS / return `TypeRef`;
-    `src_node` = the assigned / returned expression. Fires on a meaning-changing
-    char pair (clang `-Wcharacter-conversion` parity). Scalar char only (not
-    `char[]`). Literal RHS is skipped — a char literal context-types to the target,
-    so there is no cross-type reinterpret. Inside a conversion OPERATOR a
-    crossing into the type the operator DECLARES it returns is the door
-    defining itself (Phase 4d.3, `declaring_target`) — silent by ruling; until
-    4d.3 the exemption was free because the walker never visited
-    `ConversionOp` bodies, and now it does."""
+    """Does:    hands a char literal bound to a char slot to _check_char_literal_fits;
+             nothing else is checked here any more.
+    When:    _walk_stmt, on a VarDecl and on a RETURN from a single-value method.
+    Expects: target_type: the declared LHS or return TypeRef. src_node: the assigned or
+             returned expression. expr_types: the resolved expression table.
+             source_file, line: the location. declaring_target: the primitive a
+             conversion OPERATOR declares it returns, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine, a missing type or expression, an array
+             slot, a crossing into the operator's own declaring_target (the door
+             defining itself), and for every non-literal value.
+    Errors:  E2151, through _check_char_literal_fits, which reports and continues.
+
+    W10095 (implicit cross-char-type conversion, clang `-Wcharacter-conversion` parity)
+    is retired here: a cross-width char conversion is now E10096 from the shared
+    `coercion_kind` door in every position (declaration, assignment, argument and return),
+    so the warning would
+    double-report a site that is already an error, and its `char16 -> char32` exemption is
+    exactly the hole the rule closes. A char literal context-types to the slot, so it
+    is no cross-type reinterpret, UNLESS the slot's CODE UNIT cannot carry the code point
+    (`char8 x` given U+0100): that is E2151's question.
+    """
     if not ces._ces or target_type is None or src_node is None:
         return
     if (
@@ -4022,9 +4920,8 @@ def _check_char_conversion(
         # sentence, the offset minus the offset: `char8 x = '\U00000100'` is
         # `char8 a = '\U000000FF' + 1` with the addition already done, and a
         # compile-time-known code point outside the width's range deserves the
-        # same refusal whether or not an operator put it there. (2026-09-10,
-        # Phase 4d.3b — before this the literal silently stayed char32 and the
-        # only thing that noticed was the runtime.)
+        # same refusal whether or not an operator put it there. (Without it the
+        # literal silently stays char32 and only the runtime notices.)
         _check_char_literal_fits(target_type, src_node, source_file, line)
         return
     if isinstance(src_node, (*INTEGER_LITERALS, FloatLit, BoolLit, StringLit)):
@@ -4032,23 +4929,12 @@ def _check_char_conversion(
     st = resolved_of(expr_types, src_node)
     if st is None or is_dynamic_array(st):
         return
-    # DEAD-CANDIDATE 2026-09-18 (Phase 8, Brian's char ruling B4): a cross-width
-    # char conversion is now E10096 from the shared `coercion_kind` door in
-    # every position — declaration, assignment, argument and return — so this
-    # warning would double-report a site that is already an error, and its
-    # `char16 -> char32` exemption is exactly the hole the ruling closes.
-    # E2151 (a char literal that does not fit the slot's code unit) is a
-    # different question and still fires above.
-    # if _char_conversion_warns(head_name(st),
-    #                           getattr(target_type, "name", None)):
-    #     ces._ces.report_warning(10095, source_file or "", line or 0, 0)
     return
 
 
 # ── The non-literal declaration-init check (E2002) ───────────────────────────
 #
-# `_check_vardecl_type`'s docstring deferred every non-literal RHS to "Part F +
-# C2 + a proper compatibility lattice". Part F LANDED: measured 2026-09-03, the
+# A non-literal RHS needs no general compatibility lattice: the
 # numeric lattice is already decided for a non-literal RHS by E2007 (narrowing)
 # and E10096 (implicit conversion) —
 #
@@ -4058,8 +4944,8 @@ def _check_char_conversion(
 #   number a = i32  legal (widen in)   int32 a = nm     E10096
 #   uint32 a = i32  E2007 (sign)
 #
-# So the deferral is STALE, and what remained was not a lattice but a short,
-# enumerable residue that reached clang or — worse — compiled silently:
+# What remains is not a lattice but a short, enumerable residue that would reach
+# clang or — worse — compile silently:
 #
 #   boolean a = i32 / f64 / ch   LEGAL, and C++ applies a truthiness conversion
 #   char32  a = f64              LEGAL, a float landing in a char
@@ -4083,9 +4969,8 @@ _K_STRING, _K_BOOL, _K_INT, _K_FLOAT, _K_CHAR, _K_CLASS = (
 # `_E2002_EXEMPT` for every other partner — widening a primitive into `number`
 # is implicit and legal (I.D.g) — but "each has a conversion surface" never
 # covered TEXT: that surface is the explicit `INTO String` / `AS <numeric>`,
-# and `String s = d` had been admitted here and refused by clang (primitive
-# matrix, class A: 6 rows in each of decimal/number/complex). Brian,
-# 2026-09-24: `String s = <primitive-number>` fails with E2002, as it does for
+# and `String s = d` had been admitted here and refused by clang. So
+# `String s = <primitive-number>` fails with E2002, as it does for
 # every other numeric primitive.
 _K_VALNUM = "valnum"
 _VALUE_NUMERICS = frozenset({"number", "complex", "decimal128", "Number", "Complex", "Decimal128"})
@@ -4094,8 +4979,8 @@ _VALUE_NUMERICS = frozenset({"number", "complex", "decimal128", "Number", "Compl
 # constitution names that declaration the authority for the set; the two VIEW
 # classes are the same family and are included for the same reason — a
 # primitive is not a text value under any of these spellings, in either
-# direction. (Brian, 2026-09-03: "any assignment of a primitive to a String
-# instance should be an error … extended to all of the Text Group classes".)
+# direction: any assignment of a primitive to a String instance is an error, and
+# so is one to any of the Text Group classes.
 _KIND_OF = {
     "String": _K_STRING,
     "DynamicString": _K_STRING,
@@ -4112,15 +4997,12 @@ _KIND_OF = {
     "uint16": _K_INT,
     "uint32": _K_INT,
     "uint64": _K_INT,
-    # THE 128-BIT PAIR BELONGS HERE TOO. Their absence was not a judgement about
-    # wide integers — it made this check fall silent on them entirely: `rk`/`dk`
-    # came back None, `int128` is neither a declared class nor a struct, and the
-    # function returned before reaching any rule. So `String s := <int128>` was
-    # admitted and emitted as a raw `__int128` into an `_ev_unique<String>`, and
-    # `int128 v := <String>` as a `const String*` into an `__int128`, while all
-    # eight narrower members reported E2002 correctly. (Phase 8 family #2's full
-    # matrix, 2026-09-21: 12 of the 86 BROKEN rows, every one of them an omission
-    # from this table rather than a rule that got the answer wrong.)
+    # THE 128-BIT PAIR BELONGS HERE TOO. Without them this check falls silent on
+    # them entirely: `rk`/`dk` come back None, `int128` is neither a declared class
+    # nor a struct, and the function returns before reaching any rule. So
+    # `String s := <int128>` would be admitted and emitted as a raw `__int128` into
+    # an `_ev_unique<String>`, and `int128 v := <String>` as a `const String*` into
+    # an `__int128`.
     "int128": _K_INT,
     "uint128": _K_INT,
     "binary": _K_INT,
@@ -4136,8 +5018,8 @@ _KIND_OF = {
 # Both spellings: the lowercase primitive surface names AND the compiler-known
 # backing value-classes. Each carries its own conversion surface — widening a
 # primitive INTO a `number` is implicit and legal (I.D.g), so this check must
-# not adjudicate them in either direction. (Brian, 2026-09-03: "the obvious
-# exceptions are Complex, Number, and Decimal128".)
+# not adjudicate them in either direction: the obvious exceptions are Complex,
+# Number, and Decimal128.
 _E2002_EXEMPT = frozenset(
     {
         "number",
@@ -4162,7 +5044,7 @@ _E2002_OK = frozenset({
     (_K_INT,   _K_CHAR),   # owned by E10096; do not double-report
     (_K_INT,   _K_BOOL),   # owned by E10096
     # float -> int is a NARROWING and E2007 says so precisely ("narrowing
-    # conversion requires IS or Convert"). Without this line the kind rule
+    # conversion requires AS"). Without this line the kind rule
     # claimed it first and replaced a specific message with a generic one —
     # caught by re-running the ground-truth matrix, not by any gate.
     (_K_INT,   _K_FLOAT),
@@ -4180,36 +5062,52 @@ def _check_vardecl_string_primitive(
     source_file: str,
     declaring_target: "str | None" = None,
 ) -> None:
-    """E2002 for a NON-literal RHS — the residue the literal path never saw.
+    """Does:    refuses a NON-literal declaration initializer whose KIND does not fit the
+             declared type: a primitive into a text, object or struct instance, or the
+             reverse (E2002), and a boolean crossing against another primitive (E10096).
+    When:    _check_vardecl_type, for every initializer that is not a literal.
+    Expects: stmt: the VarDecl. init: its initializer. declared: the declared TypeRef.
+             expr_types: the resolved expression table. classes_by_name: class name ->
+             declaration. struct_names: the STRUCT names. source_file: the fallback
+             file. declaring_target: the primitive a conversion OPERATOR declares it
+             returns, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   silent, by design, on: a declared type that is unknown or the operator's
+             own declaring_target; an array, fixed or N-D declaration or
+             RHS; two types of the same kind (widths and signs are E2007 / E10096's);
+             `number`/`complex`/`decimal128`/`opaque`, their value classes, STATUS, VOID
+             and LAMBDA, except a value-class numeric facing TEXT;
+             an `=@` binding (E2048 / E2075 own it); ENUMS and type parameters; and the
+             pairs in _E2002_OK.
+    Errors:  a refused conversion, fatal: E10096 for a boolean against another primitive
+             (I.D.i(b.iii)), E2139/E2149 for a `binary` value into a char or boolean.
+             E2002 for any other cross-kind pair, anchored on the RHS; it reports and
+             continues (the RecoverableError is caught). Each fails the build.
 
-    THE RULE, in Brian's words (2026-09-03): assigning a primitive to a text
-    instance is an error and so is the reverse; the same holds for an object or
-    struct instance; the exceptions are `Number`, `Complex` and `Decimal128`.
+    THE RULE: assigning a primitive to a text instance is
+    an error and so is the reverse; the same holds for an object or struct instance; the
+    exceptions are `Number`, `Complex` and `Decimal128`.
 
-    Fires only when BOTH sides resolve to a known KIND and the pair is not in
-    `_E2002_OK`. Deliberately silent on:
-      · two types of the same kind — widths and signs are E2007 / E10096's,
-        and firing here too would replace a precise message with a generic one
-        (measured: it stole float->int from E2007 until `(_K_INT, _K_FLOAT)`
-        was added to the OK set);
-      · `number` / `complex` / `decimal128` / `opaque` and their backing value
-        classes — each has a conversion surface, and widening a primitive INTO
-        a `number` is implicit and legal (I.D.g);
-      · ENUMS and type parameters — enum-to-int is legal and is one of the
-        named hazards of the original deferral;
-      · arrays and N-D declarations, and `=@` reference bindings (E2048 /
-        E2075 own those).
+    The boolean slot is asked BEFORE the exempt set and the `_KIND_OF` lookups, because
+    both were where the hole was: `boolean x = i128` and `number`/`decimal128`/`complex`
+    partners were admitted and then refused by clang (three of the matrix's 71 BROKEN
+    rows). Its code is E10096, not E2002, so the declaration agrees with the assignment,
+    return and argument arms. A `String` or a class
+    on the other side is not a conversion question, and E2002 is the right sentence for
+    `boolean x = someWidget`. An OCTET into a `char` or `boolean` is I.D.i's own refusal
+    (the five octet refusals).
 
-    `$!` reaches here already typed `String` (expr_typing types it from
-    I.M.i(c)), so `int myerr := $!` is caught by the ordinary LHS/RHS path
-    rather than by anything pipe-aware — which is the point: the token is
-    ordinary once it carries its type."""
+    `$!` reaches here already typed `String` (expr_typing types it from I.M.i(c)), so
+    `int myerr := $!` is caught by the ordinary LHS/RHS path rather than by anything
+    pipe-aware, which is the point: the token is ordinary once it carries its type.
+    """
     if declared is None or init is None:
         return
     declared_name = getattr(declared, "name", None)
     if declared_name in (None, "?"):
         return
-    # Phase 4d.3 — inside a conversion operator, a crossing INTO the type the
+    # Inside a conversion operator, a crossing INTO the type the
     # operator declares it RETURNS is the operator's whole job, and this arm's
     # kind rule is exactly what would refuse it (`OPERATOR INTO (FROM char8 v)
     # RETURNS float32 { float32 result = v }` is _K_FLOAT vs _K_CHAR, six of
@@ -4245,7 +5143,7 @@ def _check_vardecl_string_primitive(
     # so `boolean x = i128` and `boolean x = u128` fell through the whole check
     # and were ADMITTED while every narrower width took E2002; and `number` /
     # `decimal128` / `complex` sit in `_E2002_EXEMPT`, so those three admitted
-    # here and were then refused by clang (three of the matrix's 71 BROKEN rows).
+    # here and were then refused by clang.
     #
     # The CODE is E10096, not E2002 — this arm is the one place the boolean
     # crossing was reported differently at a DECLARATION than at an assignment,
@@ -4253,9 +5151,9 @@ def _check_vardecl_string_primitive(
     # `report_refused_conversion`. Which of the two to keep is settled by what
     # each says: E2002 is "RHS type incompatible with declared type" and its
     # remedy is `int32 x = 42` — a shape complaint with no door in it, while a
-    # crossing IS a conversion question and E10096's remedy names the door and
-    # `docs/CONVERSIONS.md`. So the four arms now agree, and they agree on the
-    # conversion code. (Phase 8 family #4, Brian 2026-09-19.)
+    # crossing IS a conversion question and E10096's remedy names the door. So
+    # the four arms agree, and they agree on the
+    # conversion code.
     #
     # Restricted to a PRIMITIVE partner: a `String` or a class on the other
     # side is not a conversion question at all, and E2002 is the right sentence
@@ -4313,7 +5211,7 @@ def _check_vardecl_string_primitive(
     # between two numbers-ish things; it is I.D.i's own refusal, and the
     # numeric arm never sees these two targets. `(_K_CHAR, _K_INT)` is in the
     # OK set for `char32 c = 0x0B`, which is a LITERAL adopting its slot — a
-    # `binary` VALUE is not that. (2026-09-08, the five octet refusals.)
+    # `binary` VALUE is not that. (the five octet refusals.)
     if rname == "binary" and dk in (_K_CHAR, _K_BOOL):
         from compiler.analyze.support import report_refused_conversion
 
@@ -4357,23 +5255,28 @@ def _check_vardecl_type(
     struct_names=frozenset(),
     declaring_target: "str | None" = None,
 ) -> None:
-    """E2002: VarDecl RHS type must match declared LHS type.
+    """Does:    checks that a declaration's initializer fits its declared type: a LITERAL
+             initializer here, a non-literal one in _check_vardecl_string_primitive.
+    When:    _walk_stmt, on every VarDecl, before _check_vardecl_init_form.
+    Expects: stmt: the VarDecl. expr_types: the resolved expression table.
+             classes_by_name: class name -> declaration. source_file: the fallback file.
+             struct_names: the STRUCT names. declaring_target: the primitive a
+             conversion OPERATOR declares it returns, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a CONSTANT (it has its own literal-type validator), a
+             declaration with no initializer, an unknown declared type, or a literal
+             into a type other than String, boolean, an integer, binary, a float or a
+             char. A literal fits an equal kind, an int literal fits a float, and an
+             int literal fits a char (the kernel writes `0x0B` as a char).
+    Errors:  E2002 for any other literal (`int32 x = "hello"`, `String s = 42`,
+             `boolean b = "yes"`, `String s = TRUE`), anchored on the literal; it is
+             fatal, so the build fails. With no CES engine, a ValueError naming E2002.
+             A non-literal initializer's errors are _check_vardecl_string_primitive's.
 
-    LITERAL RHS is handled here directly:
-    - `int32 x = "hello"` (StringLit into a primitive numeric)
-    - `String s = 42` (IntLit/FloatLit/BoolLit into String)
-    - `boolean b = "yes"` (StringLit into boolean)
-    - `String s = TRUE` (BoolLit into String)
-
-    NON-LITERAL RHS is `_check_vardecl_string_primitive` below. This docstring
-    used to say that case was "deferred — Part F (implicit widening) + C2
-    (inheritance dispatch) + a proper compatibility lattice are needed to avoid
-    kernel false positives". Part F LANDED, and the deferral outlived it: the
-    numeric lattice is already decided for a non-literal RHS by E2007 and
-    E10096, so what was left was not a lattice but a short residue that reached
-    clang or compiled silently. Lifted 2026-09-03; see that function.
-
-    CONSTANT decls have a dedicated literal-type validator.
+    A non-literal case needs no general compatibility lattice: the numeric lattice is
+    already decided for a non-literal RHS by E2007 and E10096, so what is left is a short
+    residue that would reach clang or compile silently.
     """
     if getattr(stmt, "is_constant", False):
         return
@@ -4383,20 +5286,20 @@ def _check_vardecl_type(
     declared = stmt.type
     # NON-LITERAL RHS: one bounded family, not the general lattice.
     #
-    # The deferral above is real — cross-width, enum-to-int and
-    # generic-iterator patterns need Part F before a general check can run
+    # A general check is not possible yet — cross-width, enum-to-int and
+    # generic-iterator patterns need the widening rule before it can run
     # without false-positiving the kernel. But every hazard it names is
     # NUMERIC or CLASS shaped. `String` against a primitive is neither: there
     # is no implicit conversion between them in either direction, at any
     # width, through any hierarchy. So this one pair is decidable today.
     #
-    # It is worth deciding, because the whole family reached clang. Measured
-    # 2026-09-03, every one of these produced E9028 and no analyzer
-    # diagnostic: `int myerr := s`, `int myerr = s`, `int32 x := s`,
-    # `boolean b = s`, `float64 f = s`, `String s := n`. The literal path
-    # rejects `int32 x = "hello"` and always has — and its battery case uses
-    # exactly that literal, so the code fired, coverage stayed green, and the
-    # variable form was never covered.
+    # It is worth deciding, because unchecked, the whole family reaches clang:
+    # every one of these produces E9028 and no analyzer diagnostic:
+    # `int myerr := s`, `int myerr = s`, `int32 x := s`, `boolean b = s`,
+    # `float64 f = s`, `String s := n`. The literal path rejects
+    # `int32 x = "hello"` and always has — and its battery case uses exactly
+    # that literal, so the code fired, coverage stayed green, and the variable
+    # form was never covered.
     if not isinstance(init, (StringLit, *INTEGER_LITERALS, FloatLit, CharLit, BoolLit)):
         _check_vardecl_string_primitive(
             stmt,
@@ -4490,10 +5393,18 @@ def _check_vardecl_type(
 
 
 def _int_literal_value(expr):
-    """The integer value of an integer-literal init, honouring a leading
-    unary minus (`int8 x = -200`). None when the init isn't a plain integer
-    literal (variable / method-call / compound expression RHS is out of scope —
-    those need full constant-folding the analyzer doesn't do in V1)."""
+    """Does:    reads the integer value of an integer-literal initializer, honouring a
+             leading unary minus (`int8 x = -200`).
+    When:    _check_int_literal_range, _check_int_literal_fits_int and
+             _int_literal_lands_in_float, range-checking a literal.
+    Expects: expr: an expression node.
+    Returns: the int value; None when `expr` is not a plain integer literal or its
+             negation.
+    Mutates: nothing.
+    Fails:   returns None for a variable, method call or compound RHS, which would need
+             constant folding this check does not do in V1.
+    Errors:  never.
+    """
     if isinstance(expr, INTEGER_LITERALS):
         return expr.value
     if isinstance(expr, UnaryExpr) and expr.op == "-" and isinstance(expr.expr, INTEGER_LITERALS):
@@ -4501,13 +5412,13 @@ def _int_literal_value(expr):
     return None
 
 
-# The range table moved to `primitives.int_range` on 2026-08-24 so the TYPER can
+# The range table lives in `primitives.int_range` so the TYPER can
 # ask the same question (an integer literal adopts an operand's type when its value
 # fits). Kept as a local name so the call sites below read unchanged.
 _int_type_range = primitives.int_range
 
 
-# ── Part F — numeric coercion (literal polymorphism, widening, narrowing) ─────
+# ── Numeric coercion (literal polymorphism, widening, narrowing) ──────────────
 
 # Same-sign widening ladder, built from the primitive table. A numeric value of
 # type S may be used where type D is expected, without an explicit conversion,
@@ -4527,11 +5438,31 @@ _can_widen = primitives.widens_to
 
 
 def _fold_const(expr):
-    """Fold a compile-time-constant numeric expression to its Python value
-    (`int` or `float`), or None when `expr` is not a numeric constant. Folds
-    integer/float literals, a leading unary `-`, and `+ - * ~/ %` (and `/`,
-    which yields a float) over constant operands — so `100 + 28` folds to 128
-    and the range check below sees the post-fold value (constitution §28.3)."""
+    """Does:    folds a compile-time-constant numeric expression to its Python value, so
+             `100 + 28` folds to 128 and the range check sees the post-fold value
+             (constitution I.D.ii).
+    When:    _check_numeric_coercion, _crossing_shape_of, _value_upper_bound_bits,
+             _check_octet_no_match, _constant_locals and _check_array_lit_elements;
+             recursively on each operand.
+    Expects: expr: an expression node.
+    Returns: an int or float: integer and float literals, a leading unary `-`, postfix
+             factorial up to 20! (the largest that fits int64), `^` with an integer
+             exponent 0..64 and a base of magnitude at most 2^32, and `+ - * / ~/ %`
+             over constant operands. Two integers divide as integers, truncating
+             (I.F.ii(a.ii): `7 / 2` is 3); a float `/` by zero folds to IEEE +-inf or
+             nan, so the float literal-range check (E1027) rejects `1.0/0.0`. None when
+             `expr` is not a numeric constant.
+    Mutates: nothing.
+    Fails:   returns None for a non-constant, a factorial or power outside its bound,
+             and an integer `/`, `~/` or `%` by zero (the runtime PANIC, not a
+             fold).
+    Errors:  never; a ZeroDivisionError or ValueError in the arithmetic folds to None.
+
+    `^` and `!` are folded too, so `int32 i = 3! ^ 2` is range-checked rather than
+    reported as a narrowing. A huge exponent is a runtime PANIC (`ev_ipow` traps on
+    `__builtin_mul_overflow`), and a negative or float exponent is the float64 `_ev_pow`
+    path; neither is folded.
+    """
     if isinstance(expr, INTEGER_LITERALS):
         return expr.value
     if isinstance(expr, FloatLit):
@@ -4542,9 +5473,8 @@ def _fold_const(expr):
     # Postfix factorial `3!` (parsed as UnaryExpr("!post", …)). Bounded at 20!,
     # which is the largest that fits int64 — beyond it the fold would compute an
     # arbitrarily large Python int to answer a question whose answer is always
-    # "does not fit". (2026-08-25: `^` and `!` were the only arithmetic the folder
-    # did not know, which is why `int32 i = 3! ^ 2` could not be range-checked and
-    # reported a narrowing instead.)
+    # "does not fit". Folding `^` and `!` is what lets `int32 i = 3! ^ 2` be
+    # range-checked rather than reported as a narrowing.
     if isinstance(expr, UnaryExpr) and expr.op == "!post":
         v = _fold_const(expr.expr)
         if isinstance(v, int) and 0 <= v <= 20:
@@ -4577,7 +5507,7 @@ def _fold_const(expr):
             if expr.op == "/":
                 if isinstance(a, int) and isinstance(b, int):
                     # Two integers divide as integers, truncating (I.F.ii(a.ii):
-                    # `7 / 2` is 3); by zero is the runtime PANIC, not a fold (#549).
+                    # `7 / 2` is 3); by zero is the runtime PANIC, not a fold.
                     if b == 0:
                         return None
                     q = abs(a) // abs(b)
@@ -4588,7 +5518,7 @@ def _fold_const(expr):
                 # failure — returning it lets the float literal-range check
                 # (E1027) reject `float64 x = 1.0/0.0` as a hand-authored
                 # infinity (decision 4). Integer `~/` and `%` by zero stay None
-                # (a runtime PANIC, DESIGN_QUEUE #37, not a compile-time fold).
+                # (a runtime PANIC, not a compile-time fold).
                 return math.copysign(math.inf, a) if a != 0 else math.nan
             if expr.op == "~/":
                 if b == 0:
@@ -4602,11 +5532,20 @@ def _fold_const(expr):
 
 
 def _value_upper_bound_bits(expr, expr_types: dict):
-    """Max number of value bits the expression can provably occupy — derivable
-    from a constant mask / modulo / right-shift — or None when not provable.
-    Lets §28.3's 'narrowing only where the compiler can prove it safe' clause
-    admit the bit-exact idioms (`x BAND 0xFFFFFFFF`, `x % 256`, `x RSHIFT k`)
-    without an explicit conversion."""
+    """Does:    finds how many value bits an expression can provably occupy, from a
+             constant mask, modulo or right shift.
+    When:    _crossing_shape_of, filling CrossingShape.value_bits, so I.D.viii's
+             "narrowing only where the compiler can prove it safe" clause admits the
+             bit-exact idioms (`x BAND 0xFFFFFFFF`, `x % 256`, `x RSHIFT k`) without an
+             explicit conversion.
+    Expects: expr: an expression node. expr_types: the resolved expression table.
+    Returns: the bit count: a non-negative constant BAND operand's bit length (either
+             side), `(c - 1)`'s bit length for `% c` with c > 0, or the left operand's
+             width minus k (at least 0) for `RSHIFT k`. None when not provable.
+    Mutates: nothing.
+    Fails:   returns None for any other expression.
+    Errors:  never.
+    """
     if not isinstance(expr, BinaryExpr):
         return None
     if expr.op == "BAND":
@@ -4627,22 +5566,18 @@ def _value_upper_bound_bits(expr, expr_types: dict):
     return None
 
 
-# DEAD-CANDIDATE 2026-09-10 — its only reader was `_octet_offset_into_octet`,
-# deleted in 61439742 after three green promotes; `_crossing_shape_of` reads
-# `coercion.OCTET_ARITH` directly. Delete after a green full-suite run.
-#     _OCTET_ARITH = coercion.OCTET_ARITH
-
-
 def _is_bit_literal(node) -> bool:
+    """Does:    tests whether a node is a bare integer literal (any integer-literal
+             spelling).
+    When:    _crossing_shape_of, finding the literal side of a BAND / BOR / BXOR.
+    Expects: node: an expression node.
+    Returns: True for an INTEGER_LITERALS node; a unary minus is not peeled.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return isinstance(node, INTEGER_LITERALS)
 
-
-# Largest finite float32 (2 - 2^-23) x 2^127. A folded double beyond this
-# overflows to ±inf when narrowed to float32 (constitution I.C literal-fit).
-# DEAD-CANDIDATE 2026-11-21 — float32's range is now judged by rounding
-# (`_rounds_to_finite_float32`): a literal up to half an ULP above this rounds onto
-# it, so the bare comparison refused FLT_MAX's own spelling `3.4028235e38`.
-# _FLOAT32_MAX = 3.4028234663852886e38
 
 # Decimal128 storage: int128 coefficient, int32 exponent (primitives.py I.D.i).
 _INT128_MAX = (1 << 127) - 1
@@ -4652,12 +5587,22 @@ _INT32_MIN = -(1 << 31)
 
 
 def _check_decimal_literal_range(init, source_file: str, line: int) -> None:
-    """E1027 for a `decimal128` literal: its EXACT (coeff, exp) — value =
-    coeff x 10^exp, decomposed from the raw lexeme (never binary float) — must
-    fit Decimal128's int128 coefficient and int32 exponent. Bare literal only
-    (a variable/compound RHS has no lexeme to decompose). Uses the SAME
-    `decompose_decimal_lexeme` as `evir.build_ir` builds the value with, so the
-    check and the construction cannot drift."""
+    """Does:    checks that a `decimal128` literal's EXACT (coeff, exp), value =
+             coeff x 10^exp decomposed from the raw lexeme (never binary float), fits
+             Decimal128's int128 coefficient and int32 exponent.
+    When:    _check_numeric_coercion (a declaration) and diagnose_literal_fit (any
+             literal landing in a decimal128 slot).
+    Expects: init: the literal, optionally under a unary minus. source_file, line: the
+             fallback location.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine, for a non-literal (a variable or compound
+             RHS has no lexeme to decompose), or for a lexeme that does not decompose.
+    Errors:  E1027 on a literal that does not fit; it is fatal, so the build fails.
+
+    Uses the SAME `decompose_decimal_lexeme` as `evir.build_ir` builds the value with,
+    so the check and the construction cannot drift.
+    """
     if not ces._ces:
         return
     node = init
@@ -4684,10 +5629,18 @@ def _check_decimal_literal_range(init, source_file: str, line: int) -> None:
 
 
 def _literal_is_nonzero_float(expr) -> bool:
-    """True iff `expr` is a bare float literal (or its unary-minus) whose WRITTEN
-    mantissa is non-zero — so a fold to exactly 0.0 means it UNDERFLOWED (`1e-400`,
-    a typo), not that the author wrote zero (`0.0`, `0e5`). A compound expression
-    (`1.0 - 1.0`) legitimately yields zero and is NOT a candidate."""
+    """Does:    tests whether an expression is a bare float literal (or its unary minus)
+             whose WRITTEN mantissa is non-zero, so a fold to exactly 0.0 means it
+             UNDERFLOWED (`1e-400`, a typo), not that the author wrote zero.
+    When:    _float_lands, refusing a literal that underflowed to zero.
+    Expects: expr: an expression node.
+    Returns: True when the text before any `e`/`E` has a non-zero digit; False for
+             `0.0`, `0e5`, a non-float, and any compound expression (`1.0 - 1.0`
+             legitimately yields zero).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     node = expr
     if isinstance(node, UnaryExpr) and node.op == "-":
         node = node.expr
@@ -4700,20 +5653,38 @@ def _literal_is_nonzero_float(expr) -> bool:
 def _check_foreign_arg_coercion(
     call, expr_types: dict, foreigns: dict, source_file: str, hier=None, opaque_names=frozenset()
 ) -> None:
-    """#56 — the FFI arm of I.F/§28.3 (2026-08-25).
+    """Does:    checks each argument of a `FOREIGN::name(...)` call against the width and
+             kind of its BIND parameter: the FFI arm of I.F/I.D.viii.
+    When:    diagnose_arg_coercion, for every call whose receiver is `FOREIGN`.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table.
+             foreigns: bound name -> this program's ForeignDecl. source_file: the file
+             reported in. hier: the type hierarchy, or None. opaque_names: every
+             FOREIGN_TYPE BIND handle name.
+    Returns: nothing.
+    Mutates: vouches CALL_ARGUMENTS_CONVERT on the call when every argument has its
+             parameter and each was admitted.
+    Fails:   does nothing with no CES engine or a name that binds nothing (a
+             dependency's bind is found through call_resolutions). Skips arguments past
+             the parameter list (arity is checked elsewhere) and those whose types do
+             not resolve; a parameter typed by the bind's own type parameter (`LOAD T
+             out`) is admitted, since C moves it through its address.
+    Errors:  a refused conversion (E10096, or an octet's E2139/E2145/E2147/E2149) for an
+             argument that narrows or lands in the wrong kind; it is fatal, so the build
+             fails.
 
-    `FOREIGN::ev_str_find32(src, start, hlen, needle, nlen)` binds a C signature
-    whose parameter widths are written out in the `.ev` (`int32 start, int32 hlen,
-    ...`). Passing an int64 there narrows AT THE ABI BOUNDARY, and nothing saw it:
-    the emitter writes a bare C call and the C compiler takes the implicit
-    conversion without a word. A shim declared int32 while the caller now holds an
-    int64 `.length` is exactly the shape this arm exists for.
+    `FOREIGN::ev_str_find32(src, start, hlen, needle, nlen)` binds a C signature whose
+    parameter widths are written in the `.ev`. Passing an int64 there narrows AT THE ABI
+    BOUNDARY, and nothing saw it: the emitter writes a bare C call and the C compiler takes
+    the implicit conversion without a word. A narrowing into a C function that then
+    INDEXES A BUFFER with it is an out-of-bounds access, and the `FOREIGN BIND`
+    declaration is the only place the compiler can see the C side's expectation at all.
 
-    The stakes are higher than an ordinary in-language call. A narrowing between
-    Envzn methods is a wrong number; a narrowing into a C function that then
-    INDEXES A BUFFER with it is an out-of-bounds access — and the `FOREIGN BIND`
-    declaration is the only place the compiler can see the C side's expectation at
-    all, so if this arm does not check it, nothing does."""
+    TWO questions, and both must pass: `_conversion_is_implicit` (does it lose
+    information, the width rule) and `slot_fits` (the kind question, with its
+    carve-outs: a LITERAL adopts its slot, and a C-ABI type is widthless by I.D.x).
+    `opaque` and every FOREIGN_TYPE handle are interchangeable at the boundary, as
+    `foreign_bind_diagnostics._is_boundary_type` treats them.
+    """
     if not ces._ces:
         return
     decl = foreigns.get(getattr(call, "method", ""))
@@ -4738,7 +5709,7 @@ def _check_foreign_arg_coercion(
             break  # arity is checked elsewhere
         if getattr(getattr(params[i], "type", None), "name", None) in bind_tparams:
             admitted += 1  # a generic bind's `LOAD T out`: C moves an element through
-            continue  # its address — no width to narrow (§19.2)
+            continue  # its address — no width to narrow
         dst = _declared(getattr(params[i], "type", None))
         if dst is None:
             continue
@@ -4747,7 +5718,7 @@ def _check_foreign_arg_coercion(
             continue
         # TWO questions, and both must pass, because they are not the same
         # question. `_conversion_is_implicit` asks whether the conversion LOSES
-        # information — the #56 width rule. It answers True for `int32 ->
+        # information — the width rule. It answers True for `int32 ->
         # String`, because a cross-KIND landing is not a narrowing at all, and
         # so nothing caught an int32 handed to a `String` parameter or a text
         # return landing in an int64. `slot_fits` is that second question, the
@@ -4789,7 +5760,7 @@ def _check_foreign_arg_coercion(
             getattr(arg, "col", 0) or 0,
             at=arg,
         )
-    # The positive branch (Phase 9 of 11, step 4): every argument has its parameter
+    # The positive branch: every argument has its parameter
     # and every one was admitted (a refused one is not counted).
     if len(arguments) == len(params) and admitted == len(arguments):
         from compiler.analyze.acceptance.obligations import CALL_ARGUMENTS_CONVERT
@@ -4799,12 +5770,29 @@ def _check_foreign_arg_coercion(
 
 
 def diagnose_arg_coercion(program, index=None) -> None:
-    """#56 — the ARGUMENT arm, as a PROGRAM-level pass.
+    """Does:    checks every method-call argument against its parameter's width and kind:
+             the ARGUMENT arm of the width rule, as a program-level pass.
+    When:    the analyzer pipeline's `arg_coercion` pass (pipeline_definition), after
+             `octet_literal_adoption`; also tests/test_conversion_proofs.py.
+    Expects: program: the analyzed Program. index: the shared node index, or None.
+    Returns: nothing.
+    Mutates: publishes `program` as the module's program under check; vouches
+             CALL_ARGUMENTS_CONVERT on calls whose arguments all land.
+    Fails:   does nothing with no CES engine, no symbol tables, or when typing never
+             ran.
+    Errors:  none of its own; the refused conversions (E10096 and the octet codes), E2147
+             and E2136 that _check_foreign_arg_coercion and _check_arg_coercion report
+             propagate.
 
-    Program-level, not per-statement, and for a specific reason: `_iter_method_calls`
-    recurses into nested bodies, so calling it from the statement walk would report
-    a call inside an IF once for the IF and again for the statement itself. The
-    `call_type_args` pass next door has the same shape for the same reason."""
+    Program-level, not per-statement, for a specific reason: a walk that recurses into
+    nested bodies, called from the statement walk, would report a call inside an IF once
+    for the IF and again for the statement itself. It visits each MethodCallExpr on the
+    shared node index once, and takes the caller's class from the call's declaration
+    chain, so an argument typed by the caller's type parameter is
+    resolved in the right class: a PROGRAM-WIDE map of parameter names would hand the
+    int-keyed dictionary a byte, since `K` is `binary` in StringKeyedDictionary but an
+    integer in IntKeyedDictionary.
+    """
     if not ces._ces:
         return
     tables = getattr(program, "symbols", None)
@@ -4829,17 +5817,17 @@ def diagnose_arg_coercion(program, index=None) -> None:
     # IF), so the enclosing declaration is not in hand at the loop — yet the
     # CALLER's type parameters are what decide an argument typed by one.
     #
-    # A PROGRAM-WIDE map of parameter names would be wrong, not merely loose:
-    # `K` is pinned to `binary` in StringKeyedDictionary and ProHashDictionary
-    # and constrained to `int32, int64, …` in IntKeyedDictionary. Resolving `K`
+    # A PROGRAM-WIDE map of parameter names would be wrong, not merely loose: `K`
+    # is pinned to `binary` in StringKeyedDictionary and ProHashDictionary and
+    # constrained to `int32, int64, …` in IntKeyedDictionary. Resolving `K`
     # globally would hand the int-keyed dictionary a byte. So the owner is
-    # recorded per CALL NODE, in one extra walk, and scoping stays exact.
-    # The owner comes from the call's declaration chain on the shared node index
-    # (Phase 7 step 9): `_calls_by_owner` walked METHOD, INIT and CLEANUP bodies
-    # only, so a call inside a CONVERSIONS operator had no owner, and an argument
-    # typed by the host's type parameter could not be resolved.
-    # FOREIGN BIND signatures, by bound name. A `FOREIGN::name(...)` call parses
-    # as `MethodCallExpr(VarRef("FOREIGN"), name, args)`, so the ordinary
+    # recorded per CALL NODE, in one extra walk, and scoping stays exact. The
+    # owner comes from the call's declaration chain on the shared node index:
+    # `_calls_by_owner` walked METHOD, INIT and CLEANUP bodies only, so a call
+    # inside a CONVERSIONS operator had no owner, and an argument typed by the
+    # host's type parameter could not be resolved. FOREIGN BIND signatures, by
+    # bound name. A `FOREIGN::name(...)` call parses as
+    # `MethodCallExpr(VarRef("FOREIGN"), name, args)`, so the ordinary
     # class-resolution path cannot reach it — `FOREIGN` is a sentinel, not a type.
     foreigns = {fd.name: fd for fd in (getattr(program, "foreigns", None) or [])}
     for entry in index_for(program, index, src_file).nodes_of_kind("MethodCallExpr"):
@@ -4864,17 +5852,26 @@ def diagnose_arg_coercion(program, index=None) -> None:
 
 
 def adopt_octet_literal_arguments(program) -> None:
-    """The `octet_literal_adoption` PREPARE pass: an integer literal passed to a
-    `binary` parameter (`append(0x3F)`, `append(0)`) adopts `binary`, and every
-    later pass reads the adopted type.
+    """Does:    stamps `binary` on an integer literal passed to a `binary` parameter
+             (`append(0x3F)`, `append(0)`), so every later pass reads the adopted type.
+    When:    the analyzer pipeline's `octet_literal_adoption` PREPARE pass
+             (pipeline_definition), before `arg_coercion`; also tests/harness.py.
+    Expects: program: the analyzed Program.
+    Returns: nothing.
+    Mutates: program.expr_types (TypeRef `binary`) and the resolved expression table
+             (`prim("binary")`), for the argument and the literal under any sign;
+             publishes `program` as the module's program under check.
+    Fails:   does nothing with no CES engine, no symbol tables, or when typing never
+             ran. Skips FOREIGN calls (the FFI arm adopts nothing), unresolved calls,
+             and a literal that cannot adopt (out of range, or a non-zero DECIMAL
+             spelling), which is left for `arg_coercion` to refuse.
+    Errors:  never; it only stamps.
 
-    Same walk and same resolution as `diagnose_arg_coercion` — both go through
-    `_argument_slots`, so the two cannot disagree about which slot an argument
-    lands in. This pass only stamps; a literal that cannot adopt (out of range,
-    or a non-zero DECIMAL spelling) is left as it is for `arg_coercion` to
-    refuse. Until Phase 7 step 1 the stamp was written from inside that check,
-    so a pass that ran before it saw `int64` where every pass after it saw
-    `binary`."""
+    Same resolution as `diagnose_arg_coercion`: both go through `_argument_slots`, so
+    the two cannot disagree about which slot an argument lands in. The stamp is its own
+    pass, so a pass that runs before the check sees the same type as every pass after it
+    (`binary`, never `int64`).
+    """
     if not ces._ces:
         return
     tables = getattr(program, "symbols", None)
@@ -4908,7 +5905,17 @@ def adopt_octet_literal_arguments(program) -> None:
 
 
 def _resolve_pinned(t, owner):
-    """`t` with a pinned type-parameter name replaced by its primitive."""
+    """Does:    replaces a type-parameter name pinned by the owner's qualifier to one
+             primitive with that primitive (`K IS binary` makes a `K[]` a `binary[]`).
+    When:    _argument_slots, on each argument's own type, before it is judged.
+    Expects: t: a resolved type, or None. owner: the caller's class, or None.
+    Returns: `t` with its head replaced by the pinned primitive; `t` unchanged when it
+             or the owner is None, its head is not the owner's type parameter, or the
+             qualifier pins nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None or owner is None:
         return t
     nm = head_name(t)
@@ -4923,17 +5930,22 @@ def _resolve_pinned(t, owner):
 
 
 def _calls_by_owner(program) -> dict:
-    """`{call_node.nid: owning ClassDecl}` for every method call in the program.
+    """Does:    maps every method call in the program to the class whose body holds it.
+    When:    adopt_octet_literal_arguments, so the argument slots know what the CALLER's
+             type parameters mean.
+    Expects: program: the Program.
+    Returns: `{call_node.nid: owning ClassDecl}` over METHOD, INIT and CLEANUP bodies; a
+             call in a CONVERSIONS operator body is not visited.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    One pre-pass, so the argument check can ask what the CALLER's type
-    parameters mean without changing `_iter_method_calls`' program-level shape.
-
-    KEYED ON `nid`, NOT `id()` (2026-09-16). Every AST node carries a stable
-    monotonic `nid` (ast_nodes.py) precisely so tables like this one do not key
-    on a CPython object address: `id()` is only unique among LIVE objects, so a
-    node that is garbage-collected can have its address reused by a later one and
-    silently hand back the wrong owner. `test_nid_grep_zero.py` enforces the rule
-    corpus-wide, and it caught this table.
+    KEYED ON `nid`, NOT `id()`. Every AST node carries a stable monotonic
+    `nid` (ast_nodes.py) precisely so tables like this one do not key on a CPython object
+    address: `id()` is only unique among LIVE objects, so a node that is
+    garbage-collected can have its address reused by a later one and silently hand back
+    the wrong owner. `test_nid_grep_zero.py` enforces the rule corpus-wide, and it caught
+    this table.
     """
     out: dict = {}
 
@@ -4942,6 +5954,16 @@ def _calls_by_owner(program) -> dict:
         # every node is live for the duration of one walk — but then the file
         # would need a WHITELIST entry, and an exception is a thing future
         # readers must re-litigate. `nid` is exact here and needs no exception.
+        """Does:    walks one node and its dataclass children, recording each method call's
+                 owner.
+        When:    _calls_by_owner, on each statement of each body; recursively on children.
+        Expects: node: an AST node. owner: the enclosing ClassDecl. seen: the nids already
+                 visited in this class.
+        Returns: nothing.
+        Mutates: `out` in the enclosing call (nid -> owner); `seen`.
+        Fails:   returns at once for a node with no nid or one already seen.
+        Errors:  never.
+        """
         _seen_k = getattr(node, "nid", None)
         if _seen_k is None or _seen_k in seen:
             return
@@ -4982,17 +6004,37 @@ def _check_arg_coercion(
     callee_hier=None,
     caller_owner=None,
 ) -> None:
-    """#56 — the ARGUMENT arm of I.F/§28.3.
+    """Does:    checks each argument of a method call against its parameter's width and
+             kind: the ARGUMENT arm of I.F/I.D.viii.
+    When:    diagnose_arg_coercion, for every non-FOREIGN call.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table.
+             tables: the symbol tables. source_file: the file reported in.
+             callee_index: the universal callee index, or None. callee_hier: the type
+             hierarchy, or None. caller_owner: the class holding the call, or None.
+    Returns: nothing.
+    Mutates: vouches CALL_ARGUMENTS_CONVERT on the call when no argument is refused.
+    Fails:   does nothing with no CES engine, or when the callee does not resolve
+             (NOT_FOUND / WRONG_ARITY / UNDECIDABLE belong to other arms). A
+             `SUPER->m(args)` call goes to _check_super_arg_coercion, a call on an array
+             to the NativeArray / NativeNdArray method, and a NO_MATCH to
+             _check_octet_no_match.
+    Errors:  a refused conversion (E10096, or an octet's E2139/E2145/E2147/E2149) for an
+             argument that narrows or lands in the wrong kind; E2147 / E2136 for an
+             integer literal that cannot be an octet. Each is fatal, so the build fails.
 
-    `matchesAt(int32 at, ...)` called with an `int64` narrows silently: the
-    emitted C++ narrows implicitly at the call, so the analyzer said nothing and
-    clang said nothing either — until a template instantiation forced the issue and
-    clang reported it against emitted code the developer never wrote.
+    `matchesAt(int32 at, ...)` called with an `int64` narrows silently: the emitted C++
+    narrows implicitly at the call, so the analyzer said nothing and clang said nothing
+    either, until a template instantiation forced the issue and clang reported it against
+    emitted code the developer never wrote.
 
-    This is the position that DOMINATES a width migration. `.length` became int64
-    (item 4), and the idiom is to pass it — as a start, a count, a limit — into a
-    method whose parameter is still int32. The declaration and assignment arms
-    cannot see any of those sites."""
+    This is the position that DOMINATES a width migration. `.length` is int64, and the
+    idiom is to pass it, as a start, a count, a limit, into a method whose parameter is
+    still int32. The declaration and assignment arms cannot see any of those sites. BOTH
+    questions are asked, as at the FFI and CREATE positions: `_conversion_is_implicit`
+    owns WIDTH, and `slot_kind_fits` the KIND, which before was covered only by E2021 for
+    a LOCAL class with one arity-matching overload. An array receiver is judged too, so
+    `fs->append(d)` cannot narrow a float64 into a float32[] with no diagnostic.
+    """
     if not ces._ces:
         return
     from compiler.analyze.support import Resolution
@@ -5001,7 +6043,9 @@ def _check_arg_coercion(
     why, slots = _argument_slots(
         call, expr_types, callee_index, callee_hier, caller_owner, slot_info
     )
-    owner = _receiver_owner(call, expr_types)
+    from compiler.analyze.support import home_of
+
+    owner = _receiver_owner(call, expr_types, home_of(callee_index))
     if (
         owner is None
         and type(getattr(call, "obj", None)).__name__ == "VarRef"
@@ -5013,9 +6057,9 @@ def _check_arg_coercion(
         return
     if owner is None:
         # A call on an array is a call of NativeArray[T]'s / NativeNdArray[T]'s own
-        # method (§19.12), checked like any other with its `T` bound to the element
-        # (2026-11-06). The array receiver was skipped outright, so `fs->append(d)`
-        # narrowed a float64 into a float32[] with no diagnostic.
+        # method, checked like any other with its `T` bound to the element. The array
+        # receiver was skipped outright, so `fs->append(d)` narrowed a float64 into a float32[] with
+        # no diagnostic.
         array_slots = _array_method_slots(call, expr_types, callee_index)
         for arg, dst, src in array_slots or []:
             from compiler.analyze.support import slot_kind_fits
@@ -5101,13 +6145,26 @@ def _check_arg_coercion(
 def _vouch_arguments(
     call, slots, expr_types, hier, type_params, source_file="", variadic_at: "int | None" = None
 ) -> None:
-    """The positive branch (Phase 9 of 11, step 4): CALL_ARGUMENTS_CONVERT holds when
-    EVERY argument has a judged slot and each one lands — an octet literal the
-    language adopts, or a landing the width question allows and the admission rule
-    ADMITS (`slot_verdict`; `slot_kind_fits` would also pass what it declines to
-    judge). A call with no arguments that resolved has nothing to convert. The
-    arguments in a variadic tail are boxed by design, whatever they are, so the
-    slots before it are all a call with one owes."""
+    """Does:    vouches CALL_ARGUMENTS_CONVERT on a call when EVERY argument has a judged
+             slot and each one lands (the positive branch).
+    When:    _check_arg_coercion (a resolved call, or an array method) and
+             _check_super_arg_coercion, after no argument was refused.
+    Expects: call: the MethodCallExpr. slots: (argument, parameter type, argument type)
+             triples. expr_types: the resolved expression table. hier: the type
+             hierarchy. type_params: the type parameters in scope. source_file:
+             unused. variadic_at: where a variadic tail starts, or None.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when the slots do not cover every argument before the
+             variadic tail, a side is not proven, or a landing is not admitted.
+    Errors:  never.
+
+    A slot lands when it is an octet literal the language adopts, or the width question
+    allows it and the admission rule ADMITS it (`slot_verdict`; `slot_kind_fits` would
+    also pass what it declines to judge). A resolved call with no arguments has nothing
+    to convert. The arguments in a variadic tail are boxed by design, whatever they are,
+    so the slots before it are all such a call owes.
+    """
     from compiler.analyze.acceptance.obligations import CALL_ARGUMENTS_CONVERT
     from compiler.analyze.acceptance.proof import is_proven, vouch
     from compiler.analyze.support import SlotVerdict, slot_verdict
@@ -5133,9 +6190,20 @@ def _vouch_arguments(
 
 
 def _check_super_arg_coercion(call, expr_types, source_file, hier) -> None:
-    """The ARGUMENT arm for `SUPER->m(args)`, whose receiver names no owner: the
-    slots are the recorded parent method's parameters. A parameter whose declared
-    type is not in this module's table (a dependency's parent) is not judged."""
+    """Does:    checks each argument of `SUPER->m(args)` against the recorded parent
+             method's parameters, since the receiver names no owner.
+    When:    _check_arg_coercion, for a call on `__super__`.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table.
+             source_file: the file reported in. hier: the type hierarchy.
+    Returns: nothing.
+    Mutates: vouches CALL_ARGUMENTS_CONVERT through _vouch_arguments when every argument
+             lands.
+    Fails:   does nothing when no resolution was recorded, the counts differ, a
+             parameter is variadic, or a parameter or argument type does not resolve (a
+             dependency parent's type not in this module's table is not judged).
+    Errors:  a refused conversion (E10096, or an octet's code) at the first argument
+             that does not fit; it is fatal, so the build fails.
+    """
     from compiler.analyze.support import report_refused_conversion, slot_kind_fits
 
     record = (getattr(_program, "call_resolutions", None) or {}).get(call.nid)
@@ -5172,13 +6240,22 @@ def _check_super_arg_coercion(call, expr_types, source_file, hier) -> None:
 
 
 def _array_method_slots(call, expr_types, callee_index) -> "list | None":
-    """(argument, parameter type, argument type) for a call on an array's own
-    method: the one NativeArray / NativeNdArray method of that name and arity, its
-    type parameter bound to the receiver's element. A parameter that mentions the
-    type parameter any other way (`REFERENCE NativeArray[T] other`) is left to the
-    instance's own lowering. None when the receiver is not an array, or when the
-    method is overloaded at that arity (no guess at which one was meant); an empty
-    list when the one method takes no arguments."""
+    """Does:    builds the argument slots for a call on an array's own method: the one
+             NativeArray / NativeNdArray method of that name and arity, its type
+             parameter bound to the receiver's element.
+    When:    _check_arg_coercion, for a call whose receiver owns no declared type.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table.
+             callee_index: the universal callee index, or None.
+    Returns: a list of (argument, parameter type, argument type); an empty list when the
+             method takes no arguments. A `REFERENCE NativeArray[T] other` parameter
+             takes the receiver's own type. None when the receiver is not an array,
+             there is no index, or the method is missing or overloaded at that arity (no
+             guess at which one was meant).
+    Mutates: nothing.
+    Fails:   skips a parameter that mentions the type parameter any other way (left to
+             the instance's own lowering) and stops at a variadic one.
+    Errors:  never.
+    """
     from compiler.analyze.support import _TYPE_PARAMS_KEY
     from compiler.common.type_reading import element_of
 
@@ -5233,18 +6310,42 @@ def _array_method_slots(call, expr_types, callee_index) -> "list | None":
     return out
 
 
-def _receiver_owner(call, expr_types):
-    """The declared type that owns the method a call names, or None."""
+def _receiver_owner(call, expr_types, home: str):
+    """Does:    finds the declared type that owns the method a call names.
+    When:    _check_arg_coercion, choosing between the owner, SUPER and array paths.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table. home: the
+             module being compiled (support.home_of).
+    Returns: the callee-index key (a name or `(name, module)`, or `FOREIGN`); None for an
+             unreadable or array receiver.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.support import receiver_type_key, ARRAY_RECEIVER
 
-    owner = receiver_type_key(call, expr_types)
+    owner = receiver_type_key(call, expr_types, home)
     return None if owner is ARRAY_RECEIVER else owner
 
 
 def _type_parameter_interface(call, parameter: str, caller_owner, index, name):
-    """`(owner key, signature, resolution, atom type arguments)` for a call on a
-    `parameter`-typed receiver that the call record resolved through T's qualifier
-    (call_resolutions._type_parameter_callee), else None."""
+    """Does:    resolves a call on a `parameter`-typed receiver through the interface
+             that T's qualifier answers with, as the call record resolved it
+             (call_resolutions._type_parameter_callee).
+    When:    _argument_slots, when a receiver typed by the caller's class type parameter
+             left the resolution UNDECIDABLE.
+    Expects: call: the MethodCallExpr. parameter: the type-parameter name.
+             caller_owner: the caller's class. index: the callee index. name: the
+             method name.
+    Returns: `(owner key, signature, resolution, atom type arguments)`; the type
+             arguments are the qualifier atom's, or `[parameter]` when no atom names
+             the interface (a primitives-only alternative, or a value interface's own
+             parameter, as in `Equatable[V]`'s `equals(REFERENCE V other)`). None when
+             the record has no declaration or owner, or neither the bare nor the
+             module-qualified key resolves to the recorded declaration.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     from compiler.analyze.support import Resolution, call_arg_types, resolve_callee
     from compiler.analyze.template_qualifier_diagnostics import _constraint_for
 
@@ -5285,14 +6386,46 @@ def _type_parameter_interface(call, parameter: str, caller_owner, index, name):
 def _argument_slots(
     call, expr_types: dict, callee_index, callee_hier, caller_owner, info: "dict | None" = None
 ):
-    """Resolve `call` and return `(resolution, [(arg, dst, src), ...])` — each
-    argument that lands in a judgeable parameter, with the parameter's type as
-    the receiver binds it and the argument's own type. Shared by the
-    `octet_literal_adoption` prepare and the `arg_coercion` check, so the two
-    agree on every slot. The slot list is empty unless the resolution is
-    RESOLVED."""
+    """Does:    resolves a call and lists each argument that lands in a judgeable
+             parameter, with the parameter's type as the receiver (or the call) binds it
+             and the argument's own type.
+    When:    adopt_octet_literal_arguments and _check_arg_coercion, so the prepare and
+             the check agree on every slot; also tests/test_type_param_scope.py.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table.
+             callee_index: the universal callee index, or None. callee_hier: the type
+             hierarchy (unused here). caller_owner: the class holding the call, or None.
+             info: a dict to receive `variadic_at`, or None.
+    Returns: `(resolution, [(arg, dst, src), ...])`. The slot list is empty unless the
+             resolution is RESOLVED; the resolution is None for an unreadable or array
+             receiver or a missing index.
+    Mutates: info["variadic_at"], the index where a variadic tail starts.
+    Fails:   skips (does not list) an argument past the parameter list, an unresolved
+             parameter, a method type parameter it cannot bind (E2133's), a slot named
+             in a parent interface's unsubstituted parameters, and an argument whose
+             type does not resolve.
+    Errors:  never.
+
+    M2: the universal resolver replaces `_lookup_method_decl`, which matched by NAME ONLY
+    and returned the first declaration, which is why this arm used to `return` on any
+    overloaded callee (`ByteOrderCodec.toBytes(pi, ...)` measured against the
+    `toBytes(int32, ...)` overload). `resolve_callee` discriminates on argument types.
+    NOT_FOUND / WRONG_ARITY are owned by their own arms (E6065 / E7018); NO_MATCH and
+    UNDECIDABLE are exactly the cases where guessing a signature would manufacture an
+    error.
+
+    A parameter typed by the CLASS's type parameter is judged against the receiver's
+    binding of it (otherwise every generic slot would accept every width, and
+    `Array[uint8]->append(int32 v)` would compile clean); one typed by the METHOD's own type
+    parameter against the call's explicit type arguments. A VARIADIC
+    parameter is not a conversion target: `("$1")->format(v)` boxes whatever it is
+    given. A slot inherited from a PARENT interface (`Equatable OF T`, bound one hop
+    above the owner) cannot be judged until per-hop substitution exists; and
+    an argument typed by a caller's pinned type parameter is that primitive, or the byte
+    substrate of StringKeyedDictionary / ProHash reads as E2145 against correct code.
+    """
     from compiler.analyze.support import (
         Resolution,
+        home_of,
         receiver_type_key,
         call_arg_types,
         resolve_callee,
@@ -5309,7 +6442,7 @@ def _argument_slots(
     # overload read as a narrowing while the float64 overload sat six entries
     # below). `resolve_callee` discriminates on argument types, so it returns the
     # signature this call ACTUALLY resolves to and the skip is no longer needed.
-    owner = receiver_type_key(call, expr_types)
+    owner = receiver_type_key(call, expr_types, home_of(callee_index))
     if owner is None or owner is ARRAY_RECEIVER:
         return None, slots  # receiver unreadable / no declared surface
     index = callee_index
@@ -5351,9 +6484,9 @@ def _argument_slots(
     # A parameter typed by the CLASS's type parameter (`append(T value)`)
     # is judged against the RECEIVER's binding of it: on an `Array[binary]`,
     # `T` is `binary`, and an `int32` argument is the same refusal it would be
-    # against a parameter written `binary`. Until 2026-09-08 the bare `T` was
-    # "out of scope" and every generic slot accepted every width — the probe
-    # matrix's `Array[uint8]->append(int32 v)` compiled clean.
+    # against a parameter written `binary`. Left a bare `T`, every generic slot
+    # would accept every width, and `Array[uint8]->append(int32 v)` would compile
+    # clean.
     from compiler.analyze.support import _TYPE_PARAMS_ORDER_KEY
 
     ordered_tparams = list((index or {}).get(owner, {}).get(_TYPE_PARAMS_ORDER_KEY) or ())
@@ -5394,16 +6527,15 @@ def _argument_slots(
         dst = _bind_receiver_type_param(dst, ordered_tparams, receiver_args)
         # A parameter typed by the METHOD's own type parameter (`pick[A](A v)`)
         # is judged against the CALL's binding of it: at `p->pick[int32](8)`, `A`
-        # is `int32`. Until 2026-10-13 nothing bound it, so the slot arrived as a
-        # bare name and was refused as a conversion (E10096) — except where some
-        # OTHER declaration happened to use the same name for one of its own
-        # parameters, which the guard below reads as "inherited" and skips. That
-        # is why `echo[T]` compiled and `pick[A]` did not (gh #403).
+        # is `int32`. Unbound, the slot would arrive as a bare name and be refused
+        # as a conversion (E10096) — except where some OTHER declaration happened to
+        # use the same name for one of its own parameters, which the guard below
+        # reads as "inherited" and skips.
         if head_name(dst) in method_tparams:
             dst = _bind_method_type_param(dst, method_tparams, call_type_args)
             if dst is None:
                 continue  # unbound (a shape, or no type arguments — E2133's)
-        # AN UNBOUND FOREIGN TYPE PARAMETER CANNOT BE JUDGED (2026-09-16).
+        # AN UNBOUND FOREIGN TYPE PARAMETER CANNOT BE JUDGED.
         #
         # `_bind_receiver_type_param` substitutes the OWNER's parameters from the
         # receiver's arguments. A slot inherited from a PARENT interface is named
@@ -5449,17 +6581,25 @@ def _argument_slots(
 
 
 def _octet_literal_verdict(arg, dst):
-    """What an INTEGER LITERAL argument meeting an OCTET parameter amounts to:
-    `(verdict, literal)` where verdict is None (not this position), "adopt" (the
-    literal fits and takes `binary`), 2147 (outside 0x00..0xFF) or 2136 (a
-    non-zero DECIMAL spelling), and `literal` is the literal node under any
-    unary sign. Pure — the prepare stamps an adoption, the check reports a
-    refusal.
+    """Does:    decides what an INTEGER LITERAL argument meeting an OCTET parameter
+             amounts to.
+    When:    adopt_octet_literal_arguments (to stamp an adoption), and through
+             _is_octet_literal_landing and _octet_literal_argument (to vouch or refuse).
+    Expects: arg: the argument. dst: the parameter's resolved type.
+    Returns: `(verdict, literal)`: verdict "adopt" (the literal fits and takes
+             `binary`), 2147 (outside 0x00..0xFF) or 2136 (a non-zero DECIMAL
+             spelling); `literal` is the literal node under any unary sign. `(None,
+             None)` when this is not that position: a non-octet or array parameter, a
+             non-literal argument, or no CES engine.
+    Mutates: nothing; pure.
+    Fails:   never.
+    Errors:  never.
 
-    An argument is the one literal position the typer cannot see a slot for —
-    the callee is resolved after typing — so `bytes->append(63)` reaches this as
-    an int64 literal against a `binary` (or a `T` bound to one). The rules are
-    the octet pass's, applied at the one position it cannot reach."""
+    An argument is the one literal position the typer cannot see a slot for (the callee
+    is resolved after typing), so `bytes->append(63)` reaches this as an int64 literal
+    against a `binary` (or a `T` bound to one). The rules are the octet pass's, applied
+    at the one position it cannot reach.
+    """
     dprim = primitives.get(primitives.canonical(head_name(dst) or "") or "")
     if dprim is None or dprim.kind != "binary" or is_dynamic_array(dst):
         return None, None
@@ -5481,17 +6621,34 @@ def _octet_literal_verdict(arg, dst):
 
 
 def _is_octet_literal_landing(arg, dst) -> bool:
-    """True for an integer literal an octet parameter ADOPTS — the positive half of
-    `_octet_literal_verdict` (a refusal is reported by `_octet_literal_argument`)."""
+    """Does:    tests whether an octet parameter ADOPTS an integer literal argument, the
+             positive half of _octet_literal_verdict.
+    When:    _vouch_arguments, counting the argument as landed.
+    Expects: arg: the argument. dst: the parameter's resolved type.
+    Returns: True for an "adopt" verdict.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never; a refusal is _octet_literal_argument's to report.
+    """
     verdict, _literal = _octet_literal_verdict(arg, dst)
     return verdict == "adopt"
 
 
 def _octet_literal_argument(arg, dst, source_file: str, call) -> bool:
-    """True when an integer literal meeting an octet parameter has taken the
-    position: refused here (E2147 / E2136), or adopted `binary` in the
-    `octet_literal_adoption` prepare. Either way the width/kind checks that
-    follow have nothing to say about it."""
+    """Does:    takes the position for an integer literal meeting an octet parameter:
+             refuses it, or accepts the adoption the `octet_literal_adoption` prepare
+             stamped.
+    When:    _check_arg_coercion, on each slot before the width and kind checks.
+    Expects: arg: the argument. dst: the parameter's resolved type. source_file: the
+             file reported in. call: the call, for a fallback line.
+    Returns: True when the literal took the position, so the checks that follow have
+             nothing to say about it; False when this is not that position or no CES
+             engine is active.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E2147 for a literal outside 0x00..0xFF, E2136 for a non-zero DECIMAL
+             spelling; each is fatal, so the build fails.
+    """
     verdict, _literal = _octet_literal_verdict(arg, dst)
     engine = ces._ces
     if verdict is None or engine is None:
@@ -5506,13 +6663,22 @@ def _octet_literal_argument(arg, dst, source_file: str, call) -> bool:
 
 
 def _inherited_iface_tparam_names(owner, index) -> frozenset:
-    """Type-parameter names declared by interfaces ABOVE `owner` in its EXTENDS
-    chain — the names `_bind_receiver_type_param` structurally cannot bind,
-    because they belong to a parent's parameter list rather than the owner's.
+    """Does:    collects the type-parameter names that the callee index records for every
+             owner other than `owner`, meant as the names declared above it in its
+             EXTENDS chain, which _bind_receiver_type_param cannot bind.
+    When:    _argument_slots, declining to judge a slot stated in a vocabulary it has
+             not substituted.
+    Expects: owner: the callee-index key of the call's owner. index: the callee index,
+             or None.
+    Returns: the names as a frozenset; empty for no index.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Deliberately NAME-based and deliberately small: it exists only to recognise
-    "this slot is stated in a vocabulary we have not substituted", so the
-    conversion check declines to judge rather than refusing a correct call.
+    Deliberately NAME-based and deliberately small: it exists only to recognise "this slot
+    is stated in a vocabulary we have not substituted", so the conversion check declines
+    to judge rather than refusing a correct call. It does not walk the EXTENDS chain: it
+    unions every other owner's type parameters.
     """
     from compiler.analyze.support import _TYPE_PARAMS_KEY
 
@@ -5525,12 +6691,25 @@ def _inherited_iface_tparam_names(owner, index) -> frozenset:
 
 
 def _bind_method_type_param(dst, method_tparams: list, call_type_args: list):
-    """`A` at `pick[int32](8)` is `int32` — the mirror of
-    `_bind_receiver_type_param` for a generic METHOD, whose parameters bind
-    positionally from the call's explicit type arguments (I.K.ix(f): they are
-    never inferred). `None` when the slot cannot be bound: a shape built on the
-    parameter (`A[]`, `Pair[A]`), or a call whose type-argument count is not the
-    declaration's, which is E2133's to report."""
+    """Does:    binds a generic METHOD's type parameter in a slot to the call's explicit
+             type argument: `A` at `pick[int32](8)` is `int32`, the mirror of
+             _bind_receiver_type_param.
+    When:    _argument_slots, for a parameter whose head is one of the method's type
+             parameters; also tests/test_type_param_scope.py.
+    Expects: dst: the slot type, its head in `method_tparams`. method_tparams: the
+             method's type-parameter names, in order. call_type_args: the call's
+             resolved type arguments, in order.
+    Returns: the type argument at the parameter's position; None when the slot is a
+             shape built on the parameter (`A[]`, `Pair[A]`), or the call's type-argument
+             count is not the declaration's, which is E2133's to report.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  ValueError when `dst`'s head is not in method_tparams; the caller rules this
+             out.
+
+    The parameters bind positionally from the call's explicit type arguments; they are
+    never inferred (I.K.ix(f)).
+    """
     name = head_name(dst)
     if len(call_type_args) != len(method_tparams) or not is_bare(dst):
         return None
@@ -5538,9 +6717,20 @@ def _bind_method_type_param(dst, method_tparams: list, call_type_args: list):
 
 
 def _bind_receiver_type_param(dst, ordered_tparams: list, receiver_args: list):
-    """`T` on an `Array[binary]` receiver is `binary`. A BARE type-parameter
-    name only — `T[]`, `Pair[T]` and the rest keep their shape and stay out of
-    scope, as before. Positional, which is how a class's type parameters bind."""
+    """Does:    binds a class type parameter in a slot to the receiver's type argument:
+             `T` on an `Array[binary]` receiver is `binary`.
+    When:    _argument_slots, on each parameter's declared type.
+    Expects: dst: the slot type. ordered_tparams: the owner's type-parameter names, in
+             order. receiver_args: the receiver's type arguments, in order.
+    Returns: the bound type for a BARE parameter name when the argument counts match and
+             the bound type has a head; otherwise `dst` unchanged, so `T[]`, `Pair[T]`
+             and the rest keep their shape and stay out of scope.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Positional, which is how a class's type parameters bind.
+    """
     name = head_name(dst)
     if name in ordered_tparams and len(receiver_args) == len(ordered_tparams) and is_bare(dst):
         bound = receiver_args[ordered_tparams.index(name)]
@@ -5551,13 +6741,28 @@ def _bind_receiver_type_param(dst, ordered_tparams: list, receiver_args: list):
 def _check_octet_no_match(
     call, expr_types: dict, index, owner: str, name: str, source_file: str
 ) -> None:
-    """NO_MATCH — several overloads, none accepting these argument types —
-    stays silent in general (check (c) of the call-site checker, pending the
-    assignability rule). ONE shape is named anyway: the position where every
-    same-arity overload wants an OCTET and the argument is not one, or the
-    reverse. That is `DynamicByteBuffer.append(uint8 v)` — the fifteen kernel
-    sites CONVERSIONS.md §2e.i records — and no width rule will ever explain
-    it better than I.D.i's own sentence. (2026-09-08.)"""
+    """Does:    names one shape of NO_MATCH (several overloads, none accepting these
+             argument types) that otherwise stays silent: an integer or char argument
+             where an overload wants an OCTET, or an octet where one wants a number.
+    When:    _check_arg_coercion, when the callee resolution is NO_MATCH.
+    Expects: call: the MethodCallExpr. expr_types: the resolved expression table. index:
+             the callee index. owner: the receiver's callee-index key. name: the method
+             name. source_file: the file reported in.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no same-arity overload exists. Skips an argument when a
+             candidate's parameter type does not resolve, when the argument is not a
+             scalar primitive or folds to a constant (a literal's fit is E2136 /
+             E2147's), or when some overload admits it.
+    Errors:  a refused conversion at the first such argument: E2145 (a number is not an
+             octet) or E2139 (an octet is not a number); it is fatal, so the build fails.
+
+    That is `DynamicByteBuffer.append(uint8 v)`, at fifteen kernel sites, and no width
+    rule will ever explain it better than I.D.i's own sentence. In general NO_MATCH stays
+    silent: check (c) of the call-site checker, pending the assignability rule. The code
+    fires when ANY same-arity overload wants the other kind and none admits the argument,
+    not only when every overload does.
+    """
     args = list(getattr(call, "args", None) or [])
     bucket = (index or {}).get(owner) or {}
     candidates = [
@@ -5568,6 +6773,15 @@ def _check_octet_no_match(
     from compiler.analyze.support import report_refused_conversion
 
     def _scalar_prim(t):
+        """Does:    reads the primitive behind a scalar type.
+        When:    _check_octet_no_match, classifying the argument and each overload's slot.
+        Expects: t: a resolved type, or None.
+        Returns: the Primitive for a non-array type that names one; None for None, an array,
+                 or a non-primitive.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if t is None or is_dynamic_array(t) or is_fixed_array(t):
             return None
         return primitives.get(primitives.canonical(head_name(t) or "") or "")
@@ -5634,15 +6848,47 @@ def _check_octet_no_match(
 def _check_return_coercion(
     stmt, expr_types: dict, ret_type, source_file: str, declaring_target: str | None = None
 ) -> None:
-    """#56 — the RETURN arm of I.F/§28.3.
+    """Does:    checks a RETURN's value against the declared return type by width and kind:
+             the RETURN arm of I.F/I.D.viii.
+    When:    _walk_stmt, at a single-value RETURN of a method whose return is not pipe, multi
+             or REFERENCE, outside a lambda.
+    Expects: stmt: the ReturnStmt. expr_types: the resolved expression-type table.
+             ret_type: the declared return type, resolved, or None. source_file: the file
+             reported against. declaring_target: inside a conversion operator, the type it
+             declares it RETURNS; else None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, when ret_type is None,
+             when the RETURN has no value or its type is unresolved, or when the conversion
+             is implicit (_conversion_is_implicit).
+    Errors:  E2182 at the EMPTY of `RETURN (EMPTY)` into a class or interface slot; E10096
+             (or the octet's E2139 / E2145 / E2147 / E2149) through
+             report_refused_conversion, at the returned expression. Each fatal, so the build
+             fails.
 
-    E2017 already checks a RETURN against the declared return type, but by type
-    NAME — it accepts any numeric where a numeric is declared, so `RETURNS int32`
-    with an int64 expression passes. Width is exactly what it does not look at."""
+    E2017 already checks a RETURN against the declared return type, but by type NAME: it
+    accepts any numeric where a numeric is declared, so `RETURNS int32` with an int64
+    expression passes. Width is exactly what it does not look at.
+    """
     if not ces._ces or ret_type is None:
         return
     expr = getattr(stmt, "expr", None) or getattr(stmt, "value", None)
     if expr is None:
+        return
+    if type(expr).__name__ in ("EmptyLit", "NoneLit") and getattr(ret_type, "kind", None) in (
+        TypeKind.CLASS,
+        TypeKind.INTERFACE,
+    ):
+        # RETURN names a value; an absent class result is a declared local holding
+        # EMPTY, returned by that name.
+        ces._ces.report_fatal(
+            2182,
+            source_file or "",
+            getattr(expr, "line", 0) or getattr(stmt, "line", 0) or 0,
+            getattr(expr, "col", 0) or 0,
+            at=expr,
+            detail=f"declare `{head_name(ret_type)} result := EMPTY` and `RETURN (result)`",
+        )
         return
     src = resolved_of(expr_types, expr)
     if src is None:
@@ -5662,12 +6908,28 @@ def _check_return_coercion(
 
 
 def _crossing_shape_of(expr, expr_types: dict) -> CrossingShape:
-    """Build the `coercion.CrossingShape` the analyzer can see for one VALUE
-    expression — the AST-side twin of whatever build_ir's Part B pass will
-    read off an `IrExpr` later. Reproduces, without changing, the syntactic
-    tests `_octet_offset_into_octet`/`_literal_mask_into_integer`/
-    `_narrowing_is_provably_safe` used to run directly against `expr`; see
-    `compiler/common/coercion.py` for what `coercion_kind` does with each field."""
+    """Does:    builds the `coercion.CrossingShape` the analyzer can see for one VALUE
+             expression: the AST-side twin of what build_ir's coercion pass reads off an
+             `IrExpr` later.
+    When:    _conversion_is_implicit, _conversion_admitted, _check_numeric_coercion and
+             _check_array_lit_elements, before asking `coercion.coercion_kind`.
+    Expects: expr: the value expression. expr_types: the resolved expression-type table.
+    Returns: a CrossingShape. For a BinaryExpr: the operator, how many operands are octets
+             or chars and which side, the char width, the lone partner's kind, the
+             mixed-sign facts for `+ - *` on one signed and one unsigned integer, and
+             whether a BAND / BOR / BXOR masks an integer by a bit literal. For any
+             expression: its folded constant, whether it is an integer literal (a leading
+             minus peeled) or a bit-pattern literal, and its value's upper-bound bits.
+    Mutates: nothing.
+    Fails:   never; an operand whose type is not a primitive contributes nothing.
+    Errors:  never.
+
+    It reproduces, without changing, the syntactic tests `_octet_offset_into_octet`,
+    `_literal_mask_into_integer` and `_narrowing_is_provably_safe` used to run directly
+    against `expr`; `compiler/common/coercion.py` says what `coercion_kind` does with each
+    field. The mask shape checks only that the literal IS a bit literal, not that it fits
+    an octet: the typer's `_bitwise_type` already decided the expression reads as `binary`.
+    """
     op = None
     octet_operands = 0
     octet_on_left = False
@@ -5709,7 +6971,7 @@ def _crossing_shape_of(expr, expr_types: dict) -> CrossingShape:
         # actually FITS an octet, only that it IS one syntactically — the
         # typer's `_bitwise_type` is what decided the expression reads as
         # `binary` in the first place, and this shape trusts that verdict.
-        # MIXED-SIGN `+ - *` (Phase 8 family #2, Brian's ruling 2). Read off the
+        # MIXED-SIGN `+ - *`. Read off the
         # same two operand primitives the octet/char arms above already
         # resolved, so no extra walk: exactly one signed and one unsigned
         # INTEGER (an octet or a code point is neither — their crossings are
@@ -5759,22 +7021,34 @@ def _crossing_shape_of(expr, expr_types: dict) -> CrossingShape:
 def _conversion_is_implicit(
     src, dst, expr, expr_types: dict, declaring_target: str | None = None
 ) -> bool:
-    """Does `src` -> `dst` need NO explicit conversion?
+    """Does:    tests whether `src` -> `dst` needs NO explicit conversion: THE single answer
+             for every position (declaration, assignment, argument and RETURN).
+    When:    _check_assign_coercion, _check_return_coercion, _check_arg_coercion,
+             _check_foreign_arg_coercion, _vouch_arguments, _first_unfit_argument and
+             _all_arguments_admitted.
+    Expects: src, dst: RESOLVED types. expr: the value
+             expression, read for its crossing shape. expr_types: the resolved
+             expression-type table. declaring_target: inside a conversion operator, the
+             type it declares it RETURNS; else None.
+    Returns: True when either side is an array or N-D array (not a scalar conversion
+             question), when either name is not a primitive, or when `coercion_kind`
+             names a clause that admits the crossing (DEFER_UPSTREAM included). False for
+             an enum into a primitive slot (its integer is read with `.value`,
+             I.K.viii(a)) and for a crossing no clause admits.
+    Mutates: nothing.
+    Fails:   never; an unresolvable name answers True, which proves nothing.
+    Errors:  never.
 
-    THE single answer for every position — declaration, assignment, ARGUMENT and
-    RETURN. Extracted 2026-08-24 when the argument and return arms were added:
-    three copies of a conversion rule is how the same question comes to have three
-    answers, and the widths only matter because they must agree everywhere.
-    Reduced 2026-09-09 (Phase 4d.1) to the array/N-D and name-resolution
-    early-exits — genuinely AST-shaped questions this function alone can see
-    — plus a `CrossingShape` build; `compiler.common.coercion.coercion_kind` is now
-    THE rule, shared with `build_ir`'s Part B pass, and names WHICH clause
-    admitted the crossing instead of collapsing that to a bool.
-
-    DEFAULT-DENY (I.F / §28.3): identical, or admitted by some clause of
-    `coercion_kind`. Everything else is a conversion the developer must state.
-
-    `src` and `dst` are RESOLVED types (Phase 8 of 11, steps 11–16)."""
+    One function for the declaration, argument and return arms: three copies of a
+    conversion rule is how the same question comes to have three answers, and the widths
+    only matter because they must agree everywhere. It holds only the array/N-D and
+    name-resolution early-exits (genuinely AST-shaped questions this
+    function alone can see) plus a `CrossingShape` build; `compiler.common.coercion.
+    coercion_kind` is THE rule, shared with build_ir's coercion pass, and names WHICH
+    clause admitted the crossing instead of collapsing that to a bool. DEFAULT-DENY
+    (I.F / I.D.viii): identical, or admitted by some clause of `coercion_kind`; everything
+    else is a conversion the developer must state.
+    """
     for t in (dst, src):
         if is_dynamic_array(t) or is_fixed_array(t) or is_ndarray(t):
             return True  # arrays / N-D are not a scalar conversion question
@@ -5785,7 +7059,7 @@ def _conversion_is_implicit(
         and primitives.get(primitives.canonical(head_name(dst) or "") or "") is not None
     ):
         # An enum into a primitive slot is never implicit: its integer is read
-        # with `.value` (I.K.viii(a), Brian 2026-11-29).
+        # with `.value` (I.K.viii(a)).
         return False
     dname = primitives.canonical(head_name(dst) or "")
     sname = primitives.canonical(head_name(src) or "")
@@ -5800,10 +7074,21 @@ def _conversion_is_implicit(
 def _conversion_admitted(
     src, dst, expr, expr_types: dict, declaring_target: str | None = None
 ) -> bool:
-    """The positive half of `_conversion_is_implicit`: two scalar primitives, and a
-    clause of `coercion_kind` that names how the crossing is admitted. The other
-    True answers there (an array, a name that is no primitive) mean "not this
-    rule's question", which proves nothing (Phase 9 of 11, step 4)."""
+    """Does:    tests the positive half of `_conversion_is_implicit`: two scalar primitives,
+             and a clause of `coercion_kind` that names how the crossing is admitted.
+    When:    _check_assign_coercion, _check_foreign_arg_coercion and _vouch_arguments,
+             deciding whether to vouch a conversion claim.
+    Expects: src, dst: resolved types. expr: the value expression. expr_types: the
+             resolved expression-type table. declaring_target: inside a conversion
+             operator, the type it declares it RETURNS; else None.
+    Returns: True only when both sides are primitives and `coercion_kind` admits the
+             crossing with a kind other than DEFER_UPSTREAM. False for an array or N-D
+             array on either side, a name that is no primitive, and a refused crossing.
+    Mutates: nothing.
+    Fails:   never; what `_conversion_is_implicit` waves through as "not this rule's
+             question" answers False here, since it proves nothing.
+    Errors:  never.
+    """
     for t in (dst, src):
         if is_dynamic_array(t) or is_fixed_array(t) or is_ndarray(t):
             return False
@@ -5837,21 +7122,41 @@ def _conversion_admitted(
 
 
 def _stmt_children(stmt):
-    """Every nested statement under `stmt`, found STRUCTURALLY.
+    """Does:    yields every statement nested under `stmt`, found STRUCTURALLY by walking its
+             dataclass fields.
+    When:    _constant_locals.walk, finding every assignment in a body for W10097.
+    Expects: stmt: an AST node.
+    Returns: a generator of nested nodes: each dataclass whose type name ends in `Stmt` or
+             that has a `params` attribute (a lambda), reached through lists, tuples and
+             non-statement dataclasses (IfClause, MatchArm, expressions). It does not
+             descend into a yielded node.
+    Mutates: nothing.
+    Fails:   yields nothing when `stmt` is not a dataclass.
+    Errors:  never.
 
-    An allowlist of attribute names was wrong here and the kernel proved it on
-    the first run: `IfStmt` holds its THEN body in `if_clause.body` and its
-    ELIF bodies in `elif_clauses[].body`, neither of which an allowlist of
-    ("body", "then_body", …) reaches. A reassignment inside an `IF` was
-    therefore invisible, the variable stayed "constant", and W10097 fired on
-    five sites that were fine. Walking the dataclass fields cannot miss a
-    carrier the way a hand-written list can. (2026-08-25.)"""
+    An allowlist of attribute names was wrong here and the kernel proved it on the first
+    run: `IfStmt` holds its THEN body in `if_clause.body` and its ELIF bodies in
+    `elif_clauses[].body`, neither of which an allowlist of ("body", "then_body", ...)
+    reaches. A reassignment inside an `IF` was therefore invisible, the variable stayed
+    "constant", and W10097 fired on five sites that were fine. Walking the dataclass
+    fields cannot miss a carrier the way a hand-written list can.
+    """
     import dataclasses as _dc
 
     if not _dc.is_dataclass(stmt):
         return
 
     def _from(v):
+        """Does:    yields the statements inside one field value.
+        When:    _stmt_children, for each field of the statement, and recursively for itself.
+        Expects: v: a field value: a list or tuple, a dataclass, or anything else.
+        Returns: a generator: each item of a list or tuple, walked; a dataclass that is a
+                 statement (type name ending `Stmt`) or has `params`, as itself; any other
+                 dataclass, walked field by field. Nothing for any other value.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if isinstance(v, (list, tuple)):
             for x in v:
                 yield from _from(x)
@@ -5869,22 +7174,44 @@ def _stmt_children(stmt):
 
 
 def _constant_locals(owner) -> dict:
-    """`name -> int` for locals given a compile-time constant and never written
-    again in this body. Single-assignment only, and conservatively so: a name
-    that appears as ANY assignment target anywhere in the body is dropped, with
-    no flow-sensitivity, so a value that is true only on some paths cannot leak
-    in. That is the whole environment — no fields, no parameters, no call
-    results.
+    """Does:    maps each local given a compile-time integer constant and never written again
+             in the body to that constant: W10097's environment.
+    When:    _check_arith_overflow, once it knows the statement is arithmetic into an
+             integer slot.
+    Expects: owner: the method or INIT whose `body` is walked.
+    Returns: a dict, name -> int: each VarDecl whose initializer folds to an int (a char
+             literal read as its code point), minus every name that is an assignment
+             target, an `extra_names` entry or a `first_name` anywhere in the body. Empty
+             when there is none.
+    Mutates: nothing.
+    Fails:   never; an initializer that does not fold is not recorded.
+    Errors:  never.
 
-    NOT memoised. `MethodDecl` carries no `nid`, and keying a cache on `id()`
-    is exactly what `test_nid_grep_zero` forbids — node identity is `nid` or it
-    is nothing. Recomputing is affordable because the only caller reaches this
-    AFTER establishing that the statement is arithmetic into an integer slot,
-    which is a small minority of statements."""
+    Single-assignment only, and conservatively so: a name that appears as ANY assignment
+    target anywhere in the body is dropped, with no flow-sensitivity, so a value that is
+    true only on some paths cannot leak in. That is the whole environment: no fields, no
+    parameters, no call results.
+
+    NOT memoised. `MethodDecl` carries no `nid`, and keying a cache on `id()` is exactly
+    what `test_nid_grep_zero` forbids: node identity is `nid` or it is nothing. Recomputing
+    is affordable because the only caller reaches this AFTER establishing that the
+    statement is arithmetic into an integer slot, which is a small minority of statements.
+    """
     consts: dict = {}
     written: set = set()
 
     def walk(stmts):
+        """Does:    records the constant declarations and the written names of a list of
+                 statements and of every statement nested under them.
+        When:    _constant_locals, on the owner's body, and recursively for itself through
+                 _stmt_children.
+        Expects: stmts: a list of statements, or None.
+        Returns: nothing.
+        Mutates: the enclosing call's `consts` (name -> folded int, a later declaration of the
+                 same name overwriting an earlier) and `written` (every assigned name).
+        Fails:   never.
+        Errors:  never.
+        """
         for st in stmts or ():
             if isinstance(st, VarDecl) and getattr(st, "init", None) is not None:
                 v = (
@@ -5908,7 +7235,29 @@ def _constant_locals(owner) -> dict:
 
 
 def _check_arith_overflow(expr, target_type, owner, expr_types, source_file) -> None:
-    """W10097 at a slot whose arithmetic RHS provably leaves the slot's range."""
+    """Does:    warns when an arithmetic right-hand side provably leaves its slot's range,
+             given what the body's constant locals pin down.
+    When:    _walk_stmt, at a VarDecl with an initializer and at an AssignStmt (the slot
+             type read from the assignment-target table).
+    Expects: expr: the right-hand side. target_type: the slot's declared type (read by
+             `.name`), or None. owner: the enclosing method or INIT, or None. expr_types:
+             the resolved expression-type table. source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   silent when no diagnostic engine is installed or any argument is None, when
+             the expression is not a `+ - * ^` BinaryExpr, when the slot is not an
+             integer, octet or char (8/16/32-bit) primitive, when the body has no
+             constant locals, when the interval prover raises, when the constants refine
+             nothing, and when the refined interval is not wholly outside the slot.
+    Errors:  W10097, a warning, at the expression.
+
+    The compile-time half of the overflow-PANIC contract (I.F.ii(a.iii)). A char slot's
+    range is its CODE-UNIT range (0xFF, 0xFFFF, 0x10FFFF), not its storage width: without
+    that arm the walk that warns on `binary d = top + one` said nothing about
+    `char over = nearMax + one`. PROVABLE means every value the expression can take leaves
+    the slot. A PARTIAL excursion does not fire: on a char offset it would warn "provable
+    overflow" on `char back = digit - seven` with `digit` unknown.
+    """
     if ces._ces is None or owner is None or expr is None or target_type is None:
         return
     if not isinstance(expr, BinaryExpr) or expr.op not in ("+", "-", "*", "^"):
@@ -5924,8 +7273,8 @@ def _check_arith_overflow(expr, target_type, owner, expr_types, source_file) -> 
         # a char32 is 32 bits wide and stops at U+10FFFF. `primitives.int_range`
         # answers the width question, which for a char is the wrong one — so the
         # ceilings are named here, the same three I.D.i(b.ii) names.
-        # (2026-09-10: without this arm the same walk that warns on `binary d =
-        # top + one` said nothing about `char over = nearMax + one`.)
+        # (Without this arm the same walk that warns on `binary d = top + one`
+        # would say nothing about `char over = nearMax + one`.)
         if tp.bit_width not in (8, 16, 32):
             return
         lo, hi = 0, {8: 0xFF, 16: 0xFFFF, 32: 0x10FFFF}[tp.bit_width]
@@ -5948,13 +7297,13 @@ def _check_arith_overflow(expr, target_type, owner, expr_types, source_file) -> 
     if refined.lo == base.lo and refined.hi == base.hi:
         return
     # PROVABLE means every value the expression can take leaves the slot — the
-    # refined interval lies wholly outside it. Until 2026-09-10 this fired on
-    # a PARTIAL excursion too (`refined.lo < lo or refined.hi > hi`), which for
-    # an integer slot was masked by E2007 on the same line (a same-width
-    # partner is TOP, so the refined interval was the base one and the guard
-    # above already silenced it) but on a char offset — no narrowing error to
-    # hide behind — warned "provable overflow" on `char back = digit - seven`
-    # with `digit` unknown. The code's own name is the rule.
+    # refined interval lies wholly outside it. A PARTIAL excursion
+    # (`refined.lo < lo or refined.hi > hi`) does not fire: for an integer slot
+    # E2007 masks it on the same line (a same-width partner is TOP, so the refined
+    # interval is the base one and the guard above already silences it), but on a
+    # char offset — no narrowing error to hide behind — it would warn "provable
+    # overflow" on `char back = digit - seven` with `digit` unknown. The code's
+    # own name is the rule.
     if refined.hi < lo or refined.lo > hi:
         ces._ces.report_warning(
             10097,
@@ -5973,22 +7322,38 @@ def _check_assign_coercion(
     declaring_target: str | None = None,
     scope=(),
 ) -> None:
-    """#56 (W10096) — the ASSIGNMENT arm of I.F/§28.3.
+    """Does:    checks the value of an assignment against its target's declared type: the
+             ASSIGNMENT arm of I.F/I.D.viii.
+    When:    _walk_stmt, at every AssignStmt, SelfAssignStmt, IndexedAssignStmt and
+             MultiAssignStmt.
+    Expects: stmt: the assignment. expr_types: the resolved expression-type table.
+             assign_targets: the target's declared TypeRef, keyed by the right-hand side's
+             nid. source_file: the file reported against. declaring_target: inside a
+             conversion operator, the type it declares it RETURNS; else None. scope: the
+             type-parameter names bound at the statement.
+    Returns: nothing.
+    Mutates: vouches ASSIGNMENT_TYPES_COMPATIBLE on `stmt` when the rule admits the
+             crossing and the claim is owed.
+    Fails:   does nothing when no diagnostic engine is installed, the statement has no
+             `expr`, the target type is not recorded, or the value's type is unresolved;
+             an implicit conversion passes.
+    Errors:  through report_refused_conversion, all fatal, so the build fails, at the
+             right-hand side: E10096 (or an octet's E2139 / E2145 / E2147 / E2149) for a
+             primitive assigned into a `String` slot or the reverse, and for a crossing
+             `_conversion_is_implicit` refuses. E1027 / E2147 for an integer literal out
+             of the slot's range, and E1027 for one no float can store.
 
-    `_check_numeric_coercion` below is called from the `VarDecl` branch and has
-    no assignment counterpart, so `int32 x = big` is E2007 while `x = big`
-    truncates in silence — the emitted C++ narrows implicitly, so clang says
-    nothing either. This closes that half.
-
-    DEFAULT-DENY: the two types must be identical or the conversion must be
-    ADMITTED by `primitives.assignment_admits` (which consumes `widens_to` and
-    adds the edges ruled 2026-08-23). Everything else is reported.
-
-    Ships as a WARNING behind a ratchet: the corpus has sites that cannot be
-    written correctly until the total truncating cast exists, and a check whose
-    remedy is unwritable is not a check. The §28.3 `prove safety` carve-out is
-    shared with the declaration arm so a mask/shift-bounded narrowing stays
-    silent in both positions."""
+    `_check_numeric_coercion` is called from the `VarDecl` branch and had no assignment
+    counterpart, so `int32 x = big` was E2007 while `x = big` truncated in silence: the
+    emitted C++ narrows implicitly, so clang says nothing either. This closes that half.
+    The rule is DEFAULT-DENY through `_conversion_is_implicit`, and the refusal is
+    fatal. The I.D.viii `prove safety` carve-out is shared with the declaration arm so a
+    mask/shift-bounded narrowing stays silent in both positions. The literal-range rules
+    match the declaration's: `x = <too big>` is E1027 on the literal, as
+    `int64 x = <too big>` is, not the generic E10096. The String arm refuses a char
+    assigned into a String partner; String-to-String and class-to-class stay the
+    ancestor check's question.
+    """
     if not ces._ces:
         return
     rhs = getattr(stmt, "expr", None)
@@ -6005,8 +7370,7 @@ def _check_assign_coercion(
     # reverse). `_conversion_is_implicit` returns True the moment either side
     # fails `primitives.canonical`, so the String half of every arm is
     # unjudged; the declaration arm has E2002, the return arm E2017 and the
-    # argument arm E2021, and the assignment arm had nothing (Phase 8, the
-    # char matrix's 3 `asg intoPartner String` BROKEN cases). Only the
+    # argument arm E2021, and this is the assignment arm's. Only the
     # PRIMITIVE-vs-String mismatch is refused here: String-to-String and
     # class-to-class stay the ancestor check's question.
     if not (is_dynamic_array(src) or is_dynamic_array(dst)):
@@ -6028,8 +7392,7 @@ def _check_assign_coercion(
             return
     # The declaration arm's literal-range rules, so an assignment answers exactly
     # as a declaration does: `x = <too big>` is E1027 on the literal, as
-    # `int64 x = <too big>` is (Brian, 2026-09-24 — until then the assignment
-    # arm reported the generic E10096 conversion instead), and `n = <big>` for
+    # `int64 x = <too big>` is (not the generic E10096 conversion), and `n = <big>` for
     # float storage matches `number n = <big>`.
     if not (is_dynamic_array(dst) or is_dynamic_array(src)):
         _dprim = primitives.get(primitives.canonical(head_name(dst) or "") or "")
@@ -6041,7 +7404,7 @@ def _check_assign_coercion(
         return
     # `at=rhs`, not the statement: the remedy wraps the RIGHT-HAND SIDE
     # (`n = big AS int32`), so the span must hold the expression the fix
-    # replaces. Step 5's test is "does this site hold the span of the offending
+    # replaces. The span test is "does this site hold the span of the offending
     # construct" — the assignment's own extent would include the target, which
     # is not what changes.
     from compiler.analyze.support import report_refused_conversion
@@ -6059,14 +7422,44 @@ def _check_assign_coercion(
 def _check_numeric_coercion(
     stmt, expr_types: dict, source_file: str, declaring_target: str | None = None
 ) -> None:
-    """Part F: type-check a numeric initializer against its declared type.
+    """Does:    type-checks a declaration's initializer against its declared primitive type,
+             by value for a constant and by the conversion rule otherwise.
+    When:    _walk_stmt, at every VarDecl.
+    Expects: stmt: the VarDecl. expr_types: the resolved expression-type table.
+             source_file: the file reported against. declaring_target: inside a
+             conversion operator, the type it declares it RETURNS; else None.
+    Returns: nothing.
+    Mutates: vouches ASSIGNMENT_TYPES_COMPATIBLE on `stmt` when an integer or float
+             constant fits, or when `coercion_kind` admits the crossing, and the claim is
+             owed.
+    Fails:   does nothing when no diagnostic engine is installed, for an array or a
+             declaration without initializer, for a declared type that is no primitive,
+             and for a source that is unresolved or no primitive (a type parameter or a
+             class: out of scope for V1).
+    Errors:  all fatal, so the build fails: E2147 for an integer constant outside an
+             octet; E1027 for one outside an integer type, for a float constant that is
+             not finite in its type, overflows float32 or underflows a non-zero literal to
+             zero, for a decimal128 literal out of range, and for an integer literal no
+             float can store; E2007 for a narrowing or sign-mix between two widening-
+             lattice types; through report_refused_conversion, E10096 (or the octet's
+             E2139 / E2145 / E2147 / E2149) for a typed octet into a slot that is not an
+             integer, float or octet, a char / boolean / octet into a number, complex or
+             decimal slot, an enum into a primitive (I.K.viii(a)), and any other crossing
+             the rule refuses. A char
+             literal in a char slot is E2151's question instead (reported, then the walk
+             goes on).
 
-    A compile-time constant initializer is checked by VALUE — it must fit the
-    declared integer range (E1027), after constant folding. A non-constant
-    typed value must either match the declared type or widen to it implicitly
-    (`_can_widen`); narrowing or sign-mixing requires an explicit conversion and
-    fires E2007. Float targets accept any numeric constant. Non-numeric or
-    unresolved targets are left to the existing type checks."""
+    A float constant bound for an integer or octet slot is not range-checked but judged
+    as a crossing (`int32 x = 1.0 / 2.0` must not be range-checked and truncated in
+    silence). Inside a conversion operator, a crossing INTO the type it declares it
+    RETURNS is the operator's whole job. Every primitive kind is judged:
+    the destination-kind whitelist is gone, and `complex` needed its `widens_to`
+    clause. The non-constant arm is DEFAULT-DENY, the same predicate the assignment
+    arm uses ("let and assign should follow the same rules"), but
+    DEFER_UPSTREAM is excluded on purpose: this arm refuses a c_abi-typed source,
+    where `_conversion_is_implicit` defers it. A cross-width char conversion is the
+    explicit door, never implicit, so no warning fires here.
+    """
     if not ces._ces:
         return
     declared = stmt.type
@@ -6083,8 +7476,7 @@ def _check_numeric_coercion(
     # An OCTET initialising any other primitive — `decimal128 d = b`, `number
     # n = b`, `opaque o = b` — is I.D.i's refusal before it is anyone's width
     # question, and the kind filter below would return on those targets before
-    # the source was ever looked at (2026-09-08; the probe matrix's
-    # `assignTo_decimal128` compiled and clang refused it).
+    # the source was ever looked at (so `decimal128 d = b` would reach clang).
     # Only the TARGET KINDS the arm below never judges: it returns on `decimal`
     # after the literal range check and on every kind outside its list
     # (`number`, `complex`, `opaque`, `char`, ...). Integer and float targets
@@ -6092,7 +7484,7 @@ def _check_numeric_coercion(
     # say before anything is refused (`uint64 b = t BAND 0xFF` is a number).
     # A LITERAL adopts its slot (`char lf = 0x0A`, the kernel idiom) and the
     # fit rules own it; only a typed octet VALUE is the refusal here.
-    # Phase 4d.3 — with ONE exception, stated here rather than routed through
+    # With ONE exception, stated here rather than routed through
     # `coercion_kind` because this branch never called it: inside a conversion
     # operator, a crossing INTO the type the operator declares it RETURNS is
     # the operator's whole job. `OPERATOR INTO (FROM binary v) RETURNS char8
@@ -6121,23 +7513,40 @@ def _check_numeric_coercion(
     # A char LITERAL in a char slot is E2151's question, not a crossing: the
     # literal adopts its slot, and when the slot's CODE UNIT cannot carry the
     # code point (`char8 c = 'ç'`) the literal keeps char32 and E2151 says so
-    # with the sentence about code units. Without this guard B4's new char/char
+    # with the sentence about code units. Without this guard the char/char
     # refusal fires first and fatally, and the reader gets a width message for
-    # a code-unit problem. (Phase 8.)
+    # a code-unit problem.
     if dprim.kind == "char" and isinstance(init, CharLit):
         _check_char_literal_fits(declared, init, source_file, line)
         return
+    # An integer CONSTANT into a char slot asks the shared rule, as every other
+    # position does: only a bit pattern inside the char's code-unit range lands
+    # (I.D.i(b.ii)); report_refused_conversion names why any other does not.
+    if dprim.kind == "char" and declaring_target != dname and _fold_const(init) is not None:
+        _ct = resolved_of(expr_types, init)
+        _cn = primitives.canonical(head_name(_ct) or "") or ""
+        if _cn and coercion.coercion_kind(_cn, dname, _crossing_shape_of(init, expr_types)) is None:
+            from compiler.analyze.support import report_refused_conversion
 
-    # A CHAR / BOOLEAN / OCTET source into a VALUE-CLASS-BACKED slot
-    # (`number`, `complex`, `decimal128`) has no door either, and the kind
-    # filter below returns on all three target kinds before the source is
-    # ever looked at — which is how `number x = c`, `decimal128 x = c` and
-    # `complex x = c` reached clang (Phase 8, the char matrix's 9 `dcl
-    # intoPartner` BROKEN cases). The ASSIGNMENT arm already refused them
-    # (`_conversion_is_implicit` -> `coercion_kind` has no such edge); only
-    # the declaration arm was silent. Widening a NUMBER into a `number` stays
-    # implicit (I.D.i(g)) — this refuses the three kinds that carry no
-    # numeric meaning at all, not the numeric lattice.
+            report_refused_conversion(
+                _ct,
+                _declared(declared),
+                source_file or "",
+                getattr(init, "line", 0) or line,
+                getattr(init, "col", 0) or 0,
+                at=init,
+            )
+        return
+
+    # A CHAR / BOOLEAN / OCTET source into a VALUE-CLASS-BACKED slot (`number`,
+    # `complex`, `decimal128`) has no door either, and the kind filter below
+    # returns on all three target kinds before the source is ever looked at —
+    # so without this, `number x = c`, `decimal128 x = c` and `complex x = c`
+    # reach clang. The ASSIGNMENT arm refuses them too
+    # (`_conversion_is_implicit` -> `coercion_kind` has no such edge). Widening
+    # a NUMBER into a `number` stays implicit (I.D.i(g)) — this refuses the
+    # three kinds that carry no numeric meaning at all, not the numeric
+    # lattice.
     if (
         dprim.kind in ("number", "complex", "decimal")
         and declaring_target != dname
@@ -6161,45 +7570,29 @@ def _check_numeric_coercion(
                 at=init,
             )
             return
-    # `char` joined this list 2026-09-10 (Phase 4d.3b, gh #285): a code point
-    # slot is checked like any other, so a plain integer landing in one is a
-    # crossing with no door (E10096) and the OFFSET spelling `'0' + d` is what
-    # states the intent. A char LITERAL still adopts its slot — the folded-
-    # constant branch below has no `char` arm and returns.
-    # REVERTED 2026-09-20, same day: `number` and `complex` were REMOVED from this
-    # list again. R5's aim was right — one crossing must not get two answers by
-    # position — but it was made to agree on the WRONG side. `docs/CONVERSIONS.md`
-    # §2g is explicit: "Widening *into* either is implicit/total", and its table
-    # registers `int8…int64 / uint8…uint32 / float* / number` -> `complex` as `INTO`
-    # ✓total. So `complex a = n` MUST admit; judging it here refused a documented
-    # total widen and broke `smokes/complexSmoke` (`complex ubc = ubig`, the #38
-    # case that a complex part is a plain `number` of ANY kind). PROD admits that
-    # declaration and always has.
+    # `char` is judged: a code point slot is checked like any other, so a plain
+    # integer landing in one is a crossing with no door (E10096) and the OFFSET
+    # spelling `'0' + d` is what states the intent. A char LITERAL still adopts its
+    # slot — the folded-constant branch below has no `char` arm and returns.
     #
-    # The REAL defect R5 found is still open and is on the other arm: ASSIGNMENT
-    # (`b = n`) refuses the same documented widen, because `coercion.coercion_kind`
-    # carries no WIDEN edge into a value class for a NON-constant source — only
-    # `CONST_FITS` for a folded one. Closing it properly means adding that edge so
-    # both arms admit, which stamps an `IrCoerce` on a path that today has none.
-    # That is a design decision, not a cleanup, so it is Brian's. `decimal` stays
-    # in the list below: R5's decimal128 half was genuine (`decimal128 d = f32`
-    # reached clang as `no viable conversion from 'double' to 'Decimal128'`).
+    # `number` and `complex` are NOT judged here: widening *into* either is
+    # implicit and total, and `int8…int64 / uint8…uint32 / float* / number` ->
+    # `complex` is a registered total `INTO`. So `complex a = n` MUST admit;
+    # judging it here would refuse a documented total widen (`complex ubc = ubig`
+    # in `smokes/complexSmoke`: a complex part is a plain `number` of ANY kind).
     #
-    # `number` and `complex` JOINED this list 2026-09-19 (Phase 8 family #3,
-    # Brian's rulings R1 and R5), and `decimal` stopped returning early below.
-    # Those three destination kinds were the last that this arm never judged, and
-    # they are exactly where the float matrix's remaining BROKEN rows lived:
-    # `decimal128 d = f32` compiled here and clang answered `no viable
-    # conversion from 'double' to 'Decimal128'`, at a declaration, an array
-    # element read and every array shape. R5's point is sharper still — the
-    # ASSIGNMENT arm has refused all three all along, so `complex c = f32`
-    # admitted while `c = f32` was E10096: one crossing, two answers, decided by
-    # which line the developer wrote it on. This list is what made the
-    # declaration the odd one out.
+    # An open defect sits on the other arm: ASSIGNMENT (`b = n`) refuses the same
+    # documented widen, because `coercion.coercion_kind` carries no WIDEN edge into
+    # a value class for a NON-constant source — only `CONST_FITS` for a folded one.
+    # Closing it means adding that edge so both arms admit, which stamps an
+    # `IrCoerce` on a path that has none: a design decision, not a cleanup.
+    # `decimal` IS judged: otherwise `decimal128 d = f32` reaches clang as `no
+    # viable conversion from 'double' to 'Decimal128'`, at a declaration, an array
+    # element read and every array shape.
     #
-    # `opaque` is deliberately NOT here. It is the type-erasure primitive and is
-    # STRUCK from the Phase 8 worklist — everything crosses into it by design, so
-    # a default-deny at this slot would be a rule nobody has ruled on.
+    # `opaque` is deliberately NOT judged. It is the type-erasure primitive —
+    # everything crosses into it by design, so a default-deny at this slot would
+    # be a rule nobody has ruled on.
     # NO DESTINATION-KIND WHITELIST. Every primitive kind is judged here, and
     # the list that used to sit at this line is gone rather than completed --
     # `if kind not in (<all eleven>): return` never returns, so completing it
@@ -6232,8 +7625,8 @@ def _check_numeric_coercion(
 
     # 1) Compile-time constant — check by value. A FLOAT constant bound for an
     #    integer or octet slot is not a value to range-check but a float crossing
-    #    into an integer, which is the conversion rule's below (#549: `int32 x =
-    #    1.0 / 2.0` was range-checked and truncated in silence).
+    #    into an integer, which is the conversion rule's below (`int32 x =
+    #    1.0 / 2.0` must not be range-checked and truncated in silence).
     val = _fold_const(init)
     if isinstance(val, float) and dprim.kind in ("signed_int", "unsigned_int", "binary"):
         val = None
@@ -6242,7 +7635,7 @@ def _check_numeric_coercion(
             lo, hi = _int_type_range(dprim)
             if lo is not None and (val < lo or val > hi):
                 # An octet's own sentence for its own range — `binary b =
-                # 0x1FF` is "fits no octet", not the generic E1027. (2026-09-08)
+                # 0x1FF` is "fits no octet", not the generic E1027.
                 ces._ces.report_fatal(
                     2147,
                     file_of(init) or source_file or "",
@@ -6288,12 +7681,11 @@ def _check_numeric_coercion(
         return
 
     # 2) Non-constant value — DEFAULT-DENY, the same predicate the assignment arm
-    #    uses (Brian, 2026-08-23: "let and assign should follow the same rules").
+    #    uses ("let and assign should follow the same rules").
     #
-    #    It used to bail here on any source outside the widening lattice — "not a
-    #    (resolved) widenable numeric value — not our concern" — which is how a
-    #    declaration passed silently on nine of the twelve primitive kinds while
-    #    an assignment one line later reported them.
+    #    It does not bail on a source outside the widening lattice: that would let a
+    #    declaration pass silently on nine of the twelve primitive kinds while an
+    #    assignment one line later reported them.
     st = resolved_of(expr_types, init)
     from compiler.common.resolved_type import TypeKind
 
@@ -6316,23 +7708,20 @@ def _check_numeric_coercion(
         return
     if primitives.get(sname) is None:
         return  # type-param / class source — out of scope for V1
-    # RETIRED 2026-09-18 (Phase 8, Brian's char ruling B4) — a CHAR source into
-    # a CHAR slot used to return here and leave the crossing to the W10095
-    # WARNING, which exempted `char16 -> char32` outright. The ruling makes a
-    # cross-width char conversion the DOOR, not a warning: widening
-    # `char8 -> char16 -> char32` is `INTO`, narrowing is the fallible `AS`,
-    # and neither is ever implicit. `coercion_kind` already refused every
-    # char/char pair (`admission_kind` has no such edge), which is why the
-    # ASSIGNMENT arm has reported E10096 on all nine pairs all along while the
-    # declaration arm warned on some and said nothing at all on others. One
-    # code per rule: E10096 is it, and the W10095 fire sites go with this
-    # return (catalog entry retired below).
+    # RETIRED — a CHAR source into a CHAR slot no longer returns here and leaves
+    # the crossing to the W10095 WARNING, which exempted `char16 -> char32`
+    # outright. A cross-width char conversion is the DOOR, not a warning: widening
+    # `char8 -> char16 -> char32` is `INTO`, narrowing is the fallible `AS`, and
+    # neither is ever implicit. `coercion_kind` already refused every char/char
+    # pair (`admission_kind` has no such edge), so the ASSIGNMENT and declaration
+    # arms both report E10096 on all nine pairs. One code per rule: E10096 is it,
+    # and the W10095 fire sites go with this return (catalog entry retired below).
     # _sp = primitives.get(sname)
     # if dprim.kind == "char" and _sp is not None and _sp.kind == "char":
     #     return
-    # THE single rule (Phase 4d.1, `compiler/common/coercion.py`), shared with the
+    # THE single rule (`compiler/common/coercion.py`), shared with the
     # assignment/argument/return arm's `_conversion_is_implicit`: identity,
-    # widen, reinterpret, the §28.3 'prove safety' narrowing carve-out
+    # widen, reinterpret, the I.D.viii 'prove safety' narrowing carve-out
     # (same-width sign reinterpret, or mask/shift/modulo bounded to the
     # target width), and the octet-offset/literal-mask admissions all fold
     # into one `coercion_kind` call. DEFER_UPSTREAM is excluded on purpose:
@@ -6351,12 +7740,12 @@ def _check_numeric_coercion(
     # lattice types is E2007, as it has always been at a declaration. Anything the
     # OLD check would have waved through is reported as W10096 — the same warning,
     # ratchet and migration path the assignment arm uses. The two converge fully
-    # when W10096 is promoted (Phase 5).
+    # when W10096 is promoted.
     if sname in _NUM_WIDEN and dname in _NUM_WIDEN:
         # `at=init` — the INITIALIZER is what the remedy replaces
-        # (`int32 n = big AS int32`), exactly as the E10096 arm below does. This
-        # site reported at column 0 with no caret until 2026-08-24, which made a
-        # narrowing in a long declaration a hunt rather than a pointer.
+        # (`int32 n = big AS int32`), exactly as the E10096 arm below does. Without
+        # it the site would report at column 0 with no caret, making a narrowing in
+        # a long declaration a hunt rather than a pointer.
         ces._ces.report_fatal(
             2007,
             source_file or "",
@@ -6377,11 +7766,21 @@ def _check_numeric_coercion(
 
 
 def _check_int_literal_fits_int(init, dprim, source_file: str, line: int) -> None:
-    """The declaration fold arm's integer-range rule, for the ASSIGNMENT arm: an
-    integer literal (a leading minus honoured) outside an integer slot's range is
-    E1027 on the literal, and outside an octet's is E2147, the octet's own
-    sentence — the same two codes `_check_numeric_coercion` fires for a
-    declaration, so `x = <too big>` and `int64 x = <too big>` agree."""
+    """Does:    checks that an integer literal assigned into an integer or octet slot fits its
+             range: the declaration fold arm's integer-range rule, for the ASSIGNMENT arm.
+    When:    _check_assign_coercion, before the conversion question.
+    Expects: init: the right-hand side. dprim: the target's primitive entry, or None.
+             source_file: the file reported against. line: the statement's line, used
+             when the literal carries none.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, when dprim is None or
+             not a signed, unsigned or octet kind, when `init` is no integer literal (a
+             leading minus honoured), and when the value fits.
+    Errors:  E2147 (an octet's own sentence) or E1027, fatal, so the build fails, at the
+             literal: the same two codes `_check_numeric_coercion` fires for a
+             declaration, so `x = <too big>` and `int64 x = <too big>` agree.
+    """
     if not ces._ces or dprim is None or dprim.kind not in ("signed_int", "unsigned_int", "binary"):
         return
     value = _int_literal_value(init)
@@ -6400,9 +7799,18 @@ def _check_int_literal_fits_int(init, dprim, source_file: str, line: int) -> Non
 
 
 def _int_literal_lands_in_float(init, dprim) -> bool:
-    """An integer literal stored as a float lands on a finite value: float64's range,
-    or a float32 slot's under round-to-nearest (`_rounds_to_finite_float32`). True
-    for anything that is not an integer literal."""
+    """Does:    tests whether an integer literal stored as a float lands on a finite value.
+    When:    _check_int_literal_fits_float; diagnose_literal_fit, for a float declaration's
+             own initializer.
+    Expects: init: the expression. dprim: the slot's primitive entry.
+    Returns: True when `init` is not an integer literal, or when its magnitude is finite as
+             a float64 and, for a float32 slot, rounds to a finite float32
+             (`_rounds_to_finite_float32`). False when it overflows float64 or that
+             float32 rounding.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     value = _int_literal_value(init)
     if value is None:
         return True
@@ -6418,19 +7826,29 @@ def _int_literal_lands_in_float(init, dprim) -> bool:
 
 
 def _check_int_literal_fits_float(init, dprim, source_file: str, line: int) -> None:
-    """E1027 for an INTEGER literal whose destination stores it as a float: a
-    `float32`/`float64` slot, or a `number`/`complex` slot, where a literal too
-    large for any integer arm becomes a float64 (`literal_types._value_class_arm`
-    — `number` must take `18446744073709551616` exactly as it takes
-    `1.8446744073709552e19`). The one value that cannot land is one past the
-    type's finite range: it would be infinity, and NaN/Infinity are never
-    developer-assignable through a literal. Shared by the declaration and the
-    assignment arm so `number n = <big>` and `n = <big>` answer alike.
+    """Does:    checks that an INTEGER literal whose destination stores it as a float lands on
+             a finite value.
+    When:    _check_numeric_coercion and _check_assign_coercion, so `number n = <big>` and
+             `n = <big>` answer alike; diagnose_literal_fit, for a literal anywhere else.
+    Expects: init: the expression. dprim: the slot's primitive entry, or None.
+             source_file: the file reported against. line: used when the literal carries
+             no line.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, when dprim is None or
+             not a float, number or complex kind, and when the value lands
+             (`_int_literal_lands_in_float`; anything that is not an integer literal
+             lands).
+    Errors:  E1027, fatal, so the build fails, at the literal.
 
-    Until 2026-09-24 neither arm asked: the fold arm had no `number`/`complex`
-    branch and the assignment arm no range check at all, so `float64 x = <2^128>`
-    reached clang as an integer literal it could not represent, and `10^400`
-    was admitted in all three kinds."""
+    A `number`/`complex` slot stores a literal too large for any integer arm as a float64
+    (`literal_types._value_class_arm`: `number` must take `18446744073709551616` exactly
+    as it takes `1.8446744073709552e19`). The one value that cannot land is one past the
+    type's finite range: it would be infinity, and NaN/Infinity are never developer-
+    assignable through a literal. Both arms ask: otherwise `float64 x = <2^128>` would reach
+    clang as an integer literal it could not represent, and `10^400` would be admitted in
+    all three kinds.
+    """
     if not ces._ces or dprim is None or dprim.kind not in ("float", "number", "complex"):
         return
     if not _int_literal_lands_in_float(init, dprim):
@@ -6445,9 +7863,18 @@ def _check_int_literal_fits_float(init, dprim, source_file: str, line: int) -> N
 
 
 def _float_lands(fv: float, dprim, init) -> bool:
-    """A float value lands on a FINITE value of the float type `dprim`: not
-    infinite or NaN, inside float32's range when the slot is float32, and — for a
-    bare literal whose written mantissa is non-zero — not underflowed to zero."""
+    """Does:    tests whether a float value lands on a FINITE value of the float type `dprim`.
+    When:    _check_numeric_coercion, for a folded float constant; diagnose_literal_fit,
+             for a float literal.
+    Expects: fv: the value. dprim: a float primitive entry (float64's for a number or
+             complex slot). init: the expression the value came from.
+    Returns: False when `fv` is infinite or NaN, when the slot is float32 and `fv` does not
+             round to a finite float32, or when `fv` is zero but `init` is a bare literal
+             whose written mantissa is non-zero (an underflow); True otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return not (
         math.isinf(fv)
         or math.isnan(fv)
@@ -6457,9 +7884,19 @@ def _float_lands(fv: float, dprim, init) -> bool:
 
 
 def _rounds_to_finite_float32(fv: float) -> bool:
-    """`fv` rounds (to nearest) onto a finite float32. A value up to half an ULP above
-    float32's largest finite value rounds DOWN onto it: `3.4028235e38`, the shortest
-    spelling that round-trips FLT_MAX, is a float32 literal, not an overflow."""
+    """Does:    tests whether `fv` rounds (to nearest) onto a finite float32.
+    When:    _int_literal_lands_in_float and _float_lands, for a float32 slot.
+    Expects: fv: a float.
+    Returns: False when packing it as a float32 overflows; True otherwise, including for
+             infinity and NaN, which pack as themselves (the callers test those first).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A value up to half an ULP above float32's largest finite value rounds DOWN onto it:
+    `3.4028235e38`, the shortest spelling that round-trips FLT_MAX, is a float32 literal,
+    not an overflow.
+    """
     import struct
 
     try:
@@ -6470,13 +7907,32 @@ def _rounds_to_finite_float32(fv: float) -> bool:
 
 
 def diagnose_literal_fit(program, index) -> None:
-    """E1027 on a float literal wherever it sits, and an integer literal a float
-    slot stores (Phase 9 of 11, step 4). A declaration judged its own initializer
-    and nothing else, so `half(1e400)` and `c = 1e400` reached clang as `inf.0`,
-    `RETURN (1e50)` from a float32 method became infinity, and `x > 1e-400`
-    compared against an underflowed zero. The type a literal adopts is its slot's;
-    a decimal128 literal is judged exactly, from its lexeme. Each literal that
-    lands vouches LITERAL_FITS_SLOT."""
+    """Does:    checks every float literal, and every integer literal a float slot stores,
+             against the type it adopts: it must land on a finite value (I.C literal-fit).
+    When:    the analyze pipeline's `literal_fit` pass (pipeline_definition), after
+             expression typing and the verdict ledger.
+    Expects: program: the program under check. index: the node index (`nodes_of_kind`
+             over FloatLit and IntLit, each entry with its node, parent, field name and
+             source file).
+    Returns: nothing.
+    Mutates: vouches LITERAL_FITS_SLOT on each literal that lands, where the ledger owes
+             it.
+    Fails:   does nothing when no diagnostic engine is installed; skips a literal whose
+             adopted type is no primitive (a REFERENCE slot is read as its referent), a
+             float literal in a slot that is not float, number, complex or decimal, and an
+             integer literal in any other non-float slot (primitive_proofs judges an
+             integer slot's range). A declaration's own float literal initializer, or own
+             integer literal initializer in a float slot, that does not land is skipped
+             unvouched: the declaration refuses it (`_check_numeric_coercion`), so it
+             reaches the build once.
+    Errors:  E1027, fatal, so the build fails, at a float literal that does not land, at
+             an integer literal no float can store, and at a decimal128 literal out of
+             range (judged exactly, from its lexeme).
+
+    Every position is judged, not only a declaration's own initializer: otherwise
+    `half(1e400)` and `c = 1e400` reach clang as `inf.0`, `RETURN (1e50)` from a float32
+    method becomes infinity, and `x > 1e-400` compares against an underflowed zero.
+    """
     if not ces._ces:
         return
     from compiler.analyze.acceptance import obligations as owed
@@ -6530,11 +7986,24 @@ def diagnose_literal_fit(program, index) -> None:
 
 
 def _check_int_literal_range(stmt: VarDecl, source_file: str) -> None:
-    """E1027 (Bug #131): an integer literal assigned to an integer-typed local
-    must fit that type's range. The literal value is statically known and the
-    declared width is at the decl site, so an out-of-range literal is decidable
-    here — without this it flows verbatim into the emitted C++ and only clang
-    rejects it (opaque 'integer literal is too large')."""
+    """Does:    checks that an integer literal declared into an integer or octet local fits
+             that type's range.
+    When:    no caller in the compiler or tests: `_check_numeric_coercion` subsumed this
+             bare-literal check (the _walk_stmt comment says so).
+    Expects: stmt: the VarDecl. source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, for an array or a
+             declaration without type or initializer, for a type that is not a signed,
+             unsigned or octet primitive, for an initializer that is no integer literal (a
+             leading minus honoured), and when the value fits.
+    Errors:  E2147 at the literal for an octet (the octet's own sentence), else
+             E1027 at the statement's line; fatal, so the build fails.
+
+    The literal value is statically known and the declared width is at the declaration,
+    so an out-of-range literal is decidable here; without the check it flows verbatim into
+    the emitted C++ and only clang rejects it (opaque 'integer literal is too large').
+    """
     if not ces._ces:
         return
     declared = stmt.type
@@ -6560,7 +8029,7 @@ def _check_int_literal_range(stmt: VarDecl, source_file: str) -> None:
         return
     if value < lo or value > hi:
         if prim.kind == "binary":
-            # the octet's own sentence for its own range (2026-09-08)
+            # the octet's own sentence for its own range
             ces._ces.report_fatal(
                 2147,
                 source_file or "",
@@ -6575,10 +8044,20 @@ def _check_int_literal_range(stmt: VarDecl, source_file: str) -> None:
 def _check_operator_validity(
     e: BinaryExpr, expr_types: dict, op: str, source_file: str = ""
 ) -> None:
-    """E2019: arithmetic operator (-, *, /, %) is not valid for the
-    operand type. Narrow scope — fires when either operand is `String`.
-    `+` on String is concatenation (legal). Class-typed operands route
-    through Bug #57's E2060 (emitter)."""
+    """Does:    refuses an arithmetic operator other than `+` on a `String` operand.
+    When:    _check_binary, for `-`, `*`, `/`, `~/` and `%`.
+    Expects: e: the BinaryExpr. expr_types: the resolved expression-type table. op: its
+             operator, named in the message. source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when neither operand type is known, when neither is `String`,
+             or when either reads `?`.
+    Errors:  E2019, fatal, so the build fails; without a diagnostic engine, ValueError
+             carrying the E2019 message.
+
+    Narrow scope: only a `String` operand fires. `+` on String is concatenation (legal);
+    class-typed operands route through E2060.
+    """
     lt = resolved_of(expr_types, e.left)
     rt = resolved_of(expr_types, e.right)
     if lt is None and rt is None:
@@ -6599,17 +8078,33 @@ def _check_operator_validity(
 
 
 def _check_array_lit_uniformity(expr: ArrayLit, expr_types: dict, source_file: str = "") -> None:
-    """E2022: all elements of an array literal must share the same
-    type *kind*. Mixed-kind literals (`{1, "two", 3}`) fire. Skip
-    when fewer than two elements have known types, when all known
-    types are the same name, or when the mix is purely primitive
-    (Part F widening will normalize). Class element kinds with
-    different class names fire — `{a, b}` where `a` is `Foo` and
-    `b` is `Bar` is a clear mistake."""
+    """Does:    checks that the elements of an array literal share one type KIND.
+    When:    _walk_expr, at every ArrayLit.
+    Expects: expr: the ArrayLit. expr_types: the resolved expression-type table.
+             source_file: the file reported against when the literal carries none.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for fewer than two elements; skips elements whose type is
+             unknown or `?`; passes an all-primitive mix (widening normalizes it)
+             and elements that are all one name.
+    Errors:  E2022, fatal, so the build fails, at the literal: when elements name more than
+             one class (`{a, b}` with `a` a `Foo` and `b` a `Bar`, a clear mistake), or mix
+             kinds (primitive, String, class; `{1, "two", 3}`). Without a diagnostic
+             engine, ValueError carrying the E2022 message.
+    """
     if not expr.elements or len(expr.elements) < 2:
         return
 
     def _kind(name: "str | None") -> str:
+        """Does:    classifies a type name as `string`, `primitive` or `class`.
+        When:    _check_array_lit_uniformity, for each element with a known type.
+        Expects: name: a type name, or None.
+        Returns: "string" for `String`; "primitive" for an active primitive; "class" for
+                 anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if name == "String":
             return "string"
         if primitives.is_active(name):
@@ -6637,7 +8132,7 @@ def _check_array_lit_uniformity(expr: ArrayLit, expr_types: dict, source_file: s
         seen_kinds.add(k)
         if k == "class":
             seen_class_names.add(name)
-    # Pure primitive cohort: defer to Part F widening.
+    # Pure primitive cohort: defer to widening.
     if seen_kinds <= {"primitive"}:
         return
     # Multiple class element types: clear mistake.
@@ -6675,24 +8170,37 @@ def _check_array_lit_uniformity(expr: ArrayLit, expr_types: dict, source_file: s
 def _check_array_lit_elements(
     expr: ArrayLit, expr_types: dict, source_file: str = "", declaring_target: "str | None" = None
 ) -> None:
-    """Each ELEMENT of an array literal crosses into the slot's ELEMENT type,
-    and takes the SAME admission a scalar `P x = m` takes.
+    """Does:    checks each ELEMENT of an array literal against the slot's ELEMENT type, with
+             the SAME admission a scalar `P x = m` takes.
+    When:    _walk_expr, at every ArrayLit.
+    Expects: expr: the ArrayLit. expr_types: the resolved expression-type table.
+             source_file: the file reported against when an element carries none.
+             declaring_target: inside a conversion operator, the type it declares it
+             RETURNS; else None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed or the literal's slot is
+             not a resolved dynamic array; skips a literal element (it adopts the slot,
+             and the by-value fit rules E1027/E2147/E2022 own it), a folded constant, an
+             element of unknown type, an array-shaped element, an element of the slot's
+             own type, an element when both sides are non-primitives, and every element
+             inside a conversion operator declared to RETURN the element type.
+    Errors:  E2002 (reported, then the walk goes on) when exactly one side is a
+             primitive (a String or class element in a primitive slot, or the reverse).
+             Through report_refused_conversion, fatal, so the build fails: E10096 for a
+             refused numeric crossing, E2139 / E2145 / E2147 / E2149 at the octet
+             boundary.
 
-    Phase 8, the char matrix's largest BROKEN class (78 of 133 cases). The
-    analyzer types the elements against the slot's element type
-    (`expr_typing._type_array_lit`'s `element_ctx`), but neither the
-    declaration nor the assignment arm ever ran the conversion check PER
-    ELEMENT — so `char16[] xs = [c32]` and `number[] ns = [c]` reached clang,
-    which refused them (`-Wc++11-narrowing`, "no matching constructor").
-    4c closed the one octet shape (`binary[] bs = [n]`, E2145) in
-    `octet_diagnostics`' own `ArrayLit` arm; this is the same door for every
-    other element kind, so the element position reports exactly what the
-    scalar position reports: E10096 for a numeric narrowing, E2139/E2145 at
-    the octet boundary, E2150-adjacent refusals already handled upstream,
-    E2002 where the element is not a primitive at all.
-
-    A LITERAL element is skipped: it adopts the slot as every literal does,
-    and the by-value fit rules (E1027/E2147/E2022) own it."""
+    The analyzer types the elements against the slot's element type
+    (`expr_typing._type_array_lit`'s `element_ctx`), but neither the declaration nor the
+    assignment arm runs the conversion check PER ELEMENT, so without this `char16[] xs =
+    [c32]` and `number[] ns = [c]` reach clang, which refuses them (`-Wc++11-narrowing`, "no
+    matching constructor"). `octet_diagnostics`' own `ArrayLit` arm covers the octet shape
+    (`binary[] bs = [n]`, E2145); this is the same door for every other element kind. An
+    element name is kept as written when `primitives.canonical` has no answer, since
+    canonicalising first would silently skip the primitive-vs-String half that clang then
+    refuses (`char8[] xs = [p]`, `String[] xs = [m]`).
+    """
     if not ces._ces:
         return
     slot = resolved_of(expr_types, expr)
@@ -6763,11 +8271,21 @@ def _check_array_lit_elements(
 
 
 def _check_comparison_operands(e: BinaryExpr, expr_types: dict, source_file: str = "") -> None:
-    """E2025: comparison `==` / `!=` / `<` / `<=` / `>` / `>=` operands
-    must be type-compatible. Narrow scope — same as E2017: fires only
-    on obvious-mismatch tiers (primitive↔String, primitive↔class,
-    String↔class). Skip primitive↔primitive (Part F widening) and
-    class↔class (C2 inheritance). Unknown operand types pass through."""
+    """Does:    checks that the two operands of a comparison are of compatible type kinds.
+    When:    _check_binary, for `==`, `!=`, `<`, `<=`, `>` and `>=`, after the decimal-clean
+             check.
+    Expects: e: the BinaryExpr. expr_types: the resolved expression-type table.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when either operand's type is unknown or `?`, when both name the
+             same type, or when both are the same kind (primitive with primitive is Part
+             F's widening; class with class is C2's inheritance question).
+    Errors:  E2025, fatal, so the build fails, for a primitive / String / class mix;
+             without a diagnostic engine, ValueError carrying the E2025 message.
+
+    Narrow scope, as E2017: only the obvious-mismatch tiers fire.
+    """
     lt = resolved_of(expr_types, e.left)
     rt = resolved_of(expr_types, e.right)
     if lt is None or rt is None:
@@ -6780,6 +8298,15 @@ def _check_comparison_operands(e: BinaryExpr, expr_types: dict, source_file: str
         return
 
     def _kind(name: "str | None") -> str:
+        """Does:    classifies a type name as `string`, `primitive` or `class`.
+        When:    _check_comparison_operands, for each operand.
+        Expects: name: a type name, or None.
+        Returns: "string" for `String`; "primitive" for an active primitive; "class" for
+                 anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if name == "String":
             return "string"
         if primitives.is_active(name):
@@ -6789,7 +8316,7 @@ def _check_comparison_operands(e: BinaryExpr, expr_types: dict, source_file: str
     lk = _kind(lname)
     rk = _kind(rname)
     if lk == rk:
-        # primitive↔primitive deferred to Part F; class↔class to C2.
+        # primitive↔primitive deferred to widening; class↔class to inheritance.
         return
     if ces._ces:
         ces._ces.report_fatal(2025, source_file, getattr(e, "line", 0) or 0, 0)
@@ -6815,11 +8342,25 @@ _PRINT_BUILTIN_ARITY = {
 def _check_print_builtin_arity(
     expr: MethodCallExpr, expr_types: dict, source_file: str = ""
 ) -> None:
-    """E2062 (Bug #132): a Stdio print builtin called with the wrong number of
-    arguments — e.g. `printline("hello", 5)` (printline takes one String). Gated
-    on the receiver resolving to the `Stdio` singleton (the bare-call auto-route
-    `printline(...)` → `MethodCallExpr(VarRef("Stdio"), …)`, or explicit
-    `Stdio->printline(…)`) so a user class with its own print method is unaffected."""
+    """Does:    checks the argument count of a Stdio print builtin (`print`, `printline`,
+             `printErr`, `printlineErr`, `printBytes`, `printBytesErr`: one each).
+    When:    _walk_expr, at every MethodCallExpr.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: vouches PRINT_ARITY on `expr` when the method is no print builtin, when the
+             receiver is a proven type other than Stdio, and when the count is right.
+    Fails:   does nothing when no diagnostic engine is installed; a non-Stdio receiver
+             whose type is not proven is left unvouched.
+    Errors:  E2062, fatal, so the build fails, for the wrong count, e.g.
+             `printline("hello", 5)`.
+
+    Gated on the receiver being the `Stdio` singleton (the bare-call auto-route
+    `printline(...)` -> `MethodCallExpr(VarRef("Stdio"), ...)`, or explicit
+    `Stdio->printline(...)`), so a user class with its own print method is unaffected.
+    The variadic `formatPrint*` are excluded: their placeholder/argument agreement is the
+    format linter's job (E8005/E8011/E8017).
+    """
     if not ces._ces:
         return
     from compiler.analyze.acceptance.proof import is_proven
@@ -6848,12 +8389,24 @@ def _check_print_builtin_arity(
 def _check_string_method_on_non_string(
     expr: MethodCallExpr, expr_types: dict, source_file: str = ""
 ) -> None:
-    """E8008: a String-specific method (substring, toUpper, toLower,
-    trim, split, ...) called on a non-String primitive receiver. The
-    detector's method list is curated — only methods that are uniquely
-    String's surface (not shared with Array / Dictionary / kernel
-    classes) trip the check. Receivers whose type is a class are
-    skipped here and flow to C4 (E7019 method-not-found)."""
+    """Does:    refuses a String-specific method (substring, toUpper, toLower, trim, split,
+             ...) called on a non-String primitive receiver.
+    When:    _walk_expr, at every MethodCallExpr, first, so this case gets its more
+             specific message before the method-on-primitive check.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a method outside the curated `_STRING_SPECIFIC_METHODS`, a
+             SELF receiver, an unknown, `?` or `String` receiver type, a receiver that is
+             no active primitive (a class flows to C4's E7019), and an array-shaped or
+             storage-form receiver.
+    Errors:  E8008, fatal, so the build fails; without a diagnostic engine, ValueError
+             carrying the E8008 message.
+
+    The method list holds only methods that are uniquely String's surface, not shared with
+    Array, Dictionary or kernel classes.
+    """
     if expr.method not in _STRING_SPECIFIC_METHODS:
         return
     obj = expr.obj
@@ -6873,8 +8426,6 @@ def _check_string_method_on_non_string(
         or is_sso_array(t)
         or _written_is_storage(obj)
     ):
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        #   or getattr(t, "is_brace", False)):
         return
     if ces._ces:
         ces._ces.report_fatal(8008, source_file, getattr(expr, "line", 0) or 0, 0)
@@ -6884,12 +8435,21 @@ def _check_string_method_on_non_string(
 
 
 def _check_non_object_field(expr: FieldAccess, expr_types: dict, source_file: str = "") -> None:
-    """E2024: field access (`obj.field`) on a primitive *scalar* type.
-    Numbers, booleans, and chars carry no fields. Array-like shapes
-    (open `T[]`, fixed `T[N]`, SSO `T[N+]`, set-storage `{T}`,
-    dict-storage `{K: V}`) expose `.length` / `.iterator` / etc. and
-    are skipped. SelfRef receivers and enum-case access patterns
-    pass through naturally."""
+    """Does:    refuses a field access (`obj.field`) on a primitive SCALAR value: numbers,
+             booleans and chars carry no fields.
+    When:    _walk_expr, at every FieldAccess.
+    Expects: expr: the FieldAccess. expr_types: the resolved expression-type table.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a SELF receiver, an unknown or `?` type, a value-class-backed
+             primitive (`number`/`complex`, whose backing class carries the kernel's
+             fields), an array-like shape (open `T[]`, fixed `T[N]`, SSO `T[N+]`, storage
+             form, N-D) and a receiver that is no active primitive (an enum case
+             passes here).
+    Errors:  E2024, fatal, so the build fails; without a diagnostic engine, ValueError
+             carrying the E2024 message.
+    """
     obj = expr.obj
     if isinstance(obj, SelfRef):
         return
@@ -6910,10 +8470,8 @@ def _check_non_object_field(expr: FieldAccess, expr_types: dict, source_file: st
         or (array_dims(t) if is_fixed_array(t) else None)
         or is_sso_array(t)
         or _written_is_storage(obj)
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        #   or getattr(t, "is_brace", False)
         or is_ndarray(t)
-    ):  # #31 ND arrays carry .rank/.count
+    ):  # ND arrays carry .rank/.count
         return
     if not primitives.is_active(name):
         return
@@ -6927,16 +8485,29 @@ def _check_non_object_field(expr: FieldAccess, expr_types: dict, source_file: st
 def _check_method_on_primitive(
     expr: MethodCallExpr, expr_types: dict, source_file: str = ""
 ) -> None:
-    """E2023 (Bug #134 callPrimitive): a method call on a primitive receiver.
-    Per §4 the primitives carry no methods — number/width/text conversions go
-    through the `Convert` singleton, arithmetic/comparison through operators —
-    so `a->foo()` where `a` is `int32` is always invalid. The sibling of the
-    E2024 field-on-primitive guard, with two extra carve-outs the field check
-    doesn't need:
-      - `String` — a value type with a real method surface (substring, etc.).
-      - `opaque` — the Part-G primitive that DOES expose instance methods
-        (`loaded`/`clone`, plus the `wrap`/`unwrap` static-style dispatch).
-    Array-like shapes carry `.iterator()`/etc. and are skipped."""
+    """Does:    refuses a method call on a primitive receiver.
+    When:    _walk_expr, at every MethodCallExpr, after the String-method and print-arity
+             checks.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             source_file: the file reported against when the call carries none.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a SELF receiver, an unknown or `?` type, `String` (a value
+             type with a real method surface), `opaque` (the Part-G primitive that DOES
+             expose `loaded`/`clone` and the `wrap`/`unwrap` dispatch), a value-class-backed
+             primitive (`number`/`complex` carry kind(), equals(), arithmetic, isClose),
+             an array-like shape, and a receiver that is neither an active primitive nor
+             an UNSAFE handle.
+    Errors:  E2023, fatal, so the build fails, at the call.
+
+    Per I.D.i.a the primitives carry no methods: number, width and text conversions go through
+    the `Convert` singleton, arithmetic and comparison through operators. The UNSAFE
+    handle primitives (HANDLE / MUTEX / CONDVAR) are not in the primitive table but carry
+    no methods either: a handle is stored, tested, cleared and handed to C, never
+    dereferenced from Envzn (I.D). Before that arm the call reached emit as
+    `native.length()`, which clang rejects. The sibling of the E2024 field-on-primitive
+    guard.
+    """
     obj = getattr(expr, "obj", None)
     if isinstance(obj, SelfRef):
         return
@@ -6956,15 +8527,13 @@ def _check_method_on_primitive(
         or (array_dims(t) if is_fixed_array(t) else None)
         or is_sso_array(t)
         or _written_is_storage(obj)
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        #   or getattr(t, "is_brace", False)
         or is_ndarray(t)
-    ):  # #31 ND arrays carry container methods
+    ):  # ND arrays carry container methods
         return
     # The UNSAFE handle primitives (HANDLE / MUTEX / CONDVAR) are not in the
     # primitive table, so `is_active` misses them, and they carry no methods
     # either: a handle is stored, tested, cleared and handed to C, never
-    # dereferenced from Envzn (I.D, 2026-11-02). Before this the call reached
+    # dereferenced from Envzn (I.D). Before this the call reached
     # emit as `native.length()`, which clang rejects.
     if not (primitives.is_active(name) or name in primitives.UNSAFE_PRIMITIVE_TYPES):
         return
@@ -6980,11 +8549,17 @@ def _check_method_on_primitive(
 
 
 def _check_index_receiver(expr: IndexExpr, expr_types: dict, source_file: str = "") -> None:
-    """E2056 (Bug #134): subscript `obj[i]` on a scalar primitive. Mirrors the
-    E2024 field-on-primitive guard: array-like shapes (open / fixed / SSO /
-    storage / brace) and non-primitives (String, Dictionary, classes) carry
-    structured indexing and are skipped; only a bare scalar primitive
-    (int / float / char / byte / boolean) fires."""
+    """Does:    refuses a subscript `obj[i]` on a scalar primitive.
+    When:    _walk_expr, at every IndexExpr.
+    Expects: expr: the IndexExpr. expr_types: the resolved expression-type table.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an unknown or `?` receiver type, an array-like shape (open,
+             fixed, SSO, storage form), and a receiver that is no active primitive
+             (String, Dictionary and classes carry structured indexing).
+    Errors:  E2056, fatal, so the build fails.
+    """
     t = resolved_of(expr_types, expr.obj)
     if t is None:
         return
@@ -6997,8 +8572,6 @@ def _check_index_receiver(expr: IndexExpr, expr_types: dict, source_file: str = 
         or is_sso_array(t)
         or _written_is_storage(expr.obj)
     ):
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        #   or getattr(t, "is_brace", False)):
         return
     if not primitives.is_active(name):
         return
@@ -7023,12 +8596,24 @@ _NEG_INDEX_SEQUENCE_NAMES = frozenset(
 
 
 def _check_negative_index(expr: IndexExpr, expr_types: dict, source_file: str = "") -> None:
-    """E5018 (Bug #285): a statically-negative literal subscript (`arr[-1]`) on a
-    GENUINE indexed sequence — a raw/fixed/SSO/storage value-array, the `Array`
-    wrapper, or String/ByteBuffer (+ dynamic/view forms). NOT fired on a class's
-    user `operator[]`, whose parameter is a KEY (a signed-int dict key of -1 is
-    valid). Moved here from the parser, which had no receiver type and so
-    false-positived on dict subscripts."""
+    """Does:    refuses a statically negative literal subscript (`arr[-1]`) on a GENUINE
+             indexed sequence.
+    When:    _walk_expr, at every IndexExpr; tests/test_templates_m2_sites.py.
+    Expects: expr: the IndexExpr. expr_types: the resolved expression-type table.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, when the index is not a
+             unary minus on an integer literal, when the receiver type is unknown, and
+             for any receiver that is not a sequence: a class's user `operator[]` takes a
+             KEY, and a signed dict key of -1 is valid.
+    Errors:  E5018, fatal, so the build fails, on a raw, fixed, SSO or storage-form array
+             or on `Array`, `String`, `StringView`, `ByteBuffer`, `ByteBufferView`,
+             `DynamicString` or `DynamicByteBuffer` (an instance by its template, M2).
+
+    Moved here from the parser, which had no receiver type and so false-positived on dict
+    subscripts.
+    """
     if not ces._ces:
         return
     idx = getattr(expr, "index", None)
@@ -7046,8 +8631,6 @@ def _check_negative_index(expr: IndexExpr, expr_types: dict, source_file: str = 
         or (array_dims(t) if is_fixed_array(t) else None)
         or is_sso_array(t)
         or _written_is_storage(expr.obj)
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        #   or getattr(t, "is_brace", False)
         or template_uses.head(t) in _NEG_INDEX_SEQUENCE_NAMES
     )  # M2
     if is_sequence:
@@ -7059,16 +8642,37 @@ def _check_negative_index(expr: IndexExpr, expr_types: dict, source_file: str = 
 def _resolve_super_init(
     stmt: SuperInitStmt, cls, expr_types, classes_by_name, src: str = "", hier=None
 ) -> None:
-    """Record the parent INIT that `SUPER(args)` resolves to, as
-    `resolved_init_params`: the same overload decision a CREATE records.
+    """Does:    records the parent INIT that `SUPER(args)` resolves to, as
+             `resolved_init_params`: the same overload decision a CREATE records.
+    When:    _walk_stmt, at every SuperInitStmt, so build_ir stamps `IrSuperInit.target`.
+    Expects: stmt: the SuperInitStmt. cls: the enclosing class, or None. expr_types: the
+             resolved expression-type table. classes_by_name: the class table (all
+             classes, dependencies included). src: the file reported against. hier: the
+             type hierarchy, or None.
+    Returns: nothing.
+    Mutates: stmt.resolved_init_params: the chosen INIT's parameter types, or () for a
+             parent without INIT reached by `SUPER()`; vouches SUPER_INIT_RESOLVED in
+             those two cases, where owed.
+    Fails:   records nothing when cls is None, the class has no parent, the parent's
+             declaration is not found, or the resolver reports an outcome it cannot
+             decide; the target then stays unstated and no reader may guess it.
+    Errors:  E6098, through _report_super_mismatch (an error, so the build fails; the walk
+             goes on): a parent without INIT given arguments, a lone INIT whose argument
+             does not fit (at that argument), no INIT that takes the arguments, or more
+             than one.
 
-    The candidates are the IMMEDIATE parent's OWN INITs and nothing above it:
-    `SUPER` names the parent, never a grandparent (Brian, 2026-10-19). The callee
-    index deliberately merges the EXTENDS chain into each class's INIT bucket, so
-    asking it here made a correct `SUPER(message)` AMBIGUOUS wherever parent and
-    grandparent both take a String (OutOfMemoryError -> ResourceExhaustedError
-    -> Error). Nothing is recorded when the resolver cannot decide; the target
-    then stays unstated and no reader may guess it."""
+    The candidates are the IMMEDIATE parent's OWN INITs and nothing above it: `SUPER`
+    names the parent, never a grandparent. The callee index merges the
+    EXTENDS chain into each class's INIT bucket, so asking it here made a correct
+    `SUPER(message)` AMBIGUOUS wherever parent and grandparent both take a String
+    (OutOfMemoryError -> ResourceExhaustedError -> Error). The parent is looked up as
+    written first (a template instance's own name, whose INITs are substituted), a
+    qualified parent in its own module, then by its bare name. A
+    lone INIT resolves on arity alone, so its arguments are checked separately (check (c):
+    SUPER lowers to a call of the parent's INIT helper, where `SUPER(TRUE)` against
+    INIT(int64) would widen silently). Without E6098, C++ would choose the base constructor
+    in the initializer list, so that call would build and the bool would widen.
+    """
     if cls is None:
         return
     parent = class_parent_ref(cls)
@@ -7083,7 +8687,7 @@ def _resolve_super_init(
     written = render_edge(parent)
     bare = parent.name
     table = classes_by_name or {}
-    # A qualified parent is its module's class (Phase 8 of 11, step 6b); the joined
+    # A qualified parent is its module's class; the joined
     # spelling is no table key. An unqualified one tries its written form first —
     # an instance's whole name — then its bare name.
     if getattr(parent, "namespace", None) and hasattr(table, "declared_by"):
@@ -7117,9 +8721,9 @@ def _resolve_super_init(
     )
     if why is Resolution.RESOLVED and decl is not None:
         # A lone INIT resolves on arity alone; whether the arguments FIT it is
-        # check (c), as for a CREATE (lens lowering Phase 3, step 2, F9: Phase 3
-        # lowers SUPER to a call of the parent's INIT helper, where `SUPER(TRUE)`
-        # against INIT(int64) would widen silently).
+        # check (c), as for a CREATE (SUPER lowers to a call of the parent's
+        # INIT helper, where `SUPER(TRUE)` against INIT(int64) would widen
+        # silently).
         unfit = _first_unfit_argument(
             args,
             list(getattr(decl, "params", None) or ()),
@@ -7158,13 +8762,33 @@ def _resolve_super_init(
 
 
 def _report_super_mismatch(stmt, cls, pdecl, cands, why_text: str, src: str, at=None) -> None:
-    """E6098 at the SUPER statement (spans protocol), naming the parent's own
-    INITs so the developer sees what SUPER can reach."""
+    """Does:    reports a SUPER call no parent INIT takes, naming the parent's own INITs so the
+             developer sees what SUPER can reach.
+    When:    _resolve_super_init, on each refusal.
+    Expects: stmt: the SuperInitStmt. cls: the enclosing class. pdecl: the parent class
+             declaration. cands: the parent's INITs. why_text: the clause completing
+             "which ...". src: the file reported against when no node carries one. at:
+             the node to point at (an argument), or None for the statement.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed.
+    Errors:  E6098, an error, so the build fails, with the INIT list as its detail (spans
+             protocol); the RecoverableError it raises below the cap is caught here, so the
+             walk goes on.
+    """
     if not ces._ces:
         return
     from compiler.common.ces import RecoverableError
 
     def _sig(ii):
+        """Does:    renders one INIT's signature for the E6098 detail, `INIT(type name, ...)`.
+        When:    _report_super_mismatch, for each candidate.
+        Expects: ii: an INIT declaration.
+        Returns: the text; `?` for a parameter whose type has no name.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (
             "INIT("
             + ", ".join(
@@ -7195,18 +8819,29 @@ def _report_super_mismatch(stmt, cls, pdecl, cands, why_text: str, src: str, at=
 
 
 def _first_unfit_argument(args, params, expr_types, hier, type_params):
-    """(index, argument, its type, the parameter's type) for the first argument
-    that may not land in its parameter of a RESOLVED signature, else None. The
-    argument-fit half of a call (check (c)), shared by CREATE and SUPER: a lone
-    candidate resolves on arity alone, so whether its arguments fit is asked here.
+    """Does:    finds the first argument that may not land in its parameter of a RESOLVED
+             signature: the argument-fit half of a call (check (c)), shared by CREATE and
+             SUPER.
+    When:    _resolve_super_init and _check_create_args, once a signature is chosen: a lone
+             candidate resolves on arity alone, so whether its arguments fit is asked here.
+    Expects: args: the argument expressions. params: the signature's parameters.
+             expr_types: the resolved expression-type table, or None. hier: the type
+             hierarchy, or None. type_params: the type-parameter names bound by the
+             callee's class.
+    Returns: (index, argument, its type, the parameter's type) for the first argument
+             that fails, else None.
+    Mutates: nothing.
+    Fails:   stops at the first variadic parameter and at arguments past the parameter
+             list; skips an argument whose type or parameter type is unresolved (an
+             unbound type parameter is not a type).
+    Errors:  never.
 
-    `expr=a` carries the literal carve-out: a literal has no inherent width and
-    adopts the slot it lands in, so `CREATE Widget(7)` stays legal against an
-    int32 parameter. BOTH questions, as at the FFI boundary: `_conversion_is_
-    implicit` owns width (and the literal / provably-safe carve-outs the language
-    already grants), `slot_fits` owns whether the value may land in that slot at
-    all — the second is what sees `String -> int32`, which is no narrowing and so
-    invisible to the first. An unbound type parameter is not a type and is skipped."""
+    BOTH questions are asked, as at the FFI boundary: `_conversion_is_implicit` owns width
+    (and the literal and provably-safe carve-outs the language already grants, so `CREATE
+    Widget(7)` stays legal against an int32 parameter), and `slot_kind_fits` owns whether
+    the value may land in that slot at all; the second is what sees `String -> int32`,
+    which is no narrowing and so invisible to the first.
+    """
     from compiler.analyze.support import slot_kind_fits
 
     for i, a in enumerate(args):
@@ -7228,11 +8863,28 @@ def _first_unfit_argument(args, params, expr_types, hier, type_params):
 
 
 def _first_refused_argument(args, params, expr_types, hier, type_params):
-    """(index, argument) for the first argument the admission rule definitely
-    REFUSES in its parameter, else None. Stricter than `_first_unfit_argument`,
-    whose width question lets a literal adopt an array parameter's ELEMENT type
-    (`5` into `REFERENCE char32[]`): only proven types and a REFUSED verdict count,
-    so an argument the rule declines to judge never blames a candidate."""
+    """Does:    finds the first argument the admission rule definitely REFUSES in its
+             parameter.
+    When:    _check_create_args, when several same-arity INITs exist and none matched,
+             asking each candidate whether it refuses an argument.
+    Expects: args: the argument expressions. params: one candidate's parameters.
+             expr_types: the resolved expression-type table, or None. hier: the type
+             hierarchy, or None. type_params: the type-parameter names bound by the
+             callee's class.
+    Returns: (index, argument) for the first refused argument, else None. A scalar into
+             an array-like parameter is refused.
+    Mutates: nothing.
+    Fails:   None at the first variadic parameter; an argument whose type or parameter
+             type is not proven is skipped, so an argument the rule declines to judge
+             never blames a candidate.
+    Errors:  never.
+
+    Stricter than `_first_unfit_argument`, whose width question lets a literal adopt an
+    array parameter's ELEMENT type (`5` into `REFERENCE char32[]`): only proven types and
+    a REFUSED verdict count. The admission rule reads an array by its element's name, so a
+    literal was admitted into `REFERENCE char32[]` as though it were a `char32`:
+    `CREATE String(5)` fitted no INIT and reached clang.
+    """
     from compiler.analyze.acceptance.proof import is_proven
     from compiler.analyze.support import SlotVerdict, slot_verdict
 
@@ -7255,11 +8907,22 @@ def _first_refused_argument(args, params, expr_types, hier, type_params):
 
 
 def _all_arguments_admitted(args, params, expr_types, hier, type_params) -> bool:
-    """`_first_unfit_argument`'s positive branch, strictly (Phase 9 of 11, step 4):
-    every argument has its own parameter, both types are proven, the width question
-    allows it and the admission rule ADMITS it. What that check skips — an untyped
-    argument, a parameter typed by an unbound type parameter, a variadic tail — is
-    not judged, so it proves nothing."""
+    """Does:    tests whether every argument is proven to land in its parameter:
+             `_first_unfit_argument`'s positive branch, strictly.
+    When:    _check_create_args, deciding whether to vouch CREATE_ARGS_CONVERT.
+    Expects: args: the argument expressions. params: the chosen signature's parameters.
+             expr_types: the resolved expression-type table, or None. hier: the type
+             hierarchy, or None. type_params: the type-parameter names bound by the
+             callee's class.
+    Returns: True when the counts match, no parameter is variadic, every argument and
+             parameter type is proven, and each argument passes the width question
+             (`_conversion_is_implicit`) and is ADMITTED by `slot_verdict`; else False.
+    Mutates: nothing.
+    Fails:   False for anything the fit check would skip (an untyped argument, a
+             parameter typed by an unbound type parameter, a variadic tail): it is not
+             judged, so it proves nothing.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.proof import is_proven
     from compiler.analyze.support import SlotVerdict, slot_verdict
 
@@ -7283,11 +8946,23 @@ def _all_arguments_admitted(args, params, expr_types, hier, type_params) -> bool
 def _vouch_create_init(
     expr: CreateExpr, cname, why, callee_index, Resolution, signature=None
 ) -> None:
-    """The positive branches of the INIT resolution (Phase 9 of 11, step 4): the
-    resolver chose exactly one INIT, or the class declares none and the CREATE
-    passes nothing — the implicit default construction this check never judges.
-    A STRUCT is built from its field list, which the resolver answers RESOLVED for
-    any argument count: it is proven only when the count is the field count."""
+    """Does:    vouches the positive branches of a CREATE's INIT resolution.
+    When:    _check_create_args, after resolving a CreateExpr, with or without a
+             diagnostic engine.
+    Expects: expr: the CreateExpr. cname: the callee-index key of its class. why: the
+             resolver's Resolution. callee_index: the program's callee index. Resolution:
+             the Resolution enum. signature: the resolved signature, or None.
+    Returns: nothing.
+    Mutates: vouches CREATE_INIT_RESOLVED when the resolver chose exactly one INIT, or the
+             class declares none and the CREATE passes nothing (the implicit default
+             construction this check never judges). For a STRUCT, which is built from its
+             field list and which the resolver answers RESOLVED for any count, only when
+             nothing is passed or the count is the field count, and CREATE_ARGS_CONVERT
+             too when nothing is passed. CREATE_ARGS_CONVERT for the implicit default
+             construction, where owed.
+    Fails:   vouches nothing on any other outcome.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.obligations import CREATE_INIT_RESOLVED
     from compiler.analyze.acceptance.proof import vouch
 
@@ -7327,27 +9002,50 @@ def _check_create_args(
     callee_index=None,
     hier=None,
 ) -> None:
-    """E2057 (Bug #134): a CREATE whose argument count matches no INIT on the
-        target class. A `PANIC Cls(args)` is the same call and comes here too.
+    """Does:    resolves a CREATE's (or a `PANIC Cls(args)`'s) INIT and checks its arguments:
+             the count must match an INIT and each argument must fit its parameter.
+    When:    _walk_expr, at every CreateExpr; _walk_stmt, at every PanicStmt (a PANIC
+             builds its error with an INIT, as a CREATE does).
+    Expects: expr: the CreateExpr or PanicStmt. local_classes: the module's own classes
+             by name; unused since M4. expr_types: the resolved expression-type table, or
+             None. src: the file reported against when the node carries none.
+             callee_index: the program's callee index, or None. hier: the type
+             hierarchy, or None.
+    Returns: nothing.
+    Mutates: expr.resolved_init_params on a genuine RESOLVED to a declared INIT (build_ir
+             lowers it onto `IrCreate.init_params`; coerce_pass, normalize_arg_ops and the
+             emitter read it instead of ranking the same-arity INITs again; fallback
+             census). Vouches CREATE_INIT_RESOLVED and CREATE_ARGS_CONVERT on a
+             handle format argument (no INIT), through _vouch_create_init, and when every
+             argument is admitted.
+    Fails:   does nothing when callee_index is None or the class name is unset (a
+             shortcut CREATE the parser never filled); records but reports nothing
+             without a diagnostic engine. Silent on no INIT at all (implicit default
+             construction), a variadic INIT (open arity), and several same-arity INITs
+             that do not all refuse an argument.
+    Errors:  all fatal, so the build fails. E2057 when the count matches no INIT
+             (WRONG_ARITY), or a STRUCT is given a count other than its field count
+             (`Pair(1, 2, 3)` would reach clang as "excess elements in struct
+             initializer"). E2074 at the argument that does not fit the one INIT
+             resolved or the one same-arity INIT, at an argument whose type is a parent of
+             the type a same-arity INIT takes at that position (an implicit downcast),
+             and when every same-arity INIT refuses an argument (at it when all blame the
+             same one, else at the CREATE).
 
-        M4 of the merge back into the main flow. `CREATE Foo(args)` resolves to an
-        INIT declaration and is a call site like any other (Brian, 2026-08-28), so it
-        now asks the same resolver every other call site asks. That drops two
-        restrictions this arm carried: it fired only for classes in `local_classes`,
-        and a QUALIFIED head (`dep::Type`, Bug #315) returned early because the bare
-        name could not be trusted against a local table. The resolver indexes
-        dependencies under their qualified owner, so a `dep::Type` head resolves
-        honestly rather than being skipped.
-
-        Unchanged: no INIT at all means implicit default construction and is not
-        judged, a variadic INIT means open arity, and a shortcut CREATE whose
-        class_name the parser never filled has no target to resolve against.
-
-    E6072 lived here until 2026-08-28 and is retired: it hardcoded
-        "String has no INIT taking a String", which Phase 1 of the text/binary
-        reconciliation made false. Argument-type matching for every call and every
-        constructor is the universal call-site checker's job, not a per-class
-        special case here."""
+    `CREATE Foo(args)` resolves to an INIT declaration and is a call site like any other, so
+    it asks the same resolver every other call site asks — for any class, not only those in
+    `local_classes`, and for a QUALIFIED head (`dep::Type`) too. A format argument's literal
+    is resolved by its own default kind. A constructor's argument mismatch has its own code
+    because a constructor is where a class's invariants are established; unchecked,
+    `CREATE Widget(s)` against `INIT(int32 n)` would reach clang as `no matching
+    constructor`. The rule is `slot_fits`
+    plus width, not `_conversion_is_implicit` alone, which says True for `String -> int32`.
+    NO_MATCH with one same-arity INIT is still checkable: `CREATE
+    DataValue(.items)` against six INITs, and `CREATE String(units)` with a `char8[]` fits
+    neither `INIT(REFERENCE char32[])` nor `INIT(REFERENCE String)`. An unbound type
+    parameter is not a type: `CREATE Box[int32](42)` against `INIT(T value)` is UNDECIDABLE
+    until monomorphization binds it.
+    """
     # The overload DECISION is recorded with or without a diagnostic engine; only
     # the reporting below needs one (a harness built without it used to leave
     # every CREATE undecided).
@@ -7375,7 +9073,7 @@ def _check_create_args(
     )
 
     # The target as the callee index keys it — `(name, module)` when qualified,
-    # else the bare name (Phase 8 of 11, step 6b); a PanicStmt (the other node
+    # else the bare name; a PanicStmt (the other node
     # this check serves) stores its qualifier apart the same way.
     if not expr.class_name:
         return
@@ -7393,7 +9091,7 @@ def _check_create_args(
     )
     # The overload decision, recorded where it is made. build_ir lowers it onto
     # `IrCreate.init_params`; coerce_pass, normalize_arg_ops and the emitter read it
-    # instead of each ranking the same-arity INITs again (fallback census, #76).
+    # instead of each ranking the same-arity INITs again (fallback census).
     # Only a genuine RESOLVED — the NO_MATCH rescue below exists to EXPLAIN an
     # error, not to choose a constructor.
     if (
@@ -7412,7 +9110,7 @@ def _check_create_args(
         _vouch_create_init(expr, cname, why, callee_index, Resolution, _sig)
     if not ces._ces:
         return
-    # gh #528: a STRUCT is built from its field list, and the resolver answers
+    # a STRUCT is built from its field list, and the resolver answers
     # RESOLVED for any argument count — so `Pair(1, 2, 3)` against two fields
     # reached clang as "excess elements in struct initializer". The count is the
     # field count, or none at all (a zero-initialized STRUCT), or it matches no INIT.
@@ -7435,13 +9133,9 @@ def _check_create_args(
     # other — but reported under their OWN code. A constructor is not just
     # another method: it is the one place a class's invariants are established,
     # so an argument landing in the wrong INIT parameter is worth naming as such
-    # rather than folding into the general conversion diagnostic (Brian,
-    # 2026-09-01).
-    #
-    # This had NO check at all. E6072 was retired on 2026-08-28 for asserting a
-    # per-class String fact, and its docstring named the universal checker as the
-    # successor; until now `CREATE Widget(s)` against `INIT(int32 n)` reached
-    # clang as `no matching constructor`.
+    # rather than folding into the general conversion diagnostic. Unchecked,
+    # `CREATE Widget(s)` against `INIT(int32 n)` would reach clang as `no matching
+    # constructor`.
     #
     # The rule is `slot_fits` — exact type, else an inherited or implemented
     # supertype, else a widening the analyzer already admits — the same predicate
@@ -7449,7 +9143,7 @@ def _check_create_args(
     # `_conversion_is_implicit`, which answers only whether a conversion loses
     # information and so says True for `String -> int32`: a cross-KIND landing is
     # not a narrowing, which is exactly why it saw nothing here.
-    # NO_MATCH WITH ONE SAME-ARITY INIT IS STILL CHECKABLE (2026-09-16).
+    # NO_MATCH WITH ONE SAME-ARITY INIT IS STILL CHECKABLE.
     #
     # The gate below is `RESOLVED`, so when overload resolution FAILS the check
     # that exists to explain the failure never runs. That is backwards for the
@@ -7518,7 +9212,7 @@ def _check_create_args(
             # say the CREATE is wrong. `CREATE String(units)` with a `char8[]`
             # meets `INIT(REFERENCE char32[])` and `INIT(REFERENCE String)` and fits
             # neither, and reached clang as "no matching function for call to
-            # `_ev_init`" (2026-11-30). When all candidates blame the SAME argument
+            # `_ev_init`". When all candidates blame the SAME argument
             # the caret goes there; otherwise it covers the whole CREATE.
             from compiler.analyze.support import _TYPE_PARAMS_KEY as _TPK
 
@@ -7557,7 +9251,7 @@ def _check_create_args(
         # resolves to `INIT(T value)`, and comparing the literal against the
         # SPELLING `T` can never match — every correct generic construction in
         # the tree would be rejected. Same rule as everywhere else: templates are
-        # UNDECIDABLE until #76 monomorphization binds them.
+        # UNDECIDABLE until monomorphization binds them.
         _tp = frozenset((callee_index or {}).get(cname, {}).get(_TYPE_PARAMS_KEY) or ())
         _unfit = _first_unfit_argument(
             getattr(expr, "args", None) or [], _ps, expr_types, hier, _tp
@@ -7601,24 +9295,34 @@ def _check_create_args(
 def _check_method_call_args(
     expr: MethodCallExpr, expr_types: dict, local_classes: dict, callee_index=None
 ) -> None:
-    """E7018 (Bug #218): a method call whose argument count matches no method of
-    that name on the receiver's class.
+    """Does:    refuses a method call whose argument count matches no method of that name on
+             the receiver's type.
+    When:    _walk_expr, at every MethodCallExpr.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             local_classes: the module's own classes by name; unused since M3.
+             callee_index: the program's callee index, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, callee_index is None,
+             the call has no method name, the receiver has no type key or is an array,
+             the resolver answers anything but WRONG_ARITY, or a candidate is variadic
+             (open arity).
+    Errors:  E7018, fatal, so the build fails, at the call, with situation `too_few`,
+             `too_many` or `count_mismatch` (a count in an overload gap).
 
-    M3 of the merge back into the main flow. This used to read `local_classes`
-    directly and fire only when the receiver typed to a LOCAL class with the
-    method declared DIRECTLY on it — inherited, interface, kernel and
-    cross-module callees were all skipped as uncertain. The universal resolver
-    walks the EXTENDS chain and indexes dependencies, PRIMITIVE blocks and
-    FOREIGN binds, so `WRONG_ARITY` is now a decided answer rather than a guess:
-    it means candidates of that name EXIST and NONE takes this many arguments.
-
-    Variadics stay excluded (open arity) and every undecided resolution still
-    declines — the rule that this never fires on uncertainty is unchanged; what
-    changed is how much is now certain."""
+    M3 of the merge back into the main flow. This used to read `local_classes` directly
+    and fire only when the receiver typed to a LOCAL class with the method declared
+    DIRECTLY on it; inherited, interface, kernel and cross-module callees were skipped as
+    uncertain. The universal resolver walks the EXTENDS chain and indexes dependencies,
+    PRIMITIVE blocks and FOREIGN binds, so `WRONG_ARITY` is now a decided answer:
+    candidates of that name EXIST and NONE takes this many arguments. It still never fires
+    on uncertainty; what changed is how much is now certain.
+    """
     if not ces._ces or callee_index is None:
         return
     from compiler.analyze.support import (
         Resolution,
+        home_of,
         receiver_type_key,
         call_arg_types,
         resolve_callee,
@@ -7628,7 +9332,7 @@ def _check_method_call_args(
     name = getattr(expr, "method", None)
     if not name:
         return
-    owner = receiver_type_key(expr, expr_types)
+    owner = receiver_type_key(expr, expr_types, home_of(callee_index))
     if owner is None or owner is ARRAY_RECEIVER:
         return
     _sig, why = resolve_callee(
@@ -7669,16 +9373,28 @@ def _check_method_call_args(
 
 
 def _check_method_arg_kinds(expr: MethodCallExpr, expr_types: dict, local_classes: dict) -> None:
-    """E2021 — arity matches but an argument's type-KIND mismatches the param's.
+    """Does:    refuses an argument whose type KIND (String, primitive, class) differs from
+             its parameter's, when exactly one overload has the call's arity.
+    When:    _walk_expr, at every MethodCallExpr, after the collection-append check.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             local_classes: the module's own classes by name.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, the receiver's type is
+             unknown, `?` or an array, the receiver is not a local class, the class
+             declares no method of that name, or not exactly one overload has the arity.
+             Skips a parameter typed by a class or method type parameter (3C.0), an
+             array or unresolved parameter, an unknown or array argument, and a same-name
+             pair; stops at a variadic parameter.
+    Errors:  E2021, fatal, so the build fails, at the first mismatching argument.
 
-    Split out of `_check_method_call_args` by M3, which moved the ARITY half onto
-    the universal resolver. Behaviour is unchanged: this remains the conservative
-    cross-KIND check over a local class with a single arity-matching overload.
-
-    It is a candidate for retirement — check (c) in `_check_arg_coercion` now
-    subsumes it with a strictly stronger rule (`_conversion_is_implicit` over the
-    resolved overload, not a kind comparison over a guessed one). Retiring it
-    means migrating its TWO battery cases, so that is M6's job, not M3's."""
+    Split out of `_check_method_call_args` by M3, which moved the ARITY half onto the
+    universal resolver; behaviour is unchanged. CONSERVATIVE, mirroring E2017/E2025, so
+    primitive-to-primitive widening and class-to-class dispatch never fire (the E6009
+    false-positive lesson: the kernel is all generics). It is a candidate for retirement:
+    check (c) in `_check_arg_coercion` subsumes it with a strictly stronger rule, and
+    retiring it means migrating its TWO battery cases, which is M6's job.
+    """
     if not ces._ces:
         return
     recv = getattr(expr, "obj", None)
@@ -7712,7 +9428,7 @@ def _check_method_arg_kinds(expr: MethodCallExpr, expr_types: dict, local_classe
     if len(arity_matches) != 1:
         return  # overload ambiguity — the arg types disambiguate; skip
     chosen = arity_matches[0]
-    # 3C.0 (#84): a param typed by the METHOD's own type parameter is just as
+    # 3C.0: a param typed by the METHOD's own type parameter is just as
     # unjudgeable as one typed by the CLASS's — union both, or a generic method's
     # `T` param reads as a concrete class name and every call fires E2021.
     tparams = set(getattr(cls, "type_params", []) or []) | set(
@@ -7720,6 +9436,15 @@ def _check_method_arg_kinds(expr: MethodCallExpr, expr_types: dict, local_classe
     )
 
     def _arg_kind(nm: "str | None") -> str:
+        """Does:    classifies a type name as `string`, `primitive` or `class`.
+        When:    _check_method_arg_kinds, for each argument and parameter.
+        Expects: nm: a type name, or None.
+        Returns: "string" for `String`; "primitive" for an active primitive; "class" for
+                 anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if nm == "String":
             return "string"
         if primitives.is_active(nm):
@@ -7733,7 +9458,7 @@ def _check_method_arg_kinds(expr: MethodCallExpr, expr_types: dict, local_classe
         # called with exactly ONE String argument fired E2021 ("`String`,
         # expected `opaque`") — but only inside the kernel, the one module where
         # String is a local class, and never with two or more arguments, which
-        # miss the single-arity match above (#346).
+        # miss the single-arity match above.
         if getattr(param, "variadic", False):
             break
         pt = getattr(param, "type", None)
@@ -7777,13 +9502,30 @@ _ALWAYS_EQUAL_KINDS = frozenset(
 def _check_array_equals_equatable(
     expr: "MethodCallExpr", expr_types: dict, classes_by_name: dict, source_file: str = ""
 ) -> None:
-    """E5026 — `T[]->equals(other)` where the element T is a class / value-class
-    that does not IMPLEMENTS Equatable. Value-array primitive elements compare via
-    memcmp / `==` (no Equatable needed) and are skipped; class / value-class
-    elements compare element-wise via `->equals()`, so the element type must be
-    Equatable or the emitted call has no method (a clang reject). A class is taken
-    to satisfy Equatable when it declares `IMPLEMENTS Equatable` directly, or
-    `Comparable` (the kernel's `INTERFACE Comparable[T] EXTENDS Equatable[T]`)."""
+    """Does:    checks that `T[]->equals(other)` has an element type that can compare.
+    When:    _walk_expr, at every MethodCallExpr.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             classes_by_name: the class table (all classes). source_file: the file
+             reported against.
+    Returns: nothing.
+    Mutates: vouches ARRAY_EQUALS_EQUATABLE, where owed, for an element that is a number,
+             code point, octet, boolean or value-class primitive (read from the primitive
+             table) and for a class that IMPLEMENTS `Equatable` or `Comparable` (an
+             instance edge by its template, M2).
+    Fails:   does nothing when no diagnostic engine is installed, the method is not
+             `equals`, or the receiver is no resolved dynamic array; any other non-class
+             element (unresolved, a dependency type) is left alone.
+    Errors:  E5026, fatal, so the build fails: for an element in the kernel's GROUP
+             Incomparable (opaque, the UNSAFE handles; read from the staged kernel, so
+             empty while the kernel itself builds), and for a class element that
+             implements neither interface.
+
+    Class and value-class elements compare element-wise through `->equals()`, so without
+    Equatable the emitted call has no method (a clang reject); the Incomparable refusal
+    keeps the comparison from reaching NativeArray.equals' UNREACHABLE! arm.
+    `Comparable` counts because the kernel declares `INTERFACE Comparable[T] EXTENDS
+    Equatable[T]`.
+    """
     if not ces._ces or getattr(expr, "method", None) != "equals":
         return
     recv = getattr(expr, "obj", None)
@@ -7812,7 +9554,7 @@ def _check_array_equals_equatable(
                 0,
                 detail=f"`{ename}` is Incomparable: it has no equality",
             )
-        # The positive branch (Phase 9 of 11, step 4): a number, a code point, an
+        # The positive branch: a number, a code point, an
         # octet or a boolean always has `==` — read from the primitive table, not
         # from the scanned group, which is empty while the kernel itself builds.
         element = primitives.get(primitives.canonical(ename or "") or "")
@@ -7835,12 +9577,27 @@ def _check_collection_append_type(
     source_file: str = "",
     classes_by_name: "dict | None" = None,
 ) -> None:
-    """E5015 — `Array[T]->append(arg)` where arg's type-KIND mismatches the
-    element type T. Conservative kind-based (mirrors E2021): only an obviously-
-    wrong cross-kind (string / primitive / class) fires, so primitive↔primitive
-    widening and class↔class inheritance never trip it. The kernel is all generics
-    (the E6009 lesson) — skip a generic (`type_params`), array, or unresolved
-    element/arg type. Without this a wrong-type append slips to a clang reject."""
+    """Does:    refuses `Array[T]->append(arg)` whose argument's type KIND (String,
+             primitive, class) differs from the element type T.
+    When:    _walk_expr, at every MethodCallExpr, before the general argument-kind check:
+             an `Array[int32]` instance is a local class, so E2021 would answer first.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             tparams: the enclosing class's type-parameter names. source_file: the file
+             reported against. classes_by_name: the class table, used when the program
+             has no symbol tables.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, the method is not a
+             one-argument `append`, the receiver is not an `Array` (an instance by its
+             template, M2/M3), its type arguments cannot be read, the element is
+             unknown, a type parameter or an array, or the argument is unknown, an array
+             or the element's own name.
+    Errors:  E5015, fatal, so the build fails, naming both types.
+
+    Conservative and kind-based, mirroring E2021, so primitive-to-primitive widening and
+    class inheritance never trip it (the E6009 lesson: the kernel is all generics).
+    Without it a wrong-type append slips to a clang reject.
+    """
     if not ces._ces or getattr(expr, "method", None) != "append":
         return
     args = getattr(expr, "args", None) or []
@@ -7867,6 +9624,15 @@ def _check_collection_append_type(
         return
 
     def _k(nm: "str | None") -> str:
+        """Does:    classifies a type name as `string`, `primitive` or `class`.
+        When:    _check_collection_append_type, for the argument and the element type.
+        Expects: nm: a type name, or None.
+        Returns: "string" for `String`; "primitive" for an active primitive; "class" for
+                 anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if nm == "String":
             return "string"
         if primitives.is_active(nm):
@@ -7886,22 +9652,33 @@ def _check_collection_append_type(
 def _check_generic_method_arg_type(
     expr: "MethodCallExpr", expr_types: dict, classes_by_name: dict, source_file: str = ""
 ) -> None:
-    """E2021 — a method call on an INSTANTIATED generic (`Set[int32, …]`,
-    `Dictionary[String, …]`, …) where an argument bound to a TYPE-PARAMETER
-    parameter type-KIND-mismatches the concrete type argument. Bug #247:
-    `Set[int32, …]->add("string")` slipped past the analyzer and emitted C++
-    that clang rejects (E9028) instead of a located diagnostic.
+    """Does:    refuses an argument to an INSTANTIATED generic's method (`Set[int32, ...]`,
+             `Dictionary[String, ...]`) whose type KIND differs from the concrete type
+             argument its type-parameter parameter is bound to.
+    When:    _walk_expr, at every MethodCallExpr, after _check_method_arg_kinds.
+    Expects: expr: the MethodCallExpr. expr_types: the resolved expression-type table.
+             classes_by_name: the class table, kernel and dependency classes included.
+             source_file: the file reported against when the argument carries none.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, the receiver is
+             unknown, an array or carries no type arguments, its class is not in the
+             table, the class's type parameters do not pair one-to-one with the
+             arguments, or not exactly one method of that name has the call's arity.
+             Skips a parameter not typed by a type parameter, a type argument that is
+             unresolved, still generic or an array, an array parameter, and an argument
+             that is unknown, an array or the concrete name.
+    Errors:  E2021, fatal, so the build fails, at the first mismatching argument, naming
+             the type parameter.
 
-    The general E2021 path (`_check_method_call_args`) bails on kernel/dep
-    classes (`local_classes.get` is None) and skips type-parameter params
-    ("can't judge kind"). This generalizes the `Array.append` precedent
-    above: read the receiver's resolved type-args, look the class decl up in
-    `classes_by_name` (which DOES include kernel/dep classes), map its
-    `type_params` → the type-args, substitute into a type-param param, and
-    apply the SAME conservative cross-kind (string/primitive/class) test —
-    so primitive↔primitive widening and class↔class dispatch never fire.
-    Single arity match only; arrays / unresolved / type-param-valued args are
-    skipped. Never fires on uncertainty (the E6009 false-positive lesson)."""
+    `Set[int32, ...]->add("string")` slipped past the analyzer and emitted C++ that clang
+    rejects (E9028). The general E2021 path bails on kernel/dependency classes and skips
+    type-parameter parameters ("can't judge kind"); this generalizes the `Array.append`
+    precedent: map the class's `type_params` to the receiver's type arguments, substitute,
+    and apply the SAME conservative cross-kind test, so primitive-to-primitive widening
+    and class-to-class dispatch never fire. It never fires on uncertainty (the E6009
+    false-positive lesson).
+    """
     if not ces._ces:
         return
     recv = getattr(expr, "obj", None)
@@ -7933,6 +9710,15 @@ def _check_generic_method_arg_type(
     chosen = arity_matches[0]
 
     def _k(nm: "str | None") -> str:
+        """Does:    classifies a type name as `string`, `primitive` or `class`.
+        When:    _check_generic_method_arg_type, for each argument and its concrete type.
+        Expects: nm: a type name, or None.
+        Returns: "string" for `String`; "primitive" for an active primitive; "class" for
+                 anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if nm == "String":
             return "string"
         if primitives.is_active(nm):
@@ -7975,20 +9761,24 @@ def _check_generic_method_arg_type(
 def _check_return_type(
     stmt: ReturnStmt, method: MethodDecl, expr_types: dict, source_file: str = ""
 ) -> None:
-    """E2017: RETURN expression type must match the method's declared
-    return type.
+    """Does:    refuses a RETURN whose value's type KIND (String, primitive, class) is not
+             the KIND of the method's declared return type.
+    When:    _walk_stmt, at a ReturnStmt in a method (not in a lambda).
+    Expects: stmt: the ReturnStmt. method: the enclosing MethodDecl. expr_types: the
+             resolved expression-type table. source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a bare RETURN, a multi-return, pipe-XOR or REFERENCE return
+             (dedicated detectors own those), a declared type that is absent, `?` or
+             `void`, an unknown or `?` value type, the same name on both sides, a STATUS
+             returned where something else is declared, and the same kind on both sides
+             (primitive with primitive is widening's; class with class is inheritance's).
+    Errors:  E2017, fatal, so the build fails, with situation `<actual>_for_<declared>`; a
+             String returned from a STATUS method adds the detail that a failure
+             is returned as `RETURN (FAILURE($!))`. Without a diagnostic engine,
+             ValueError carrying the E2017 message.
 
-    V1 narrow scope — fires only on "obviously wrong" mismatches:
-    String returned from a primitive-return method, primitive returned
-    from a String-return method, primitive returned from a class-return
-    method, and class returned from a primitive-return method. The
-    primitive↔primitive case is deferred to Part F (implicit widening
-    is V1 scope but lives in expr_typing's promotion table). The
-    class↔class case is deferred to C2 (OOP class-table walks) where
-    inheritance-aware compatibility lives.
-
-    Multi-return + pipe-XOR + REFERENCE shapes have dedicated detectors
-    elsewhere and are skipped here.
+    V1 narrow scope: it fires only on "obviously wrong" mismatches.
     """
     if stmt.expr is None:
         return
@@ -8016,6 +9806,15 @@ def _check_return_type(
 
     # Categorize each side as "primitive" / "String" / "class-or-other".
     def _kind(name: "str | None") -> str:
+        """Does:    classifies a type name as `status`, `string`, `primitive` or `class`.
+        When:    _check_return_type, for the declared and the returned type.
+        Expects: name: a type name, or None.
+        Returns: "status" for `STATUS`; "string" for `String`; "primitive" for an active
+                 primitive; "class" for anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if name == "STATUS":
             return "status"
         if name == "String":
@@ -8027,12 +9826,12 @@ def _check_return_type(
     d_kind = _kind(declared_name)
     a_kind = _kind(actual_name)
     # A STATUS RETURNED where something else is declared keeps its old pass:
-    # this widening (gh #469) is the other direction, a STATUS method returning
+    # this widening is the other direction, a STATUS method returning
     # a value — `RETURN ($!)` handing back the failure's message String.
     if a_kind == "status" and d_kind != "status":
         return
-    # Skip primitive↔primitive (Part F handles widening) and
-    # class↔class (C2 handles inheritance / interface dispatch).
+    # Skip primitive↔primitive (widening handles it) and
+    # class↔class (inheritance / interface dispatch handles it).
     if d_kind == a_kind:
         return
     if ces._ces:
@@ -8063,8 +9862,15 @@ _VOID_RETURN_NAMES = frozenset({None, "", "void", "Void", "VOID"})
 
 
 def _declared_return_slots(method: MethodDecl) -> int:
-    """Number of value slots the method's declared return produces. 0 for a
-    void method (no `RETURNS`); 1 + len(extra_returns) otherwise."""
+    """Does:    counts the value slots a method's declared return produces.
+    When:    _check_return_shape.
+    Expects: method: the MethodDecl.
+    Returns: 0 for a void method (no return type, or one named "", `void`, `Void` or
+             `VOID`); otherwise 1 plus the number of `extra_returns`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     rt = getattr(method, "return_type", None)
     rname = getattr(rt, "name", None) if rt is not None else None
     if rt is None or rname in _VOID_RETURN_NAMES:
@@ -8073,18 +9879,24 @@ def _declared_return_slots(method: MethodDecl) -> int:
 
 
 def _check_return_shape(stmt, method: MethodDecl, source_file: str = "") -> None:
-    """E2052 / E2053 (Bug #134): a RETURN's value-count must agree with the
-    method's declared return arity.
+    """Does:    checks that a RETURN's value count agrees with the method's declared return
+             arity.
+    When:    _walk_stmt, at a ReturnStmt or MultiReturnStmt in a method (not in a lambda).
+    Expects: stmt: the ReturnStmt or MultiReturnStmt. method: the enclosing MethodDecl.
+             source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no diagnostic engine is installed, for a pipe-XOR or
+             REFERENCE-returning method (their RETURN shapes have dedicated detectors),
+             and for any other statement.
+    Errors:  all fatal, so the build fails, at the RETURN with the method named: E2052
+             for a bare `RETURN` in a value-returning method; E2077 for a value returned
+             by a VOID method (its own code, not E2053's: a VOID method has no RETURNS
+             clause to disagree with); E2053 for a value count other than the declared slot count.
 
-    - bare `RETURN` (no value) in a value-returning method → E2052.
-    - a value returned from a VOID method → E2077 (its own code since
-      2026-09-03; it was E2053's `void_returns_value` situation, but a VOID
-      method has no RETURNS clause for a count to disagree with).
-    - `RETURN (a, b, …)` whose value-count ≠ declared slot-count → E2053.
-
-    Pipe-XOR and REFERENCE-returning methods are skipped — their RETURN shapes
-    (return one alternative / a borrowed handle) have dedicated detectors and
-    don't follow the plain slot-count rule.
+    A single value where the declared arity is not 1 is refused too (E7006, the older
+    return-count code, is retired in favour of E2052/E2053). SPANS PROTOCOL: the RETURN is
+    the subject of every code and carries a full span.
     """
     if not ces._ces:
         return
@@ -8096,11 +9908,11 @@ def _check_return_shape(stmt, method: MethodDecl, source_file: str = "") -> None
         return
     slots = _declared_return_slots(method)
     line = getattr(stmt, "line", 0) or 0
-    # SPANS PROTOCOL (#15): the RETURN statement IS the subject of both codes,
+    # SPANS PROTOCOL: the RETURN statement IS the subject of both codes,
     # and it carries a full span. All three sites below reported `line, 0` with
     # no node, so the developer got a line number and no caret — in a method
     # that may hold several RETURNs, which is exactly the case these codes fire
-    # on. `mname` names the method for the per-site detail. (2026-09-03.)
+    # on. `mname` names the method for the per-site detail.
     col = getattr(stmt, "col", 0) or 0
     mname = getattr(method, "name", "?")
     if isinstance(stmt, ReturnStmt):
@@ -8120,11 +9932,10 @@ def _check_return_shape(stmt, method: MethodDecl, source_file: str = "") -> None
         # A single value returned where the declared arity is not exactly 1
         # — a multi-slot comma return needs N values (`RETURN (1)` for a
         # `RETURNS (int32 a, String b)`), and a void method returns none.
-        # Closes the Bug #224 hole (this slipped through; E7006, the older
-        # catalogued return-count code, is retired in favour of E2052/E2053).
+        # (E7006, the older catalogued return-count code, is retired in favour of E2052/E2053).
         if slots == 0:
-            # E2077 — a VOID method returning a value. Its own code since
-            # 2026-09-03: not an arity disagreement, because there is no
+            # E2077 — a VOID method returning a value. Its own code:
+            # not an arity disagreement, because there is no
             # RETURNS clause to disagree with.
             ces._ces.report_fatal(
                 2077, source_file, line, col, at=stmt, detail=f"`{mname}` is declared RETURNS VOID"
@@ -8166,12 +9977,21 @@ def _check_return_shape(stmt, method: MethodDecl, source_file: str = "") -> None
 def _check_setop_operands(
     e: BinaryExpr, expr_types: dict, cloneable: set, class_names: set, source_file: str = ""
 ) -> None:
-    """L-15.2: set-algebra operators require Set-typed operands on
-    both sides; element types must agree; class-element T must
-    implement Cloneable.
-
-    Skips when either operand's type is unknown (TypeRef("?")) — never
-    fire on uncertainty.
+    """Does:    checks a set-algebra operator's operands (L-15.2): both Set-typed, element
+             types agreeing, and a class element Cloneable.
+    When:    _check_binary, for `|+|`, `|&|` and `|-|`; tests/test_templates_m2_sites.py.
+    Expects: e: the BinaryExpr. expr_types: the resolved expression-type table.
+             cloneable: the names of the classes that implement Cloneable. class_names:
+             every class name. source_file: the file reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when either operand's type is unknown or `?` (it never fires on
+             uncertainty); skips the element checks when either element type is absent,
+             and the element mismatch when either reads `?`.
+    Errors:  all fatal, so the build fails: E2034 for an operand that is not a Set (an
+             instance by its template, M2/M3), E2035 for mismatched element types, E2036
+             for a class element that does not implement Cloneable. Without a diagnostic
+             engine, ValueError carrying the message.
     """
     op = e.op
     lt = resolved_of(expr_types, e.left)
@@ -8226,9 +10046,18 @@ def _check_setop_operands(
 
 
 def _format_type(t) -> str:
-    """Render a type for diagnostics — bare-name plus shape modifiers. A declared
-    TypeRef renders as written; an expression's resolved type through the reading
-    vocabulary, to the same text."""
+    """Does:    renders a type for a diagnostic: its bare name plus shape modifiers.
+    When:    the ValueError and detail messages of this module's checks (comparison,
+             return, set-algebra, operand, FOR-bound and declaration checks).
+    Expects: t: a ResolvedType, a declared TypeRef, or None.
+    Returns: "?" for None. A ResolvedType through the reading vocabulary: head name,
+             `[args]`, `[]` for a dynamic array, `?` for an OPTIONAL. A TypeRef as
+             written: name, `[params]`, `[]` for an array, `?` for an optional, so the two
+             render to the same text.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return "?"
     from compiler.common.resolved_type import ResolvedType
@@ -8250,63 +10079,3 @@ def _format_type(t) -> str:
     if getattr(t, "is_optional", False):
         s += "?"
     return s
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the named-field descent `_walk_stmt` / `_walk_expr` used before
-# Phase 7 step 9; replaced by `_expression_children` / `_walk_nested` / `_child_values`. Remove
-# after a clean full-suite run.
-# for attr in ("expr", "init", "cond", "from_expr", "to_expr", "step",
-#              "iterable", "rhs", "scrutinee", "message"):
-#     e = getattr(stmt, attr, None)
-#     if e is not None and not isinstance(e, list):
-#         _walk_expr(e, ctx)
-# for attr in ("args", "values", "exprs"):
-#     items = getattr(stmt, attr, None)
-#     if items:
-#         for e in items:
-#             _walk_expr(e, ctx)
-# # E4014 — a FOR loop counts, so its bounds must be whole numbers.
-#
-# # Statements with nested blocks — recurse via _walk_block.
-# for attr in ("body", "else_body", "none_body", "finally_body"):
-#     block = getattr(stmt, attr, None)
-#     if isinstance(block, list):
-#         _walk_block(block, ctx)
-# for attr in ("if_clause",):
-#     clause = getattr(stmt, attr, None)
-#     if clause is not None:
-#         cond = getattr(clause, "cond", None)
-#         if cond is not None:
-#             _walk_expr(cond, ctx)
-#         inner = getattr(clause, "body", None)
-#         if inner:
-#             _walk_block(inner, ctx)
-# for attr in ("elif_clauses", "when_clauses", "catch_clauses"):
-#     clauses = getattr(stmt, attr, None)
-#     if clauses:
-#         for cl in clauses:
-#             cond = getattr(cl, "cond", None)
-#             if cond is not None:
-#                 _walk_expr(cond, ctx)
-#             inner = getattr(cl, "body", None)
-#             if inner:
-#                 _walk_block(inner, ctx)
-#
-# # Recurse into common child-bearing expression kinds.
-# for attr in ("obj", "expr", "index", "value"):
-#     child = getattr(expr, attr, None)
-#     if child is not None:
-#         _walk_expr(child, ctx)
-# for attr in ("args", "elements"):
-#     items = getattr(expr, attr, None)
-#     if items:
-#         for e in items:
-#             _walk_expr(e, ctx)
-#
-# (arg_coercion) the call loop's head before the node index:
-# _owner_of = _calls_by_owner(program)
-# from compiler.analyze.support import _iter_method_calls
-# for call in _iter_method_calls(program):
-#     where = getattr(call, "source_file", "") or src_file
-#     …
-#                         _owner_of.get(getattr(call, "nid", None)))

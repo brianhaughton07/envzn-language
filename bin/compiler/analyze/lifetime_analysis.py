@@ -16,7 +16,7 @@
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   Public entries:
 #     - `analyze_program(program)` — walk every class / INIT / method;
-#       returns and side-stashes `dict[(class, method), {handle: kind}]`
+#       returns and side-stashes `dict[guarantor_key, {handle: kind}]`
 #       on `program.handle_guarantors`. Kind ∈ {SELF, INIT_PARAM, LOCAL,
 #       UNKNOWN}.
 #     - `is_return_safe_handle(source_expr, guarantors, init_params, …)`
@@ -55,10 +55,9 @@
 # ─────────────────────────────────────────────────────────────────────────────
 """REFERENCE-handle lifetime analysis.
 
-Phase 5 of the analyzer-pass implementation plan: track the lifetime
-guarantor of every REFERENCE-bound local in each method body, and use
-the result to detect "handle escape" patterns where a handle outlives
-the entity it's anchored on.
+Tracks the lifetime guarantor of every REFERENCE-bound local in each
+method body, and uses the result to detect "handle escape" patterns
+where a handle outlives the entity it's anchored on.
 
 Closes L-10.1. The pre-existing `_structural_validate` already accepts
 the four spec-level Conditions for `=@` bindings (1: SELF-rooted; 2:
@@ -83,7 +82,8 @@ Implementation:
         LOCAL — source is anything else (a local-rooted method call,
                 a bare local VarRef, an unknown chain, etc.).
   - Result attached to `program.handle_guarantors` keyed by
-    `(class_name, method_name)` mapping to `{handle_name: kind}`.
+    `common.guarantor_key` — `(class_name, member_name, parameter spellings)` —
+    mapping to `{handle_name: kind}`.
   - `_structural_validate` consumes this when `context == "return"` to
     reject local-rooted handle returns that the V1 splice-pattern
     relaxation would otherwise let through.
@@ -96,7 +96,7 @@ Out of scope (still deferred):
 
 from __future__ import annotations
 from compiler.analyze.control_flow_scope import statement_blocks
-from compiler.common.guarantor_key import guarantor_key  # noqa: F401 — moved to common/ in Phase 6 of 11
+from compiler.common.guarantor_key import guarantor_key  # noqa: F401 — re-exported from common/
 
 from typing import TYPE_CHECKING
 
@@ -120,15 +120,23 @@ if TYPE_CHECKING:
 # {bind name: argument index} for every FOREIGN BIND that returns a REFERENCE and
 # takes exactly one REFERENCE parameter: the result borrows from that argument, by
 # the elision a REFERENCE-returning method has (one REFERENCE parameter names the
-# source, E6049; Brian 2026-11-24, UNSAFE never discharges the claim itself). Set
+# source, E6049; UNSAFE never discharges the claim itself). Set
 # for the program being walked by `analyze_program`.
 _FOREIGN_BORROW_ARGUMENT: dict[str, int] = {}
 
 
 def foreign_borrow_arguments(program) -> dict[str, int]:
-    """{bind name: index of its one REFERENCE parameter} for each FOREIGN BIND in
-    `program` that returns a REFERENCE; a bind with none or several names no
-    source, and is left out."""
+    """Does:    maps each FOREIGN BIND that returns a REFERENCE (or MUTABLE REFERENCE) to the
+             index of its one REFERENCE parameter, the argument its result borrows from.
+    When:    analyze_program, refilling `_FOREIGN_BORROW_ARGUMENT` for the program walked;
+             tests/test_census_drive_2026_11_29.py.
+    Expects: program: the Program; its `foreigns` may be missing or empty.
+    Returns: {bind name: parameter index}; a bind with no REFERENCE parameter, or several,
+             names no source and is left out; empty when the program has no FOREIGN BIND.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: dict[str, int] = {}
     for fd in getattr(program, "foreigns", None) or []:
         if not (
@@ -155,24 +163,32 @@ UNKNOWN = "UNKNOWN"
 
 
 def analyze_program(program: "Program") -> dict:
-    """Walk every METHOD and INIT body in every class — by rule, not by
-    omission: the table answers which handles a body may store into SELF's
-    REFERENCE fields (`reference_fields`), and a CONVERSIONS operator has no
-    SELF while CLEANUP stores nothing that outlives it; the table is also keyed
-    for the EvIR by `MethodId`, which neither has. Return a dict
-    keyed by `(class_name, method_name)` mapping to `{handle_name:
-    kind}` where kind is SELF / INIT_PARAM / LOCAL / UNKNOWN.
+    """Does:    classifies the lifetime guarantor of every `=@`-bound handle local in every
+             METHOD and INIT body of every class.
+    When:    the `lifetimes` pass of the analyzer pipeline (pipeline_definition.py, imported
+             as analyze_lifetimes).
+    Expects: program: the Program under analysis.
+    Returns: a dict keyed by common.guarantor_key's `(class, member name, parameter
+             spellings)`, so each overload and each INIT keeps its own entry, mapping to
+             {handle name: kind}, kind one of SELF / INIT_PARAM / LOCAL / UNKNOWN.
+    Mutates: program.handle_guarantors, set to the same dict; the module table
+             `_FOREIGN_BORROW_ARGUMENT`, cleared and refilled for this program.
+    Fails:   never.
+    Errors:  never.
 
-    Side effect: also writes the result to `program.handle_guarantors`
-    so downstream validators can read it without re-passing.
+    It walks METHOD and INIT bodies by rule, not by omission: the table answers which
+    handles a body may store into SELF's REFERENCE fields (`reference_fields`), and a
+    CONVERSIONS operator has no SELF while CLEANUP stores nothing that outlives it; the
+    table is also keyed for the EvIR by `MethodId`, which neither has. Downstream
+    validators read program.handle_guarantors without the table being passed to them.
     """
-    # KEYED BY THE DECLARATION OBJECT, not by `(class, method)` (2026-09-11,
-    # closing the 2d guarantor debt). Envzn overloads by argument TYPE, so a name
+    # KEYED BY `guarantor_key` — class, member name and parameter spellings —
+    # not by `(class, method)`. Envzn overloads by argument TYPE, so a name
     # key collides: 131 of 1,103 kernel entries could not be routed to a full
     # `MethodId` because `(class, method)` named more than one method, and
-    # `facts_build` skipped them rather than guess. A declaration object IS one
-    # method — there is nothing to disambiguate — and every consumer walks the same
-    # `program.classes`, so it holds the same object this pass keyed on.
+    # `facts_build` skipped them rather than guess. The parameter spellings name
+    # one overload — there is nothing to disambiguate — and every consumer builds
+    # the key through the same `guarantor_key`.
     #
     # It also retires a real defect: multiple INITs used to SHARE `(class, "INIT")`
     # and merge with "last writer wins", which silently bound one constructor's
@@ -208,12 +224,18 @@ def analyze_program(program: "Program") -> dict:
 
 
 def _walk_method(body: list, init_params: set, is_init: bool, ref_methods: set) -> dict[str, str]:
-    """Walk a method body recursively; classify the guarantor of every
-    `=@`-bound handle local. Returns `{handle_name: kind}` for every
-    such local seen anywhere in the body (including inside branches —
-    Phase 5 doesn't model branch-local scoping, so a handle declared
-    inside an IF body is recorded at method scope. Sufficient for the
-    RETURN-escape check; outer-scope-capture detection is deferred)."""
+    """Does:    classifies the guarantor of every `=@`-bound handle local in one body.
+    When:    analyze_program, for each INIT, extra INIT and method.
+    Expects: body: the body's statements. init_params: the parameter names. is_init: the
+             body is an INIT's. ref_methods: the class's REFERENCE-returning method names.
+    Returns: {handle name: kind} for every such local seen anywhere in the body, including
+             inside branches: branch-local scoping is not modelled, so a handle declared
+             inside an IF body is recorded at method scope. That is enough for the
+             RETURN-escape check; outer-scope-capture detection is deferred.
+    Mutates: nothing outside the dict it returns.
+    Fails:   never.
+    Errors:  never.
+    """
     guarantors: dict[str, str] = {}
     _walk_block(body, guarantors, init_params, is_init, ref_methods)
     return guarantors
@@ -222,14 +244,37 @@ def _walk_method(body: list, init_params: set, is_init: bool, ref_methods: set) 
 def _walk_block(
     stmts: list, guarantors: dict, init_params: set, is_init: bool, ref_methods: set
 ) -> None:
-    """Walk a statement block, classifying every handle binding it contains."""
+    """Does:    classifies every handle binding in a statement block, in order.
+    When:    _walk_method, and _walk_stmt for each nested block.
+    Expects: stmts: the block's statements. guarantors: the table being filled. init_params,
+             is_init, ref_methods: as _walk_method takes them.
+    Returns: nothing.
+    Mutates: guarantors.
+    Fails:   never.
+    Errors:  never.
+    """
     for s in stmts:
         _walk_stmt(s, guarantors, init_params, is_init, ref_methods)
 
 
 def _walk_stmt(stmt, guarantors: dict, init_params: set, is_init: bool, ref_methods: set) -> None:
-    """Visit one statement; classify any `=@` handle bindings.
-    Recurses into block-bearing statements."""
+    """Does:    classifies the `=@` handle bindings one statement makes, and recurses into
+             the blocks it holds.
+    When:    _walk_block, for each statement.
+    Expects: stmt: one statement. guarantors: the table being filled. init_params, is_init,
+             ref_methods: as _walk_method takes them.
+    Returns: nothing.
+    Mutates: guarantors: a `T x =@ source` declaration records its source's kind, UNKNOWN
+             for `= NONE` or no initializer; a plain `x =@ source` rebind merges the new
+             kind with the prior one through _merge_kinds (a chained left side is
+             skipped); a multi-assignment gives each REFERENCE slot the right side's
+             kind, and every name when it rebinds existing names with `=@`. An IF walks
+             each THEN body with its condition call pushed on `_PRODUCERS`, so a `$=` read
+             there is classified as that call; the ELSE body is walked with None pushed.
+             Every other block is walked in source order via statement_blocks.
+    Fails:   never.
+    Errors:  never.
+    """
     # `T x =@ source` — VarDecl with op="=@".
     if isinstance(stmt, VarDecl) and getattr(stmt, "op", "=") == "=@":
         if stmt.init is not None and not isinstance(stmt.init, NoneLit):
@@ -256,8 +301,8 @@ def _walk_stmt(stmt, guarantors: dict, init_params: set, is_init: bool, ref_meth
 
     # Per-slot multi-decl: `REFERENCE T? handle, STATUS s := recv->call(...)`.
     # The RHS is a single method call returning a tuple; each REFERENCE
-    # slot inherits the call's lifetime classification (Phase 5 MVP:
-    # all REFERENCE slots from the same method-call source share the
+    # slot inherits the call's lifetime classification (all
+    # REFERENCE slots from the same method-call source share the
     # receiver's guarantor — sufficient for the kernel's dictionary /
     # set lookup-reference patterns). Non-REFERENCE slots (int32,
     # STATUS, etc.) need no guarantor entry.
@@ -287,11 +332,10 @@ def _walk_stmt(stmt, guarantors: dict, init_params: set, is_init: bool, ref_meth
     # Every block the statement holds, in source order, derived from its
     # fields. The hand-listed descent this replaces never entered a VALUE MATCH
     # DEFAULT or a WHEN IMPLEMENTS arm, and walked an IF's ELSE before its THEN,
-    # which decides the classification when both arms bind the same handle
-    # (Phase 7 of 11, step 11).
+    # which decides the classification when both arms bind the same handle.
     if isinstance(stmt, IfStmt):
         # A `$=` / `$RETURNED` read in a THEN body is the condition's pipe result:
-        # it is guaranteed by what that call's REFERENCE is (gh #551 survey,
+        # it is guaranteed by what that call's REFERENCE is (as in
         # `value =@ $RETURNED` after `IF .data->peekLast() THEN`).
         for clause in [stmt.if_clause, *(stmt.elif_clauses or [])]:
             producer = clause.cond if isinstance(clause.cond, MethodCallExpr) else None
@@ -315,36 +359,27 @@ def _walk_stmt(stmt, guarantors: dict, init_params: set, is_init: bool, ref_meth
 _PRODUCERS: list = []
 
 
-# DEAD-CANDIDATE 2026-10-08 — the hand-listed descent replaced above.
-#     for attr in ("body", "else_body", "none_body", "finally_body"):
-#         block = getattr(stmt, attr, None)
-#         if isinstance(block, list):
-#             _walk_block(block, guarantors, init_params, is_init, ref_methods)
-#     if hasattr(stmt, "if_clause") and stmt.if_clause is not None:
-#         inner = getattr(stmt.if_clause, "body", None)
-#         if inner:
-#             _walk_block(inner, guarantors, init_params, is_init, ref_methods)
-#     for attr in ("elif_clauses", "when_clauses", "catch_clauses"):
-#         clauses = getattr(stmt, attr, None)
-#         if clauses:
-#             for cl in clauses:
-#                 inner = getattr(cl, "body", None)
-#                 if inner:
-#                     _walk_block(inner, guarantors, init_params, is_init,
-#                                   ref_methods)
-#
-#
-# # ── Source classification ─────────────────────────────────────────────────
-
-
 def _classify_source(
     source, guarantors: dict, init_params: set, is_init: bool, ref_methods: set
 ) -> str:
-    """Map an `=@` source expression to its lifetime guarantor kind.
-
-    The classification is conservative: anything we can't statically
-    pin to SELF or an INIT param falls through to LOCAL or UNKNOWN.
-    Conservative kinds bias toward rejecting unsafe RETURNs."""
+    """Does:    maps an `=@` source expression to its lifetime guarantor kind.
+    When:    _walk_stmt for each binding, is_return_safe_handle, and itself when it
+             descends through an element, a pipe result or a FOREIGN BIND argument.
+    Expects: source: the expression. guarantors: the kinds recorded so far. init_params,
+             is_init, ref_methods: as _walk_method takes them.
+    Returns: SELF for a chain rooted at SELF, or a call on one; INIT_PARAM for an INIT
+             parameter or a field chain rooted at one; a tracked local's recorded kind
+             when the source, a call's receiver or a field chain's root is that local;
+             LOCAL for an untracked local; UNKNOWN for anything else, a `$=` outside a
+             call-conditioned THEN body, a non-slot pipe read, or a FOREIGN BIND call
+             missing its borrowed argument. An element (`b.data[i]`) is
+             classified by its container; a `$=` by the THEN condition's call; a FOREIGN
+             BIND's REFERENCE result by its one REFERENCE argument.
+    Mutates: nothing.
+    Fails:   answers UNKNOWN or LOCAL, never SELF, when it cannot tell: a conservative kind
+             biases toward rejecting an unsafe RETURN.
+    Errors:  never.
+    """
     # SELF / .field / .field.x... — chain rooted at SelfRef.
     if _is_self_rooted(source):
         return SELF
@@ -358,7 +393,7 @@ def _classify_source(
             return UNKNOWN
         source = producer
     if isinstance(source, IndexExpr):
-        # An element lives in its container (Bug #60, as `_is_self_rooted` reads it):
+        # An element lives in its container (as `_is_self_rooted` reads it):
         # `b.data[i]` off a handle local is guaranteed by what guarantees `b`.
         return _classify_source(source.obj, guarantors, init_params, is_init, ref_methods)
     # Method call — receiver-driven.
@@ -379,7 +414,7 @@ def _classify_source(
     if isinstance(source, MethodCallExpr):
         # Only Condition-3 calls produce a handle; other calls return
         # owning unique_ptrs (no `=@` would be valid, the structural
-        # validator rejects). For Phase 5 we trust the structural check
+        # validator rejects). This trusts the structural check
         # and look at the receiver's guarantor.
         if _is_self_rooted(source.obj):
             return SELF
@@ -426,12 +461,17 @@ def _classify_source(
 
 
 def _is_self_rooted(expr) -> bool:
-    """True iff `expr` is SelfRef or a chain (FieldAccess /
-    MethodCallExpr / IndexExpr) that bottoms out at SelfRef.
-
-    Bug #60: IndexExpr is treated as ownership-reachable through its
-    `obj` — `.field[i]`'s lifetime is bounded by `.field`'s, which is
-    bounded by SELF's when the chain bottoms out at SelfRef."""
+    """Does:    tests whether an expression is SELF or a FieldAccess / MethodCallExpr /
+             IndexExpr chain that bottoms out at SELF.
+    When:    _classify_source, for a source and for a call's receiver.
+    Expects: expr: an expression node.
+    Returns: True when the chain reaches a SelfRef. An IndexExpr counts as reachable
+             through its `obj`: `.field[i]` lives as long as `.field`, which
+             lives as long as SELF.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     cur = expr
     while True:
         if isinstance(cur, SelfRef):
@@ -449,13 +489,19 @@ def _is_self_rooted(expr) -> bool:
 
 
 def _merge_kinds(a: str | None, b: str) -> str:
-    """When a handle is rebound, the resulting lifetime guarantor is
-    the more-restrictive of the prior and new kinds. Restriction
-    ordering: LOCAL > UNKNOWN > INIT_PARAM > SELF.
+    """Does:    joins a handle's prior guarantor kind with the kind of a new rebind,
+             keeping the more restrictive: LOCAL > UNKNOWN > INIT_PARAM > SELF.
+    When:    _walk_stmt, on a plain `x =@ source` rebind.
+    Expects: a: the prior kind, or None when the handle had none. b: the new kind.
+    Returns: b when a is None; otherwise the more restrictive of the two, a on a tie; an
+             unrecognised kind ranks as UNKNOWN.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A rebind that *adds* a LOCAL-anchored binding to a previously-SELF
-    handle must be treated as LOCAL afterward (the handle could be
-    pointing at the local at RETURN time)."""
+    A rebind that adds a LOCAL-anchored binding to a previously SELF handle must be
+    treated as LOCAL afterward: the handle could point at the local at RETURN time.
+    """
     if a is None:
         return b
     order = {LOCAL: 3, UNKNOWN: 2, INIT_PARAM: 1, SELF: 0}
@@ -470,13 +516,18 @@ def _merge_kinds(a: str | None, b: str) -> str:
 def is_return_safe_handle(
     source_expr, guarantors: dict, init_params: set, is_init: bool, ref_methods: set
 ) -> bool:
-    """Return True iff the RETURN expression can safely escape the
-    method as a REFERENCE handle. Used by `_structural_validate` when
-    `context == "return"` to gate Condition 1e's bare-VarRef relaxation.
-
-    Safe kinds: SELF (caller's receiver outlives the call), INIT_PARAM
-    (the param's lifetime extends to the call frame which outlives the
-    return). Unsafe: LOCAL, UNKNOWN — both could dangle.
+    """Does:    tells whether a RETURN expression can escape its method as a REFERENCE
+             handle without dangling.
+    When:    reference_field_diagnostics._structural_validate, when context == "return",
+             to gate Condition 1e's bare-VarRef relaxation (L-10.1).
+    Expects: source_expr: the returned expression. guarantors: the method's {handle: kind}
+             table. init_params, is_init, ref_methods: as _walk_method takes them.
+    Returns: True for SELF (the caller's receiver outlives the call) and INIT_PARAM (the
+             parameter lives for the call frame); False for LOCAL and UNKNOWN, either of
+             which could dangle.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
     """
     kind = _classify_source(source_expr, guarantors, init_params, is_init, ref_methods)
     return kind in (SELF, INIT_PARAM)

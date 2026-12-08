@@ -37,9 +37,19 @@ if TYPE_CHECKING:
 
 
 def diagnose_namespace(program: "Program", src: str = "") -> None:
-    """Walk every NAMESPACE declaration and enforce the two structural rules:
-    a NAMESPACE may declare only CONSTANT data (E1107 otherwise) and no MODIFY
-    method (E1108 otherwise)."""
+    """Does:    enforces the two structural rules of a NAMESPACE: it declares only CONSTANT
+             data, and no MODIFY method.
+    When:    the analyzer pipeline's `namespace` pass (pipeline_definition); also the
+             obligation-applicability test.
+    Expects: program: the parsed Program; a NAMESPACE is a ClassDecl with is_namespace set.
+             src: the fallback source file when a class carries none.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the program declares no NAMESPACE.
+    Errors:  E1107 for the first non-CONSTANT data field, and E1108 for the first MODIFY
+             method; each is fatal, so the build fails. With no CES engine, a ValueError
+             carrying the code.
+    """
     for cls in getattr(program, "classes", []) or []:
         if not cls.is_namespace:
             continue

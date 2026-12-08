@@ -5,8 +5,7 @@
 # SPDX-License-Identifier: MIT
 
 """Reading a module's manifests: `<Module>.json` (with located JSON-syntax diagnostics),
-the lint overrides, and `entrypoint.json` with its entry-class check. Moved out of
-module_driver.py in Phase 3 of 11 of the compiler stage restructure."""
+the lint overrides, and `entrypoint.json` with its entry-class check."""
 
 from __future__ import annotations
 
@@ -30,12 +29,26 @@ from compiler.driver.build_flags import _reject_banned_buildflags
 def _parse_module_deps(
     data: dict, source: str = ""
 ) -> tuple[list[Dependency], BuildFlags, "ForeignMetadata | None"]:
-    """V1 Part E — extract the dependency / build / foreign sections from a
-    manifest dict. The same key shapes are accepted from a legacy
-    `dependencies.json` dict (transitional fallback). A malformed
-    `dependencies` section is reported as a located E9014, never a raw
-    KeyError/TypeError traceback (Bug #246). `source` is the manifest path
-    for the diagnostic location."""
+    """Does:    reads the dependency, build-flag and foreign sections out of a manifest dict:
+             `dependencies`, `buildFlags`, `nativeSources` and `foreign`.
+    When:    load_module_manifest, for `<Module>.json` or a legacy `dependencies.json`;
+             driver/module_build.compile_module, reading a flat-libs dependency's staged
+             `lib/<dep>.json` for the build flags it passes on.
+    Expects: data: the parsed manifest JSON object. source: the manifest's path, for the
+             diagnostic location; "" names `<manifest>` in a banned-flag diagnostic.
+    Returns: `(dependencies, build_flags, foreign)`: a Dependency per entry (`version`
+             "" when absent), the BuildFlags with `nativeSources` (a sibling of
+             `dependencies`/`buildFlags`), and ForeignMetadata, or None when `foreign` is
+             absent or not an object. Missing sections give empty lists.
+    Mutates: nothing.
+    Fails:   a `foreign.libraries` entry that is not an object with a `name` is dropped
+             without a word.
+    Errors:  E9014 when `dependencies` is not a list or an entry is not an object with a
+             `name`, fatal, so the build fails; without a CES engine, a
+             ValueError. E9051 propagates from _reject_banned_buildflags, which checks the
+             literal flag text here (the first of two checks). A `buildFlags`
+             that is not an object raises AttributeError.
+    """
     raw_deps = data.get("dependencies", [])
     if not isinstance(raw_deps, list):
         if ces._ces:
@@ -49,7 +62,7 @@ def _parse_module_deps(
         raise ValueError("malformed 'dependencies': not a list")
     deps = []
     for d in raw_deps:
-        # `version` is optional (Brian, 2026-11-13): an in-tree dependency names
+        # `version` is optional: an in-tree dependency names
         # none, because it is built from the same commit as this module and so is
         # always the version that is there — a bump then edits nothing. A version is
         # for a package fetched from outside; "" means any, as epm reads it.
@@ -69,7 +82,7 @@ def _parse_module_deps(
     build_flags = BuildFlags(
         compiler=list(bf_data.get("compiler", [])),
         linker=list(bf_data.get("linker", [])),
-        # Bug #7: `nativeSources` is a sibling of `dependencies`/`buildFlags`.
+        # `nativeSources` is a sibling of `dependencies`/`buildFlags`.
         nativeSources=list(data.get("nativeSources", [])),
     )
     foreign = None
@@ -84,7 +97,7 @@ def _parse_module_deps(
             ],
             include_paths=list(fd.get("includePaths", [])),
         )
-    # #34 Layer A, first of two checks. Literal text only — a `${VAR}` hiding a
+    # The first of two checks. Literal text only — a `${VAR}` hiding a
     # banned flag survives this and is caught post-expansion. Here for the
     # LOCATION: this fires naming the manifest that declared it.
     _reject_banned_buildflags(build_flags, source or "<manifest>", expanded=False)
@@ -92,7 +105,7 @@ def _parse_module_deps(
 
 
 class _JsonObjectSpan:
-    """A span carrier for a defect in a JSON manifest (#15 spans).
+    """A span carrier for a defect in a JSON manifest.
 
     Same duck-typing as `_SyntaxErrorSpan` below — `ces.span_of` reads the four
     coordinates off anything — but a different reason for needing one. There the
@@ -106,6 +119,16 @@ class _JsonObjectSpan:
     __slots__ = ("line", "col", "end_line", "end_col")
 
     def __init__(self, line: int = 1, col: int = 1, end_line: int = 0, end_col: int = 0) -> None:
+        """Does:    sets the four span coordinates.
+        When:    opening_brace and key; tests/test_entrypoint_manifest.py builds one directly.
+        Expects: line, col: the start, 1-based. end_line, end_col: the end, or 0 for the
+                 default.
+        Returns: nothing.
+        Mutates: self: `line`, `col`, `end_line` (the start line when 0), `end_col` (one past
+                 the start column when 0).
+        Fails:   never.
+        Errors:  never.
+        """
         self.line = line
         self.col = col
         self.end_line = end_line or line
@@ -113,9 +136,17 @@ class _JsonObjectSpan:
 
     @classmethod
     def opening_brace(cls, text: str) -> "_JsonObjectSpan":
-        """The top-level `{`, 1-based. Falls back to 1:1 when there is none
-        (an array, or an empty file) — a point at the head of the file still
-        beats the `0:0` that renders as no span at all."""
+        """Does:    spans the first `{` in a manifest's text, 1-based.
+        When:    load_module_manifest, anchoring E9013; key, when the key is not found;
+                 dependency_anchor, for a dependency the manifest does not list by name.
+        Expects: text: the manifest's text, possibly "".
+        Returns: the span of that brace; 1:1 when there is none (an array, or an empty file)
+                 — a point at the head of the file still beats the `0:0` that renders as no
+                 span at all.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         i = text.find("{")
         if i < 0:
             return cls()
@@ -123,8 +154,18 @@ class _JsonObjectSpan:
 
     @classmethod
     def key(cls, text: str, key: str) -> "_JsonObjectSpan":
-        """The span of the quoted key `"<key>"`, 1-based; the opening brace
-        when the key cannot be found textually."""
+        """Does:    spans the first occurrence of the quoted key `"<key>"` in a manifest's text,
+                 1-based.
+        When:    load_thread_stack_size and load_entrypoint_manifest, anchoring their
+                 diagnostics; dependency_anchor, as its fallback.
+        Expects: text: the manifest's text, possibly "". key: the key, unquoted.
+        Returns: the span of the quoted key; the opening brace when the key cannot be found
+                 textually.
+        Mutates: nothing.
+        Fails:   never; the match is textual, so the same quoted word used as a value earlier
+                 in the file is found first.
+        Errors:  never.
+        """
         needle = f'"{key}"'
         i = text.find(needle)
         if i < 0:
@@ -135,16 +176,30 @@ class _JsonObjectSpan:
 
 
 def dependency_anchor(folder: Path, dep_name: "str | None" = None) -> tuple[str, int, int]:
-    """(file, line, col) a dependency diagnostic points at: the manifest that DECLARES
-    the module's dependencies — `<Module>.json`, or a legacy `dependencies.json` — at
-    the quoted `"<dep_name>"`, or at the manifest's opening brace for a dependency it
-    does not list by name (the implicit kernel, a transitive hop). 1-based.
+    """Does:    finds where a dependency diagnostic points: the manifest that DECLARES the
+             module's dependencies, at the quoted `"<dep_name>"` inside its
+             `dependencies` list.
+    When:    driver/module_build.compile_module, for the SOURCE dependency diagnostics
+             E9019, E9020 and E9021, which are about what the manifest says.
+    Expects: folder: the module's folder. dep_name: the dependency's name, or None for one
+             the manifest does not list by name (the implicit kernel, a transitive hop).
+    Returns: `(file, line, col)`, 1-based. The file is the first `<Module>.json` (name,
+             version and target present) that has a `dependencies` key, else a legacy
+             `dependencies.json`, else the first full manifest. The position is the
+             opening brace when dep_name is None, and the key's first occurrence anywhere
+             when it is not inside the list.
+    Mutates: nothing.
+    Fails:   `(folder, 1, 1)` when no manifest is found; `(file, 1, 1)` when the chosen
+             file cannot be read. A JSON file that cannot be read or parsed is skipped.
+    Errors:  never.
 
-    For the SOURCE dependency diagnostics — E9019, E9020, E9021, which are about what
-    the manifest says. They reported `<folder>/dependencies.json:0:0`, a file most
-    modules no longer have, at a position that renders as no span (gh #475). The
-    RESOURCE ones (E9002, E9018, E9042) name the missing or unreadable file instead
-    and never a line (`ErrorMessage.scope`)."""
+    They reported `<folder>/dependencies.json:0:0`, a file most modules no longer have, at
+    a position that renders as no span. The RESOURCE ones (E9002, E9018, E9042)
+    name the missing or unreadable file instead and never a line (`ErrorMessage.scope`).
+    The search starts at `"dependencies"` because the module's own `"name"` comes first
+    and would otherwise catch a self-dependency (E9019) or a dependency named like the
+    module.
+    """
     legacy = folder / "dependencies.json"
     chosen: "Path | None" = None
     fallback: "Path | None" = None
@@ -183,14 +238,34 @@ def dependency_anchor(folder: Path, dep_name: "str | None" = None) -> tuple[str,
 
 
 def load_module_manifest(folder: Path) -> ModuleManifest:
-    """Load `<ModuleName>.json` from the module folder.
+    """Does:    loads `<ModuleName>.json` from the module folder into a ModuleManifest,
+             merging in its dependency, build-flag and foreign sections.
+    When:    driver/module_build.compile_module, first thing in a module build;
+             driver/dependencies.load_dependencies; tests/test_entrypoint_manifest.py.
+    Expects: folder: the module's folder.
+    Returns: the ModuleManifest. Its dependency sections come from the manifest when it
+             declares any of `dependencies`, `buildFlags`, `nativeSources` or `foreign`,
+             else from a legacy `dependencies.json` (transitional),
+             else they are empty. `allows-foreign` is read
+             hyphenated only; `groups` and `lint` default to {}.
+    Mutates: nothing.
+    Fails:   a `*.json` that cannot be read, does not parse, or is not an object is
+             skipped as a candidate; one lacking any of `name`, `version`, `target` is not
+             a manifest.
+    Errors:  each fatal, so the build fails; without a CES engine, the exception named.
+             E9013 when no file is a full manifest but `<folder>.json` exists and lacks
+             fields, anchored on its opening brace and naming only the missing ones.
+             E9017 (FileNotFoundError) when there is no usable manifest at all. E9044
+             (ValueError) when more than one file is a full manifest. E9001 (ValueError)
+             when the manifest's stem is not its `name`. E9014 when a legacy
+             `dependencies.json` cannot be read or parsed (the original error re-raised).
+             E9014 and E9051 propagate from _parse_module_deps.
 
-    Convention: each module's manifest is named after the module itself
-    (e.g., Networking/Networking.json, Data/Data.json, kernel/ENVZN.json).
-    The compiler scans the folder for `*.json` files (excluding
-    dependencies.json) and uses the one whose `name` field matches its
-    own filename stem. This makes manifest files self-describing — the
-    filename alone identifies which module the file declares.
+    Convention: each module's manifest is named after the module itself (e.g.,
+    Networking/Networking.json, Data/Data.json, kernel/ENVZN.json). The compiler scans the
+    folder for `*.json` files (excluding dependencies.json) and takes the one that
+    declares `name`, `version` and `target`; its filename stem must then match its `name`
+    field, so the filename alone identifies which module the file declares.
     """
     candidates = [p for p in sorted(folder.glob("*.json")) if p.name != "dependencies.json"]
     manifests: list[tuple[Path, dict]] = []
@@ -220,18 +295,18 @@ def load_module_manifest(folder: Path) -> ModuleManifest:
         # — it points at the actual file the user meant, rather than the more
         # generic 9017 "no manifest at all".
         if folder_stem_match_partial is not None and ces._ces:
-            # #15 spans — E9013 rendered `0:0` until 2026-09-23: it passed a
-            # hardcoded line/col and no `at=`, so the report carried no caret at
-            # all and the developer got the file name and nothing else. A
-            # manifest is not Envzn source, so there is no node to point at; the
-            # brace of the incomplete object is the anchor (see _JsonObjectSpan).
+            # E9013 carries a span: with a hardcoded line/col and no `at=`, the
+            # report would carry no caret at all and the developer would get the file
+            # name and nothing else. A manifest is not Envzn source, so there is no
+            # node to point at; the brace of the incomplete object is the anchor (see
+            # _JsonObjectSpan).
             #
-            # `detail` fixes the second half of the same defect: the catalog
-            # message names all three required fields unconditionally, so a
-            # manifest that already declared `name` and `version` was still told
-            # it was "missing fields: name, version, target" — two thirds of that
-            # is wrong, and the developer has to diff the list against their own
-            # file to find which third is real.
+            # `detail` names only the fields actually missing: the catalog message
+            # names all three required fields unconditionally, so a manifest that
+            # already declared `name` and `version` would be told it was "missing
+            # fields: name, version, target" — two thirds of that wrong, and the
+            # developer would have to diff the list against their own file to find
+            # which third is real.
             _missing = [k for k in ("name", "version", "target") if k not in folder_stem_match_data]
             try:
                 _text = folder_stem_match_partial.read_text()
@@ -251,9 +326,8 @@ def load_module_manifest(folder: Path) -> ModuleManifest:
         # Subgroup 6 (9017): no USABLE manifest. Fire 9017 via CES so tooling
         # sees a structured error code rather than just FileNotFoundError.
         #
-        # E9017 IS A RESOURCE DIAGNOSTIC AND CARRIES NO SPAN, DELIBERATELY
-        # (Brian's ruling, 2026-09-23). Two classes of error exist and they want
-        # different shapes: one is about a TOKEN in source, which is what #15
+        # E9017 IS A RESOURCE DIAGNOSTIC AND CARRIES NO SPAN, DELIBERATELY. Two classes of error
+        # exist and they want different shapes: one is about a TOKEN in source, which is what
         # spans are for; the other is about a file, directory or tool that is
         # absent, and has no token to point at because there is no text.
         #
@@ -289,7 +363,7 @@ def load_module_manifest(folder: Path) -> ModuleManifest:
         raise FileNotFoundError(
             f"No module manifest found in {folder}. Expected a "
             f"<ModuleName>.json file with required fields: name, version, target. "
-            f"See ENVZN_CONSTITUTION.md §17 Module system."
+            f"See ENVZN_CONSTITUTION.md §I.N.b."
         )
     if len(manifests) > 1:
         names = ", ".join(p.name for p, _ in manifests)
@@ -317,35 +391,10 @@ def load_module_manifest(folder: Path) -> ModuleManifest:
             f"'Networking.json'). Rename the file or the name field."
         )
 
-    # DESIGN_QUEUE #13 (2026-08-20): `language_version` is OBSOLETE — Envzn has a
-    # single rule set and the 1.x/2.0 split is gone. The key is no longer read for
-    # meaning, but it IS still read to diagnose, because silence here would be the
-    # worst outcome: a module whose manifest still says "1.x" would be compiled
-    # under the strict rules it explicitly did not ask for, and the developer would
-    # meet that as a wall of unrelated diagnostics with nothing naming the cause.
-    #
-    # E9045 is RETARGETED rather than retired (as E4023/E1151 were for LABEL/LOOP):
-    # it fires on any value that is not "2.0" — "1.x" and garbage alike — and stays
-    # silent for "2.0" and for absence, so the ~1,200 manifests still carrying the
-    # key are unaffected and need no sweep.
-    # DEAD-CANDIDATE 2026-10-30 (program-entry design): `language_version` is removed from
-    # every manifest, so there is no value left to diagnose; E9045 is retired with this.
-    # _obsolete_lang = data.get("language_version")
-    # if _obsolete_lang is not None and _obsolete_lang != "2.0":
-    #     if ces._ces:
-    #         ces._ces.report_fatal(9045, str(p), 0, 0,
-    #                               detail=f"got {_obsolete_lang!r}")
-    #     raise ValueError(
-    #         f"`language_version` is obsolete and {p.name} declares "
-    #         f"'{_obsolete_lang}'. Envzn has a single rule set — the 1.x/2.0 split "
-    #         f"was removed. Delete the key from the manifest. See "
-    #         f"ENVZN_CONSTITUTION.md §I.N."
-    #     )
-
-    # V1 Part E manifest merge (2026-05-17): `dependencies`, `foreign`, and
-    # `buildFlags` now live inline in `<ModuleName>.json`. Transitional: if the
-    # manifest declares none of those keys and a legacy `dependencies.json`
-    # exists, read it instead so un-migrated modules keep building.
+    # `dependencies`, `foreign`, and `buildFlags` live inline in
+    # `<ModuleName>.json`. Transitional: if the manifest declares none of those
+    # keys and a legacy `dependencies.json` exists, read it instead so
+    # un-migrated modules keep building.
     _dep_keys = ("dependencies", "buildFlags", "nativeSources", "foreign")
     if any(k in data for k in _dep_keys):
         deps, build_flags, foreign_meta = _parse_module_deps(data, str(p))
@@ -366,8 +415,8 @@ def load_module_manifest(folder: Path) -> ModuleManifest:
         name=data["name"],
         version=data["version"],
         target=data["target"],
-        # Manifest keys are hyphenated (Brian, 2026-10-30). The underscore spelling is
-        # read only until migrations/program_entry/script_c has rewritten every manifest.
+        # Manifest keys are hyphenated; only `allows-foreign` is
+        # read — the underscore spelling is not.
         allows_foreign=bool(data.get("allows-foreign", False)),
         dependencies=deps,
         foreign=foreign_meta,
@@ -380,13 +429,21 @@ def load_module_manifest(folder: Path) -> ModuleManifest:
 
 
 def parse_lint_overrides(lint_block: dict) -> dict[int, str]:
-    """Normalize a manifest `lint` block (`{code-string: severity}`) into the
-    `{int_code: severity}` map the CES lint sink consumes (linter-design.md §4).
-
-    Keys may be written with or without a letter prefix — `"W10061"`, `"E2069"`,
-    or `"10061"` all resolve to the integer code. Values must be one of
-    `off`/`info`/`warn`/`error`. Malformed entries are skipped with a warning
-    rather than failing the run — a typo in lint config must not abort linting."""
+    """Does:    normalizes a manifest `lint` block (`{code-string: severity}`) into the
+             `{int_code: severity}` map the CES lint sink consumes.
+    When:    driver/module_build.compile_module, before parsing, when the CES engine is in
+             lint mode.
+    Expects: lint_block: the manifest's `lint` value. A key may carry letter prefixes:
+             `"W10061"`, `"E2069"` and `"10061"` all resolve to the integer code. A value
+             must be one of `off`/`info`/`warn`/`error`, in any case.
+    Returns: the map; empty when lint_block is not a dict.
+    Mutates: nothing; prints a `warning: lint config` line to stderr for each entry it
+             skips.
+    Fails:   skips an entry whose code is not digits after the prefix, or whose severity
+             is not one of the four, rather than failing the run — a typo in lint
+             config must not stop linting.
+    Errors:  never.
+    """
     from compiler.common.diagnostic_messages import LINT_SEVERITIES
 
     out: dict[int, str] = {}
@@ -409,42 +466,6 @@ def parse_lint_overrides(lint_block: dict) -> dict[int, str]:
     return out
 
 
-# DEAD-CANDIDATE 2026-10-30 (program-entry design §6): entrypoint.json is never read,
-# so nothing calls this; E9034/E9035 are retired with it.
-# def _read_entrypoint_json(path: Path) -> str:
-#     """Parse a sibling `entrypoint.json` and return its `class` field.
-#     E9034 (malformed JSON / not an object) and E9035 (no string `class`)
-#     fire here, exactly as they did before the manifest key existed."""
-#     try:
-#         data = json.loads(path.read_text())
-#     except (json.JSONDecodeError, OSError):
-#         if ces._ces:
-#             ces._ces.report_fatal(9034, str(path), 0, 0)
-#         raise ValueError(
-#             f"entrypoint.json at {path} is malformed JSON. "
-#             f"Expected an object with a 'class' field. "
-#             f"See ENVZN_CONSTITUTION.md §21."
-#         ) from None
-#     if not isinstance(data, dict):
-#         if ces._ces:
-#             ces._ces.report_fatal(9034, str(path), 0, 0)
-#         raise ValueError(
-#             f"entrypoint.json at {path} must be a JSON object "
-#             f"(got {type(data).__name__}). "
-#             f"See ENVZN_CONSTITUTION.md §21."
-#         )
-#     class_name = data.get("class")
-#     if not isinstance(class_name, str) or not class_name:
-#         if ces._ces:
-#             ces._ces.report_fatal(9035, str(path), 0, 0)
-#         raise ValueError(
-#             f"entrypoint.json at {path} must declare a 'class' field of "
-#             f"type string naming the entry class. "
-#             f"See ENVZN_CONSTITUTION.md §21."
-#         )
-#     return class_name
-
-
 class EntrypointWord(NamedTuple):
     """One word of the `entrypoint` block: where it may appear, what it holds, its
     default when left out, and what it means."""
@@ -455,8 +476,8 @@ class EntrypointWord(NamedTuple):
     meaning: str
 
 
-# Every word with a meaning in the manifest's `entrypoint` block, in ONE place
-# (program-entry design §2, Brian 2026-10-30). The parser below reads this table and
+# Every word with a meaning in the manifest's `entrypoint` block, in ONE place.
+# The parser below reads this table and
 # spells no key of its own; the Constitution's Reserved Identifiers Catalog lists the
 # same rows, and tests/test_entrypoint_manifest.py holds the two together.
 ENTRYPOINT_WORDS: dict[str, EntrypointWord] = {
@@ -510,6 +531,15 @@ ENTRYPOINT_WORDS: dict[str, EntrypointWord] = {
 
 
 def _keys_of(place: str) -> frozenset:
+    """Does:    lists the `entrypoint` words that may appear in one place.
+    When:    at import, building _OBJECT_KEYS, _OPTION_KEYS and _COMMAND_KEYS.
+    Expects: place: a place named in ENTRYPOINT_WORDS' `where` column, e.g. "option
+             entry".
+    Returns: the words whose `where` names that place; empty for an unknown place.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return frozenset(w for w, r in ENTRYPOINT_WORDS.items() if place in r.where.split(", "))
 
 
@@ -522,7 +552,17 @@ _RESERVED_OPTION = "help"  # --help is help
 
 
 def _entry_fail(code: int, manifest_path: Path, span: "_JsonObjectSpan", detail: str) -> NoReturn:
-    """Report an `entrypoint` defect and stop the build."""
+    """Does:    reports an `entrypoint` defect and stops the build.
+    When:    every check of the `entrypoint` block: parse_entrypoint, _parse_option,
+             _parse_commands, _check_commands, _check_aliases_and_order.
+    Expects: code: the diagnostic number. manifest_path: the manifest. span: where in it.
+             detail: what is wrong.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code>, fatal, so the build fails; without a CES engine, a ValueError naming
+             the manifest, the detail and the code.
+    """
     if ces._ces:
         ces._ces.report_fatal(code, str(manifest_path), span.line, span.col, at=span, detail=detail)
     raise ValueError(
@@ -534,9 +574,33 @@ def _entry_fail(code: int, manifest_path: Path, span: "_JsonObjectSpan", detail:
 def _parse_option(
     name: str, entry: object, manifest_path: Path, span: "_JsonObjectSpan"
 ) -> OptionSpec:
-    """One `options` entry, checked against the manifest alone (E9066, E9068)."""
+    """Does:    reads one `options` entry into an OptionSpec, checked against the manifest
+             alone.
+    When:    parse_entrypoint, for each entry of the `options` object.
+    Expects: name: the entry's key, the options field it describes. entry: its value.
+             manifest_path, span: where a diagnostic points.
+    Returns: the OptionSpec; `help`, `alias` and `forward` default to "", the three flags
+             to False. `type` and `forward` are stripped.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  each fatal through _entry_fail. E9066 when the entry is not an object, holds
+             an unknown key, lacks a non-blank string `type`, has a non-string `help` or
+             `alias`, a non-boolean `required`/`positional`/`command`, or a blank or
+             non-string `forward`. E9067 when the alias is not one letter or is `h` (the
+             help). E9068 when the option is named `help`, is a positional or required
+             boolean, a positional with `forward`, or a `command` field that is also
+             positional, aliased, forwarded or required.
+    """
 
     def bad(detail: str) -> NoReturn:
+        """Does:    reports an E9066 defect in this option entry.
+        When:    _parse_option, for each shape check it fails.
+        Expects: detail: what is wrong; the option's name is prefixed.
+        Returns: never.
+        Mutates: nothing.
+        Fails:   never returns.
+        Errors:  E9066 through _entry_fail, fatal, so the build fails.
+        """
         _entry_fail(9066, manifest_path, span, f"option {name!r}: {detail}")
 
     if not isinstance(entry, dict):
@@ -600,8 +664,15 @@ def _parse_option(
 
 
 def _scopes(option: OptionSpec, commands: tuple) -> "set[str] | None":
-    """The commands an option belongs to; None for a global (every command, or a
-    program without commands)."""
+    """Does:    finds the commands an option belongs to: those whose `options` list names it.
+    When:    _check_aliases_and_order.
+    Expects: option: an OptionSpec. commands: the CommandSpecs, possibly empty.
+    Returns: the command words; None for a global option (listed by no command, or a
+             program without commands).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     owners = {c.word for c in commands if option.name in c.options}
     return owners or None
 
@@ -609,10 +680,22 @@ def _scopes(option: OptionSpec, commands: tuple) -> "set[str] | None":
 def _check_aliases_and_order(
     options: tuple, commands: tuple, manifest_path: Path, span: "_JsonObjectSpan"
 ) -> None:
-    """Across the options: an alias is used once within any command line (E9067); a
-    required positional never follows an optional one within a command, and a program
-    with commands has no global positional (E9068). Each alias's own shape was checked
-    as it was read."""
+    """Does:    checks rules that span options: an alias is used once within any command
+             line, a program with commands has no global positional, and within a
+             command a required positional never follows an optional one.
+    When:    parse_entrypoint, after _check_commands.
+    Expects: options: the parsed OptionSpecs, each alias's own shape already checked.
+             commands: the CommandSpecs, possibly empty. manifest_path, span: where a
+             diagnostic points.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  each fatal through _entry_fail. E9067 when two options share an alias and
+             either is global or they share a command. E9068 for a global positional in a
+             program with commands, and for a required positional after an optional one,
+             in options order, within each command (or across all options without
+             commands).
+    """
     for i, a in enumerate(options):
         for b in options[i + 1 :]:
             if not a.alias or a.alias != b.alias:
@@ -654,9 +737,29 @@ def _check_aliases_and_order(
 
 
 def _parse_commands(block: object, manifest_path: Path, span: "_JsonObjectSpan") -> tuple:
-    """The `commands` block (E9065): command words, each with only help and options."""
+    """Does:    reads the `commands` block into CommandSpecs: each command word with only its
+             help and the options it takes.
+    When:    parse_entrypoint, when the object holds `commands`.
+    Expects: block: the `commands` value. manifest_path, span: where a diagnostic points.
+    Returns: a tuple of CommandSpec, in the block's order; `help` defaults to "" and
+             `options` to ().
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E9065 through _entry_fail, fatal, so the build fails: the block is not a
+             non-empty object, a word is not lower-case letters, digits and `-` starting
+             with a letter, an entry is not an object or holds an unknown key, `help` is
+             not a string, or `options` is not a list of distinct non-empty names.
+    """
 
     def bad(detail: str) -> NoReturn:
+        """Does:    reports an E9065 defect in the `commands` block.
+        When:    _parse_commands, for each check it fails.
+        Expects: detail: what is wrong.
+        Returns: never.
+        Mutates: nothing.
+        Fails:   never returns.
+        Errors:  E9065 through _entry_fail, fatal, so the build fails.
+        """
         _entry_fail(9065, manifest_path, span, detail)
 
     if not isinstance(block, dict) or not block:
@@ -689,7 +792,17 @@ def _parse_commands(block: object, manifest_path: Path, span: "_JsonObjectSpan")
 def _check_commands(
     options: tuple, commands: tuple, manifest_path: Path, span: "_JsonObjectSpan"
 ) -> None:
-    """The command field and the commands block come together (E9068)."""
+    """Does:    checks that the command field and the `commands` block come together.
+    When:    parse_entrypoint, after the options and commands are read.
+    Expects: options: the parsed OptionSpecs. commands: the CommandSpecs, possibly empty.
+             manifest_path, span: where a diagnostic points.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E9068 through _entry_fail, fatal, so the build fails: commands with no
+             `"command": true` option, such an option with no commands, two such options,
+             or a command that lists the command field among its options.
+    """
     fields = [o for o in options if o.command]
     if commands and not fields:
         _entry_fail(
@@ -729,10 +842,26 @@ def _check_commands(
 def parse_entrypoint(
     value: object, manifest: ModuleManifest, manifest_path: Path, span: "_JsonObjectSpan"
 ) -> EntryPoint:
-    """The manifest's `entrypoint`, in either form (program-entry design §2): a string
-    naming the entry class, or an object with `start` and optionally `options` and
-    `after-double-dash`. Everything checkable from the manifest alone is checked here;
-    the checks against the options class's fields run in the analyzer."""
+    """Does:    reads the manifest's `entrypoint`, in either form: a
+             string naming the entry class, or an object with `start` and optionally
+             `options`, `commands` and `after-double-dash`.
+    When:    load_entrypoint_manifest, when the manifest has the key;
+             tests/test_entrypoint_manifest.py.
+    Expects: value: the `entrypoint` value. manifest: the module's manifest, for its name.
+             manifest_path, span: where a diagnostic points.
+    Returns: the EntryPoint: the class name, the options, `after_double_dash` stripped or
+             None, and the commands. A non-object value gives an EntryPoint with the class
+             name alone.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E9065 through _entry_fail, fatal, so the build fails: an unknown key, no
+             `start` or a non-string one, a blank or non-string `after-double-dash`, or
+             `options` that is not an object. E9055, E9056, E9057 and W9059 come from
+             _parse_entrypoint_key; E9065 to E9068 from the option and command checks.
+
+    Everything checkable from the manifest alone is checked here; the checks against the
+    options class's fields run in the analyzer.
+    """
     if not isinstance(value, dict):
         return EntryPoint(class_name=_parse_entrypoint_key(value, manifest, manifest_path, span))
     unknown = sorted(set(value) - _OBJECT_KEYS)
@@ -783,11 +912,19 @@ def parse_entrypoint(
 def _parse_entrypoint_key(
     value: object, manifest: ModuleManifest, manifest_path: Path, span: _JsonObjectSpan
 ) -> str:
-    """Validate the manifest's `entrypoint` value and return the class part.
-
-    Full form `<module>::<Class>::start`; the short forms `<Class>` and
-    `<Class>::start` are accepted with W9059. E9055 malformed, E9056 method
-    is not `start`, E9057 module part is not this module."""
+    """Does:    validates an entry-class string and returns its class part.
+    When:    parse_entrypoint, for a string `entrypoint` and for the object's `start`.
+    Expects: value: the string; any other type is malformed. manifest: the module's
+             manifest, for its name. manifest_path, span: where a diagnostic points.
+    Returns: the class name. The full form is `<module>::<Class>::start`; the short forms
+             `<Class>` and `<Class>::start` are accepted with W9059.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  each fatal, so the build fails; without a CES engine, a ValueError. E9055 when
+             the value is not a string of 1–3 non-empty `::` parts free of whitespace;
+             E9056 when the method part is not `start`; E9057 when the module part is not
+             this module. W9059, a warning, for a short form.
+    """
     src = str(manifest_path)
     parts = value.split("::") if isinstance(value, str) else []
     if (
@@ -807,7 +944,7 @@ def _parse_entrypoint_key(
         raise ValueError(
             f'manifest {manifest_path.name}: "entrypoint" must be '
             f'"<module>::<Class>::start" (got {value!r}). '
-            f"See ENVZN_CONSTITUTION.md §21."
+            f"See ENVZN_CONSTITUTION.md §I.N.c.v."
         )
     module: str | None = None
     method: str | None = None
@@ -823,7 +960,7 @@ def _parse_entrypoint_key(
         raise ValueError(
             f"manifest {manifest_path.name}: the entry method must be "
             f"`start` (the TaskStarter contract), got {method!r}. "
-            f"See ENVZN_CONSTITUTION.md §21."
+            f"See ENVZN_CONSTITUTION.md §I.N.c.v."
         )
     if module is not None and module != manifest.name:
         if ces._ces:
@@ -838,7 +975,7 @@ def _parse_entrypoint_key(
         raise ValueError(
             f'manifest {manifest_path.name}: "entrypoint" names module '
             f"{module!r}, but this module is {manifest.name!r}. "
-            f"See ENVZN_CONSTITUTION.md §21."
+            f"See ENVZN_CONSTITUTION.md §I.N.c.v."
         )
     if len(parts) < 3:
         if ces._ces:
@@ -860,8 +997,16 @@ _STACK_FORM = re.compile(r"[1-9][0-9]*[KM]")
 
 
 def parse_thread_stack_size(value: object) -> tuple[int | None, str]:
-    """Validate a "thread-stack-size" value: `<n>K` or `<n>M`, 512K to 32M, a
-    multiple of 16K (§9.9 ruling 3). Returns `(bytes, "")`, or `(None, why)`."""
+    """Does:    validates a "thread-stack-size" value: `<n>K` or `<n>M`, 512K to 32M, a
+             multiple of 16K.
+    When:    load_thread_stack_size; tests/test_thread_stack_size.py.
+    Expects: value: the manifest value, of any type.
+    Returns: `(bytes, "")` when valid, else `(None, why)` with the reason as a clause.
+    Mutates: nothing.
+    Fails:   returns `(None, why)` for a non-string, a malformed size, one below 512K or
+             above 32M, or one that is not a whole number of 16K pages.
+    Errors:  never.
+    """
     if not isinstance(value, str) or not _STACK_FORM.fullmatch(value):
         return None, 'write a size like "8M" or "512K"'
     n = int(value[:-1]) * (1024 if value[-1] == "K" else 1024 * 1024)
@@ -875,11 +1020,21 @@ def parse_thread_stack_size(value: object) -> tuple[int | None, str]:
 
 
 def load_thread_stack_size(folder: Path, manifest: ModuleManifest) -> int | None:
-    """The executable's thread stack size in bytes, or None for the 8 MB default.
+    """Does:    reads the executable's thread stack size in bytes.
+    When:    driver/module_build.compile_module, after the entry point, storing it as
+             manifest.thread_stack_bytes.
+    Expects: folder: the module's folder. manifest: its manifest.
+    Returns: the size in bytes; None when the manifest does not set it (the 8 MB default).
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E9060, anchored on the `"thread-stack-size"` key, when the value is
+             malformed or out of range, or when a library sets it: only an executable has
+             threads of its own to size. Fatal, so the build fails; without a CES engine,
+             a ValueError.
 
-    It sizes every task thread (`ev_thread_start`) and, through the link, the
-    main thread on macOS. E9060 when the value is malformed or out of range, or
-    when a library sets it: only an executable has threads of its own to size."""
+    It sizes every task thread (`ev_thread_start`) and, through the link, the main thread
+    on macOS.
+    """
     value = manifest.thread_stack_size
     if value is None:
         return None
@@ -906,15 +1061,27 @@ def load_thread_stack_size(folder: Path, manifest: ModuleManifest) -> int | None
 
 
 def load_entrypoint_manifest(folder: Path, manifest: ModuleManifest) -> EntryPoint | None:
-    """Resolve the entry class of a module.
+    """Does:    resolves the entry class of a module from the manifest's `entrypoint` key.
+    When:    driver/module_build.compile_module, after the manifest is loaded and the
+             target checked.
+    Expects: folder: the module's folder. manifest: its manifest.
+    Returns: the EntryPoint for an executable module (from parse_entrypoint); None for a
+             module that is not an executable and declares none.
+    Mutates: nothing.
+    Fails:   never quietly. A leftover `entrypoint.json` is never read; it is only named
+             in E9032's detail.
+    Errors:  each fatal, so the build fails; without a CES engine, the exception named.
+             E9033 (ValueError) when a `shared_library` declares the key. E9032
+             (FileNotFoundError) when an executable has no key. E9055–E9057, W9059 and
+             E9065–E9068 propagate from parse_entrypoint.
 
     The manifest's `entrypoint` key is the only way to name the entry class
-    (program-entry design, 2026-10-30; `entrypoint.json` is retired and never
-    read). The key is a string, `<module>::<Class>::start`, or an object with
-    `start` and, for a program that takes arguments, `options`, `commands` and
-    `after-double-dash` (parse_entrypoint).
+    (`entrypoint.json` is retired and never read). The key is a string,
+    `<module>::<Class>::start`, or an object with `start` and, for a program
+    that takes arguments, `options`, `commands` and `after-double-dash`
+    (parse_entrypoint).
 
-    Per CONSTITUTION §21 (Entry Point and System Singleton):
+    Per CONSTITUTION I.N.c.v (the program entry):
       - `target: "executable"` MUST declare an entry point — E9032.
       - `target: "shared_library"` MUST NOT declare one — E9033.
       - the key must be 1–3 non-empty `::` parts (E9055), its method part
@@ -922,12 +1089,10 @@ def load_entrypoint_manifest(folder: Path, manifest: ModuleManifest) -> EntryPoi
         short form is accepted with warning W9059.
       - the object form's own rules are E9065–E9068.
 
-    Returns the `EntryPoint` for an executable module; `None` for a
-    non-executable module that declares none.
-
     Semantic checks against the program AST (the class exists, IMPLEMENTS
     TaskStarter or TaskStarterWithOptions, declares no INIT) run later in the
-    analyzer pass (E9036, E9037, E9069), where the program is available."""
+    analyzer pass (E9036, E9037, E9069), where the program is available.
+    """
     is_executable = manifest.target == "executable"
     is_library = manifest.target == "shared_library"
     manifest_path = folder / f"{manifest.name}.json"
@@ -938,20 +1103,26 @@ def load_entrypoint_manifest(folder: Path, manifest: ModuleManifest) -> EntryPoi
     key_span = _JsonObjectSpan.key(text, "entrypoint")
     has_key = manifest.entrypoint is not None
     file_path = folder / "entrypoint.json"
-    # Program-entry design (Brian, 2026-10-30): `entrypoint.json` is RETIRED; the
+    # Program-entry design: `entrypoint.json` is RETIRED; the
     # manifest's key is the only way to name the entry class. A leftover file is never
     # read, and is named in E9032's detail when it is all a module has.
     stale_file = file_path.exists()
-    has_file = False
+    # DEAD-CANDIDATE 2026-12-03 — `has_file` was the constant False, so every arm below that
+    # needed it true (the file-only and both-named library cases) never ran; each condition
+    # now drops it, its original kept as a comment directly above. Remove after a clean
+    # full run:
+    # has_file = False
 
-    if is_library and (has_key or has_file):
+    # if is_library and (has_key or has_file):
+    if is_library and has_key:
         # Libraries are loaded by other modules, never invoked as programs.
-        if has_key and has_file:
-            _which = 'the manifest declares "entrypoint" and entrypoint.json exists'
-        elif has_key:
-            _which = 'the manifest declares "entrypoint"'
-        else:
-            _which = "entrypoint.json exists"
+        # if has_key and has_file:
+        #     _which = 'the manifest declares "entrypoint" and entrypoint.json exists'
+        # elif has_key:
+        #     _which = 'the manifest declares "entrypoint"'
+        # else:
+        #     _which = "entrypoint.json exists"
+        _which = 'the manifest declares "entrypoint"'
         if ces._ces:
             if has_key:
                 ces._ces.report_fatal(
@@ -962,18 +1133,19 @@ def load_entrypoint_manifest(folder: Path, manifest: ModuleManifest) -> EntryPoi
                     at=key_span,
                     detail=_which,
                 )
-            else:
-                ces._ces.report_fatal(9033, str(file_path), 0, 0, detail=_which)
+            # else:
+            #     ces._ces.report_fatal(9033, str(file_path), 0, 0, detail=_which)
         raise ValueError(
             f"shared_library module at {folder} declares an entry point "
             f"({_which}) — libraries are loaded by other modules, not "
             f"invoked as programs. Remove the entry point or change target "
-            f"to executable. See ENVZN_CONSTITUTION.md §21."
+            f"to executable. See ENVZN_CONSTITUTION.md §I.N.c.v."
         )
     if not is_executable:
         return None
 
-    if not has_key and not has_file:
+    # if not has_key and not has_file:
+    if not has_key:
         retired = (
             " (entrypoint.json is retired and no longer read: move its class into the key)"
             if stale_file
@@ -991,7 +1163,7 @@ def load_entrypoint_manifest(folder: Path, manifest: ModuleManifest) -> EntryPoi
         raise FileNotFoundError(
             f"Executable module at {folder} requires an entry point: add "
             f'"entrypoint": "{manifest.name}::Main::start" to '
-            f"{manifest.name}.json. See ENVZN_CONSTITUTION.md §21."
+            f"{manifest.name}.json. See ENVZN_CONSTITUTION.md §I.N.c.v."
         )
 
     class_name: str | None = None
@@ -999,24 +1171,6 @@ def load_entrypoint_manifest(folder: Path, manifest: ModuleManifest) -> EntryPoi
     if has_key:
         parsed = parse_entrypoint(manifest.entrypoint, manifest, manifest_path, key_span)
         class_name = parsed.class_name
-    # DEAD-CANDIDATE 2026-10-30: has_file is always False (the file is never read), so
-    # this branch and E9058 cannot fire.
-    # if has_file:
-    #     file_class = _read_entrypoint_json(file_path)
-    #     if class_name is not None and file_class != class_name:
-    #         if ces._ces:
-    #             ces._ces.report_fatal(
-    #                 9058, str(manifest_path), key_span.line, key_span.col,
-    #                 at=key_span,
-    #                 detail=f"manifest names {class_name!r}, "
-    #                        f"entrypoint.json names {file_class!r}")
-    #         raise ValueError(
-    #             f"manifest {manifest_path.name} names entry class "
-    #             f"{class_name!r} but entrypoint.json names {file_class!r}. "
-    #             f"Remove entrypoint.json or make the two agree. "
-    #             f"See ENVZN_CONSTITUTION.md §21.")
-    #     if class_name is None:
-    #         class_name = file_class
     assert class_name is not None
     if parsed is not None:
         return parsed

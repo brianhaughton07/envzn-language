@@ -1,147 +1,37 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/stmt_control.py — recursive-descent parser
+# compiler/parse/parser/stmt_control.py — control-flow statements and blocks
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   StmtControlMixin: control-flow statements, the loop and nesting
+#   counters, and brace blocks with their layout checks.
+#   One of the seven mixins that `shell.Parser` composes. It reads and writes the shared
+#   parser state through `self` (typed for mypy by `_surface.ParserSurface`).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   class StmtControlMixin
+#     parse_if() / _check_decl_placement()
+#     _enter_loop() / _exit_loop()
+#     _render_tokens_verbatim() / _capture_balanced() / _consume_open_paren()
+#     _validate_compound_paren_rule() / _parse_control_flow_cond()
+#     parse_hotloop() / parse_label_stmt()
+#     parse_while() / parse_synchronized() / parse_unsafe_block()
+#     parse_concurrent() / parse_concurrent_detached() / parse_parallel()
+#     parse_for() / _parse_cstyle_for()
+#     parse_assert() / parse_unreachable() / parse_snapshot() / parse_stacktrace()
+#     parse_loop_stmt() / parse_super_stmt()
+#     parse_until_loop() / parse_do_while() / parse_repeat()
+#     _parse_type_check_match() / parse_match() / _parse_when_pattern()
+#     parse_throw()
+#     parse_when_implements() / _parse_when_else_arm() / _parse_when_do_else_tail()
+#     parse_try() / _sync_to_class_member_or_end()
+#     _enter_nest() / parse_block()
+#     _check_one_statement_per_line() / _check_continuation_layout()
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.stmt_control — control-flow statements and blocks."""
 
 from __future__ import annotations
 
@@ -175,12 +65,11 @@ class StmtControlMixin(_MixinBase):
         analyze/empty_block_diagnostics.py), not a parse rule.
         """
         if_tok = self.expect(TK.KEYWORD, "IF")
-        # W10085 (nested-IF-depth) — RETIRED 2026-06-25. Disabled 2026-05-20
-        # (fired too often on legitimately-nested guards in numeric/parser code,
-        # and the interactive prompt was more friction than lint value), then
-        # formally retired as a subjective style nag. The `_if_depth` counter
-        # that fed it (and the analyzer's `_max_if_depth` helper) are removed;
-        # live W10001 (empty-block, below) is unaffected.
+        # W10085 (nested-IF-depth) is RETIRED: it fired too often on
+        # legitimately-nested guards in numeric/parser code, and its interactive
+        # prompt was more friction than lint value; a subjective style nag. The
+        # `_if_depth` counter that fed it (and the analyzer's `_max_if_depth`
+        # helper) are removed; live W10001 (empty-block, below) is unaffected.
         cond = self._parse_control_flow_cond("THEN")
         body = self.parse_block(scope_kind="IF then-arm")
         # Empty IF / ELSE / ELSE-IF bodies are a semantic smell owned by
@@ -192,7 +81,7 @@ class StmtControlMixin(_MixinBase):
 
         while self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE":
             self._check_continuation_layout(self.peek())  # AMB-009 (ELSE / ELSE IF)
-            _ec_tok = self.peek()  # #15 Phase 2 — the ELSE token
+            _ec_tok = self.peek()  # the ELSE token
             self.advance()
             if self.peek().kind == TK.KEYWORD and self.peek().value == "IF":
                 self.advance()
@@ -206,7 +95,7 @@ class StmtControlMixin(_MixinBase):
         return IfStmt(self.spanned(IfClause(cond, body), if_tok), elif_clauses, else_body)
 
     def _check_decl_placement(self, decl_kind: str, t) -> None:
-        """Does:    checks a top-level declaration against the role of the file it is in (§17).
+        """Does:    checks a top-level declaration against the role of the file it is in (I.N.g).
         When:    decl_toplevel.parse_program, at each CLASS, ENUM, INTERFACE, GROUP and STRUCT
                  keyword.
         Expects: decl_kind: 'CLASS', 'ENUM', 'INTERFACE', 'GROUP' or 'STRUCT'. t: the declaration's
@@ -279,7 +168,7 @@ class StmtControlMixin(_MixinBase):
 
     @staticmethod
     def _render_tokens_verbatim(toks: list["Token"]) -> str:
-        """Does:    rebuilds approximate source text from a token slice (Bug #22).
+        """Does:    rebuilds approximate source text from a token slice.
         When:    _capture_balanced, for FOREIGN_TYPE (...) verbatim capture.
         Expects: toks: the captured tokens, in order.
         Returns: the text: word-like tokens (IDENT, KEYWORD, INT_LIT) separated by one space,
@@ -289,7 +178,7 @@ class StmtControlMixin(_MixinBase):
         Fails:   never; original whitespace is not recovered.
         Errors:  never.
 
-        Sufficient for the kernel C++ patterns that motivate Bug #22; if more exotic whitespace ever
+        Sufficient for the kernel C++ patterns FOREIGN_TYPE captures; if more exotic whitespace ever
         matters, switch to source-offset slicing.
         """
         out: list[str] = []
@@ -309,7 +198,7 @@ class StmtControlMixin(_MixinBase):
 
     def _capture_balanced(self, open_kind: "TK", close_kind: "TK") -> str:
         """Does:    consumes tokens up to the matching close delimiter, balancing nested pairs, and
-                 returns the text between (Bug #22).
+                 returns the text between.
         When:    decl_class (a field's FOREIGN_TYPE (...)) and
                  decl_toplevel.parse_foreign_type_bind_decl, after the opening `(`.
         Expects: open_kind, close_kind: the delimiter pair; the opening one is already consumed.
@@ -347,7 +236,7 @@ class StmtControlMixin(_MixinBase):
         return self._render_tokens_verbatim(captured).strip()
 
     def _consume_open_paren(self) -> bool:
-        """Does:    consumes an optional `(` after a control-flow keyword (Bug #10).
+        """Does:    consumes an optional `(` after a control-flow keyword.
         When:    parse_for, parse_loop_stmt and parse_synchronized, right after their keyword.
         Expects: nothing; the keyword is consumed.
         Returns: True when a `(` was consumed, and the caller must then `expect(RPAREN)` before the
@@ -427,7 +316,13 @@ class StmtControlMixin(_MixinBase):
                     if needs_wrap and not getattr(operand, "was_parenthesized", False):
                         line = getattr(operand, "line", None) or self.peek().line
                         if ces._ces:
-                            ces._ces.report_fatal(1091, self.source_file, line, 0)
+                            ces._ces.report_fatal(
+                                1091,
+                                self.source_file,
+                                line,
+                                getattr(operand, "col", 0) or 0,
+                                at=operand,
+                            )
                         raise SyntaxError(
                             f"Line {line}: compound condition: non-atomic "
                             f"clause must be paren-wrapped. {side.capitalize()} "
@@ -498,11 +393,10 @@ class StmtControlMixin(_MixinBase):
                  parse_for's and parse_while's diagnostics propagate.
 
         The analyzer proves each affine array access in range once, up front, and the body runs
-        unchecked. HOTLOOP is a suggestion (I.H.iii(f), 2026-10-09): one the analyzer cannot prove
-        keeps its checks rather than failing, so the floor is kept either way. It applies to a
-        counted loop, or to the N-D coordinate iterator `FOR (i, j) IN g` (2026-09-24, D5 of
-        proven-at-elision-design.md), whose bounds ARE the extents. E1149 is the one HOTLOOP error
-        left.
+        unchecked. HOTLOOP is a suggestion (I.H.iii(f)): one the analyzer cannot prove keeps its
+        checks rather than failing, so the floor is kept either way. It applies to a counted
+        loop, or to the N-D coordinate iterator `FOR (i, j) IN g`, whose bounds ARE the extents.
+        E1149 is the one HOTLOOP error left.
         """
         hot_tok = self.expect(TK.KEYWORD, "HOTLOOP")
         nxt = self.peek()
@@ -539,16 +433,16 @@ class StmtControlMixin(_MixinBase):
         loop.hot = True
         return loop
 
-    # #69 LABEL — the statements it may prefix. Every loop form plus a bare
-    # block (Brian re-confirmed the full set 2026-08-18): a loop that can be
+    # LABEL — the statements it may prefix. Every loop form plus a bare
+    # block: a loop that can be
     # BREAK-ed normally but not labelled would be an inconsistency a developer
     # hits by accident, and the bare block is the early-exit ladder that replaces
-    # C's `goto cleanup`. FOREACH is absent because it was withdrawn (#68).
+    # C's `goto cleanup`. FOREACH is absent because it was withdrawn.
     _LABELLABLE = ("LOOP", "REPEAT", "FOR", "WHILE", "UNTIL", "DO")
 
     def parse_label_stmt(self):
         """Does:    parses `LABEL <name> <loop-or-block>` and sets `.label` on the statement, so
-                 `BREAK <name>` / `CONTINUE <name>` can target it (#69, I.H.iii(e)).
+                 `BREAK <name>` / `CONTINUE <name>` can target it (I.H.iii(e)).
         When:    _parse_keyword_leading_stmt, on LABEL.
         Expects: nothing; the cursor is at LABEL.
         Returns: the loop statement (LOOP, REPEAT, FOR, WHILE, UNTIL or DO), or a BlockStmt for a
@@ -643,13 +537,13 @@ class StmtControlMixin(_MixinBase):
         return WhileStmt(cond, body)
 
     def parse_synchronized(self) -> SynchronizedStmt:
-        # Bug #38: SYNCHRONIZED <mutex-expr> { body }.
+        # SYNCHRONIZED <mutex-expr> { body }.
         # The mutex-expression evaluates to a Mutex (or REFERENCE Mutex)
         # whose `native` _cxxmutex field becomes the std::lock_guard target
         # at emit time. Body parses as a normal block; not a loop, so no
         # _enter_loop / _exit_loop guard.
         """Does:    parses `SYNCHRONIZED <mutex-expr> { body }`, with optional parens around the
-                 expression (Bug #38).
+                 expression.
         When:    _parse_keyword_leading_stmt, on SYNCHRONIZED.
         Expects: nothing; the cursor is at SYNCHRONIZED.
         Returns: a SynchronizedStmt of the mutex expression and the body.
@@ -674,7 +568,7 @@ class StmtControlMixin(_MixinBase):
         # statement within the body spawns a task. On block exit, every
         # spawned task has joined or been cancelled. First-task failure
         # cancels siblings and propagates. Spec at
-        # ENVZN_CONSTITUTION.md §12 + §28.6.
+        # ENVZN_CONSTITUTION.md I.L.i.
         """Does:    parses `CONCURRENT { body }`, a structured-concurrency scope (V1 Part H).
         When:    _parse_keyword_leading_stmt, on CONCURRENT.
         Expects: nothing; the cursor is at CONCURRENT.
@@ -685,7 +579,7 @@ class StmtControlMixin(_MixinBase):
 
         The body runs on the calling thread; each PARALLEL { ... } inside it spawns a task, and on
         block exit every task has joined or been cancelled. The first task failure cancels its
-        siblings and propagates (ENVZN_CONSTITUTION.md §12 + §28.6).
+        siblings and propagates (ENVZN_CONSTITUTION.md I.L.i).
         """
         tok = self.expect(TK.KEYWORD, "CONCURRENT")
         body = self.parse_block()
@@ -711,12 +605,11 @@ class StmtControlMixin(_MixinBase):
         return self.spanned(UnsafeStmt(body), tok)
 
     def parse_concurrent_detached(self) -> ConcurrentStmt:
-        # V1 Part H.2.6 (2026-05-27): DETACHED CONCURRENT is deferred to V2.
+        # DETACHED CONCURRENT is deferred to V2.
         # The DETACHED keyword stays reserved so user code can't rebind the
         # name; the parser rejects any use with a V2-reserved diagnostic so
         # the surface is visible even though the semantics aren't lifted.
-        """Does:    rejects `DETACHED CONCURRENT`, which is reserved for V2 (V1 Part H.2.6,
-                 2026-05-27).
+        """Does:    rejects `DETACHED CONCURRENT`, which is reserved for V2.
         When:    _parse_keyword_leading_stmt, on DETACHED.
         Expects: nothing; the cursor is at DETACHED.
         Returns: never.
@@ -739,13 +632,13 @@ class StmtControlMixin(_MixinBase):
         )
 
     def parse_parallel(self) -> ParallelStmt:
-        # V1 Part H.2.6 (2026-05-27): PARALLEL { body } task-launch statement.
+        # PARALLEL { body } task-launch statement.
         # Only legal inside a (transitively) enclosing CONCURRENT block —
         # the analyzer enforces this with E4105. The body runs as a task
         # on a new OS thread; the spawned task registers with the
         # innermost enclosing CONCURRENT scope (flat join model). Spec at
-        # ENVZN_CONSTITUTION.md §12.
-        """Does:    parses `PARALLEL { body }`, a task launch (V1 Part H.2.6, 2026-05-27).
+        # ENVZN_CONSTITUTION.md I.L.ii.
+        """Does:    parses `PARALLEL { body }`, a task launch.
         When:    _parse_keyword_leading_stmt, on PARALLEL.
         Expects: nothing; the cursor is at PARALLEL.
         Returns: a ParallelStmt, spanned from the keyword.
@@ -755,7 +648,7 @@ class StmtControlMixin(_MixinBase):
 
         Legal only inside an enclosing CONCURRENT block, which the analyzer enforces (E4105). The
         body runs as a task on a new OS thread and registers with the innermost CONCURRENT scope
-        (flat join model, ENVZN_CONSTITUTION.md §12).
+        (flat join model, ENVZN_CONSTITUTION.md I.L.ii).
         """
         tok = self.expect(TK.KEYWORD, "PARALLEL")
         body = self.parse_block()
@@ -763,8 +656,8 @@ class StmtControlMixin(_MixinBase):
 
     def parse_for(self) -> "ForStmt | ForInStmt | CStyleForStmt | NdForEachStmt":
         """Does:    parses every FOR form: the range `FOR i = lo TO|UNTIL hi [STEP s]`,
-                 `FOR x IN c`, the N-D coordinate walk `FOR (i, j) IN g` (#31), and the C-style
-                 `FOR T i = init; cond; step` (Bug #10), each with optional parens.
+                 `FOR x IN c`, the N-D coordinate walk `FOR (i, j) IN g`, and the C-style
+                 `FOR T i = init; cond; step`, each with optional parens.
         When:    _parse_keyword_leading_stmt, on FOR; parse_hotloop and parse_label_stmt.
         Expects: nothing; the cursor is at FOR.
         Returns: a ForStmt (exclusive for UNTIL, step or None), a ForInStmt, an NdForEachStmt, or
@@ -781,8 +674,8 @@ class StmtControlMixin(_MixinBase):
         the variable, the C-style form has the variable name after a type.
         """
         for_tok = self.expect(TK.KEYWORD, "FOR")
-        had_paren = self._consume_open_paren()  # Bug #10: optional parens
-        # Bug #10: disambiguate C-style FOR `FOR <typeref> <ident> = ...; ...; ...`
+        had_paren = self._consume_open_paren()  # optional parens
+        # Disambiguate C-style FOR `FOR <typeref> <ident> = ...; ...; ...`
         # from range/in form `FOR <ident> = ...` / `FOR <ident> IN ...`. The
         # first token after FOR (and any optional `(`) is either a typeref or a
         # var name; we look at the second token to decide. Range/in forms have
@@ -792,9 +685,9 @@ class StmtControlMixin(_MixinBase):
         if is_cstyle:
             return self._parse_cstyle_for(for_tok, had_paren)
         var = self.expect(TK.IDENT).value
-        # #31 dense N-D coordinate iterator `FOR (i, j) IN grid` — a comma after
+        # Dense N-D coordinate iterator `FOR (i, j) IN grid` — a comma after
         # the first loop var marks the multi-coordinate form (one var per axis,
-        # walked column-major). The leading `(` was eaten as the optional Bug-#10
+        # walked column-major). The leading `(` was eaten as the optional
         # paren; close it here before `IN`.
         if self.peek().kind == TK.COMMA:
             coords = [var]
@@ -894,7 +787,13 @@ class StmtControlMixin(_MixinBase):
             _s = _int_const(step)
             if _f is not None and _t is not None and _s is not None:
                 if (_f < _t and _s <= 0) or (_f > _t and _s >= 0):
-                    ces._ces.report_fatal(4025, self.source_file, step_line, 0)
+                    ces._ces.report_fatal(
+                        4025,
+                        self.source_file,
+                        getattr(step, "line", 0) or step_line,
+                        getattr(step, "col", 0) or 0,
+                        at=step,
+                    )
         if had_paren:
             self.expect(TK.RPAREN)
         self._enter_loop()
@@ -905,8 +804,7 @@ class StmtControlMixin(_MixinBase):
         return ForStmt(var, from_expr, to_expr, body, exclusive, step)
 
     def _parse_cstyle_for(self, for_tok, had_paren: bool) -> CStyleForStmt:
-        """Does:    parses the C-style `FOR <type> <name> = <init>; <cond>; <step> { body }`
-                 (Bug #10).
+        """Does:    parses the C-style `FOR <type> <name> = <init>; <cond>; <step> { body }`.
         When:    parse_for, once the second token after FOR shows a typed declaration.
         Expects: for_tok: the FOR token, whose line the header must stay on. had_paren: True when
                  parse_for consumed a `(` after FOR.
@@ -970,8 +868,7 @@ class StmtControlMixin(_MixinBase):
         return CStyleForStmt(init, cond, step, body)
 
     def parse_assert(self) -> AssertStmt:
-        """Does:    parses `ASSERT(<cond>) => <msg>` and the always-on `ASSERT!(<cond>) => <msg>`
-                 (Bug #14 / #4).
+        """Does:    parses `ASSERT(<cond>) => <msg>` and the always-on `ASSERT!(<cond>) => <msg>`.
         When:    _parse_keyword_leading_stmt, on ASSERT or ASSERT!.
         Expects: nothing; the cursor is at ASSERT or ASSERT!.
         Returns: an AssertStmt of the condition, the message and the keyword's line; `always_on`
@@ -1040,7 +937,7 @@ class StmtControlMixin(_MixinBase):
         return AssertStmt(cond, message, line, always_on=always_on)
 
     def parse_unreachable(self) -> "UnreachableStmt":
-        """Does:    parses `UNREACHABLE!` with an optional `=> <message>` (#4).
+        """Does:    parses `UNREACHABLE!` with an optional `=> <message>`.
         When:    _parse_keyword_leading_stmt, on UNREACHABLE!.
         Expects: nothing; the cursor is at UNREACHABLE!.
         Returns: an UnreachableStmt of the message (or None) and the keyword's line.
@@ -1060,7 +957,7 @@ class StmtControlMixin(_MixinBase):
         return UnreachableStmt(message, tok.line)
 
     def parse_snapshot(self) -> "SnapshotStmt":
-        """Does:    parses a bare `SNAPSHOT` statement (§28.7).
+        """Does:    parses a bare `SNAPSHOT` statement (II.M.a).
         When:    _parse_keyword_leading_stmt, on SNAPSHOT.
         Expects: nothing; the cursor is at SNAPSHOT.
         Returns: a SnapshotStmt carrying the keyword's line and the source file.
@@ -1074,7 +971,7 @@ class StmtControlMixin(_MixinBase):
         return SnapshotStmt(source_line=tok.line, source_file=self.source_file)
 
     def parse_stacktrace(self) -> "StacktraceStmt":
-        """Does:    parses a bare `STACKTRACE` statement (§28.7).
+        """Does:    parses a bare `STACKTRACE` statement (II.M.a).
         When:    _parse_keyword_leading_stmt, on STACKTRACE.
         Expects: nothing; the cursor is at STACKTRACE.
         Returns: a StacktraceStmt carrying the keyword's line and the source file.
@@ -1088,25 +985,9 @@ class StmtControlMixin(_MixinBase):
         tok = self.expect(TK.KEYWORD, "STACKTRACE")
         return StacktraceStmt(source_line=tok.line, source_file=self.source_file)
 
-    # DEAD-CANDIDATE 2026-08-18 (#67) — dead from birth. Written to be called by
-    # each loop parser before its block, then superseded IN THE SAME CHANGE by the
-    # `parse_block` choke-point guard below, which covers every loop with one site.
-    # Never called, and it was one of the reporter sites that raised the #15 span
-    # ratchet. Commented out rather than deleted per the never-delete rule.
-    # def _reject_with_index(self, kw: str) -> None:
-    #     t = self.peek()
-    #     if t.kind == TK.KEYWORD and t.value == "WITH":
-    #         if ces._ces:
-    #             ces._ces.report_error(4034, self.source_file, t.line,
-    #                                   getattr(t, "col", 0), at=t,
-    #                                   detail=f"`WITH INDEX` cannot be attached to {kw}")
-    #         raise SyntaxError(
-    #             f"Line {t.line}: `WITH INDEX` belongs to LOOP only, not to {kw}. "
-    #             f"Write `LOOP <element> IN <collection> WITH INDEX <index>`.")
-
     def parse_loop_stmt(self) -> "ForInStmt":
-        """Does:    parses LOOP's one form, `LOOP <element> IN <collection> WITH INDEX <index> { }`
-                 (#67, 2026-08-18), with optional parens around the header.
+        """Does:    parses LOOP's one form, `LOOP <element> IN <collection> WITH INDEX <index> { }`,
+                 with optional parens around the header.
         When:    _parse_keyword_leading_stmt, on LOOP; parse_label_stmt.
         Expects: nothing; the cursor is at LOOP.
         Returns: a ForInStmt carrying `index_var`.
@@ -1118,15 +999,14 @@ class StmtControlMixin(_MixinBase):
                  missing_with_index); each through report_error, which stops the pass, so the build
                  fails, then a SyntaxError. parse_expr's and parse_block's diagnostics propagate.
 
-        Both clauses are mandatory (locked rule 1). The element binds as a non-owning REFERENCE and
-        the collection is locked against mutation for the body, exactly as `FOR ... IN` does (rule
-        2), which is why this returns a ForInStmt rather than a node of its own. The index is a
-        zero-based int32 (rule 3), read-only (rule 4, E4032 in analyze), and both names are scoped
-        to the block (rule 5). The three prior forms are WITHDRAWN (rule 8): the iterator-handle
-        form (gh #158), the bare named for-in, and `LOOP $_ IN` (gh #159, which dies at E1003 in
-        the lexer). The comma-pair diagnostic is load-bearing: it is the mitigation for not choosing
-        the comma pair, which would spend the multi-bind slot the LOOP v3 zip form needs. Design:
-        docs/specifications-implemented/loop-with-index-design.md
+        Both clauses are mandatory. The element binds as a non-owning REFERENCE and the collection
+        is locked against mutation for the body, exactly as `FOR ... IN` does, which is why this
+        returns a ForInStmt rather than a node of its own. The index is a zero-based int32,
+        read-only (E4032 in analyze), and both names are scoped to the block. The three prior
+        forms are WITHDRAWN: the iterator-handle form, the bare named for-in, and `LOOP $_ IN`
+        (which dies at E1003 in the lexer). The comma-pair diagnostic is load-bearing: it is the
+        mitigation for not choosing the comma pair, which would spend the multi-bind slot the
+        LOOP v3 zip form needs.
         """
         self.expect(TK.KEYWORD, "LOOP")
         had_paren = self._consume_open_paren()
@@ -1223,24 +1103,6 @@ class StmtControlMixin(_MixinBase):
             self._exit_loop()
         return ForInStmt(var, iterable, body, index_var=index_var)
 
-    # DEAD-CANDIDATE 2026-10-12 FOREACH was withdrawn 2026-08-18 (Constitution
-    # I.H.iii(a), grammar `for_in_stmt` note) and is rejected at parse by E1163, so
-    # nothing calls this; the whole-corpus coverage trace never entered it.
-    # def parse_foreach(self) -> ForEachStmt:
-    #     self.expect(TK.KEYWORD, "FOREACH")
-    #     had_paren = self._consume_open_paren()  # Bug #10: optional parens
-    #     var = self.expect(TK.IDENT).value
-    #     self.expect(TK.KEYWORD, "IN")
-    #     iterable = self.parse_expr()
-    #     if had_paren:
-    #         self.expect(TK.RPAREN)
-    #     self._enter_loop()
-    #     try:
-    #         body = self.parse_block()
-    #     finally:
-    #         self._exit_loop()
-    #     return ForEachStmt(var, iterable, body)
-
     def parse_super_stmt(self) -> SuperInitStmt:
         # Subgroup 9 (4026): SUPER() in a class with no EXTENDS is illegal.
         # Fire before consuming SUPER so the diagnostic points at the keyword.
@@ -1328,8 +1190,7 @@ class StmtControlMixin(_MixinBase):
         return DoWhileStmt(body, cond, negate=False)
 
     def parse_repeat(self) -> RepeatStmt:
-        """Does:    parses `REPEAT <count> { body }` and the bare infinite loop `REPEAT { body }`
-                 (#69).
+        """Does:    parses `REPEAT <count> { body }` and the bare infinite loop `REPEAT { body }`.
         When:    _parse_keyword_leading_stmt, on REPEAT; parse_label_stmt.
         Expects: nothing; the cursor is at REPEAT.
         Returns: a RepeatStmt; count None for the infinite form, which lowers to `for (;;)`.
@@ -1341,16 +1202,16 @@ class StmtControlMixin(_MixinBase):
 
         A count expression can never start with `{`, so one token decides the form. Chosen over a
         new FOREVER keyword so the form costs no surface budget (I.A.g); `LOOP { }` is unavailable
-        since #67 made LOOP one form requiring WITH INDEX.
+        because LOOP has one form, which requires WITH INDEX.
         """
         self.expect(TK.KEYWORD, "REPEAT")
-        # #69: `REPEAT { }` with no count is the BARE INFINITE loop. One-token
+        # `REPEAT { }` with no count is the BARE INFINITE loop. One-token
         # disambiguation — a count expression can never start with `{`. Chosen
         # over a new FOREVER keyword so the form costs no surface budget (I.A.g),
-        # and `LOOP { }` is unavailable since #67 made LOOP one form requiring
+        # and `LOOP { }` is unavailable because LOOP has one form, which requires
         # WITH INDEX. Lowers to `for (;;)`.
         count = None if self.peek().kind == TK.LBRACE else self.parse_expr()
-        # REPEAT is a loop form per §6 — bump _loop_depth so that BREAK /
+        # REPEAT is a loop form per I.H.iii.c — bump _loop_depth so that BREAK /
         # CONTINUE inside its body don't trip E4004 / E4005. Pairs with the
         # same try/finally pattern FOR/WHILE/LOOP use.
         self._enter_loop()
@@ -1379,7 +1240,7 @@ class StmtControlMixin(_MixinBase):
 
         An arm may name PRIMITIVE or FOREIGN_TYPE (the categories a type parameter is tested
         against) or a type, bare, scoped (`ENVZN::Shape`) or with `[args]`; the qualifier is kept
-        apart from the name (Phase 8 step 4).
+        apart from the name.
         """
         from compiler.common.ast_nodes import VarRef as _VarRef, WhenImplementsStmt as _WIS
 
@@ -1435,7 +1296,7 @@ class StmtControlMixin(_MixinBase):
                 type_name, type_args = ntok.value, []
             elif ntok.kind == TK.IDENT:
                 # bare name / scoped `Module::Type` (e.g. ENVZN::Shape) / `[args]`.
-                # The qualifier is kept apart from the name (Phase 8 step 4).
+                # The qualifier is kept apart from the name.
                 _tref = self.parse_typeref()
                 type_name = _tref.name
                 type_namespace = getattr(_tref, "namespace", None) or None
@@ -1475,7 +1336,7 @@ class StmtControlMixin(_MixinBase):
         if not arms:
             # UNREACHABLE by construction, so no diagnostic code: parse_match
             # only routes here when the FIRST arm is `WHEN IS` / `WHEN
-            # IMPLEMENTS` (stmt_control.py:975), and that arm is appended
+            # IMPLEMENTS`, and that arm is appended
             # before the loop can end. A DEFAULT-only MATCH never enters.
             raise ces.CompilerInvariantError(
                 "_parse_type_check_match reached the end with no arms; entry "
@@ -1518,8 +1379,8 @@ class StmtControlMixin(_MixinBase):
                  (its default body always None).
         Mutates: self.pos: advanced past the closing `}`.
         Fails:   never quietly.
-        Errors:  E4030, fatal, so the build fails, then a SyntaxError, for the forms REMOVED
-                 2026-08-02 (I.H.v.a.i): a MATCH with no subject, `WHEN EMPTY:` / `WHEN NONE:`, and
+        Errors:  E4030, fatal, so the build fails, then a SyntaxError, for the REMOVED
+                 forms (I.H.v.a.i): a MATCH with no subject, `WHEN EMPTY:` / `WHEN NONE:`, and
                  `DEFAULT:` in a value MATCH. E1013, fatal, when an arm's `:` is missing. E2005
                  through report_error in interactive mode only, when the first arm is `WHEN Ident
                  Ident` (the answer A picks the optional form). SyntaxError from expect;
@@ -1531,7 +1392,7 @@ class StmtControlMixin(_MixinBase):
         dereference safety is enforced at the point of use by E2080.
         """
         self.expect(TK.KEYWORD, "MATCH")
-        # REMOVED 2026-08-02 (I.H.v.a.i): the subject-less condition role
+        # REMOVED (I.H.v.a.i): the subject-less condition role
         # `MATCH { WHEN <cond>: … }`. A bare boolean is not a closed set, so it
         # was never dispatch — it was an IF/ELSE-IF chain wearing MATCH syntax,
         # and it lowered to exactly that. Write it as IF/ELSE IF.
@@ -1571,7 +1432,7 @@ class StmtControlMixin(_MixinBase):
         is_optional_form = False
         if self.peek().kind == TK.KEYWORD and self.peek().value == "WHEN":
             self.advance()  # consume WHEN
-            # REMOVED 2026-08-02 (I.H.v.a.i): `WHEN EMPTY:` no longer marks the
+            # REMOVED (I.H.v.a.i): `WHEN EMPTY:` no longer marks the
             # optional form. Absence is tested at the point of USE by E2080 /
             # `IS VALID`, not by branch shape.
             if self.peek().kind == TK.IDENT and self.peek_ahead(1).kind == TK.LBRACKET:
@@ -1607,7 +1468,7 @@ class StmtControlMixin(_MixinBase):
             while self.peek().kind != TK.RBRACE:
                 self.expect(TK.KEYWORD, "WHEN")
                 if self.peek().kind == TK.KEYWORD and self.peek().value in ("NONE", "EMPTY"):
-                    # REMOVED 2026-08-02 (I.H.v.a.i).
+                    # REMOVED (I.H.v.a.i).
                     if ces._ces:
                         ces._ces.report_fatal(
                             4030,
@@ -1645,7 +1506,7 @@ class StmtControlMixin(_MixinBase):
                     self.expect(TK.COLON)
                     wc_body = self.parse_block()
                     # The `mod::` qualifier rides beside the bare name, the value
-                    # `_type_ref.namespace` holds (Phase 8 step 4).
+                    # `_type_ref.namespace` holds.
                     when_clauses_opt.append(
                         WhenClause(
                             type_name,
@@ -1657,7 +1518,7 @@ class StmtControlMixin(_MixinBase):
                     )
             self.expect(TK.RBRACE)
             # E4003 (optional-match-incomplete) and W10046 (empty-when-none)
-            # RETIRED 2026-08-02 with `WHEN EMPTY:` — they policed a branch
+            # are RETIRED with `WHEN EMPTY:` — they policed a branch
             # shape. Dereference safety is enforced at the point of use by
             # E2080, which is where it was always actually decided.
             return MatchStmt(expr, when_clauses_opt, none_body)
@@ -1667,7 +1528,7 @@ class StmtControlMixin(_MixinBase):
             default_body = None
             while self.peek().kind != TK.RBRACE:
                 if self.peek().kind == TK.KEYWORD and self.peek().value == "DEFAULT":
-                    # REMOVED 2026-08-02 (I.H.v.a.i): a closed set is exhausted
+                    # REMOVED (I.H.v.a.i): a closed set is exhausted
                     # by naming its members, so a catch-all arm has nothing left
                     # to catch. (`DEFAULT` survives only on the compile-time
                     # `WHEN IS`/`IMPLEMENTS` form, whose ELSE is mandatory.)
@@ -1685,7 +1546,7 @@ class StmtControlMixin(_MixinBase):
                     )
                 else:
                     self.expect(TK.KEYWORD, "WHEN")
-                    # Bug #18: implicit-subject WHEN forms (operator-prefix,
+                    # Implicit-subject WHEN forms (operator-prefix,
                     # leading-dot, NOT-leading-dot). Each rewrites the WHEN
                     # pattern into a full boolean condition referencing the
                     # MATCH subject `expr`, with is_condition=True so the
@@ -1710,13 +1571,9 @@ class StmtControlMixin(_MixinBase):
                         )
                     )
             self.expect(TK.RBRACE)
-            # W10021 (match-single-arm) RETIRED 2026-08-02: it counted arms
+            # W10021 (match-single-arm) is RETIRED: it counted arms
             # against a DEFAULT that no longer exists.
             return ValueMatchStmt(expr, value_clauses, default_body)
-
-    # `_fresh_subject` DELETED 2026-08-02: it existed only to de-alias the
-    # subject node the removed forms embedded into every arm's comparison.
-    # An enum/STATUS arm names a case; it never re-embeds the subject.
 
     def _parse_when_pattern(self, subject: "Expr") -> tuple["Expr", bool]:
         """Does:    parses the pattern of one arm of a value MATCH.
@@ -1734,7 +1591,7 @@ class StmtControlMixin(_MixinBase):
                  (range) or IF (guard). parse_expr's diagnostics propagate.
 
         A pattern may name ONE of the two closed sets this form dispatches over (I.H.v(a)). REMOVED
-        2026-08-02 (I.H.v.a.i), each rewritten as IF / ELSE IF: operator-prefix `WHEN == 0:`,
+        (I.H.v.a.i), each rewritten as IF / ELSE IF: operator-prefix `WHEN == 0:`,
         leading-dot `WHEN .ok():`, NOT leading-dot `WHEN NOT .x:`, range `WHEN 1 TO 10:`, literal
         patterns `WHEN 5:`, and IF guards on an arm. They shared one property: the subject was an
         open-ended value, so the arms could not be enumerated and the construct was an if-chain in
@@ -1783,12 +1640,10 @@ class StmtControlMixin(_MixinBase):
             )
         return pattern, False
 
-    # `_parse_implicit_dot` DELETED 2026-08-02 with the leading-dot WHEN form.
-
     def parse_throw(self) -> PanicStmt:
-        # #4: the surface keyword is now `PANIC` (THROW→PANIC rename); the AST
+        # The surface keyword is `PANIC` (renamed from THROW); the AST
         # node stays `PanicStmt` (same mechanism, internal name unchanged).
-        """Does:    parses `PANIC Type(args)` or `PANIC Module::Type(args)` (#296).
+        """Does:    parses `PANIC Type(args)` or `PANIC Module::Type(args)`.
         When:    _parse_keyword_leading_stmt, on PANIC.
         Expects: nothing; the cursor is at PANIC.
         Returns: a PanicStmt of the class name, the arguments and the namespace (or None).
@@ -1798,9 +1653,9 @@ class StmtControlMixin(_MixinBase):
                  instead of a class invocation. SyntaxError from expect; parse_expr's diagnostics
                  propagate.
 
-        The surface keyword is PANIC since the THROW -> PANIC rename (#4); the AST node keeps its
-        PanicStmt name. The `Module::` qualifier mirrors the RECOVER catch-type qualifier (#280) and
-        is stored apart from the bare name (Phase 8 step 4).
+        The surface keyword is PANIC (renamed from THROW); the AST node keeps its PanicStmt name.
+        The `Module::` qualifier mirrors the RECOVER catch-type qualifier and is stored apart from
+        the bare name.
         """
         throw_tok = self.expect(TK.KEYWORD, "PANIC")
         # 4022: PANIC argument must be a class invocation, not a literal.
@@ -1809,9 +1664,9 @@ class StmtControlMixin(_MixinBase):
                 4022, self.source_file, throw_tok.line, getattr(throw_tok, "col", 0), at=throw_tok
             )
         class_name = self.expect(TK.IDENT).value
-        # #296: accept a dependency-qualified error type (`PANIC Module::Type(...)`),
-        # the raise-side mirror of the RECOVER catch-type qualifier (#280). The
-        # qualifier is stored apart from the bare name (Phase 8 step 4).
+        # Accept a dependency-qualified error type (`PANIC Module::Type(...)`),
+        # the raise-side mirror of the RECOVER catch-type qualifier. The
+        # qualifier is stored apart from the bare name.
         class_namespace: str | None = None
         if self.peek().kind == TK.DOUBLE_COLON:
             self.advance()  # consume ::
@@ -1827,7 +1682,7 @@ class StmtControlMixin(_MixinBase):
 
     def parse_when_implements(self) -> "WhenImplementsStmt | IfStmt":
         """Does:    parses a standalone `WHEN <subject> ...` statement: `WHEN T IMPLEMENTS X { }
-                 ELSE { }` (Bug #49), `WHEN x IS [NOT] <Type> | PRIMITIVE | FOREIGN_TYPE | CLASS |
+                 ELSE { }`, `WHEN x IS [NOT] <Type> | PRIMITIVE | FOREIGN_TYPE | CLASS |
                  VALUE CLASS [DO] { } ELSE { }`, or the presence sugar `WHEN x IS [NOT] VALID DO { }
                  ELSE { }` and `WHEN .field.path IS VALID DO { } ELSE { }`.
         When:    _parse_keyword_leading_stmt, on WHEN; _parse_when_else_arm, for an `ELSE WHEN`.
@@ -1843,14 +1698,15 @@ class StmtControlMixin(_MixinBase):
                  and E1162 for a missing ELSE in the IS VALID sugar (after_valid); each through
                  report_error, which stops the pass, so the build fails, then a SyntaxError. E1095,
                  fatal, for a compile-time WHEN with no ELSE (mandatory in V1); then a SyntaxError.
+                 E1123, reported and parsing goes on, for an ELSE cuddled after a multi-line arm.
                  _parse_when_do_else_tail's, parse_typeref's, parse_block's and parse_expr's
                  diagnostics propagate.
 
         The IMPLEMENTS form lowers to C++17 `if constexpr (std::is_base_of_v<X, T>)`; its type args
         (`Comparable[T]` or `Comparable OF T`) are parsed by the same helper as a class's IMPLEMENTS
-        clause (2026-09-24). A parametric interface named bare is E6092 in the analyzer
+        clause. A parametric interface named bare is E6092 in the analyzer
         (`cross_module_diagnostics._walk_when`), not a parse error. `IS CLASS` names a class or an
-        interface (gh #571); `IS VALUE CLASS` the value classes (2026-11-10). The IS VALID sugar
+        interface; `IS VALUE CLASS` the value classes. The IS VALID sugar
         lowers at parse time to `IF x IS VALID THEN`, with identical narrowing.
         """
         when_tok = self.expect(TK.KEYWORD, "WHEN")
@@ -1884,7 +1740,7 @@ class StmtControlMixin(_MixinBase):
         # compile-time type-check `IS [NOT] <Type>` (predicate="IS"; the named
         # type is a class / abstract class / group / PRIMITIVE — abstract
         # parents match via is_base_of). `<subj>` may be a type parameter or a
-        # value. (2026-05-29; runtime narrowing on a polymorphic value is V2.)
+        # value. (Runtime narrowing on a polymorphic value is V2.)
         if next_tok.kind == TK.KEYWORD and next_tok.value == "IS":
             self.advance()  # consume IS
             negated = False
@@ -1924,6 +1780,8 @@ class StmtControlMixin(_MixinBase):
                     )
                 self.advance()  # consume DO
                 do_body = self.parse_block()
+                if self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE":
+                    self._check_continuation_layout(self.peek())  # AMB-009 (WHEN … ELSE)
                 if not (self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE"):
                     if ces._ces:
                         ces._ces.report_error(
@@ -1952,14 +1810,14 @@ class StmtControlMixin(_MixinBase):
                 is_type_args: list = []
             elif after.kind == TK.KEYWORD and after.value == "CLASS":
                 # `WHEN T IS CLASS` — the category the qualifier atom CLASS names: a
-                # class or an interface (gh #571: a copy that may not reach one that
-                # is not Cloneable).
+                # class or an interface (a copy that may not reach one that is not
+                # Cloneable).
                 self.advance()
                 is_type_name = "CLASS"
                 is_type_args = []
             elif after.kind == TK.KEYWORD and after.value == "VALUE":
-                # `WHEN T IS VALUE CLASS` — the category of value classes (2026-11-10:
-                # a generic fills a value-class slot with its default, and nothing else).
+                # `WHEN T IS VALUE CLASS` — the category of value classes (a
+                # generic fills a value-class slot with its default, and nothing else).
                 self.advance()
                 self.expect(TK.KEYWORD, "CLASS")
                 is_type_name = "VALUE CLASS"
@@ -1967,7 +1825,7 @@ class StmtControlMixin(_MixinBase):
             elif after.kind == TK.IDENT:
                 # `parse_typeref` handles a bare name, a scoped `Module::Type`
                 # (e.g. `ENVZN::Shape`), and `[args]` uniformly. The qualifier is
-                # kept apart from the name (Phase 8 step 4).
+                # kept apart from the name.
                 _tref = self.parse_typeref()
                 is_type_name = _tref.name
                 is_type_namespace = getattr(_tref, "namespace", None) or None
@@ -1991,6 +1849,8 @@ class StmtControlMixin(_MixinBase):
             if self.peek().kind == TK.KEYWORD and self.peek().value == "DO":
                 self.advance()  # optional DO
             if_body = self.parse_block()
+            if self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE":
+                self._check_continuation_layout(self.peek())  # AMB-009 (WHEN … ELSE)
             if not (self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE"):
                 if ces._ces:
                     ces._ces.report_fatal(
@@ -2038,7 +1898,7 @@ class StmtControlMixin(_MixinBase):
         interface_name = self.expect(TK.IDENT).value
         # Type-args ADJACENT to the name: `WHEN T IMPLEMENTS Comparable[T]` or
         # `WHEN T IMPLEMENTS Comparable OF T`. Parsed by the same helper as a
-        # class's IMPLEMENTS clause (2026-09-24), so an interface is spelled the
+        # class's IMPLEMENTS clause, so an interface is spelled the
         # same way in every position that names one; this used to hand-parse the
         # bracket form only. Empty for a non-parametric interface (`Cloneable`).
         # A parametric interface named BARE is not a parse error — the parser
@@ -2047,6 +1907,8 @@ class StmtControlMixin(_MixinBase):
         _full, _args, interface_type_args = self._parent_generic_args(interface_name)
         if_body = self.parse_block()
         # ELSE is mandatory in V1.
+        if self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE":
+            self._check_continuation_layout(self.peek())  # AMB-009 (WHEN … ELSE)
         if not (self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE"):
             if ces._ces:
                 ces._ces.report_fatal(
@@ -2112,6 +1974,8 @@ class StmtControlMixin(_MixinBase):
             )
         self.advance()  # consume DO
         do_body = self.parse_block()
+        if self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE":
+            self._check_continuation_layout(self.peek())  # AMB-009 (WHEN … ELSE)
         if not (self.peek().kind == TK.KEYWORD and self.peek().value == "ELSE"):
             if ces._ces:
                 ces._ces.report_error(
@@ -2133,13 +1997,13 @@ class StmtControlMixin(_MixinBase):
     def parse_try(self) -> TryStmt:
         # Syntax: TRY { ... } RECOVER (Type bind) { ... } [RECOVER (...) {...}]* [FINALLY { ... }]
         # Parens around (Type bind) are required. TRY+FINALLY without RECOVER is valid.
-        # #4: the handler clause keyword is now `RECOVER` (CATCH→RECOVER rename);
+        # The handler clause keyword is `RECOVER` (renamed from CATCH);
         # `TRY`/`FINALLY` and the internal `RecoverClause` node are unchanged.
         """Does:    parses `TRY { } [RECOVER (Type bind) { }]* [FINALLY { }]`.
         When:    _parse_keyword_leading_stmt, on TRY.
         Expects: nothing; the cursor is at TRY.
         Returns: a TryStmt of the body, the RecoverClauses (each spanned from its type token, so
-                 E4027 / E2103 point at the clause, #15 Phase 3) and the FINALLY body or None.
+                 E4027 / E2103 point at the clause) and the FINALLY body or None.
         Mutates: self.pos: advanced past the statement.
         Fails:   never quietly.
         Errors:  E4016 through report_error with stop_compilation, so the build fails unless a
@@ -2149,10 +2013,9 @@ class StmtControlMixin(_MixinBase):
                  through _check_continuation_layout for a cuddled RECOVER / FINALLY (AMB-009).
                  SyntaxError from expect; parse_block's diagnostics propagate.
 
-        The handler keyword is RECOVER since the CATCH -> RECOVER rename (#4). `RECOVER
-        (Module::Type e)` catches a dependency module's PANIC-ed error type (Bug #280); the
-        qualifier is stored apart from the bare name (Phase 8 step 4). TRY with FINALLY alone is
-        valid.
+        The handler keyword is RECOVER (renamed from CATCH). `RECOVER (Module::Type e)` catches a
+        dependency module's PANIC-ed error type; the qualifier is stored apart from the bare name.
+        TRY with FINALLY alone is valid.
         """
         self.expect(TK.KEYWORD, "TRY")
         body = self.parse_block()
@@ -2164,10 +2027,10 @@ class StmtControlMixin(_MixinBase):
             self.expect(TK.LPAREN)
             error_type_tok = self.peek()
             error_type = self.expect(TK.IDENT).value
-            # Cross-module qualified error type: `RECOVER (Module::Type e)` (Bug
-            # #280). The RECOVER slot now accepts a `Module::Type` name so a caller
+            # Cross-module qualified error type: `RECOVER (Module::Type e)`.
+            # The RECOVER slot accepts a `Module::Type` name so a caller
             # can catch a dependency module's PANIC-ed error type; the qualifier is
-            # stored apart from the bare name (Phase 8 step 4), build_ir puts it
+            # stored apart from the bare name, build_ir puts it
             # on the TypeId and the emitter qualifies the catch.
             error_type_namespace: str | None = None
             if self.peek().kind == TK.DOUBLE_COLON:
@@ -2211,10 +2074,10 @@ class StmtControlMixin(_MixinBase):
                     0,
                     at=self.tokens[self.pos - 1],
                 )
-            # #15 Phase 3 — stamp from the catch TYPE token so E4027/E2103
+            # Stamp from the catch TYPE token so E4027/E2103
             # point at `RECOVER (Widget e)` rather than the enclosing TRY.
-            # recovery_diagnostics.py:248 already prefers the clause when it
-            # has a line; this is what finally gives it one.
+            # recovery_diagnostics._check_recover_catch_type prefers the clause
+            # when it has a line; this gives it one.
             catches.append(
                 self.spanned(
                     RecoverClause(
@@ -2240,8 +2103,8 @@ class StmtControlMixin(_MixinBase):
         return TryStmt(body, catches, finally_body)
 
     # Class-level declaration leaders — the set the parser uses both to
-    # detect the missing-`}` symptom (Bug #98) and to find sync points
-    # during multi-error recovery (Bug #98 follow-up).
+    # detect the missing-`}` symptom and to find sync points
+    # during multi-error recovery.
     _CLASS_MEMBER_LEADERS: frozenset[str] = frozenset(
         {
             "METHOD",
@@ -2267,7 +2130,7 @@ class StmtControlMixin(_MixinBase):
 
     def _sync_to_class_member_or_end(self) -> None:
         """Does:    skips tokens after a recovered error to the next class-member leader keyword or
-                 the end of the broken member's body (Bug #98 follow-up).
+                 the end of the broken member's body.
         When:    decl_class's class-body loop, when a RecoverableError unwinds to it.
         Expects: nothing; the cursor is somewhere inside the broken member.
         Returns: nothing.
@@ -2308,7 +2171,7 @@ class StmtControlMixin(_MixinBase):
                 return
             self.advance()
 
-    # Bug #129: max structural nesting depth on any single recursive-descent
+    # Max structural nesting depth on any single recursive-descent
     # axis (expression / block / type). 200 is far past any hand-written
     # program; the entry script raises the CPython recursion limit high enough
     # that 200 expression levels (the deepest-per-level axis, ~12 frames each)
@@ -2316,7 +2179,7 @@ class StmtControlMixin(_MixinBase):
     _MAX_NEST_DEPTH = 200
 
     def _enter_nest(self, kind: str, tok) -> None:
-        """Does:    raises the shared nesting counter and stops a too-deep nesting (Bug #129).
+        """Does:    raises the shared nesting counter and stops a too-deep nesting.
         When:    parse_block ('block'), typeref._parse_typeref_unspanned ('type') and the
                  expression parser in expr.py ('expression'); each pairs it with
                  `self._nest_depth -= 1` in a finally.
@@ -2336,14 +2199,14 @@ class StmtControlMixin(_MixinBase):
         if self._nest_depth > self._MAX_NEST_DEPTH and ces._ces:
             line = getattr(tok, "line", 0)
             col = getattr(tok, "col", 0)
-            ces._ces.report_fatal(1118, self.source_file, line, col)
+            ces._ces.report_fatal(1118, self.source_file, line, col, at=tok)
             raise SyntaxError(
                 f"Line {line}: {kind} nesting exceeds the maximum supported "
                 f"depth ({self._MAX_NEST_DEPTH}). [E1118]"
             )
 
     def parse_block(self, scope_kind: str = "block") -> list[Stmt]:
-        # #67: `WITH INDEX` is LOOP's alone (locked rule 1). LOOP consumes its
+        # `WITH INDEX` is LOOP's alone. LOOP consumes its
         # own clause before it ever gets here, so a `WITH` still standing where a
         # block should open means it was attached to something else — FOR, WHILE,
         # UNTIL, REPEAT, DO. Reported HERE rather than in each loop parser
@@ -2357,11 +2220,11 @@ class StmtControlMixin(_MixinBase):
                  E1117 missing-brace report.
         Returns: the block's statements, in order; empty for `{ }`.
         Mutates: self.pos: advanced past the `}`. self._open_scopes: the block is pushed for its
-                 extent and popped after (Bug #98). self._nest_depth: raised and restored.
+                 extent and popped after. self._nest_depth: raised and restored.
                  self._last_block_span: set to the block's (open line, close line) for AMB-009.
         Fails:   never quietly.
         Errors:  E4034 through report_error, which stops the pass, so the build fails, when `WITH`
-                 stands where the block should open (#67: WITH INDEX is LOOP's alone); then a
+                 stands where the block should open (WITH INDEX is LOOP's alone); then a
                  SyntaxError. E1012, fatal, when EOF comes before the `}`. E1118 through
                  _enter_nest; E1184 through _check_one_statement_per_line. SyntaxError from expect;
                  parse_stmt's diagnostics propagate.
@@ -2380,12 +2243,12 @@ class StmtControlMixin(_MixinBase):
                 f"Line {_w.line}: `WITH INDEX` belongs to LOOP only. Write "
                 f"`LOOP <element> IN <collection> WITH INDEX <index>`."
             )
-        # Bug #98: record this block's open position on `_open_scopes`
+        # Record this block's open position on `_open_scopes`
         # so a downstream dispatch can point at it if a class-leader
         # keyword shows up mid-block (the canonical "missing `}` ate
         # the outer block's close" pattern).
         open_tok = self.expect(TK.LBRACE)
-        self._open_scopes.append((open_tok.line, getattr(open_tok, "col", 0), scope_kind))
+        self._open_scopes.append((open_tok.line, getattr(open_tok, "col", 0), scope_kind, open_tok))
         self._enter_nest("block", open_tok)
         try:
             body: list[Stmt] = []
@@ -2421,7 +2284,7 @@ class StmtControlMixin(_MixinBase):
 
     def _check_one_statement_per_line(self) -> None:
         """Does:    reports a statement that starts on the line the previous one ended on
-                 (I.C(c), gh #572).
+                 (I.C(c)).
         When:    parse_block, after each statement.
         Expects: nothing; the cursor is just past a statement.
         Returns: nothing.
@@ -2446,9 +2309,11 @@ class StmtControlMixin(_MixinBase):
             )
 
     def _check_continuation_layout(self, kw_tok) -> None:
-        """Does:    checks that a continuation keyword (ELSE, ELSE IF, RECOVER, FINALLY, a DO-loop's
-                 WHILE / UNTIL tail) after a multi-line block starts its own line (AMB-009, I.C.c).
-        When:    parse_if, parse_do_while and parse_try, at each continuation keyword.
+        """Does:    checks that a continuation keyword (ELSE, ELSE IF, a WHEN's ELSE, RECOVER,
+                 FINALLY, a DO-loop's WHILE / UNTIL tail) after a multi-line block starts its own
+                 line (AMB-009, I.C.c).
+        When:    parse_if, parse_when_implements, parse_do_while and parse_try, at each
+                 continuation keyword.
         Expects: kw_tok: the continuation keyword token.
         Returns: nothing.
         Mutates: nothing.

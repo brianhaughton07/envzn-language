@@ -1558,21 +1558,22 @@ CLASS DataFrame {
         RETURN (out)
     }
 
-    /// The '|'-joined key cell text (exact/case-sensitive) for `row` over `keys`.
-    PRIVATE METHOD joinKeys(REFERENCE Row row, REFERENCE String[] keys) RETURNS String {
-        DynamicString d := CREATE DynamicString("")
-        int64 i = 0
-        WHILE i < keys.length DO {
-            IF i > 0 THEN {
-                STATUS s = d->append("|")
-                IF s IS FAILURE THEN { }
-            }
-            STATUS s2 = d->append(row->text(keys[i]))
-            IF s2 IS FAILURE THEN { }
-            i = i + 1
-        }
-        RETURN (d->toString())
-    }
+    // DEAD-CANDIDATE 2026-12-07 — nothing calls it; remove after a clean full run.
+    // /// The '|'-joined key cell text (exact/case-sensitive) for `row` over `keys`.
+    // PRIVATE METHOD joinKeys(REFERENCE Row row, REFERENCE String[] keys) RETURNS String {
+    //     DynamicString d := CREATE DynamicString("")
+    //     int64 i = 0
+    //     WHILE i < keys.length DO {
+    //         IF i > 0 THEN {
+    //             STATUS s = d->append("|")
+    //             IF s IS FAILURE THEN { }
+    //         }
+    //         STATUS s2 = d->append(row->text(keys[i]))
+    //         IF s2 IS FAILURE THEN { }
+    //         i = i + 1
+    //     }
+    //     RETURN (d->toString())
+    // }
 
     /// Join `right` onto this frame by equality on the `on` columns, which must
     /// name a column in BOTH frames. The result carries every column of this

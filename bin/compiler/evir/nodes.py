@@ -1,31 +1,30 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/evir/nodes.py — the EvIR node set: every Ir* expression, statement, and
-# declaration. Step 45: landed definitional layer, INERT until build_ir (step 46).
-# Design: evir-step2-design/DESIGN.md §3.
+# declaration.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Design rules (IR_DESIGN §2 / §3):
+# Design rules:
 #   1. OWN node types, distinct from ast_nodes.py. Child slots are PRECISE unions
 #      (IrExpr / IrStmt), not `object` — so the emitter's match dispatch is
 #      EXHAUSTIVE and a missing case is a definition-time error, not an emit-time
 #      `?`-fallthrough (the AST's Expr/Stmt unions are even incomplete today:
 #      ConvertExpr/ForeignBlockExpr ∉ Expr; Unsafe/Parallel/Synchronized ∉ Stmt).
 #   2. Every IrExpr carries an authoritative `type: ResolvedType` (no id()-keyed
-#      side table, no `?`). This is THE fix — it deletes the emitter's 5-tier
-#      recompute resolver (lookup.py) and kills that whole class of
-#      resolver bugs by construction.
+#      side table, no `?`). This is THE fix — the emitter has no recompute
+#      resolver, and that whole class of resolver bugs is gone by
+#      construction.
 #   3. Frozen. Immutability makes node-attached typing safe and lets a second
-#      consumer (LLVM, Step 4) run without fearing the C++ emitter mutated shared
-#      state. (Current AST dataclasses are unfrozen — ast_nodes.py:39.)
+#      consumer (LLVM) run without fearing the C++ emitter mutated shared
+#      state. (The AST dataclasses in common/ast_nodes.py are unfrozen.)
 #   4. LOWERED altitude: the 8-loop zoo collapses to one IrLoop (form-tagged so
 #      byte-identical re-emit is still possible); the two match nodes to one
 #      IrMatch; `=`/`:=`/`=@` to resolved IrAssign kinds; pipe slots desugar to
 #      explicit reads of a named temp; overloads are resolved once.
 #
-#   Most "facts" the IR_DESIGN sketch put in AnalysisFacts are PER-DECL and live
+#   Most "facts" a side table could hold are PER-DECL and live
 #   here as node fields (IrClass / IrMethod / IrField) — see facts.py header.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
@@ -33,27 +32,27 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
-# #15 Phase 5 — FixIt lives in the neutral `compiler.common.fixits` so `parse/` can
-# produce one without importing the IR package. Re-exported here because it
-# was declared beside Span in Phase 1 and that import is load-bearing.
+# FixIt lives in the neutral `compiler.common.fixits` so `parse/` can produce one
+# without importing the IR package. Re-exported here because importing it beside Span
+# is load-bearing.
 from compiler.common.fixits import FixIt, FixSpan  # noqa: F401
 
 from compiler.common.resolved_type import ResolvedType, RefShape, ValueShape, TypeId
 from .facts import MethodId, NarrowFact
 
-# Phase 4d.1: `IrCoerce.kind` names WHICH clause of the default-deny conversion
+# `IrCoerce.kind` names WHICH clause of the default-deny conversion
 # check admitted a scalar crossing — `compiler.common.coercion` is the ROOT module both
 # `analyze/` and `evir/` consult (see its header), so this is a root→evir import,
 # not an evir→analyze one.
 from compiler.common.coercion import CoerceKind  # noqa: F401 (re-exported for callers)
 
 
-# ── source span (uniform — IR_DESIGN U9; backfilled on every node) ───────────
+# ── source span (uniform — backfilled on every node) ──────────────────────────
 @dataclass(frozen=True)
 class Span:
-    """A source RANGE. #15 Phase 1 (S0).
+    """A source RANGE.
 
-    THE LOCKED SURFACE (span-design.md §4 Phase 1) is
+    THE LOCKED SURFACE is
     `{file, start_line, start_col, end_line, end_col}`, with a point expressed
     as a ZERO-WIDTH range (`end == start`) so the migration breaks nothing.
 
@@ -62,7 +61,7 @@ class Span:
     `span.line` today, and three of them are the `#line` directive path — the
     one thing golden can see. Aliasing keeps every reader working untouched, so
     widening the record is inert BY CONSTRUCTION rather than by inspection;
-    Phase 2-3 migrates readers to the range at their own pace.
+    Readers migrate to the range at their own pace.
     """
 
     file: str = ""
@@ -103,7 +102,7 @@ class Span:
         When:    tests (tests/test_span_range_model.py); no caller in the compiler.
         Expects: nothing.
         Returns: True when the end equals the start: nothing has widened this span yet. Every span
-                 is born a point, and Phase 2 is what gives them extent.
+                 is born a point, and widening is what gives it extent.
         Mutates: nothing.
         Fails:   never.
         Errors:  never.
@@ -111,16 +110,16 @@ class Span:
         return (self.end_line, self.end_col) == (self.start_line, self.start_col)
 
 
-# ── the labeled-diagnostic record (#15 Phase 1, S0) ──────────────────────────
+# ── the labeled-diagnostic record ────────────────────────────────────────────
 #
 # A rustc-class terminal diagnostic and an LSP `Diagnostic` are the SAME richer
 # shape: a primary labeled span, zero or more secondary labeled spans (LSP
 # `relatedInformation`), free-form note/help lines, and a structured fix. The
-# data model carries that from S0 so later phases fill slots rather than widen
+# data model carries all of it, so a producer fills slots rather than widening
 # the record again.
 #
-# NOTHING CONSTRUCTS THESE YET. Phase 3 threads them through `ces.report_*`;
-# Phase 4 renders and serializes them; Phase 5 fills `fix`. They are declared
+# NOTHING CONSTRUCTS THESE YET: threading them through `ces.report_*`, rendering
+# and serializing them, and filling `fix` are not built yet. They are declared
 # now because the shape is the locked part of the design, and because a reserved
 # slot is what lets `fixable` be a catalog fact before any fix exists.
 @dataclass(frozen=True)
@@ -158,7 +157,7 @@ class IrExpr:
     "attributes without a default cannot follow attributes with one" 50 times.
     A reader typed against the base narrows or ignores at the site."""
 
-    # A STATEMENT TEMPORARY (translate REQUEST_temporary_drops, 2026-10-13). An
+    # A STATEMENT TEMPORARY. An
     # OWNING value built inside an expression and only LENT there — the receiver of
     # a call, an argument to a borrowing parameter, a message, a discarded result —
     # belongs to nobody: no local names it, so no `IrDrop` does either. C++ never
@@ -177,19 +176,18 @@ class IrExpr:
     #
     # The same temporaries are rows of the statement's `IrCleanupPad`, ahead of the
     # locals, so the normal path and the unwind path come from one computation as
-    # they do for a named local. ONE PAD PER STATEMENT stands (§6.2, unchanged): a
+    # they do for a named local. ONE PAD PER STATEMENT stands: a
     # temporary is built part-way through it, so a pad row for a `$t` is dropped
     # ONLY IF IT WAS BUILT — the backend starts its slot empty (clang's cleanup
     # flag).
     #
-    # A HELD element (translate REQUEST_array_literal_unwind, 2026-10-28) carries
+    # A HELD element carries
     # a `temp` too: every owning element of an array literal but the last is owned
     # by nobody until the array is built, so it is a pad row of the statement, but
     # it is in no `temp_drops`, because on the normal path the array owns it.
     #
     # Both are `kw_only` for the reason `IrStmt.pad_id` is, set by
-    # `drop_insertion`, cleared by `strip_module_drops`, and INERT to the C++
-    # emitter.
+    # `drop_insertion`, and INERT to the C++ emitter.
     temp: str | None = field(default=None, kw_only=True)
     temp_drops: tuple["IrDrop", ...] = field(default=(), kw_only=True)
 
@@ -200,10 +198,10 @@ class IrStringLit(IrExpr):
     value: str  # decoded code-points; emitter re-escapes to U"…"
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
     # The INIT a String literal is built with — the literal constructor
     # `String._init(char32[], int64)` — so a backend calls it by symbol rather than
-    # by overload resolution (translate request string_literal_init). None on a
+    # by overload resolution. None on a
     # literal that is not a String.
     init_symbol: str | None = None
 
@@ -213,13 +211,13 @@ class IrIntLit(IrExpr):
     value: int
     type: ResolvedType | None = None  # int32 by default; int64 context sets the type
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
     # SOURCE BASE — "" (decimal) | "hex" | "bin". The emitter reproduces the form
     # the developer wrote rather than a normalized decimal, so a mask emitted into
     # C++ still reads as a mask (`0x3F`, not `63`). Carried from `Token.fmt`
     # through `IntLit.fmt`; "" for every compiler-SYNTHESIZED literal, which is
     # correct — a literal nobody wrote has no source form to preserve.
-    # (2026-08-25.) Adding it moves `serialize.schema_hash()`, which invalidates
+    # Adding it moves `serialize.schema_hash()`, which invalidates
     # translate/'s mined cache seals — coordinate, do not silently re-bank.
     fmt: str = ""
     # The source digits behind that base ("0A", "3F"), verbatim. The emitter
@@ -235,8 +233,8 @@ class IrIntLit(IrExpr):
 
 @dataclass(frozen=True)
 class IrBinaryLit(IrExpr):
-    """A literal WRITTEN as a bit pattern — the IR form of `ast.BinaryLit`
-    (Phase 4b of the literal-typing design, 2026-09-08). Same fields as
+    """A literal WRITTEN as a bit pattern — the IR form of `ast.BinaryLit`.
+    Same fields as
     IrIntLit; `fmt` is "hex" | "bin" and is for rendering only — the NODE is
     what says "this is a bit pattern", which Constitution I.D(b) requires the
     compiler to be able to say. Its `type` is whatever the analyzer decided:
@@ -267,7 +265,7 @@ class IrFloatLit(IrExpr):
     value: float
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -275,7 +273,7 @@ class IrBoolLit(IrExpr):
     value: bool
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -283,7 +281,7 @@ class IrCharLit(IrExpr):
     value: str
     type: ResolvedType | None = None  # char8/char16/char32 — concrete on the node
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -292,7 +290,7 @@ class IrEmpty(IrExpr):
 
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -301,7 +299,7 @@ class IrNone(IrExpr):
 
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 # ── references / access ──────────────────────────────────────────────────────
@@ -324,7 +322,7 @@ class IrVarRef(IrExpr):
     owner: TypeId | None = None  # the class for SELF_FIELD / CONSTANT / SINGLETON
     # The declaring MODULE of a CONSTANT with no owner class: a file-scope FOREIGN
     # BIND CONSTANT (`O_RDONLY`). `owner` names the class for every other
-    # constant; this is the one kind that has none (translate request constant_module).
+    # constant; this is the one kind that has none.
     module: str | None = None
     # A read of an L-8 OWNING→HANDLE flipped local: the borrowed handle the `=@`
     # re-declared, a different binding from the owning local of the same name.
@@ -335,7 +333,7 @@ class IrVarRef(IrExpr):
     symbol: str | None = None
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
     # A read of a PARAMETER whose declaration is stamped `IrParam.reassigned`. The
     # same fact, repeated at the read: a backend with no assignable parameters reads
     # an untouched parameter as the incoming value and a reassigned one out of its
@@ -348,7 +346,7 @@ class IrVarRef(IrExpr):
 class IrSelf(IrExpr):
     type: ResolvedType | None = None  # the enclosing class instantiation
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -360,7 +358,7 @@ class IrFieldRead(IrExpr):
     # carries the type; the access operator is a pure lowering of it.
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 # ── calls (overload resolved; callee + return type fixed in build_ir) ────────
@@ -376,7 +374,7 @@ class CallKind(Enum):
     keep the emitter's implicit-self branch, `resolve_params` could not resolve
     the callee, and EVERY build_ir pass keyed on callee resolution silently
     skipped those calls. That stayed inert while the emitter's residual adapter
-    re-derived the bridging — then gh #151 moved ONE decision upstream (a
+    re-derived the bridging — until ONE decision moved upstream (a
     non-blittable VALUE CLASS argument needs `&`) and `benchmarks/text_perf/find`
     stopped compiling while the whole test corpus stayed green.
 
@@ -417,8 +415,7 @@ _KINDS_NO_OWNER = frozenset({CallKind.LAMBDA, CallKind.FOREIGN})
 class ForeignArg(Enum):
     """How one argument of a FOREIGN BIND call crosses to C. One closed vocabulary,
     decided once (`build_ir/normalize_foreign_ops.py`) and read by every backend —
-    the C++ emitter used to decide each of these inline (translate/
-    REQUEST_foreign_marshal_ops-DELIVERED.md; native-array-primitive-design §14.4 Phase 1)."""
+    the C++ emitter used to decide each of these inline."""
 
     DIRECT = auto()  # the Envzn value is the C value (same scalar, same pointer)
     C_ABI_CHECKED = auto()  # a `C.*` width: converted with a range check, never truncated (I.D.x)
@@ -431,17 +428,17 @@ class ForeignArg(Enum):
     LOAD_STRUCT = auto()  # a LOAD concrete FOREIGN TYPE: the value's address
     OPAQUE_ARRAY = auto()  # a char-family array into an `opaque` / opaque-pointer param
     LOAD_ELEMENT = auto()  # a generic bind's `LOAD T out`: the address of the T local, as
-    # `void *`; C moves one element into it (`ev_arr_remove[T]`, §19.2)
+    # `void *`; C moves one element into it (`ev_arr_remove[T]`)
     ELEMENT_REF = auto()  # a generic bind's `REFERENCE T v`: the T value's address, as
-    # `const void *` (`ev_ndarr_fill[T]`, §19.2)
+    # `const void *` (`ev_ndarr_fill[T]`)
     ELEMENT_MOVE = auto()  # a generic bind's plain `T v`: the value is moved into storage
     # no destructor will run on and its address passed, `const void *`;
-    # C now owns those bytes (`ev_arr_put[T]`, §2.1)
+    # C now owns those bytes (`ev_arr_put[T]`)
     STRUCT_PTR = auto()  # a STRUCT passed `REFERENCE` / `MUTABLE REFERENCE`: its address,
     # as `const S *` / `S *` (`writes`), cast to the catalog's C type
-    # when it names one (`EvArr *`; native-array-primitive §19.6 #3)
+    # when it names one (`EvArr *`)
     ENUM_VALUE = auto()  # an ENUM: its int32 value — the raw value the developer or the
-    # compiler assigned (Brian, 2026-11-12)
+    # compiler assigned
 
 
 class ForeignReturn(Enum):
@@ -457,13 +454,13 @@ class ForeignReturn(Enum):
     CSTRING_DICT = auto()  # a NULL-terminated key/value `const char **` into the Dictionary
     # class `IrForeignBind.marshal_impl` names; `freer` per item
     ELEMENT_REF = auto()  # a generic bind's `RETURNS [MUTABLE] REFERENCE T`: C's `void *`
-    # is the T's address, a borrow (`writes` when MUTABLE; §2.1)
+    # is the T's address, a borrow (`writes` when MUTABLE)
     ELEMENT_MOVE = auto()  # a generic bind's `RETURNS T`: C writes the T's bytes through a
     # trailing `void *out`; the caller owns them (`ev_arr_take[T]`)
 
 
 class ForeignBound(Enum):
-    """The gh #412 verdict for a 1-D native array argument, from the binding alone
+    """The bounds verdict for a 1-D native array argument, from the binding alone
     (`common/foreign_bounds.classify`, I.N(h.vi)). Only the checked kinds reach here."""
 
     BOUNDED = auto()  # 0 <= length <= count (elements or bytes)
@@ -504,12 +501,12 @@ class ForeignArgOp:
     # when the Envzn element's own lowering has no C
     # spelling (`char8` -> char, `binary` -> uint8_t)
     scope: str | None = None  # CSTRING: what frees the copy ("call": the end
-    # of the full call expression, Bug #262)
+    # of the full call expression)
 
 
 @dataclass(frozen=True)
 class ForeignFact:
-    """A compiler-filled argument of a generic FOREIGN BIND (§16, §19.2): at C
+    """A compiler-filled argument of a generic FOREIGN BIND: at C
     argument position `pos`, `kind` "layout" (two C arguments, the size and the
     alignment of `type`'s lowering) or "element" (one `const EvElem *`, the facts
     of `type` as an array element). On an `IrForeignBind`, `type` is the binding's
@@ -532,8 +529,7 @@ class ForeignReturnOp:
 
 @dataclass(frozen=True)
 class IrCall(IrExpr):
-    """A method call with its callee resolved by arg-type overload resolution
-    (was lookup.py:_lookup_method_return_type, Bug #57).
+    """A method call with its callee resolved by arg-type overload resolution.
 
     `kind` is the authority for WHO is being called; `recv` is only how the
     receiver is spelled. Note SELF has two spellings for historical reasons
@@ -553,7 +549,7 @@ class IrCall(IrExpr):
     # parent's version (recv is IrSelf; the
     # callee owner is the parent class)
     is_lambda_call: bool = False  # bare invoke of a LAMBDA-typed param `f(x)`
-    # (Bug #325): the C++ lambda returns its value
+    # the C++ lambda returns its value
     # BY VALUE — a value-class return must NOT be
     # re-wrapped into an owning `_ev_unique<T>`
     # handle (there is no raw `T*` to adopt).
@@ -565,8 +561,8 @@ class IrCall(IrExpr):
     # (serde codec select) reads this.
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
-    # #48 cluster 8: the per-arg OWNERSHIP OP stamped by normalize_arg_ops (the
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
+    # the per-arg OWNERSHIP OP stamped by normalize_arg_ops (the
     # portable move/clone/duplicate decision — "" = unstamped, emitter decides).
     # Parallel to `args`; a short arg_ops means the tail is unstamped.
     arg_ops: tuple[str, ...] = ()
@@ -588,22 +584,22 @@ class IrOpaqueOp(IrExpr):
     arg: IrExpr
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
 class IrCreate(IrExpr):
     """CREATE — owner handle (_ev_unique vs _ev_shared) decided by
     universe.is_shared_eligible(cls). `type_args` resolved (LHS-inference desugar
-    already applied for was_shortcut, build_ir step — IR_DESIGN U8)."""
+    already applied for was_shortcut)."""
 
     cls: TypeId
     type_args: tuple[ResolvedType, ...]
     args: tuple[IrExpr, ...]
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
-    arg_ops: tuple[str, ...] = ()  # #48 cluster 8: per-arg ownership op (see IrCall)
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
+    arg_ops: tuple[str, ...] = ()  # per-arg ownership op (see IrCall)
     # The CHOSEN INIT's declared parameter types — the constructor twin of
     # `IrCall.callee.params`, and matched against a class's INITs the same way
     # (`shape_queries.chosen_init`). Set by build_ir from the analyzer's overload
@@ -619,7 +615,7 @@ class IrCreate(IrExpr):
 class IrFormatObject(IrExpr):
     """The FormatArgument of a HANDLE argument to a format call — a class or
     interface object, a FOREIGN_TYPE pointer, an array, or EMPTY
-    (format-argument-design §4). Three outcomes, decided at run time:
+    Three outcomes, decided at run time:
       ABSENT       the handle is null (`value` is EMPTY, or holds none);
       FORMATTABLE  the OBJECT implements `formattable` — tested on the object,
                    so an interface-typed handle whose object implements it
@@ -639,16 +635,16 @@ class IrFormatObject(IrExpr):
     formattable: ResolvedType | None
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
 class IrIdentityThroughLens(IrExpr):
-    """`IDENTITY(x)` where `x` is held through an object-class lens (Q20): the lens's
+    """`IDENTITY(x)` where `x` is held through an object-class lens: the lens's
     static record with `name`, `fullname`, `type`, `home` and `currentLens` taken
     from the object's own class, read from its tag at run time. `currentLens` stays
     blank when the object is exactly the lens class. A NEW value, a statement
-    temporary like a CREATE. LENS_LOWERING_DESIGN.md §2.8."""
+    temporary like a CREATE."""
 
     static: IrExpr
     subject: IrExpr
@@ -660,7 +656,7 @@ class IrIdentityThroughLens(IrExpr):
 
 @dataclass(frozen=True)
 class IrStaticValue(IrExpr):
-    """A compile-time-constant value built once and read by reference (design §4.2 A13).
+    """A compile-time-constant value built once and read by reference.
     `key` names the instance: equal values have equal keys, so every use of the same value
     shares one instance. `value` is the construction, evaluated once on first use. The
     expression is a READ-ONLY BORROW of that instance — never an owner, never moved from."""
@@ -669,7 +665,7 @@ class IrStaticValue(IrExpr):
     value: IrExpr
     type: ResolvedType | None = None
     span: Span = Span()
-    # #48: every expression carries its representation shape. A static is read in
+    # every expression carries its representation shape. A static is read in
     # place as a value (`const T&` in C++) — VALUE, the default; build_ir never
     # stamps another, because ownership at an owning edge is an IrDuplicate.
     value_shape: ValueShape = ValueShape.VALUE
@@ -684,7 +680,7 @@ class ContainerKind(Enum):
     OP_INDEX = auto()  # class __op_index__ → method dispatch
     FIXED_ARRAY = auto()  # T[N]
     PIPE_SLOT = auto()  # $=[i]  → std::get<i>(__pipe_N)
-    NDARRAY = auto()  # T[,] dense N-D  → recv(i, j, …)  (#31)
+    NDARRAY = auto()  # T[,] dense N-D  → recv(i, j, …)
 
 
 @dataclass(frozen=True)
@@ -692,19 +688,15 @@ class IrIndex(IrExpr):
     obj: IrExpr
     index: IrExpr
     container: ContainerKind = ContainerKind.VALUE_ARRAY
-    type: ResolvedType | None = None  # element type — COMPLETE (no `?`-gap; was
-    # _subscript_result_type, emitter.py:2643)
+    type: ResolvedType | None = None  # element type — COMPLETE (no `?`-gap)
     span: Span = Span()
-    # DEAD-CANDIDATE 2026-11-05 — #19: the proof is a node kind (IrProvenReadAt /
-    # IrProvenWriteAt), placed by build_ir. Remove after a clean full run:
-    # unchecked: bool = False        # HOTLOOP (I.H): the enclosing hot loop proved this
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
     # The `__op_index__` method a CLASS or String subscript calls, in the II.D(c)
-    # grammar (translate request op_index_symbol); None on an array subscript.
+    # grammar; None on an array subscript.
     symbol: str | None = None
     #                              # index in-range once up front → emit `.data()[i]`
     #                              # (no per-element bounds branch). Default checked.
-    # gh #487: an `Array[T]` subscript a PIPE construct consumes (`IF arr[i] THEN`,
+    # An `Array[T]` subscript a PIPE construct consumes (`IF arr[i] THEN`,
     # `WHILE arr[i]`, `v, s = arr[i]`) — its out-of-range FAILURE is an outcome the
     # program reads, so it lowers to `subscript()`. Every other one is a VALUE read
     # and lowers to the panicking `operator []` (I.J.i(f)). Stamped by
@@ -719,13 +711,13 @@ class IrIndex(IrExpr):
 class IrLayoutOf(IrExpr):
     """`SIZE OF T` / `ALIGNMENT OF T` — a compile-time `C.size_t`. Each backend asks
     its own layout authority for one stored value of `of_type`: C++ `sizeof` /
-    `alignof` of the slot type, LLVM its data layout (native-array-primitive-design §5)."""
+    `alignof` of the slot type, LLVM its data layout."""
 
     kind: str  # "size" | "alignment"
     of_type: ResolvedType
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -734,7 +726,7 @@ class IrArrayCell(IrExpr):
     `get` borrows it, `set` moves `value` in (dropping what was there), `take` moves
     it out and leaves the slot empty (all-zero). The store's `data` holds the cells,
     `elem`-sized and contiguous; the index is already in range — the kernel body that
-    writes one checks it (native-array-primitive-design §2)."""
+    writes one checks it."""
 
     op: str  # "get" | "set" | "take"
     store: IrExpr
@@ -743,7 +735,7 @@ class IrArrayCell(IrExpr):
     value: IrExpr | None = None
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 def unguarded(ix):
@@ -759,7 +751,7 @@ def unguarded(ix):
 
 
 def as_index(e):
-    """Does:    puts `e` in the subscript shape a place walk reads (#19).
+    """Does:    puts `e` in the subscript shape a place walk reads.
     When:    shape_peel.peel, verify's loan_flow, and the C++ emitter's stmt_assign.py.
     Expects: e: an IR expression, or None.
     Returns: a guarded IrIndex / IrMultiIndex with its guards peeled; an IrProvenWriteAt as the
@@ -769,7 +761,7 @@ def as_index(e):
     Fails:   never.
     Errors:  never.
 
-    A guard changes no place, so a walk keying `arr[#0]` still sees the literal.
+    A guard changes no place, so a walk keying a literal subscript still sees the literal.
     """
     if isinstance(e, IrIndex) and isinstance(e.index, IrIndexGuard):
         return replace(e, index=e.index.index)
@@ -791,7 +783,7 @@ def cell_store(e) -> "IrExpr | None":
     Expects: e: an IR expression.
     Returns: the `store` of a native array's `get` cell (IrArrayCell); for a foreign call whose bind
              `RETURNS [MUTABLE] REFERENCE T` (`ev_arr_at[T](store, i, ...)`,
-             native-array-primitive-design §2.1), the first argument passed as a STRUCT pointer,
+             a native array cell), the first argument passed as a STRUCT pointer,
              whose borrow lives in that STRUCT as `arr[i]` lives in `arr`. None otherwise.
     Mutates: nothing.
     Fails:   None for a `set` or `take` cell, an element-ref foreign call with no STRUCT-pointer
@@ -814,7 +806,7 @@ def cell_store(e) -> "IrExpr | None":
 
 @dataclass(frozen=True)
 class IrMultiIndex(IrExpr):
-    """#31 `a[i, j, …]` — fused column-major dense N-D subscript. Own node (not an
+    """`a[i, j, …]` — fused column-major dense N-D subscript. Own node (not an
     overloaded IrIndex): emits `recv(i, j, …)` on the `EvNdArray` companion. rank ==
     len(indices); `type` is the element type — which may be an OBJECT (String / CLASS /
     …), in which case the cell is an owning handle and a slot-to-slot `:=` must MOVE
@@ -824,16 +816,12 @@ class IrMultiIndex(IrExpr):
     indices: tuple[IrExpr, ...]
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
-    # DEAD-CANDIDATE 2026-11-05 — #19: the proof is a node kind (IrProvenReadAt /
-    # IrProvenWriteAt), placed by build_ir. Remove after a clean full run:
-    # unchecked: bool = False        # every coordinate proven in range (A2-nd / HOTLOOP)
-    #                                # → emit `_ev_proven_nd_at(recv, i, j, …)`. Default checked.
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
 class IrNdAlloc(IrExpr):
-    """#31 implicit dense N-D construction — `float64[m,n]` (runtime) / `float64[3,4]`
+    """Implicit dense N-D construction — `float64[m,n]` (runtime) / `float64[3,4]`
     (fixed). Emits `ENVZN::EvNdArray<elem, RANK>(dim0, dim1, …)` — a SELECTOR alias
     (like the 1-D `EvArray`): clang resolves it to `_NdArray` for a blittable element
     and `_NdObjectArray` (clone-per-cell, EMPTY cells) for an object one. Construction
@@ -844,25 +832,28 @@ class IrNdAlloc(IrExpr):
     dims: tuple[IrExpr, ...]
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
-@dataclass(frozen=True)
-class IrNdWiden(IrExpr):
-    """#31 fixed→spine widening — a compile-time fixed-shape array (`float64[3,4]`,
-    lowered `EvNdArrayFixed<elem, d0, d1, …>`) materialized as a runtime spine
-    `EvNdArray<elem, RANK>` when it flows into a `float64[,]` context — a BINDING
-    (`float64[,] s := aFixed`) or a RETURN. NOT a call argument: an implicit widen
-    there would be an invisible per-call allocation, so it is rejected outright
-    (E2128, analyze/ndarray_call_arg_diagnostics.py) and the developer binds first.
-    Total (same element type + same rank) and one-directional — the reverse is never
-    produced. `value` is the fixed source; `type` is the resulting NDARRAY (spine)
-    type. Covered by smokes/ndWidenSmoke/."""
-
-    value: IrExpr
-    type: ResolvedType | None = None
-    span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+# DEAD-CANDIDATE 2026-12-04 — IrNdWiden has no producer: build_ir lowers a widen to the
+# view's clone(). Remove after a clean full run. (The `type:` field carries a second `#`,
+# or mypy would read the commented line as a type comment.)
+# @dataclass(frozen=True)
+# class IrNdWiden(IrExpr):
+#     """Fixed→spine widening — a compile-time fixed-shape array (`float64[3,4]`,
+#     lowered `EvNdArrayFixed<elem, d0, d1, …>`) materialized as a runtime spine
+#     `EvNdArray<elem, RANK>` when it flows into a `float64[,]` context — a BINDING
+#     (`float64[,] s := aFixed`) or a RETURN. NOT a call argument: an implicit widen
+#     there would be an invisible per-call allocation, so it is rejected outright
+#     (E2128, analyze/ndarray_call_arg_diagnostics.py) and the developer binds first.
+#     Total (same element type + same rank) and one-directional — the reverse is never
+#     produced. `value` is the fixed source; `type` is the resulting NDARRAY (spine)
+#     type. Covered by smokes/ndWidenSmoke/."""
+#
+#     value: IrExpr
+##     type: ResolvedType | None = None
+#     span: Span = Span()
+#     value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -870,7 +861,7 @@ class IrArrayLit(IrExpr):
     elements: tuple[IrExpr, ...]
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 # ── operators ────────────────────────────────────────────────────────────────
@@ -881,7 +872,7 @@ class IrBinary(IrExpr):
     right: IrExpr
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
     # The analyzer PROVED this `+ - *` cannot overflow its result width, so the
     # emitter may drop the `_ev_check*` helper (I.F.ii(a.iii) prove-or-check —
     # the same model `_checked_arith` already applies to constant divisors and
@@ -890,9 +881,8 @@ class IrBinary(IrExpr):
     # transient stamp would be silently lost on sidecar load — exactly the
     # "a stamp stopped arriving" failure the census gates exist to catch.
     overflow_proven: bool = False
-    # MIXED-SIGN treatment, stamped by build_ir (Phase 8 family #2, Brian's
-    # rulings 1 and 2). "" = none; the operands are same-signed, or C++'s own
-    # usual arithmetic conversions already give the exact answer. Otherwise the
+    # MIXED-SIGN treatment, stamped by build_ir. "" = none; the operands are same-signed,
+    # or C++'s own usual arithmetic conversions already give the exact answer. Otherwise the
     # emitter owes a shim call, and this names WHICH — "wide" (both operands fit
     # `__int128`, so promoting is exact and needs no guards), "su"/"us" (the
     # guarded sequence, for a `uint128` against a signed type; the suffix is the
@@ -912,7 +902,7 @@ class IrUnary(IrExpr):
     operand: IrExpr
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -924,15 +914,15 @@ class IrDuplicate(IrExpr):
     value: IrExpr
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
     # The `clone` an owning operand deep-copies through, as the C++ backend's
-    # `_ev_duplicate` reaches it for the operand's static type (translate request
-    # duplicate_clone_symbol); None for a value, which is a bit copy.
+    # `_ev_duplicate` reaches it for the operand's static type; None for a value,
+    # which is a bit copy.
     clone_symbol: str | None = None
 
 
-# ── #48 #1b transition nodes — explicit representation-shape bridges ───────────
-# INERT until build_ir's normalization pass inserts them (#1b-B). Each is the
+# ── transition nodes — explicit representation-shape bridges ───────────────────
+# build_ir's normalization passes insert them. Each is the
 # analog of a clang implicit conversion (MaterializeTemporaryExpr / the
 # LValueToRValue / array-to-pointer casts): it wraps an operand whose producer
 # `value_shape` differs from the shape its consumer requires, and lowers
@@ -963,14 +953,14 @@ class IrAddressOf(IrExpr):
 
 @dataclass(frozen=True)
 class IrArrayView(IrExpr):
-    """A fixed array's cells seen as a native array (native-array-primitive-design §3,
-    §19.2): a `T[N]` as a `REFERENCE NativeArray[T]`, a `T[M,N]` as a `REFERENCE
-    NativeNdArray[T]`, so one body serves the fixed and the runtime forms. build_ir
-    decides where one is needed — a method or operator on a fixed array, a fixed
-    argument to a `REFERENCE T[]` / `REFERENCE T[,]` slot, a whole-array copy into or
-    out of one — and a backend only builds it: a descriptor over `cells` with the
-    extents of `cells`' type, which owns nothing, runs no CLEANUP and never grows
-    (E2172 refuses every growth method on a fixed array).
+    """A fixed array's cells seen as a native array: a `T[N]` as a
+    `REFERENCE NativeArray[T]`, a `T[M,N]` as a `REFERENCE NativeNdArray[T]`, so one
+    body serves the fixed and the runtime forms. build_ir decides where one is needed —
+    a method or operator on a fixed array, a fixed argument to a `REFERENCE T[]` /
+    `REFERENCE T[,]` slot, a whole-array copy into or out of one — and a backend only
+    builds it: a descriptor over `cells` with the extents of `cells`' type, which owns
+    nothing, runs no CLEANUP and never grows (E2172 refuses every growth method on a
+    fixed array).
 
     `type` is the reference the view is: `REFERENCE` (or `MUTABLE REFERENCE`, for a
     method that writes the cells) of the runtime array type `T[]` / `T[,]`."""
@@ -981,7 +971,7 @@ class IrArrayView(IrExpr):
     value_shape: ValueShape = ValueShape.BORROW
 
 
-# ── a native array's bounds, stated by build_ir (#19, native-array-primitive-design §19.13) ──
+# ── a native array's bounds, stated by build_ir ──────────────────────────────
 class GuardCheck(Enum):
     IN_RANGE = auto()  # 0 <= index < extent
     NON_NEGATIVE = auto()  # 0 <= index — the growing write's coordinate, which may pass the length
@@ -989,10 +979,10 @@ class GuardCheck(Enum):
 
 @dataclass(frozen=True)
 class IrIndexGuard(IrExpr):
-    """A subscript coordinate, checked (Brian, 2026-11-05): it yields `index` when the
+    """A subscript coordinate, checked: it yields `index` when the
     `check` holds, and otherwise raises IndexOutOfBoundsError through each backend's
     own raiser — `_value_array_throw_oob` in C++, `ev_panic_oob` in LLVM
-    (try-panic-recover-design §5.8 / N4, LOCKED).
+    (LOCKED).
 
     With no `extent` it is the coordinate of the access that holds it (`IrIndex.index`,
     one of `IrMultiIndex.indices`, `IrElementRef.index`), checked against that access's
@@ -1015,7 +1005,7 @@ class IrProvenReadAt(IrExpr):
     """A native or fixed array's cell that loop elision proved in range: each
     coordinate in `[0, extent)` of its axis (`analyze/loop_elision`, HOTLOOP). It is
     read, or overwritten in place, with no bounds branch. A backend lowers it to the
-    §2.2 proven access, which re-checks and counts under `-DEV_VERIFY_ELISION`
+    proven access, which re-checks and counts under `-DEV_VERIFY_ELISION`
     (`_ev_arr_proven_at`, `_ev_ndarr_proven_at`, `_ev_proven_at` for C's cells).
     Replaces the `unchecked` flag the subscript nodes carried."""
 
@@ -1032,7 +1022,7 @@ class IrProvenWriteAt(IrExpr):
     reserved): slot `index`, proven in `[length, capacity)`, written with no grow. The
     enclosing loop's `fill_after` sets the length once. A backend lowers it to
     `_ev_arr_write_proven_at`, which under `-DEV_VERIFY_ELISION` checks the capacity and
-    redirects a violating write to a scratch cell (§2.2). Replaces
+    redirects a violating write to a scratch cell. Replaces
     `IrIndexAssign.proven_write`; only ever an `IrIndexAssign.target`."""
 
     obj: IrExpr
@@ -1061,7 +1051,7 @@ class IrShared(IrExpr):
     source is bridged by `IrGetPointee` first. Referent-preserving: the handle
     points at the SAME object, so the memory-safety walks peel through it.
     Lowers to `ENVZN::_ev_share(inner)` (C++) / an atomic add on the count at
-    `obj − 8` (LLVM). shared-arc-design.md §3."""
+    `obj − 8` (LLVM)."""
 
     inner: IrExpr
     type: ResolvedType | None = None
@@ -1083,10 +1073,6 @@ class IrElementRef(IrExpr):
     type: ResolvedType | None = None
     span: Span = Span()
     value_shape: ValueShape = ValueShape.BORROW
-    # DEAD-CANDIDATE 2026-11-05 — #19: the proof is a node kind (IrProvenReadAt /
-    # IrProvenWriteAt), placed by build_ir. Remove after a clean full run:
-    # unchecked: bool = False        # the IrIndex it replaced was proven in range (A2 /
-    #                                # HOTLOOP) → reach the cell through `_ev_proven_at`
 
 
 @dataclass(frozen=True)
@@ -1134,24 +1120,23 @@ class IrWeakLock(IrExpr):
     `IrDeref` cannot express: `IrDeref` is the infallible BORROW→VALUE bridge lowering
     to `(*inner)`, while a weak handle must be TESTED before it can yield a referent.
     Lowers to `_ev_weak<T>::lock()` plus a validity test on the C++ side, and to an
-    `is_alive` load + branch on the referent's 8-byte preamble under LLVM
-    (`docs/specifications-drafted/weak-reference-design.md` §6.1 / §6.2).
+    `is_alive` load + branch on the referent's 8-byte preamble under LLVM.
 
-    RESERVED, PENDING IMPLEMENTATION (2026-09-14). Not yet constructed — build_ir has
+    RESERVED, PENDING IMPLEMENTATION. Not yet constructed — build_ir has
     no arm for it, there is no `WEAK` token in `parse/tokens.py`, and `RefShape.WEAK` is
     1.x residue — but `WEAK REFERENCE` now has a committed consumer: ORMapping's nullable
-    foreign key (`specifications-drafted/ormapping-design.md` §9), where it is the only
+    foreign key, where it is the only
     spelling for an optional association and has no fallback. The node is added AHEAD of
     the EvIR freeze because without an IR anchor the emitter would have to re-derive
     "emit a lock here" from `MatchSubject.WEAK` — the re-derivation pattern that
     `run_fallback_census.sh` and `run_lowering_lint.sh` exist to prevent, and the bug
-    family (#302/#303/#305) `ValueShape` was introduced to kill.
+    family `ValueShape` was introduced to kill.
 
     `value_shape` below is the SUCCESS-ARM shape. The pre-narrowing two-armed result
     has no `ValueShape` member today: a weak handle is neither `OWNING` (it does not
     keep the referent alive) nor `BORROW` (it is a stateful handle, not a bare
     `const T*`). Confirming whether that needs a fifth member is the implementing
-    project's first decision — see weak-reference-design.md §5."""
+    project's first decision."""
 
     inner: IrExpr
     type: ResolvedType | None = None
@@ -1182,7 +1167,7 @@ class IrConvert(IrExpr):
     fallible: bool = False
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -1198,14 +1183,13 @@ class IrPrimCast(IrExpr):
     value: IrExpr
     type: ResolvedType  # the cast's target; always set by build_ir
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
 class IrCoerce(IrExpr):
     """An IMPLICIT scalar conversion the analyzer admitted, STATED on the IR —
-    the scalar twin of the #48 shape transitions (Phase 4d.1 of
-    `docs/specifications-drafted/literal-typing-authority-design.md`).
+    the scalar twin of the shape transitions.
 
     Before this node, `build_ir` materialised only four destinations
     (`number`/`complex`/`decimal128`/fixed→runtime N-D) and passed every other
@@ -1246,7 +1230,7 @@ class IrStatusLit(IrExpr):
     code: IrExpr | None = None
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -1255,7 +1239,7 @@ class IrIsStatus(IrExpr):
     kind: StatusKind = StatusKind.SUCCESS
     type: ResolvedType | None = None  # boolean
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -1275,7 +1259,7 @@ class IrIsValid(IrExpr):
     negated: bool = False
     type: ResolvedType | None = None  # boolean
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 # ── pipe-result reads (desugared: explicit reads of a named pipe temp) ───────
@@ -1288,15 +1272,15 @@ class PipeSlotKind(Enum):
 @dataclass(frozen=True)
 class IrPipeRead(IrExpr):
     """A read of a slot of the named pipe temp bound by the enclosing IrPipeIf/
-    IrPipeWhile (IR_DESIGN §2: pipe slots → explicit reads of a named result
-    temp; the emitter's _pipe_temp_stack is GONE)."""
+    IrPipeWhile (pipe slots → explicit reads of a named result temp, so the
+    emitter keeps no pipe-temp stack)."""
 
     temp_name: str
     slot_kind: PipeSlotKind
     slot_index: int = 0
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 # ── lambda / raw C++ ─────────────────────────────────────────────────────────
@@ -1308,7 +1292,7 @@ class IrLambda(IrExpr):
     is_block: bool = False
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 @dataclass(frozen=True)
@@ -1316,7 +1300,7 @@ class IrForeignExpr(IrExpr):
     cpp_text: str
     type: ResolvedType | None = None
     span: Span = Span()
-    value_shape: ValueShape = ValueShape.VALUE  # #48: stamped by build_ir
+    value_shape: ValueShape = ValueShape.VALUE  # stamped by build_ir
 
 
 IrExprNode = (
@@ -1338,24 +1322,26 @@ IrExprNode = (
     | IrIndex
     | IrMultiIndex
     | IrNdAlloc
-    | IrNdWiden  # #31 dense N-D array (a[i,j] / T[m,n]
-    # alloc / fixed→spine widen)
+    # DEAD-CANDIDATE 2026-12-04 — IrNdWiden has no producer: build_ir lowers a widen to the
+    # view's clone(). Remove after a clean full run:
+    # | IrNdWiden  # dense N-D array (a[i,j] / T[m,n]
+    # # alloc / fixed→spine widen)
     | IrArrayLit
     | IrBinary
     | IrUnary
     | IrDuplicate
     | IrGetPointee
     | IrAddressOf
-    | IrDeref  # #48 #1b transition nodes
+    | IrDeref  # transition nodes
     | IrArrayView  # a fixed array's cells as a native array
     | IrIndexGuard
     | IrProvenReadAt
-    | IrProvenWriteAt  # a subscript's bounds (#19)
+    | IrProvenWriteAt  # a subscript's bounds
     | IrShared  # BORROW → strong handle (SMR `=@`)
     | IrElementRef
     | IrRefOf
     | IrPipeSlotRef
-    | IrMutRefCast  # #48 transition nodes
+    | IrMutRefCast  # transition nodes
     | IrWeakLock  # the FALLIBLE deref (reserved, inert)
     | IrConvert
     | IrPrimCast
@@ -1367,10 +1353,10 @@ IrExprNode = (
     | IrLambda
     | IrForeignExpr
     | IrMainArgv  # the process arguments (IrMain only)
-    | IrStaticValue  # a value built once, read by reference (A13)
-    | IrIdentityThroughLens  # IDENTITY of a lens-held object, from its tag (Q20)
+    | IrStaticValue  # a value built once, read by reference
+    | IrIdentityThroughLens  # IDENTITY of a lens-held object, from its tag
     | IrLayoutOf
-    | IrArrayCell  # `SIZE OF T`; a native array's store cell (§19)
+    | IrArrayCell  # `SIZE OF T`; a native array's store cell
 )
 
 
@@ -1385,7 +1371,7 @@ class SiteMark(Enum):
     recorded in the code's own comments and NONE caught by a gate. Two are worth
     naming because this enum exists to make them impossible:
 
-      • gh #191 — a borrow created by an ARGUMENT rather than a `=@` statement. All
+      • a borrow created by an ARGUMENT rather than a `=@` statement. All
         three passes correctly deferred it, so the hand-off "existed as a comment and
         not as code" until `retention.py` closed it.
       • `IrIndexAssign` is NOT an `IrAssign` subclass (both derive from `IrStmt`) yet
@@ -1397,8 +1383,8 @@ class SiteMark(Enum):
     never the schema. That is the difference between one bump and a bump per hazard,
     each of which re-invalidates every `.evir` in the tree.
 
-    The vocabulary grows with the hazard forest (`hazard-forest-umbrella-design.md`);
-    hazards 2-7 add their own members here."""
+    The vocabulary grows with the hazard walks; each new hazard adds its own members
+    here."""
 
     UNSET = auto()  # never valid past build_ir — the stamper must be TOTAL
     NONE = auto()  # CLASSIFIED: this statement is not a hazard site
@@ -1411,14 +1397,13 @@ class SiteMark(Enum):
 class SiteEntry:
     """One marked site, gathered at `build_ir` and carried on `IrModule`.
 
-    D11 of the S0 sketch, and the design says it is ONE design with §G.1's
-    retention partial-decode — so this carries both consumers' facts rather than
-    two structures carrying one each:
+    It serves the hazard walk and the retention partial-decode as ONE design — so
+    this carries both consumers' facts rather than two structures carrying one each:
 
       • THE HAZARD WALK wants "where are the escape sites in this dependency"
         without decoding and walking its tree. `mark` + `host` + `member` +
         `field_path` + `span` answer that.
-      • §G.1 wants a RETAINING SUMMARY — "a retaining summary needs no bodies
+      • THE RETENTION WALK wants a RETAINING SUMMARY — "a retaining summary needs no bodies
         beyond INIT/MODIFY" — as one of the two mitigations for the 2.40 s kernel
         decode that mandatory loading imposes. `param_index` answers that: it is
         the parameter position whose borrow this site stores into a field.
@@ -1442,7 +1427,7 @@ class SiteEntry:
     host: "TypeId | None"  # declaring class/namespace; None for a bare member
     member: str  # the method/INIT name the site sits in
     field_path: str = ""  # "self.x.y" for a field store; "" otherwise
-    param_index: int | None = None  # §G.1: the retained parameter position
+    param_index: int | None = None  # the retained parameter position
     span: "Span | None" = None
 
 
@@ -1450,11 +1435,11 @@ class SiteEntry:
 class IrStmt:
     """Base for all statements."""
 
-    # THE UNWIND STAMP (try-panic-recover-design.md §6.2), `kw_only` for the same
+    # THE UNWIND STAMP, `kw_only` for the same
     # reason `marks` below is. `None` means NOTHING IS LIVE HERE — a plain `call`
     # needing no pad — which is a real answer, not an absent one; a statement that
-    # cannot unwind at all simply never carries a pad. Set by `drop_insertion`
-    # (2026-09-24) and cleared by `strip_module_drops`, so golden does not move.
+    # cannot unwind at all simply never carries a pad. Set by `drop_insertion`;
+    # the C++ emitter does not read it, so golden does not move.
     pad_id: int | None = field(default=None, kw_only=True)
 
     # THE SITE STAMP. `kw_only` is load-bearing, not style: a dataclass places base
@@ -1492,12 +1477,12 @@ class IrLet(IrStmt):
     # L-8 OWNING→HANDLE flip: this `=@` re-declares an owning class local as a
     # borrowed handle. Reads after it carry the same flag (`IrVarRef.flipped_handle`).
     flipped_handle: bool = False
-    # D1 (memory-safety): this `:=` MOVES its RHS (a bare owning-local consumed
+    # This `:=` MOVES its RHS (a bare owning-local consumed
     # here), distinct from a `:=` clone/construct. Threaded from move_analysis at
     # lowering; consumed by the ownership walk (OFA). INERT to emit — the emitter
     # already picks move-vs-clone from the RHS shape, so this changes no C++.
     is_move: bool = False
-    # Slice B (DESIGN_QUEUE #12): this `:=` is a concrete-type RECOVERY — a
+    # This `:=` is a concrete-type RECOVERY — a
     # downcast from an interface/superclass-typed init to the concrete class
     # `type`, which the analyzer already PROVED legal (recovery_diagnostics). The
     # emitter realizes it as a `static_cast` on the released owning handle rather
@@ -1505,7 +1490,7 @@ class IrLet(IrStmt):
     recover: bool = False
     # A recovery whose concrete type flow did NOT prove: realised as a run-time
     # check before the move — `PANIC LensMismatchError` on the wrong object, EMPTY
-    # stays EMPTY (LENS_LOWERING_DESIGN.md Q15–Q19). PRODUCER: verify/recovery_flow
+    # stays EMPTY. PRODUCER: verify/recovery_flow
     # (the only stage that sees every path); a proven recovery stays False and free.
     checked: bool = False
     span: Span = Span()
@@ -1525,7 +1510,7 @@ class IrAssign(IrStmt):
     op: str = "="  # augmented ops (+=, -=, …) preserved verbatim
     lhs_chain: IrExpr | None = None  # CHAINED LHS crystallized to a typed
     # IrFieldRead chain (per-link `.`/`->` by type)
-    is_move: bool = False  # D1: MOVE `:=` (see IrLet.is_move) — INERT to emit
+    is_move: bool = False  # MOVE `:=` (see IrLet.is_move) — INERT to emit
     # The DESTINATION's type. `IrLet` has carried its declared type since the
     # start; an assignment carried only a NAME, so every consumer that needs the
     # target's width had to re-derive it — or could not. The C++ backend never
@@ -1536,7 +1521,7 @@ class IrAssign(IrStmt):
     # site — it is passed to `lower_expr` as the slot context and then dropped —
     # so this stamps what was already in hand. OPTIONAL, unlike `IrLet.type`:
     # `_scope.get()` returns None for a name it cannot resolve.
-    # INERT to emit; the emitter does not read it.
+    # The C++ emitter reads it only for a checked recovery field store.
     target_type: "ResolvedType | None" = None
     # The DESTINATION's binding — what the name at the root of the LHS is. Every
     # READ of a name has carried this since build_ir took name resolution over
@@ -1582,21 +1567,15 @@ class IrAssign(IrStmt):
 
 @dataclass(frozen=True)
 class IrIndexAssign(IrStmt):
-    target: "IrIndex | IrMultiIndex | IrProvenReadAt | IrProvenWriteAt"  # #31: ND `a[i,j] := v` carries an IrMultiIndex
+    # ND `a[i,j] := v` carries an IrMultiIndex
+    target: "IrIndex | IrMultiIndex | IrProvenReadAt | IrProvenWriteAt"
     value: IrExpr
     kind: AssignKind = AssignKind.VALUE
-    is_move: bool = False  # D1: MOVE `:=` (see IrLet.is_move) — INERT to emit
+    is_move: bool = False  # MOVE `:=` (see IrLet.is_move) — INERT to emit
     target_type: "ResolvedType | None" = None  # the CELL's type — see IrAssign.target_type
     # A proven cell is the target itself: IrProvenReadAt (an in-range overwrite) or
     # IrProvenWriteAt (the C3-fill write; the enclosing IrLoop's `fill_after` sets
     # the length once the loop ends).
-    # DEAD-CANDIDATE 2026-11-05 — #19: the proof is a node kind (IrProvenReadAt /
-    # IrProvenWriteAt), placed by build_ir. Remove after a clean full run:
-    # # C3-fill (analyze/loop_elision): the subscript is the loop variable of a fill
-    # # the analyzer proved inside storage `CREATE(n)` reserved, so the cell is
-    # # written with no grow-on-write proxy (`_ev_write_proven_at`). The enclosing
-    # # IrLoop's `fill_after` sets the length once the loop ends.
-    # proven_write: bool = False
     span: Span = Span()
 
 
@@ -1660,7 +1639,7 @@ class IrPipeIf(IrStmt):
     """Desugared pipe-call IF. build_ir lowered `IF (call) THEN … ELSE …` to:
     bind `temp_name = call`, test the STATUS slot, run the branch (whose $=/$!/$#
     became IrPipeRead over temp_name). The emitter reproduces the `__pipe_N`
-    temp + counter for byte-identity (pipe.py:404)."""
+    temp + counter for byte-identity."""
 
     temp_name: str
     call: IrExpr  # the pipe-returning call
@@ -1672,14 +1651,14 @@ class IrPipeIf(IrStmt):
     # inverts the STATUS test. Defaults False, which is what every non-negated
     # construction produces, so banked emit is untouched. Before this existed
     # the negation was dropped between `pipe_cond_leaf` (which unwraps it) and
-    # here, and both branches ran inverted. (2026-09-02.)
+    # here, and both branches ran inverted.
     negated: bool = False
     # The call's return slots, index-aligned (the STATUS at `status_slot` included),
     # and which of them OWN their value: a heap class or array returned by value,
     # never a REFERENCE slot, a value, or the STATUS. An owned slot is an implicit
     # local of the SUCCESS branch: build_ir drops it on every exit the branch does
     # not move it on, and the FAILURE branch owes nothing, because its value slot is
-    # EMPTY (translate REQUEST_pipe_returned_ownership.md; Brian, 2026-10-27). Empty
+    # EMPTY. Empty
     # on a pipe statement build_ir synthesized without a signature to read.
     slot_types: tuple[ResolvedType | None, ...] = ()
     slot_owns: tuple[bool, ...] = ()
@@ -1690,8 +1669,7 @@ class IrPipeIf(IrStmt):
 class IrPipeWhile(IrStmt):
     """Desugared pipe-call WHILE. build_ir lowered `WHILE (call) DO …` to
     `while(true){ bind temp_name = call; if(!SUCCESS) break; body }` (whose
-    $=/$!/$# became IrPipeRead over temp_name). The loop-form sibling of IrPipeIf
-    (emit/pipe.py _emit_while_pipe)."""
+    $=/$!/$# became IrPipeRead over temp_name). The loop-form sibling of IrPipeIf."""
 
     temp_name: str
     call: IrExpr  # the pipe-returning call
@@ -1710,16 +1688,16 @@ class IrPipeWhile(IrStmt):
 
 @dataclass(frozen=True)
 class IrWhenImplements(IrStmt):
-    """`if constexpr (std::is_base_of_v<Iface, T>) {…} else {…}` (Bug #49). Per
-    instantiation one arm is dead — `dead_arm` is advisory in V2 (constexpr
-    discards it), load-bearing for Step-3 monomorphization (IR_DESIGN council C2)."""
+    """`if constexpr (std::is_base_of_v<Iface, T>) {…} else {…}`. Per instantiation
+    one arm is dead — `dead_arm` is advisory in V2 (constexpr discards it), and
+    load-bearing for monomorphization."""
 
     type_param: str
     # The type tested against: a declared type's TypeId — or, in a body still
     # generic over the TARGET (`WHEN held IS T`, a template not yet instantiated),
     # the type parameter itself as a TYPE_PARAM ResolvedType. An instance always
     # carries the substituted TypeId; only the generic body, which no backend
-    # emits, carries the parameter (Formatter/opaque plan Phase 2).
+    # emits, carries the parameter.
     test_type: TypeId | ResolvedType
     predicate: str  # "IMPLEMENTS" | "IS"
     negated: bool
@@ -1727,7 +1705,7 @@ class IrWhenImplements(IrStmt):
     else_body: tuple[IrStmt, ...]
     type_args: tuple[ResolvedType, ...] = ()
     span: Span = Span()
-    # L1-C (DESIGN_QUEUE #12): the static-vs-runtime resolution recorded by
+    # The static-vs-runtime resolution recorded by
     # build_ir — "runtime" (needs a runtime `dynamic_cast`) vs "static" (compile-
     # time `if constexpr`). Advisory only in V1/V2; emit still recomputes its own
     # decision (`_when_runtime_narrow`) so C++ is byte-identical. It becomes load-
@@ -1735,23 +1713,23 @@ class IrWhenImplements(IrStmt):
     # drop / RTTI-table swap). `EV_WHEN_VERDICT_ASSERT` proves it matches emit's
     # recomputed decision corpus-wide. None when not computed.
     resolution: str | None = None
-    # #48 #1a: the representation shape of the narrow SUBJECT, decided once by
+    # The representation shape of the narrow SUBJECT, decided once by
     # build_ir (`_when_subject_shape`). The runtime `IS`-downcast lowering reads
     # it (when.py) instead of assuming an owning handle: OWNING → wrap the subject
     # in `_ev_ref_of(subj)`; BORROW → the subject is already a raw `T*`, use it
-    # directly (Bug #305 — a borrowed interface param / `=@` ref-local narrow that
-    # `_ev_ref_of` made clang reject). Default OWNING keeps every owned-subject
+    # directly (a borrowed interface param / `=@` ref-local narrow that `_ev_ref_of`
+    # would make clang reject). Default OWNING keeps every owned-subject
     # narrow byte-identical.
     subject_shape: ValueShape = ValueShape.OWNING
-    # Bug #314: True iff the BORROW subject lowers to a `const T*` (a read-only
+    # True iff the BORROW subject lowers to a `const T*` (a read-only
     # REFERENCE / const borrowed param), so the runtime `dynamic_cast` target
     # must be `const Concrete*` — a non-const target casts away qualifiers and
     # clang rejects it. Only meaningful when subject_shape is BORROW.
     subject_const: bool = False
-    # LENS_LOWERING_DESIGN §13 Phase 1: True iff the subject's static type is an
+    # True iff the subject's static type is an
     # object CLASS and the test type is an object CLASS, so the runtime narrow is
     # the class-lens check `ev_is(p->_classname, &T::_ev_type)`. False when either
-    # side is an INTERFACE (that narrow stays `dynamic_cast` until Phase 2).
+    # side is an INTERFACE (that narrow stays `dynamic_cast`).
     # PRODUCER: `build_ir/lower_stmt._when_class_lens`.
     class_lens: bool = False
 
@@ -1787,13 +1765,12 @@ class IrLoop(IrStmt):
     step: IrExpr | None = None  # FOR_RANGE
     # FOR_RANGE: the counter's type (`int64`). A bound of another width is
     # wrapped in the IrCoerce that states the widening (coerce_pass), so no
-    # reader takes the counter's type off whichever bound happens to carry it
-    # (translate request for_range_bounds).
+    # reader takes the counter's type off whichever bound happens to carry it.
     counter_type: ResolvedType | None = None
     iterable: IrExpr | None = None  # FOR_IN/FOR_EACH/LOOP_ITER
     iter_kind: ContainerKind | None = None  # FOR_IN: which iteration protocol
-    label: str | None = None  # #69: `LABEL <name>` on this loop
-    index_var: str | None = None  # #67: FOR_IN + `WITH INDEX i` (LOOP)
+    label: str | None = None  # `LABEL <name>` on this loop
+    index_var: str | None = None  # FOR_IN + `WITH INDEX i` (LOOP)
     # None for every plain FOR/IN — that is what
     # keeps the emit byte-identical. No new
     # LoopForm: LOOP *is* FOR_IN carrying a position.
@@ -1801,49 +1778,13 @@ class IrLoop(IrStmt):
     init: IrLet | None = None  # C_STYLE
     c_step: IrStmt | None = None  # C_STYLE
     hot: bool = False  # HOTLOOP (I.H): bounds-check-hoisting loop
-    # A hoisted bounds check is EvIR ahead of the loop (#19, 2026-11-05): build_ir writes
+    # A hoisted bounds check is EvIR ahead of the loop: build_ir writes
     # `IF start < bound THEN { IrIndexGuard … }` before it, so no backend reads an
-    # obligation list. DEAD-CANDIDATE 2026-11-05 — the two obligation fields; remove
-    # after a clean full run:
-    # # Bounds-hoist obligations — one per (array, offset) proven affine-in-range,
-    # # by HOTLOOP (I.H) or by the automatic analyze/loop_elision A2-read rule.
-    # # Each entry is FOUR IrExprs: (obj, offset, bound, start). The loop touches
-    # # `obj[offset + i]` for i in [start, bound), so the emitter emits ONCE before
-    # # the loop `if (start < bound && (offset+start < 0 || offset+bound > obj.length()))
-    # # throw`, and the body's matching IrIndex nodes (unchecked=True) run branch-free.
-    # #
-    # # `start` is what makes the WHILE form expressible. A FOR_RANGE hoist always
-    # # starts at 0 (the proof requires `i = 0 UNTIL n`), but a WHILE counts from
-    # # wherever `i` already is — possibly negative — so the low end of the index
-    # # range is a runtime value, not a constant the check may assume away.
-    # # Element-typed on purpose: a BARE `tuple` makes the .evir wire format
-    # # ambiguous (a tuple of atoms is indistinguishable from a node), and Tier-B V1
-    # # round-tripped it as a list.
-    # hoist_checks: tuple[tuple[IrExpr, IrExpr, IrExpr, IrExpr], ...] = ()
-    # # Per-axis N-D obligations (A2-nd-range): (obj, axis, coord, bound, start, point).
-    # # `axis` and `point` are literals (IrIntLit / IrBoolLit). A RANGE axis covers
-    # # `obj.dim(axis)` over [coord+start, coord+bound); a POINT axis checks the single
-    # # coordinate `coord`. Both fire only when `start < bound` — a loop that runs zero
-    # # times touches nothing.
-    # nd_hoist_checks: tuple[tuple[IrExpr, IrExpr, IrExpr, IrExpr, IrExpr, IrExpr], ...] = ()
+    # obligation list.
     # C3-fill: (array, count) per array this loop filled through proven writes.
     # After the loop the emitter sets each array's length to `count` — one length
     # update for the whole fill instead of one per element.
     fill_after: tuple[tuple[IrExpr, IrExpr], ...] = ()
-    span: Span = Span()
-
-
-@dataclass(frozen=True)
-class IrNdForEach(IrStmt):
-    """#31 `FOR (i, j) IN grid` — dense N-D coordinate walk. Lowers to `rank`
-    nested C++ loops with the CONTIGUOUS axis (axis 0) innermost (column-major,
-    cache-optimal). `coords` are the per-axis loop-var names (coords[0] = axis 0);
-    `recv` is the N-D array (its `dim(k)` supplies each extent)."""
-
-    recv: IrExpr
-    coords: tuple[str, ...]
-    rank: int
-    body: tuple[IrStmt, ...]
     span: Span = Span()
 
 
@@ -1877,14 +1818,14 @@ class IrMatch(IrStmt):
     span: Span = Span()
 
 
-# ── exceptions (live C++ EH in V2; landing-pads are a Step-3/4 concern) ──────
+# ── exceptions (live C++ EH in V2; landing pads for LLVM) ─────────────────────
 @dataclass(frozen=True)
 class IrRecover:
     error_type: TypeId
     bind_name: str
     body: tuple[IrStmt, ...]
-    # Whether the body READS `bind_name` (translate request recover_pads, item 4).
-    # A compiler-injected check raises with no Error payload (gh #318), so a
+    # Whether the body READS `bind_name`.
+    # A compiler-injected check raises with no Error payload, so a
     # lowering that binds an unread name would fetch a payload that is not there.
     bind_read: bool = False
     span: Span = Span()  # the RECOVER clause — a catch pad's lines
@@ -1908,7 +1849,7 @@ class IrTry(IrStmt):
 
 @dataclass(frozen=True)
 class IrCatchClause:
-    """One RECOVER a catch pad tests (translate request recover_pads, item 1).
+    """One RECOVER a catch pad tests.
 
     `index` is the clause's position in its TRY's `catches`, so translate can name
     the handler region. `name_hash` is FNV-1a 64 over the clause type's `module:Class`
@@ -1940,8 +1881,8 @@ class IrPanic(IrStmt):
     args: tuple[IrExpr, ...]
     span: Span = Span()
     # The INIT that builds the raised error, as on IrCreate: its declared parameter
-    # types (from `PanicStmt.resolved_init_params`) and its symbol (translate request
-    # panic_init_symbol). None = not decided upstream.
+    # types (from `PanicStmt.resolved_init_params`) and its symbol. None = not
+    # decided upstream.
     init_params: tuple[ResolvedType, ...] | None = None
     init_symbol: str | None = None
 
@@ -1971,8 +1912,7 @@ class IrSynchronized(IrStmt):
     body: tuple[IrStmt, ...]
     span: Span = Span()
     # The target's own `acquire()` / `release()` (a `Lock` or a `Mutex[T]`), by
-    # symbol, so no backend spells a lock itself (translate request
-    # synchronized_release, ask 1). None on a target that declares neither.
+    # symbol, so no backend spells a lock itself. None on a target that declares neither.
     acquire_symbol: str | None = None
     release_symbol: str | None = None
     # The block's identity within its body, assigned by `drop_insertion` and named
@@ -1992,7 +1932,7 @@ class IrUnsafe(IrStmt):
 class IrBlock(IrStmt):
     body: tuple[IrStmt, ...]
     span: Span = Span()
-    # #69: a LABELLED bare block — the early-exit ladder. Only BREAK can target
+    # a LABELLED bare block — the early-exit ladder. Only BREAK can target
     # it (a block has no next iteration), so the emitter needs only the trailing
     # label, never a loop-top one.
     label: str | None = None
@@ -2016,7 +1956,7 @@ class IrMultiReturn(IrStmt):
 class IrAssert(IrStmt):
     cond: IrExpr
     message: IrExpr
-    # #4: `always_on` is the `ASSERT!` tier — survives `-prod` (plain `ASSERT`
+    # `always_on` is the `ASSERT!` tier — survives `-prod` (plain `ASSERT`
     # is stripped). Both HALT (abort without unwind) on failure.
     always_on: bool = False
     # in-scope bindings captured at the assert site (build_ir._capture_scope),
@@ -2024,21 +1964,21 @@ class IrAssert(IrStmt):
     bindings: tuple[IrBinding, ...] = ()
     # the debug output as ordinary EvIR — calls into the kernel's DebugDump namespace —
     # built unconditionally by build_ir (EvIR is target-independent); a backend emits
-    # it only under `-debug` (snapshot-stacktrace-c-design §4.2)
+    # it only under `-debug`
     dump: tuple[IrStmt, ...] = ()
     span: Span = Span()
 
 
 @dataclass(frozen=True)
 class IrUnreachable(IrStmt):
-    # #4: UNREACHABLE! — always-on, unconditional, diverging abort. `message`
+    # UNREACHABLE! — always-on, unconditional, diverging abort. `message`
     # is optional (None ⇒ a default site label). Lowers to the `_ev_assert_abort`
     # kernel helper; the analyzer already proved it terminates its path.
     message: IrExpr | None = None
     bindings: tuple[IrBinding, ...] = ()
     # the debug output as ordinary EvIR — calls into the kernel's DebugDump namespace —
     # built unconditionally by build_ir (EvIR is target-independent); a backend emits
-    # it only under `-debug` (snapshot-stacktrace-c-design §4.2)
+    # it only under `-debug`
     dump: tuple[IrStmt, ...] = ()
     span: Span = Span()
 
@@ -2049,7 +1989,7 @@ class IrBinding:
     scope-capture facility (`build_ir._capture_scope`). build_ir computes it
     (it owns the live scope as it walks a body); consumers in the EvIR carry it
     so they can render or reason about what is in scope WITHOUT recomputing the
-    program fact. First consumer: `IrSnapshot` (the §28.7 SNAPSHOT debug dump).
+    program fact. First consumer: `IrSnapshot` (the SNAPSHOT debug dump).
     Designed to grow more consumers (reward-oracle / verification diagnostics,
     "did you mean <in-scope name>" suggestions, debugger / LSP info). `kind` ∈
     {"local", "param", "self"}; `type` is the fully-resolved binding type."""
@@ -2065,11 +2005,11 @@ class IrBinding:
 @dataclass(frozen=True)
 class IrSnapshot(IrStmt):
     # `bindings` = every variable in lexical scope at the SNAPSHOT point, ordered
-    # method-body locals → params → SELF.* fields, captured by build_ir (#199).
+    # method-body locals → params → SELF.* fields, captured by build_ir.
     bindings: tuple[IrBinding, ...] = ()
     # the debug output as ordinary EvIR — calls into the kernel's DebugDump namespace —
     # built unconditionally by build_ir (EvIR is target-independent); a backend emits
-    # it only under `-debug` (snapshot-stacktrace-c-design §4.2)
+    # it only under `-debug`
     dump: tuple[IrStmt, ...] = ()
     span: Span = Span()
 
@@ -2078,7 +2018,7 @@ class IrSnapshot(IrStmt):
 class IrStacktrace(IrStmt):
     # the debug output as ordinary EvIR — calls into the kernel's DebugDump namespace —
     # built unconditionally by build_ir (EvIR is target-independent); a backend emits
-    # it only under `-debug` (snapshot-stacktrace-c-design §4.2)
+    # it only under `-debug`
     dump: tuple[IrStmt, ...] = ()
     span: Span = Span()
 
@@ -2089,7 +2029,7 @@ class IrSuperInit(IrStmt):
     span: Span = Span()
     # The parent INIT this calls, as the analyzer resolved it: owner = the parent
     # (minted as `IrClass.extends` is), the full parameter list, so an overload is
-    # decided once (translate request super_init_target). None only when the
+    # decided once. None only when the
     # analyzer could not decide; a reader then refuses rather than re-ranks.
     target: MethodId | None = None
     # True for the call an INIT without SUPER makes to the parent's no-argument
@@ -2107,7 +2047,7 @@ class IrExprStmt(IrStmt):
 @dataclass(frozen=True)
 class IrBreak(IrStmt):
     span: Span = Span()
-    # #69: `BREAK <label>` — names a LEXICALLY ENCLOSING labelled block, proven
+    # `BREAK <label>` — names a LEXICALLY ENCLOSING labelled block, proven
     # by analyze/label_diagnostics before it reaches here. None = plain BREAK.
     label: str | None = None
 
@@ -2115,7 +2055,7 @@ class IrBreak(IrStmt):
 @dataclass(frozen=True)
 class IrContinue(IrStmt):
     span: Span = Span()
-    # #69: `CONTINUE <label>` — names a lexically enclosing labelled LOOP.
+    # `CONTINUE <label>` — names a lexically enclosing labelled LOOP.
     label: str | None = None
 
 
@@ -2125,12 +2065,12 @@ class IrForeignStmt(IrStmt):
     span: Span = Span()
 
 
-# ── drop markers (INERT in V2; the V3/LLVM forward-investment, IR_DESIGN §2) ─
+# ── drop markers (comments in V2; load-bearing for LLVM) ─────────────────────
 @dataclass(frozen=True)
 class IrDrop(IrStmt):
-    """Explicit scope-exit destruction marker. The V2 C++ emitter IGNORES these
-    (clang's destructors keep output byte-identical). Load-bearing in Step 3/4
-    (LLVM has no destructors). build_ir inserts them on the CFG; an instrumented
+    """Explicit scope-exit destruction marker. The V2 C++ emitter renders each as a
+    `// IrDrop <name>` comment and lets clang's destructors do the work. Load-bearing for
+    LLVM, which has no destructors. build_ir inserts them on the CFG; an instrumented
     consumer can later assert 'every owned value dropped once, in stack-pop
     order, including on THROW paths'."""
 
@@ -2138,28 +2078,26 @@ class IrDrop(IrStmt):
     type: ResolvedType
     span: Span = Span()
     # Set when this drop is of a PIPE SLOT, not a local: `var` is then the pipe
-    # temp (`IrPipeIf.temp_name`) and this the slot (translate
-    # REQUEST_pipe_returned_ownership.md). None for every other drop.
+    # temp (`IrPipeIf.temp_name`) and this the slot. None for every other drop.
     slot_index: int | None = None
-    # The teardown this drop calls (translate request drop_symbol): the class's
+    # The teardown this drop calls: the class's
     # `_drop` for an owned heap object. None when it calls nothing — a borrow's
     # release, a native array (the substrate frees it), a value, a struct's storage
     # marker — and None with `drop_dispatch` for an INTERFACE value, whose teardown
-    # is its concrete class's, reached through its descriptor (Brian, 2026-10-28).
+    # is its concrete class's, reached through its descriptor.
     drop_symbol: str | None = None
     drop_dispatch: bool = False
 
 
 @dataclass(frozen=True)
 class IrSynchRelease(IrStmt):
-    """The release of a SYNCHRONIZED block's lock (translate request
-    synchronized_release, ask 2; Brian, 2026-10-28, option (a)). Placed exactly
+    """The release of a SYNCHRONIZED block's lock. Placed exactly
     where leaving the block is stated: as the block's last statement, before a
     RETURN / BREAK / CONTINUE that leaves it, and as a row of every
     `IrCleanupPad` raised inside it, ordered with the drops by scope — the lock
     is taken before anything the block declares, so it is released after all of
     it and before anything outside. INERT to the C++ backend, which keeps its
-    `_ev_lock_guard` and strips these with the drops."""
+    `_ev_lock_guard` and renders these as `// IrSynchRelease <sync_id>` comments."""
 
     sync_id: int  # the `IrSynchronized` it releases
     release_symbol: str | None = None  # that block's `release_symbol`
@@ -2170,9 +2108,8 @@ class IrSynchRelease(IrStmt):
 class IrCleanupPad:
     """The set of drops an EXCEPTION passing through a point would have to run.
 
-    PRODUCED by `drop_insertion` (2026-09-24; reserved inert since 2026-09-14) and
-    cleared by `strip_module_drops` beside the drops, so GOLDEN STAYS BYTE-IDENTICAL.
-    The surface reproduces try-panic-recover-design.md §6.2 verbatim.
+    PRODUCED by `drop_insertion`. The C++ emitter never reads a pad, so GOLDEN STAYS
+    BYTE-IDENTICAL.
 
     THE SHAPE IS A METHOD-LEVEL TABLE PLUS A STAMP, and both halves are forced. A bare
     list on a node does not work: the live set changes at every DECLARATION rather than
@@ -2198,14 +2135,14 @@ class IrCleanupPad:
     drops: tuple[
         IrDrop | IrSynchRelease, ...
     ]  # innermost-first, reverse-declaration within each scope
-    # THE CATCH HALF (translate request recover_pads, 2026-10-19). Set only on a row
+    # THE CATCH HALF. Set only on a row
     # whose unwind stops at a TRY BODY — a RECOVER or FINALLY body is a TRY region
     # too, but its own TRY does not catch what it raises, so its rows stay plain
     # cleanup pads. A row lists ONE TRY's clauses in source order; an enclosing
     # TRY's are reached through `on_no_match`, whose row lists them in turn, so the
     # chain reads innermost TRY first without a clause appearing twice.
     catches: tuple[IrCatchClause, ...] = ()
-    # Run before entering a handler. Explicit (Brian, 2026-10-19) though TRY IS A
+    # Run before entering a handler. Explicit though TRY IS A
     # BOUNDARY makes it equal to `drops`: the row only ever holds the TRY's own
     # locals, and they die whether or not a clause matches.
     handler_drops: tuple[IrDrop | IrSynchRelease, ...] = ()
@@ -2220,13 +2157,13 @@ class IrCleanupPad:
 
 @dataclass(frozen=True)
 class IrMain:
-    """The program entry (translate request entry_main; Brian, 2026-10-14) — on
+    """The program entry — on
     `IrModule.main` when and only when the build is an executable.
 
     `stack_bytes` is run first, before any Envzn code: the thread stack size (the
     manifest's `thread-stack-size`, else 8 MiB) and the overflow handler. `body` is
     ordinary sentences returning the int32 exit code, all inside one IrTry. The entry
-    class declares no INIT (program-entry design, 2026-10-30), in one of two shapes:
+    class declares no INIT, and the body takes one of two shapes:
 
       a TaskStarter entry (takes_options False)
         <entry> entry := CREATE <entry>()
@@ -2246,9 +2183,6 @@ class IrMain:
 
     entry: TypeId
     stack_bytes: int
-    # DEAD-CANDIDATE 2026-10-30 program-entry-design: whether the entry's INIT borrowed
-    # argv; the entry class now declares no INIT.
-    # argv_borrowed: bool
     takes_options: bool  # a TaskStarterWithOptions entry: main runs entryRun(argv)
     body: tuple[IrStmt, ...]
     cleanup_pads: tuple[IrCleanupPad, ...] = ()
@@ -2257,8 +2191,7 @@ class IrMain:
 
 @dataclass(frozen=True)
 class IrThreadEntry:
-    """The C entry of a raw thread (native-array-primitive-design §12.3, as built
-    2026-11-06) — on `IrModule.thread_entry` when and only when the module is the
+    """The C entry of a raw thread — on `IrModule.thread_entry` when and only when the module is the
     kernel and declares `ThreadEntry.run`.
 
     C's thread trampoline (EV_stack_checker.c) calls `symbol` (`ev_thread_entry`), a
@@ -2286,7 +2219,6 @@ IrStmtNode = (
     | IrAssign
     | IrIndexAssign
     | IrMultiAssign
-    | IrNdForEach  # #31 ND coord walk
     | IrIf
     | IrPipeIf
     | IrPipeWhile
@@ -2318,7 +2250,7 @@ IrStmtNode = (
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# DECLARATIONS — facts that the IR_DESIGN sketch put in AnalysisFacts live HERE,
+# DECLARATIONS — facts a side table could hold live HERE,
 # on the decl nodes (the point of the IR — see facts.py header).
 # ═════════════════════════════════════════════════════════════════════════════
 @dataclass(frozen=True)
@@ -2330,7 +2262,7 @@ class IrField:
     constant_value: IrExpr | None = None
     is_internal: bool = False
     is_private: bool = False
-    is_protected: bool = False  # PROTECTED (I.K.iii(b), gh #471): the
+    is_protected: bool = False  # PROTECTED (I.K.iii(b)): the
     # declaring class and its subclasses.
     # IDENTITY reports it, so it travels.
     is_strong_smr: bool = False  # SHARED MUTABLE REFERENCE, ARC-owning
@@ -2339,7 +2271,7 @@ class IrField:
     # serialize, computed by RESTORE on
     # reconstruct. Never travels.
     is_foreign_bind: bool = False  # a `FOREIGN BIND CONSTANT` member of a
-    # NAMESPACE (I.K.ii.d, 2026-09-08): its
+    # NAMESPACE (I.K.ii.d): its
     # value is the C macro of the same name,
     # so `constant_value` is None and
     # `symbol` is `_ev_fbc_<name>` — the
@@ -2396,10 +2328,10 @@ class IrInit:
     params: tuple[IrParam, ...]
     body: tuple[IrStmt, ...]
     span: Span = Span()
-    # THE PAD TABLE (try-panic-recover-design.md §6.2). One row per DISTINCT live
+    # THE PAD TABLE. One row per DISTINCT live
     # set, not per call — dedup on the set is what makes the count match clang's.
-    # Produced by `drop_insertion` (2026-09-24); `strip_module_drops` clears it
-    # beside the drops, so the C++ backend never sees it and golden does not move.
+    # Produced by `drop_insertion`; the C++ backend never reads it, so golden
+    # does not move.
     cleanup_pads: tuple[IrCleanupPad, ...] = ()
     # The method SYMBOL (constitution II.D(c)): owner, member, every parameter's
     # mode and type, every return slot — stamped by build_ir/stamp_symbols.
@@ -2436,7 +2368,7 @@ class IrMethod:
     is_mirror_accessor: bool = False
     is_internal: bool = False
     is_private: bool = False
-    is_protected: bool = False  # PROTECTED (I.K.iii(b), gh #471) — travels in the
+    is_protected: bool = False  # PROTECTED (I.K.iii(b)) — travels in the
     # sidecar so IDENTITY(dep::T) reports it
     # The descriptor keywords as the author wrote them, in source order
     # (`MODIFY`, `OVERRIDE`, `AUTO`, …) — what IDENTITY(T).methods[i].descriptors
@@ -2446,15 +2378,15 @@ class IrMethod:
     # The method SYMBOL (constitution II.D(c)): owner, member, every parameter's
     # mode and type, every return slot — stamped by build_ir/stamp_symbols.
     symbol: str | None = None
-    # #76 Phase 7: a template instance's method no reachable code in this image
+    # A template instance's method no reachable code in this image
     # calls (`evir/instance_reach.py`). The DECLARATION stays — an instance's
     # header is shared across images under one guard — only the weak body goes.
     body_pruned: bool = False
     span: Span = Span()
-    # THE PAD TABLE (try-panic-recover-design.md §6.2). One row per DISTINCT live
+    # THE PAD TABLE. One row per DISTINCT live
     # set, not per call — dedup on the set is what makes the count match clang's.
-    # Produced by `drop_insertion` (2026-09-24); `strip_module_drops` clears it
-    # beside the drops, so the C++ backend never sees it and golden does not move.
+    # Produced by `drop_insertion`; the C++ backend never reads it, so golden
+    # does not move.
     cleanup_pads: tuple[IrCleanupPad, ...] = ()
 
 
@@ -2491,12 +2423,11 @@ class IrClass:
     # `None` MEANS NOT COMPUTED, `()` means computed and empty — the AnalysisFacts
     # rule from 2d, and it applies for the same reason: a consumer must be able to
     # tell "this class implements nothing" from "nobody filled this in", or it reads
-    # silence as an answer. PRODUCER: `build_ir/builder._resolve_edges`
-    # (2026-09-18 as `_resolve_implements`; generalised for gh #220). `implements`
+    # silence as an answer. PRODUCER: `build_ir/builder._resolve_edges`. `implements`
     # above stays the live field — it is what `.headers` and emit read — and this
     # is the addressable form beside it.
     implements_resolved: tuple[ResolvedType, ...] | None = None
-    # The EXTENDS edge, STRUCTURED the same way (gh #220): `extends` above is minted
+    # The EXTENDS edge, STRUCTURED the same way: `extends` above is minted
     # from the fused spelling, so `OrderedArray[T] EXTENDS Array[T]` reaches it as
     # `TypeId("Array<T>", module=None)`. A TUPLE of zero or one entries rather than
     # `ResolvedType | None`, because `None` is already taken — it means NOT
@@ -2513,10 +2444,10 @@ class IrClass:
     is_value_class: bool = False
     # A PRIMITIVE's backing class (`PRIMITIVE NativeArray[T]`, `Opaque`, `Number`):
     # with a CLEANUP it owns what it holds, so it is moved, never byte-copied, and
-    # copied only through its own `clone()` (native-array-primitive-design §19.2).
+    # copied only through its own `clone()`.
     is_primitive: bool = False
     is_internal: bool = False
-    # ── PROVENANCE (#76 §4) — set by the monomorphizer, None on an authored class.
+    # ── PROVENANCE — set by the monomorphizer, None on an authored class.
     # `template_id` makes an instantiation SELF-IDENTIFYING, which is undecidable
     # today, and is the mangler's module segment: the provenance gates force
     # `TypeId.module` to the CONSUMING module while symbol coalescing forces the
@@ -2533,13 +2464,13 @@ class IrClass:
     # the plain per-name trait) and for non-BLITTABLE-qualified generics.
     all_type_params_blittable: bool = False
     span: Span = Span()
-    # ── the facts a backend reads instead of composing (translate Tier B, 2026-10-28) ──
-    # `symbol`: the class's §9 type symbol (`ENVZN:String`, `ENVZN:Array[ENVZN:String]`),
+    # ── the facts a backend reads instead of composing ──
+    # `symbol`: the class's type symbol (`ENVZN:String`, `ENVZN:Array[ENVZN:String]`),
     # the `type-symbol` every member symbol begins with. `drop_symbol`: its teardown,
     # `<symbol>._drop(void)->(void)` (II.D(c)), on a heap CLASS and on a VALUE_CLASS
-    # holding an owning field (Brian, 2026-10-28); None on a value class of scalars.
+    # holding an owning field; None on a value class of scalars.
     # `type_hash`: FNV-1a 64 of `module:Class`, the EvType descriptor's `name_hash`,
-    # on every class (Brian, 2026-10-28) — the value every catch clause tests.
+    # on every class — the value every catch clause tests.
     # `backs`: the primitive this kernel value class backs (`Number` → "number").
     symbol: str | None = None
     drop_symbol: str | None = None
@@ -2548,16 +2479,16 @@ class IrClass:
     # `lens_closure`: every interface this class has TRANSITIVELY — its own
     # IMPLEMENTS, every EXTENDS ancestor's, and every such interface's parent
     # interfaces — once each (keyed by type symbol), declaration order, depth-first.
-    # The EvType descriptor's lens list (LENS_LOWERING_DESIGN §2.1). `None` = NOT
+    # The EvType descriptor's lens list. `None` = NOT
     # COMPUTED, `()` = none. PRODUCER: `build_ir/stamp_symbols._lens_closure`.
     lens_closure: tuple[ResolvedType, ...] | None = None
     # The class as IDENTITY names it, short and qualified (`Array[String]`,
     # `ENVZN::Array[ENVZN::String]`) — the EvType descriptor's display names, read
-    # by the runtime tier of IDENTITY (§2.8, Q20). PRODUCER: `stamp_symbols`.
+    # by the runtime tier of IDENTITY. PRODUCER: `stamp_symbols`.
     display_name: str | None = None
     display_fullname: str | None = None
-    # The class's own `IDENTITY(<Class>)` static, which its descriptor points at
-    # (§2.8, Q20). None on a value class and on a template's declaration.
+    # The class's own `IDENTITY(<Class>)` static, which its descriptor points at.
+    # None on a value class and on a template's declaration.
     identity: "IrStaticValue | None" = None
 
 
@@ -2598,24 +2529,24 @@ class IrMethodSig:
 class IrInterface:
     id: TypeId
     methods: tuple[IrMethodSig, ...]
-    # PARENT INTERFACES — a tuple since 2026-09-14 (I.K.ii(a) admits one or
+    # PARENT INTERFACES — a tuple (I.K.ii(a) admits one or
     # more). A tuple rather than a list because IrInterface is frozen: the
     # sidecar codec hashes these nodes, and a mutable field would make the
     # hash a lie. Empty tuple = no parent, replacing the old `None`.
     extends: tuple[TypeId, ...] = ()
-    # THE SAME PARENTS, STRUCTURED (gh #220) — `ResolvedType` carries the module and
+    # THE SAME PARENTS, STRUCTURED — `ResolvedType` carries the module and
     # the arguments that `extends` fuses into a name (`Iterator<T>`, module=None).
     # `None` = NOT COMPUTED, `()` = no parents; the `IrClass.implements_resolved`
     # rule. PRODUCER: `builder._resolve_edges`.
     extends_resolved: tuple[ResolvedType, ...] | None = None
     type_params: tuple[str, ...] = ()
     span: Span = Span()
-    # PROVENANCE (#76 §4, R9): an interface instance (`Equatable[Box[int32]]`) is
+    # PROVENANCE: an interface instance (`Equatable[Box[int32]]`) is
     # self-identifying exactly as a class instance is — see `IrClass.template_id`.
-    # None on an authored interface. Added with the Phase 4 format change.
+    # None on an authored interface.
     template_id: TypeId | None = None
     instantiated_from: Span | None = None
-    # As on IrClass: the §9 type symbol, the EvType descriptor's FNV-1a 64
+    # As on IrClass: the type symbol, the EvType descriptor's FNV-1a 64
     # `name_hash`, and every parent interface transitively (the descriptor's lens
     # list; an interface's `parent` is NULL). PRODUCER: `build_ir/stamp_symbols`.
     symbol: str | None = None
@@ -2631,21 +2562,21 @@ class IrStruct:
     fields: tuple[IrField, ...]
     type_params: tuple[str, ...] = ()
     is_boundary_pod: bool = False
-    nested_types: tuple[IrEnum | IrGroup, ...] = ()  # nested IrGroup/IrEnum (Bug #61)
+    nested_types: tuple[IrEnum | IrGroup, ...] = ()  # nested IrGroup/IrEnum
     # See IrClass.all_type_params_blittable — a generic STRUCT whose TEMPLATE
     # qualifier forces every type param blittable gets the unconditional
     # ev_is_blittable partial specialization.
     all_type_params_blittable: bool = False
     span: Span = Span()
     # As on IrClass: the type symbol, and the teardown of a STRUCT holding an owning
-    # field (None when its fields are all values) (translate request drop_symbol).
+    # field (None when its fields are all values).
     symbol: str | None = None
     drop_symbol: str | None = None
 
 
 @dataclass(frozen=True)
 class IrUnion:
-    # Stage 0 (number/complex substrate): kernel-internal storage construct that
+    # The number/complex substrate: a kernel-internal storage construct that
     # lowers to a C++ `union` — exactly one typed arm live at a time, no own
     # discriminant (the enclosing value-class owns the tag). POD arms only.
     id: TypeId
@@ -2685,14 +2616,14 @@ class IrConversionOp:
     is_pipe_return: bool = False
     extra_returns: tuple[IrParam, ...] = ()  # pipe/multi slots (e.g. `| STATUS status`)
     span: Span = Span()
-    # THE PAD TABLE for this operator's body — the carrier §6.2 did not name. A
+    # THE PAD TABLE for this operator's body. A
     # conversion body can hold an owning local and can panic (every checked op can),
-    # so it owes pads like any method body (Brian, 2026-09-24).
+    # so it owes pads like any method body.
     cleanup_pads: tuple[IrCleanupPad, ...] = ()
     # The name its callers call it by — the triple every IrConvert carries
     # (`conv_fn` / `conv_ns` / `conv_module`), from the same producer
     # (`facts_build._conv_fn_name`), so a definition and its calls cannot
-    # disagree (translate request conversion_op_symbol).
+    # disagree.
     fn: str = ""  # `_cv_into__float64__String`
     ns: str = ""  # the CONVERSIONS host, `FloatConverter`
     module: str = ""  # the declaring module, `ENVZN`
@@ -2702,7 +2633,7 @@ class IrConversionOp:
 class IrConversions:
     """A CONVERSIONS host — the vehicle that wires up `a INTO int32` / `b AS binary`.
 
-    DISTINCT from IrNamespace on purpose (Brian): a NAMESPACE is any collection of
+    DISTINCT from IrNamespace on purpose: a NAMESPACE is any collection of
     related functions; CONVERSIONS is the specific one the compiler resolves type
     changes through. They must not merge. But INSIDE the compiler a conversions host
     is treated exactly like a namespace — which the AST already does
@@ -2725,8 +2656,6 @@ class IrConversions:
     # CONSTANT fields (I.D.viii.d): a host may name its limits once instead of
     # spelling a literal in every operator body. Same shape as
     # `IrNamespace.constants`, emitted through the same constant-field path.
-    # Added 2026-09-08 — before this the parser admitted the field and the
-    # analyzer typed it, but the definition never reached the C++.
     constants: tuple[IrField, ...] = ()
     span: Span = Span()
 
@@ -2740,7 +2669,7 @@ class IrForeignBind:
     extra_returns: tuple[IrParam, ...] = ()
     sets_errno_sentinel: IrExpr | None = None
     owned_return: str | None = None
-    # gh #438: the class a Dictionary return is marshalled into, decided by the
+    # The class a Dictionary return is marshalled into, decided by the
     # analyzer (`analyze/foreign_marshal.py`) — an instance when monomorphized.
     marshal_impl: ResolvedType | None = None
     # The C prototype the analyzer checked the binding against (the module's
@@ -2748,14 +2677,14 @@ class IrForeignBind:
     # None in single-file mode, which has no catalog.
     c_params: tuple[str, ...] = ()
     c_return: str | None = None
-    # gh #412, decided once from the binding (`common/foreign_bounds.classify`): the
+    # Decided once from the binding (`common/foreign_bounds.classify`): the
     # checked 1-D array arguments, and whether the binding's `count` return sets the
     # length of its one LOAD array after the call (translate load_fill_count, option C).
     bounds: tuple[ForeignArrayBound, ...] = ()
     fill_from_count: bool = False
-    type_params: tuple[str, ...] = ()  # a generic bind, `ev_arr_reserve[T]` (§16)
+    type_params: tuple[str, ...] = ()  # a generic bind, `ev_arr_reserve[T]`
     facts: tuple[ForeignFact, ...] = ()  # its compiler-filled parameters
-    returns_ref: RefShape = RefShape.NONE  # `RETURNS [MUTABLE] REFERENCE T` (§2.1)
+    returns_ref: RefShape = RefShape.NONE  # `RETURNS [MUTABLE] REFERENCE T`
     span: Span = Span()
 
 

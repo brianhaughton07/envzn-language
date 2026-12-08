@@ -201,7 +201,7 @@ many one-way rows (e.g. there is no `String AS int32`; parse is `String INTO int
 | `int32` `int64` `int128` `uint32` `uint64` `uint128` | `String` | `INTO` | ✓total | decimal text, e.g. `42 INTO String` → `"42"` |
 | `boolean` | `String` | `INTO` | ✓total | `"true"` / `"false"` |
 | `float32` `float64` | `String` | `INTO` | ✓total | shortest round-trip decimal (Ryu), e.g. `0.1 INTO String` → `"0.1"` |
-| `char8` `char16` `char32` | `String` | `INTO` | ✓total | one-character string |
+| `char8` `char16` `char32` | `String` | `INTO` | ✓total | one-character string; a code point that is not valid text becomes U+FFFD |
 | `char32[]` | `String` | `INTO` | ✓total | code-point array → string (backs print/format auto-convert) |
 
 > You rarely write `INTO String` just to print: `->format(...)` and the `Stdio` print

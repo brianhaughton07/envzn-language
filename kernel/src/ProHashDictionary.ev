@@ -1,7 +1,6 @@
 /*
- ProHashDictionary.ev — the DoS-RESISTANT dictionary, rebuilt (2026-07-13) on the
- byte-keyed substrate that made StringKeyedDictionary beat C. Pure Envzn, zero-dep
- beyond the SipHash key shim.
+ ProHashDictionary.ev — the ProHashDictionary[V, H] class, the hash dictionary
+ that resists hostile keys.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,83 +10,34 @@
 MODULE ENVZN
 
 
-// The process-global SipHash secret — the same OS-entropy key shim SipHasher binds
-// (EV_siphash_native.hpp, seeded once). This is what makes the keying unforgeable.
+// The process's SipHash secret, seeded once from OS entropy.
 FOREIGN BIND ev_siphash_key0() RETURNS uint64
 FOREIGN BIND ev_siphash_key1() RETURNS uint64
 
 
-/// The DoS-RESISTANT dictionary, rebuilt (2026-07-13) on the byte-keyed substrate that made StringKeyedDictionary beat C. Pure Envzn, zero-dep beyond the SipHash key shim.
+/// The hash dictionary that resists hostile keys: byte-string keys hashed with
+/// SipHash-2-4 under a per-process secret, so an attacker cannot choose keys
+/// that collide. Choose it for keys from outside, such as request fields or
+/// file contents; choose StringKeyedDictionary for trusted string keys.
 ///
-/// WHY THE REBUILD (the measurement that forced it):
-///   The old ProHash — `Dictionary[BinaryWord,V,H]` over char32 String keys, interface dispatch,
-///   pipe-XOR returns, heap-node chains — ran the s05 word-dict at **1505 ms, 32x C**.
-///   The s05 experiment `envzn_strkeyed_sip` then ran the SAME SipHash-2-4 over the
-///   byte-keyed open-addressing substrate at **49 ms** — a **30x** speedup at IDENTICAL
-///   DoS-resistance. So ProHash's cost was never SipHash; it was the SHAPE. This class
-///   keeps everything that made it "Pro" and rebuilds the shape underneath it.
-///
-/// WHAT MAKES IT "PRO" (both properties retained):
-///   1. **SipHash-2-4 keying.** A process-global 16-byte secret (OS entropy, the same
-///      FOREIGN key shim SipHasher uses), so an attacker cannot predict bucket
-///      distribution — hash-flooding DoS defence by construction.
-///   2. **ADAPTIVE deep tier: chain -> RED-BLACK TREE.** A bucket starts as a linear
-///      CHAIN (optimal when shallow — the overwhelmingly common case). If a bucket's
-///      depth exceeds TREEIFY_THRESHOLD (8) it is TREEIFIED into a red-black tree
-///      ordered by (cached hash, then key bytes) — a total order — so even a bucket an
-///      attacker somehow manages to overfill degrades to O(log n), never O(n). This is
-///      the belt-and-suspenders behind the SipHash keying: SipHash makes deep buckets
-///      unforceable; the tree bounds the damage if one ever occurs anyway.
-///
-/// THE SPEED LEVERS (carried over from StringKeyedDictionary):
-///   - **char8[] BYTE keys**, not String. String stores char32 code points and hashes /
-///     compares them one handle-indirected, bounds-checked element at a time — that was
-///     the dominant cost. The caller transcodes ONCE (`s INTO ByteBuffer` -> bytes).
-///     (Byte keys also mean this cannot be a `Dictionary[BinaryWord,V,H]` impl: the interface
-///     cannot fix a type parameter (E2103) and an array key is not PRIMITIVE. It is a
-///     standalone CLASS, as StringKeyedDictionary is.)
-///   - **System->memoryWord** absorbs the SipHash message 8 BYTES PER ROUND (one wide
-///     load) instead of eight bounds-checked byte reads.
-///   - **HOTLOOP** hoists the per-byte bounds check out of the tail/compare loops.
-///   - **System->memoryCompare** confirms a key with one `std::memcmp`, not a per-byte loop.
-///   - **No pipe-XOR on the hot path**: `lookupFast` returns a trivial (found, value) and
-///     `operator[]` returns V by value — neither builds the `(V | STATUS)` tuple. The
-///     pipe-XOR `lookup` remains for the kernel idiom, off the hot path.
-///
-/// STORAGE — a flat byte pool + a flat ENTRY ARENA (SoA), no per-entry heap node:
-///   - `keyPool : char8[]`         — every key's bytes, contiguous.
-///   - per-bucket: `bucketList` (the member CHAIN head — kept intact in BOTH modes, so
-///     enumeration is always a chain walk), `bucketRoot` (the red-black index root when
-///     treeified; -1 otherwise), `bucketMode` (0 chain / 1 tree), `bucketDepth`. The tree
-///     is an ADDITIONAL lookup index over the same entries, never the sole structure —
-///     that is what keeps rehash/remove/clone simple.
-///   - per-entry: `entHash`, `entOff`/`entLen` (slice into keyPool), `entVal`,
-///     `entNext` (chain link, doubles as the free-list link), `entLeft`/`entRight`/
-///     `entParent`/`entRed` (red-black links, tree mode), `entLive`.
-///   Freed entries are recycled through `freeHead`.
-///
-/// REMOVE — a deliberate, bounded simplification (labelled, not hidden): removing from a
-/// TREEIFIED bucket does not run the CLRS red-black delete-fixup. It collects the
-/// bucket's live entries, drops the target, and REBUILDS the bucket (re-chained if the
-/// remaining depth <= UNTREEIFY_THRESHOLD, else re-treeified). That is O(depth) — bounded,
-/// correct, and it keeps ~150 lines of the most bug-prone code in a red-black tree out of
-/// the kernel. Lookup and insert — the hot paths — use the real red-black tree.
+/// Keys are BinaryWords: their bytes live in one pool, with each entry's hash,
+/// offset, length and value in parallel arrays. A bucket is a chain; past
+/// eight entries it gains a red-black index, so even a flooded bucket costs
+/// O(log depth). The slice methods take a key as a range of a byte array and
+/// skip the STATUS. Removed keys' bytes stay in the pool until an insert finds
+/// more of them than live key bytes, and then compacts it.
 TEMPLATE: GIVEN TYPES V,H;
                     V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT opaque, boolean);
                     H IS Hasher[BinaryWord]:
 HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
 
-    /// SipHash-2-4 packs the message length, mod 256, into the top byte of the
-    /// final block (Aumasson & Bernstein §2.1). The modulus is the byte's
-    /// range — it is what "the length byte" means, not a parameter.
+    // SipHash puts the message length mod 256 in the top byte of the last block.
     PRIVATE CONSTANT int64 LENGTH_BYTE_MODULUS = 256
 
-    /// Grow when the table is more than 79% full. Below ~80% open addressing
-    /// probes stay short; above it the probe chains lengthen sharply.
+    // Grow when the table is more than 79% full: chains stay short below that.
     PRIVATE CONSTANT int64 GROW_AT_PERCENT = 79
 
-    /// The percentage scale the comparison above is expressed in — the load
-    /// check multiplies out rather than dividing, to stay in integers.
+    // The scale GROW_AT_PERCENT is expressed in, so the load check stays in integers.
     PRIVATE CONSTANT int64 PERCENT_SCALE = 100
 
     INTERNAL binary[] keyPool
@@ -114,19 +64,20 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
     PRIVATE int64 freeHead
     PRIVATE uint64 k0
     PRIVATE uint64 k1
+    // The pool bytes of removed keys, which an insert reclaims.
+    PRIVATE int64 deadBytes
 
-    // ── INIT ──────────────────────────────────────────────────────
 
+    /// Creates an empty dictionary keyed with the process's SipHash secret.
     INIT() {
         .k0 = FOREIGN::ev_siphash_key0()
         .k1 = FOREIGN::ev_siphash_key1()
         initState()
     }
 
-    // ── thresholds ────────────────────────────────────────────────
 
-    /// Chain -> tree at depth > 8; tree -> chain when a remove drops depth to <= 6.
-    /// The gap (8 vs 6) is hysteresis, so churn around the boundary cannot thrash.
+    /// A chain becomes a tree above 8 entries and a tree reverts at 6 or fewer;
+    /// the gap keeps churn at the boundary from thrashing.
     PRIVATE METHOD treeifyThreshold() RETURNS int64 {
         RETURN (8)
     }
@@ -135,10 +86,11 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (6)
     }
 
-    // ── setup ─────────────────────────────────────────────────────
 
+    /// Resets to an empty 16-bucket table.
     PRIVATE MODIFY METHOD initState() {
         .count = 0
+        .deadBytes = 0
         .freeHead = -1
         .nBuckets = 16
         .mask = 15
@@ -156,17 +108,14 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         allocBuckets(16)
     }
 
-    /// Fresh empty bucket arrays of `n` buckets.
+    /// Replaces the bucket arrays with n empty buckets.
     PRIVATE MODIFY METHOD allocBuckets(int64 n) {
         int64[] bl = CREATE()
         int64[] br = CREATE()
         int8[] bm = CREATE()
         int64[] bd = CREATE()
-        // gh #242: pre-size to the EXACT slot count. Appending n times into an
-        // empty array grows on the 79% schedule and overshoots to ~1.5n. The
-        // result is DISCARDED deliberately — the reservation is an optimization,
-        // the loop below is correct either way, and checking it would turn a
-        // recoverable OOM into an abort.
+        // Reserve the exact size; the result is ignored because the loop is
+        // correct either way.
         bl->reserveExact(n)
         br->reserveExact(n)
         bm->reserveExact(n)
@@ -185,12 +134,10 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         .bucketDepth := bd
     }
 
-    // ── SipHash-2-4 over a byte slice ─────────────────────────────
+    // SipHash-2-4 over a byte slice.
 
-    /// SipHash-2-4-64 over `buf[off .. off+len)` — the DoS-resistant, keyed digest.
-    /// Absorbs full little-endian 64-bit words via System->memoryWord (ONE wide load
-    /// per round, not eight bounds-checked byte reads), then a final word carrying the
-    /// trailing bytes with (len mod 256) in the top byte.
+    /// The keyed SipHash-2-4 of `buf[off ..< off + len]`: whole 8-byte words by
+    /// one wide load each, then the tail with the length in the top byte.
     PRIVATE METHOD hashSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS uint64 {
         SipState st := CREATE SipState(.k0, .k1)
         int64 full = len - (len % 8)
@@ -215,13 +162,14 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (st->finalize64())
     }
 
+    /// The bucket for hash h: its low bits.
     PRIVATE METHOD bucketFor(uint64 h) RETURNS int64 {
         RETURN (NumericUtilities.truncateToInt32(h BAND .mask))
     }
 
-    // ── entry arena ───────────────────────────────────────────────
+    // The entry arena.
 
-    /// Intern the key bytes into the flat pool; return the offset.
+    /// Copies the key bytes into the pool and returns their offset.
     PRIVATE MODIFY METHOD internKey(REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
         int64 newOff = .keyPool.length
         int64 g = 0
@@ -232,7 +180,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (newOff)
     }
 
-    /// Allocate an entry (recycling a freed slot when one exists).
+    /// Allocates an entry, reusing a freed one when there is one.
     PRIVATE MODIFY METHOD newEntry(uint64 h, int64 koff, int64 klen, V value) RETURNS int64 {
         int64 e = .freeHead
         IF e >= 0 THEN {
@@ -263,18 +211,19 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (idx)
     }
 
+    /// Frees entry e onto the free list.
     PRIVATE MODIFY METHOD freeEntry(int64 e) {
         .entLive[e] = 0
-        // A freed entry's value is dropped here, not when the slot is reused: a
-        // removed value is gone, and one that borrows must not outlive its remove
-        // (I.I.v(e)). The key needs nothing — its bytes are in the pool.
+        .deadBytes = .deadBytes + .entLen[e]
+        // Drop the value now, not on reuse; the key bytes stay in the pool
+        // until an insert compacts it.
         .entVal[e] := EMPTY
         .entNext[e] = .freeHead
         .freeHead = e
     }
 
-    /// Total order over entries: cached hash first, then key bytes, then length.
-    /// Returns <0 when the ENTRY sorts before the query, 0 on an exact key match, >0 after.
+    /// Orders entries by cached hash, then key bytes, then length. Negative when
+    /// entry e sorts before the query, 0 on an exact match, positive after.
     PRIVATE METHOD cmpEntry(int64 e, uint64 h, REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
         uint64 eh = .entHash[e]
         IF eh < h THEN {
@@ -301,7 +250,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (0)
     }
 
-    // ── red-black tree over the arena ─────────────────────────────
+    // The red-black tree over the entry arena.
 
     PRIVATE MODIFY METHOD rotateLeft(int64 b, int64 x) {
         int64 y = .entRight[x]
@@ -347,7 +296,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         .entParent[x] = y
     }
 
-    /// CLRS red-black insert fixup — restores the invariants after a red leaf insert.
+    /// Restores the red-black invariants after a red leaf is inserted (CLRS).
     PRIVATE MODIFY METHOD rbInsertFixup(int64 b, int64 start) {
         int64 z = start
         boolean going = TRUE
@@ -414,7 +363,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         .entRed[root] = 0
     }
 
-    /// Insert an entry into bucket `b`'s red-black tree (key known ABSENT).
+    /// Inserts entry e into bucket b's tree; its key is known to be absent.
     PRIVATE MODIFY METHOD rbInsert(int64 b, int64 e) {
         .entLeft[e] = -1
         .entRight[e] = -1
@@ -458,7 +407,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         rbInsertFixup(b, e)
     }
 
-    /// Find a key in bucket `b`'s red-black tree — O(log depth).
+    /// The entry in bucket b's tree holding the key, or -1; O(log depth).
     PRIVATE METHOD rbFind(int64 b, uint64 h, REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
         int64 cur = .bucketRoot[b]
         WHILE cur != -1 DO {
@@ -476,11 +425,10 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (-1)
     }
 
-    // ── bucket structure ──────────────────────────────────────────
+    // Bucket structure.
 
-    /// Chain -> red-black tree: the ADAPTIVE ESCALATION. Builds the RB index by walking
-    /// the bucket's member chain in place (rbInsert never touches `entNext`, so the walk
-    /// stays valid); the chain remains intact underneath the index.
+    /// Builds bucket b's red-black index over its chain, which stays intact
+    /// beneath the index.
     PRIVATE MODIFY METHOD treeify(int64 b) {
         .bucketMode[b] = 1
         .bucketRoot[b] = -1
@@ -492,7 +440,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         }
     }
 
-    /// Locate a key anywhere in the table; -1 when absent.
+    /// The entry holding the key, or -1 when it is absent.
     PRIVATE METHOD findEntry(uint64 h, REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
         int64 b = bucketFor(h)
         IF .bucketMode[b] == 1 THEN {
@@ -512,8 +460,31 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (-1)
     }
 
-    /// Double the bucket count and re-place every live entry by its CACHED hash (no
-    /// key re-hash, no byte move). Buckets are rebuilt, so shape is re-decided.
+    /// Whether removed keys' bytes outweigh the live ones. Compacting then
+    /// copies no more bytes than it frees, so its cost stays amortized.
+    PRIVATE METHOD poolIsSparse() RETURNS boolean {
+        RETURN (.deadBytes > (.keyPool.length - .deadBytes))
+    }
+
+    /// Moves the live keys to a fresh pool of exactly their bytes and rewrites
+    /// their offsets.
+    PRIVATE MODIFY METHOD compactKeyPool() {
+        binary[] pool := CREATE(.keyPool.length - .deadBytes)
+        FOR i = 0 UNTIL .entLive.length {
+            IF .entLive[i] == 1 THEN {
+                int64 newOff = pool.length
+                FOR g = 0 UNTIL .entLen[i] {
+                    pool[pool.length] = .keyPool[.entOff[i] + g]
+                }
+                .entOff[i] = newOff
+            }
+        }
+        .keyPool := pool
+        .deadBytes = 0
+    }
+
+    /// Doubles the bucket count and re-places every live entry by its cached
+    /// hash; keys are not rehashed.
     PRIVATE MODIFY METHOD growAndRehash() {
         int64 newN = .nBuckets * 2
         .nBuckets = newN
@@ -542,8 +513,15 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         }
     }
 
-    // ── SLICE surface (zero-copy hot path) ────────────────────────
+    // The slice surface: the key is a range of a byte array, never copied to look up.
 
+    /// Stores value under the key `buf[off ..< off + len]`, taking ownership of
+    /// value and copying the bytes into the pool. When removed keys' bytes
+    /// outweigh the live ones, the live keys first move to a fresh pool. Past
+    /// 79% load the table doubles and rehashes from the cached hashes.
+    ///
+    /// Cost:    O(len) amortized average.
+    /// Fails:   never.
     MODIFY METHOD insertSlice(REFERENCE binary[] buf, int64 off, int64 len, V value) RETURNS STATUS {
         uint64 h = hashSlice(buf, off, len)
         int64 existing = findEntry(h, buf, off, len)
@@ -552,7 +530,20 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
             RETURN (SUCCESS)
         }
         int64 b = bucketFor(h)
-        int64 koff = internKey(buf, off, len)
+        int64 koff = 0
+        IF poolIsSparse() THEN {
+            // buf may be this pool (the word remove returned), so the key is
+            // copied out before the pool moves.
+            binary[] key := CREATE(len)
+            FOR g = 0 UNTIL len {
+                key[key.length] = buf[off + g]
+            }
+            compactKeyPool()
+            koff = internKey(key, 0, len)
+        }
+        ELSE {
+            koff = internKey(buf, off, len)
+        }
         int64 e = newEntry(h, koff, len, value)
         .entNext[e] = .bucketList[b]
         .bucketList[b] = e
@@ -562,7 +553,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         .bucketDepth[b] = .bucketDepth[b] + 1
         .count = .count + 1
 
-        // ADAPTIVE: a chain that got too deep escalates to a red-black tree.
+        // A chain deeper than eight becomes a red-black tree.
         IF .bucketMode[b] == 0 THEN {
             IF .bucketDepth[b] > treeifyThreshold() THEN {
                 treeify(b)
@@ -574,7 +565,12 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (SUCCESS)
     }
 
-    /// Comma-return lookup — no pipe-XOR (V | STATUS) tuple on the hot path.
+    /// Looks up the key `buf[off ..< off + len]` without building a STATUS.
+    ///
+    /// Returns: found, and a copy of the value; on a miss the value is the type's
+    ///          default.
+    /// Cost:    O(len) average, plus the copy.
+    /// Fails:   never.
     METHOD lookupFastSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS (boolean found, V value) {
         uint64 h = hashSlice(buf, off, len)
         int64 e = findEntry(h, buf, off, len)
@@ -583,26 +579,28 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
             value := DUPLICATE .entVal[e]
             RETURN (found, value)
         }
-        // gh #423: the type's default, not the literal `0` — an octet, a class and a
-        // decimal V take no integer (`V zero` is `operator []`'s miss value too).
+        // The type's default, which suits every V.
         found = FALSE
         V zero
         RETURN (found, zero)
     }
 
+    /// Whether the key `buf[off ..< off + len]` is present.
+    ///
+    /// Cost:    O(len) average.
+    /// Fails:   never.
     METHOD containsSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS boolean {
         uint64 h = hashSlice(buf, off, len)
         RETURN (findEntry(h, buf, off, len) >= 0)
     }
 
-    /// Remove. Unlinks the entry from the bucket's member chain, then RE-INDEXES the
-    /// bucket: a treeified bucket that has fallen to the untreeify threshold drops its
-    /// red-black index and reverts to a plain chain (hysteresis: treeify at >8, untreeify
-    /// at <=6, so churn around the boundary cannot thrash); one still above it rebuilds
-    /// the index. Rebuilding rather than running the CLRS red-black delete-fixup is a
-    /// deliberate, bounded simplification (O(depth)) — labelled, not hidden. It keeps the
-    /// single most bug-prone routine in a red-black tree out of the kernel, and remove is
-    /// not the hot path; lookup and insert use the real tree.
+    /// Removes the key `buf[off ..< off + len]`. A tree bucket that falls to
+    /// six entries or fewer reverts to a chain; one still deeper rebuilds its
+    /// tree, which is simpler than a red-black delete.
+    ///
+    /// Returns: FALSE when the key is absent.
+    /// Cost:    O(len) average; O(depth log depth) when a tree bucket is rebuilt.
+    /// Fails:   never.
     MODIFY METHOD removeSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS boolean {
         uint64 h = hashSlice(buf, off, len)
         int64 e = findEntry(h, buf, off, len)
@@ -611,7 +609,7 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         }
         int64 b = bucketFor(h)
 
-        // Unlink from the member chain FIRST (freeEntry reuses entNext as the free link).
+        // Unlink first: freeEntry reuses entNext as the free-list link.
         int64 prev = -1
         int64 cur = .bucketList[b]
         boolean scanning = TRUE
@@ -649,24 +647,36 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (TRUE)
     }
 
-    // ── WHOLE-ARRAY surface (key IS the byte array) ───────────────
+    // The same operations, with the whole byte array as the key.
 
+    /// As insertSlice, over the whole of key.
+    ///
+    /// Fails:   never.
     MODIFY METHOD insert(REFERENCE binary[] key, V value) RETURNS STATUS {
         RETURN (insertSlice(key, 0, key.length, value))
     }
 
+    /// As lookupFastSlice, over the whole of key.
+    ///
+    /// Fails:   never.
     METHOD lookupFast(REFERENCE binary[] key) RETURNS (boolean found, V value) {
         boolean f, V v := lookupFastSlice(key, 0, key.length)
         RETURN (f, v)
     }
 
-    /// Direct value read — `d[key]`. V default (0) on a miss. No pipe-XOR.
+    /// A copy of the value under key, `d[key]`, or the type's default on a miss.
+    ///
+    /// Cost:    O(key length) average, plus the copy.
+    /// Fails:   never.
     OPERATOR [](REFERENCE binary[] key) RETURNS V {
         boolean f, V v := lookupFastSlice(key, 0, key.length)
         RETURN (v)
     }
 
-    /// Pipe-XOR lookup — the kernel idiom, kept OFF the hot path.
+    /// A copy of the value stored under key.
+    ///
+    /// Cost:    O(key length) average, plus the copy.
+    /// Fails:   STATUS FAILURE when key is absent.
     METHOD lookup(REFERENCE binary[] key) RETURNS (V value | STATUS status) {
         uint64 h = hashSlice(key, 0, key.length)
         int64 e = findEntry(h, key, 0, key.length)
@@ -678,6 +688,11 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (status)
     }
 
+    /// The value stored under key, by reference; mutable when the dictionary is.
+    ///
+    /// Expects: the dictionary is not changed while the reference is held.
+    /// Cost:    O(key length) average.
+    /// Fails:   STATUS FAILURE when key is absent.
     METHOD lookupRef(REFERENCE binary[] key) RETURNS (MUTABLE REFERENCE V value | STATUS s) {
         uint64 h = hashSlice(key, 0, key.length)
         int64 e = findEntry(h, key, 0, key.length)
@@ -689,46 +704,60 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (s)
     }
 
+    /// Whether the whole of key is present.
+    ///
+    /// Cost:    O(key length) average.
+    /// Fails:   never.
     METHOD contains(REFERENCE binary[] key) RETURNS boolean {
         RETURN (containsSlice(key, 0, key.length))
     }
 
+    /// As removeSlice, over the whole of key.
+    ///
+    /// Returns: FALSE when key is absent.
+    /// Cost:    O(len) average; O(depth log depth) when a tree bucket is rebuilt.
+    /// Fails:   never.
     MODIFY METHOD remove(REFERENCE binary[] key) RETURNS boolean {
         RETURN (removeSlice(key, 0, key.length))
     }
 
-    // ── size / lifecycle / introspection ──────────────────────────
 
+    /// Whether the dictionary holds no entries.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (.count == 0)
     }
 
+    /// The number of entries.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         RETURN (.count)
     }
 
+    /// Removes every entry and shrinks the table to 16 buckets.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD clear() {
         initState()
     }
 
-    /// The bucket a key currently maps to.
+    /// The bucket key maps to, so a test can group colliding keys and drive
+    /// the tree escalation. It does not weaken the flooding defense, whose
+    /// attacker supplies keys, not calls; but never send the result across a
+    /// trust boundary, where it would be a collision oracle.
     ///
-    /// Exposed for TESTABILITY of the adaptive tier. SipHash keying means an attacker
-    /// cannot force colliding keys — which also means a TEST cannot, so the chain->tree
-    /// escalation would otherwise be unreachable, untested kernel code. This lets a test
-    /// group keys that share a bucket and drive the escalation deterministically.
-    ///
-    /// It does NOT weaken the DoS guarantee: hash-flooding's threat model is "the
-    /// attacker supplies KEYS (data) that the victim hashes", not "the attacker calls
-    /// methods on the victim's dictionary". Anyone able to invoke this already has code
-    /// execution in-process, at which point the hash is not the weak link. Do not,
-    /// however, echo the result across a trust boundary — that WOULD hand out a
-    /// collision oracle.
+    /// Fails:   never.
     METHOD bucketIndexOf(REFERENCE binary[] key) RETURNS int64 {
         RETURN (bucketFor(hashSlice(key, 0, key.length)))
     }
 
-    /// Deepest bucket in the table — the clustering metric the adaptive tier bounds.
+    /// The depth of the deepest bucket.
+    ///
+    /// Cost:    O(buckets).
+    /// Fails:   never.
     METHOD maxBucketDepth() RETURNS int64 {
         int64 m = 0
         int64 b = 0
@@ -741,9 +770,10 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (m)
     }
 
-    /// How many buckets have escalated to a red-black tree. Zero under normal load —
-    /// non-zero means collisions got deep (the adaptive tier is doing its job). Exposed
-    /// so the escalation is TESTABLE and observable, not a silent internal.
+    /// How many buckets have become red-black trees; zero under normal load.
+    ///
+    /// Cost:    O(buckets).
+    /// Fails:   never.
     METHOD treeifiedBuckets() RETURNS int64 {
         int64 n = 0
         int64 b = 0
@@ -756,56 +786,75 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (n)
     }
 
-    // ── Dictionary contract: the BinaryWord-shaped surface ────────────────────
-    // A `BinaryWord` IS the (pool, offset, length) triple the `*Slice` fast
-    // paths take, so each of these unpacks it and delegates. The
-    // `binary[]`-taking overloads keep their names — same operation reached
-    // from a raw buffer.
+    // The Dictionary surface. A BinaryWord is the (pool, offset, length)
+    // triple the slice methods take, so each unpacks it and delegates.
 
-    /// One `BinaryWord` per live entry, borrowed from this dictionary's key
-    /// pool. Valid only while the dictionary is unmodified: an insert may grow
-    /// the pool and a rehash may move it.
+    /// Returns an iterator over the keys, each a BinaryWord over this
+    /// dictionary's pool.
+    ///
+    /// Expects: the dictionary is not changed while the iterator is in use; an
+    ///          insert may move the pool.
+    /// Fails:   never.
     METHOD iterator() RETURNS ReferenceIterator OF BinaryWord {
         ProHashDictionaryIterator[V, H] result := CREATE ProHashDictionaryIterator[V, H](.keyPool, .entOff, .entLen, .entLive, .entLive.length)
         RETURN (result)
     }
 
+    /// Returns a new list holding a copy of every key.
+    ///
+    /// Cost:    O(n): the walk runs backward and each key is prepended.
+    /// Fails:   never.
     METHOD keys() RETURNS LinkedList[BinaryWord] {
         LinkedList[BinaryWord] result := CREATE LinkedList[BinaryWord]()
-        int64 e = 0
-        WHILE e < .entLive.length DO {
+        // Backward with prepend: the list comes out in entry order.
+        int64 e = .entLive.length - 1
+        WHILE e >= 0 DO {
             IF .entLive[e] == 1 THEN {
                 BinaryWord word := CREATE BinaryWord(.keyPool, .entOff[e], .entLen[e])
-                $? := result->append(word)
+                $? := result->prepend(word)
             }
-            e = e + 1
+            e = e - 1
         }
         RETURN (result)
     }
 
+    /// As insert, with a copy of value; both stay valid.
+    ///
+    /// Cost:    O(key length) average, plus the copy.
+    /// Fails:   never.
     MODIFY METHOD insertCopy(REFERENCE BinaryWord key, REFERENCE V value) RETURNS STATUS {
         REFERENCE binary[] keyPoolRef =@ key->pool()
-        // The COPY is the value's: `insertSlice` takes it plain (it owns), and the key
-        // bytes are copied into the pool there anyway.
         V copied := DUPLICATE value
         RETURN (insertSlice(keyPoolRef, key->offset(), key->length(), copied))
     }
 
+    /// Stores value under key's bytes, taking ownership of value; the bytes
+    /// are copied into the pool.
+    ///
+    /// Cost:    O(key length) average.
+    /// Fails:   never.
     MODIFY METHOD insert(BinaryWord key, V value) RETURNS STATUS {
         REFERENCE binary[] keyPoolRef =@ key->pool()
         RETURN (insertSlice(keyPoolRef, key->offset(), key->length(), value))
     }
 
-    /// Dictionary.lookupFast — the interface-shaped (BinaryWord-keyed) peer of
-    /// the `binary[]` slice form above. K is BinaryWord for this class, so this
-    /// is the overload that satisfies the interface; the slice form stays for
-    /// the zero-copy call sites that already hold a buffer and a range.
+    /// Looks up key without building a STATUS on a miss.
+    ///
+    /// Returns: found, and a copy of the value; on a miss the value is the type's
+    ///          default and must not be read.
+    /// Cost:    O(key length) average, plus the copy.
+    /// Fails:   never.
     METHOD lookupFast(REFERENCE BinaryWord key) RETURNS (boolean found, V value) {
         REFERENCE binary[] keyPoolRef =@ key->pool()
         found, value := lookupFastSlice(keyPoolRef, key->offset(), key->length())
         RETURN (found, value)
     }
 
+    /// The value stored under key, by reference; mutable when the dictionary is.
+    ///
+    /// Expects: the dictionary is not changed while the reference is held.
+    /// Cost:    O(key length) average.
+    /// Fails:   STATUS FAILURE when key is absent.
     METHOD lookup(REFERENCE BinaryWord key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
         REFERENCE binary[] keyPoolRef =@ key->pool()
         uint64 h = hashSlice(keyPoolRef, key->offset(), key->length())
@@ -818,14 +867,21 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (status)
     }
 
+    /// Whether key is present.
+    ///
+    /// Cost:    O(key length) average.
+    /// Fails:   never.
     METHOD contains(REFERENCE BinaryWord key) RETURNS boolean {
         REFERENCE binary[] keyPoolRef =@ key->pool()
         RETURN (containsSlice(keyPoolRef, key->offset(), key->length()))
     }
 
-    /// The removed key is a word over this dictionary's own pool. A freed entry
-    /// is recycled through `freeHead` but its BYTES stay in the pool, so the
-    /// returned word reads correctly until the pool is next compacted.
+    /// Removes key's entry and returns its key, as a BinaryWord over this
+    /// dictionary's pool, and a copy of its value.
+    ///
+    /// Cost:    O(key length) average; O(depth log depth) when a tree bucket is
+    ///          rebuilt.
+    /// Fails:   STATUS FAILURE when key is absent.
     MODIFY METHOD remove(REFERENCE BinaryWord key) RETURNS (BinaryWord removedKey, V removedValue | STATUS status) {
         REFERENCE binary[] keyPoolRef =@ key->pool()
         uint64 h = hashSlice(keyPoolRef, key->offset(), key->length())
@@ -840,31 +896,14 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (removedKey, removedValue)
     }
 
-    /// Equal when both hold the same keys mapped to the same values. Walks the
-    /// smaller surface — this dictionary's entries — and asks the other by
-    /// lookup, so the cost is one hash per key rather than a cross product.
-    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
-    /// keys, each mapping to an EQUAL VALUE.
+    /// Whether other holds the same keys, each mapped to an equal value.
     ///
-    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
-    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
-    /// could stand in for the other — which is the whole point of an equivalence.
-    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
-    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
-    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
-    /// and it deserves its own name (`hasSameKeys`) rather than this one.
-    ///
-    /// Equal sizes plus a one-way walk is sufficient: with the counts already
-    /// equal, `other` cannot carry a key this one lacks unless this one also
-    /// carries a key `other` lacks — and the walk would have found that.
+    /// Cost:    O(n) average.
+    /// Fails:   never.
     METHOD equals(REFERENCE Dictionary[BinaryWord, V, H] other) RETURNS boolean {
         IF size() != other->size() THEN {
             RETURN (FALSE)
         }
-        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
-        // previous form seeded `result = FALSE` and only ever set it TRUE from
-        // inside the loop, so an empty pair passed the size test, never entered
-        // the loop, and was reported UNEQUAL.
         boolean result = TRUE
         ReferenceIterator[BinaryWord] iter := other->iterator()
         WHILE (iter->next()) DO {
@@ -895,10 +934,10 @@ HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
         RETURN (result)
     }
 
-    /// Deep copy. Returns the `Dictionary` INTERFACE, not the concrete class —
-    /// the class is HIDDEN, so its name may appear only as a CREATE target. The
-    /// copy goes in through the interface's own `insert`, since `insertSlice`
-    /// is this class's and not the interface's.
+    /// Returns a deep copy of every key and value.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS Dictionary[BinaryWord,V,H] {
         Dictionary[BinaryWord,V,H] result := CREATE ProHashDictionary[V,H]()
         int64 arena = .entHash.length

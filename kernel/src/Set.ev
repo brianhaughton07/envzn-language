@@ -1,7 +1,5 @@
 /*
- Set.ev — Set[V, H], an unordered collection of unique elements, per
- ENVZN_CONSTITUTION §Set plus the set-algebra operators (`|+|`, `|&|`,
- `|-|` → unionWith / intersectionWith / differenceWith).
+ Set.ev — the Set[V, H] class, an unordered collection of unique elements.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,68 +8,50 @@
 
 MODULE ENVZN
 
-/// Set is a thin **pure-Envzn wrapper over a Dictionary**
+/// An unordered collection of unique elements, with the set algebra `|+|`,
+/// `|&|` and `|-|`. Choose it over a Dictionary when there is no value to store.
 ///
-/// STORAGE  Set[V, H] holds `Dictionary[V, int64, H] data` (the interface),
-/// backed by a ChainedHashDictionary. The element is the dictionary KEY
-/// (collision-safe: distinct elements that hash equal land in the same
-/// bucket and are told apart by Equatable, never merged); the value is an
-/// unused int64 dummy (0). A boolean value is impossible — the Dictionary
-/// qualifier bans boolean V — so a small int is the minimal placeholder.
-///
-/// TWO TYPE PARAMETERS  Set[V, H]:
-///   - V — element type. Hashable + Equatable (the dict's key contract).
-///   - H — the Hasher OF V. Callers name a concrete hasher
-///     (e.g. `Set[int32, DefaultHasher[int32]]`); the no-arg INIT lets the
-///     backing dictionary CREATE a DefaultHasher[V], a hasher-taking INIT
-///     threads a supplied one through. H is phantom in the body (the dict
-///     stores the hasher as the `Hasher OF V` interface).
-///
-/// ITERATION yields the elements (the dict's keys), forward-only, order
-/// unspecified. `iterator()` returns the backing dictionary's key iterator
-/// directly — there is no separate SetIterator.
-///
-/// `.length` is kept in sync by hand: the Dictionary surface has no count(),
-/// and insert() is replace-or-add (SUCCESS either way), so add/remove gate
-/// on a prior `contains` to keep the count exact.
-
-
-/// Set[V, H] — unordered set of unique elements over a Dictionary.
+/// Each element is a key of a ChainedHashDictionary whose value is an unused
+/// int64; H names the hasher. Set keeps its own .length, guarded by a
+/// contains() check before each add and remove.
 TEMPLATE: GIVEN TYPES V, H; 
                       V IS (Hashable AND Cloneable AND Equatable[V] AND Comparable[V]); 
                       H IS Hasher[V]:
 FINAL CLASS Set[V, H] IMPLEMENTS Cloneable, Collection OF V {
 
+    // The elements, as the keys of a dictionary whose values are unused.
     INTERNAL Dictionary[V, int64, H] data
     int64 length
 
-    // ── INIT overloads (mirror ChainedHashDictionary) ──────────────
-
-    /// No hasher — the backing dictionary CREATEs a DefaultHasher[V].
+    /// Creates an empty set with the default hasher.
     INIT() {
         .data := CREATE ChainedHashDictionary[V, int64, H]()
         .length = 0
     }
 
-    /// Caller-supplied hasher, threaded into the backing dictionary.
+    /// Creates an empty set that hashes with h.
     INIT(Hasher OF V h) {
         .data := CREATE ChainedHashDictionary[V, int64, H](h)
         .length = 0
     }
 
-    /// Default hasher + sizing hints (forwarded to the dictionary).
+    /// Creates an empty set with the default hasher, sized for initialCapacity
+    /// elements; hint is reserved and has no effect yet.
     INIT(GrowthHint hint, int64 initialCapacity) {
         .data := CREATE ChainedHashDictionary[V, int64, H](hint, initialCapacity)
         .length = 0
     }
 
-    /// Caller hasher + sizing hints.
+    /// Creates an empty set with hasher h; the sizing is as above.
     INIT(Hasher OF V h, GrowthHint hint, int64 initialCapacity) {
         .data := CREATE ChainedHashDictionary[V, int64, H](h, hint, initialCapacity)
         .length = 0
     }
 
-    /// Deep copy — the backing dictionary clones every key.
+    /// Returns a deep copy, cloning every element.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS Set[V, H] {
         Set[V, H] result := CREATE Set[V, H]()
         result.data := .data->clone()
@@ -79,58 +59,84 @@ FINAL CLASS Set[V, H] IMPLEMENTS Cloneable, Collection OF V {
         RETURN (result)
     }
 
-    /// ITERATOR — yields the elements (the dictionary's keys).
+    /// Returns an iterator over the elements, in no particular order.
+    ///
+    /// Expects: the set is not changed while the iterator is in use.
+    /// Fails:   never.
     METHOD iterator() RETURNS ReferenceIterator OF V {
         RETURN (.data->iterator())
     }
 
+    /// Whether the set holds no elements.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (.length == 0)
     }
 
-    /// Number of elements currently stored. Read-only, O(1).
+    /// The number of elements.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         RETURN (.length)
     }
 
+    /// Removes every element.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD clear() {
         .data->clear()
         .length = 0
     }
 
-    /// ADD / REMOVE / CONTAINS
-
-    /// Add `value` (consumed). If already present, the element stays and
-    /// the moved-in value is dropped; .length is unchanged.
+    /// Adds value, taking ownership of it.
+    ///
+    /// Cost:    O(1) average.
+    /// Fails:   STATUS FAILURE when value is already in the set or the insert fails.
     MODIFY METHOD add(V value) RETURNS STATUS {
         IF contains(value) THEN {
             RETURN (FAILURE("already present"))
         }
         STATUS s = .data->insert(value, 0)
+        IF s IS FAILURE THEN {
+            RETURN (s)
+        }
         .length = .length + 1
         RETURN (s)
     }
 
-    /// Deep-copy form of add. `value` stays valid for the caller.
+    /// Adds a deep copy of value; value stays valid.
+    ///
+    /// Cost:    O(1) average, plus the copy.
+    /// Fails:   STATUS FAILURE when value is already in the set or the insert fails.
     MODIFY METHOD addCopy(REFERENCE V value) RETURNS STATUS {
         IF contains(value) THEN {
             RETURN (FAILURE("already present"))
         }
         STATUS s = .data->insertCopy(value, 0)
+        IF s IS FAILURE THEN {
+            RETURN (s)
+        }
         .length = .length + 1
         RETURN (s)
     }
 
+    /// Whether value is in the set.
+    ///
+    /// Cost:    O(1) average.
+    /// Fails:   never.
     METHOD contains(REFERENCE V value) RETURNS boolean {
         RETURN (.data->contains(value))
     }
 
-    /// Remove `value`. SUCCESS if it was a member, FAILURE otherwise.
+    /// Removes value.
+    ///
+    /// Cost:    O(1) average.
+    /// Fails:   STATUS FAILURE when value is not in the set.
     MODIFY METHOD remove(REFERENCE V value) RETURNS STATUS {
         STATUS result = FAILURE("not present")
-        // IF-pipe, not multi-assign (E6078). Only the outcome matters here, so the
-        // removed key/value slots are never read — and on a MISS they would be
-        // slots the callee never populated.
+        // Only the outcome matters; the removed slots are never read.
         IF .data->remove(value) THEN {
             .length = .length - 1
             result = SUCCESS
@@ -138,17 +144,15 @@ FINAL CLASS Set[V, H] IMPLEMENTS Cloneable, Collection OF V {
         RETURN (result)
     }
 
-    /// SET ALGEBRA — `|+|` / `|&|` / `|-|` bind to these.
+    // Set algebra. Each result starts as a clone of this set, so it keeps this set's hasher.
 
-    /// Union — every element from either input (deduped).
+    /// Returns a new set of copies of the elements in either set. It backs `|+|`.
+    ///
+    /// Cost:    O(n + m) average.
+    /// Fails:   never.
     METHOD unionWith(REFERENCE Set[V, H] other) RETURNS Set[V, H] {
-        Set[V, H] result := CREATE Set[V, H]()
-        ReferenceIterator OF V it := iterator()
-        WHILE it->next() DO {
-            REFERENCE V t =@ $RETURNED
-            $? := result->addCopy(t)
-        }
-        it := other->iterator()
+        Set[V, H] result := clone()
+        ReferenceIterator OF V it := other->iterator()
         WHILE it->next() DO {
             REFERENCE V t =@ $RETURNED
             $? := result->addCopy(t)
@@ -156,27 +160,34 @@ FINAL CLASS Set[V, H] IMPLEMENTS Cloneable, Collection OF V {
         RETURN (result)
     }
 
-    /// Intersection — elements present in BOTH inputs.
+    /// Returns a new set of copies of the elements in both sets. It backs `|&|`.
+    ///
+    /// Cost:    O(n) average.
+    /// Fails:   never.
     METHOD intersectionWith(REFERENCE Set[V, H] other) RETURNS Set[V, H] {
-        Set[V, H] result := CREATE Set[V, H]()
+        Set[V, H] result := clone()
         ReferenceIterator OF V it := iterator()
         WHILE it->next() DO {
             REFERENCE V t =@ $RETURNED
-            IF other->contains(t) THEN {
-                $? := result->addCopy(t)
+            IF NOT other->contains(t) THEN {
+                $? := result->remove(t)
             }
         }
         RETURN (result)
     }
 
-    /// Difference — elements in SELF but NOT in `other` (asymmetric).
+    /// Returns a new set of copies of the elements of this set that are not in
+    /// other. It backs `|-|`.
+    ///
+    /// Cost:    O(n) average.
+    /// Fails:   never.
     METHOD differenceWith(REFERENCE Set[V, H] other) RETURNS Set[V, H] {
-        Set[V, H] result := CREATE Set[V, H]()
+        Set[V, H] result := clone()
         ReferenceIterator OF V it := iterator()
         WHILE it->next() DO {
             REFERENCE V t =@ $RETURNED
-            IF NOT other->contains(t) THEN {
-                $? := result->addCopy(t)
+            IF other->contains(t) THEN {
+                $? := result->remove(t)
             }
         }
         RETURN (result)

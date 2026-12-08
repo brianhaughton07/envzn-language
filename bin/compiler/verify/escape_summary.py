@@ -151,10 +151,10 @@ def compute_summaries(graph) -> dict:
     return summaries
 
 
-# ── the CACHE cross-check (Phase 5, dependent (a)) ───────────────────────────
+# ── the CACHE cross-check ────────────────────────────────────────────────────
 #
-# `facts.contracts` is a CONSULTED CACHE and never an authority. The library open
-# world was CUT — epm ships source — so a dependency's body is always reachable, and
+# `facts.contracts` is a CONSULTED CACHE and never an authority. There is no library
+# open world — epm ships source — so a dependency's body is always reachable, and
 # a cached contract can therefore only ever be a fast path over facts derivable from
 # that body. Nothing enforced that; the field shipped with a producer and no reader,
 # which is the same position the transport was in for three phases.
@@ -185,27 +185,34 @@ def _escaping(t) -> frozenset:
     return frozenset(i for i, v in enumerate(t or ()) if v)
 
 
-def contracts_disagree(a, b) -> bool:
+def contracts_disagree(a, b, *, compare_params: bool = True) -> bool:
     """Does:    tests whether two contracts differ in MEANING rather than in representation.
     When:    cross_check_contracts, for each key both sides hold; tests/test_contract_cache.py.
     Expects: a, b: MethodContracts, or anything with `param_escapes` and `return_escapes`.
-    Returns: True when the escaping parameter sets differ or the `return_escapes` flags
-             differ; False otherwise. A missing field reads as no escape.
+             compare_params: False when one side never derives `param_escapes`, so only
+             `return_escapes` is compared.
+    Returns: True when the `return_escapes` flags differ, or (with compare_params) the
+             escaping parameter sets differ; False otherwise. A missing field reads as no
+             escape.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
     """
-    return _escaping(getattr(a, "param_escapes", ())) != _escaping(
-        getattr(b, "param_escapes", ())
-    ) or bool(getattr(a, "return_escapes", False)) != bool(getattr(b, "return_escapes", False))
+    if bool(getattr(a, "return_escapes", False)) != bool(getattr(b, "return_escapes", False)):
+        return True
+    if not compare_params:
+        return False
+    return _escaping(getattr(a, "param_escapes", ())) != _escaping(getattr(b, "param_escapes", ()))
 
 
-def cross_check_contracts(derived: dict, cached: dict) -> tuple:
+def cross_check_contracts(derived: dict, cached: dict, *, compare_params: bool = True) -> tuple:
     """Does:    compares the contracts derived from bodies with the cached ones.
     When:    refwalk_shadow._contract_cache, measuring the `facts.contracts` cache against
              compute_summaries; tests/test_contract_cache.py.
     Expects: derived: `{key: MethodContract}` from the bodies, the truth. cached: the
-             `{key: MethodContract}` cache, the suspect.
+             `{key: MethodContract}` cache, the suspect. compare_params: False when the
+             derived side carries no `param_escapes` (compute_summaries derives only
+             `return_escapes`), so a cached escaping parameter is not read as a mismatch.
     Returns: `(bad, missing_count)`: bad is `[(key, derived, cached), ...]` for each key
              present in both and disagreeing; missing_count is how many derived keys the
              cache lacks.
@@ -220,7 +227,7 @@ def cross_check_contracts(derived: dict, cached: dict) -> tuple:
     bad = [
         (k, d, cached[k])
         for k, d in derived.items()
-        if k in cached and contracts_disagree(d, cached[k])
+        if k in cached and contracts_disagree(d, cached[k], compare_params=compare_params)
     ]
     missing = sum(1 for k in derived if k not in cached)
     return bad, missing

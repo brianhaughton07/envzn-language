@@ -1,5 +1,5 @@
 /*
- Queue.ev — defines the Queue[T] class per ENVZN_CONSTITUTION §Queue.
+ Queue.ev — the Queue[T] class, a first-in, first-out queue.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,52 +9,35 @@
 MODULE ENVZN
 
 
-/// Defines the Queue[T] class per ENVZN_CONSTITUTION §Queue.
+/// A first-in, first-out queue: enqueue at the back in O(1), dequeue from
+/// the front in O(n). Choose Deque[T] when dequeue must be O(1).
 ///
-/// Queue[T] is a FIFO collection implemented as a thin layer over
-/// Array[T] (a.k.a. T[]). All storage and per-element ownership
-/// semantics live in Array[T]; Queue contributes the FIFO discipline
-/// and the public count field. Front is index 0, back is the last
-/// element — `enqueue` appends, `dequeue` removes from index 0.
-///
-///
-/// Performance note (Path B-pragmatic tradeoff):
-///   - `enqueue` / `enqueueCopy` are O(1) amortised — same as Stack push
-///   - `dequeue` is O(n) — removes from index 0; Array shifts elements down
-///   - `peek` is O(1)
-///   Callers who need O(1) dequeue should use `Deque[T]`, which gets its
-///   own `std::deque` backing (per Path B-pragmatic split — see
-///   `project_kernel_demagic_stage22.md` memory). Queue-on-Array eats
-///   the dequeue cost in exchange for a single backing storage shape
-///   shared with Stack and SortedList.
+/// Queue extends Stack[T] over Array[T]: the front is index 0, and
+/// dequeue shifts the rest down.
 TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
 FINAL CLASS Queue[T] EXTENDS Stack[T] {
 
-    /// default constructor
+    /// Creates an empty queue.
     INIT() {
     }
 
-    /// for presized Stack allocation
+    /// Creates an empty queue with room for presized elements before it grows.
     INIT(int64 presized) {
         SUPER(presized)
     }
 
     CLEANUP {
-        // No-op. `_data` auto-destructs (Array[T] handles per-element
-        // teardown for class-typed T via its own CLEANUP).
+        // Nothing to do: Array drops the elements.
     }
 
-    /// Deep copy. Each element is cloned via T->clone(); T must
-    /// implement Cloneable when T is a class type.
-    /// For T IS Inoperative (`opaque` only today): returns
-    /// an empty Array — Inoperative values are opaque so we can't
-    /// preserve them on clone.
+    /// Returns a deep copy, cloning every element in order.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     OVERRIDE METHOD clone() RETURNS Queue[T] {
         int64 len = size()
         Queue[T] result := CREATE Queue[T](len)
-        // Direct index walk (no heap iterator): bind each element by reference
-        // and deep-copy it in. `.data[i]` by-reference + DUPLICATE is exactly
-        // the per-element op the iterator performed, minus the allocation.
+        // An index walk: no iterator to allocate.
         FOR i = 0 UNTIL len {
             REFERENCE T value =@ .data[i]
             result->append(DUPLICATE value)
@@ -63,9 +46,10 @@ FINAL CLASS Queue[T] EXTENDS Stack[T] {
     }
 
 
-    /// Add `value` at the back of the queue. Per §10.2 the bare-named
-    /// form **consumes** the source — `value` is moved through Array's
-    /// owning append into the queue's backing.
+    /// Adds value at the back, taking ownership of it.
+    ///
+    /// Cost:    O(1) amortized.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
     MODIFY METHOD enqueue(T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
@@ -73,33 +57,27 @@ FINAL CLASS Queue[T] EXTENDS Stack[T] {
             }
         }
         ELSE {  
-            // PRIMITIVE - nothing to do here
+            // A primitive or struct T has no EMPTY state.
         }
-        append(value)
-        RETURN (SUCCESS)
+        STATUS s = append(value)
+        RETURN (s)
     }
 
-    /// Deep-copy form of `enqueue`. `value` stays valid for the caller;
-    /// the clone is what the backing array stores.
+    /// Adds a deep copy of value at the back; value stays valid.
+    ///
+    /// Cost:    O(1) amortized, plus the copy.
+    /// Fails:   never.
     MODIFY METHOD enqueueCopy(REFERENCE T value) RETURNS STATUS {
-        appendCopy(value)
-        RETURN (SUCCESS)
+        STATUS s = appendCopy(value)
+        RETURN (s)
     }
 
-    /// Remove and return the front element. Pipe-XOR: SUCCESS populates
-    /// `value`; FAILURE when the queue is empty. O(n) — depends on Array
-    /// providing `popFirst()` with move-out semantics for class T.
-    /// FIFO peek — the FRONT element, which is NOT what `Stack.peek()`
-    /// returns.
+    /// The front element, left in place. It overrides Stack.peek, which reads
+    /// the back.
     ///
-    /// Queue EXTENDS Stack, and Stack's `peek()` is LIFO: it forwards to
-    /// `peekLast()`. Inherited unchanged, a Queue reported its most recently
-    /// ENQUEUED element as its front — `dequeue()` (which uses `popFirst`) and
-    /// `peek()` disagreed about which end the queue's head is. queueSmoke caught
-    /// it as "expected 11, got 22".
-    ///
-    /// OVERRIDE is required here (W7020): this reimplements a CONCRETE inherited
-    /// method rather than fulfilling an abstract contract.
+    /// Returns: a reference to the front element.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the queue is empty.
     OVERRIDE METHOD peek() RETURNS (REFERENCE T value | STATUS s) {
         IF peekFirst() THEN {
             value =@ $RETURNED
@@ -109,6 +87,10 @@ FINAL CLASS Queue[T] EXTENDS Stack[T] {
         RETURN (s)
     }
 
+    /// Removes the front element and returns it.
+    ///
+    /// Cost:    O(n): every other element shifts down.
+    /// Fails:   STATUS FAILURE when the queue is empty.
     MODIFY METHOD dequeue() RETURNS (T value | STATUS s) {
         IF size() == 0 THEN {
             s = FAILURE("queue is empty")

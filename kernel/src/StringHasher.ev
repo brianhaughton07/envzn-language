@@ -1,5 +1,5 @@
 /*
- StringHasher.ev — named Hasher for String keys.
+ StringHasher.ev — the StringHasher class, the hasher for String keys.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,30 +8,25 @@
 
 MODULE ENVZN
 
-/// A non-parametric Hasher OF String. Functionally identical to
-/// DefaultHasher[String] (both delegate to String.hash()), but provided
-/// as a concrete named type so the canonical spelling
-///
-///     Dictionary[String, V, StringHasher]
-///
-/// reads naturally and the docs have a concrete hasher to point at.
-///
-/// See: Hasher.ev (the interface), DefaultHasher.ev (the universal hasher),
-/// String.ev → hash().
-
-
-/// StringHasher — Hasher OF String delegating to String's own FNV-1a
-/// `hash()`. The default hasher for String-keyed Dictionary / Set.
+/// The hasher for String keys, named so the usual spelling reads well:
+/// `Dictionary[String, V, StringHasher]`. It calls String's own hash(), as
+/// DefaultHasher[String] does.
 CLASS StringHasher IMPLEMENTS Hasher OF String {
 
+    /// Creates the hasher.
     INIT() { }
 
-    /// Stateless, so a fresh instance is an exact copy.
+    /// Returns a new hasher; it holds no state, so the copy is exact.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS StringHasher {
         StringHasher fresh := CREATE StringHasher()
         RETURN (fresh)
     }
 
+    /// Returns key->hash().
+    ///
+    /// Fails:   never.
     METHOD hash(REFERENCE String key) RETURNS uint64 {
         RETURN (key->hash())
     }

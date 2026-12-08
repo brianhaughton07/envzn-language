@@ -1,6 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/templates/methods.py — generic-METHOD instances (#76 §11,
-# plan Phase 9).
+# compiler/analyze/templates/methods.py — generic-METHOD instances.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -43,11 +42,13 @@ from .substitute import (
     _subst_tree,
 )
 
-# The serde facade (`Json::Codec.parse[T]`) is concretized by codec synthesis,
-# which repoints each call at the synthesized `T__Codec` before emit and finds the
-# calls BY NAME. Instantiating them here would hide them from it. The serde
-# redesign owns this facade; until then its calls stay as written.
-_CODEC_SYNTHESIZED = frozenset({"parse", "parseStrict"})
+# DEAD-CANDIDATE 2026-12-03 — no reader in compiler/ or tests/: `Json::Codec.parse[T]` is an
+# ordinary generic method now, so nothing skips these names. Remove after a clean full run:
+# # The serde facade (`Json::Codec.parse[T]`) is concretized by codec synthesis,
+# # which repoints each call at the synthesized `T__Codec` before emit and finds the
+# # calls BY NAME. Instantiating them here would hide them from it. The serde
+# # redesign owns this facade; until then its calls stay as written.
+# _CODEC_SYNTHESIZED = frozenset({"parse", "parseStrict"})
 
 
 @dataclasses.dataclass
@@ -60,6 +61,18 @@ class MethodInstance:
 
 
 def _walk(node, want, out: list, depth: int = 0, seen: set | None = None) -> None:
+    """Does:    collects every dataclass node under `node` that is an instance of `want`,
+             walking lists, tuples and every dataclass field.
+    When:    instantiate_methods (the calls in each body), _substitute_creates,
+             _repoint_self, _point_self_calls_home; tests import it as a general AST walker.
+    Expects: node: any AST value. want: a class or tuple of classes. out: the list to fill.
+             depth, seen: recursion state; callers leave both at their defaults.
+    Returns: nothing; matches are appended to `out` in walk order, outer node first.
+    Mutates: out; seen, the identity set shared by one walk.
+    Fails:   stops quietly below depth 90 and at a node already seen, so a cyclic AST ends;
+             scalars, strings, None and classes are skipped.
+    Errors:  never.
+    """
     if seen is None:
         seen = set()
     if node is None or isinstance(node, (str, bytes, int, float, bool)) or depth > 90:
@@ -80,6 +93,16 @@ def _walk(node, want, out: list, depth: int = 0, seen: set | None = None) -> Non
 
 
 def _names_type_param(t, tparams: set) -> bool:
+    """Does:    tests whether a TypeRef names one of `tparams`, at the top or in any
+             type argument.
+    When:    instantiate_methods._instantiate_call, deferring a call whose type argument
+             is an enclosing generic's own parameter.
+    Expects: t: a TypeRef, or None. tparams: the type-parameter names in scope.
+    Returns: True when `t` or a nested argument is named for one; False for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return False
     if getattr(t, "name", None) in tparams:
@@ -88,10 +111,20 @@ def _names_type_param(t, tparams: set) -> bool:
 
 
 def _owner_of(call, enclosing: str, expr_types: dict, owners: dict) -> str | None:
-    """The declared name of the class or namespace the call's method belongs to:
-    the enclosing class for `.echo[T](…)`, else the receiver's type — from
-    `expr_types` when run 1 typed it, else the receiver as written (a namespace
-    named directly, as an instance body's calls are: copies carry no types)."""
+    """Does:    finds the declared name of the class or namespace a generic call's method
+             belongs to.
+    When:    instantiate_methods._instantiate_call, before looking up the generic.
+    Expects: call: a MethodCallExpr. enclosing: the name of the class whose body holds it.
+             expr_types: run 1's nid -> type table, or None. owners: name -> declaration of
+             every class and dependency owner in reach.
+    Returns: `enclosing` for `.echo[T](...)` (no receiver, or SELF); otherwise the receiver's
+             type from `expr_types` when run 1 typed it, else the receiver as written (a
+             namespace named directly, as an instance body's calls are: copies carry no
+             types). Each candidate is tried whole, then with its `ns::` prefix dropped.
+    Mutates: nothing.
+    Fails:   returns None when no candidate is in `owners`.
+    Errors:  never.
+    """
     obj = getattr(call, "obj", None)
     if obj is None or isinstance(obj, ast.SelfRef):
         return enclosing
@@ -114,9 +147,20 @@ _DEFERRED = object()
 
 
 def _receiver_template(call, expr_types: dict, class_templates: dict):
-    """(template name, its declaration, the class's type arguments) when the call's
-    receiver is an instance of a template class that declares the generic method;
-    else None. A 1-D array behind the switch gate IS `NativeArray[elem]` (§19.2)."""
+    """Does:    finds the template class whose instance receives a generic-method call.
+    When:    instantiate_methods._request_class_member.
+    Expects: call: a MethodCallExpr. expr_types: run 1's nid -> type table, or None.
+             class_templates: template name -> declaration, the templates in reach.
+    Returns: (template name, its declaration, the class's type arguments) when the receiver
+             is typed as an instance of a template in `class_templates`. A native array IS
+             its backing instance: `NativeArray[elem]` for one axis, `NativeNdArray`
+             for N-D, so its argument list is `[elem]`.
+    Mutates: nothing.
+    Fails:   returns None for a call with no receiver or a SELF receiver, an untyped
+             receiver, a native array whose backing template is not in reach, and any
+             receiver that is not a template instance.
+    Errors:  never.
+    """
     obj = getattr(call, "obj", None)
     if obj is None or isinstance(obj, ast.SelfRef):
         return None
@@ -135,11 +179,26 @@ def _receiver_template(call, expr_types: dict, class_templates: dict):
 
 
 def _opaque_route(call, symbols) -> "tuple[str, list] | None":
-    """(the backing generic's name, [T]) for `opaque[T]->wrap(x)` / `->unwrap(d)`,
-    or None for any other call. One `wrap[T]` / `unwrap[T]` serves every shape of
-    T — its `MATCH T` arms (`WHEN IS ARRAY:`, `WHEN IS FOREIGN_TYPE:`, …) are decided
-    per instance. A T the qualifier refuses — a fixed-size array among them — makes
-    no instance, and the call is put back as written (E2114 / E2171 in run 2)."""
+    """Does:    maps an `opaque[T]->wrap(x)` / `->unwrap(d)` call to the generic of opaque's
+             backing PRIMITIVE that serves it.
+    When:    instantiate_methods, for each call in a body, before _instantiate_call.
+    Expects: call: a MethodCallExpr. symbols: the module's symbol tables (not read).
+    Returns: (the backing generic's name, [T]): `wrap` or `unwrap` for those methods,
+             `peek` for a peek that carries `opaque_type_arg`. One `wrap[T]` / `unwrap[T]`
+             serves every shape of T: its `MATCH T` arms (`WHEN IS ARRAY:`,
+             `WHEN IS FOREIGN_TYPE:`, ...) are decided per instance.
+    Mutates: nothing.
+    Fails:   returns None when the receiver is not an OpaqueReceiver or the method is not
+             one of the three. A T the qualifier refuses, a fixed-size array among them,
+             makes no instance, and the caller puts the call back as written (E2114 / E2171
+             in run 2).
+    Errors:  never.
+
+    `peek` is the non-destructive read of a C handle a FOREIGN argument takes inside
+    UNSAFE, written (and marked) by analyze/opaque_calls; a developer's
+    `opaque[H]->peek(x)` carries no `opaque_type_arg`, is never routed, and stays as
+    written (E2078).
+    """
     obj = getattr(call, "obj", None)
     if not isinstance(obj, ast.OpaqueReceiver):
         return None
@@ -154,6 +213,15 @@ def _opaque_route(call, symbols) -> "tuple[str, list] | None":
 
 
 def _generic(owner_decl, method: str, arity: int):
+    """Does:    finds the generic method of a given name and type-parameter count.
+    When:    instantiate_methods._instantiate_call and _request_class_member.
+    Expects: owner_decl: a ClassDecl or namespace declaration. method: the method name.
+             arity: the number of type arguments the call wrote.
+    Returns: the first method whose name and type-parameter count both match.
+    Mutates: nothing.
+    Fails:   returns None when none matches, or the owner has no methods.
+    Errors:  never.
+    """
     for m in getattr(owner_decl, "methods", None) or ():
         tps = getattr(m, "type_params", None) or ()
         if m.name == method and len(tps) == arity:
@@ -162,8 +230,19 @@ def _generic(owner_decl, method: str, arity: int):
 
 
 def _substitute_creates(decl, binding: dict) -> None:
-    """`CREATE T()` names its class as a STRING, which TypeRef substitution does not
-    reach: point it at the bound type (genericCreateSmoke's `make[T]`)."""
+    """Does:    points each unqualified `CREATE T()` in a substituted method at the type `T`
+             is bound to.
+    When:    instantiate_method, after the WHEN arms are resolved (genericCreateSmoke's
+             `make[T]`).
+    Expects: decl: the substituted MethodDecl. binding: type-parameter name -> bound TypeRef.
+    Returns: nothing.
+    Mutates: each matching CreateExpr in `decl`: class_name, class_namespace and, when the
+             bound type has arguments and the CREATE wrote none, type_args (restamped copies).
+    Fails:   never; a qualified CREATE, or one naming no bound parameter, is left alone.
+    Errors:  never.
+
+    `CREATE T()` names its class as a STRING, which TypeRef substitution does not reach.
+    """
     creates: list = []
     _walk(decl, ast.CreateExpr, creates)
     for cx in creates:
@@ -181,8 +260,27 @@ def _substitute_creates(decl, binding: dict) -> None:
 def instantiate_method(
     generic, args, *, declared_in: dict, hierarchy=None, symbols=None
 ) -> tuple[str, ast.MethodDecl]:
-    """`(instance name, substituted MethodDecl)` for one generic method and its
-    ground type arguments."""
+    """Does:    builds one generic method's instance: a copy with its type parameters bound
+             to ground arguments, its WHEN arms decided, and its member name.
+    When:    instantiate_methods._instantiate_call (a namespace's or class's own generic)
+             and _lift_to_host (a template class's generic, lifted to a host function).
+    Expects: generic: the generic MethodDecl. args: ground TypeRefs, one per type parameter,
+             in order. declared_in: bare name -> module, for naming the arguments.
+             hierarchy: the type hierarchy, or None. symbols: the module's tables, or None.
+    Returns: (instance name, substituted MethodDecl); the name is `member_identifier`'s
+             (`echo[int32]` -> `_EV_IN4echoA5int32E`).
+    Mutates: nothing passed in; it works on deep copies of `generic` and `args`. The new
+             decl carries dropped_arm_reads (read by W10091, substitute.py), instance_args,
+             and empty type_params and qualifier.
+    Fails:   never quietly.
+    Errors:  InstanceNameError (a ValueError) when an argument has no name or no module, and
+             FixedArrayArgumentError for a fixed-size array argument; errors from
+             substitution propagate.
+
+    instance_args holds the type arguments as symbols (`appb:Thing`): a dependency's
+    instance is checked from its HOME's view, where the caller's types resolve only as the
+    arguments it supplied (cross_module_diagnostics._validate_as_home).
+    """
     args = tuple(_deepcopy(a) for a in args)
     tparams = [
         p if isinstance(p, str) else getattr(p, "name", str(p)) for p in (generic.type_params or ())
@@ -206,7 +304,7 @@ def instantiate_method(
     decl.name = name
     # The type arguments, as symbols (`appb:Thing`): a dependency's instance is checked
     # from its HOME's view, where the caller's types resolve only as the arguments it
-    # supplied (cross_module_diagnostics._validate_as_home, #468).
+    # supplied (cross_module_diagnostics._validate_as_home).
     decl.instance_args = rendered
     decl.type_params = []
     decl.qualifier = None
@@ -216,10 +314,29 @@ def instantiate_method(
 def instantiate_methods(
     program, *, dep_owners: dict | None = None, class_templates: dict | None = None
 ) -> list[MethodInstance]:
-    """Every generic-method instance `program` needs, each placed in its owner and
-    every call retargeted to it. `dep_owners` maps a dependency's published
-    owner (a namespace with generic methods) to its declaration; an instance of one
-    is returned with `home` set and NOT placed — the caller hosts it (§7)."""
+    """Does:    makes every generic-method instance `program` needs, places each in its
+             owner, and retargets every call to its instance, to a fixpoint.
+    When:    templates/flip, before the class path's COLLECT (a method's return type may be
+             a class use that exists only once the method is substituted).
+    Expects: program: the run-1 Program, with symbols and expr_types. dep_owners: a
+             dependency's published owner (a namespace or PRIMITIVE with generic methods)
+             -> its declaration, or None. class_templates: a dependency's template classes
+             -> declaration, or None.
+    Returns: one MethodInstance per distinct (owner, instance name); [] when nothing calls
+             a generic method with ground type arguments.
+    Mutates: program.classes (each host appended) and their methods; this module's owners'
+             methods (each own instance appended); every retargeted MethodCallExpr (method,
+             type_args, obj, args, used_arrow).
+    Fails:   a call it cannot instantiate (no generic of that name and arity, an argument
+             the qualifier refuses, an argument with no module) is left as written for
+             run 2 to report.
+    Errors:  none of its own; an error from substitution or a template member's naming
+             propagates.
+
+    An instance of a dependency's owner is returned with `home` set and is NOT placed in
+    the owner, whose declaration is closed: the instance lives in a host this module
+    declares. An instance body's own generic calls are scanned in turn.
+    """
     symbols = getattr(program, "symbols", None)
     declared_in = dict(getattr(symbols, "declared_in", {}) or {})
     # A typed C handle is a template argument now (`opaque[SSL]->wrap(h)`): its
@@ -243,10 +360,21 @@ def instantiate_methods(
     hosts: dict = {}  # dependency owner → its host ClassDecl here
 
     def host(owner: str, decl=None, home=None):
-        """The host for `owner`'s instances, made on first use: the published
-        namespace without its members, carrying the HOME's identity (D-a:
-        `template_id = home:Owner`) so its code is read as the home's. A TEMPLATE
-        class's host is a namespace of its lifted members (`decl`, `home` given)."""
+        """Does:    returns the host for `owner`'s instances, making it on first use.
+        When:    instantiate_methods, for a dependency namespace's instance, and
+                 _request_class_member, for a template class's lifted member.
+        Expects: owner: the owner's declared name. decl: the template class, for a TEMPLATE
+                 class's host; None for a dependency owner (read from `owners`). home: the
+                 owner's module, or None to look it up.
+        Returns: the host ClassDecl: a copy of the published namespace without its members,
+                 named host_name(home, owner) and carrying the HOME's identity (D-a:
+                 `template_id = home:Owner`) so its code is read as the home's. A PRIMITIVE's
+                 host, and a TEMPLATE class's (`decl`, `home` given), is a NAMESPACE of its
+                 lifted members, with no fields, INITs, CLEANUP or implements_refs.
+        Mutates: hosts; program.classes, which the new host is appended to.
+        Fails:   never.
+        Errors:  never; with no `decl`, `owner` always comes from `owners`.
+        """
         if owner not in hosts:
             src = decl if decl is not None else owners[owner]
             home = home or declared_in.get(owner) or getattr(src, "module_name", None) or ""
@@ -279,10 +407,20 @@ def instantiate_methods(
     _h: list = []
 
     def _hierarchy():
-        """The type hierarchy, built once on first need: without it a
-        `WHEN T IMPLEMENTS I` in a generic METHOD could not be decided, kept both
-        arms, and left `T` in the instance (E1096). `WHEN T IS <primitive>`
-        needs no hierarchy, which is why MATCH T over primitives worked."""
+        """Does:    returns the type hierarchy, built once on first need.
+        When:    instantiate_methods._instantiate_call and _request_class_member, passing it to
+                 instantiate_method and _lift_to_host.
+        Expects: nothing.
+        Returns: symbols.hierarchy, else a freshly built one; None when the program has no
+                 symbols.
+        Mutates: _h, the one-slot cache.
+        Fails:   never.
+        Errors:  none of its own; build_type_hierarchy's errors propagate.
+
+        Without it a `WHEN T IMPLEMENTS I` in a generic METHOD could not be decided, kept both
+        arms, and left `T` in the instance (E1096). `WHEN T IS <primitive>` needs no hierarchy,
+        which is why MATCH T over primitives worked.
+        """
         if not _h:
             from compiler.analyze.type_hierarchy import build_type_hierarchy
 
@@ -292,6 +430,15 @@ def instantiate_methods(
         return _h[0]
 
     def bodies(c):
+        """Does:    lists the bodies of a class whose calls are generic-method uses.
+        When:    instantiate_methods, seeding the work list from each non-template own class.
+        Expects: c: a ClassDecl.
+        Returns: its non-generic methods, then its INIT and extra INITs, then its CLEANUP when
+                 it has one (`opaque[H]->unwrap(.blob)` on close is a use too).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         out = [
             m for m in (getattr(c, "methods", None) or ()) if not getattr(m, "type_params", None)
         ]
@@ -319,10 +466,23 @@ def instantiate_methods(
             work.append((cv.name, m, set()))
 
     def _instantiate_call(call, enclosing, tparams):
-        """(owner, generic, instance name, instance decl) for a call to a dependency's
-        or this module's generic method over concrete arguments; _DEFERRED when an
-        argument names an enclosing type parameter (each instance of the enclosing
-        generic makes its own); otherwise None."""
+        """Does:    makes the instance a call to a namespace's or this module's generic method
+                 needs, or routes a template class's to _request_class_member.
+        When:    instantiate_methods, for each MethodCallExpr in a body on the work list.
+        Expects: call: the MethodCallExpr. enclosing: the name of the class holding it.
+                 tparams: the enclosing body's type-parameter names.
+        Returns: (owner, generic, instance name, instance decl), the decl marked
+                 qualifier_admitted; _DEFERRED when an argument names an enclosing type
+                 parameter (each instance of the enclosing generic makes its own).
+        Mutates: through _request_class_member, when the owner is unknown or a template
+                 class: the call and the host it is retargeted to.
+        Fails:   returns None for a call with no type arguments, a template-class or unknown
+                 owner (after _request_class_member), no generic of that name and arity, an
+                 argument the qualifier rejects (the call stays as written, so run 2
+                 reports E2114 at the use site), and an argument with no module (the
+                 ValueError from instantiate_method is caught).
+        Errors:  none of its own; _request_class_member's propagate.
+        """
         targs = list(getattr(call, "type_args", None) or ())
         if not targs:
             return None
@@ -332,17 +492,13 @@ def instantiate_methods(
         if owner is None or getattr(owners.get(owner), "type_params", None):
             _request_class_member(call, targs)
             return None
-        # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs: `Json::Codec.parse[T]` is an
-        # ordinary generic method now (design §4.5); remove after a clean full run.
-        # if call.method in _CODEC_SYNTHESIZED and owner == "Codec":
-        #     return None
         generic = _generic(owners[owner], call.method, len(targs))
         if generic is None:
             return None
         if not _qualifier_admits(
             generic, targs, symbols, home=declared_in.get(owner) if owner not in own else None
         ):
-            # §6.0.8 #3, as for a class: no instance over an argument the
+            # As for a class: no instance over an argument the
             # qualifier rejects. The call stays as written, so the use site's
             # E2114 is reported by run 2.
             return None
@@ -356,12 +512,26 @@ def instantiate_methods(
         return owner, generic, name, decl
 
     def _request_class_member(call, targs):
-        """A generic method of a TEMPLATE class, called on one of its instances
-        (`wide->convertFrom[int32](a, n)` on `NativeArray[int64]`). The instance may
-        be another module's (the kernel's), and one C++ class cannot carry
-        different members in different modules, so the member instance lives in a
-        host THIS module declares, as a function taking the receiver first (Brian,
-        2026-11-03): `Host.member(wide, a, n)`. The call is retargeted to it."""
+        """Does:    instantiates a TEMPLATE class's generic method, called on one of its
+                 instances, as a function of a host this module declares, and retargets the call.
+        When:    instantiate_methods._instantiate_call, when the call's owner is unknown or a
+                 template class (`wide->convertFrom[int32](a, n)` on `NativeArray[int64]`).
+        Expects: call: the MethodCallExpr. targs: its written type arguments, all ground.
+        Returns: nothing.
+        Mutates: hosts and program.classes (through host); the host's methods and `made` and
+                 the work list, on the member's first use; the call, which becomes
+                 `Host.member(wide, a, n)`: receiver moved to the first argument, obj the host,
+                 method the member, no type arguments, used_arrow False.
+        Fails:   does nothing when the receiver is not a template instance in reach, the
+                 template has no generic of that name and arity, or the qualifier refuses an
+                 argument (the call stays as written: run 2 reports E2114).
+        Errors:  none of its own; InstanceNameError from naming the instance or its arguments
+                 propagates (it is not caught here, unlike in _instantiate_call).
+
+        The instance may be another module's (the kernel's), and one C++ class cannot carry
+        different members in different modules, so the member instance lives in a host THIS
+        module declares, as a function taking the receiver first.
+        """
         found = _receiver_template(call, expr_types, templates_in_reach)
         if found is None:
             return
@@ -404,6 +574,14 @@ def instantiate_methods(
         call.used_arrow = False
 
     def template_names_home(tname):
+        """Does:    names the module a template class is declared in, its home.
+        When:    instantiate_methods._request_class_member, naming the instance and the host.
+        Expects: tname: the template's declared name.
+        Returns: substitute._home's answer: the declaring module, else the current module.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         from .substitute import _home
 
         return _home(tname, symbols, current)
@@ -417,7 +595,7 @@ def instantiate_methods(
             written = None
             if opq is not None:
                 # `opaque[T]->wrap(x)` / `->unwrap(d)`: the generic of opaque's backing
-                # PRIMITIVE, chosen by T's shape (Formatter/opaque plan Phase 5).
+                # PRIMITIVE, chosen by T's shape.
                 written = (
                     call.method,
                     call.type_args,
@@ -473,11 +651,26 @@ def _lift_to_host(
     hierarchy=None,
     symbols=None,
 ):
-    """`generic` (a method of the template class `tdecl`) as a host function: the
-    class's parameters bound to `class_args` and the method's to `targs`, the
-    receiver an explicit first parameter `receiver` (MUTABLE REFERENCE for a MODIFY
-    method) typed as the class instance, and every SELF in the body re-pointed at
-    it. `member_of` names the instance, so the body's visibility is the class's."""
+    """Does:    turns `generic`, a method of the template class `tdecl`, into a host
+             function instance: the class's parameters bound to `class_args`, the method's
+             to `targs`, the receiver an explicit first parameter.
+    When:    instantiate_methods._request_class_member, on a member's first use.
+    Expects: tdecl: the template ClassDecl. generic: its generic MethodDecl. class_args: the
+             receiver instance's type arguments. targs: the call's type arguments. member:
+             the instance member name. instance: the class instance's mangled name.
+             declared_in, hierarchy, symbols: as for instantiate_method.
+    Returns: the instance MethodDecl, named `member`, with `member_of` naming the class
+             instance (so the body's visibility is the class's) and `member_elem` a copy of
+             the class's first argument (the element the body's array cells use, since the
+             enclosing class of a host function is the host, which has no `T`), or None.
+    Mutates: nothing passed in; it works on a deep copy of `generic`.
+    Fails:   never quietly.
+    Errors:  none of its own; instantiate_method's propagate.
+
+    The receiver parameter is `receiver`, a MUTABLE REFERENCE for a MODIFY method and a
+    REFERENCE otherwise, typed as the class instance; every SELF in the body is re-pointed
+    at it (_repoint_self), and the copy's MODIFY flag is cleared.
+    """
     class_tps = [
         p if isinstance(p, str) else getattr(p, "name", str(p))
         for p in (getattr(tdecl, "type_params", ()) or ())
@@ -511,11 +704,27 @@ def _lift_to_host(
 
 
 def _repoint_self(decl) -> None:
-    """Every SELF in `decl`'s body reads the explicit `receiver` instead: a field
-    `.f` (FieldAccess on SelfRef), a sibling call `m()` (obj None or SelfRef), and a
-    field write `.f.g = v` (SelfAssignStmt → `receiver.f.g = v`)."""
+    """Does:    makes every SELF in `decl`'s body read the explicit `receiver` instead.
+    When:    _lift_to_host, before the lifted copy is instantiated.
+    Expects: decl: a MethodDecl copy whose first parameter is `receiver`.
+    Returns: nothing.
+    Mutates: decl's body: a field `.f` (FieldAccess on SelfRef) gets a `receiver` VarRef;
+             a sibling call `m()` (obj None or SelfRef) gets it and used_arrow True; a field
+             write `.f.g = v` (SelfAssignStmt) becomes the AssignStmt `receiver.f.g = v`.
+    Fails:   never.
+    Errors:  never.
+    """
 
     def stmts(body):
+        """Does:    replaces each SelfAssignStmt in a statement tree with the matching
+                 AssignStmt on `receiver`.
+        When:    _repoint_self, on the method body; itself, for nested lists and nodes.
+        Expects: body: a statement list, a dataclass node, or anything else (ignored).
+        Returns: nothing.
+        Mutates: the lists it walks, in place.
+        Fails:   never.
+        Errors:  never.
+        """
         if isinstance(body, list):
             for k, st in enumerate(body):
                 if isinstance(st, ast.SelfAssignStmt):
@@ -549,13 +758,32 @@ def _repoint_self(decl) -> None:
 
 
 def host_name(home: str, owner: str) -> str:
-    """The namespace a consumer declares to hold a dependency's generic-method
-    instances: `mda::Mda` → `_EV_NS3mda3Mda`. Compiler-named (E1020 keeps `_` off
-    every authored name), so it can collide with nothing a developer wrote."""
+    """Does:    names the namespace a consumer declares to hold a dependency's
+             generic-method instances: `mda::Mda` -> `_EV_NS3mda3Mda`.
+    When:    instantiate_methods.host, naming each host it makes.
+    Expects: home: the owner's module. owner: the owner's declared name.
+    Returns: `_EV_NS`, then each of home and owner prefixed by its length.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The name is compiler-made (E1020 keeps `_` off every authored name), so it can collide
+    with nothing a developer wrote.
+    """
     return f"_EV_NS{len(home)}{home}{len(owner)}{owner}"
 
 
 def _replace_receiver(obj, name: str):
+    """Does:    builds a VarRef naming `name` that keeps the old receiver's source span.
+    When:    instantiate_methods, pointing a dependency call at its host;
+             _point_self_calls_home, naming the home namespace.
+    Expects: obj: the receiver being replaced. name: the receiver name to write.
+    Returns: the new VarRef, carrying obj's source_file, line, col, end_line and end_col
+             where obj has them.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     ref = ast.VarRef(name)
     for f in ("source_file", "line", "col", "end_line", "end_col"):
         if hasattr(obj, f):
@@ -564,9 +792,18 @@ def _replace_receiver(obj, name: str):
 
 
 def _point_self_calls_home(decl, owner: str, home: str | None) -> None:
-    """In a hosted instance, `.helper(…)` meant the home namespace's `helper`, which
-    the host does not hold: name the home namespace explicitly. A call to another
-    instance (already retargeted, `_EV_IN…`) stays on the host, where it lives."""
+    """Does:    points a hosted instance's `.helper(...)` calls at the home namespace,
+             which the host does not hold.
+    When:    instantiate_methods, placing a dependency owner's instance in its host.
+    Expects: decl: the instance MethodDecl. owner: the owner's declared name. home: its
+             module, or None.
+    Returns: nothing.
+    Mutates: each SELF-receiver call in decl: its obj becomes a VarRef naming `home::owner`
+             (or `owner` alone when home is None).
+    Fails:   never; a call to another instance (already retargeted, `_EV_IN...`) stays on the
+             host, where it lives.
+    Errors:  never.
+    """
     calls: list = []
     _walk(decl, ast.MethodCallExpr, calls)
     for c in calls:

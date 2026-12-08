@@ -38,7 +38,6 @@ from compiler.analyze.control_flow_scope import index_for, owned
 from compiler.common import ces
 from compiler.analyze.type_hierarchy import build_type_hierarchy
 from compiler.common.ast_nodes import BinaryExpr, BoolLit, MethodCallExpr
-# DEAD-CANDIDATE 2026-10-09 — used only by the retired walk(s) below: UnaryExpr, FieldAccess, IndexExpr, ArrayLit, CreateExpr
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program, ClassDecl
@@ -54,21 +53,34 @@ _CURRENT_SRC: str = ""
 
 
 def diagnose_style(program: "Program", index=None) -> None:
-    """Public entry for cohort C10b style warnings. Same test-mode
-    accumulation pattern as `usage_scan_diagnostics`."""
+    """Does:    runs the cohort C10b syntax-only style warnings: inheritance depth (W10044) per
+             class, constant boolean operands (W10006) and calls to a DEPRECATED method (W10010) in
+             every executable body, lambdas included.
+    When:    the analyzer pipeline's style pass (pipeline_definition). Same test-mode accumulation
+             pattern as `usage_scan_diagnostics`.
+    Expects: program: the analyzed Program, with its symbol tables. index: the shared node index, or
+             None to build one.
+    Returns: nothing.
+    Mutates: clears and then fills _PENDING_WARNINGS (test mode only); sets _CURRENT_SRC to each
+             class's source file so every warning names its real file.
+    Fails:   skips a synthesized archetype class, a stand-in whose findings are the archetype
+             round's; an instance is checked in full. Without symbol tables only
+             W10006 can fire. A RecoverableError from one check is caught and the walk goes on.
+    Errors:  W10044, W10006, W10010, each a warning. With no CES engine (test mode), one ValueError
+             joining every pending warning message, at the end.
+    """
     global _CURRENT_SRC
     _PENDING_WARNINGS.clear()
     tables = getattr(program, "symbols", None)
     classes_by_name = tables.classes if tables else {}
-    h = (tables.hierarchy or build_type_hierarchy(tables)) if tables else None  # Phase 2b
+    h = (tables.hierarchy or build_type_hierarchy(tables)) if tables else None
     prog_src = getattr(program, "source_file", "") or ""
     from compiler.common.ces import RecoverableError
 
     for c in program.classes:
-        # An instance is checked in full (Brian, 2026-10-15, superseding §6.4's
-        # 2026-09-14 skip); CES reports a finding once per place, so a template
+        # An instance is checked in full; CES reports a finding once per place, so a template
         # line every instance shares is reported once. A synthesized archetype
-        # (§6.7) is a stand-in, not code: its findings are the archetype round's.
+        # is a stand-in, not code: its findings are the archetype round's.
         if c.is_archetype:
             continue
         # Per-class source so module-mode warnings point at the actual .ev
@@ -78,31 +90,12 @@ def diagnose_style(program: "Program", index=None) -> None:
             _check_inheritance_depth(c, h)
         except RecoverableError:
             pass
-    # DEAD-CANDIDATE 2026-10-10 — the per-class INIT / METHOD walk replaced below.
-    #     all_inits = []
-    #     if c.init is not None:
-    #         all_inits.append(c.init)
-    #     all_inits.extend(getattr(c, "extra_inits", []) or [])
-    #     for ii in all_inits:
-    #         try:
-    #             _walk_for_style(ii.body, classes_by_name)
-    #         except RecoverableError:
-    #             pass
-    #     for m in c.methods:
-    #         try:
-    #             _walk_for_style(m.body, classes_by_name)
-    #         except RecoverableError:
-    #             pass
     # W10006 / W10010 are per-node checks with no order and no scope to carry, so
     # they read every BinaryExpr and MethodCallExpr off the node index, in every
-    # executable body, lambdas included (Phase 7 of 11, step 16). The walk this
-    # replaces read METHOD and INIT bodies only, through a hand-kept list of
-    # statement fields and expression shapes: an operator, CLEANUP, a lambda, a
-    # WHEN IMPLEMENTS arm, a SYNCHRONIZED mutex and every expression it did not
-    # list (a conversion's operand, a format argument nested in one) went unseen.
+    # executable body, lambdas included.
     index = index_for(program, index, prog_src)
     for entry, _owner, c in owned(index, ("BinaryExpr", "MethodCallExpr")):
-        if getattr(c, "is_archetype", False):  # §6.7 stand-in; instances are checked
+        if getattr(c, "is_archetype", False):  # an archetype stand-in; instances are checked
             continue
         _CURRENT_SRC = getattr(c, "source_file", "") or prog_src
         try:
@@ -120,11 +113,16 @@ def diagnose_style(program: "Program", index=None) -> None:
 
 
 def _check_inheritance_depth(c: "ClassDecl", h) -> None:
-    """W10044: fire when the EXTENDS chain length is ≥ 4 (the class
-    itself counts as depth 1; an ancestor walk that adds 3 more is
-    depth 4). Cross-module / unresolved ancestors halt the walk (they
-    are the tail of `class_ancestors`); depth measured against what's
-    locally known. Phase 2b: chain length via the owned hierarchy."""
+    """Does:    warns, W10044, when a class's EXTENDS chain is 4 or more levels deep (the class
+             itself counts as depth 1).
+    When:    diagnose_style, once per class.
+    Expects: c: the ClassDecl. h: the owned type hierarchy, or None.
+    Returns: nothing.
+    Mutates: _PENDING_WARNINGS in test mode (through _fire_warning).
+    Fails:   does nothing when `h` is None. Cross-module or unresolved ancestors halt the walk (they
+             are the tail of `class_ancestors`), so the depth counts only what is locally known.
+    Errors:  W10044, a warning.
+    """
     if h is None:
         return
     depth = 1 + len(h.class_ancestors(c.name))
@@ -140,86 +138,18 @@ def _check_inheritance_depth(c: "ClassDecl", h) -> None:
 
 # ── W10006 / W10010 — expression-level checks ────────────────────────
 
-# DEAD-CANDIDATE 2026-10-10 — superseded by the index read in `diagnose_style`.
-# def _walk_for_style(stmts: list, classes_by_name: dict) -> None:
-#     """Walk every statement body, recurse into nested blocks, and
-#     fire expression-level style warnings on visited expression
-#     subtrees."""
-#     for s in stmts:
-#         for attr in ("expr", "init", "cond", "from_expr", "to_expr",
-#                      "step", "iterable", "rhs", "scrutinee", "message"):
-#             e = getattr(s, attr, None)
-#             if e is not None and not isinstance(e, list):
-#                 _walk_style_expr(e, classes_by_name)
-#         for attr in ("args", "values", "exprs"):
-#             items = getattr(s, attr, None)
-#             if items:
-#                 for e in items:
-#                     _walk_style_expr(e, classes_by_name)
-#         # Nested blocks.
-#         for attr in ("body", "else_body", "none_body", "finally_body"):
-#             block = getattr(s, attr, None)
-#             if isinstance(block, list):
-#                 _walk_for_style(block, classes_by_name)
-#         if_clause = getattr(s, "if_clause", None)
-#         if if_clause is not None:
-#             inner = getattr(if_clause, "body", None)
-#             if isinstance(inner, list):
-#                 _walk_for_style(inner, classes_by_name)
-#             cond = getattr(if_clause, "cond", None)
-#             if cond is not None:
-#                 _walk_style_expr(cond, classes_by_name)
-#         for attr in ("elif_clauses", "when_clauses", "catch_clauses"):
-#             clauses = getattr(s, attr, None)
-#             if clauses:
-#                 for cl in clauses:
-#                     inner = getattr(cl, "body", None)
-#                     if isinstance(inner, list):
-#                         _walk_for_style(inner, classes_by_name)
-#                     cond = getattr(cl, "cond", None)
-#                     if cond is not None:
-#                         _walk_style_expr(cond, classes_by_name)
-#
-#
-# def _walk_style_expr(expr, classes_by_name: dict) -> None:
-#     if expr is None:
-#         return
-#     if isinstance(expr, BinaryExpr):
-#         _check_boolean_tautology(expr)
-#         _walk_style_expr(expr.left, classes_by_name)
-#         _walk_style_expr(expr.right, classes_by_name)
-#         return
-#     if isinstance(expr, UnaryExpr):
-#         _walk_style_expr(expr.expr, classes_by_name)
-#         return
-#     if isinstance(expr, MethodCallExpr):
-#         _check_deprecated_method(expr, classes_by_name)
-#         _walk_style_expr(expr.obj, classes_by_name)
-#         for a in (expr.args or []):
-#             _walk_style_expr(a, classes_by_name)
-#         return
-#     if isinstance(expr, FieldAccess):
-#         _walk_style_expr(expr.obj, classes_by_name)
-#         return
-#     if isinstance(expr, IndexExpr):
-#         _walk_style_expr(expr.obj, classes_by_name)
-#         _walk_style_expr(expr.index, classes_by_name)
-#         return
-#     if isinstance(expr, CreateExpr):
-#         for a in (expr.args or []):
-#             _walk_style_expr(a, classes_by_name)
-#         return
-#     if isinstance(expr, ArrayLit):
-#         for e in (expr.elements or []):
-#             _walk_style_expr(e, classes_by_name)
-#         return
-
 
 def _check_boolean_tautology(e: BinaryExpr) -> None:
-    """W10006: fire on BinaryExpr where the op is logical AND/OR
-    and both operands are BoolLit — the result is statically known.
-    Conservative: doesn't try to constant-fold richer expressions
-    (`5 > 0`, `x AND x` etc.). Those need expr_typing reasoning."""
+    """Does:    warns, W10006, when a logical AND/OR (`AND`, `OR`, `&&`, `||`) has two boolean
+             literals as operands: its value is statically known.
+    When:    diagnose_style, on every BinaryExpr in an executable body.
+    Expects: e: the BinaryExpr.
+    Returns: nothing.
+    Mutates: _PENDING_WARNINGS in test mode (through _fire_warning).
+    Fails:   does nothing for any other operator or operand. Conservative: it does not constant-fold
+             richer expressions (`5 > 0`, `x AND x`); those need expr_typing reasoning.
+    Errors:  W10006, a warning.
+    """
     if e.op not in {"AND", "OR", "&&", "||"}:
         return
     if not isinstance(e.left, BoolLit) or not isinstance(e.right, BoolLit):
@@ -233,18 +163,20 @@ def _check_boolean_tautology(e: BinaryExpr) -> None:
 
 
 def _check_deprecated_method(call: MethodCallExpr, classes_by_name: dict) -> None:
-    """W10010: fire when a MethodCallExpr targets a method whose
-    enclosing class declares it `DEPRECATED`. The receiver-class
-    resolution is conservative — only `VarRef` / `FieldAccess`
-    receivers whose static class can be guessed from the symbol
-    table are checked. Cross-module receivers / generic receivers
-    pass through silently.
+    """Does:    warns, W10010, when a method call's name matches a method that any known class
+             declares `DEPRECATED`, quoting the deprecation message when it has one.
+    When:    diagnose_style, on every MethodCallExpr in an executable body.
+    Expects: call: the MethodCallExpr. classes_by_name: the symbol tables' classes by name.
+    Returns: nothing.
+    Mutates: _PENDING_WARNINGS in test mode (through _fire_warning).
+    Fails:   does nothing for a call with no method name, or one no class declares deprecated; warns
+             at most once per call.
+    Errors:  W10010, a warning.
 
-    The fast path here only verifies the method name AGAINST the
-    deprecated set across all known classes — i.e. if any class
-    declares a deprecated method of this name, the call is flagged.
-    This trades some precision for simplicity; the resulting false-
-    positive rate is acceptable for a warning."""
+    The receiver is not resolved: if any known class declares a deprecated method of
+    this name, the call is flagged. This trades some precision for simplicity; the
+    resulting false-positive rate is acceptable for a warning.
+    """
     if not call.method:
         return
     # Collect deprecated method names across all known classes.
@@ -269,10 +201,18 @@ def _check_deprecated_method(call: MethodCallExpr, classes_by_name: dict) -> Non
 
 
 def _fire_warning(code: int, message: str, line: int) -> None:
-    """Same convention as `usage_scan_diagnostics._fire_warning`:
-    production routes through `_ces.report_warning`; test mode
-    accumulates into `_PENDING_WARNINGS` for a single batched
-    `ValueError` at the end of `diagnose_style`."""
+    """Does:    reports a style warning, or holds its message when no CES engine is active.
+    When:    the three _check_* functions. Same convention as
+             `usage_scan_diagnostics._fire_warning`.
+    Expects: code: the warning number. message: the text kept in test mode. line: its line; the file
+             is _CURRENT_SRC.
+    Returns: nothing.
+    Mutates: appends `message` to _PENDING_WARNINGS when there is no engine, for the single batched
+             ValueError at the end of `diagnose_style`.
+    Fails:   never.
+    Errors:  W<code> through the engine, a warning; the engine's own SystemExit when the user
+             answers N or X to it propagates.
+    """
     if ces._ces:
         ces._ces.report_warning(code, _CURRENT_SRC, line, 0)
     else:

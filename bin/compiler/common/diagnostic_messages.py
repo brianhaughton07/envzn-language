@@ -8,24 +8,25 @@
 # Module:   compiler.common.diagnostic_messages
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Single source of truth for every Envzn diagnostic — error codes (E1001
-#   through E9099) and warning codes (W8001, W10001 through W10099). Pure
-#   data; no logic. Each entry carries severity, category, message text, an
+#   Single source of truth for every Envzn diagnostic — error codes (E1xxx
+#   through E10xxx) and warning codes (W2xxx through W10xxx). Pure data plus
+#   the severity helpers. Each entry carries severity, category, message text, an
 #   example of the failure, the corrected form, an optional CES prompt, and
 #   a constitution back-reference.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   Two module-level dicts, both keyed by integer code:
 #
-#     ERROR_MESSAGES   — E1001..E9099 (compilation-blocking).
-#     WARNING_MESSAGES — W8001 + W10001..W10099 (non-blocking).
+#     ERROR_MESSAGES   — the E-codes (compilation-blocking).
+#     WARNING_MESSAGES — the W-codes (non-blocking).
 #
 #   `ErrorMessage` is the shared dataclass — the warning catalog re-uses it
 #   with `severity="info"` or `severity="warn"` rather than carrying a
 #   separate type. Codes are intentionally non-contiguous; pick the next
 #   free integer in the intended range when adding a new diagnostic.
 #
-#   Consumers never import the dicts directly. `ces.Compiler` wraps each in
+#   Consumers reach the dicts through `ces.Compiler` (driver/build_plan reads
+#   ERROR_MESSAGES for the codes epm raises). `ces.Compiler` wraps each in
 #   an `ErrorCatalog` facade exposed as `compiler.error_catalog` /
 #   `compiler.warning_catalog`; every diagnostic emission flows through
 #   `ces._ces.report_error()` / `report_fatal()` / `report_warning()`.
@@ -35,19 +36,17 @@
 #   diagnostic.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
-#   E-code range allocation:
-#     1000–1099   parse / syntax / lexer
-#     2000–2099   type system (incl. 2090–2099 FOREIGN BIND / V1 Part E)
-#     3000–3099   ownership / memory
-#     4000–4099   control flow
-#     5000–5099   collections / iteration
-#     6000–6099   class / interface / struct / group / OOP
-#     7000–7099   method signatures
-#     8000–8099   string / format-template linter (hard errors)
-#     9000–9099   module / file organization
-#   W-code range allocation:
-#     W8001                 — single-entry string-concat warning
-#     W10001 – W10099       — style warnings / info
+#   E-code range allocation (by thousand):
+#     1xxx   parse / syntax / lexer
+#     2xxx   type system (incl. FOREIGN BIND)
+#     3xxx   ownership / memory
+#     4xxx   control flow
+#     5xxx   collections / iteration
+#     6xxx   class / interface / struct / group / OOP
+#     7xxx   method signatures
+#     8xxx   string / format-template linter (hard errors)
+#     9xxx   module / file organization
+#   W-codes share the E-code ranges by topic; W10xxx are style warnings / info.
 #
 #   Body sections within each dict are separated by `# ── NNNN–NNNN ──`
 #   comment banners; additional follow-on banners (`# ── Nxxx additional ──`)
@@ -57,9 +56,11 @@
 #   ErrorMessage                      — dataclass: code, severity, category,
 #                                       message, example, corrected, prompt,
 #                                       constitution, style_reference
+#   LINT_SEVERITIES, normalize_severity(catalog_severity)
+#                                     — the lint severity ladder
 #
 #   ERROR_MESSAGES: dict[int, ErrorMessage]
-#                                     — the error catalog (E1001..E9099).
+#                                     — the error catalog.
 #                                       Body is organised by range banners as
 #                                       listed under Conventions; this file is
 #                                       large because it carries every Envzn
@@ -67,9 +68,12 @@
 #                                       code here. Grep the file for `NNNN:`
 #                                       to jump to a specific code.
 #
+#   LINT_ONLY_WARNINGS, STRICT_ONLY_WARNINGS
+#                                     — warnings shown only under lint / strict
+#
 #   WARNING_MESSAGES: dict[int, ErrorMessage]
-#                                     — the warning catalog (W8001 + W10001..
-#                                       W10099). Same shape as ERROR_MESSAGES,
+#                                     — the warning catalog. Same shape as
+#                                       ERROR_MESSAGES,
 #                                       reusing ErrorMessage with severity
 #                                       "warn" / "info".
 # ─────────────────────────────────────────────────────────────────────────────
@@ -77,16 +81,16 @@
 
 This module holds pure-data diagnostic definitions, separated from
 `compiler.common.ces` (which holds the dispatch logic) so the catalog can be
-edited and audited without scrolling through 3k lines of unrelated
-code. Convention parallels `compiler.tokens` (KEYWORDS) and
+edited and audited without scrolling through ~1.6k lines of unrelated
+code. Convention parallels `compiler.parse.tokens` (KEYWORDS) and
 `compiler.common.primitives` (PRIMITIVES) — pure-data sibling modules that
 other compiler modules import from.
 
 Adding a new diagnostic: append an entry to the appropriate dict.
 Codes are not strictly contiguous; pick the next free integer in the
 intended range:
-  - 1001–9099  errors (block compilation)
-  - 8001, 10001–10099  warnings (non-blocking)
+  - E1xxx–E10xxx  errors (block compilation)
+  - W2xxx–W10xxx  warnings (non-blocking)
 
 Consumers should not import the dicts directly. `ces.Compiler`
 wraps each in an `ErrorCatalog` facade exposed as `compiler.error_catalog`
@@ -110,12 +114,12 @@ class ErrorMessage:
     prompt: Optional[str] = None
     constitution: str = ""
     style_reference: Optional[str] = None
-    # ── Diagnostic CLASS (Brian's ruling, 2026-09-23) ──────────────────────────
+    # ── Diagnostic CLASS ───────────────────────────────────────────────────────
     # Two classes of error exist and they render differently.
     #
     #   "source"   (the default, and nearly every code) — about a TOKEN. It has a
-    #              file, a 1-based line and column, usually a range, and #15
-    #              spans draw a caret under it. Owes an `at=` at every fire site.
+    #              file, a 1-based line and column, usually a range, and its
+    #              span draws a caret under it. Owes an `at=` at every fire site.
     #   "resource" — about a file, folder or tool that is ABSENT or unreadable:
     #              no manifest in this folder, no `clang++` on PATH, a dependency
     #              that is not on disk. There is no token to point at because
@@ -124,13 +128,13 @@ class ErrorMessage:
     # DECLARED, not inferred. A `line == 0` test would have been cheaper and was
     # the first cut, but ~84 fire sites pass a hardcoded 0 today and most are
     # ORDINARY SOURCE diagnostics that simply owe a span (E2042 fixed-array,
-    # E1100..E1103 singleton, E2050 cxx-wrapper). Rendering those as `in <file>`
-    # would have dressed the #15 spans debt up as a deliberate format and made
+    # E1100..E1103 singleton, E2058 cxx-wrapper). Rendering those as `in <file>`
+    # would have dressed the missing-span debt up as a deliberate format and made
     # it invisible — the debt would stop looking like debt. Marking the class on
     # the code keeps the two apart: a resource code says so, and a source code
     # missing its span still renders the ugly `:0:0` that says it owes one.
     scope: str = "source"
-    # ── Teaching layer (2026-06-25, error-uniformity Phase B) ──────────────────
+    # ── Teaching layer ─────────────────────────────────────────────────────────
     # `situations` — one analysis, a FAMILY of situation-specific messages. The
     #   analyzer passes a situation key at the fire site (`report_*(…, situation=k)`);
     #   the render selects `situations[k]`, falling back to `message` when absent.
@@ -139,7 +143,7 @@ class ErrorMessage:
     #   (else `corrected`). The structured form of the (d) "what to replace it with".
     situations: dict[str, str] = field(default_factory=dict)
     options: tuple[str, ...] = ()
-    # ── Auto-fix (2026-08-08, #15 Phase 5 / S4) ───────────────────────────────
+    # ── Auto-fix ──────────────────────────────────────────────────────────────
     # `fixable` — this code CAN produce a machine-applicable edit. It is a claim
     #   about the CODE, not about any one firing: a fixable code still yields no
     #   fix at a site that cannot compute one, and that is not a defect.
@@ -154,7 +158,7 @@ class ErrorMessage:
     fixable: bool = False
 
 
-# ── Lint severity vocabulary (linter-design.md §4) ────────────────────────────
+# ── Lint severity vocabulary ──────────────────────────────────────────────────
 #   The catalog stores internal severity strings — `major`/`minor` for errors,
 #   `warn`/`info` for warnings. The `envzn lint` surface (config overrides +
 #   `--strict`) exposes a clean, user-facing set instead. `off` is config-only
@@ -227,7 +231,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.C",
     ),
-    # 1004 — RETIRED 2026-05-26 (CES gate cohort C9). Too generic — the
+    # 1004 — RETIRED. Too generic — the
     # specific unexpected-token cases are owned by 1001 (top level),
     # 1003 (unexpected character), 1008 (in class body), 1009 (in
     # expression position), 1012 (mid-block EOF). Code is available
@@ -236,7 +240,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         1005,
         "major",
         "parse:assignment",
-        # WIDENED (#57): every fire site tests the same three-operator set
+        # WIDENED: every fire site tests the same three-operator set
         # (ASSIGN / DEEP_ASSIGN / REBIND), so the old text was already wrong to
         # omit `=@`, and four more positions — indexed, field-chain, indexed
         # self, self-field — were raising uncoded prose for the identical rule.
@@ -279,7 +283,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         1008,
         "major",
         "parse:class-body",
-        # `situations` added (#57) so the PRIMITIVE body — which parses to a
+        # `situations` lets the PRIMITIVE body — which parses to a
         # ClassDecl and admits the same members — can share this rule instead
         # of spending a second code on it. The two pre-existing fire sites
         # carry no situation, which is legal and reads as the generic case.
@@ -304,13 +308,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.F",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 2 — superseded by E1008 parse:class-body and, at true EOF, E1012 parse:eof.
     # The survivors are WORSE: generic, and E1008 points at the parser's failure position
-    # rather than the opening brace. Recorded as gh #228, which proposes reinstating THIS
-    # message from the unclosed-brace path.
+    # rather than the opening brace. Reinstating THIS message from the unclosed-brace path
+    # is not built yet.
     # 1010: ErrorMessage(
     #     1010, "major", "parse:brace",
     #     'Missing closing brace — block never closed',
@@ -368,11 +372,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # 1016 — RETIRED 2026-05-26 (CES gate cohort C9). Superseded by
+    # 1016 — RETIRED. Superseded by
     # E8002 (string:unterminated). The string-literal family lives in
     # the 8xxx range; the 1xxx duplicate was catalog-only and never
     # wired. Code is available for reuse.
-    # 1017 — RETIRED 2026-05-26 (CES gate cohort C9). Superseded by
+    # 1017 — RETIRED. Superseded by
     # E8003 (string:escape). Same reason as 1016 — string-literal
     # family is 8xxx-owned; the 1xxx duplicate was catalog-only and
     # never wired. Code is available for reuse.
@@ -460,7 +464,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.H",
     ),
     # ── 2000–2099  Type System ─────────────────────────────────────────────────
-    # 2001 — RETIRED 2026-05-04. Previously fired on optional types in
+    # 2001 — RETIRED. Previously fired on optional types in
     # multi-return. The constitutional rule that motivated this diagnostic
     # ("Multi-return types may not contain optionals") was based on a
     # misunderstanding of absence semantics — a return slot describes value
@@ -478,9 +482,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 1 — superseded by E2103 type:undefined-type (4 fire sites; this had none).
     # A dead duplicate that outlived its replacement's arrival.
     # 2003: ErrorMessage(
@@ -490,7 +494,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #     'MyClass w = CREATE MyClass()',
     #     None, "I.D",
     # ),
-    # 2004 — RETIRED 2026-06-26 (error-uniformity Phase E). `NONE` literal,
+    # 2004 — RETIRED. `NONE` literal,
     # optional assignment, and `WHEN NONE` are all removed syntax — absence is the
     # bare-type-with-EMPTY model (I.D.iv). The rule referenced a dead concept and
     # had no fire site. Disposition A2.2 = RETIRE.
@@ -510,9 +514,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "GROUP dispatch — Type1/Type2 are variants; code is valid",
         ),
     ),
-    # 2006 — RETIRED 2026-05-26 (CES gate cohort C9). The `T?`
+    # 2006 — RETIRED. The `T?`
     # type-suffix that motivated this diagnostic was removed from
-    # the language in §4.4 (bare-type-with-EMPTY model). The
+    # the language by I.D.iv (bare-type-with-EMPTY model). The
     # parser now rejects `?` anywhere a type may appear via
     # E1031 (parse:optional-suffix). The CREATE-on-optional case
     # this diagnostic guarded is structurally unreachable. Code
@@ -521,13 +525,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         2007,
         "major",
         "type:narrowing",
-        "narrowing conversion requires IS or Convert",
+        "narrowing conversion requires AS",
         "int8 small = bigValue",
         "IF bigValue AS int8 THEN { int8 small = $RETURNED }",
         None,
         "I.D",
     ),
-    # 2008 — RETIRED 2026-05-26 (CES gate cohort C9). Companion-class
+    # 2008 — RETIRED. Companion-class
     # access on primitives (`Integer.toString(x)` etc.) is not part
     # of the Envzn grammar — primitives are not class-typed and
     # have no `.` companion. `parse_primary` does not accept type
@@ -544,10 +548,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # 2010, 2011 — RETIRED 2026-10-28 (translate REQUEST_remove_coalesce.md).
+    # 2010, 2011 — RETIRED.
     # They typed the two sides of `??`, which no longer parses (E1164).
     # Codes are available for reuse.
-    # 2012 — RETIRED 2026-05-26 (CES gate cohort C9). Envzn has no
+    # 2012 — RETIRED. Envzn has no
     # cast syntax — `(T) expr` is not a grammar production. The
     # construct this diagnostic guarded doesn't parse. The Convert
     # singleton is the canonical conversion surface; misuse of it
@@ -617,16 +621,16 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "primitive_for_class": "returned a primitive where a class is declared",
             "class_for_string": "returned a class where a String is declared",
             "class_for_primitive": "returned a class where a primitive is declared",
-            # gh #469: a STATUS method returned something else. `RETURN ($!)` in a
+            # A STATUS method returned something else. `RETURN ($!)` in a
             # pipe's ELSE is the usual one — `$!` is the failure's MESSAGE.
             "string_for_status": "returned a String where a STATUS is declared",
             "primitive_for_status": "returned a primitive where a STATUS is declared",
             "class_for_status": "returned a class where a STATUS is declared",
         },
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 1 — superseded by E7018 method:arg-count-mismatch, which is BETTER: it carries
     # situations distinguishing 'too few arguments' from 'too many arguments'.
     # 2018: ErrorMessage(
@@ -636,9 +640,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #     'obj->draw(10, 20)',
     #     None, "I.K",
     # ),
-    # Phase 8 family #3 (2026-09-19) — GENERALIZED from the String operand to
-    # every type that does not define the operator, which now includes the three
-    # VALUE-CLASS-BACKED primitives. Brian's ruling R1: `number` defines
+    # Covers every type that does not define the operator, which includes the
+    # three VALUE-CLASS-BACKED primitives: `number` defines
     # `+ - * / ~/`, `decimal128` and `complex` define `+ - * /`, and NONE of them
     # defines `%`. The typer answered UNKNOWN for the rest, and every
     # slot-conformance arm returns early on an UNKNOWN type — so `number r = f % n`
@@ -695,7 +698,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # 2023 — RETIRED 2026-05-26 (CES gate cohort C9). Envzn has no
+    # 2023 — RETIRED. Envzn has no
     # callable-value construct — every call is `recv->method(...)`
     # / `recv.method(...)` / implicit-self `method(...)`, all of
     # which parse as MethodCallExpr against a specific method name.
@@ -735,12 +738,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.F",
     ),
     # ── 3000–3099  Ownership / Memory ─────────────────────────────────────────
-    # 3001 — RETIRED 2026-05-26 (CES gate cohort C9). Superseded by
+    # 3001 — RETIRED. Superseded by
     # E3010 (memory:use-after-move) which fires from `analyzer.py`'s
     # legacy move-tracker and from the new `move_analysis.py` CFG-
-    # aware pass shipped with the analyzer-pass infra (2026-05-02).
+    # aware pass.
     # Code is available for reuse.
-    # 3002 — RETIRED 2026-05-26 (CES gate cohort C9). Superseded by
+    # 3002 — RETIRED. Superseded by
     # E3011 (analyzer.py iterator-lock detector). Same semantic; the
     # 3xxx range was de-duplicated when the analyzer pass shipped.
     # Code is available for reuse.
@@ -758,7 +761,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "Use `Box[T]` for heap-allocated sharing",
         ),
     ),
-    # 3004 — RETIRED 2026-06-20 (orphan sweep, Bug #227). Superseded by E2079/E2080 (recursive-type construction diagnostics).
+    # 3004 — RETIRED. Superseded by E2079/E2080 (recursive-type construction diagnostics).
     3005: ErrorMessage(
         3005,
         "major",
@@ -844,7 +847,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         # prior declaration is as often in an enclosing scope as in this one —
         # and the enclosing case is the commoner of the two, since Envzn forbids
         # shadowing anywhere. A developer told "this scope" looks for a
-        # duplicate beside the line and finds none. (2026-08-28; pinned by
+        # duplicate beside the line and finds none. (Pinned by
         # compiler-battery/e3012_redeclarationNestedScope.)
         "Name already declared in this or an enclosing scope",
         'String str := "outer"\n    WHILE i < 5 DO {\n        String str := "inner"   // redeclared\n    }',
@@ -868,7 +871,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # 3014 — RETIRED 2026-05-26 (CES gate cohort C9). Covered by the
+    # 3014 — RETIRED. Covered by the
     # E3010 / E3011 / E3012 iterator-lock family in `analyzer.py`.
     # The 3014 message is identical in semantics to 3011 ("Collection
     # is locked for iteration — mutation not allowed"); the catalog
@@ -895,12 +898,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 1 — superseded by E1119 analyze:definite-return, which is BETTER: situations
     # 'IF without ELSE — the unguarded path falls through' / 'method reaches its end with
-    # no RETURN or PANIC'. Independently reported as gh #11.
+    # no RETURN or PANIC'.
     # 4002: ErrorMessage(
     #     4002, "major", "control:missing-return",
     #     'non-void method can reach end without RETURN',
@@ -908,7 +911,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #     'METHOD getValue() RETURNS (int32 v) { IF cond { RETURN 1 } RETURN 0 }',
     #     None, "I.K",
     # ),
-    # 4003 — RETIRED 2026-08-02 (I.H.v.a.i, MATCH closed-set rule).
+    # 4003 — RETIRED (I.H.v.a.i, MATCH closed-set rule).
     # Policed `WHEN EMPTY:`, which was removed. Dereference safety is enforced at the point of USE by E2080.
     4004: ErrorMessage(
         4004,
@@ -940,9 +943,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.M",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 2 — superseded by E1032 parse:grammar ('source does not match the grammar here'),
     # a generic parse error for a specific, nameable mistake.
     # 4007: ErrorMessage(
@@ -952,7 +955,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #     'METHOD run() { FINALLY { a()\n  b() } }',
     #     None, "I.M",
     # ),
-    # 4008 — RETIRED 2026-06-20 (orphan sweep, Bug #214). Superseded by the parser's RETURN-in-FINALLY rejection (parse error).
+    # 4008 — RETIRED. Superseded by the parser's RETURN-in-FINALLY rejection (parse error).
     4009: ErrorMessage(
         4009,
         "major",
@@ -963,14 +966,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.M",
         # FINALLY runs on every exit path, so it may not start one of its own
-        # (I.M (b) of the TRY rules). E4008 owned RETURN until its 2026-06-20
-        # retirement named a parser rejection that never existed; RETURN rides
-        # here as a situation rather than reviving a retired number.
+        # (I.M (b) of the TRY rules). RETURN rides here as a situation rather
+        # than reviving the retired E4008.
         situations={
             "return": "RETURN is not allowed in FINALLY",
         },
     ),
-    # 4010 — RETIRED 2026-12-01 (Brian): an ELSE on a STATUS IS check is legal
+    # 4010 — RETIRED: an ELSE on a STATUS IS check is legal
     # (I.M.i (a.ii)). The code was never raised; MATCH stays the only way to bind
     # the message and code.
     # 4010: ErrorMessage(
@@ -1000,7 +1002,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # 4013 KEPT through the 2026-08-02 closed-set cut. Its two fire sites
+    # 4013 KEPT through the closed-set cut. Its two fire sites
     # police the type-narrowing form and the enum form — both retained — so a
     # duplicate `WHEN NORTH:` is still unreachable code. Only the example
     # moved off the removed literal-pattern syntax.
@@ -1044,17 +1046,15 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # ── #67 LOOP ... WITH INDEX (2026-08-18) ────────────────────────────────
-    # Control family, NOT 41xx: the design doc proposed 4117-4121 on the reading
-    # that "control family max is 4110", but 4101-4110 is the CONCURRENCY family.
-    # `control:*` tops at 4031, so the block continues here. (Brian, 2026-08-18.)
+    # ── LOOP ... WITH INDEX ─────────────────────────────────────────────────
+    # Control family, NOT 41xx: 4101-4110 is the CONCURRENCY family. `control:*`
+    # tops at 4031, so the block continues here.
     # A LOOP over a non-iterable needs no code of its own: LOOP accepts exactly
     # what FOR ... IN accepts (locked rule 6) and rides ForInStmt, so E5013
     # already fires on it.
-    # ── #69 LABEL — labelled blocks and multi-level exit (2026-08-18) ───────
-    # Control family, continuing after #67's 4032-4034. NOT the design's proposed
-    # 4122-4126: that range is the CONCURRENCY family (4101-4110), which the
-    # design misread as the control ceiling.
+    # ── LABEL — labelled blocks and multi-level exit ────────────────────────
+    # Control family, continuing after LOOP's 4032-4034. NOT 41xx: that range is
+    # the CONCURRENCY family (4101-4110).
     4035: ErrorMessage(
         4035,
         "major",
@@ -1064,6 +1064,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "LABEL attempt { BREAK attempt }       // a block has no next iteration",
         None,
         "I.H",
+        situations={"nd_for": "CONTINUE to an N-D FOR is not supported yet"},
     ),
     4036: ErrorMessage(
         4036,
@@ -1091,7 +1092,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.H",
     ),
     # A label's EXTENT is the block it prefixes, but its NAME is claimed for the
-    # whole class file (Brian, 2026-08-18) — stricter than the extent on purpose,
+    # whole class file — stricter than the extent on purpose,
     # so searching a class for a label finds exactly one declaration and no
     # reader has to work out which one a jump means.
     4038: ErrorMessage(
@@ -1151,8 +1152,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # Phase 8 family #3, Brian's ruling R7c (2026-09-19) — REWORDED. The text
-    # was SELF-REFUTING: "must be numeric" was the sentence a `float` bound got,
+    # The text once was SELF-REFUTING: "must be numeric" was the sentence a `float` bound got,
     # and a float IS numeric, while a `char8` bound — not numeric at all — passed
     # the check in silence because `_INTEGER_TYPES` carries the char widths. The
     # code has always demanded an INTEGER; only the text said otherwise. It now
@@ -1171,8 +1171,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.H",
     ),
     # ── 5000–5099  Collections / Iteration ────────────────────────────────────
-    # 5001 — RETIRED 2026-06-20 (orphan sweep, Bug #222). By design: String indexing is supported, so s[0] is valid.
-    # 5002 — RETIRED 2026-06-20 (orphan sweep, Bug #223). By design: out-of-bounds is a runtime bounds check; no static past-the-end diagnostic.
+    # 5001 — RETIRED. By design: String indexing is supported, so s[0] is valid.
+    # 5002 — RETIRED. By design: out-of-bounds is a runtime bounds check; no static
+    # past-the-end diagnostic.
     5003: ErrorMessage(
         5003,
         "major",
@@ -1183,7 +1184,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # 5004 — RETIRED 2026-05-26 (CES gate cohort C9). Superseded by
+    # 5004 — RETIRED. Superseded by
     # E3013 (memory:iterator-scope) which is the canonical code for
     # "iterator accessed outside the block where it was created".
     # The 5xxx duplicate was catalog-only and never wired; the
@@ -1220,7 +1221,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # 5007 — RETIRED 2026-06-20 (orphan sweep, Bug #210). Superseded by E2037 (the live Hashable/Equatable type-constraint check).
+    # 5007 — RETIRED. Superseded by E2037 (the live Hashable/Equatable type-constraint check).
     5008: ErrorMessage(
         5008,
         "major",
@@ -1241,7 +1242,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # 5010 retired 2026-05-04. The append-semantics ambiguity prompt
+    # 5010 — RETIRED. The append-semantics ambiguity prompt
     # predated the canonical method-name pair (`append` = owns,
     # `appendCopy` = COPY). The pair itself disambiguates structurally;
     # asking the dev to confirm intent after they typed `append` was
@@ -1249,39 +1250,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # tripped a fatal-no-prompt in non-interactive mode and required
     # an `.evrc` answer). Removed entirely; analyzer now consumes the
     # arg unconditionally on `->append(x)`.
-    # 5011 — RETIRED 2026-05-26 (CES gate cohort C9). Superseded by
+    # 5011 — RETIRED. Superseded by
     # E4011 (control:nested-loop-anon) which is the canonical code
     # for "nested anonymous LOOP blocks are ambiguous". The 5xxx
     # duplicate was catalog-only; the `control:` family in 4xxx is
     # the home for loop-shape diagnostics. Code is available for
     # reuse.
-    # DEAD-CANDIDATE 2026-08-18 — E5012 RESERVED FOR FOREACH IN V3.
-    # E5012 was the FOREACH arm of the shared iterability gate; E5013 is the
-    # FOR-IN arm (analyze/expr_diagnostics.py, `_check_iterable_receiver`) —
-    # one check, two codes, one per spelling, which is the synonym duplication
-    # FOREACH's withdrawal removes. FOREACH was withdrawn from V1 2026-08-18
-    # (Brian) and is rejected at parse by E1163, so no ForEachStmt can be
-    # constructed and this code cannot fire.
-    #
-    # COMMENTED OUT rather than deleted, and deliberately NOT added to the
-    # battery-coverage allowlist: leaving the catalog entry live would need an
-    # allowlist slot and push uncovered errors 98 -> 99, RAISING a ratchet
-    # ceiling for a code that can no longer exist. Removing it from the code
-    # set instead holds the count at 98.
-    #
-    # RESTORE THIS ENTRY when DESIGN_QUEUE #68 (`FOREACH ... STEP`, V3,
-    # post-LLVM) relights FOREACH — together with `_check_foreach_iterable`
-    # and its dispatch in expr_diagnostics.py, the parser dispatch in
-    # parse/parser/stmt_simple.py, and `parse_foreach` in stmt_control.py, all
-    # commented out under this same date. The number 5012 stays reserved in the
-    # meantime so it is never re-issued for a different meaning.
-    #     5012: ErrorMessage(
-    #         5012, "major", "collections:foreach-non-iterable",
-    #         "FOREACH requires a collection type",
-    #         'FOREACH x IN 42 { }',
-    #         'FOREACH x IN myList { }',
-    #         None, "I.H",
-    #     ),
     5013: ErrorMessage(
         5013,
         "major",
@@ -1315,9 +1289,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "oop:empty-group",
         "GROUP declares no member types",
         "GROUP Shape { }",
-        # NOT `{ SUCCESS, FAILURE, PARTIAL_SUCCESS }`, which this entry taught
-        # until 2026-08-11: those are STATUS kinds, not types, and a GROUP is a
-        # set of TYPES — E6081 now rejects exactly that shape.
+        # NOT `{ SUCCESS, FAILURE, PARTIAL_SUCCESS }`: those are STATUS kinds, not
+        # types, and a GROUP is a set of TYPES — E6081 rejects exactly that shape.
         "GROUP Shape { Circle, Square }",
         None,
         "I.K",
@@ -1434,7 +1407,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # 6013 — RETIRED 2026-09-15. It required an enum carrying methods to declare
+    # 6013 — RETIRED. It required an enum carrying methods to declare
     # `IMPLEMENTS`, which presumed an enum could have methods at all. It cannot:
     # an ENUM is a named, ordered list of cases with numbers attached, and
     # `EnumDecl` has always carried `cases` alone — no `implements`, no
@@ -1445,11 +1418,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # "{", enum_case, {...}, "}"` all along, so the two articles disagreed and
     # the grammar was the one telling the truth.
     #
-    # THE NUMBER IS RESERVED for repurposing (Brian, 2026-09-15) — reuse it for
+    # THE NUMBER IS RESERVED for repurposing — reuse it for
     # an unrelated rule rather than treating 6013 as permanently spent.
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 2 — superseded by E1021 parse:enum-case ('Invalid ENUM case syntax'), which points
     # its caret at the offending value but explains nothing about the rule.
     # 6014: ErrorMessage(
@@ -1479,12 +1452,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # 6017 — RETIRED 2026-05-26 (CES gate cohort C9). The VOLATILE
-    # field-modifier rule this diagnostic guarded was retired
-    # 2026-05-13 — `parse_struct` no longer accepts VOLATILE as a
+    # 6017 — RETIRED. The VOLATILE
+    # field-modifier rule this diagnostic guarded is retired —
+    # `parse_struct` no longer accepts VOLATILE as a
     # field modifier (the keyword is reserved for future use per
     # CONSTITUTION §Memory Model > Reference Checker > Reserved).
-    # See `parser.py:1110` for the parser-side retirement comment.
     # Code is available for reuse.
     6018: ErrorMessage(
         6018,
@@ -1587,7 +1559,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         ),
     ),
     # ── 7000–7099  Method Signatures ──────────────────────────────────────────
-    # 7001 — RETIRED 2026-06-20 (orphan sweep, Bug #208). Param default values
+    # 7001 — RETIRED. Param default values
     # are not a V1 feature — the parser rejects ALL param defaults (even a valid
     # primitive literal like `int32 x = 5`) with a parse error, so there is no
     # accepted default for this semantic check to constrain. Reinstate alongside
@@ -1632,8 +1604,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # 7006 — RETIRED 2026-06-20 (orphan sweep, Bug #224). Superseded by
-    # E2052/E2053 (Bug #134 return-arity family). The single-value-for-multi-slot
+    # 7006 — RETIRED. Superseded by
+    # E2052/E2053 (the return-arity family). The single-value-for-multi-slot
     # hole this code described (`RETURNS (int32 a, String b) { RETURN (1) }`) was
     # closed by extending the E2053 ReturnStmt check, so the live code now fully
     # covers return-count mismatch.
@@ -1698,9 +1670,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.E",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 2 — superseded by E9015 module:no-entry-point ('Executable module has no entry
     # class'), which is WORSE: the developer DID write start(), so being told there is no
     # entry class sends them looking for the wrong thing.
@@ -1717,14 +1689,6 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #         "Entry point — make it `start() RETURNS STATUS`",
     #         "Not the entry point — rename the method",
     #     ),
-    # ),
-    # 7014 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: start() returns STATUS by the TaskStarter interfaces, checked as any interface method; the old int32 rule has no fire site.
-    # 7014: ErrorMessage(
-    #     7014, "major", "method:start-return",
-    #     'start() must return int32',
-    #     'METHOD start(String[] argv) RETURNS (String msg) { }',
-    #     'METHOD start(String[] argv) RETURNS (int32 code) { }',
-    #     None, "I.N",
     # ),
     7015: ErrorMessage(
         7015,
@@ -1772,7 +1736,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "count_mismatch": "argument count matches no overload of this method",
         },
     ),
-    # 7019 — RETIRED 2026-06-20 (orphan sweep, Bug #213). Superseded by E6065 (method-not-found, de-collided in Bug #200).
+    # 7019 — RETIRED. Superseded by E6065 (method-not-found).
     # 7020 (method:missing-override) is a WARNING per I.K.vi(c) — moved to
     # WARNING_MESSAGES so it fires via report_warning (non-blocking). The integer
     # stays reserved here so it is not re-issued as an error.
@@ -1810,7 +1774,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.F",
     ),
-    # Bug #59 — LAMBDA signature-inference diagnostics (I.F.v). The expected
+    # LAMBDA signature-inference diagnostics (I.F.v). The expected
     # signature is inferred from how the receiving method invokes the parameter;
     # these fire on a mismatch or when it cannot be inferred.
     7027: ErrorMessage(
@@ -1843,8 +1807,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.F",
     ),
-    # 7033 — param-modes G5 (docs/specifications-implemented/param-modes-design.md
-    # §4.5, Constitution I.I.vi(a.iv)). A closure is invoked, never read or
+    # 7033 — Constitution I.I.vi(a.iv). A closure is invoked, never read or
     # written through its caller, so a lambda parameter has one mode: plain.
     7033: ErrorMessage(
         7033,
@@ -1915,14 +1878,14 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "major",
         "string:char-overflow",
         "Char literal value exceeds Unicode range (U+0000–U+10FFFF)",
-        "char c = '\\U+200000'",
-        "char c = '\\U+1F600'",
+        "char32 c = 0x110000   // one past the last code point",
+        "char32 c = 0x10FFFF",
         None,
-        "I.D",
+        "I.D.i",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # OBSOLETE — the rule was REVERSED, not superseded. String gained `operator []`, so `s[0]`
     # now compiles; there is nothing left to reject.
     # 8007: ErrorMessage(
@@ -2020,7 +1983,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # 9006 — RETIRED 2026-06-20 (orphan sweep, Bug #231). By design: a lone INTERFACE in a non-grouping file is the W1003 warning, not an error.
+    # 9006 — RETIRED. By design: a lone INTERFACE in a non-grouping file is the W1003
+    # warning, not an error.
     9007: ErrorMessage(
         9007,
         "major",
@@ -2104,7 +2068,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # RETIRED 2026-11-19 (gh #386, Brian) — the manifest is the only authority on an
+    # RETIRED — the manifest is the only authority on an
     # executable's entry: E9032 refuses an executable whose manifest names none, and
     # E9036 / E9037 / E9069 judge the class it names. Counting `start` methods to find
     # "the" entry is gone. Its battery case is parked in compiler-battery/_retired/.
@@ -2115,7 +2079,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #     '// Add start(String[] argv) RETURNS (int32 code) to one class',
     #     None, "I.N",
     # ),
-    # RETIRED 2026-11-19 (gh #386, Brian) — a module may hold any number of `start()`
+    # RETIRED — a module may hold any number of `start()`
     # methods (every TaskStarter job); the manifest names the one entry. Its battery
     # case is parked in compiler-battery/_retired/.
     # 9016: ErrorMessage(
@@ -2152,8 +2116,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "major",
         "module:self-dependency",
         "Module lists itself as a dependency",
-        '// my_module/dependencies.json: [{ "path": "." }]',
-        "// Remove self-reference from dependencies.json",
+        '// my_module/my_module.json: "dependencies": [{ "name": "my_module", "path": "." }]',
+        "// Remove the module's own entry from its manifest's dependencies",
         None,
         "I.N",
     ),
@@ -2188,7 +2152,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.L",
     ),
-    # 3019 — RETIRED 2026-05-26 (CES gate cohort C9). Covered by the
+    # 3019 — RETIRED. Covered by the
     # iterator-lock family — modifying a collection while an iterator
     # is alive fires E3011 (mutation during lock). The "stale iterator
     # use" angle this code highlighted is the same root cause from
@@ -2204,7 +2168,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.I",
     ),
-    # 3021 — RETIRED 2026-06-20 (orphan sweep, Bug #228). Superseded by E3010 (field-read-after-move is reported as use-after-move).
+    # 3021 — RETIRED. Superseded by E3010 (field-read-after-move is reported as use-after-move).
     3021: ErrorMessage(
         # Memory-safety is the floor the constitution never trades (I.A), so a
         # borrow that would outlive its referent is an ERROR. The NARROW trigger
@@ -2323,8 +2287,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.I",
     ),
-    # ── 3032–3035 — ARC / escaping-reference family (V1 Part: ARC). ──────────────
-    # Ownership has three dispositions (§9.1): owned (unique), borrow (provably
+    # ── 3032–3035 — ARC / escaping-reference family ──────────────────────────────
+    # Ownership has three dispositions (I.I.i): owned (unique), borrow (provably
     # outlived, zero-cost raw pointer), and strong (atomic-refcounted `_ev_shared`,
     # used only for an escaping reference the analyzer cannot prove outlives-safe).
     # The borrow is mandatory wherever provable; a strong ref is a last resort.
@@ -2358,8 +2322,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.I",
     ),
-    # 3035 — RETIRED 2026-09-28 (Brian, shared-arc-design.md). "Escaping reference
-    # onto a type that cannot be made shared-eligible" had no fire site (gh #328):
+    # 3035 — RETIRED. "Escaping reference onto a type that cannot be made
+    # shared-eligible" had no fire site:
     # the only escaping form, a SHARED MUTABLE REFERENCE, already requires a SHARED
     # CLASS referent (E2117), and every SHARED CLASS is shared-eligible. Nothing is
     # left for it to catch. Code available for reuse.
@@ -2420,6 +2384,29 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
+    3053: ErrorMessage(
+        3053,
+        "major",
+        "memory:handle-overwritten",
+        "an UNSAFE handle field is overwritten while it may still be open",
+        "MODIFY METHOD open(REFERENCE String path) {\n    .handle = FOREIGN::ev_dir_open(path)   // a second open leaks the first\n}",
+        'MODIFY METHOD open(REFERENCE String path) RETURNS STATUS {\n    IF .handle IS VALID THEN { RETURN (FAILURE("already open")) }\n    .handle = FOREIGN::ev_dir_open(path)\n    RETURN (SUCCESS)\n}',
+        None,
+        "I.I",
+    ),
+    # 3054 — the Cloneable.clone() contract (I.K, I.I(b)): a clone carries only the
+    # REFERENCEs SELF's REFERENCE fields hold, never one into SELF or what SELF owns.
+    # FIRES at the implementation, in verify/ref_lifecycle (the reference walk).
+    3054: ErrorMessage(
+        3054,
+        "major",
+        "memory:clone-refers-into-self",
+        "a clone() returns an object holding a REFERENCE into the original",
+        "METHOD clone() RETURNS Cloneable {\n    RETURN (CREATE Peek(.name))   // the copy refers into SELF's own field\n}",
+        "METHOD clone() RETURNS Cloneable {\n    RETURN (CREATE Peek(.source))   // .source is a REFERENCE field: carry it on\n}",
+        None,
+        "I.K",
+    ),
     3038: ErrorMessage(
         3038,
         "major",
@@ -2448,7 +2435,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # field-store via the splice relaxation, assuming a move into self that the
     # walk proves absent). See compiler/verify/escape_flow.py (METHOD_LOCAL).
     #
-    # WIDENED 2026-09-30 (hazard 1, the reference walk): the same PROVEN dangle when
+    # WIDENED (hazard 1, the reference walk): the same PROVEN dangle when
     # the reference is held by an OBJECT — any class with a REFERENCE field, an
     # iterator or a view included — that outlives the source it borrows. Fired by
     # verify/reference_flow.py. A site the walk cannot decide is E3045 / E3046, never
@@ -2465,7 +2452,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.I",
     ),
-    # 3041 — inline FOREIGN { } removal gate (DESIGN_QUEUE #35). An inline
+    # 3041 — inline FOREIGN { } removal gate. An inline
     # raw-C++ block bypasses the `allows_foreign` opt-in — the one ungated
     # native passthrough. Removed everywhere (kernel included): native code is
     # reached through FOREIGN BIND against a separately-compiled shim. Fires in
@@ -2483,7 +2470,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # 3042 — the `allows_foreign` opt-in gate for the FOREIGN BIND family
     # (BIND / BIND CONSTANT / FOREIGN_TYPE BIND). A module may declare any of
     # these only if its manifest sets `"allows-foreign": true` (I.N(h)). Was a
-    # bare uncoded ValueError; given a real code alongside #35. (The inline-block
+    # bare uncoded ValueError; given a real code alongside E3041. (The inline-block
     # form is a separate, unconditional error — E3041 — with no allows_foreign escape.)
     3042: ErrorMessage(
         3042,
@@ -2512,19 +2499,19 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # and a TRUNCATED one panic (the live length still bounds-checks) — and it is
     # exactly what makes a DESTROYED source fatal: the pointer dangles and there
     # is nothing left to bounds-check against. Reproduced as a SIGSEGV once the
-    # allocator is churned between the RETURN and the read (gh #256).
+    # allocator is churned between the RETURN and the read.
     #
     # STRUCTURAL, not flow. I.J.i(d) forbids the escape outright rather than
     # asking whether the container happens to outlive the view, so no liveness
     # proof is needed and this belongs beside E5003 — the (d.ii) mutation lock —
     # in analyze/, not in the OFA escape walk. That walk's shape (2) is
-    # return-by-REFERENCE of a `=@` binding, a different construct; its own
-    # design records that it would close zero live view sites today.
+    # return-by-REFERENCE of a `=@` binding, a different construct, which would
+    # close zero live view sites.
     #
     # Provenance is `->view(start, length)`, which I.J.i(d) names as the way a
     # view is obtained. A view built by CREATE-ing the kernel class directly is
-    # the hand-written case whole-program-memory-safety-design.md assigns to the
-    # sidecar-gated walk (gh #191); it is deliberately not claimed here.
+    # the hand-written case the sidecar-gated walk owns; it is deliberately not
+    # claimed here.
     3044: ErrorMessage(
         3044,
         "major",
@@ -2541,7 +2528,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         },
     ),
     # ── 4xxx additional ────────────────────────────────────────────────────────
-    # 4015 — RETIRED 2026-05-04. Previously fired as a hard error on empty
+    # 4015 — RETIRED. Previously fired as a hard error on empty
     # IF bodies. Per §Anonymous Blocks ("an empty block `{}` is valid but
     # produces a compiler warning"), empty IF bodies are now covered by
     # W10001 (style:empty-block). Code is available for reuse.
@@ -2595,7 +2582,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # 4021 — RETIRED 2026-06-20 (orphan sweep, Bug #221). By design: a constant-condition loop is legal (event loops); no diagnostic intended.
+    # 4021 — RETIRED. By design: a constant-condition loop is legal (event loops); no
+    # diagnostic intended.
     4022: ErrorMessage(
         4022,
         "major",
@@ -2607,7 +2595,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.M",
     ),
     # ── 5xxx additional ────────────────────────────────────────────────────────
-    # 5014 — RETIRED 2026-06-20 (orphan sweep, Bug #211). Superseded by E2114 (the Comparable constraint check on ->sort()).
+    # 5014 — RETIRED. Superseded by E2114 (the Comparable constraint check on ->sort()).
     5015: ErrorMessage(
         5015,
         "major",
@@ -2648,9 +2636,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # OBSOLETE — superseded BY DESIGN. Array bounds are enforced at RUNTIME by the _ValueArray
     # check, which is the memory-safety floor; the static possibly-empty check was dropped
     # in favour of it.
@@ -2661,26 +2649,6 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     #     'IF arr.size() > 0 { int32 first = arr[0] }',
     #     None, "I.J",
     # ),
-    # DEAD-CANDIDATE 2026-08-18 — E5020 RESERVED FOR FOREACH IN V3.
-    # Same treatment as E5012 above, for a different reason: E5020 has NO
-    # firing site anywhere in the compiler and did not have one before the
-    # FOREACH withdrawal either — it was already inert, and had been sitting on
-    # the battery-coverage allowlist as "unclassified — pending case or
-    # inert-confirmation". This is the confirmation: it is inert.
-    #
-    # Removing it from the code set drops uncovered errors 98 -> 97, a ratchet
-    # IMPROVEMENT (re-baseline to bank it). Restored text below is the original
-    # FOREACH wording, not the FOR-IN wording it briefly carried on 2026-08-18 —
-    # if #68 relights FOREACH in V3, FOREACH is what this diagnostic is about,
-    # and the FOR-IN case is E5013's arm. The number 5020 stays reserved so it
-    # is never re-issued for a different meaning.
-    #     5020: ErrorMessage(
-    #         5020, "major", "collections:foreach-mutation",
-    #         'FOREACH body modifies its iteration variable',
-    #         'FOREACH x IN items { x = transform(x) }',
-    #         'FOR i = 0 UNTIL items.size() { items[i] = transform(items[i]) }',
-    #         None, "I.H",
-    #     ),
     # ── 8xxx additional hard errors ────────────────────────────────────────────
     8011: ErrorMessage(
         8011,
@@ -2762,10 +2730,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # gh #289 (Brian, 2026-10-25): a `:` directly after `$N` opens a format spec,
-    # and a spec that parses to NOTHING used to swallow the colon silently —
-    # `("$1: $2")` rendered `a b`, and `("https://$1:$2$3")` dropped the colon
-    # between host and port. A literal colon there is written `$:`.
+    # A `:` directly after `$N` opens a format spec, and a spec that parses to
+    # NOTHING would swallow the colon silently — `("$1: $2")` would render `a b`,
+    # and `("https://$1:$2$3")` would drop the colon between host and port. A
+    # literal colon there is written `$:`.
     8022: ErrorMessage(
         8022,
         "major",
@@ -2947,13 +2915,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.C",
     ),
-    # 1029 — RETIRED 2026-05-26 (CES gate cohort C9). Structurally
+    # 1029 — RETIRED. Structurally
     # unreachable in the current Envzn grammar — `parse_program`
     # does not accept top-level statements / expressions, and
     # `parse_class` does not accept field initializers, so SELF can
     # never appear outside an instance method or init body via legal
     # source. The Thread-lambda SELF-capture case is covered
-    # separately by E7026 (cohort C8). Code is available for reuse.
+    # separately by E7026. Code is available for reuse.
     1031: ErrorMessage(
         1031,
         "major",
@@ -2966,10 +2934,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         fixable=True,
     ),
     # 1032 — the RESIDUAL grammar mismatch: a parser SyntaxError that ESCAPED to
-    # the module driver having been claimed by no specific code. Until 2026-08-09
-    # this reached the developer as bare prose (`print` + `sys.exit` in
-    # `module_driver`), with no code, no four parts, and no `--diagnostics=json`
-    # record — so an editor over the JSON stream saw NOTHING for the most common
+    # the module driver having been claimed by no specific code. Without it this
+    # would reach the developer as bare prose (`print` + `sys.exit` in
+    # the module driver), with no code, no four parts, and no `--diagnostics=json`
+    # record — so an editor over the JSON stream would see NOTHING for the most common
     # mid-edit states (a dropped brace, a dropped paren, a half-typed line).
     #
     # NOT a re-use of retired 1004, deliberately. 1004 was retired for being a
@@ -2991,7 +2959,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.E",
     ),
-    # 1033 — identifiers are ASCII-only (2026-08-13).
+    # 1033 — identifiers are ASCII-only.
     # Python's str.isalpha()/isalnum() are Unicode-aware, so the lexer silently
     # accepted `café`, `π`, and — the reason this tightened — `Ａ` (U+FF21), a
     # homoglyph of `A` that is a DIFFERENT identifier. Restricting the SYMBOL
@@ -3042,7 +3010,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.H",
     ),
-    # CONSTANT field declaration errors (2026-04-30 plan).
+    # CONSTANT field declaration errors.
     1080: ErrorMessage(
         1080,
         "major",
@@ -3119,7 +3087,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "parse:when-implements-missing-else",
         "WHEN T IMPLEMENTS X requires both branches",
         "WHEN T IMPLEMENTS Cloneable {\n    .data->insert(value->clone())\n}",
-        "WHEN T IMPLEMENTS Cloneable {\n    .data->insert(value->clone())\n} ELSE {\n    .data->insert(value)\n}",
+        "WHEN T IMPLEMENTS Cloneable {\n    .data->insert(value->clone())\n}\nELSE {\n    .data->insert(value)\n}",
         None,
         "I.K",
     ),
@@ -3266,11 +3234,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # RETIRED 2026-11-30 — a comma return carrying a STATUS, `RETURNS (int32 pos,
-    # STATUS s)`, is legal (Brian's ruling: the Constitution is right, I.M.i (b)). The
-    # parser fire site in decl_toplevel._parse_returns is a DEAD-CANDIDATE, and so is
-    # its analyzer twin in pipe_return_diagnostics._check_signature, which fired under
-    # E6079. The battery case moved to compiler-battery/_retired/.
+    # RETIRED — a comma return carrying a STATUS, `RETURNS (int32 pos,
+    # STATUS s)`, is legal (the Constitution is right, I.M.i (b)). Neither the parser
+    # nor the analyzer fires it any more. The battery case moved to
+    # compiler-battery/_retired/.
     # 1140: ErrorMessage(
     #     # The COMMA form means "every slot is ALWAYS populated" — that is what lets
     #     # multi-assign bind them unconditionally. A STATUS member says the opposite,
@@ -3316,7 +3283,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "wrong_position": "INTERNAL must precede CLASS, NAMESPACE, ENUM, or STRUCT",
         },
     ),
-    # ── REFERENCE declaration shape (#57 family 2) ─────────────────────────────
+    # ── REFERENCE declaration shape ────────────────────────────────────────────
     # Eleven parser sites rejected a malformed REFERENCE declaration with a bare
     # `raise`. They are THREE codes, not one, because a code carries ONE remedy
     # and these genuinely differ: add REFERENCE / pick one / drop it. (E1141
@@ -3367,7 +3334,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "with_foreign_type": "FOREIGN_TYPE is an opaque C handle, not a typed reference",
         },
     ),
-    # ── TEMPLATE qualifier grammar (#57 family 3) ─────────────────────────────
+    # ── TEMPLATE qualifier grammar ────────────────────────────────────────────
     # Nineteen parser sites rejected a malformed TEMPLATE qualifier with a bare
     # `raise`. Four codes by the remedy test. NOTE the one that is NOT here:
     # "an ABSTRACT CLASS may not carry a TEMPLATE qualifier" reuses the existing
@@ -3439,7 +3406,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "no_type_params": "this METHOD declares no type parameters",
         },
     ),
-    # ── loop / assert forms (#57 family 4) ────────────────────────────────────
+    # ── loop / assert forms ───────────────────────────────────────────────────
     # Eight sites; only THREE codes are new. The C-style-FOR one-line rule reuses
     # E1022 (parse:for) and both `=>`-is-reserved sites reuse E1023 (parse:lambda,
     # whose remedy is already `LAMBDA x: …`), each carrying the specifics via
@@ -3475,9 +3442,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "multiline_condition": "the ASSERT condition must fit on one line",
         },
     ),
-    # #67 (2026-08-18): RETARGETED. LOOP now has exactly one form — the two it
-    # used to also accept are withdrawn — so this code, whose example was already
-    # `LOOP i = 0 TO 10`, becomes the single "that is not what LOOP is" error
+    # LOOP has exactly one form, so this code, whose example is
+    # `LOOP i = 0 TO 10`, is the single "that is not what LOOP is" error
     # rather than a new code duplicating it.
     1151: ErrorMessage(
         1151,
@@ -3494,7 +3460,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "iterator_handle": "handle form withdrawn — use a kernel iterator in WHILE",
         },
     ),
-    # ── RETURNS clause grammar (#57 family 5) ─────────────────────────────────
+    # ── RETURNS clause grammar ────────────────────────────────────────────────
     # Six parser sites. E6050 (pipe-return:status-must-be-final) was checked for
     # reuse and does NOT fit: it polices which SIDE of `|` the STATUS sits on and
     # its remedy is "swap them", which says nothing to someone who wrote two
@@ -3532,7 +3498,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "not_status": "the slot after `|` must be a STATUS",
         },
     ),
-    # ── CONVERSIONS / NAMESPACE bodies (#57 family 6) ─────────────────────────
+    # ── CONVERSIONS / NAMESPACE bodies ────────────────────────────────────────
     # Eight sites, two new codes. The other two REUSE: an unsupported operator
     # METHOD reports E2061 (its remedy, "use a named method", is exactly right
     # at the declaration as well as the use site), and a malformed `operator []`
@@ -3635,10 +3601,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # (`cross_module_diagnostics._validate_namespaces`) predates the CES
     # catalog and raised a bare ValueError, so the single most ordinary
     # mistake in the language — reaching a method with `.` — reached the
-    # developer as a PYTHON TRACEBACK rather than a located diagnostic
-    # (found 2026-09-14 in a kernel build). E1106 is the INVERSE rule
+    # developer as a PYTHON TRACEBACK rather than a located diagnostic. E1106 is the INVERSE rule
     # (NAMESPACE methods take `.`, never `->`) and could not be reused.
-    # 6090 / 6091 — the multi-parent INTERFACE rules (2026-09-14). I.K.ii(a)
+    # 6090 / 6091 — the multi-parent INTERFACE rules. I.K.ii(a)
     # always allowed "one or more" parents; the parser accepted one, so both
     # codes are new surface rather than a tightening of an old one.
     6090: ErrorMessage(
@@ -3654,13 +3619,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # 6092 — a PARAMETRIC interface named without its type arguments. The rule
-    # (Brian, 2026-09-15): an interface that declares type parameters is written
+    # 6092 — a PARAMETRIC interface named without its type arguments. The rule:
+    # an interface that declares type parameters is written
     # in its parametric form EVERY time it is named — `Equatable[T]`, never a
     # bare `Equatable`. Dropping the arguments in one position and writing them
     # in another is an inconsistency the reader has to hold in their head, and a
     # bare head leaves the parameter unbound for anything that has to check it.
-    # WIDENED 2026-09-24 (Brian) to any parametric TYPE, and to the WHEN
+    # WIDENED to any parametric TYPE, and to the WHEN
     # predicate: `WHEN K IMPLEMENTS Equatable` and `WHEN T IS OrderedArray`
     # (a class template) passed every check and emitted
     # `std::is_base_of_v<Equatable, …>`, which clang rejects. The slug is kept —
@@ -3706,8 +3671,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K.vi",
     ),
-    # 6097 — param-modes G3 (docs/specifications-implemented/param-modes-design.md
-    # §4.4, Constitution I.I.vi(a.iii)). The parameter-mode twin of E6094: a
+    # 6097 — Constitution I.I.vi(a.iii). The parameter-mode twin of E6094: a
     # caller holding the interface sees only the slot's mode, so an
     # implementation that asks for more — ownership where the slot lends, a
     # write where it reads — receives what the caller never gave it.
@@ -3741,7 +3705,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # Lens lowering Phase 3, step 1: a method that fills a slot keeps the slot's
+    # A method that fills a slot keeps the slot's
     # access. Without these, a lens reached what the class's own name refused
     # (`Speaks s := CREATE Dog(); s->speak()` with `Dog.speak` PRIVATE).
     6099: ErrorMessage(
@@ -3776,7 +3740,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.F.i",
     ),
-    # 1110 — RETIRED 2026-05-15. Previously enforced the 1.x rule "every
+    # 1110 — RETIRED. Previously enforced the 1.x rule "every
     # REFERENCE must be `REFERENCE T?`" — a non-optional REFERENCE was an
     # error. Retired with the `?` optional suffix (E1031): once `?` on any
     # type became a parse error, a 1.x rule that *required* `?` on every
@@ -3803,16 +3767,18 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    1113: ErrorMessage(
-        1113,
-        "major",
-        "analyzer:iterator-class-fields",
-        "an iterator-implementing class cannot have class-typed data fields",
-        "CLASS MyIter IMPLEMENTS Iterator OF Token {\n    PRIVATE Token cachedItem    // forbidden — class data field\n}",
-        "CLASS MyIter IMPLEMENTS Iterator OF Token {\n    PRIVATE REFERENCE Token cached    // OK — REFERENCE\n    PRIVATE int32 cursor               // OK — primitive\n}",
-        None,
-        "I.J",
-    ),
+    # 1113 — RETIRED. Rule B withdrawn: it rejected real iterators that own a
+    # cached value. Code available for reuse.
+    # 1113: ErrorMessage(
+    #     1113,
+    #     "major",
+    #     "analyzer:iterator-class-fields",
+    #     "an iterator-implementing class cannot have class-typed data fields",
+    #     "CLASS MyIter IMPLEMENTS Iterator OF Token {\n    PRIVATE Token cachedItem    // forbidden — class data field\n}",
+    #     "CLASS MyIter IMPLEMENTS Iterator OF Token {\n    PRIVATE REFERENCE Token cached    // OK — REFERENCE\n    PRIVATE int32 cursor               // OK — primitive\n}",
+    #     None,
+    #     "I.J",
+    # ),
     1114: ErrorMessage(
         1114,
         "major",
@@ -3843,7 +3809,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # ── 1130–1131  HIDDEN class modifier (V1 #16, language_version 2.0) ────────
+    # ── 1130–1131  HIDDEN class modifier (language_version 2.0) ────────────────
     1130: ErrorMessage(
         1130,
         "major",
@@ -3865,9 +3831,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.K",
     ),
     # ── 2xxx additional ────────────────────────────────────────────────────────
-    # 2026 — RETIRED 2026-05-26 (CES gate cohort C9). The
+    # 2026 — RETIRED. The
     # `UNICODE GRAPHEME` mode this diagnostic guarded is not part
-    # of the current constitution — §4.3 declares the three
+    # of the current constitution — I.D.iii declares the three
     # Unicode modes as UTF8 / UTF16 / UTF32, with UTF16 as the
     # default. GRAPHEME mode was never specified; the keyword is
     # not in the tokenizer. Code is available for reuse if a future
@@ -3908,14 +3874,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "major",
         "type:reserved-v2",
         "this type or interface is reserved for V2",
-        "complex_float32 c = CREATE complex_float32(1.0, 2.0)",
-        "// This feature is deferred to V2; use supported V1 types",
+        "bigint n = 1                              // bigint, rational and bit are reserved",
+        "int128 n = 1                              // use a V1 type: int128, decimal128, uint8",
         None,
         "I.D",
     ),
-    # L-3 (analyzer-pass Phase 2): bitwise/shift/rotate operators require
-    # integer-primitive operands. Per Bug #17 spec — was previously left
-    # to clang++ to surface; now caught at the analyzer with a clear
+    # Bitwise/shift/rotate operators require integer-primitive operands.
+    # Caught at the analyzer rather than left to clang++, with a clear
     # message anchored at the operator.
     2031: ErrorMessage(
         2031,
@@ -3936,7 +3901,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "Use a different (non-bitwise) operator",
         ),
     ),
-    # L-4 (analyzer-pass Phase 2): ++ / -- require numeric primitive
+    # ++ / -- require numeric primitive
     # operands. Operand-type rejection.
     2032: ErrorMessage(
         2032,
@@ -3948,7 +3913,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.F",
     ),
-    # L-4 (analyzer-pass Phase 2): ++ / -- require an lvalue (variable,
+    # ++ / -- require an lvalue (variable,
     # field, indexed). Reject literals, computed expressions.
     2033: ErrorMessage(
         2033,
@@ -3960,7 +3925,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.F",
     ),
-    # L-15.2 (analyzer-pass Phase 6): set-algebra operators (`|+|`,
+    # Set-algebra operators (`|+|`,
     # `|&|`, `|-|`) require Set-typed operands on both sides.
     2034: ErrorMessage(
         2034,
@@ -3972,7 +3937,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # L-15.2: set-algebra element types must agree across operands.
+    # Set-algebra element types must agree across operands.
     2035: ErrorMessage(
         2035,
         "major",
@@ -3983,10 +3948,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # L-15.2: set-algebra on class-element sets requires the element
+    # Set-algebra on class-element sets requires the element
     # class to implement Cloneable (the V1 emit is non-Cloneable
-    # class-element rejection; class-element machinery itself lands
-    # with L-15.1 separately).
+    # class-element rejection).
     2036: ErrorMessage(
         2036,
         "major",
@@ -3997,7 +3961,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # L-11 (analyzer-pass Phase 7): Dictionary[K, V] with class-typed K
+    # Dictionary[K, V] with class-typed K
     # requires K to declare IMPLEMENTS Hashable AND IMPLEMENTS Equatable.
     # Primitive and String keys use the kernel's default std::hash + ==
     # specialisations and remain unrestricted. Class K without the
@@ -4023,7 +3987,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "Use a primitive key",
         ),
     ),
-    # L-14 revision (2026-04-30): a subclass cannot redeclare an
+    # A subclass cannot redeclare an
     # interface its parent already provides. Drop the redundant
     # IMPLEMENTS clause; the contract is inherited transitively.
     # Without this rule the C++ emit produces a diamond inheritance
@@ -4039,7 +4003,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # L-14 revision: a subclass of a Cloneable parent must declare its
+    # A subclass of a Cloneable parent must declare its
     # own clone() method (AUTO or hand-written) so its added fields
     # are copied. Inheriting the parent's clone() drops the subclass's
     # state silently. This replaces the older "subclass must redeclare
@@ -4054,7 +4018,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # ── Fixed-size in-class arrays (2026-04-30 plan, Phase 3) ────────────────
+    # ── Fixed-size in-class arrays ───────────────────────────────────────────
     # Surface form: `T[N]`, `T[N1][N2]...`, `T[CONST]`. Legal positions:
     # class data fields, method-local declarations. Illegal: method
     # parameters, return types. Bounds must be int literals (>= 1) or
@@ -4149,10 +4113,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # RETIRED 2026-11-19 — `arr[i] := x` MOVES x into slot i (Brian): it is not a copy,
-    # so Cloneable is irrelevant. The emitter has moved an owned source since gh #467,
-    # and a borrowed one is refused by E6040 before it reaches the cell. Commented out,
-    # not deleted, until a clean full-suite run.
+    # RETIRED — `arr[i] := x` MOVES x into slot i: it is not a copy, so Cloneable is
+    # irrelevant. The emitter moves an owned source, and a borrowed one is refused by
+    # E6040 before it reaches the cell. Commented out, not deleted, until a clean
+    # full-suite run.
     # 2049: ErrorMessage(
     #     2049, "major", "type:fixed-array-element-not-cloneable",
     #     'cell-level `:=` on a class fixed-array requires Cloneable elements',
@@ -4198,26 +4162,30 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    2059: ErrorMessage(
-        2059,
-        "major",
-        "type:cxx-atomic-bad-T",
-        "_cxxatomic[T] requires a lock-free primitive T",
-        "_cxxatomic[String] bad   // String is not lock-free\n_cxxatomic[float32] bad  // float ops not guaranteed lock-free",
-        "// Use a lock-free primitive: _cxxatomic[boolean], _cxxatomic[int32],\n// _cxxatomic[uint64], _cxxatomic[char], _cxxatomic[binary], etc.",
-        None,
-        "I.K",
-    ),
-    2050: ErrorMessage(
-        2050,
-        "major",
-        "type:atomic-bad-T",
-        "Atomic[T] requires a lock-free primitive T",
-        "Atomic[String] bad   // String is not lock-free\nAtomic[float64] bad  // float ops not guaranteed lock-free",
-        "// Use a lock-free primitive: Atomic[boolean], Atomic[int32],\n// Atomic[uint64], Atomic[char], Atomic[binary], etc.\n// For larger compound state, wrap with a Mutex instead.",
-        None,
-        "I.K",
-    ),
+    # 2059 — RETIRED. Parametric _cxxatomic[T] is retired; the AtomicX classes
+    # carry the lock-free rule, so there is no T to check. Code available for reuse.
+    # 2059: ErrorMessage(
+    #     2059,
+    #     "major",
+    #     "type:cxx-atomic-bad-T",
+    #     "_cxxatomic[T] requires a lock-free primitive T",
+    #     "_cxxatomic[String] bad   // String is not lock-free\n_cxxatomic[float32] bad  // float ops not guaranteed lock-free",
+    #     "// Use a lock-free primitive: _cxxatomic[boolean], _cxxatomic[int32],\n// _cxxatomic[uint64], _cxxatomic[char], _cxxatomic[binary], etc.",
+    #     None,
+    #     "I.K",
+    # ),
+    # 2050 — RETIRED. Parametric Atomic[T] is retired; the AtomicX classes
+    # carry the lock-free rule, so there is no T to check. Code available for reuse.
+    # 2050: ErrorMessage(
+    #     2050,
+    #     "major",
+    #     "type:atomic-bad-T",
+    #     "Atomic[T] requires a lock-free primitive T",
+    #     "Atomic[String] bad   // String is not lock-free\nAtomic[float64] bad  // float ops not guaranteed lock-free",
+    #     "// Use a lock-free primitive: Atomic[boolean], Atomic[int32],\n// Atomic[uint64], Atomic[char], Atomic[binary], etc.\n// For larger compound state, wrap with a Mutex instead.",
+    #     None,
+    #     "I.K",
+    # ),
     2051: ErrorMessage(
         2051,
         "major",
@@ -4230,17 +4198,17 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         # One analysis (the name is in no in-scope binding), two ways in. The
         # READ position keeps the bare `message` — passing no situation leaves
-        # every existing render byte-identical. The ASSIGN-TARGET position is
-        # new (2026-09-02): `AssignStmt.name` is a bare `str`, so the target
-        # never flowed through `type_expr` and no undefined-name check ever saw
-        # it. `undeclaredA = 5` reached clang as `use of undeclared identifier`.
+        # every existing render byte-identical. The ASSIGN-TARGET position needs
+        # its own check: `AssignStmt.name` is a bare `str`, so the target never
+        # flows through `type_expr`, and without this `undeclaredA = 5` reaches clang
+        # as `use of undeclared identifier`.
         # Implicit declaration does not exist in Envzn — I.E.a ("Every local
         # variable, every field, and every parameter is written with its type
         # stated") and I.E.b ("initialized at the point of declaration") — so an
         # assignment to an unresolved name is a MISSING DECLARATION, and the
         # remedy is a type, not a spelling correction. That is the whole reason
         # this situation exists rather than reusing the read message.
-        # BARE FIELD (2026-10-12, gh #337): a field is not an in-scope binding
+        # BARE FIELD: a field is not an in-scope binding
         # without its `.` — `.field` on SELF, `x.field` on another object. The
         # lookup used to fall back to the class's fields, so `count` read the
         # field, and the FINAL-class inliner, which rewrites `this->field`,
@@ -4272,7 +4240,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.G",
         None,
         # NO `situations` FAMILY. There were two — `void_returns_value` and
-        # `count_mismatch` — and the first moved out to E2077 on 2026-09-03:
+        # `count_mismatch` — and the first moved out to E2077:
         # returning a value from a VOID method is not an arity disagreement,
         # because there is no RETURNS clause for a count to disagree with. That
         # text was also wrong on its own terms, claiming "a void or STATUS-only
@@ -4283,7 +4251,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         # redundant `situation:` line.
     ),
     # ── 2077  a VOID method returns a value ───────────────────────────────────
-    # Split out of E2053 (return:arity-mismatch) on 2026-09-03. It had ridden
+    # Split out of E2053 (return:arity-mismatch). It had ridden
     # there as the `void_returns_value` situation, but it is a different
     # mistake: E2053 is a COUNT disagreement against a declared RETURNS clause,
     # and a VOID method has no such clause to disagree with. The developer
@@ -4349,7 +4317,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         # example and remedy were the good part and they are what this error
         # lacked, so they moved here where the refusal actually happens: one
         # diagnostic that both refuses `+` and shows the format call.
-        # (Brian, 2026-09-20; W8001 commented out for removal.)
+        # (W8001 is commented out for removal.)
         situations={
             # <=10 words: the teaching (b)-line standard the catalog test
             # enforces. The concrete before/after pair W8001 carried is passed
@@ -4358,7 +4326,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "text-concat": "text has no `operator +` — use `->format()` instead",
         },
     ),
-    # gh #399 (Brian, 2026-10-26: "Require REFERENCE") — an operator reads its
+    # An operator reads its
     # operand. On a handle class a plain (owning) operand parameter made `a < b`
     # consume `b`, and a later read of `b` faulted on null.
     2170: ErrorMessage(
@@ -4392,6 +4360,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.D",
         situations={
             "create_primitive": "a primitive is a value and cannot be CREATEd",
+            "create_nd_array": "an N-D array is built by its declaration, not CREATE",
         },
     ),
     2172: ErrorMessage(
@@ -4403,6 +4372,26 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "int32[] cells := CREATE(4)\ncells->reserve(10)   // a growable array, sized 4",
         None,
         "I.J",
+    ),
+    2182: ErrorMessage(
+        2182,
+        "major",
+        "null-safety:return-empty",
+        "return an absent result through a named local holding EMPTY",
+        "METHOD find() RETURNS Crate {\n    RETURN (EMPTY)   // RETURN names a value\n}",
+        "METHOD find() RETURNS Crate {\n    Crate result := EMPTY\n    RETURN (result)\n}",
+        None,
+        "I.D.iv",
+    ),
+    2183: ErrorMessage(
+        2183,
+        "major",
+        "value:decimal-into-char",
+        "char constants are characters or hex/binary patterns",
+        "char32 c = 65   // 65 says how MUCH, not WHICH character",
+        "char32 c = 'A'   // or 0x41",
+        None,
+        "I.D.i",
     ),
     2181: ErrorMessage(
         2181,
@@ -4507,7 +4496,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # 2067 moved to WARNING_MESSAGES at "info" severity (2026-05-14).
+    # 2067 moved to WARNING_MESSAGES at "info" severity.
     # Under pipe-XOR returns the body intentionally references only the
     # populated slot — the others default. Demoted so pipe-XOR shapes
     # don't have to acknowledge every slot to compile.
@@ -4571,7 +4560,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # RETIRED 2026-08-20 (DESIGN_QUEUE #13). The MATCH-before-deref chain
+    # RETIRED. The MATCH-before-deref chain
     # discipline was a 1.x rule: `analyze/reference_chain_diagnostics.py`
     # opened with `if language_version == "2.0": return`, so the whole pass
     # was a no-op under 2.0 — the 2.0 reference checker proves every read
@@ -4689,7 +4678,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.M",
     ),
-    # 2169 — gh #416 (2026-10-24). Kept beside its null-safety siblings rather
+    # 2169 — kept beside its null-safety siblings rather
     # than in numeric order: E2080 is the same rule for a VARIABLE that may be
     # EMPTY at a `=@` or a REFERENCE argument; this is the literal-EMPTY arm,
     # which needs no flow analysis. Fired by field_validity_diagnostics
@@ -4745,7 +4734,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "String s = count AS Widget   // no Widget conversion from the source",
         "String s = count INTO String // a declared NumberConverter conversion",
         None,
-        "conversion-operators-design.md",
+        "I.D.viii",
     ),
     2087: ErrorMessage(
         2087,
@@ -4755,7 +4744,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "int32 i = pi INTO int32   // float->int can lose data; INTO forbids it",
         "int32 i, STATUS s := ... ; IF (pi AS int32) { i = $RETURNED }",
         None,
-        "conversion-operators-design.md",
+        "I.D.viii",
     ),
     2088: ErrorMessage(
         2088,
@@ -4766,7 +4755,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "CONVERSIONS B { OPERATOR INTO (FROM Widget w) RETURNS String { ... } } // dup",
         "Keep a single OPERATOR for each (source -> target) pair; delete or merge the duplicate.",
         None,
-        "conversion-operators-design.md",
+        "I.D.viii",
     ),
     2089: ErrorMessage(
         2089,
@@ -4778,7 +4767,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "Declare the conversion in the module that defines the source or "
         "target type, or convert via a type your module owns.",
         None,
-        "conversion-operators-design.md",
+        "I.D.viii",
     ),
     2140: ErrorMessage(
         2140,
@@ -4808,7 +4797,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "char32 c = b AS char32   // int32->char32 is total (widening); AS implies loss",
         "char32 c = b INTO char32 // lossless total conversion",
         None,
-        "conversion-operators-design.md",
+        "I.D.viii",
     ),
     # SCAFFOLD (number/complex V1 finalize) — wording/code/taxonomy owned by the
     # error-code-uniformity effort; this provides a located rejection so the
@@ -4840,7 +4829,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # ── 2090–2099  FOREIGN BIND (V1 Part E) ────────────────────────────────────
+    # ── 2090–2099  FOREIGN BIND ────────────────────────────────────────────────
     2090: ErrorMessage(
         2090,
         "major",
@@ -4881,7 +4870,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "II.L",
     ),
-    # ── 2154  a FOREIGN BIND array C cannot find the end of (gh #412) ──────────
+    # ── 2154  a FOREIGN BIND array C cannot find the end of ────────────────────
     # A native array crosses as a bare element pointer, which carries no length.
     # The binding must say where the array ends: a length parameter named for it,
     # an integer element (C reads a count), a NUL-terminated char8/binary read,
@@ -4930,7 +4919,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "Rename the return if it is not the number of elements C wrote",
         ),
     ),
-    # ── the C signature catalog (c-signature-catalog-design.md §5, I.N (h.vii)) ──
+    # ── the C signature catalog (I.N (h.vii)) ────────────────────────────────────
     # Each FOREIGN BIND is compared with the C it names, read from the module's
     # build/c-catalog.json. Values by ABI (width and sign), pointers by exact type.
     2161: ErrorMessage(
@@ -5032,7 +5021,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "If the name is right, delete build/c-catalog.json and rebuild",
         ),
     ),
-    # ── template instantiation (#76, Constitution I.K.ix (h)-(i), I.N (f)) ──
+    # ── template instantiation (Constitution I.K.ix (h)-(i), I.N (f)) ───────
     2155: ErrorMessage(
         2155,
         "major",
@@ -5083,9 +5072,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "II.L",
     ),
-    # GENERALIZED 2026-09-22 from "not void" to the whole shape rule. The code
-    # always meant "SETS_ERRNO's return shape is wrong"; it just knew one of the
-    # two ways to be wrong. A pipe is SPELLED, never inferred — so a binding that
+    # The whole shape rule: "SETS_ERRNO's return shape is wrong" in either of
+    # its two ways. A pipe is SPELLED, never inferred — so a binding that
     # yields the value XOR a STATUS must say `(T value | STATUS status)`, and a
     # binding that says it without SETS_ERRNO names a STATUS nothing produces.
     # Note the CORRECTED line below used to be the WRONG one.
@@ -5150,12 +5138,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # ── 1135, 2122–2123  dense N-D array primitive (#31) ───────────────────────
+    # ── 1135, 2122–2123  dense N-D array primitive ─────────────────────────────
     # NOTE: the "non-blittable N-D element" rule needs no error code — V1 N-D
     # arrays are PRIMITIVE-element-only and the parser gates the ND form on a
     # primitive head, so a non-primitive element (`Token[,]`) never parses as an
     # ND type at all (parse-prevented, stronger than a post-hoc diagnostic).
-    # Object-element N-D is V2 / Bug #162; the element rule gets a code then.
+    # Object-element N-D is V2; the element rule gets a code then.
     1135: ErrorMessage(
         1135,
         "major",
@@ -5226,9 +5214,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         2131,
         "major",
         "shift:bare-literal-operand",
-        "bare integer literal shifts at int32 width",
-        "uint64 mask = 1 LSHIFT p                  // `1` is int32 — shifts 32-bit wide",
-        "uint64 one = 1  →  uint64 mask = one LSHIFT p   // give the literal its type",
+        "bare integer literal shifts at its own width, narrower than its context",
+        "uint64 mask = 0xFF LSHIFT sh              // `0xFF` is uint8 — shifts 8-bit wide",
+        "uint64 byteMask = 0xFF  →  uint64 mask = byteMask LSHIFT sh   // give the literal its type",
         None,
         "I.F",
     ),
@@ -5292,7 +5280,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # ── 2126–2127  concrete-type recovery (slice B, DESIGN_QUEUE #12) ───────────
+    # ── 2126–2127  concrete-type recovery ───────────────────────────────────────
     # No unchecked downcast: recovering a concrete type from an interface/super
     # handle is legal ONLY when flow provenance proves it (statically-known
     # concrete type). Provably-wrong → E2126; not-statically-known → E2127.
@@ -5306,20 +5294,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # DEAD-CANDIDATE 2026-11-09 — checked narrowing (LENS_LOWERING_DESIGN.md
-    # Q15–Q19): an unproven recovery is legal and checked at run time, so nothing
-    # raises E2127 (recovery_diagnostics / verify/recovery_flow); its battery cases
-    # are in compiler-battery/_retired/. Remove after a clean full-suite run.
-    # 2127: ErrorMessage(
-    #     2127, "major", "type:recovery-not-provable",
-    #     'unprovable concrete-type recovery; use WHEN IS',
-    #     'Aircraft z := c      // c\'s concrete type is not provable here',
-    #     'WHEN c IS Aircraft z: { … } ELSE: { … }   // runtime narrow',
-    #     None, "I.J",
-    # ),
-    # ── 2175–2176  where a narrowing may be written (LENS_LOWERING_DESIGN.md Q17,
-    # Q23; gh #503). A narrowing is written at `:=` / `=@`, where the PANIC it can
-    # raise is visible, and only along one EXTENDS line.
+    # ── 2175–2176  where a narrowing may be written. A narrowing is written at
+    # `:=` / `=@`, where the PANIC it can raise is visible, and only along one
+    # EXTENDS line.
     2175: ErrorMessage(
         2175,
         "major",
@@ -5330,7 +5307,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # LENS_LOWERING_DESIGN.md §2.1 / §6.2: an executable dispatches on each
+    # An executable dispatches on each
     # class's type hash; two classes of its world with one hash would share a
     # `case`. Fired by verify/dispatch_plan.py when the executable is built.
     2177: ErrorMessage(
@@ -5381,8 +5358,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # ── 2129 / 2133  explicit call-site type args on a method ──────────────────
     # `recv->m[T](args)` / `Ns.m[T](args)`. 2129 = the method declares NO type
     # params; 2133 = it declares some, but the WRONG NUMBER were supplied. The
-    # arity check became reachable with 3C.0 (#84 — method-generic DECLARATIONS
-    # on a CLASS / NAMESPACE).
+    # arity check is reachable through method-generic DECLARATIONS on a CLASS /
+    # NAMESPACE.
     #   NOTE: an earlier comment here reserved "E2130" for this arity check.
     #   That was wrong — 2130 is the shift-count-out-of-range code (I.F.ii.c.iv,
     #   battery case e2130_shiftCountOutOfRange). Hence 2133.
@@ -5396,14 +5373,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
         None,
-        # Same fact, two positions. The method case (the bare `message`) shipped
-        # with #84; the TYPE case was never checked at all until 2026-09-02 —
-        # `Array[int32, int32]`, `Stack[int32, String]` and
-        # `Dictionary[String, int32]` (3 params declared, 2 supplied) all reached
+        # Same fact, two positions: the method case (the bare `message`) and the
+        # TYPE case. Unchecked, `Array[int32, int32]`, `Stack[int32, String]` and
+        # `Dictionary[String, int32]` (3 params declared, 2 supplied) all reach
         # clang as "too few/many template arguments for class template", naming
         # an emitted header the developer never wrote. The universal call-site
-        # checker (2026-09-01) closed calls and CREATEs; type references were
-        # the remaining position.
+        # checker covers calls and CREATEs; this covers type references.
         situations={
             "type_reference": "wrong number of type arguments for this type",
         },
@@ -5418,7 +5393,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # ── 2100–2102  FOREIGN BIND LOAD modifier (V1 Part E) ──────────────────────
+    # ── 2100–2102  FOREIGN BIND LOAD modifier ──────────────────────────────────
     2100: ErrorMessage(
         2100,
         "major",
@@ -5461,7 +5436,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "type name resolves to no in-scope type",
         # The worked example is the SUPERTYPE position, because that is where
         # this code is least self-explanatory and where it used to CRASH rather
-        # than report (gh #260). The previous example showed `LAMBDA` in a
+        # than report. The previous example showed `LAMBDA` in a
         # method signature — a real instance, but one whose remedy ("name a
         # declared type") reads as advice about a keyword, so a developer who
         # hit it on an `IMPLEMENTS` was handed guidance about something else.
@@ -5476,6 +5451,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         # assignment line means and says nothing about resolving a type name.
         None,
         "I.E",
+        situations={
+            "foreign_spelling": "a C/C++ type name; Envzn spells it differently",
+        },
     ),
     2104: ErrorMessage(
         2104,
@@ -5487,7 +5465,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # ── 2107–2108  ALIAS — file-scoped dep import (#48) ───────────────────────
+    # ── 2107–2108  ALIAS — file-scoped dep import ─────────────────────────────
     2107: ErrorMessage(
         2107,
         "major",
@@ -5508,7 +5486,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.G",
     ),
-    # ── 2110–2114  Template Qualifier (V1 Part I, language_version 2.0) ────────
+    # ── 2110–2114  Template Qualifier (language_version 2.0) ───────────────────
     2110: ErrorMessage(
         2110,
         "major",
@@ -5536,7 +5514,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "template:except-on-non-group",
         "`EXCEPT (...)` follows only GROUP or PRIMITIVE",
         # `Comparable[T]`, not bare: naming a parametric interface without its
-        # type argument is itself an error (E6092) as of 2026-09-15, so the bare
+        # type argument is itself an error (E6092), so the bare
         # spelling would send the reader to a DIFFERENT diagnostic than the one
         # this example is illustrating.
         "TEMPLATE: GIVEN TYPE T IS Comparable[T] (EXCEPT String):",
@@ -5564,7 +5542,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # ── SHARED CLASS / SHARED MUTABLE REFERENCE (V1 Part H, 2026-05-28) ──────────
+    # ── SHARED CLASS / SHARED MUTABLE REFERENCE ──────────────────────────────────
     2115: ErrorMessage(
         2115,
         "major",
@@ -5669,12 +5647,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.D",
     ),
     # ── 4xxx additional ────────────────────────────────────────────────────────
-    # #69 (2026-08-18): RETARGETED. Labelled BREAK IS now supported, so this
-    # code's old meaning ("not supported") became false. It becomes the ENCLOSURE
+    # Labelled BREAK is supported, so this code is the ENCLOSURE
     # error — the one thing that makes the construct structured rather than a
     # goto: the compiler proves the named label lexically encloses the jump.
     # Repurposed rather than retired to keep the code's history and its existing
-    # battery case (Brian, 2026-08-18).
+    # battery case.
     4023: ErrorMessage(
         4023,
         "major",
@@ -5750,11 +5727,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # ── 4090–4099: V1 Part H — retired concurrency surface migration ──────────
-    # Spec: ENVZN_CONSTITUTION.md §12 + §28.6 + Appendix "Retired by V1
+    # ── 4090–4099: retired concurrency surface migration ──────────────────────
+    # Spec: ENVZN_CONSTITUTION.md I.L + Appendix "Retired by V1
     # concurrency rebuild". These fire on consumer modules; the ENVZN kernel
-    # module is skipped while the kernel retirement happens at the file level
-    # in H.3 / H.4.
+    # module is skipped; the kernel's retirement happens at the file level.
     4090: ErrorMessage(
         4090,
         "major",
@@ -5815,11 +5791,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.L",
     ),
-    # ── 4100–4109: V1 Part H — structured-concurrency scope contract ──────────
+    # ── 4100–4109: structured-concurrency scope contract ──────────────────────
     # The CONCURRENT scope contract: child tasks bound to the block, sibling
     # cancellation on first failure, no leaked captures, no shared mutable
-    # state reads. R1 (E4106) fires from H.1. R2–R5 (E4100–E4108) populate in
-    # H.2 / H.4 as the symbol-table threading and emit lowering arrive.
+    # state reads.
     4100: ErrorMessage(
         4100,
         "major",
@@ -5884,6 +5859,16 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.L",
     ),
+    4115: ErrorMessage(
+        4115,
+        "major",
+        "loop:counter-narrower-than-bound",
+        "a loop counter is narrower than the bound it runs to",
+        "int32 i = 0\nWHILE i < text.length DO {   // text.length is int64\n    i += 1\n}",
+        "int64 i = 0\nWHILE i < text.length DO {\n    i += 1\n}",
+        None,
+        "I.H",
+    ),
     4114: ErrorMessage(
         4114,
         "major",
@@ -5909,8 +5894,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "major",
         "control:build-test-negated",
         "A build test names its mode; it never negates",
-        "WHEN Build IS NOT DEBUG {\n    release()\n} ELSE {\n    debug()\n}",
-        "WHEN Build IS RELEASE {\n    release()\n} ELSE {\n    debug()\n}",
+        "WHEN Build IS NOT DEBUG {\n    release()\n}\nELSE {\n    debug()\n}",
+        "WHEN Build IS RELEASE {\n    release()\n}\nELSE {\n    debug()\n}",
         None,
         "I.H.vi",
     ),
@@ -5928,9 +5913,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         4110,
         "major",
         "concurrency:mutex-data-outside-synchronized",
-        "Mutex[T].data is reachable only inside a SYNCHRONIZED block",
-        "Mutex[int32] counter := CREATE Mutex[int32](0)\nint32 v := counter.data    // no lock held",
-        "SYNCHRONIZED counter {\n    int32 v := counter.data\n}",
+        "data a lock guards is reachable only inside SYNCHRONIZED",
+        "CLASS Tally {\n    PRIVATE Lock gate\n    PRIVATE int64 pos\n"
+        "    MODIFY METHOD advance() { SYNCHRONIZED .gate { .pos = .pos + 1 } }\n"
+        "    METHOD position() RETURNS int64 { RETURN (.pos) }    // no lock held\n}",
+        "    METHOD position() RETURNS int64 {\n        int64 p = 0\n"
+        "        SYNCHRONIZED .gate { p = .pos }\n        RETURN (p)\n    }",
         None,
         "I.L",
     ),
@@ -6015,7 +6003,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # RETIRED 2026-10-09 — HOTLOOP is a SUGGESTION (Brian; I.H.iii(f)). A HOTLOOP the
+    # RETIRED — HOTLOOP is a SUGGESTION (I.H.iii(f)). A HOTLOOP the
     # compiler cannot prove compiles, keeps every check, and is optimized exactly as an
     # unannotated loop; why it was not proven belongs to the future `evc --explain`,
     # not to an error. The choice between a loud failure, a silent one and a warning
@@ -6136,17 +6124,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.K",
     ),
     # ── Entry-class INIT body restricted to field-assignment statements
-    # only (§21). The body initialises fields for start() to consume;
+    # only (I.N.c.v). The body initialises fields for start() to consume;
     # method calls, control flow, and local variable declarations are
     # all rejected so process startup is trivial and predictable.
-    # 6037 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: the entry class declares no INIT at all now (E9069), so a rule on what its INIT body may hold has nothing to check.
-    # 6037: ErrorMessage(
-    #     6037, "major", "module:entry-init-non-field-assign",
-    #     'entry-class INIT body holds only field assignments',
-    #     '// CLASS Main IMPLEMENTS TaskStarter {\n//     INIT(String[] argv) {\n//         logSetup()                      // method call — rejected\n//         .argv = argv\n//     }\n// }',
-    #     '// CLASS Main IMPLEMENTS TaskStarter {\n//     INIT(String[] argv) {\n//         .argv = argv\n//         .firstArg = argv[1]\n//         .count = argv.length\n//     }\n// }',
-    #     None, "I.N",
-    # ),
     6038: ErrorMessage(
         6038,
         "major",
@@ -6189,7 +6169,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "return_reference": "RETURN cannot move ownership out of a REFERENCE",
         },
     ),
-    # Bug #293 — completes the E6041-E6045 IS-VALID-applicability family. A
+    # Completes the E6041-E6045 IS-VALID-applicability family. A
     # `String` / `ByteBuffer` is never EMPTY (I.D.vii.b), so the check can never
     # be false.
     6068: ErrorMessage(
@@ -6292,6 +6272,19 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
+    6119: ErrorMessage(
+        6119,
+        "major",
+        "union:arm-read-unproven",
+        "a UNION arm is read where its tag may name another arm",
+        "IF (v.tag == NumberKind.FLOAT) THEN { RETURN (status) }\n"
+        "int64 iv = v.store.i    // v.tag may be UNSIGNED here; arm i needs INTEGER",
+        "IF (v.tag == NumberKind.FLOAT) THEN { RETURN (status) }\n"
+        "IF (v.tag == NumberKind.UNSIGNED) THEN { RETURN (status) }\n"
+        "int64 iv = v.store.i    // only INTEGER is left",
+        None,
+        "I.D",
+    ),
     6112: ErrorMessage(
         6112,
         "major",
@@ -6332,29 +6325,29 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.M",
         None,
-        # I.M.i(c) states TWO things and the pass only enforced one until
-        # 2026-09-02: the token must be inside a qualifying block (the bare
-        # `message`), AND it must be inside the arm that populated it — "using a
-        # success or failure token outside its qualifying branch is E6053", with
-        # the constitution's own example marking `printline($=)` in the failure
-        # branch as this code. A pipe-XOR call populates exactly ONE side, so the
-        # other side's token reads a slot that was never written: it compiled
-        # clean and yielded a default — `0` from a `find` (a VALID index meaning
-        # "matched at position 0") and an empty String from a class slot. A false
-        # answer that looks real, which is worse than a clang reject.
+        # I.M.i(c) states TWO things and the pass enforces both: the token must be
+        # inside a qualifying block (the bare `message`), AND it must be inside the
+        # arm that populated it — "using a success or failure token outside its
+        # qualifying branch is E6053", with the constitution's own example marking
+        # `printline($=)` in the failure branch as this code. A pipe-XOR call
+        # populates exactly ONE side, so the other side's token reads a slot that
+        # was never written: unchecked, it compiles clean and yields a default —
+        # `0` from a `find` (a VALID index meaning "matched at position 0") and an
+        # empty String from a class slot. A false answer that looks real, which is
+        # worse than a clang reject.
         situations={
             "success_token_in_failure_arm": "success token read where the call failed",
             "failure_token_in_success_arm": "failure token read where the call succeeded",
         },
     ),
-    # I.M.i(c.iii) (2026-10-27, translate REQUEST_pipe_returned_typeless.md): `$=`
+    # I.M.i(c.iii): `$=`
     # names a slot whose type lives in ANOTHER method's signature, so the branch
-    # must bind it first and act on the typed local. Brian's rulings: an existing
-    # local is a binding (Q1); a REFERENCE never binds an OWNED slot (Q2), which is
+    # must bind it first and act on the typed local. An existing local is a
+    # binding; a REFERENCE never binds an OWNED slot, which is
     # what keeps a borrow of the branch's implicit owner from outliving the branch.
     # The per-site `detail` writes the binding with the callee's slot type.
-    # The UNION arm rule and the no-arm-switching rule (opaque-union-storage-design
-    # §6 items 4-5). Kernel-only: a UNION outside ENVZN is fatal E6062 first.
+    # The UNION arm rule and the no-arm-switching rule. Kernel-only: a UNION outside
+    # ENVZN is fatal E6062 first.
     8023: ErrorMessage(
         8023,
         "major",
@@ -6416,15 +6409,15 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     ),
     # 6065 (was a duplicate 6054 — collided with the reference-chain
     # diagnostic below, which kept the code; this OOP method-existence
-    # diagnostic moved to 6065 so it renders its own message). Bug #200.
+    # diagnostic moved to 6065 so it renders its own message).
     6065: ErrorMessage(
         6065,
         "major",
         "oop:method-not-on-type",
         "method not on the receiver's static type",
         # NOTE: `situations` is the LAST positional arg on this entry — see the
-        # tail below. The receiverless arm was added 2026-09-03 when check (a)
-        # of the universal call-site checker started reporting: a bare
+        # tail below. The receiverless arm serves check (a) of the universal
+        # call-site checker: a bare
         # `foo(x)` parses as an implicit-SELF call, so the enclosing class is
         # the receiver and the base message reads as if a receiver were written.
         "Iterator OF T it := coll->iterator()\n"
@@ -6450,12 +6443,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     ),
     # ── 6100–6107  serialization: explicit AUTO codecs (I.P) ─────────────────
     # Fired by analyze/auto_codec.py at the `AUTO serialize` / `AUTO reconstruct`
-    # DECLARATION (serde-explicit-codecs Phase 11.4, 2026-10-22), one per field that
-    # cannot travel, naming it; E6106 at the DERIVED field's declaration. Until 11.3
-    # they fired at a use site (`Codec.parse[T]`), from analyze/serde_diagnostics.py.
+    # DECLARATION, one per field that cannot travel, naming it; E6106 at the DERIVED
+    # field's declaration.
     # ── 6089  a primitive named as a supertype ────────────────────────────────
-    # `CLASS MyClass EXTENDS int32` reached CLANG before 2026-09-03. Nothing
-    # rejected it: the NAME resolves (a primitive is a legal bare type name), so
+    # Without this code, `CLASS MyClass EXTENDS int32` reaches CLANG. Nothing
+    # else rejects it: the NAME resolves (a primitive is a legal bare type name), so
     # the cross-module name check passed, and no later pass asked whether the
     # base was a CLASS. When it did produce a diagnostic it produced the WRONG
     # one — E2039 "Cloneable subclass must declare its own clone()", because the
@@ -6525,7 +6517,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.P",
     ),
-    # RETIRED 2026-10-22 — dissolved by the explicit-codecs design (D7, §4.6): a type's
+    # RETIRED — dissolved by explicit codecs: a type's
     # codec is emitted in its own module as public methods, so a dependency's type
     # parses like any other. No fire site remains (the use-site pass in
     # serde_diagnostics.py is commented out); its battery case is removed.
@@ -6574,11 +6566,15 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         6056,
         "major",
         "oop:auto-clone-no-zero-arg-init",
-        "AUTO METHOD clone() requires a zero-arg INIT()",
+        "AUTO clone() has no INIT to construct",
         "CLASS Foo IMPLEMENTS Cloneable { INIT(int32 n) { } AUTO METHOD clone() { } }",
         "CLASS Foo IMPLEMENTS Cloneable { INIT() { } INIT(int32 n) { } AUTO METHOD clone() { } }",
         None,
         "I.K",
+        situations={
+            "no_zero_arg_init": "AUTO METHOD clone() requires a zero-arg INIT()",
+            "no_field_init": "template needs an INIT taking exactly its type-parameter fields",
+        },
     ),
     6057: ErrorMessage(
         6057,
@@ -6601,16 +6597,15 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "I.K",
         None,
         situations={
-            # gh #350: `DUPLICATE x` deep-copies through ->clone() too.
+            # `DUPLICATE x` deep-copies through ->clone() too.
             "duplicate": "DUPLICATE copies a class that does not implement Cloneable",
         },
     ),
-    # 6069 — RETIRED 2026-10-01 (param-modes Phase 2). It fired on
+    # 6069 — RETIRED. It fired on
     # `.field := <borrowed plain class param>`, which deep-copied into the field
     # and so needed Cloneable. A plain parameter now OWNS, so that store is a
     # move; a REFERENCE parameter stored with `:=` is E6040. The shape cannot be
-    # written any more. Its check (`_validate_field_store_clones`) was commented
-    # out in 2a, ran zero times through two green full suites, and is deleted.
+    # written any more, and its check is deleted.
     # Code is available for reuse.
     #     6069: ErrorMessage(
     #         6069, "major", "oop:field-store-clone-not-cloneable",
@@ -6646,15 +6641,15 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "value_write": "a value cannot be written through a read-only REFERENCE",
         },
     ),
-    # 6072 — RETIRED 2026-08-28. It hardcoded "String declares only INIT() and
+    # 6072 — RETIRED. It hardcoded "String declares only INIT() and
     # INIT(char32[]), so a text-handle argument matches NEITHER" as a match
-    # on the class NAME, never consulting String's INITs. Phase 1 of the
-    # text/binary reconciliation gave String INIT(REFERENCE char32[]) and
-    # INIT(REFERENCE String), which made the message a false statement and the
-    # rejection wrong — and its own remedy, `String b := a`, was a MOVE offered
-    # to someone who had asked for a copy. Argument-type matching against the
-    # declared parameter list, for every call and every constructor, is the
-    # universal call-site checker's job; a per-class special case is what rots.
+    # on the class NAME, never consulting String's INITs. String declares
+    # INIT(REFERENCE char32[]) and INIT(REFERENCE String), which makes the message
+    # a false statement and the rejection wrong — and its own remedy,
+    # `String b := a`, was a MOVE offered to someone who had asked for a copy.
+    # Argument-type matching against the declared parameter list, for every call
+    # and every constructor, is the universal call-site checker's job; a
+    # per-class special case is what rots.
     # Code is available for reuse.
     6073: ErrorMessage(
         6073,
@@ -6727,9 +6722,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "II.L",
     ),
-    # Phase 8.8 (2026-05-26): code 6062 retired alongside the
-    # `_cxxexception` alias. Re-allocated 2026-06-22 for the UNION
-    # kernel-only gate (number/complex storage substrate, Stage 0).
+    # 6062 — the UNION kernel-only gate (number/complex storage substrate).
     6062: ErrorMessage(
         6062,
         "major",
@@ -6740,7 +6733,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "II.L",
     ),
-    # 6061 re-allocated 2026-05-28 for the pipe success-slot re-read check.
+    # 6061 — the pipe success-slot re-read check.
     6061: ErrorMessage(
         6061,
         "major",
@@ -6925,8 +6918,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.L",
     ),
-    # 7027 — RETIRED 2026-06-20 (orphan sweep, Bug #216). Superseded by the parser's ABSTRACT-method-with-body rejection (E1008).
-    # 7028 — RETIRED 2026-06-20 (orphan sweep, Bug #226). Like E7001: param
+    # 7027 — RETIRED. Superseded by the parser's ABSTRACT-method-with-body rejection (E1008).
+    # 7028 — RETIRED. Like E7001: param
     # default values are not a V1 feature — the parser rejects all param defaults
     # (computed or literal) with a parse error, so there is no accepted default
     # for this "must be a literal" check to constrain. Reinstate with the
@@ -6956,15 +6949,15 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         9026,
         "major",
         "module:undeclared-dependency",
-        "used type's module is not in dependencies.json",
-        "// Uses type from libCore but libCore not in dependencies.json",
-        '// Add: { "path": "../libCore" } to dependencies.json',
+        "used type's module is not a declared dependency",
+        "// Uses a type from libCore, which the module's manifest does not list",
+        '// Add { "name": "libCore", "path": "../libCore" } to the manifest\'s dependencies',
         None,
         "I.N",
     ),
-    # RETIRED 2026-08-17 — no fire site anywhere in compiler/ (verified by grep for
+    # RETIRED — no fire site anywhere in compiler/ (verified by grep for
     # report_*/_fire with the literal code, and by reproducing the condition and observing
-    # which code actually fires). Classification: docs/BATTERY_COVERAGE_NOTES.md.
+    # which code actually fires).
     # GROUP 2 — superseded by E1001 parse:declaration ('expected a type declaration at top
     # level'), which carries the same information minus the EXPORT context.
     # 9027: ErrorMessage(
@@ -6989,7 +6982,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         9020,
         "major",
         "module:duplicate-dependency",
-        "Dependency listed more than once in dependencies.json",
+        "Dependency listed more than once in the module manifest",
         '[{ "path": "../libA" }, { "path": "../libA" }]',
         '[{ "path": "../libA" }]',
         None,
@@ -7058,12 +7051,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "empty": "file is empty",
             "no_declaration": "file has content but declares no type",
             # A FOREIGN-only file is the shape that used to escape this check
-            # entirely and hit an uncoded raise in _validate_file_org (#57).
+            # entirely and hit an uncoded raise in _validate_file_org.
             "foreign_only": "FOREIGN declarations without a type to attach to",
         },
     ),
     # 9029 (single-mode-no-start) and 9030 (single-mode-multiple-start) were
-    # RETIRED with the legacy single-file analyzer (Bug #323): single-file mode
+    # RETIRED with the legacy single-file analyzer: single-file mode
     # is now analyzed as a degenerate module, so its entry-point checks share
     # module mode's E9015 (no entry) / E9016 (multiple entries) instead of these
     # bespoke duplicates. A no-start single file is now a legitimate
@@ -7078,10 +7071,10 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # ── Entry point (§21): an executable module names its entry class (which
+    # ── Entry point (I.N.c.v): an executable module names its entry class (which
     # IMPLEMENTS TaskStarter and declares INIT(String[] argv)) in the manifest's
-    # "entrypoint" key (`<module>::<Class>::start`, epm-upgrade-design Part E,
-    # 2026-10-08), or — only when the key is absent — in a sibling
+    # "entrypoint" key (`<module>::<Class>::start`), or — only when the key is
+    # absent — in a sibling
     # entrypoint.json. 9032-9035 and 9055-9059 cover the key's and the file's
     # own shape; the semantic checks against the program AST (class
     # exists, implements TaskStarter, has INIT(String[] argv)) live
@@ -7111,23 +7104,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "Change the target to `executable`",
         ),
     ),
-    # 9034 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: entrypoint.json is never read (program-entry design §6), so it cannot be malformed.
-    # 9034: ErrorMessage(
-    #     9034, "major", "module:entrypoint-json-malformed",
-    #     'entrypoint.json must be a JSON object',
-    #     '// entrypoint.json: { "class": Main }     // unquoted, not valid JSON',
-    #     '// entrypoint.json: {"class": "Main"}',
-    #     None, "I.N",
-    # ),
-    # 9035 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: entrypoint.json is never read, so it cannot lack a class.
-    # 9035: ErrorMessage(
-    #     9035, "major", "module:entrypoint-json-missing-class",
-    #     "entrypoint.json must declare a string 'class' field",
-    #     '// entrypoint.json: {"version": "1.0"}     // no class field',
-    #     '// entrypoint.json: {"class": "Main"}',
-    #     None, "I.N",
-    # ),
-    # ── Entry-class semantic checks (§21). 9036-9038 fire after parse +
+    # ── Entry-class semantic checks (I.N.c.v). 9036-9038 fire after parse +
     # analyze when the manifest's named class is cross-referenced against
     # the program AST.
     9036: ErrorMessage(
@@ -7154,15 +7131,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # 9038 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: the entry class takes no INIT(argv) any more; argv reaches a program only through TaskStarterWithOptions.
-    # 9038: ErrorMessage(
-    #     9038, "major", "module:entry-class-missing-init-argv",
-    #     "Entry class must declare INIT(String[] argv)",
-    #     '// CLASS Main IMPLEMENTS TaskStarter {\n//     METHOD start() RETURNS STATUS { ... }\n// }',
-    #     '// CLASS Main IMPLEMENTS TaskStarter {\n//     INIT(String[] argv) { }\n//     METHOD start() RETURNS STATUS { ... }\n// }',
-    #     None, "I.N",
-    # ),
-    # ── The manifest "entrypoint" key (epm-upgrade-design Part E, 2026-10-08).
+    # ── The manifest "entrypoint" key.
     # Fired by driver/manifests.py:_parse_entrypoint_key and
     # load_entrypoint_manifest, anchored on the key in the manifest. The short
     # forms are W9059 (WARNING_MESSAGES), not an error.
@@ -7196,18 +7165,6 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # 9058 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: entrypoint.json is never read, so it cannot disagree with the manifest key.
-    # 9058: ErrorMessage(
-    #     9058, "major", "module:entrypoint-key-disagrees-with-file",
-    #     'manifest "entrypoint" and entrypoint.json name different classes',
-    #     '// app.json: "entrypoint": "app::Main::start" with entrypoint.json {"class": "App"}',
-    #     '// remove entrypoint.json, or make the two name the same class',
-    #     None, "I.N",
-    #     options=(
-    #         "Remove `entrypoint.json`",
-    #         "Make both name the same class",
-    #     ),
-    # ),
     # ── 9060  the manifest "thread-stack-size" key (M5.D) ─────────────────────
     9060: ErrorMessage(
         9060,
@@ -7219,7 +7176,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # Program entry (docs/specifications-drafted/program-entry-design.md §2): the
+    # Program entry: the
     # `entrypoint` object and its `options` block, checked from the manifest alone.
     # The words themselves live in ONE table, driver/manifests.py ENTRYPOINT_WORDS.
     9069: ErrorMessage(
@@ -7242,7 +7199,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # LENS_LOWERING_DESIGN.md Q22: every class a lens can hold has a case in every
+    # Every class a lens can hold has a case in every
     # dispatcher of that lens. Internal — exempt from the battery like E9039: it
     # fires only if the compiler's own catalog is wrong (verify/dispatch_plan.py).
     9072: ErrorMessage(
@@ -7336,17 +7293,17 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # The type-identity invariant (2026-10-14). Every TypeId leaving the verifier
+    # The type-identity invariant. Every TypeId leaving the verifier
     # names its module: the declaring module, or the marker for a type no module
     # declares (`<language>`, `<template>`, FOREIGN). A blank or `?` module means
     # some mint site never asked where its type was declared — two same-named types
     # could then collide, which is the one thing TypeId exists to prevent. Fired by
     # verify/type_id_modules; like E9039 it is a compiler defect to report, and the
     # detail prints the IR node path so the mint site can be found.
-    # #76 §7 (plan Phase 5): a consumer instantiates a dependency's template from
-    # the declaration the dependency PUBLISHES (D-b). A dependency built before
+    # A consumer instantiates a dependency's template from the declaration the
+    # dependency PUBLISHES. A dependency built before
     # publication carries only the signature, and there is nothing to instantiate.
-    # #76 §9.2: an instance's FILE name is its symbol's stem plus four hex digits of
+    # An instance's FILE name is its symbol's stem plus four hex digits of
     # SHA-256(symbol). Two instances whose file names are equal under case-folding
     # would write one file on a case-insensitive filesystem — a clash is refused,
     # never overwritten. Reported at the second instance's instantiation site.
@@ -7357,12 +7314,12 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "the module's C catalog is missing or out of date",
         "// evc run on a module whose build/c-catalog.json was never made",
         "// Build through epm (`epm build <module>`), which makes the catalog first,\n"
-        "// or run `python3 epm/tools/c_catalog.py <module> --force`",
+        "// or run `python3 epm/tools/c_catalog.py <module>` first",
         None,
         "I.N",
         options=(
             "Build the module with epm or make, which make the catalog before evc runs",
-            "Make it by hand: python3 epm/tools/c_catalog.py <module> --force",
+            "Make it by hand: python3 epm/tools/c_catalog.py <module>",
         ),
         # A missing FILE, not a line of source: rendered `in <path>`, never `:0:0`.
         scope="resource",
@@ -7397,7 +7354,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "II.N",
     ),
-    # Bug #200 — the second-gen (evir) emitter's catch-all: any construct that
+    # The evir emitter's catch-all: any construct that
     # reaches IR construction with no resolved type / no lowering becomes THIS
     # located diagnostic, never a raw Python IrBuildError traceback. By the
     # phase contract a well-formed program is already known-legal here, so this
@@ -7413,9 +7370,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "II.N",
     ),
-    # Bug #202 — module-vs-kernel name collisions. Previously raw `ValueError`
-    # tracebacks; now located CES diagnostics (same remedy as the #182–#186
-    # cluster).
+    # Module-vs-kernel name collisions, as located CES diagnostics rather than
+    # raw `ValueError` tracebacks.
     9040: ErrorMessage(
         9040,
         "major",
@@ -7534,9 +7490,9 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "// rebuild the dependency (the .evir is a derived artifact, never hand-edited)",
         None,
         "I.N",
-        # A RESOURCE diagnostic (Brian, 2026-10-22): it is about a FILE, the sidecar,
+        # A RESOURCE diagnostic: it is about a FILE, the sidecar,
         # not a token, so it renders `in <that .evir>` and never a file:line. The
-        # detail names the dependency and, for a format bump, both versions (gh #475).
+        # detail names the dependency and, for a format bump, both versions.
         scope="resource",
         options=(
             "Rebuild the dependency",
@@ -7564,28 +7520,23 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "major",
         "module:native-dep-not-found",
         "native dependency not found — buildFlags reference a missing ${PREFIX}",
-        # Library-neutral on purpose: the entry served an OpenSSL and a BLAS
-        # situation; the BLAS one is a DEAD-CANDIDATE (2026-11-29), see below.
+        # Library-neutral on purpose: the entry serves any library's missing
+        # ${PREFIX}; OpenSSL is the one situation that fires it.
         '// <Module>.json: "linker": ["-L${SOMELIB_PREFIX}/lib"]  // never resolved',
         "// install the library, or set the ${...}_PREFIX variable to an existing install",
         None,
         "I.N",
         situations={
             "openssl": "OpenSSL not found for ${OPENSSL_PREFIX}",
-            # DEAD-CANDIDATE 2026-11-29 — its only fire site (build_flags.py, the
-            # platform-blind ${BLAS_PREFIX} search) is commented out; BLAS is epm's.
-            # "blas": "OpenBLAS/LAPACKE not found for ${BLAS_PREFIX}",
         },
         scope="resource",
     ),
-    # 9044-9050 (#57) — the build driver's own §17 failures. Every one of these
-    # reached the developer as a raw Python TRACEBACK before being wired; none
-    # is a grammar error, so the parser cannot own them. 9006/9029/9030 are
-    # RETIRED and were not reused.
-    # 2142 (#57) — UNSAFE.<name> naming no known UNSAFE primitive. E2103 also
+    # 9044-9050 — the build driver's own module failures (I.N.b, I.N.c). None is a grammar error, so
+    # the parser cannot own them. 9006/9029/9030 are RETIRED and were not reused.
+    # 2142 — UNSAFE.<name> naming no known UNSAFE primitive. E2103 also
     # fires for the bare name, but it cannot say WHICH names are legal; the
     # valid set rides on detail= at the fire site.
-    # 1156-1162 (#57) — parse-shape failures in stmt_control. Twelve sites,
+    # 1156-1162 — parse-shape failures in stmt_control. Twelve sites,
     # SEVEN codes: several pairs share one remedy exactly (a missing DO is a
     # missing DO whether the arm tested VALID or a condition), and a code
     # carries one `corrected`, so those pairs collapse and vary by `situation`.
@@ -7594,11 +7545,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # text said "unterminated FOREIGN block — expected }" — wrong construct AND
     # wrong delimiter. (FOREIGN_TYPE is itself deprecated, E6063; this names
     # what the code actually guards rather than what the message claimed.)
-    # 1168-1171 (#57) — decl_toplevel. Pairs again: "only on FOREIGN BIND" is
+    # 1168-1171 — decl_toplevel. Pairs again: "only on FOREIGN BIND" is
     # one remedy whether the modifier was SETS_ERRNO or the owned-return
     # marker, and "you wrote it twice" is one remedy either way.
-    # 1172-1175 (#57) — decl_class.
-    # 1174, 1176-1181 (#57) — the tail: tokens, expr, typeref, decl_method, shell.
+    # 1172-1175 — decl_class.
+    # 1174, 1176-1181 — the tail: tokens, expr, typeref, decl_method, shell.
     1174: ErrorMessage(
         1174,
         "major",
@@ -7750,7 +7701,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "owned_return": "the `$*` / `$(...)` marker requires FOREIGN BIND",
         },
     ),
-    # WIDENED the same session it was added (#57): a duplicated CONSTANT on a
+    # WIDENED: a duplicated CONSTANT on a
     # field is the same rule as a duplicated SETS_ERRNO on a FOREIGN BIND —
     # "you wrote it twice, remove one". `corrected` states the rule instead of
     # transcribing one construct's fix, so the entry serves every modifier.
@@ -7936,7 +7887,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # would reintroduce the silently-wrong-size defect the floor forbids.
     #
     # ONE code, not three. A "no arithmetic" and a "not storable" code were
-    # drafted and dropped as UNREACHABLE (measured 2026-08-06): a local decl is
+    # drafted and dropped as UNREACHABLE (measured): a local decl is
     # a parse error, a class field is E1008, and every remaining position is a
     # declaration this code rejects first — so no C-ABI value can ever reach
     # arithmetic or storage to be diagnosed there. Shipping an un-fireable code
@@ -7962,7 +7913,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # 6079 (#57) — the CREATE SHORTCUT (`CREATE()`, concrete type inferred from
+    # 6079 — the CREATE SHORTCUT (`CREATE()`, concrete type inferred from
     # the LHS) cannot work when the LHS is an interface or ABSTRACT CLASS:
     # there is nothing to infer. Distinct from 6029 "cannot instantiate an
     # ABSTRACT CLASS" — the type is fine here, only the shortcut form is not,
@@ -7977,7 +7928,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.J",
     ),
-    # ── GROUP membership (#14) ────────────────────────────────────────────
+    # ── GROUP membership ──────────────────────────────────────────────────
     # A GROUP is a set of TYPE NAMES, declared externally to its elements. The
     # three below are the ways that set can fail to mean anything; all three
     # were previously either silent or an unlocated crash.
@@ -8061,7 +8012,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # gh #191 — the SECOND way a borrow is created. E6048 covers a borrow made by
+    # The SECOND way a borrow is created. E6048 covers a borrow made by
     # a `=@` STATEMENT, where the borrow and its source sit in one method. This
     # covers a borrow made by an ARGUMENT: a named place handed to a parameter the
     # callee stores into a field, which keeps it for the holder's whole lifetime.
@@ -8086,7 +8037,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
             "owner_assign": "reassigning a source a constructed object borrows",
         },
     ),
-    # gh #213 — the METHOD mirror of E6009. Separate code, not a widened E6009:
+    # The METHOD mirror of E6009. Separate code, not a widened E6009:
     # that entry is `oop:private-field` and reads "Class field is private", which
     # names the wrong kind of member on a call, and the remedy differs — a private
     # field wants an accessor, a private method wants to stop being private or to
@@ -8101,21 +8052,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # RETARGETED 2026-08-20 (DESIGN_QUEUE #13). Was
-    # `module:language-version-invalid` — "must be 1.x or 2.0" — back when the
-    # key selected a rule set. The split is gone, so the key means nothing; this
-    # now reports it as obsolete. Fires for any value other than "2.0" ("1.x"
-    # included, which the old wording accepted); silent for "2.0" and absence.
-    # 9045 — RETIRED 2026-10-30 (program-entry design). DEAD-CANDIDATE 2026-10-30: `language_version` is
-    # removed from every manifest (script C), so a value to diagnose no longer exists.
-    # 9045: ErrorMessage(
-    #     9045, "major", "module:language-version-obsolete",
-    #     'language_version is obsolete — Envzn has a single rule set',
-    #     '// mymod.json: { "language_version": "1.x" }   // the 1.x rule set is gone',
-    #     '// delete the key — every module compiles under the same rules',
-    #     None, "I.N",
-    # ),
-    # RETIRED 2026-11-19 (gh #386, Brian) — a library's methods are its own business:
+    # RETIRED — a library's methods are its own business:
     # one named `start`, with or without `String[] argv`, claims nothing. E9033 refuses
     # a library whose manifest names an entry. Its battery case is parked in
     # compiler-battery/_retired/.
@@ -8166,7 +8103,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # #34 Layer A. A manifest's buildFlags reach `clang++ -c` verbatim — both the
+    # A manifest's buildFlags reach `clang++ -c` verbatim — both the
     # `compiler` AND the `linker` key — so `-fplugin` is arbitrary code execution
     # at the developer's build time. The sanctioned route to native code is
     # FOREIGN BIND + a nativeSources TU, which is gated; a raw toolchain flag is
@@ -8181,10 +8118,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         "// Declare native code with FOREIGN BIND + a nativeSources TU;\n"
         "// keep buildFlags to -I / -L / -l / -D",
         # I.N (modules + files) is the manifest's home, and the anchor every
-        # sibling manifest diagnostic uses (E9003 / E9044 / E9050). NOT the #34
-        # design doc: that reasoned correctly that no NEW Article I text is
-        # required, but a code still needs a home a developer can follow, and a
-        # drafted design is not one. The conformance ratchet caught the swap.
+        # sibling manifest diagnostic uses (E9003 / E9044 / E9050): a code needs a
+        # home a developer can follow.
         None,
         "I.N",
     ),
@@ -8215,13 +8150,13 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.N",
     ),
-    # #36b read-path containment, Phase 2. Phase 1 (E9052) bounds what a module
+    # Read-path containment. E9052 bounds what a module
     # reads of ITSELF; this bounds where it may say its DEPENDENCIES live. A dep
     # `path` was resolved but never bounded, and everything downstream of that one
     # value is a read: the dep's manifest, its .headers, its .evir sidecar, and
     # the -I include dirs handed to clang.
     #
-    # A SEPARATE code from E9052 because the remedy differs. Phase 1 says "move
+    # A SEPARATE code from E9052 because the remedy differs. E9052 says "move
     # the file inside the module folder"; here the file is a whole dependency that
     # legitimately lives elsewhere, and the fix is to install it so it resolves by
     # name — which is what the catalog contract's one-remedy-per-code rule is for.
@@ -8268,11 +8203,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
     # ── 2135-2149  the `binary` octet's own rules (I.D.i) ──────────────────────
     # An octet is a BIT PATTERN, not a number. Assignment, `+`/`-` (an offset
     # within the octet space), the keyword bitwise operators and comparison are
-    # defined on it; nothing else is. 2135-2137 shipped as WARNINGS on 2026-08-29
-    # so the corpus could be measured; they became ERRORS on 2026-09-08 (Brian,
-    # Phase 4c of the literal-typing design) together with the five codes that
-    # follow them — the code NUMBERS did not move, so every battery case written
-    # against the warnings stayed valid.
+    # defined on it; nothing else is. 2135-2137 are ERRORS, together with the five
+    # codes that follow them.
     2135: ErrorMessage(
         2135,
         "error",
@@ -8303,8 +8235,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D.i",
     ),
-    # The five refusals of 2026-09-08, each a sentence a developer can act on
-    # rather than the generic E10096/E2002 that used to answer for an octet:
+    # The five refusals, each a sentence a developer can act on
+    # rather than the generic E10096/E2002:
     #   2139  an octet is not a NUMBER      — implicit widening out, arithmetic
     #                                         against a non-integer, unary minus
     #   2144  an octet is not a COUNTER     — FOR counter/start/bound/step, index
@@ -8321,13 +8253,11 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D.i",
     ),
-    # Phase 8, 2026-09-18 — GENERALIZED from the octet to "an octet or a code
-    # point". Brian's char ruling B3: a `char` in a counter or index position is
+    # Covers "an octet or a code point": a `char` in a counter or index position is
     # the same refusal for the same reason (counting asks what a value is WORTH,
     # and neither a bit pattern nor a code point is worth anything), so one code
     # states one rule and the text names both.
-    # Phase 8 family #3 (2026-09-19) — GENERALIZED a FOURTH time, to add the
-    # FLOAT in an INDEX position (Brian's ruling R7a). `xs[f]` asks what sits 2.5
+    # It also covers the FLOAT in an INDEX position. `xs[f]` asks what sits 2.5
     # elements into an array; C++ answers by truncating toward zero in silence.
     # A float is no more an index than a boolean is, and the reason is the one
     # this code has always given: an index asks WHICH POSITION, and only a whole
@@ -8408,8 +8338,8 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D.i",
     ),
-    # ── 2152  a boolean is not a number (I.D.i(b.iii), Brian 2026-09-19) ─────
-    # Phase 8 family #4. The boolean matrix admitted `boolean + <any integer or
+    # ── 2152  a boolean is not a number (I.D.i(b.iii)) ───────────────────────
+    # Without it the boolean matrix admits `boolean + <any integer or
     # float>` in all three slots, and `boolean r = i32 + i64` besides — both
     # halves of one hole: a truth value has no magnitude, so it can neither be
     # an operand of arithmetic nor the slot an arithmetic result lands in. A NEW
@@ -8440,8 +8370,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D.i",
     ),
-    # Phase 8, 2026-09-18 — GENERALIZED from the octet to "an octet or a code
-    # point" (Brian's char ruling B3). `IF c THEN` asks which code point counts
+    # Covers "an octet or a code point". `IF c THEN` asks which code point counts
     # as true, which is the same unanswerable question `IF b THEN` asks.
     2149: ErrorMessage(
         2149,
@@ -8466,7 +8395,7 @@ ERROR_MESSAGES: dict[int, ErrorMessage] = {
 
 # ── Warnings (codes 8001, 10001–10099) ────────────────────────────────────────
 
-# ── Lint-only advisory warnings (linter-design.md "build = errors only") ──────
+# ── Lint-only advisory warnings ("build = errors only") ───────────────────────
 # These style/idiom advisories are produced by CORE analyzer passes (so they
 # share the build's symbol/type tables), but they are *advice*, not defects —
 # emitting them on every normal build was the "embarrassing warning volume" a
@@ -8498,9 +8427,8 @@ LINT_ONLY_WARNINGS: frozenset[int] = frozenset(
 
 # ── Strict-tier advisories (`envzn lint --lint-strict`) ───────────────────────
 # A SECOND axis on top of LINT_ONLY_WARNINGS, and deliberately NOT `--strict`:
-# that flag promotes warn/info → error (severity + exit code, linter-design.md
-# §2 table) and says nothing about which checks run. This set is the reverse —
-# it widens COVERAGE and leaves severity alone.
+# that flag promotes warn/info → error (severity + exit code) and says nothing
+# about which checks run. This set is the reverse — it widens COVERAGE and leaves severity alone.
 #
 # Membership test: "is this a defect, or is this an opinion?" Everything here is
 # a house-style preference a reasonable author can decline. They were quiet
@@ -8521,7 +8449,7 @@ STRICT_ONLY_WARNINGS: frozenset[int] = frozenset(
         10040,  # large-class
     }
 )
-# W10020 joined 2026-08-10. A one-element array literal is not a smell: wrapping
+# W10020 is here because a one-element array literal is not a smell: wrapping
 # a scalar so it can be handed to an array-taking API is ordinary, correct code —
 # `CharWidthConverter` builds `char32[] cps = [cp]` precisely to call
 # `UTFCodec.encodeToUTF8`, which takes a code-point ARRAY. Nothing distinguishes
@@ -8530,14 +8458,14 @@ STRICT_ONLY_WARNINGS: frozenset[int] = frozenset(
 # a correction in syntax that does not parse, which is how it sent a reader
 # hunting for a bug that was never there.
 #
-# W10017 joined 2026-08-10. "Take an enum instead of a boolean parameter" is a
+# W10017: "Take an enum instead of a boolean parameter" is a
 # DESIGN decision belonging to the author of the signature, not a defect the
 # compiler can adjudicate: a boolean parameter is the right shape whenever the
 # argument really is a two-state predicate, and the enum only pays off when the
 # call site would otherwise read as a bare `TRUE`. Same LSP economics as the
 # rest of this set — 35 fires across the kernel alone, permanently squiggled.
 #
-# W10025 joined 2026-08-10, for the reason that created this set rather than a
+# W10025 is here for the reason that created this set rather than a
 # new one. "Field set in INIT, never written again" is not a smell in Envzn — it
 # is the immutable-by-default norm (fields are private + immutable unless
 # declared otherwise), so the check fires on the RECOMMENDED state and points
@@ -8572,7 +8500,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.D",
     ),
-    # ── 2067  Return-slot-unused (info; demoted from error 2026-05-14) ────────
+    # ── 2067  Return-slot-unused (info; demoted from error) ───────────────────
     # Was a hard error (E2067) under 1.x's comma-multi-return discipline.
     # Pipe-XOR returns intentionally leave most slots unreferenced — the
     # populated slot is named in `RETURN (slot)` and the rest default
@@ -8590,13 +8518,12 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         None,
         "I.K",
     ),
-    # ── 4106 / 4108  V1 Part H — structured-concurrency scope contract ────────
+    # ── 4106 / 4108  structured-concurrency scope contract ────────────────────
     # E4106 fires on every DETACHED CONCURRENT { … } use. The form is the
     # deliberate escape hatch from the structured-scope contract; the
     # analyzer surfaces every site for review rather than silently allowing.
     # E4108 fires on un-yielding tight CPU loops inside CONCURRENT bodies —
-    # the task can't observe cancellation. Lands behind the full capture
-    # analysis in H.4.
+    # the task can't observe cancellation. Waits on the full capture analysis.
     4106: ErrorMessage(
         4106,
         "warning",
@@ -8639,7 +8566,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can fix it / (X) Exit",
         "I.D",
     ),
-    # ── 9059  the manifest "entrypoint" key in a short form (Part E) ──────────
+    # ── 9059  the manifest "entrypoint" key in a short form ───────────────────
     9059: ErrorMessage(
         9059,
         "warning",
@@ -8651,7 +8578,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "I.N",
     ),
     # ── 10001–10099  Style Warnings ────────────────────────────────────────────
-    # 10001 — SUPERSEDED 2026-06-27 by the `envzn lint` empty-block family
+    # 10001 — SUPERSEDED by the `envzn lint` empty-block family
     # (W10060–W10067, analyze/empty_block_diagnostics.py). No longer fired:
     # the 9 parser fire sites were removed so empty-block detection lives in
     # the analyzer (lint-only) per the phase-responsibility contract. Entry
@@ -8680,7 +8607,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
             "Use the value",
         ),
     ),
-    # 10003 — SUPERSEDED 2026-06-27 by E4001 (analyze/unreachable_diagnostics.py),
+    # 10003 — SUPERSEDED by E4001 (analyze/unreachable_diagnostics.py),
     # which fires as a build error over the full terminator set. No longer fired
     # (the parser site was removed). Entry kept reserved.
     10003: ErrorMessage(
@@ -8707,7 +8634,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         10005,
         "warning",
         "style:unused-param",
-        "method parameter is never used",
+        "parameter is never used",
         'METHOD run(int32 unused) { print("hi") }',
         "// Remove the parameter or use it",
         "(Y) Noted, continue / (N) Stop so I can fix it / (X) Exit",
@@ -8877,7 +8804,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can reconsider / (X) Exit",
         "I.J",
     ),
-    # 10021 — RETIRED 2026-08-02 (I.H.v.a.i, MATCH closed-set rule).
+    # 10021 — RETIRED (I.H.v.a.i, MATCH closed-set rule).
     # Counted WHEN arms against a DEFAULT that no longer exists.
     10022: ErrorMessage(
         10022,
@@ -8989,7 +8916,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can clean it up / (X) Exit",
         "I.E",
     ),
-    # 10033 — RETIRED 2026-10-28 (translate REQUEST_remove_coalesce.md).
+    # 10033 — RETIRED.
     # It flagged `??` beside IS VALID; with `??` gone there is one style.
     # Code is available for reuse.
     10034: ErrorMessage(
@@ -9022,16 +8949,21 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can refactor / (X) Exit",
         "I.I",
     ),
-    10037: ErrorMessage(
-        10037,
-        "warning",
-        "style:format-string-concat",
-        "String concatenates more than 3 literals",
-        'String msg = "Part " + part + " of " + total + " complete"',
-        'String msg := ("Part $1 of $2 complete")->format(part, total)',
-        "(Y) Noted, continue / (N) Stop so I can use format() / (X) Exit",
-        "I.D",
-    ),
+    # 10037 — RETIRED. `+` is not defined on String (I.F.vi(a)): a chain of string
+    # literals is E2060 however many pieces, so this warning could never apply to
+    # compiling code, and its own example did not compile. Its parser check is a
+    # DEAD-CANDIDATE in parse/parser/expr.py; the battery case is in
+    # compiler-battery/_retired/.
+    # 10037: ErrorMessage(
+    #     10037,
+    #     "warning",
+    #     "style:format-string-concat",
+    #     "String concatenates more than 3 literals",
+    #     'String msg = "Part " + part + " of " + total + " complete"',
+    #     'String msg := ("Part $1 of $2 complete")->format(part, total)',
+    #     "(Y) Noted, continue / (N) Stop so I can use format() / (X) Exit",
+    #     "I.D",
+    # ),
     10038: ErrorMessage(
         10038,
         "info",
@@ -9066,7 +8998,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can refactor / (X) Exit",
         "I.K",
     ),
-    # W10041 — RETIRED 2026-05-25. The new enum-value rules (implicit case
+    # W10041 — RETIRED. The enum-value rules (implicit case
     # takes previous_value + 1; explicit values may appear at any position;
     # duplicates allowed; first implicit case = 1) make "mixed raw values"
     # well-defined rather than a warning condition. The catalog entry is
@@ -9125,7 +9057,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can extract it / (X) Exit",
         "I.F",
     ),
-    # 10046 — RETIRED 2026-08-02 (I.H.v.a.i, MATCH closed-set rule).
+    # 10046 — RETIRED (I.H.v.a.i, MATCH closed-set rule).
     # `WHEN EMPTY:` was removed, so an empty one cannot occur.
     10047: ErrorMessage(
         10047,
@@ -9147,13 +9079,13 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         10050,
         "warning",
         "style:nested-type-unused",
-        "PRIVATE nested ENUM / STRUCT never used",
-        "CLASS UTFCodec { PRIVATE ENUM State { BEGIN, ERROR } /* never used */ }",
-        "CLASS UTFCodec { PRIVATE ENUM State { BEGIN, ERROR } METHOD step() RETURNS State { ... } }",
-        "(Y) Noted, continue / (N) Stop so I can remove the unused type / (X) Exit",
+        "PRIVATE member never used",
+        "CLASS Parser { PRIVATE METHOD helper() RETURNS int64 { RETURN (1) } /* never called */ }",
+        "CLASS Parser { METHOD run() RETURNS int64 { RETURN (helper()) } PRIVATE METHOD helper() RETURNS int64 { RETURN (1) } }",
+        "(Y) Noted, continue / (N) Stop so I can remove the unused member / (X) Exit",
         "I.K",
     ),
-    # ── 10060–10073  Lint-only advisory codes (linter-design.md §5 Tier A) ────
+    # ── 10060–10073  Lint-only advisory codes ─────────────────────────────────
     # Fired ONLY by `envzn lint`'s advisory detectors (never a normal build).
     # `prompt=None` — lint findings are collected, never interactive.
     10060: ErrorMessage(
@@ -9319,7 +9251,7 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, continue / (N) Stop so I can narrow it / (X) Exit",
         "I.I",
     ),
-    # 10092 — RETIRED 2026-09-26 (Brian). It reported each SHARED MUTABLE REFERENCE
+    # 10092 — RETIRED. It reported each SHARED MUTABLE REFERENCE
     # promoted to a refcounted `_ev_shared` owner; promotion is gone (an unprovable
     # one is E3048, verify/shared_ref_flow.py), so there is nothing left to report.
     # Its fire site in analyze/reference_field_diagnostics.py is commented out, and
@@ -9352,16 +9284,18 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "(Y) Noted, keep this order / (N) Stop so I can swap the loops / (X) Exit",
         "I.J",
     ),
-    10095: ErrorMessage(
-        10095,
-        "warning",
-        "type:implicit-char-conversion",
-        "implicit cross-char-type conversion may change the code unit",
-        "char16 u = c8     // c8 is a char8 (UTF-8 unit) — meaning may shift",
-        "char16 u = c8 INTO char16   // explicit (use AS for a narrowing)",
-        None,
-        "I.D",
-    ),
+    # 10095 — RETIRED. Superseded by E10096, which refuses every cross-width char
+    # conversion. Code available for reuse.
+    # 10095: ErrorMessage(
+    #     10095,
+    #     "warning",
+    #     "type:implicit-char-conversion",
+    #     "implicit cross-char-type conversion may change the code unit",
+    #     "char16 u = c8     // c8 is a char8 (UTF-8 unit) — meaning may shift",
+    #     "char16 u = c8 INTO char16   // explicit (use AS for a narrowing)",
+    #     None,
+    #     "I.D",
+    # ),
     10097: ErrorMessage(
         10097,
         "warning",
@@ -9371,5 +9305,25 @@ WARNING_MESSAGES: dict[int, ErrorMessage] = {
         "int16 c = a + a    // widen the receiver, or mask/convert the operands",
         None,
         "I.F",
+    ),
+    10098: ErrorMessage(
+        10098,
+        "warning",
+        "oop:modify-without-effect",
+        "a MODIFY method that changes nothing",
+        "CLASS Pair {\n    int64 a\n    int64 b\n    MODIFY METHOD total() RETURNS int64 { RETURN (.a + .b) }\n}",
+        "CLASS Pair {\n    int64 a\n    int64 b\n    METHOD total() RETURNS int64 { RETURN (.a + .b) }   // drop MODIFY\n}",
+        None,
+        "I.K",
+    ),
+    10099: ErrorMessage(
+        10099,
+        "warning",
+        "concurrency:blocking-under-lock",
+        "a call that may block, made while holding a lock",
+        "SYNCHRONIZED .gate {\n    .sent = .sent + 1\n    $? = .out->send(.sent)    // waits while the channel is full, holding .gate\n}",
+        "int64 n = 0\nSYNCHRONIZED .gate {\n    .sent = .sent + 1\n    n = .sent            // copy what you need under the lock\n}\n$? = .out->send(n)       // send outside it",
+        None,
+        "I.L",
     ),
 }

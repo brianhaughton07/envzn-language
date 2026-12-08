@@ -1,5 +1,5 @@
 # ────────────────────────────────────────────────────────────────────────────
-# parse/parser/_surface.py — ParserSurface: a TYPE_CHECKING-only declaration of
+# compiler/parse/parser/_surface.py — ParserSurface: a TYPE_CHECKING-only declaration of
 # the fused Parser surface that the 7 parse mixins share through `self`.
 #
 # The Data Science Group, LLC (c) 2026
@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import TypeVar, TYPE_CHECKING, Any
 
-_SpannedT = TypeVar("_SpannedT")  # #15 Phase 2
+_SpannedT = TypeVar("_SpannedT")
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import *  # noqa: F401,F403
@@ -46,7 +46,7 @@ if TYPE_CHECKING:
         _parent_args_sink: list
         _method_depth: int
         _nest_depth: int
-        _open_scopes: list[tuple[int, int, str]]
+        _open_scopes: list[tuple[int, int, str, Token]]  # line, col, kind, opening token
         _user_group_names: set[str]
         # The C ABI type names (`C.size_t`, …); a class constant on TypeRefMixin.
         _C_ABI_TYPE_NAMES: frozenset[str]
@@ -87,8 +87,8 @@ if TYPE_CHECKING:
         ) -> None: ...
         def advance(self) -> Token: ...
         def expect(self, kind: TK, value: str | None = None) -> Token: ...
-        # #15 Phase 2 — declared here so the mixins type-check against the
-        # fused surface; the implementation lives in shell.py.
+        # Declared here so the mixins type-check against the fused surface; the
+        # implementation lives in shell.py.
         def spanned(self, node: _SpannedT, start_tok: Any) -> _SpannedT: ...
         def parse_assert(self) -> AssertStmt: ...
         def parse_block(self, scope_kind: str = "block") -> list[Stmt]: ...
@@ -100,8 +100,6 @@ if TYPE_CHECKING:
         def parse_expr(self) -> Expr: ...
         def parse_field_decl(self) -> FieldDecl: ...
         def parse_for(self) -> "ForStmt | ForInStmt | CStyleForStmt | NdForEachStmt": ...
-        # DEAD-CANDIDATE 2026-10-12 see stmt_control.parse_foreach (FOREACH withdrawn).
-        # def parse_foreach(self) -> ForEachStmt: ...
         def parse_hotloop(self) -> Any: ...
         def parse_if(self) -> IfStmt: ...
         def parse_init(self) -> InitDecl: ...

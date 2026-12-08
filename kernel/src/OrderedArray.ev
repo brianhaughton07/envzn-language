@@ -1,5 +1,5 @@
 /*
- OrderedArray.ev — opaque-size, ordered, indexable collection.
+ OrderedArray.ev — the OrderedArray[T] class, a sortable, comparable Array[T].
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,80 +9,26 @@
 MODULE ENVZN
 
 
-/// Opaque-size, ordered, indexable collection.
+/// An Array[T] of comparable elements that can sort itself and search, and is
+/// itself Comparable and Equatable. Choose it over Array when the elements
+/// must be sorted or compared.
 ///
-/// The foundation collection class. Stack, Queue, Deque, LinkedList,
-/// Set, and SortedList all compose on top of Array's storage; the
-/// hash-based collections (Dictionary) keep their own backing.
-///
-/// Element access is by integer index in 0..length-1. Out-of-bounds
-/// reads raise IndexOutOfBoundsError; out-of-bounds writes raise the
-/// same. Mutation methods come in move and copy pairs:
-///
-///   - append(value)     — move; consumes value
-///   - appendCopy(value) — DEEP COPY; value stays valid
-///   - setAt(i, value)   — move
-///   - setAtCopy(i, v)   — DEEP COPY
-///   - insertAt(i, v)    — move
-///   - insertAtCopy(i,v) — DEEP COPY
-///
-/// For class-typed T, COPY routes through Cloneable.clone(); T must
-/// implement Cloneable for any *Copy method to be reachable.
-///
-/// Removal:
-///
-///   - popFirst() / popLast() — return the removed element as T;
-///                               EMPTY if empty; ownership transfers
-///                               to the caller.
-///   - remove(i)               — destroys the element in place.
-///   - clear()                 — destroys all elements.
-///
-/// Inspection without removal:
-///
-///   - peekFirst() / peekLast() — return REFERENCE T handles into
-///                                 the underlying storage along with
-///                                 a STATUS. The handle is valid only
-///                                 while no mutation occurs.
-///
-/// Iteration:
-///
-///   - iterator() returns a BidirectionalIterator OF T at position 0.
-///     Multiple iterators on the same Array are independent.
-///
-/// Sorting and search:
-///
-///   - sort()      — in-place; requires T IMPLEMENTS Comparable[T].
-///   - contains(v) — linear scan; requires T IMPLEMENTS Equatable[T].
-///
-/// Functional transforms (map / filter / reduce) are pure-Envzn loops
-/// over the element domain and return new Arrays.
-///
-/// The storage shorthand `T[]` is the same physical layout as
-/// Array[T]; the difference is API surface. `T[]` exposes only the
-/// minimal value-array surface (subscript read + HWM write proxy,
-/// `.length`, `.capacity`, `clear()`, `remove(i)`, `iterator()`);
-/// Array[T] does the richer work (append / insertAt / count / sort …)
-/// on top of that surface and maintains a public `length` field. The
-/// sole developer-visible difference between `int32[]` and an object
-/// `T[]` is that object elements must relocate with `:=` (a move),
-/// never a plain `=`.
+/// Arrays compare lexicographically. Shuffling, inherited from Array, does
+/// not keep the order.
 TEMPLATE: GIVEN TYPE T IS (Cloneable AND Comparable[T] AND Equatable[T]), 
                           PRIMITIVE (EXCEPT opaque,boolean,complex):
 FINAL CLASS OrderedArray[T] EXTENDS Array[T] 
                             IMPLEMENTS Comparable[OrderedArray OF T], 
                                     Equatable[OrderedArray OF T] {
 
-    /// Deep copy. Each element is cloned via T->clone(); T must
-    /// implement Cloneable when T is a class type.
-    /// For T IS Inoperative (`opaque` only today): returns
-    /// an empty Array — Inoperative values are opaque so we can't
-    /// preserve them on clone.
+    /// Returns a deep copy, cloning every element in order.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     OVERRIDE METHOD clone() RETURNS OrderedArray[T] {
         int64 len = size()
         OrderedArray[T] result := CREATE OrderedArray[T](len)
-        // Direct index walk (no heap iterator): bind each element by reference
-        // and deep-copy it in. `.data[i]` by-reference + DUPLICATE is exactly
-        // the per-element op the iterator performed, minus the allocation.
+        // An index walk: no iterator to allocate.
         FOR i = 0 UNTIL len {
             REFERENCE T value =@ .data[i]
             result->append(DUPLICATE value)
@@ -90,30 +36,23 @@ FINAL CLASS OrderedArray[T] EXTENDS Array[T]
         RETURN (result)
     }
 
-    /// Default constructor
+    /// Creates an empty array.
     INIT() {}
 
-    /// for presized Stack allocation
+    /// Creates an empty array with room for presized elements before it grows.
     INIT(int64 presized) {
         SUPER(presized)
     }
 
     CLEANUP {
-        // No-op. The storage auto-destructs; for class-typed T the
-        // owned objects cascade through their own destructors.
+        // Nothing to do: Array drops the elements.
     }
 
-    /// In-place insertion sort using T->isLessThan(other). T must
-    /// implement Comparable[T] — the compiler emits a clear "T does
-    /// not implement Comparable" diagnostic at instantiation otherwise.
-    /// Each element is walked down by swapping it with its left neighbour
-    /// while it is strictly smaller, so equal elements keep their order
-    /// (stable). No element is copied and no slot is ever empty: the old
-    /// form lifted the element out with `T key := .data[i]`, which is a move
-    /// from a reference (E6040) and silently deep-cloned every key.
-    /// O(n^2) worst case; acceptable for the small-N collections this
-    /// V1 kernel typically holds. A heap-or-merge-sort upgrade is a
-    /// V2 candidate if profiling demands it.
+    /// Sorts the elements in place, ascending, with a stable insertion sort.
+    /// Elements move by swap; nothing is copied.
+    ///
+    /// Cost:    O(n²) worst case; O(n) when already sorted.
+    /// Fails:   never.
     MODIFY METHOD sort() {
         int64 len = size()
         int64 i = 1
@@ -129,7 +68,7 @@ FINAL CLASS OrderedArray[T] EXTENDS Array[T]
                     WHEN T IMPLEMENTS Comparable[T] {
                         smaller = .data[j]->isLessThan(.data[j - 1])
                     }
-                    ELSE { // for primitives
+                    ELSE {
                         smaller = .data[j] < .data[j - 1]
                     }
                     IF smaller THEN {
@@ -145,14 +84,14 @@ FINAL CLASS OrderedArray[T] EXTENDS Array[T]
         }
     }
 
-    /// Linear scan for an element equal to `value`. T must implement
-    /// Equatable[T] for class T. O(n).
+    /// Whether an element equal to value is in the array, by linear scan.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD contains(REFERENCE T value) RETURNS boolean {
         int64 len = size()
         WHEN T IMPLEMENTS Equatable[T] {
-            // Class T: `_ev_unique<T>` has no element-wise `==`, so bind each
-            // element by reference (direct index walk, no heap iterator) and
-            // compare with Equatable.equals.
+            // A class T compares with equals.
             FOR i = 0 UNTIL len {
                 REFERENCE T elem =@ .data[i]
                 IF elem->equals(value) THEN {
@@ -162,8 +101,7 @@ FINAL CLASS OrderedArray[T] EXTENDS Array[T]
             RETURN (FALSE)
         }
         ELSE {
-            // Primitive T: linear index scan over the minimal storage
-            // surface (count() is not on the value-array surface).
+            // A primitive T compares with ==.
             FOR i = 0 UNTIL len {
                 IF .data[i] == value THEN {
                     RETURN (TRUE)
@@ -173,19 +111,16 @@ FINAL CLASS OrderedArray[T] EXTENDS Array[T]
         }
     }
 
-    /// Element-wise equality. Two arrays are equal when they are the same
-    /// length and every element at the same index is equal — which makes two
-    /// EMPTY arrays equal, the case the previous form got wrong: it seeded
-    /// `result = FALSE` and only ever set it TRUE from inside the element
-    /// loop, so a pair of empty arrays passed the length test, never entered
-    /// the loop, and were reported UNEQUAL.
+    /// Whether other has the same length and equal elements at each index.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD equals(REFERENCE OrderedArray[T] other) RETURNS boolean {
         int64 mylen = size()
         int64 otherlen = other->size()
         IF mylen != otherlen THEN {
             RETURN (FALSE)
         }
-        // at this point, both are the same length
         boolean result = TRUE
         WHEN T IMPLEMENTS Equatable[T] {
             int64 index = 0
@@ -211,16 +146,11 @@ FINAL CLASS OrderedArray[T] EXTENDS Array[T]
         RETURN (result)
     }
 
-    /// LEXICOGRAPHIC, the same order `String.isLessThan` settled on and for the
-    /// same reason. The first differing element decides; if neither array
-    /// differs through the shorter one's length, the shorter is less — so a
-    /// prefix sorts before what extends it.
+    /// Whether this array sorts before other, lexicographically: the first
+    /// differing element decides, and a prefix sorts before what extends it.
     ///
-    /// This returned `.length < other.length`. Length-first is a different
-    /// total order, not a cheaper route to this one: it ranks `[9]` below
-    /// `[1,1]` and calls every pair of same-length arrays equal-or-greater
-    /// regardless of content, which silently reorders any OrderedArray-keyed
-    /// RedBlackTreeDictionary and makes `sort()` over arrays-of-arrays wrong.
+    /// Cost:    O(min(n, m)).
+    /// Fails:   never.
     METHOD isLessThan(REFERENCE OrderedArray[T] other) RETURNS boolean {
         int64 shorter = size()
         int64 otherlen = other->size()

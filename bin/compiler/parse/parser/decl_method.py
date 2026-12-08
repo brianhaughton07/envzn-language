@@ -1,147 +1,30 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/decl_method.py — recursive-descent parser
+# compiler/parse/parser/decl_method.py — constants, INIT, methods, parameters, type names
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   DeclMethodMixin: local and class CONSTANTs, INIT and METHOD declarations,
+#   parameters, and the type-name helpers (qualified names, EXTENDS /
+#   IMPLEMENTS generic arguments, member names).
+#   One of the seven mixins that `shell.Parser` composes. It reads and writes the shared
+#   parser state through `self` (typed for mypy by `_surface.ParserSurface`).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   class DeclMethodMixin
+#     _is_constant_legal_type() / parse_local_constant()
+#     _parse_constant_literal() / _validate_constant_type_compat()
+#     _check_constant_literal_trailer()
+#     parse_init() / _parse_generic_method() / parse_method()
+#     parse_param()
+#     _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
+#     _parse_parent_type_arg() / _parent_arg_ref() / _parent_generic_args()
+#     _consume_parent_generic_args() / _consume_optional_generic_tail()
+#     _parse_member_name()
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.decl_method — constants, INIT, methods, parameters and type names."""
 
 from __future__ import annotations
 
@@ -223,7 +106,7 @@ class DeclMethodMixin(_MixinBase):
         return t.name in self._CONSTANT_LEGAL_TYPES
 
     def parse_local_constant(self) -> "VarDecl":
-        """Does:    parses a method-body `CONSTANT <type> <name> = <literal>` (Bug #97), with the
+        """Does:    parses a method-body `CONSTANT <type> <name> = <literal>`, with the
                  same rules as the class-field CONSTANT path of parse_field_decl: it reuses
                  _is_constant_legal_type, _parse_constant_literal, _check_constant_literal_trailer
                  and _validate_constant_type_compat.
@@ -469,11 +352,10 @@ class DeclMethodMixin(_MixinBase):
         }
     )
 
-    # CONSTANT plan Phase 3 (2026-04-30): RHS-vs-LHS type-compatibility
-    # table for E1084. Each LHS bare type-name maps to the set of literal
-    # AST classes accepted on the RHS. `IntLit` widens implicitly to
-    # float per the plan ("`CONSTANT float64 PI = 3` accepts the integer
-    # literal"); the reverse is rejected ("`CONSTANT int32 N = 3.14`
+    # CONSTANT RHS-vs-LHS type-compatibility table for E1084. Each LHS bare
+    # type-name maps to the set of literal AST classes accepted on the RHS.
+    # `IntLit` widens implicitly to float ("`CONSTANT float64 PI = 3` accepts
+    # the integer literal"); the reverse is rejected ("`CONSTANT int32 N = 3.14`
     # narrowing requires `Convert`"). Range-check for `int8` / `uint8`
     # etc. is V2-deferred — out-of-range literals fall through to the
     # C++ stage today. Built from primitives.py so adding a new active
@@ -684,7 +566,7 @@ class DeclMethodMixin(_MixinBase):
 
     def parse_init(self):
         """Does:    parses an INIT through _parse_init_unspanned and spans the result from its first
-                 token: the span-stamping wrapper (#15 Phase 2).
+                 token: the span-stamping wrapper.
         When:    _parse_class_body (decl_class.py), at INIT.
         Expects: nothing; the cursor is at INIT.
         Returns: the InitDecl, spanned; its hand-set `line` is kept.
@@ -703,7 +585,7 @@ class DeclMethodMixin(_MixinBase):
         Expects: nothing; the cursor is at INIT.
         Returns: the InitDecl with its parameters, body, line and doc comment; in headers mode with
                  no `{` following, a signature-only InitDecl with an empty body (a template
-                 published whole, D-b, #76 §7.4, carries its body and is parsed like any other).
+                 published whole carries its body and is parsed like any other).
         Mutates: self: consumes the declaration; `_method_depth` is raised for the body and lowered
                  again, also on an error.
         Fails:   never quietly.
@@ -715,7 +597,7 @@ class DeclMethodMixin(_MixinBase):
         SUPER" from a kernel class with an automatic INIT, and it false-positived on `EXTENDS Error`
         (Networking/NetworkError.ev).
         """
-        # P1a: source line of the INIT declaration.
+        # Source line of the INIT declaration.
         _init_decl_line = self.peek().line
         _init_doc = getattr(self.peek(), "doc_comment", "")
         self.expect(TK.KEYWORD, "INIT")
@@ -735,8 +617,8 @@ class DeclMethodMixin(_MixinBase):
                         at=comma_tok,
                     )
         self.expect(TK.RPAREN)
-        # `.headers` is signature-only, EXCEPT a template published whole (D-b,
-        # #76 §7.4): there a body follows, and it is parsed like any other.
+        # `.headers` is signature-only, EXCEPT a template published whole:
+        # there a body follows, and it is parsed like any other.
         if self.headers_mode and self.peek().kind != TK.LBRACE:
             return InitDecl(
                 params,
@@ -745,7 +627,7 @@ class DeclMethodMixin(_MixinBase):
                 source_file=self.source_file,
                 doc_comment=_init_doc,
             )
-        # Subgroup 9 (1029): mark in-method context for SELF gating.
+        # Mark in-method context for SELF gating (1029).
         self._method_depth += 1
         try:
             body = self.parse_block(scope_kind="method body")
@@ -761,17 +643,22 @@ class DeclMethodMixin(_MixinBase):
             _super_count = sum(1 for s in body if isinstance(s, SuperInitStmt))
             _first_is_super = isinstance(body[0], SuperInitStmt)
             _ln = self.tokens[self.pos - 1].line
+            _supers = [s for s in body if isinstance(s, SuperInitStmt)]
+            # At the offending SUPER: the second one, or the one that is not first.
+            _at = _supers[1] if _super_count > 1 else (_supers[0] if _supers else None)
+            _line = (getattr(_at, "line", 0) or _ln) if _at is not None else _ln
+            _col = (getattr(_at, "col", 0) or 0) if _at is not None else 0
             if _super_count > 1:
-                ces._ces.report_fatal(6033, self.source_file, _ln, 0)
+                ces._ces.report_fatal(6033, self.source_file, _line, _col, at=_at)
             elif _super_count == 1 and not _first_is_super:
-                ces._ces.report_fatal(6012, self.source_file, _ln, 0)
+                ces._ces.report_fatal(6012, self.source_file, _line, _col, at=_at)
         return InitDecl(
             params, body, line=_init_decl_line, source_file=self.source_file, doc_comment=_init_doc
         )
 
     def _parse_generic_method(self, t):
         """Does:    parses a `TEMPLATE: GIVEN ...:` qualifier line and the METHOD below it inside a
-                 CLASS, NAMESPACE or PRIMITIVE body (3C.0, serde #84), and binds the two: `TEMPLATE:
+                 CLASS, NAMESPACE or PRIMITIVE body, and binds the two: `TEMPLATE:
                  GIVEN TYPE T IS Serializable:` over `METHOD parse[T](String text) RETURNS (T value
                  | STATUS status)`.
         When:    _parse_class_body (decl_class.py) and parse_namespace_decl, at TEMPLATE.
@@ -842,7 +729,7 @@ class DeclMethodMixin(_MixinBase):
 
     def parse_method(self):
         """Does:    parses a METHOD or OPERATOR member through _parse_method_unspanned and spans the
-                 result from its first token: the span-stamping wrapper (#15 Phase 2).
+                 result from its first token: the span-stamping wrapper.
         When:    _parse_class_body (decl_class.py, for CLASS and PRIMITIVE bodies),
                  parse_namespace_decl, parse_conversions_decl and _parse_generic_method.
         Expects: nothing; the cursor is at the member's first modifier or keyword.
@@ -864,7 +751,7 @@ class DeclMethodMixin(_MixinBase):
     def _parse_method_unspanned(self) -> MethodDecl:
         """Does:    parses a method member: its modifiers (ABSTRACT, OVERRIDE, FINAL, DEPRECATED,
                  INTERNAL, AUTO, MODIFY, PRIVATE, PROTECTED), then `METHOD name[T...](params)
-                 [RETURNS ...] { body }` or `OPERATOR <symbol>(params) ...` (Brian, 2026-11-04).
+                 [RETURNS ...] { body }` or `OPERATOR <symbol>(params) ...`.
         When:    parse_method.
         Expects: nothing; the cursor is at the first modifier, METHOD or OPERATOR.
         Returns: the MethodDecl, with the modifiers in source order on `descriptors`. An operator's
@@ -885,21 +772,21 @@ class DeclMethodMixin(_MixinBase):
                  and is a SyntaxError with no CES engine where the code raises one. Warnings on a
                  bodied method: W10007 for more than seven parameters, W10017 for a plain boolean
                  parameter, W10022 / W10008 for a body over 50 / 100 statements, W10027 for a name
-                 that is not camelCase (compiler-written `__…__` names exempt, #193), W10029 for a
+                 that is not camelCase (compiler-written `__…__` names exempt), W10029 for a
                  value RETURN with no RETURNS clause.
 
-        ORDERING OPERATORS (2026-08-06, Brian). `<` `>` `<=` `>=` are declarable for the TWO
+        ORDERING OPERATORS. `<` `>` `<=` `>=` are declarable for the TWO
         DOORS pattern: a domain type whose ordering is PARTIAL — `Money`, where USD vs EUR has
         no answer without a rate — needs `a < b` (boolean, PANICs on a mismatch) beside
         `a->isLessThan(b)` (boolean | STATUS). A pipe-XOR cannot be the result of an operator
         in an `IF`, so the operator must be declarable directly. Declaring `OPERATOR <`
         alone is the recommended form: the emitter derives the other three from it.
 
-        The method-level type parameters come after the name (`METHOD parse[T](...)`, 3C.0,
+        The method-level type parameters come after the name (`METHOD parse[T](...)`,
         grammar V.6, I.K.vi.f); the older pre-name `METHOD [T] name(...)` form is accepted
         only in a PRIMITIVE body. The qualifier that binds T is attached by the caller.
         """
-        # P1a: source line of the method declaration (for #line injection
+        # Source line of the method declaration (for #line injection
         # at the method-body open in emitted .cpp).
         _method_decl_line = self.peek().line
         _method_doc = getattr(self.peek(), "doc_comment", "")
@@ -913,8 +800,8 @@ class DeclMethodMixin(_MixinBase):
         is_modify = False
         is_abstract = False  # ABSTRACT METHOD — no body; the subclass must implement it
         _descriptors: list[str] = []  # the keywords below, in source order (IDENTITY)
-        # Bug #24: INTERNAL is now accepted as a method modifier (§17 Visibility).
-        # Bug #23: AUTO is recognised as a method modifier — body is compiler-
+        # INTERNAL is accepted as a method modifier (I.N.f Visibility).
+        # AUTO is recognised as a method modifier — body is compiler-
         # generated. V1 only legal on clone(); enforced after the name is parsed.
         # MODIFY: marks a method that mutates `*this`. Default is read-only
         # (emits C++ `const`). Required at the source — analyzer rejects
@@ -953,7 +840,7 @@ class DeclMethodMixin(_MixinBase):
                 self.advance()
                 is_modify = True
             elif kw == "PRIVATE":
-                # PRIVATE method modifier (§17 Visibility — PUBLIC default;
+                # PRIVATE method modifier (I.N.f Visibility — PUBLIC default;
                 # PRIVATE / PROTECTED explicit). Recorded on the MethodDecl;
                 # the emitter routes a PRIVATE method into the C++ `private:`
                 # section, the same enforcement path PRIVATE fields use.
@@ -980,14 +867,14 @@ class DeclMethodMixin(_MixinBase):
             )
         # `OPERATOR <symbol>` declares an operator member, with no METHOD before it —
         # like INIT and CLEANUP, it is a member the language calls, never one a
-        # caller names (Brian, 2026-11-04). The prefix modifiers above apply as to a
+        # caller names. The prefix modifiers above apply as to a
         # METHOD; the symbol is read where an operator method's name is.
         _operator_form = self.peek().kind == TK.KEYWORD and self.peek().value == "OPERATOR"
         if _operator_form:
             self.advance()
         else:
             self.expect(TK.KEYWORD, "METHOD")
-        # V1 Part G: optional method-level type parameters between METHOD
+        # Optional method-level type parameters between METHOD
         # and the name (`METHOD [T] name(...)` form). Restricted to bodies
         # of PRIMITIVE declarations; CLASS-context parses fall through and
         # the leading `[` would be a syntax error at the IDENT expectation.
@@ -1008,16 +895,15 @@ class DeclMethodMixin(_MixinBase):
                 getattr(self.peek(), "col", 0),
                 at=self.peek(),
             )
-        # Bug #57: operator-method declaration form. `operator` is a contextual
+        # Operator-method declaration form. `operator` is a contextual
         # keyword in method-name position, followed by an operator token. The
         # internal name is mangled (e.g. `+` → `__op_plus__`) so the rest of
         # the parser / analyzer / emitter machinery treats it as a regular
-        # method. Bug #57 closeout (2026-05-22): generalize to `+` AND `-`;
-        # the emitter dispatches `a + b` / `a - b` through these methods for
-        # any class that declares them.
+        # method. It covers `+` AND `-`; the emitter dispatches `a + b` /
+        # `a - b` through these methods for any class that declares them.
         #
-        # ORDERING OPERATORS (2026-08-06, Brian). `<` `>` `<=` `>=` joined the
-        # set, for the TWO DOORS pattern rather than for convenience. A domain
+        # ORDERING OPERATORS. `<` `>` `<=` `>=` are in the set for the TWO
+        # DOORS pattern rather than for convenience. A domain
         # type whose ordering is PARTIAL — `Money`, where USD vs EUR has no
         # answer without a rate — needs both doors:
         #     a < b               boolean, PANICs on a mismatch  (the bare door)
@@ -1033,7 +919,7 @@ class DeclMethodMixin(_MixinBase):
         # derives `>`, `<=` and `>=` from it, so one method carries the ordering
         # logic and a partial-order check cannot drift between four copies.
         if not _operator_form and self.peek().kind == TK.IDENT and self.peek().value == "operator":
-            # The lowercase `METHOD operator <symbol>` is retired (Brian, 2026-11-04).
+            # The lowercase `METHOD operator <symbol>` is retired.
             _old = self.peek()
             if ces._ces:
                 ces._ces.report_fatal(
@@ -1049,6 +935,8 @@ class DeclMethodMixin(_MixinBase):
                 f"Line {_old.line}: write `OPERATOR {self.peek_ahead(1).value}(...)`, "
                 f"not `METHOD operator` (retired)"
             )
+        # The name (or operator symbol) token: the place the signature lints point at.
+        _name_tok = self.peek()
         if _operator_form:
             op_tok = self.peek()
             if op_tok.kind == TK.PLUS:
@@ -1106,9 +994,9 @@ class DeclMethodMixin(_MixinBase):
                     )
                 self.advance()
                 name = "__op_index__"
-                # `operator []=` — the WRITE form, `recv[idx] = value` (Brian,
-                # 2026-11-04): a class that grows on a write past its end (the 1-D
-                # high-water rule, I.J.i) declares it beside its read `operator []`.
+                # `operator []=` — the WRITE form, `recv[idx] = value`: a class that grows on
+                # a write past its end (the 1-D high-water rule, I.J.i) declares it beside its
+                # read `operator []`.
                 if self.peek().kind == TK.ASSIGN:
                     self.advance()
                     name = "__op_set_index__"
@@ -1131,7 +1019,7 @@ class DeclMethodMixin(_MixinBase):
                 )
         else:
             name = self.expect(TK.IDENT).value
-        # 3C.0 (serde #84): the canonical method-level type-parameter form —
+        # The canonical method-level type-parameter form —
         # brackets AFTER the name, `METHOD parse[T](...)`. This matches grammar
         # V.6 and the call site (`recv->m[T](args)` / `Ns.m[T](args)`, I.K.vi.f),
         # and is legal on any CLASS / NAMESPACE method. The qualifier that binds
@@ -1216,11 +1104,6 @@ class DeclMethodMixin(_MixinBase):
                             at=method_paren_tok,
                         )
                         break
-            # DEAD-CANDIDATE 2026-10-30 program-entry-design: E7014 enforced the retired
-            # `start(String[] argv) RETURNS int32` contract, and rejects the new
-            # `start(REFERENCE T options) RETURNS STATUS` of TaskStarterWithOptions.
-            # if ces._ces and name == "start" and params and return_type.name != "int32":
-            #     ces._ces.report_fatal(7014, self.source_file, method_paren_tok.line, getattr(method_paren_tok, 'col', 0), at=method_paren_tok)
         else:
             return_type = TypeRef("void")
             return_name = ""
@@ -1228,9 +1111,8 @@ class DeclMethodMixin(_MixinBase):
             returns_is_reference = False
             returns_is_mutable_reference = False
             return_is_pipe = False
-        # Bug #23: AUTO is permitted on `clone` and, since the explicit codecs
-        # (serde plan Phase 11), on the two codec slots `serialize` / `reconstruct`;
-        # the body must be empty. Anything else is a clean parse-time error.
+        # AUTO is permitted on `clone` and on the two codec slots `serialize` /
+        # `reconstruct`; the body must be empty. Anything else is a clean parse-time error.
         if is_auto:
             if name not in ("clone", "serialize", "reconstruct"):
                 method_tok_line = self.tokens[self.pos - 1].line
@@ -1238,10 +1120,11 @@ class DeclMethodMixin(_MixinBase):
                     ces._ces.report_error(
                         1180,
                         self.source_file,
-                        method_tok_line,
-                        0,
+                        _name_tok.line,
+                        getattr(_name_tok, "col", 0),
                         situation="not_clone",
                         detail=f"AUTO METHOD {name}",
+                        at=_name_tok,
                     )
                 raise SyntaxError(
                     f"Line {method_tok_line}: AUTO is restricted to "
@@ -1297,7 +1180,7 @@ class DeclMethodMixin(_MixinBase):
             # Signature-only methods: headers_mode (`ENVZN.headers`) unless a body
             # follows (a template published whole, D-b), and a PRIMITIVE method
             # that declares no body (`opaque`-style, backed by a
-            # hand-written C++ shim). Approach (a): a PRIMITIVE method WITH a body
+            # hand-written C++ shim). A PRIMITIVE method WITH a body
             # (`{...}` follows) falls through to the normal body-parse path below,
             # so `number`/`complex`/`decimal128` can carry emitted Envzn bodies.
             return MethodDecl(
@@ -1324,8 +1207,8 @@ class DeclMethodMixin(_MixinBase):
                 source_file=self.source_file,
                 doc_comment=_method_doc,
             )
-        # Subgroup 9 (1029): mark in-method context for SELF gating.
-        # Subgroup 21 (7025): set named-return count for parse_return to read.
+        # Mark in-method context for SELF gating (1029).
+        # Set named-return count for parse_return to read (7025).
         self._method_depth += 1
         _saved_named_returns = self._cur_named_returns
         self._cur_named_returns = (1 if return_name else 0) + len(extra_returns)
@@ -1338,7 +1221,12 @@ class DeclMethodMixin(_MixinBase):
             method_tok_line = self.tokens[self.pos - 1].line
             if ces._ces:
                 ces._ces.report_error(
-                    1180, self.source_file, method_tok_line, 0, situation="has_body"
+                    1180,
+                    self.source_file,
+                    _name_tok.line,
+                    getattr(_name_tok, "col", 0),
+                    situation="has_body",
+                    at=_name_tok,
                 )
             raise SyntaxError(
                 f"Line {method_tok_line}: AUTO method bodies are compiler-"
@@ -1346,32 +1234,45 @@ class DeclMethodMixin(_MixinBase):
                 f"or remove the AUTO modifier."
             )
         if ces._ces:
-            # ANCHOR (envzn-internals #193 follow-on): these lints are about the
+            # ANCHOR: these lints are about the
             # method's SIGNATURE — its name, its parameters, its length — so they
             # anchor to the declaration line, not `self.tokens[self.pos - 1]`,
-            # which after parse_block() is the closing `}`. In terminal output
-            # that was cosmetic; in the LSP it squiggled a brace many lines below
-            # anything the warning was talking about.
+            # which after parse_block() is the closing `}` — in the LSP that would
+            # squiggle a brace many lines below anything the warning is about.
             ln = _method_decl_line
+            # ...and to the name token on it, so the caret lands on the method's name.
+            _ncol = getattr(_name_tok, "col", 0) or 0
             # Empty METHOD body → lint W10067 (analyze/empty_block_diagnostics.py),
-            # superseding the old parser-fired W10001 per the phase contract.
+            # not a parser-fired warning.
             if len(params) > 7:
-                ces._ces.report_warning(10007, self.source_file, ln, 0)
+                ces._ces.report_warning(
+                    10007, self.source_file, _name_tok.line, _ncol, at=_name_tok
+                )
             for _p in params:
                 # A `boolean[]` / `boolean[N]` param is DATA, not a behaviour
                 # switch. The boolean-trap rule is about a flag that selects
                 # between two code paths; an array of booleans selects nothing,
                 # so it is a false positive by construction.
                 if _p.type.name == "boolean" and not _p.type.is_array and not _p.type.fixed_dims:
-                    ces._ces.report_warning(10017, self.source_file, ln, 0)
+                    ces._ces.report_warning(
+                        10017,
+                        self.source_file,
+                        getattr(_p, "line", 0) or ln,
+                        getattr(_p, "col", 0) or 0,
+                        at=_p,
+                    )
                     break
             if len(body) > 50:
-                ces._ces.report_warning(10022, self.source_file, ln, 0)
+                ces._ces.report_warning(
+                    10022, self.source_file, _name_tok.line, _ncol, at=_name_tok
+                )
             # 10008: very long method (>100 lines) — escalation tier above 10022.
             if len(body) > 100:
-                ces._ces.report_warning(10008, self.source_file, ln, 0)
+                ces._ces.report_warning(
+                    10008, self.source_file, _name_tok.line, _ncol, at=_name_tok
+                )
             # 10027: method name not camelCase (lowercase first, no underscore).
-            # EXEMPTION (envzn-internals #193): a `__…__` name is one the COMPILER
+            # EXEMPTION: a `__…__` name is one the COMPILER
             # wrote, not the developer — `OPERATOR +` is mangled to
             # `__op_plus__` above (see the operator table) so the rest of the
             # pipeline can treat it as an ordinary method. Reporting a style
@@ -1380,7 +1281,9 @@ class DeclMethodMixin(_MixinBase):
             # out of completions (`editors/lsp/completion.py` `_MANGLED`).
             _is_synthesised = len(name) > 4 and name.startswith("__") and name.endswith("__")
             if not _is_synthesised and not (name and name[0].islower() and "_" not in name):
-                ces._ces.report_warning(10027, self.source_file, ln, 0)
+                ces._ces.report_warning(
+                    10027, self.source_file, _name_tok.line, _ncol, at=_name_tok
+                )
             # 10029: body returns a value (top-level `RETURN expr` or multi-return)
             # but the method has no RETURNS clause.
             if return_type.name == "void":
@@ -1388,12 +1291,12 @@ class DeclMethodMixin(_MixinBase):
                     if (isinstance(_s, ReturnStmt) and _s.expr is not None) or isinstance(
                         _s, MultiReturnStmt
                     ):
-                        # SPANS PROTOCOL (#15): anchor on the RETURN that
+                        # SPANS PROTOCOL: anchor on the RETURN that
                         # carries the value — it is the evidence, and it has a
                         # real span, where `_method_decl_line` is a bare line
-                        # number with no column and no node (this reported
-                        # `ln, 0`, so the warning rendered with no caret at
-                        # all). The remedy still names the header, which the
+                        # number with no column and no node (`ln, 0` would
+                        # render the warning with no caret at all). The remedy
+                        # still names the header, which the
                         # detail and the catalog's `corrected` line both say.
                         ces._ces.report_warning(
                             10029,
@@ -1431,7 +1334,7 @@ class DeclMethodMixin(_MixinBase):
 
     def parse_param(self, in_foreign_bind: bool = False) -> Param:
         """Does:    parses one parameter through _parse_param_unspanned and spans it from its first
-                 token: the span-stamping wrapper (#15 Phase 2).
+                 token: the span-stamping wrapper.
         When:    the parameter lists of _parse_init_unspanned, _parse_method_unspanned,
                  _parse_method_sig_unspanned, _parse_foreign_decl_unspanned (in_foreign_bind=True)
                  and parse_conversion_op.
@@ -1449,7 +1352,7 @@ class DeclMethodMixin(_MixinBase):
 
     def _parse_param_unspanned(self, in_foreign_bind: bool = False) -> Param:
         """Does:    parses one parameter: an optional mode prefix (`REFERENCE`, `MUTABLE REFERENCE`,
-                 or in a FOREIGN BIND the `LOAD` modifier, V1 Part E), the type, an optional `...`
+                 or in a FOREIGN BIND the `LOAD` modifier), the type, an optional `...`
                  for a variadic, and the name.
         When:    parse_param.
         Expects: in_foreign_bind: True only inside a FOREIGN parameter list; it gates LOAD and the
@@ -1461,11 +1364,11 @@ class DeclMethodMixin(_MixinBase):
         Fails:   never quietly.
         Errors:  E1143 for a REFERENCE / MUTABLE prefix in a FOREIGN list where
                  `_foreign_bind_admits_reference` is off (a legacy FOREIGN; a FOREIGN BIND may pass
-                 a STRUCT by reference, §19.6, Brian 2026-11-02, and the analyzer judges the type);
-                 E1142 for MUTABLE without REFERENCE; E2100 for LOAD outside a FOREIGN list; E7009
-                 for a `&` before the type (Brian, 2026-09-24), with a delete fix-it; E1137 for `$?`
-                 as the name. Each is fatal. E1164 for the retired MOVE (param-modes Phase 2,
-                 2026-10-01), with a delete fix-it, reported with stop_compilation set, so fatal.
+                 a STRUCT by reference, and the analyzer judges the type); E1142 for MUTABLE
+                 without REFERENCE; E2100 for LOAD outside a FOREIGN list; E7009 for a `&` before
+                 the type, with a delete fix-it; E1137 for `$?` as the name. Each is fatal. E1164
+                 for the retired MOVE, with a delete fix-it, reported with stop_compilation set, so
+                 fatal.
                  Each fails the build and is a SyntaxError with no CES engine.
                  _reject_fixed_dims_at_position's and _check_reference_optionality's diagnostics
                  propagate.
@@ -1479,15 +1382,14 @@ class DeclMethodMixin(_MixinBase):
         # `T*`.
         #
         # `in_foreign_bind` is True only when called from `parse_foreign_decl`.
-        # It gates the LOAD parameter modifier (V1 Part E) — LOAD is rejected
+        # It gates the LOAD parameter modifier — LOAD is rejected
         # on any non-FOREIGN-BIND parameter slot, diagnostic E2099.
         is_param_reference = False
         is_param_mutable_reference = False
         is_param_move = False
         is_param_load = False
         # A FOREIGN parameter takes no mode (I.I.vi(a)): its shape is the C
-        # ABI's. The one exception is a STRUCT (native-array-primitive-design
-        # §19.6 item 3, Brian 2026-11-02): `REFERENCE S` crosses as `const S*`,
+        # ABI's. The one exception is a STRUCT: `REFERENCE S` crosses as `const S*`,
         # `MUTABLE REFERENCE S` as `S*`. The prefix is read here and the TYPE
         # is judged by the analyzer (foreign_bind_diagnostics, E1143), which
         # knows the module's STRUCTs; only a legacy (non-BIND) FOREIGN still
@@ -1532,7 +1434,7 @@ class DeclMethodMixin(_MixinBase):
             self.advance()  # consume REFERENCE
             is_param_mutable_reference = True
         elif self.peek().kind == TK.KEYWORD and self.peek().value == "MOVE":
-            # RETIRED (param-modes Phase 2, G6, 2026-10-01): a plain parameter
+            # RETIRED: a plain parameter
             # OWNS its argument, so `MOVE` says nothing plain does not. The token
             # stays reserved; on a parameter it is E1164 with a fix-it that
             # deletes it, the way THROW / CATCH were retired.
@@ -1554,19 +1456,13 @@ class DeclMethodMixin(_MixinBase):
                 f"parameter owns its argument; drop `MOVE` (param-modes, 2026-10-01)."
             )
         elif self.peek().kind == TK.KEYWORD and self.peek().value == "LOAD":
-            # LOAD parameter modifier — V1 Part E. Valid only inside a
+            # LOAD parameter modifier. Valid only inside a
             # FOREIGN BIND parameter list; E2100 outside that context.
             tok = self.peek()
             if not in_foreign_bind:
-                # E2100 has a full catalog entry (message + `Move the
-                # declaration into a FOREIGN BIND` + II.L). This site used to
-                # hand-write "[E2100]" into the raise text instead of reporting
-                # it, so the developer got prose with no location, no remedy and
-                # a §21 ref that contradicted the catalog's II.L — while the
-                # battery case passed on the literal substring "E2100" and the
-                # coverage ratchet counted the code as covered. The diagnostic
-                # had never actually been emitted. Report it properly; the raise
-                # stays as the no-CES-engine fallback.
+                # E2100 is reported through the diagnostic engine, which gives the
+                # location and the catalog's remedy (move the declaration into a
+                # FOREIGN BIND, II.L). The raise is the fallback when no engine runs.
                 if ces._ces:
                     ces._ces.report_fatal(
                         2100, self.source_file, tok.line, getattr(tok, "col", 0), at=tok
@@ -1582,7 +1478,7 @@ class DeclMethodMixin(_MixinBase):
         # passed comes from the declared type alone — `REFERENCE T`,
         # `MUTABLE REFERENCE T`, `T` — with no marker at the declaration or
         # the call site. `&Type name` is a C++ spelling the constitution rules
-        # out (Brian, 2026-09-24): E7009, with a fix-it that deletes the `&`.
+        # out: E7009, with a fix-it that deletes the `&`.
         if self.peek().kind == TK.AMP:
             amp = self.peek()
             if ces._ces:
@@ -1610,9 +1506,7 @@ class DeclMethodMixin(_MixinBase):
             type_ref.is_reference = True
         if is_param_mutable_reference:
             type_ref.is_mutable_reference = True
-        # Under 2.0 the optionality rule inverts: REFERENCE / MUTABLE
-        # REFERENCE params must NOT be optional. The shared helper from
-        # Phase 1f handles the version-gated check.
+        # REFERENCE / MUTABLE REFERENCE params must NOT be optional (E1114).
         self._check_reference_optionality(
             is_param_reference, is_param_mutable_reference, type_ref, param_tok
         )
@@ -1690,7 +1584,7 @@ class DeclMethodMixin(_MixinBase):
 
         1020 carve-out: the ENVZN kernel OWNS the `_`-reserved namespace, so a `_`-leading
         declared type name is legal there and nowhere else (quad-array de-templatization,
-        plan §3 — `CLASS _ValueArray` et al). Scoped to the MODULE, never to a name list, so
+        `CLASS _ValueArray` et al). Scoped to the MODULE, never to a name list, so
         a future `_`-primitive needs no parser edit. `_module_name` is set by parse_program
         before any type declaration is parsed, and is None for a file with no MODULE line
         (`--single` / headers mode) — so the rule holds there too.
@@ -1741,32 +1635,28 @@ class DeclMethodMixin(_MixinBase):
         Expects: nothing; the cursor is at the argument's name.
         Returns: (text, ref): the argument in Envzn form with a C++ angle tail when it has arguments
                  (`Node<K, V>`), and the same argument as a TypeRef whose `params` hold the nested
-                 arguments (gh #220). Both come from the same tokens in one pass, so they cannot
+                 arguments. Both come from the same tokens in one pass, so they cannot
                  disagree.
         Mutates: self: consumes the argument.
         Fails:   never quietly.
         Errors:  SyntaxError from expect on a malformed tail.
 
-        Added 2026-09-15. Before this an argument was a bare qualified name, so a class could
-        only name its own parametric self-type bare — `VALUE CLASS CollisionNode[K, V, HASH]
-        IMPLEMENTS Comparable OF CollisionNode` — and the emitter took it literally,
-        producing `Comparable<CollisionNode>`: a template used without arguments, which clang
-        rejects inside a kernel header. `OF` nests too since then: the two spellings are
-        interchangeable at every level, per the north star (readable / intuitive).
+        An argument is a full type, not a bare qualified name: a class naming its own parametric
+        self-type bare — `VALUE CLASS CollisionNode[K, V, HASH] IMPLEMENTS Comparable OF
+        CollisionNode` — would emit `Comparable<CollisionNode>`, a template used without
+        arguments, which clang rejects inside a kernel header. `OF` nests too: the two spellings
+        are interchangeable at every level, per the north star (readable / intuitive).
 
         The text is not lowered: the `.headers` writer round-trips it, so lowering here would
         be irreversible for the reason documented on _consume_parent_generic_args.
         """
         name = self._parse_qualified_name()
-        # `OF` NESTS TOO (2026-09-15). `OF` and `[...]` are two spellings of the
-        # same thing, and both were already legal at the OUTERMOST level of a
-        # parent clause — but only brackets could nest, so
-        # `Comparable[OrderedArray OF T]` and `Comparable OF OrderedArray OF T`
-        # were rejected while `Comparable[OrderedArray[T]]` and
-        # `Comparable OF OrderedArray[T]` were accepted. A reader has no way to
-        # predict which half of that rule applies where; per the north star
-        # (readable / intuitive) the two spellings are now interchangeable at
-        # every level. Right-associative, as the reading demands:
+        # `OF` NESTS TOO. `OF` and `[...]` are two spellings of the same thing.
+        # If only brackets could nest, `Comparable[OrderedArray OF T]` would be
+        # rejected while `Comparable OF OrderedArray[T]` was accepted, and a
+        # reader could not predict which half of that rule applies where; per
+        # the north star (readable / intuitive) the two spellings are
+        # interchangeable at every level. Right-associative, as the reading demands:
         # `A OF B OF C` is `A<B<C>>`.
         if self.peek().kind == TK.KEYWORD and self.peek().value == "OF":
             self.advance()
@@ -1816,7 +1706,7 @@ class DeclMethodMixin(_MixinBase):
                  (EXTENDS); parse_when_implements (stmt_control.py), for the interface's arguments.
         Expects: base_name: the parent's name, already consumed.
         Returns: (full, args, refs): the fused `Foo<A, B>` spelling (or the bare name), the
-                 arguments as Envzn-form strings, and the same arguments as TypeRefs (gh #220); the
+                 arguments as Envzn-form strings, and the same arguments as TypeRefs; the
                  two lists are empty when there is no tail.
         Mutates: self: consumes the tail; removes the entry it added to `_parent_args_sink`, and any
                  a nested parse added after it.
@@ -1842,7 +1732,7 @@ class DeclMethodMixin(_MixinBase):
 
     def _consume_parent_generic_args(self, base_name: str) -> str:
         """Does:    consumes an optional generic tail after a parent name in EXTENDS / IMPLEMENTS
-                 position: the bracket form `Foo[T1, T2, ...]` (DEMAGIC C1) or the single-argument
+                 position: the bracket form `Foo[T1, T2, ...]` or the single-argument
                  `Foo OF T`; each argument may be qualified or parameterised.
         When:    _parent_generic_args.
         Expects: base_name: the parent's name, already consumed.
@@ -1907,9 +1797,9 @@ class DeclMethodMixin(_MixinBase):
                  brackets or after a comma; fatal, so the build fails (a SyntaxError with no CES
                  engine). SyntaxError from expect for an unclosed bracket.
 
-        DEMAGIC C1: this used to swallow the whole bracket tail; the names are now captured so
-        emit_class can wrap the class in `template<typename ...>` and emit_type can resolve `Foo[T]`
-        inside the body. The OF form takes one parameter; use brackets for more.
+        The names in the bracket tail are captured so emit_class can wrap the class in
+        `template<typename ...>` and emit_type can resolve `Foo[T]` inside the body. The OF form
+        takes one parameter; use brackets for more.
         """
         # OF form: `Foo OF T` (single-param convention from §Type System >
         # Collections / Library generics).
@@ -1955,10 +1845,6 @@ class DeclMethodMixin(_MixinBase):
                 f"got {tok.kind.value} ({tok.value!r})"
             )
         params.append(self.advance().value)
-        # DEAD-CANDIDATE 2026-10-12 the legacy colon header form `CLASS Foo[K: V]`,
-        # replaced by the comma form (Brian, 2026-10-12). No live .ev declares it.
-        # while self.peek().kind in (TK.COMMA, TK.COLON):
-        #     self.advance()  # consume , or : (legacy `[K: V]` form)
         while self.peek().kind == TK.COMMA:
             self.advance()  # consume ,
             if self.peek().kind != TK.IDENT:

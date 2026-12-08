@@ -1,6 +1,5 @@
 /*
- DecimalCodec.ev — the inbound half of the `decimal128` IEEE 754-2008 BID
- (Binary Integer Decimal) 128-bit wire codec.
+ DecimalCodec.ev — the DecimalCodec namespace, decodes the 16-byte IEEE BID form of decimal128.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,37 +9,21 @@
 MODULE ENVZN
 
 
-/// The inbound half of the `decimal128` IEEE 754-2008 BID (Binary Integer Decimal) 128-bit wire codec.
+/// Decodes the 16-byte IEEE 754 BID (Binary Integer Decimal) form of a decimal128 into its
+/// coefficient and exponent; `ByteBuffer INTO decimal128` uses it. The encode side is
+/// `decimal128 INTO ByteBuffer`.
 ///
-/// `bidToParts` decodes 16 big-endian BID bytes into a (coefficient, exponent)
-/// `DecimalParts` — it returns only the PARTS, never a `decimal128`: the kernel
-/// cannot construct a value-class-backed primitive, so the compiler's
-/// `ByteBuffer INTO decimal128` lowering calls this helper and assembles
-/// Decimal128(coeff, exp) on success (the same parts→value pattern as
-/// DecimalText.parseDecimalParts for `String INTO decimal128`). The outbound
-/// encode is `decimal128 INTO ByteBuffer` (DecimalConversions, a plain total
-/// OPERATOR INTO).
-///
-/// Simple form only: a canonical decimal128 holds ≤ 34 digits (< 10^34 < 2^113),
-/// so the coefficient always fits the 113-bit field and the "11" combination
-/// branch (large coefficient / Infinity / NaN) is never PRODUCED — but a hostile
-/// or foreign 16 bytes can present it, so decode REJECTS it (and any out-of-range
-/// exponent or > 34-digit coefficient) with a FAILURE: that is the fallible path.
-///
-/// Layout (big-endian): bit 127 = sign, bits 126..113 = biased exponent
-/// (exponent + 6176), bits 112..0 = the unsigned coefficient.
-///
-/// Pure Envzn, zero deps beyond ByteBuffer / DecimalParts / NumericUtilities. See decimal128-design.md §"IEEE BID wire codec".
+/// The bytes are big-endian: bit 127 is the sign, bits 126..113 the exponent plus 6176, and
+/// bits 112..0 the coefficient. A canonical decimal128 never uses the "11" combination form
+/// (Infinity, NaN, a wider coefficient), so foreign bytes that do are refused.
 NAMESPACE DecimalCodec {
 
-    /// decimal128 exponent bias — a stored exponent `e` means 10^(e - 6176)
-    /// (IEEE 754-2008 §3.5.2).
+    // A stored exponent e means 10^(e - 6176).
     PRIVATE CONSTANT int32 D128_EXP_BIAS = 6176
-    /// Largest valid biased exponent; above it the encoding is Inf/NaN.
+    // The largest valid stored exponent.
     PRIVATE CONSTANT int64 D128_EXP_MAX_BIASED = 12287
 
-    /// 10^34 as int128 — the exclusive upper bound on a canonical 34-digit
-    /// coefficient (fits int128: 10^34 < 2^113 < 2^127).
+    /// 10^34, the exclusive bound on a 34-digit coefficient.
     PRIVATE METHOD coefficientLimit() RETURNS int128 {
         int128 p = 1
         int32 i = 0
@@ -51,12 +34,7 @@ NAMESPACE DecimalCodec {
         RETURN (p)
     }
 
-    /// Read 8 big-endian bytes starting at `offset` into a uint64 (the
-    /// ByteOrderCodec.unpack64 shape). PRIVATE, and the sole caller checks the
-    /// buffer is exactly 16 bytes before passing offsets 0 and 8, so both reads
-    /// are in range by construction. `[]` states that: an out-of-range index
-    /// here would be a bug in this file, and it PANICs rather than returning a
-    /// value the caller cannot tell from a real zero byte.
+    /// The 8 big-endian bytes at offset as a uint64; the caller has checked the length.
     PRIVATE METHOD readBE64(REFERENCE ByteBuffer bb, int32 offset) RETURNS uint64 {
         uint64 v = 0
         FOR i = 0 UNTIL 8 {
@@ -66,9 +44,10 @@ NAMESPACE DecimalCodec {
         RETURN (v)
     }
 
-    /// Decode 16 big-endian IEEE BID bytes into (coefficient, exponent).
-    /// Fallible: wrong length, the non-canonical "11" combination form, an
-    /// out-of-range biased exponent, or a coefficient of more than 34 digits.
+    /// Decodes 16 big-endian BID bytes into a coefficient and exponent.
+    ///
+    /// Fails:   STATUS FAILURE when bb is not 16 bytes, uses the "11" combination form,
+    ///          or holds an exponent out of range or a coefficient of more than 34 digits.
     METHOD bidToParts(REFERENCE ByteBuffer bb) RETURNS (DecimalParts parts | STATUS status) {
         IF bb->size() != 16 THEN {
             status = FAILURE("DecimalCodec.bidToParts: expected exactly 16 bytes")
@@ -77,9 +56,7 @@ NAMESPACE DecimalCodec {
         uint64 hi = readBE64(bb, 0)
         uint64 lo = readBE64(bb, 8)
 
-        // Reject the "11" combination form (top two bits of the field): a
-        // canonical decimal128 never sets it, and it encodes either a coefficient
-        // wider than 34 digits or a special value (Inf/NaN) this type can't hold.
+        // The "11" combination form: a wider coefficient, or Infinity or NaN.
         uint64 g0g1 = (hi RSHIFT 61) BAND 3
         IF g0g1 == 3 THEN {
             status = FAILURE("DecimalCodec.bidToParts: non-canonical BID form (combination 11)")
@@ -87,18 +64,16 @@ NAMESPACE DecimalCodec {
         }
 
         boolean neg = ((hi RSHIFT 63) BAND 1) == 1
-        uint64 biased = (hi RSHIFT 49) BAND 0x3FFF              // 14-bit biased exponent
-        uint64 magHi = hi BAND 0x1FFFFFFFFFFFF                  // low 49 bits = coeff bits 112..64
+        uint64 biased = (hi RSHIFT 49) BAND 0x3FFF              // the 14-bit stored exponent
+        uint64 magHi = hi BAND 0x1FFFFFFFFFFFF                  // coefficient bits 112..64
 
         IF biased > D128_EXP_MAX_BIASED THEN {
             status = FAILURE("DecimalCodec.bidToParts: exponent out of decimal128 range")
             RETURN (status)
         }
 
-        // Reassemble the (non-negative) magnitude as int128 = magHi·2^64 + lo
-        // without an unsigned→signed widening operator: magHi < 2^49 widens
-        // cleanly through int64; lo (which may set bit 63) is halved-then-doubled
-        // so the int64 reinterpret never goes negative.
+        // The magnitude is magHi·2^64 + lo. lo may set bit 63, so it is halved and
+        // doubled to pass through int64 without going negative.
         int128 twoTo64 = 1
         twoTo64 = twoTo64 LSHIFT 64
         int128 magHi128 = NumericUtilities.toInt64(magHi) INTO int128

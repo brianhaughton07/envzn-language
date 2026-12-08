@@ -1,5 +1,5 @@
 /*
- DateTime.ev — UTC wall-clock instant, millisecond precision.
+ DateTime.ev — the DateTime class, a UTC instant to the millisecond.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,41 +9,24 @@
 MODULE ENVZN
 
 
-// The STRUCT `DateTimeFields` that Calendar.epochMsToFields fills lives in
-// structs.ev per kernel convention (all STRUCT declarations collected there,
-// enforced by E9008).
-
-// The wall clock is the one C call left (a syscall, clock_gettime). The calendar
-// split and join are Envzn, in Calendar.ev (kernel-c-promotion-worklist.md item 2).
+// The wall clock, in milliseconds since the Unix epoch.
 FOREIGN BIND ev_time_now_ms() RETURNS int64
 
 
-/// UTC wall-clock instant, millisecond precision.
+/// An instant in UTC, to the millisecond, with its calendar fields ready to read.
+/// Use TimeDuration for a span of time, and DateTimeFactory to build or parse one with checks.
 ///
-/// Storage shape (LOCKED): canonical `int64 epochMs` —
-/// milliseconds since the Unix epoch — is the single source of truth.
-/// The seven broken-down fields (year/month/day/hour/minute/second/
-/// millisecond) are public read-only and derived once at construction
-/// by `Calendar.epochMsToFields` (Calendar.ev).
-///
-/// Construction (LOCKED, ISO 8601 range [year 1, year 9999]):
-///   - CREATE DateTime()                — wall-clock now (always valid)
-///   - DateTimeFactory->newDateTime(...) — explicit components, pipe-XOR
-///                                   FAILURE on out-of-range. The factory
-///                                   lives on the DateTimeFactory singleton
-///                                   because fallible INIT isn't a V1 surface
-///                                   (parser has no INIT-RETURNS form; revisit
-///                                   when it does).
+/// The instant is its milliseconds since the Unix epoch; the seven public fields are split
+/// from it once, at construction, and never change. The checked range is years 1 to 9999.
 FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime, 
                                 Equatable OF DateTime, 
                                 Hashable, 
                                 Cloneable {
 
-    // Canonical state — milliseconds since the Unix epoch (UTC).
+    // Milliseconds since the Unix epoch; the fields below derive from it.
     INTERNAL int64 epochMs
 
-    // Public read-only broken-down fields. All set in INIT, never
-    // mutated thereafter (no MODIFY method writes them).
+    // The calendar fields, set once in INIT.
     int32 year
     int32 month
     int32 day
@@ -53,8 +36,7 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
     int32 millisecond
 
 
-    /// Construct from the current wall-clock instant (UTC). Always
-    /// valid — system time cannot be outside the representable range.
+    /// Creates the current instant from the wall clock.
     INIT() {
         .epochMs = FOREIGN::ev_time_now_ms()
         DateTimeFields f
@@ -69,16 +51,10 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
     }
 
 
-    /// Construct from a raw Unix epoch ms value. Primarily used by
-    /// DateTimeFactory.newDateTime after it has validated components and
-    /// computed epochMs via Calendar.fieldsToEpochMs — that is the
-    /// supported path for explicit construction, because it surfaces a
-    /// pipe-XOR FAILURE on out-of-range. Direct use is also fine if you
-    /// already hold a known-valid epoch (e.g. from another DateTime,
-    /// from a database column). An epoch outside [year 1, year 9999]
-    /// splits into proleptic-Gregorian fields outside that range; no
-    /// FAILURE is raised here, so prefer DateTimeFactory.newDateTime for untrusted
-    /// input.
+    /// Creates the instant epochMs milliseconds after the Unix epoch.
+    ///
+    /// Expects: nothing is checked: a value outside years 1 to 9999 splits into proleptic
+    ///          fields outside that range. Use DateTimeFactory->newDateTime for untrusted input.
     INIT(int64 epochMs) {
         .epochMs = epochMs
         DateTimeFields f
@@ -93,32 +69,34 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
     }
 
 
-    /// Wall-clock instant as milliseconds since the Unix epoch (UTC).
+    /// The instant as milliseconds since the Unix epoch.
+    ///
+    /// Fails:   never.
     METHOD getEpochMs() RETURNS int64 {
         RETURN (.epochMs)
     }
 
 
-    /// Comparable[DateTime] — strict less-than on epochMs (UTC). The
-    /// ordering operators (`<`, `<=`, `>`, `>=`) are derived by the
-    /// compiler from this single method per Comparable's convention.
+    /// Whether this instant is earlier than other; `<`, `<=`, `>` and `>=` derive from it.
+    ///
+    /// Fails:   never.
     METHOD isLessThan(REFERENCE DateTime other) RETURNS boolean {
         RETURN (.epochMs < other.epochMs)
     }
 
 
-    /// Equatable[DateTime] — Comparable's parent. Two DateTimes are
-    /// equal iff their epochMs match; broken-down field equality is a
-    /// derived consequence (both split by Calendar from the same ms).
+    /// Whether the two are the same instant.
+    ///
+    /// Fails:   never.
     METHOD equals(REFERENCE DateTime other) RETURNS boolean {
         RETURN (.epochMs == other.epochMs)
     }
 
 
-    /// Explicit three-way comparison — for callers that want the named
-    /// `TimeComparison` enum (BEFORE / EQUAL / AFTER) rather than
-    /// composing the Comparable primitives. Both surfaces are
-    /// intentional per Phase 0 #3 LOCKED.
+    /// Compares this instant with other in one call.
+    ///
+    /// Returns: BEFORE, EQUAL or AFTER, as this instant stands to other.
+    /// Fails:   never.
     METHOD compareTo(REFERENCE DateTime other) RETURNS TimeComparison {
         IF .epochMs < other.epochMs THEN {
             RETURN (TimeComparison.BEFORE)
@@ -130,65 +108,45 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
     }
 
 
-    // ── Arithmetic operators (Phase 4) ───────────────────────────────
-    //
-    // Per Phase 0 #2 LOCKED: `dt + td` and `dt - td` shift the instant
-    // by the given TimeDuration; `dt - dt` produces the TimeDuration
-    // between them. `dt + dt` is rejected at compile time (no matching
-    // `operator +(DateTime)` overload — E2060), which is the desired
-    // failure mode (Phase 4 plan).
-    //
-    // No overflow check on the int64 epoch shift — int64 ms range is
-    // ~±292M years, well past anything practical. Callers that produce
-    // a shifted instant outside the [year 1, year 9999] clamp will see
-    // Calendar split it into proleptic fields; the raw epochMs stays
-    // valid. Stricter range enforcement on the operator surface (PANIC
-    // on out-of-range or a non-operator factory with pipe-XOR) is a
-    // follow-up if real usage shows it's needed.
+    // Arithmetic. `dt + dt` has no meaning and does not compile.
 
-    /// `dt + td` — shift forward by `d`. UTC.
+    /// The instant d later.
+    ///
+    /// Returns: a new DateTime; outside years 1 to 9999 its fields are proleptic.
+    /// Fails:   never.
     OPERATOR +(REFERENCE TimeDuration d) RETURNS DateTime {
         RETURN (CREATE DateTime(.epochMs + d->getTotalMs()))
     }
 
-    /// `dt - td` — shift back by `d`. UTC.
+    /// As +, d earlier.
     OPERATOR -(REFERENCE TimeDuration d) RETURNS DateTime {
         RETURN (CREATE DateTime(.epochMs - d->getTotalMs()))
     }
 
-    /// `dt - dt'` — the TimeDuration FROM `other` TO `self`. Sign
-    /// follows the convention `later - earlier > 0`.
+    /// The TimeDuration from other to this instant; positive when this one is later.
+    ///
+    /// Fails:   never.
     OPERATOR -(REFERENCE DateTime other) RETURNS TimeDuration {
         RETURN (CREATE TimeDuration(.epochMs - other.epochMs))
     }
 
 
-    // ── Format + Parse (Phase 5) ─────────────────────────────────────
-    //
-    // Token grammar (each fixed-width, zero-padded decimal):
-    //
-    //     YYYY  — 4-digit year      (range [1, 9999] per Phase 0 #5)
-    //     MM    — 2-digit month     [01, 12]
-    //     DD    — 2-digit day       [01, 31]
-    //     HH    — 2-digit hour      [00, 23]
-    //     mm    — 2-digit minute    [00, 59]
-    //     ss    — 2-digit second    [00, 60]  (leap-second permissible)
-    //     SSS   — 3-digit millis    [000, 999]
-    //
-    // Everything else in the pattern is a literal: format emits it as
-    // written, parse requires text[ti] == pattern[pi] exactly. Strict-
-    // only per Phase 0 #4 LOCKED — no leniency, no inferred fields.
+    // Formatting.
 
-    /// Render this DateTime against `pattern`, substituting each
-    /// recognised token with its zero-padded field value and copying
-    /// every other character verbatim.
+    /// Renders the instant through pattern. The tokens are YYYY (year), MM (month), DD (day),
+    /// HH (hour), mm (minute), ss (second) and SSS (millisecond), each zero-padded to its
+    /// width, with a '-' before a negative year; every other character is copied as written.
+    /// DateTimeFactory->parseDateTime reads the same tokens back for a year of 1 to 9999.
+    ///
+    /// Cost:    O(length of pattern).
+    /// Fails:   never.
     METHOD format(REFERENCE String pattern) RETURNS String {
         DynamicString r := CREATE DynamicString()
-        int32 i = 0
+        int64 i = 0
         int64 n = pattern->length()
         WHILE i < n DO {
             boolean consumed = FALSE
-            // YYYY first (longest token).
+            // The longest token first.
             IF (i + 4) <= n THEN {
                 IF (pattern[i] == 'Y') AND (pattern[i + 1] == 'Y')
                    AND (pattern[i + 2] == 'Y') AND (pattern[i + 3] == 'Y') THEN {
@@ -197,7 +155,6 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
                     consumed = TRUE
                 }
             }
-            // SSS (3-digit).
             IF NOT consumed THEN {
                 IF (i + 3) <= n THEN {
                     IF (pattern[i] == 'S') AND (pattern[i + 1] == 'S')
@@ -208,7 +165,6 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
                     }
                 }
             }
-            // 2-digit tokens (MM, DD, HH, mm, ss).
             IF NOT consumed THEN {
                 IF (i + 2) <= n THEN {
                     IF (pattern[i] == 'M') AND (pattern[i + 1] == 'M') THEN {
@@ -247,31 +203,20 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
     }
 
 
-    /// Parse hook lives on the DateTimeFactory singleton as
-    /// `DateTimeFactory->parseDateTime(text, pattern)` — Envzn has no
-    /// static-method form on a class today (same parser surface as the
-    /// Phase 2 fallible-INIT gap that pushed `newDateTime` onto the
-    /// factory). See DateTimeFactory.ev for the strict-token parse
-    /// implementation.
-
-
-    /// Zero-pad `value` (non-negative) to `width` decimal digits. If
-    /// `value` already prints wider, returns the unpadded form. Used
-    /// only by `format()`; callers pass non-negative values (year,
-    /// month, day, hour, minute, second, millisecond — all clamped
-    /// non-negative by Phase 0 #5). Inlined int-to-decimal walk (no
-    /// `Convert->toString` call) to keep DateTime self-contained
-    /// against Convert in the kernel topo — Array's body refs to
-    /// Convert already make that edge fragile.
+    /// value in decimal, its digits zero-padded to width, after a '-' when value is negative.
     PRIVATE METHOD padInt(int32 value, int32 width) RETURNS String {
         DynamicString r := CREATE DynamicString()
-        IF value == 0 THEN {
+        // The magnitude in int64, where INT32_MIN's still fits.
+        int64 v = value
+        IF v < 0 THEN {
+            v = 0 - v
+        }
+        IF v == 0 THEN {
             $? := r->append('0')
         }
         ELSE {
-            int32 v = value
             WHILE v > 0 DO {
-                int32 d = v % 10
+                int32 d = NumericUtilities.truncateToInt32(v % 10)
                 char digit = '0' + d
                 $? := r->prepend(digit)
                 v = v / 10
@@ -282,19 +227,20 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
             $? := r->prepend('0')
             deficit = deficit - 1
         }
+        IF value < 0 THEN {
+            $? := r->prepend('-')
+        }
         RETURN (r->toString())
     }
 
 
-    // ── Hashable ─────────────────────────────────────────────────────
-
-    /// FNV-1a 64-bit hash of epochMs, mixed as 8 little-endian bytes.
-    /// epochMs is the canonical state — two DateTimes with equal
-    /// epochMs are Equatable-equal and must hash identically.
+    /// Returns the 64-bit FNV-1a hash of the instant's eight bytes, low byte first.
+    ///
+    /// Fails:   never.
     METHOD hash() RETURNS uint64 {
         uint64 acc = HashConstants.FNV_OFFSET_BASIS_64
         uint64 prime = HashConstants.FNV_PRIME_64
-        // Hashed as BITS, so the sign cross is the point, not an accident.
+        // Hashed as bits, so the sign cross is intended.
         uint64 t = NumericUtilities.toUint64(.epochMs)
         FOR i = 0 UNTIL 8 {
             uint64 b = (t RSHIFT (i * 8)) BAND 0xFF
@@ -305,11 +251,9 @@ FINAL CLASS DateTime IMPLEMENTS Comparable OF DateTime,
     }
 
 
-    // ── Cloneable ────────────────────────────────────────────────────
-
-    /// Field copy. Routes through INIT(int64) so the broken-down
-    /// decomposition runs once on the clone; epochMs is the source of
-    /// truth, the seven public fields are derived.
+    /// Returns a copy of the instant.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS DateTime {
         RETURN (CREATE DateTime(.epochMs))
     }

@@ -1,0 +1,159 @@
+/*
+ DequeIterator.ev — the DequeIterator[T] class, the iterator over a Deque[T].
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// A same-width reinterpret, bound directly so this iterator depends on no
+// conversion host. The range check sits at each call.
+FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
+
+
+/// The iterator Deque[T]->iterator() returns: walks the elements front to
+/// back, and back again.
+///
+/// It borrows the deque's ring, and the deque cannot change while it is held.
+/// Position i is at ring slot (front + i) modulo the ring's length. Each
+/// iterator has its own cursor.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean, number, complex):
+FINAL CLASS DequeIterator[T] IMPLEMENTS BidirectionalIterator OF T {
+
+    // The ring of the Deque being walked, borrowed for the iterator's life.
+    PRIVATE REFERENCE T[] source
+
+    // The ring slot of the front element.
+    PRIVATE int64 front
+
+    // The number of elements.
+    PRIVATE int64 count
+
+    // The position from the front, 0 <= cursor <= count; at count there is no
+    // next element.
+    PRIVATE int64 cursor
+
+    /// Creates an iterator at the front of the count elements that start at
+    /// ring slot front of source, which it borrows.
+    INIT(REFERENCE T[] source, int64 front, int64 count) {
+        .source =@ source
+        .front = front
+        .count = count
+        .cursor = 0
+    }
+
+    CLEANUP {
+        // Nothing to do: the iterator owns nothing.
+    }
+
+    /// The ring slot of position i.
+    PRIVATE METHOD slotOf(int64 i) RETURNS int64 {
+        RETURN ((.front + i) % .source.length)
+    }
+
+    /// Whether an element remains ahead of the cursor.
+    ///
+    /// Fails:   never.
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursor < .count)
+    }
+
+    /// Returns the next element and advances past it.
+    ///
+    /// Returns: a reference to the element.
+    /// Fails:   STATUS FAILURE at the end.
+    MODIFY METHOD next() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursor >= .count THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .source[slotOf(.cursor)]
+        .cursor = .cursor + 1
+        RETURN (value)
+    }
+
+    /// The next element, without advancing.
+    ///
+    /// Returns: a reference to the element.
+    /// Fails:   STATUS FAILURE at the end.
+    METHOD peek() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursor >= .count THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .source[slotOf(.cursor)]
+        RETURN (value)
+    }
+
+    /// Moves the cursor forward n places and returns the element there,
+    /// without stepping past it. skip(0) is the same as peek().
+    ///
+    /// Returns: a reference to the element at the new position.
+    /// Fails:   STATUS FAILURE when the new position is past the end.
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE T value | STATUS s) {
+        // A count beyond int64 cannot land inside any deque, and below it
+        // the reinterpret is exact.
+        IF n > NumericLimits.INT64_MAX THEN {
+            s = FAILURE("skip past end")
+            RETURN (s)
+        }
+        int64 nSigned = FOREIGN::ev_convert_u64_to_i64(n)
+        // Compared as a remainder, so cursor + n cannot overflow.
+        IF nSigned >= .count - .cursor THEN {
+            s = FAILURE("skip past end")
+            RETURN (s)
+        }
+        .cursor = .cursor + nSigned
+        value =@ .source[slotOf(.cursor)]
+        RETURN (value)
+    }
+
+    /// Whether the cursor is past the first element.
+    ///
+    /// Fails:   never.
+    METHOD hasPrevious() RETURNS boolean {
+        RETURN (.cursor > 0)
+    }
+
+    /// Steps back one place and returns the element there.
+    ///
+    /// Returns: a reference to the element.
+    /// Fails:   STATUS FAILURE when the cursor is at the start.
+    MODIFY METHOD previous() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursor == 0 THEN {
+            s = FAILURE("at start")
+            RETURN (s)
+        }
+        .cursor = .cursor - 1
+        value =@ .source[slotOf(.cursor)]
+        RETURN (value)
+    }
+
+    /// Moves the cursor back n places and returns the element there.
+    ///
+    /// Returns: a reference to the element at the new position.
+    /// Fails:   STATUS FAILURE when n is past the start, or when n is 0 at
+    ///          the end, where there is no element.
+    MODIFY METHOD skipBack(uint64 n) RETURNS (REFERENCE T value | STATUS s) {
+        // As skip: a count beyond int64 cannot be in range.
+        IF n > NumericLimits.INT64_MAX THEN {
+            s = FAILURE("skipBack past start")
+            RETURN (s)
+        }
+        int64 nSigned = FOREIGN::ev_convert_u64_to_i64(n)
+        IF nSigned > .cursor THEN {
+            s = FAILURE("skipBack past start")
+            RETURN (s)
+        }
+        // skipBack(0) at the end lands on count, which holds no element.
+        IF .cursor - nSigned >= .count THEN {
+            s = FAILURE("skipBack at end")
+            RETURN (s)
+        }
+        .cursor = .cursor - nSigned
+        value =@ .source[slotOf(.cursor)]
+        RETURN (value)
+    }
+}

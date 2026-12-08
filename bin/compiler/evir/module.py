@@ -1,17 +1,14 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/evir/module.py — IrModule, EvIR, BuildTarget: the top-level boundary object.
-# Step 45: landed definitional layer, INERT until build_ir (step 46).
-# Design: evir-step2-design/DESIGN.md §1.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# `EvIR` is what the analyzer hands the emitter, replacing today's
-# `program + getattr(program, "<table>", <empty default>)` contract
-# (emitter.py:484/:612). There is NO default-tolerant path: a field is populated
-# by build_ir or the build is malformed — which forces compile_module and
-# compile_file to converge on one construction entry point (IR_DESIGN §4 / U10).
+# `EvIR` is what the analyzer hands the emitter, in place of a program whose
+# tables are read with an empty default. There is NO default-tolerant path: a
+# field is populated by build_ir or the build is malformed — which forces
+# compile_module and compile_file to converge on one construction entry point.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -41,8 +38,7 @@ from .nodes import (
 
 @dataclass(frozen=True)
 class BuildTarget:
-    """Build context that today rides as Emitter ctor kwargs (module_driver.py:
-    931): prod/debug/no_inline/single flags, source labels, line-directive
+    """Build context: prod/debug/no_inline/single flags, source labels, line-directive
     policy. First-class so the emitter reads a field, not a kwarg default."""
 
     module_name: str
@@ -71,8 +67,8 @@ class BuildTarget:
     # entry_class — every consumer is in cxx_emit/), so a `.evir` is canonical across
     # build variants.
     evir_out: str | None = None
-    # Method-body placement for the C++ emitter: "outofline" (the default since the
-    # 2026-07-16 cutover) or "inline". Resolved by the driver from `--emit-bodies` /
+    # Method-body placement for the C++ emitter: "outofline" (the default) or
+    # "inline". Resolved by the driver from `--emit-bodies` /
     # EV_EMIT_BODIES (driver/emit_target.emit_bodies) and set on every target it
     # builds, so the emitter reads a field instead of the environment.
     # TRANSIENT: a build option, never on the wire. serialize.schema() hashes every
@@ -80,8 +76,8 @@ class BuildTarget:
     # field would change `schema_hash` and invalidate every staged `.evir` for a
     # value no `.evir` holds.
     emit_bodies: str = field(default="outofline", metadata={"transient": True})
-    # #76 Phase 6: the build was monomorphized (`EV_MONO_EMIT`, resolved by the
-    # driver). A generic template then emits no C++ (§10.3) whether or not this
+    # The build was monomorphized (`EV_MONO_EMIT`, resolved by the
+    # driver). A generic template then emits no C++ whether or not this
     # module instantiated anything — every use of it is an instance now. TRANSIENT,
     # like emit_bodies: a build option, never on the wire.
     monomorphized: bool = field(default=False, metadata={"transient": True})
@@ -91,15 +87,14 @@ class BuildTarget:
 class IrModule:
     """One compilation unit (or a dep), uniform. Deps are IrModules too — NOT a
     `dep_programs` dict of raw ASTs — so cross-module method-return resolution is
-    a table read, not a re-run of resolution against unresolved dep ASTs
-    (lookup.py:212/:275)."""
+    a table read, not a re-run of resolution against unresolved dep ASTs."""
 
     name: str
     classes: tuple[IrClass, ...] = ()
     namespaces: tuple[IrNamespace, ...] = ()
     interfaces: tuple[IrInterface, ...] = ()
     structs: tuple[IrStruct, ...] = ()
-    unions: tuple[IrUnion, ...] = ()  # Stage 0: kernel-internal UNION storage decls
+    unions: tuple[IrUnion, ...] = ()  # kernel-internal UNION storage decls
     enums: tuple[IrEnum, ...] = ()
     groups: tuple[IrGroup, ...] = ()
     conversions: tuple[IrConversions, ...] = ()
@@ -108,12 +103,12 @@ class IrModule:
     foreign_type_binds: tuple[IrForeignTypeBind, ...] = ()
     is_dep: bool = False  # came from a .headers file (signatures only)
 
-    # THE MODULE-LEVEL SITE INDEX (S0 D11). Every marked statement in this module,
+    # THE MODULE-LEVEL SITE INDEX. Every marked statement in this module,
     # gathered once at `build_ir`, so a consumer decoding a DEPENDENCY's `.evir`
     # reads its site list WITHOUT walking the decoded tree.
     #
     # Flat on purpose: a consumer that wants only the sites should be able to take
-    # this field and stop, which is what makes §G.1's partial decode possible later
+    # this field and stop, which is what makes a partial decode possible
     # (the 2.40 s kernel decode is the cost mandatory loading imposes, and this
     # summary plus the per-build-session cache are its two named mitigations).
     # Nested under the hosts it would be no cheaper to reach than the tree it
@@ -124,18 +119,18 @@ class IrModule:
     # `AnalysisFacts`, whose fields ARE `None`-able because their producers may not
     # have run — the distinction there is load-bearing, and it would be a lie here.
     site_index: "tuple[SiteEntry, ...]" = ()
-    # The program entry — present if and only if the build is an executable
-    # (translate request entry_main). A library, the kernel included, has none.
+    # The program entry — present if and only if the build is an executable.
+    # A library, the kernel included, has none.
     main: "IrMain | None" = None
     # The raw thread's C entry — present if and only if the module is the kernel
-    # and declares `ThreadEntry.run` (native-array-primitive-design §12.3).
+    # and declares `ThreadEntry.run`.
     thread_entry: "IrThreadEntry | None" = None
 
 
 @dataclass(frozen=True)
 class EvIR:
     """The frozen analyzer→emitter boundary object. Everything reachable from it
-    is frozen (IR_DESIGN §1): immutability is what makes node-attached typing
+    is frozen: immutability is what makes node-attached typing
     safe and lets a second consumer (LLVM) run without fearing the C++ emitter
     mutated shared state."""
 
@@ -150,9 +145,9 @@ class EvIR:
     # (an instantiation the emitter forms on the fly) rather than guessing.
     # Optional so the pass-unit harnesses can build an EvIR without it.
     blit: object | None = None
-    #: Phase 3B — `{module_name: SidecarIndex}` for every dependency whose `.evir`
+    #: `{module_name: SidecarIndex}` for every dependency whose `.evir`
     #: verified. The dep TIER (`deps`) carries structure and signatures lowered from
-    #: `.headers`, which has never held a body; the sidecar is where the bodies are.
+    #: `.headers`, which holds no body; the sidecar is where the bodies are.
     #: Held as INDEXES, not decoded modules: opening all 13 staged sidecars costs
     #: 222 ms, decoding them 4,611 ms, and every module build is a separate `evc`
     #: process. Optional so every existing construction site keeps working.

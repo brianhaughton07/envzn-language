@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/foreign_bind_diagnostics.py — V1 Part E FOREIGN BIND validation
+# compiler/analyze/foreign_bind_diagnostics.py — FOREIGN BIND validation
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,8 +8,8 @@
 # Module:   compiler.analyze.foreign_bind_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Analyzer-side checks on `FOREIGN BIND` declarations per V1 Part E
-#   (CONSTITUTION §17 "FOREIGN — C/C++ Interoperability"). Enforces the
+#   Analyzer-side checks on `FOREIGN BIND` declarations
+#   (Constitution I.N.h, FOREIGN BIND). Enforces the
 #   boundary-type catalogue at every param / return position, the
 #   ByteBuffer-as-parameter-only restriction, the owned-return marker
 #   constraint, the SETS_ERRNO needs-a-value-slot rule, the CONSTANT-
@@ -19,17 +19,19 @@
 #   analyze/cross_module_diagnostics._validate_all_foreigns.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Codes raised — E2090, E2091, E2092, E2093, E2094, E2095, E2096,
-#   E2097, E2101, E2154. The boundary-type predicate `_is_boundary_type` knows
+#   Codes raised — E1143, E2090, E2091, E2092, E2093, E2094, E2095, E2096,
+#   E2097, E2101, E2143, E2154, E2159, E2160, E2174, the C-catalog
+#   findings E2161–E2167, and the warning W2146. The boundary-type
+#   predicate `_is_boundary_type` knows
 #   the four classes that legitimately cross a C boundary: the scalar
 #   set (`_SCALAR_BOUNDARY` — int/float/boolean/byte primitives plus
 #   String); ByteBuffer as parameter only; the `opaque` primitive and
-#   per-file `OPAQUE` type binds; UNSAFE-adjective primitives (Phase 8
-#   — UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR lower to a raw
+#   per-file `OPAQUE` type binds; UNSAFE-adjective primitives
+#   (UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR lower to a raw
 #   void*-backed wrapper); and Envzn STRUCTs whose every field is
 #   transitively boundary-legal (E2096 fires when a field isn't).
 #
-#   The LOAD parameter modifier (V1 Part E, §21) admits a single
+#   The LOAD parameter modifier (I.N.h.i) admits a single
 #   write-through DynamicByteBuffer parameter. The parser rejects LOAD
 #   outside a FOREIGN BIND parameter slot (E2100); this analyzer
 #   rejects LOAD on any non-DynamicByteBuffer type (E2101); the emitter
@@ -55,20 +57,26 @@
 #
 #   ─ Diagnostic helpers
 #       _report(code, src, line, col)    — CES-routed fatal (raises VE)
+#       _check_c_abi_placement, _foreign_type_names, _returns_col, _returns_node
 #
 #   ─ Boundary-type machinery
 #       _is_boundary_type(t, position, module_structs, opaque_names, _visiting)
 #       _classify_fail(t, position, module_structs, opaque_names)
 #       _type_key(t)                     — hashable redecl signature key
+#       _bind_params, _is_own_element, _owned_return_shape
 #
 #   ─ Public entries
 #       validate_foreign_bind_decls(program, path, module_structs)
 #                                          — per-file E2090–E2096 checks
 #       validate_foreign_bind_redeclarations(programs, ev_paths)
 #                                          — cross-file E2097 check
+#       check_against_c_catalog(programs, ev_paths, manifest)
+#                                          — E2161–E2167 against the C catalog
+#       validate_element_facts_kernel_only(program, module_name, src)
+#                                          — E2174
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.foreign_bind_diagnostics — V1 Part E analyzer checks for the
-`FOREIGN BIND` family (CONSTITUTION §17 "FOREIGN — C/C++ Interoperability").
+"""compiler.analyze.foreign_bind_diagnostics — analyzer checks for the
+`FOREIGN BIND` family (Constitution I.N.h).
 
 Enforces, on `FOREIGN BIND` declarations only (legacy bodyless `FOREIGN`
 keeps the older `Foreign_Parameters` rule, checked in
@@ -84,7 +92,11 @@ analyze/cross_module_diagnostics._validate_all_foreigns):
   E2096  an Envzn STRUCT crossing the boundary has a non-boundary field
   E2097  conflicting `FOREIGN BIND` redeclaration across files
   E2101  LOAD parameter modifier on an ineligible type (V1: DynamicByteBuffer only)
-  E2154  a 1-D native array parameter C has no way to find the end of (gh #412)
+  E2154  a 1-D native array parameter C has no way to find the end of
+
+Also E1143 (a moded return or parameter), E2143 (a C-ABI type outside FOREIGN),
+E2159 / E2160 (a `count` return), E2161–E2167 (C-catalog findings), E2174 (an
+ELEMENT fact outside the kernel) and the warning W2146 (a 64-bit LOAD out-param).
 
 Called from `cross_module_diagnostics._validate_all_foreigns`, which supplies the
 per-file paths and the module-wide STRUCT map.
@@ -100,24 +112,19 @@ from compiler.common import primitives
 
 
 # Integer primitives — the only types a FOREIGN BIND CONSTANT may bind.
-# Derived from the primitive registry (2026-09-15). The hand-written list this
-# replaces named EIGHT integers and was never updated when `int128`/`uint128`
-# graduated to V1 on 2026-06-02 — so a FOREIGN BIND over a 128-bit integer was
-# not recognised as an integer for three months. `_SCALAR_BOUNDARY` below builds
-# on this set, so the gap propagated there too.
+# Derived from the primitive registry, never a hand-written list: a list goes
+# stale when a primitive is added (`int128`/`uint128` were missed that way), and
+# `_SCALAR_BOUNDARY` below builds on this set, so a gap would propagate there too.
 _INT_TYPES: frozenset = primitives.names_of_kind(*primitives.INT_KINDS)
 # Scalar primitives that cross a FOREIGN BIND boundary directly.
-# `binary` joins `byte` here: an octet is exactly as boundary-legal as
-# the `uint8` it shares a representation with, and `binary[]` was already
-# admitted as an ARRAY element (`_VA_BOUNDARY_ELEMS` below) while the SCALAR
-# spelling was not — so `FOREIGN BIND f(binary v)` was rejected while
-# `FOREIGN BIND f(binary[] v)` passed. That asymmetry was invisible only
-# because `byte` covered the scalar case. `byte` itself leaves in Phase 1B,
-# with the primitive; ADDING is all Phase 1A needs, and adding only is what
-# keeps this change promotable on its own against an unconverted kernel.
+# `binary` is here: an octet is exactly as boundary-legal as the `uint8` it
+# shares a representation with, and `binary[]` is admitted as an ARRAY element
+# (`_VA_BOUNDARY_ELEMS` below), so the SCALAR spelling must be too — otherwise
+# `FOREIGN BIND f(binary v)` is rejected while `FOREIGN BIND f(binary[] v)`
+# passes.
 _SCALAR_BOUNDARY = _INT_TYPES | frozenset({"float32", "float64", "boolean", "binary"})
 
-# #5: the C-ABI boundary types (`C.size_t`, `C.ssize_t`, `C.long`,
+# the C-ABI boundary types (`C.size_t`, `C.ssize_t`, `C.long`,
 # `C.unsignedLong`, `C.mode_t`). Kept SEPARATE from `_SCALAR_BOUNDARY` deliberately:
 # `_VA_BOUNDARY_ELEMS` is derived by subtracting from that set, so folding
 # these in would silently admit `C.size_t[]` as a value-array element and take
@@ -127,20 +134,26 @@ _C_ABI_BOUNDARY = frozenset(p.name for p in primitives.all_active() if p.kind ==
 
 
 def _check_c_abi_placement(program, path) -> None:
-    """#5 (E2143): a C-ABI type (`C.size_t` &c.) is admissible ONLY inside a
-    FOREIGN / FOREIGN BIND declaration.
+    """Does:    rejects a C-ABI type (`C.size_t` &c.) in an ordinary signature: it is admissible
+             ONLY inside a FOREIGN / FOREIGN BIND declaration.
+    When:    validate_foreign_bind_decls, first, for every file.
+    Expects: program: one file's parsed Program. path: its path.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no ordinary signature names a C-ABI type.
+    Errors:  E2143 at the first such parameter or return type, through _report; fatal.
 
-    Only ordinary method params and returns need checking here. Every other
-    position is already blocked earlier and more cheaply (measured 2026-08-06):
-    a local declaration is a parse error, a class field is E1008. But a method
-    signature accepted one SILENTLY and emitted it — putting a
-    platform-variable width into ordinary Envzn code, which is exactly what
-    I.D.x forbids."""
+    Only method params and returns need checking: a local declaration is a parse error and a class
+    field is E1008, but a method signature accepted one SILENTLY, putting a
+    platform-variable width into ordinary Envzn code, which I.D.x forbids. Every ordinary signature
+    is read: METHODs, INITs, CONVERSIONS operators and INTERFACE methods. This read `cls.inits`,
+    which no ClassDecl has, so no INIT, operator or interface signature was ever checked.
+    """
     src = str(path)
     # Every ordinary signature: a class's METHODs, INITs and CONVERSIONS
     # operators, and every INTERFACE signature. This read `cls.inits`, which no
     # ClassDecl has (it is `init` + `extra_inits`), so no INIT was ever checked,
-    # nor any operator or interface signature (Phase 7 of 11, step 16).
+    # nor any operator or interface signature.
     from compiler.analyze.control_flow_scope import owner_params
     from compiler.analyze.support import _all_inits
 
@@ -151,11 +164,6 @@ def _check_c_abi_placement(program, path) -> None:
         hosts += list(getattr(cls, "operators", []) or [])
     for iface in getattr(program, "interfaces", []) or []:
         hosts += list(getattr(iface, "methods", []) or [])
-    # DEAD-CANDIDATE 2026-10-10 — the member list replaced above:
-    # for cls in getattr(program, "classes", []) or []:
-    #     members = list(getattr(cls, "methods", []) or [])
-    #     members += list(getattr(cls, "inits", []) or [])
-    #     for m in members:
     for m in hosts:
         line = getattr(m, "line", 0) or 0
         for prm in owner_params(m):
@@ -168,45 +176,89 @@ def _check_c_abi_placement(program, path) -> None:
 
 
 def _foreign_type_names(program) -> set:
-    """The FOREIGN_TYPE BIND handle names this file declares (a pointer return)."""
+    """Does:    names the FOREIGN_TYPE BIND handles a file declares (each a pointer return).
+    When:    validate_foreign_bind_decls, judging `SETS_ERRNO(EMPTY)`.
+    Expects: program: one file's parsed Program.
+    Returns: the set of handle names; empty when none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return {tb.name for tb in getattr(program, "foreign_type_binds", []) or []}
 
 
 def _returns_col(fd) -> int:
-    """The column of the RETURNS list, for the codes that judge its SHAPE.
+    """Does:    finds the column of a binding's RETURNS list, for the codes that judge its SHAPE.
+    When:    validate_foreign_bind_decls, for E2094.
+    Expects: fd: a FOREIGN BIND declaration.
+    Returns: the return type's column; the binding's own column when it returns void; 0 when neither
+             has one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    E2094 is a verdict on what the binding returns, so the caret belongs on the
-    return type rather than on the `FOREIGN` keyword thirty characters to its
-    left. The void arm has no return type to point at and falls back to the
-    declaration, which is the right answer there: the fault IS the absence."""
+    E2094 is a verdict on what the binding returns, so the caret belongs on the return type rather
+    than on the `FOREIGN` keyword thirty characters to its left. The void arm falls back to the
+    declaration, which is the right answer there: the fault IS the absence.
+    """
     rt = getattr(fd, "return_type", None)
     return (getattr(rt, "col", 0) or 0) if rt is not None else (getattr(fd, "col", 0) or 0)
 
 
 def _returns_node(fd):
-    """The node `_returns_col` measures — the return type, else the binding."""
+    """Does:    picks the node _returns_col measures.
+    When:    validate_foreign_bind_decls, for E2094's span.
+    Expects: fd: a FOREIGN BIND declaration.
+    Returns: the return type, else the binding.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     rt = getattr(fd, "return_type", None)
     return rt if rt is not None else fd
 
 
-def _report(code: int, src: str, line: int, col: int = 0, at=None) -> None:
-    """Report a FOREIGN BIND diagnostic. With CES live, route through it;
-    in pass-unit tests (`ces._ces` is None) the harness contract is to
-    surface the `E<code>` through a ValueError. Either way the violation
-    aborts the per-file walk — matching legacy FOREIGN validation, which
-    also raises on the first offending declaration.
+def _report(
+    code: int, src: str, line: int, col: int = 0, at=None, detail: str = "", fix=None
+) -> None:
+    """Does:    reports a FOREIGN BIND diagnostic at a line and column.
+    When:    every check in this file but E1143 and the C catalog's.
+    Expects: code: the error number. src: the file. line, col: the location; col defaults to 0 for a
+             caller with genuinely no node. at: the node to span, or None. detail, fix: an
+             optional detail line and fix-it.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns: the violation ends the per-file walk, matching legacy FOREIGN
+             validation, which also raises on the first offending declaration.
+    Errors:  E<code> through CES, fatal, so the build fails; with no CES engine, a ValueError naming
+             the code.
 
-    THE COLUMN IS A PARAMETER, not a hardcoded 0 (2026-09-23). Every FOREIGN
-    code in this file reported `file:LINE:0` — a line with no column and so no
-    caret, the degraded point form — because this one helper passed a literal
-    zero for all eight of them. Each caller has the offending node in scope and
-    can say exactly WHICH part of the declaration is wrong: the parameter whose
-    type cannot cross, the return type, the extra-return slot, the binding
-    itself. `col` defaults to 0 so a caller with genuinely no node degrades to
-    the old behaviour rather than lying about a position."""
+    THE COLUMN IS A PARAMETER, not a hardcoded 0. Every FOREIGN code in this file
+    reported `file:LINE:0` — no column and so no caret — because this one helper passed a literal
+    zero for all of them. Each caller has the offending node in scope and can say exactly WHICH part
+    of the declaration is wrong.
+    """
     if ces._ces:
-        ces._ces.report_fatal(code, src, line, col, at=at)
+        ces._ces.report_fatal(code, src, line, col, at=at, detail=detail or None, fix=fix)
     raise ValueError(f"line {line}: FOREIGN BIND boundary violation — see E{code}.")
+
+
+def _boundary_report(code: int, src: str, line: int, col: int, at, t) -> None:
+    """Does:    reports a boundary refusal (E2090 / E2091 / …) for a parameter or return type,
+             naming the C type's FOREIGN BIND spelling when the developer wrote a C/C++ name.
+    When:    validate_foreign_binds, for a parameter or return type _classify_fail refused.
+    Expects: code: the error number. src, line, col: the location. at: the node to span. t: the
+             refused TypeRef.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns, as _report.
+    Errors:  E<code> through _report, with a detail and fix-it when t is a C/C++ spelling
+             (`size_t` → `C.size_t`, `bool` → `boolean`).
+    """
+    from compiler.analyze.undefined_type_diagnostics import foreign_spelling_hint
+
+    detail, fix = foreign_spelling_hint(t, at_bind=True) or ("", None)
+    _report(code, src, line, col, at=at, detail=detail, fix=fix)
 
 
 def _is_boundary_type(
@@ -217,22 +269,37 @@ def _is_boundary_type(
     _visiting=None,
     enum_names: frozenset = frozenset(),
 ) -> bool:
-    """True when TypeRef `t` may cross a FOREIGN BIND boundary at `position`
-    ("param", "return", or "field" for a crossed STRUCT's members).
+    """Does:    tests whether a TypeRef may cross a FOREIGN BIND boundary at a position (I.N.h).
+    When:    _classify_fail; recursively for a crossed STRUCT's fields.
+    Expects: t: a TypeRef, or None. position: "param", "return" or "field". module_structs: the
+             module-wide {name: StructDecl}. opaque_names: the FOREIGN_TYPE handle names. _visiting:
+             the STRUCTs already being expanded. enum_names: the module's enums.
+    Returns: True for void or None; a value or N-D array of a blittable scalar at param
+             (`float64[,]` matrices; never `boolean[]`); `String[]` at param or return; an
+             UNSAFE primitive anywhere; a C-ABI type at param or return; a scalar primitive or
+             String; ByteBuffer at param; an ENUM at param (as its int32);
+             `opaque` or a handle; `Dictionary[String, String, H]` at param or return; a STRUCT
+             whose every field crosses as a field. False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    See §17 "Envzn <-> C type mapping" and "Structs at the boundary"."""
+    The N-D array guard MUST precede the scalar-name check: an ND array's `t.name` is its element,
+    so it would be accepted as a bare scalar and mis-emitted. The value-array element set is kept in
+    sync with cxx_emit/emitter/call_args.py _FFI_BUFFER_ELEMS.
+    """
     if t is None or t.name == "void":
         return True  # void return
-    # Value-array (and #31 ND-array, below) of a blittable scalar primitive:
+    # Value-array (and ND-array, below) of a blittable scalar primitive:
     # admit at parameter position. The C ABI lowering passes a `T*` (via
     # `.data()` or `.mutable_data()` when LOAD is set); any length/dim/stride
     # is passed as an explicit companion param (the caller writes it — the
     # compiler does not synthesize it). The element set is the char/byte family
     # plus every fixed-width numeric primitive (ints + float32/float64) — the
     # blittable-scalar-buffer types that have a C-ABI pointer meaning; `boolean`
-    # is excluded: `boolean[]` is legal Envzn (I.J(k), amended 2026-11-29), but
+    # is excluded: `boolean[]` is legal Envzn (I.J(k)), but
     # handing one to C as `_Bool*` is not yet decided. This is the BLAS/LAPACK enablement
-    # (Enh #277: `double*`/`int*` operands, `float64[,]` matrices). Returns of
+    # (`double*`/`int*` operands, `float64[,]` matrices). Returns of
     # value/ND arrays stay rejected — see the E2092 structural reason.
     # KEEP IN SYNC with cxx_emit/emitter/call_args.py _FFI_BUFFER_ELEMS.
     _VA_BOUNDARY_ELEMS = frozenset(
@@ -247,32 +314,31 @@ def _is_boundary_type(
         if t.name in _VA_BOUNDARY_ELEMS:
             return True
     if getattr(t, "is_array", False):
-        # V1 Part E (foreignSurfaceSmoke / Regex deferral): a `String[]` crosses
+        # A `String[]` crosses
         # as a NULL-terminated `const char**` at param + return — the array-at-
-        # the-boundary form (bind-spec.md §16). Other element arrays (besides the
+        # the-boundary form. Other element arrays (besides the
         # char-family value-arrays admitted at param above) still never cross.
         if t.name == "String" and position in ("param", "return"):
             return True
         return False  # other arrays never cross
     if getattr(t, "is_ndarray", False):
-        # #31 dense N-D array (`float64[,]` / `[m,n]` / `[3,4]`) crosses at PARAM
+        # A dense N-D array (`float64[,]` / `[m,n]` / `[3,4]`) crosses at PARAM
         # position as its raw contiguous column-major buffer pointer (`.data()` /
         # `.mutable_data()`) — the same blittable-scalar element set as value-
-        # arrays (Enh #277: LAPACK/BLAS matrix operands, no boundary transpose).
+        # arrays (LAPACK/BLAS matrix operands, no boundary transpose).
         # This guard MUST precede the scalar-name check below: an ND array's
         # `t.name` is its element (e.g. "float64"), so without it the array would
         # be wrongly accepted as a bare scalar and then mis-emitted. Never crosses
         # at return/field (same structural reason as value-arrays).
         return position == "param" and t.name in _VA_BOUNDARY_ELEMS
-    # V1 Part E Phase 8 — UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR
-    # cross the FFI boundary as `_UnsafeHandle<T>` (a struct holding
-    # a raw void*). All UNSAFE primitive names are boundary-legal at
-    # any position (param / return / field) since the wrapper is
-    # ABI-equivalent to a pointer.
+    # UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR cross the FFI boundary as
+    # `_UnsafeHandle<T>` (a struct holding a raw void*). All UNSAFE primitive
+    # names are boundary-legal at any position (param / return / field) since
+    # the wrapper is ABI-equivalent to a pointer.
     if "UNSAFE" in getattr(t, "runtime_adjectives", []):
         return True
     name = template_uses.head(t)  # M2: a Dictionary instance is a Dictionary
-    # #5: C-ABI boundary types cross at param and return, NEVER at field. They
+    # C-ABI boundary types cross at param and return, NEVER at field. They
     # exist only to name a C type at the boundary; a crossed STRUCT holding one
     # would put a platform-variable width into Envzn storage, which is exactly
     # what the not-storable rule forbids.
@@ -282,7 +348,7 @@ def _is_boundary_type(
         return True
     if name == "ByteBuffer":
         return position == "param"  # parameter-only
-    # An ENUM crosses as its int32 value (Brian, 2026-11-12), at PARAMETER position
+    # An ENUM crosses as its int32 value, at PARAMETER position
     # only: C cannot be trusted to hand back one of the enum's cases, and an
     # out-of-range value would break MATCH's exhaustiveness.
     if name in enum_names and not getattr(t, "is_array", False):
@@ -290,11 +356,10 @@ def _is_boundary_type(
     if name == "opaque" or name in opaque_names:
         return True
     if name == "Dictionary" and position in ("param", "return"):
-        # V1 Part E (foreignSurfaceSmoke / Regex deferral): a
-        # `Dictionary[String, String, H]` crosses as a NULL-terminated
+        # A `Dictionary[String, String, H]` crosses as a NULL-terminated
         # `const char**` of alternating key,value,...,NULL entries. Restricted to
         # String keys + values (the char** convention); the hasher type-arg is
-        # immaterial at the boundary. (bind-spec.md §16.)
+        # immaterial at the boundary.
         params = template_uses.type_args(t)  # M3
         return (
             len(params) >= 2
@@ -323,8 +388,16 @@ def _classify_fail(
     opaque_names: frozenset,
     enum_names: frozenset = frozenset(),
 ) -> int | None:
-    """Return the diagnostic code for a non-boundary type at `position`,
-    or None when the type is boundary-legal."""
+    """Does:    picks the diagnostic code for a type that cannot cross at a position.
+    When:    validate_foreign_bind_decls, for each parameter, return and extra return.
+    Expects: t: a TypeRef, or None. position: "param" or "return". module_structs, opaque_names,
+             enum_names: as for _is_boundary_type.
+    Returns: None when the type crosses; else 2096 for a STRUCT with a bad field, 2092 for a
+             ByteBuffer return, 2090 at param, 2091 at return.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if _is_boundary_type(t, position, module_structs, opaque_names, enum_names=enum_names):
         return None
     if t is not None and t.name in module_structs:
@@ -335,10 +408,16 @@ def _classify_fail(
 
 
 def _bind_params(params) -> list[foreign_bounds.BindParam]:
-    """The AST parameters of one FOREIGN BIND, reduced to what the gh #412
-    bounds rule reads. `T[]`, `T[N]` and `T[N+]` are the 1-D native arrays
-    (only `T[]`/`T[N+]` set `is_array`; `T[N]` sets one `fixed_dims` entry); an
-    N-D array or a chained `T[2][3]` is never classified."""
+    """Does:    reduces one FOREIGN BIND's AST parameters to what the bounds rule reads:
+             name, type name, shape and LOAD.
+    When:    validate_foreign_bind_decls (E2154, the `count` return); _catalog_sig.
+    Expects: params: the binding's parameters.
+    Returns: a list of foreign_bounds.BindParam. `T[]`, `T[N]` and `T[N+]` are the 1-D native arrays
+             (ARRAY); an N-D array or a chained `T[2][3]` is OTHER_ARRAY; anything else is SCALAR.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out = []
     for p in params:
         t = p.type
@@ -359,7 +438,15 @@ def _bind_params(params) -> list[foreign_bounds.BindParam]:
 
 
 def _is_own_element(fd, t) -> bool:
-    """Is `t` the generic bind's own type parameter, as one element (not an array)?"""
+    """Does:    tests whether a type is the generic bind's own type parameter as one element, not an
+             array.
+    When:    validate_foreign_bind_decls, for a plain `T v` parameter and a `RETURNS T`.
+    Expects: fd: a FOREIGN BIND declaration. t: a TypeRef, or None.
+    Returns: True for a bare type parameter; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         t is not None
         and t.name in (getattr(fd, "type_params", None) or ())
@@ -370,7 +457,15 @@ def _is_own_element(fd, t) -> bool:
 
 
 def _type_key(t) -> tuple | None:
-    """Hashable signature key for a TypeRef (conflicting-redecl compare)."""
+    """Does:    builds a hashable signature key for a TypeRef, for the conflicting-redeclaration
+             compare.
+    When:    validate_foreign_bind_redeclarations.
+    Expects: t: a TypeRef, or None.
+    Returns: (name, is_array, is_ndarray, nd_rank); None for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return None
     return (
@@ -388,10 +483,31 @@ def validate_foreign_bind_decls(
     kernel_structs: "frozenset[str]" = frozenset(),
     enum_names: "frozenset[str]" = frozenset(),
 ) -> None:
-    """Per-file Part E checks for one parsed Program. `module_structs` is the
-    module-wide {name: StructDecl} map (STRUCTs may live in structs.ev)."""
+    """Does:    runs the per-file FOREIGN BIND checks on one parsed file's FOREIGN BIND declarations
+             and FOREIGN BIND CONSTANTs.
+    When:    cross_module_diagnostics._validate_all_foreigns, once per file; the
+             tests/test_foreign_bind_analysis.py family.
+    Expects: program: one file's parsed Program. path: its path. module_structs: the module-wide
+             {name: StructDecl} map (STRUCTs may live in structs.ev). kernel_structs: the kernel's
+             STRUCT names. enum_names: the module's enum names.
+    Returns: nothing.
+    Mutates: each binding that passes every check: `boundary_checked` is set True, which
+             foreign_proofs reads (this runs before the verdict ledger opens).
+    Fails:   skips legacy bodyless FOREIGN declarations, which keep the older rule.
+    Errors:  E2143 first, through _check_c_abi_placement. Per binding: E1143 for a moded return or
+             parameter that is not the bind's own T or a STRUCT; E2101 for LOAD on an ineligible
+             type; E2090, E2091, E2092 and E2096 for a type that cannot cross; E2154 for a 1-D array
+             C cannot find the end of; E2159 and E2160 for a `count` return that names two
+             LOAD arrays or is not an integer; E2093 for an owned-return marker on the wrong shape;
+             E2094 for a SETS_ERRNO / pipe mismatch. E2095 for a CONSTANT that is not an integer.
+             All fatal. W2146, a warning, at a 64-bit LOAD out-param.
+
+    A PIPE IS SPELLED, NEVER INFERRED: SETS_ERRNO and a `RETURNS (T | STATUS)`
+    pipe require each other, and the pipe's STATUS arm is never judged as crossing the boundary.
+    `SETS_ERRNO(EMPTY)` needs a pointer return.
+    """
     src = str(path)
-    # #5 (E2143): C-ABI types are FOREIGN-only. Checked FIRST and for every
+    # E2143: C-ABI types are FOREIGN-only. Checked FIRST and for every
     # file — a module with no FOREIGN decls at all can still name `C.size_t`
     # in an ordinary method signature.
     _check_c_abi_placement(program, path)
@@ -412,7 +528,7 @@ def validate_foreign_bind_decls(
             fd, "returns_is_mutable_reference", False
         ):
             # `RETURNS [MUTABLE] REFERENCE T` is a generic bind's own `T` only: C hands
-            # back the address of a T it owns (§2.1). Any other type has no Envzn
+            # back the address of a T it owns. Any other type has no Envzn
             # owner for the borrow to point into.
             rt = fd.return_type
             if (
@@ -436,15 +552,15 @@ def validate_foreign_bind_decls(
                 )
 
         for param in fd.params:
-            # A FOREIGN parameter takes no mode, except a STRUCT (§19.6 item 3,
-            # Brian 2026-11-02): `REFERENCE S` / `MUTABLE REFERENCE S` cross as
+            # A FOREIGN parameter takes no mode, except a STRUCT:
+            # `REFERENCE S` / `MUTABLE REFERENCE S` cross as
             # `const S *` / `S *`. Any other moded parameter is still E1143.
             if getattr(param, "is_reference", False) or getattr(
                 param, "is_mutable_reference", False
             ):
                 t = param.type
                 # A generic bind's own `T` by REFERENCE (`ev_ndarr_fill[T](…, REFERENCE T v,
-                # ELEMENT OF T)`): the element's address, `const void *` (§19.2).
+                # ELEMENT OF T)`): the element's address, `const void *`.
                 if (
                     t is not None
                     and t.name in (getattr(fd, "type_params", None) or ())
@@ -491,7 +607,7 @@ def validate_foreign_bind_decls(
                 # write-through out-param case (`LOAD AddrInfo res` →
                 # `struct addrinfo ** res`, emitter passes `&res`).
                 is_typed_handle = t is not None and t.name in typed_handle_names
-                # #5: a C-ABI SCALAR is the third LOAD-admissible form — the
+                # a C-ABI SCALAR is the third LOAD-admissible form — the
                 # in/out scalar out-param (`LOAD C.size_t siglen` →
                 # `size_t *`). This is the only way to express a pointer to a
                 # C typedef whose identity differs from every fixed-width
@@ -508,8 +624,7 @@ def validate_foreign_bind_decls(
                     and not getattr(t, "is_ndarray", False)
                 )
                 # A generic bind's own type parameter (`LOAD T out`): C writes one
-                # element through its address (native-array-primitive-design §19.2,
-                # `ev_arr_remove[T]`; Brian 2026-11-02).
+                # element through its address (`ev_arr_remove[T]`).
                 is_element_out = (
                     t is not None
                     and t.name in (getattr(fd, "type_params", None) or ())
@@ -519,7 +634,7 @@ def validate_foreign_bind_decls(
                 )
                 if not (is_value_array or is_typed_handle or is_c_abi_scalar or is_element_out):
                     _report(2101, src, line, getattr(param, "col", 0) or 0, at=param)
-                # #5 (W2146): a 64-bit FIXED-WIDTH out-param is a portability
+                # W2146: a 64-bit FIXED-WIDTH out-param is a portability
                 # trap. The compiler never sees the C prototype (a bind emits
                 # no C++ signature — clang type-checks against the module's
                 # headers), so this is a SMELL rule, not a mismatch check.
@@ -528,17 +643,24 @@ def validate_foreign_bind_decls(
                 # FLIPS between macOS and Linux. The 32-bit case is deliberately
                 # NOT flagged: `uint32_t` is `unsigned int` everywhere we build.
                 if t is not None and getattr(t, "name", None) in ("int64", "uint64") and ces._ces:
-                    ces._ces.report_warning(2146, src, line, 0, at=fd)
+                    # At the out-param itself: a bind often carries several.
+                    ces._ces.report_warning(
+                        2146,
+                        src,
+                        getattr(param, "line", 0) or line,
+                        getattr(param, "col", 0) or 0,
+                        at=param,
+                    )
                 # LOAD bypasses the standard boundary-type predicate;
                 # the value-array is the boundary type when LOAD-marked.
                 continue
             if _is_own_element(fd, param.type):
-                continue  # a plain `T v`: the value's bytes, moved to C (§2.1)
+                continue  # a plain `T v`: the value's bytes, moved to C
             code = _classify_fail(param.type, "param", module_structs, opaque_names, enum_names)
             if code is not None:
-                _report(code, src, line, getattr(param, "col", 0) or 0, at=param)
+                _boundary_report(code, src, line, getattr(param, "col", 0) or 0, param, param.type)
 
-        # gh #412 (E2154): every 1-D native array must say where it ends — the
+        # E2154: every 1-D native array must say where it ends — the
         # rule is compiler/common/foreign_bounds.py, shared with the emitter,
         # which lowers the runtime checks for the arrays it does bound.
         for verdict in foreign_bounds.classify(_bind_params(fd.params)):
@@ -580,10 +702,10 @@ def validate_foreign_bind_decls(
                     2160, src, getattr(rt, "line", 0) or line, getattr(rt, "col", 0) or 0, at=rt
                 )
         if rt is not None and rt.name != "void" and not _is_own_element(fd, rt):
-            # (a generic bind's own `T` returns as a borrow or a trailing out, §2.1)
+            # (a generic bind's own `T` returns as a borrow or a trailing out)
             code = _classify_fail(rt, "return", module_structs, opaque_names, enum_names)
             if code is not None:
-                _report(code, src, line, getattr(rt, "col", 0) or 0, at=rt)
+                _boundary_report(code, src, line, getattr(rt, "col", 0) or 0, rt, rt)
         # THE STATUS ARM OF A DECLARED PIPE NEVER CROSSES THE BOUNDARY, so it is
         # not judged as though it did. `RETURNS (int32 fd | STATUS status)` says
         # the C function returns an `int32`; the `STATUS` is what the emitted
@@ -608,7 +730,7 @@ def validate_foreign_bind_decls(
                 )
 
         # `$*` / `$(freer)` — the three shapes that arrive as C strings the caller
-        # can be handed: `String`, and (gh #384) the two NULL-terminated
+        # can be handed: `String`, and the two NULL-terminated
         # `const char**` forms, `String[]` and `Dictionary[String, String, H]`,
         # where the binding frees every element and then the array.
         if fd.owned_return is not None and not _owned_return_shape(rt):
@@ -618,7 +740,7 @@ def validate_foreign_bind_decls(
         if fd.sets_errno_sentinel is not None and (rt is None or rt.name == "void"):
             _report(2094, src, line, _returns_col(fd), at=_returns_node(fd))
 
-        # A PIPE IS SPELLED, NEVER INFERRED (Brian, 2026-09-22). `SETS_ERRNO`
+        # A PIPE IS SPELLED, NEVER INFERRED. `SETS_ERRNO`
         # makes the binding yield the value XOR a STATUS, so its RETURNS list
         # must SAY so: `RETURNS (int32 fd | STATUS status)`. It used to be
         # written `RETURNS int32` and the pipe appeared only at the call site,
@@ -643,7 +765,7 @@ def validate_foreign_bind_decls(
             )
         ):
             _report(2094, src, line, _returns_col(fd), at=_returns_node(fd))
-        # The positive branch (Phase 9 of 11, step 4): every check above passed. This
+        # The positive branch: every check above passed. This
         # runs per file before the verdict ledger opens, so the verdict is recorded
         # on the binding and foreign_proofs reads it.
         fd.boundary_checked = True
@@ -654,17 +776,21 @@ def validate_foreign_bind_decls(
 
 
 def validate_foreign_bind_redeclarations(programs, ev_paths) -> None:
-    """Cross-file check: a FOREIGN BIND name redeclared in another file must
-    carry an identical signature (E2097). FOREIGN scope is per file (§17), so
-    two files of one module may each bind the same C symbol; the module
-    emits ONE definition for it, and this is the check that makes that one
-    definition honest — the emitter never chooses between two shapes.
+    """Does:    requires a FOREIGN BIND name, or a FOREIGN BIND CONSTANT, redeclared in another file
+             to carry an identical signature.
+    When:    cross_module_diagnostics._validate_all_foreigns, once per module.
+    Expects: programs: every file's Program. ev_paths: their paths, in the same order.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no name is redeclared differently.
+    Errors:  E2097 at the first conflicting redeclaration; fatal, through _report.
 
-    A `FOREIGN BIND CONSTANT` is covered the same way (added 2026-09-08 with
-    Phase 3.5(d) of the literal-typing design): its signature is its type.
-    Before this, a constant re-bound at a different width in a second file
-    was never reported, and the kernel header's first-declaration-wins
-    dedupe silently picked one."""
+    FOREIGN scope is per file (I.N.h), so two files may each bind the same C symbol; the module
+    emits ONE definition, and this check makes that definition honest — the emitter never chooses
+    between two shapes. The CONSTANT half matters as much: without it, a constant re-bound at a
+    different width would go unreported and the kernel header's first-declaration-wins dedupe would
+    silently pick one.
+    """
     seen: dict[str, tuple] = {}  # name -> signature key
     seen_constant_types: dict[str, tuple | None] = {}
     for program, path in zip(programs, ev_paths):
@@ -698,7 +824,7 @@ def validate_foreign_bind_redeclarations(programs, ev_paths) -> None:
                 seen_constant_types[constant.name] = type_key
 
 
-# ── the C signature catalog (c-signature-catalog-design.md §5) ───────────────
+# ── the C signature catalog ──────────────────────────────────────────────────
 #
 # Every FOREIGN BIND and FOREIGN BIND CONSTANT of the module, compared with the C
 # it names in the module's catalog. The driver has loaded the catalog onto the
@@ -719,8 +845,19 @@ def _catalog_arg(
     aggregates: "dict[str, str] | None" = None,
     ref: str = "",
 ) -> c_catalog.BindArg:
+    """Does:    builds the catalog's view of one binding parameter or return.
+    When:    _catalog_sig.
+    Expects: name: the slot's name. t: its TypeRef. is_load: whether it is LOAD. shape: its
+             foreign_bounds.Shape. enum_names: the module's enums. aggregates: this module's STRUCT
+             / UNION names -> C aggregate spelling, or None. ref: how it is lent.
+    Returns: a c_catalog.BindArg. A scalar ENUM is checked as `int32`; an UNSAFE
+             handle by its `UNSAFE.` name; `ref` is kept only for an aggregate.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     type_name = getattr(t, "name", None) or ""
-    # An ENUM crosses as its int32 value (Brian, 2026-11-12), so C is checked against
+    # An ENUM crosses as its int32 value, so C is checked against
     # an int32 — its width and sign — not left unchecked under the enum's own name.
     if type_name in enum_names and shape is foreign_bounds.Shape.SCALAR and not is_load:
         type_name = "int32"
@@ -737,7 +874,15 @@ def _catalog_arg(
 
 
 def _lent(p) -> str:
-    """How a parameter is lent: "write" (MUTABLE REFERENCE), "read" (REFERENCE), or ""."""
+    """Does:    reads how a parameter is lent.
+    When:    _catalog_sig.
+    Expects: p: a parameter.
+    Returns: "write" for MUTABLE REFERENCE, "read" for REFERENCE, "" otherwise; on the parameter or
+             its TypeRef.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     t = getattr(p, "type", None)
     if getattr(p, "is_mutable_reference", False) or getattr(t, "is_mutable_reference", False):
         return "write"
@@ -749,6 +894,18 @@ def _lent(p) -> str:
 def _catalog_sig(
     fd, enum_names: "frozenset[str]" = frozenset(), aggregates: "dict[str, str] | None" = None
 ) -> c_catalog.BindSig:
+    """Does:    builds the C-side signature a binding should have, for comparison with the C
+             catalog.
+    When:    check_against_c_catalog, for each binding.
+    Expects: fd: a FOREIGN BIND declaration. enum_names, aggregates: as for _catalog_arg.
+    Returns: a c_catalog.BindSig. A generic bind's `T` parameter is a `void *`; its compiler-filled
+             `LAYOUT OF T` is two `size_t` and `ELEMENT OF T` one pointer, at their positions;
+             `RETURNS [MUTABLE] REFERENCE T` returns a `void *`, `RETURNS T` adds a trailing `void
+             *out` and returns nothing. A void or STATUS return has no return.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     tparams = set(getattr(fd, "type_params", None) or ())
     params = list(
         # `LOAD T out` crosses as the element's address, a `void *`, like a handle
@@ -757,7 +914,7 @@ def _catalog_sig(
         else _catalog_arg(bp.name, p.type, bp.is_load, bp.shape, enum_names, aggregates, _lent(p))
         for bp, p in zip(_bind_params(fd.params), fd.params)
     )
-    # A generic bind's compiler-filled parameters are C parameters too (§16), at
+    # A generic bind's compiler-filled parameters are C parameters too, at
     # their positions: `LAYOUT OF T` is two `size_t` (size, alignment), `ELEMENT OF
     # T` one pointer (`const EvElem *`).
     for f in sorted(getattr(fd, "facts", None) or (), key=lambda f: f.fact_pos):
@@ -807,7 +964,22 @@ def _catalog_sig(
 
 
 def check_against_c_catalog(programs, ev_paths, manifest) -> None:
-    """Compare every FOREIGN BIND of the module with its C catalog."""
+    """Does:    compares every FOREIGN BIND, FOREIGN_TYPE body field and FOREIGN BIND CONSTANT of
+             the module with the C it names in the module's catalog.
+    When:    module_structure_diagnostics.check_module_source_set;
+             tests/test_foreign_scalar_analyze.py, tests/test_native_array_phase1.py.
+    Expects: programs: every file's Program. ev_paths: their paths. manifest: the module manifest,
+             carrying `c_catalog` (loaded by the driver; E9064 if it was not there),
+             `c_catalog_report` and `c_catalog_findings`.
+    Returns: nothing.
+    Mutates: each concrete FOREIGN_TYPE bind's `category`, from the catalog; each binding's
+             `c_catalog_agrees`, `c_params` and `c_return`; under report mode,
+             manifest.c_catalog_findings.
+    Fails:   does nothing in single-file mode (no catalog). Under EV_C_CATALOG=report the findings
+             are recorded for the census and nothing fails; uncoded findings are census-only.
+    Errors:  the first coded finding's E#### (E2161 to E2167) at the node it names; fatal, so the
+             build fails. With no CES engine, a ValueError.
+    """
     catalog = getattr(manifest, "c_catalog", None)
     if catalog is None:
         return  # single-file mode: no module, no catalog
@@ -815,10 +987,10 @@ def check_against_c_catalog(programs, ev_paths, manifest) -> None:
     for p in programs:
         for tb in getattr(p, "foreign_type_binds", []):
             foreign_types[tb.name] = tb.cpp_type if tb.kind == "concrete" else None
-            # The catalog, not the spelling, decides what the C type is (foreign-scalar-type-
-            # design §3). These are the declarations the merged program carries
-            # (parse/driver._merge_programs extends, never copies), so typing, the type
-            # universe and the confinement rules all read this stamp.
+            # The catalog, not the spelling, decides what the C type is. These are the
+            # declarations the merged program carries (parse/driver._merge_programs
+            # extends, never copies), so typing, the type universe and the confinement
+            # rules all read this stamp.
             if tb.kind == "concrete" and tb.cpp_type is not None:
                 tb.category = c_catalog.classify_foreign(tb.cpp_type, catalog)
     enum_names = frozenset(e.name for p in programs for e in (getattr(p, "enums", None) or []))
@@ -850,13 +1022,12 @@ def check_against_c_catalog(programs, ev_paths, manifest) -> None:
             )
             for f in findings:
                 found.append((str(path), getattr(fd, "line", 0), f, _finding_node(fd, f)))
-            # The positive branch (Phase 9 of 11, step 4), recorded on the binding: this
+            # The positive branch, recorded on the binding: this
             # runs before the verdict ledger opens, so foreign_proofs reads the verdict.
             fd.c_catalog_agrees = not findings and not manifest.c_catalog_report
             # The C prototype the binding was checked against, carried onto the EvIR
             # (`IrForeignBind.c_params` / `c_return`) so a backend reads the C side of
-            # each crossing from one producer (translate/REQUEST_foreign_marshal_ops-DELIVERED.md,
-            # Brian 2026-11-02: "the C type per crossing comes from the catalog").
+            # each crossing from one producer: the C type per crossing comes from the catalog.
             entry = (catalog.get("functions") or {}).get(fd.name)
             if isinstance(entry, dict):
                 fd.c_params = tuple(entry.get("params") or ())
@@ -895,7 +1066,15 @@ def check_against_c_catalog(programs, ev_paths, manifest) -> None:
 
 
 def _finding_node(fd, f):
-    """The AST node a finding points at: the parameter, the return type, or the binding."""
+    """Does:    picks the AST node a catalog finding points at.
+    When:    check_against_c_catalog.
+    Expects: fd: the binding. f: a catalog finding.
+    Returns: the binding when the finding has no index; the return type (else the binding) for a
+             negative index; else the parameter at that index, or the binding when out of range.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if f.index is None:
         return fd
     if f.index < 0:
@@ -904,8 +1083,15 @@ def _finding_node(fd, f):
 
 
 def _owned_return_shape(rt) -> bool:
-    """A return the `$*` / `$(freer)` marker can own: `String`, `String[]`, or a
-    `Dictionary[String, String, H]` (gh #384)."""
+    """Does:    tests whether a return is one the `$*` / `$(freer)` marker can own: `String`,
+             `String[]`, or a `Dictionary[String, String, H]`.
+    When:    validate_foreign_bind_decls, for E2093.
+    Expects: rt: the return TypeRef, or None.
+    Returns: True for those shapes; False otherwise, None included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if rt is None:
         return False
     if rt.name == "String":
@@ -923,15 +1109,25 @@ def _owned_return_shape(rt) -> bool:
 
 
 def validate_element_facts_kernel_only(program, module_name: str, src: str = "") -> None:
-    """E2174: `ELEMENT OF T` outside the ENVZN kernel.
+    """Does:    rejects `ELEMENT OF T` in a FOREIGN BIND outside the ENVZN kernel, and vouches
+             ELEMENT_FACTS_KERNEL_ONLY for each binding that passes.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers;
+             tests/test_obligation_applicability.py.
+    Expects: program: the analyzed Program. module_name: the module being compiled. src: the
+             fallback source path.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch: every kernel binding that owes the
+             obligation, and every first-party binding outside the kernel with no ELEMENT fact.
+    Fails:   skips a dependency's binding (`resolved_from`). `LAYOUT OF T` is legal in every module.
+    Errors:  E2174 at the first ELEMENT fact outside the kernel; fatal, so the build fails. With no
+             CES engine, a ValueError.
 
-    It hands C the drop / clone / compare functions of live Envzn values, and a C
-    library that drops twice or clones into a live slot breaks the memory-safety
-    floor from outside the language; the array floor is written to that contract,
-    an arbitrary library is not. So, like `UNION` (E6062), it is kernel-only.
-    `LAYOUT OF T` is two integers (T's size and alignment) and is legal in every
-    module (Brian, 2026-11-03, reversing the kernel-only half of the 2026-10-30
-    ruling for LAYOUT; native-array-primitive-design §11)."""
+    It hands C the drop / clone / compare functions of live Envzn values, and a C library that drops
+    twice or clones into a live slot breaks the memory-safety floor from outside the language; the
+    array floor is written to that contract, an arbitrary library is not. So, like `UNION` (E6062),
+    it is kernel-only. `LAYOUT OF T` is two integers (T's size and alignment) and is legal in every
+    module.
+    """
     if module_name == "ENVZN":
         for fd in getattr(program, "foreigns", None) or []:
             _ledger = getattr(program, "verdict_ledger", None)

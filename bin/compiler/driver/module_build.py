@@ -10,9 +10,8 @@ whether the module is already current, parse, load the dependencies' interfaces,
 run the stages (`driver/pipeline.run_stages`), then write the `.headers`, the
 build plan and the provenance.
 
-Moved here from `compiler/module_driver.py`, which Phase 5 of 11 of the compiler
-stage restructure retired. The kernel's inline analyze → lower → emit sequence
-became the same `run_stages` call a module makes."""
+The kernel's analyze → lower → emit sequence is the same `run_stages` call a module
+makes."""
 
 from __future__ import annotations
 
@@ -67,10 +66,6 @@ from compiler.driver.dependencies import (
 )
 from compiler.driver.headers_writer import write_headers_file
 
-# DEAD-CANDIDATE 2026-11-17 — the inventory comes from the one parse of the headers
-# (`staged_kernel().inventory`); the token scan is unreferenced. Remove after a clean
-# full-suite run.
-# from compiler.parse.kernel_scan import scan as scan_kernel_inventory
 from compiler.driver.manifests import (
     dependency_anchor,
     _parse_module_deps,
@@ -90,7 +85,7 @@ from compiler.driver.sidecars import (
 from compiler.driver.source_files import _collect_ev_files
 
 
-# #30 Phase 4 — destination for `--symbols-out`, set by `evc` before it calls in.
+# The destination for `--symbols-out`, set by `evc` before it calls in.
 # A module-level setting rather than a parameter threaded through four entry
 # points: it is a debug/tooling sink, exactly like the diagnostics-json path,
 # and it is read at one site.
@@ -101,7 +96,15 @@ _INSTALL_MODULE: bool = False  # --install: stage a built library into the libs 
 
 
 def set_install_module(enabled: bool) -> None:
-    """Enable/disable --install (entry-script wiring)."""
+    """Does:    turns the --install switch on or off.
+    When:    the `evc` entry script, when `--install` is given.
+    Expects: enabled: whether this build stages its artifacts into the libs dir.
+    Returns: nothing.
+    Mutates: the module-global _INSTALL_MODULE, which compile_module's staleness check
+             reads to decide whether the staged copies are targets.
+    Fails:   never.
+    Errors:  never.
+    """
     # A module-level switch, not a `compile_module` parameter: it is read once,
     # by the staleness check, and the entry script sets it before the build.
     global _INSTALL_MODULE
@@ -109,35 +112,6 @@ def set_install_module(enabled: bool) -> None:
 
 
 _MODULE_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
-
-
-# DEAD-CANDIDATE 2026-10-05 — no caller: `compile_module` stopped running clang
-# when the build plan took over the back half (epm and make compile from the
-# plan), and nothing else reads clang stderr. Named for removal by the stage
-# restructure design (Phase 5 of 11). Remove after a clean full-suite run.
-# # ── clang stderr → .ev source location ────────────────────────────────────────
-#
-# # Match a clang error/warning location whose path ends in `.ev`. The path
-# # captured may be absolute (post-P1a `#line` directives use absolute paths)
-# # or relative; we only require the `.ev` extension and the standard clang
-# # `path:line:col: severity:` shape. Used to translate the first error in
-# # a clang failure into a CES report location.
-# _EV_ERROR_RE = re.compile(r'^([^:\n]+\.ev):(\d+):(\d+):\s*(?:error|fatal error):',
-#                            re.MULTILINE)
-#
-#
-# def _extract_first_ev_error(stderr_text: str) -> tuple[str, int, int] | None:
-#     """Scan clang stderr for the first `<file>.ev:LINE:COL: error:` (or
-#     `fatal error`) match and return `(path, line, col)`. Warnings and
-#     notes are intentionally skipped — for an E9028 fatal report we want
-#     the location that actually broke the build, not a warning that
-#     happened to fire on an earlier line. If no .ev error location is
-#     present, returns None and the caller falls back to the module
-#     manifest path with `(line=0, col=0)`."""
-#     m = _EV_ERROR_RE.search(stderr_text)
-#     if m is None:
-#         return None
-#     return (m.group(1), int(m.group(2)), int(m.group(3)))
 
 
 def compile_module(
@@ -152,12 +126,51 @@ def compile_module(
     optimize: bool = False,
     emit_evir: "bool | None" = None,
 ) -> None:
-    """Public entry — full module build (parse + analyze + emit + link).
+    """Does:    builds one module, the kernel included: reads and checks the manifest,
+             resolves dependencies and build flags, skips the build when the module is
+             current, parses and checks the sources, loads the dependencies' interfaces,
+             runs the stages (analyze, lower, emit), then writes the `.headers`, the
+             build plan and the provenance.
+    When:    the `evc` entry script, for a module folder (`evc <folder>`).
+    Expects: folder_path: the module folder, holding `<Name>.json`. prod_build: the
+             RELEASE posture (`-prod`) plus `-O3 -march=native`. optimize: the same
+             flags without the posture change. debug_build, no_inline: the build
+             profile. emit_only: stop after emit (golden-harness mode). force_build:
+             skip the up-to-date check. incremental: run the up-to-date check even under
+             emit_only. no_clang_char_warnings: add `-Wno-character-conversion`.
+             emit_evir: TRI-STATE — see `resolve_emit_evir`. `None` means the caller did
+             not say, which `-prod` may override for an executable; an explicit value
+             may not.
+    Returns: nothing.
+    Mutates: starts a fresh `build/.ev_build.log` in the module folder; writes the module's
+             emitted sources, `.evir`, `.headers`, build plan and provenance into its output
+             directory, and the C catalog census in report
+             mode; under emit_only, also the
+             build stamp and the source-set record. Sets the CES severity overrides in
+             lint mode, manifest.thread_stack_bytes, the kernel-build flag
+             (set_building_kernel) and, through _expand_buildflag_vars, the
+             OPENSSL_PREFIX environment variable.
+    Fails:   returns early, printing "<name> is up to date", when the module is current and the
+             run is a build (never under `--lint` or `--symbols-out`).
+             Exits through sys.exit with the lint summary's code in lint mode, and with 1,
+             after a "skipping emit" note, when the analysis reported errors.
+    Errors:  E9047 (an illegal module name), E9048 (a reserved ENVZN name), E9012 (an
+             unknown `target`), E9019 (the module depends on itself), E9020 (a dependency
+             listed twice), E9009 (no `.ev` files) and E9021 (a dependency's version does
+             not match its `.headers`), each fatal, so the build fails; with no CES engine
+             active, a ValueError for E9047, E9048, E9009 and E9021. The manifest,
+             dependency, build-flag and catalog checks it calls report their own
+             (E9002, E9043, E9051, E9053, E9064, ...), and every analyzer diagnostic
+             propagates.
 
-    `emit_evir` is TRI-STATE — see `resolve_emit_evir`. `None` means the caller did
-    not say, which `-prod` may override for an executable; an explicit value may not.
+    It no longer compiles or links: the build plan it writes is what epm and make drive
+    clang from, so a build without emit_only ends right after the provenance is written.
     """
     folder = Path(folder_path).resolve()
+    # Each build starts its own log in the module's build/ folder, so a log holds one
+    # build and nothing accumulates where evc happened to run.
+    if ces._ces:
+        ces._ces.logger.start_build(folder / "build" / ".ev_build.log", folder.name)
     manifest = load_module_manifest(folder)
 
     # Lint config: resolve the manifest `lint` block into per-code severity
@@ -167,7 +180,7 @@ def compile_module(
     if ces._ces and ces._ces.lint_mode:
         ces._ces.severity_overrides = parse_lint_overrides(manifest.lint)
 
-    # §17 + PART I Naming Rules: module name must be a legal identifier. It
+    # I.N.c + PART I Naming Rules: module name must be a legal identifier. It
     # doubles as the emitted C++ namespace, so it also has to satisfy C++'s
     # identifier rules. Leading underscores are reserved for the compiler.
     if not _MODULE_NAME_RE.match(manifest.name):
@@ -181,7 +194,7 @@ def compile_module(
             f"Module name '{manifest.name}' in {manifest.name}.json is not a legal "
             f"identifier. Must match [A-Za-z][A-Za-z0-9_]*. Leading underscores "
             f"are reserved for compiler-generated names. See ENVZN_CONSTITUTION.md "
-            f"§17 <ModuleName>.json Fields."
+            f"§I.N.c."
         )
     if manifest.name in RESERVED_EV_NAMES:
         # 9048: module name shadows a reserved ENVZN singleton name.
@@ -197,11 +210,11 @@ def compile_module(
         raise ValueError(
             f"Module name '{manifest.name}' shadows a reserved ENVZN name. "
             f"Reserved names {sorted(RESERVED_EV_NAMES)} may not be used as "
-            f"module names. See ENVZN_CONSTITUTION.md §17 Reserved ENVZN Names."
+            f"module names. See ENVZN_CONSTITUTION.md §I.N.c."
         )
 
     # The module's C signature catalog, made before evc runs; E9064 when it is not
-    # there (c-signature-catalog-design.md §3). Read before parsing, so every FOREIGN
+    # there. Read before parsing, so every FOREIGN
     # BIND is checked against it.
     load_c_catalog(folder, manifest)
 
@@ -212,7 +225,7 @@ def compile_module(
         if ces._ces:
             ces._ces.report_fatal(9012, str(folder / f"{manifest.name}.json"), 0, 0)
 
-    # §21 entry-point convention: executable modules carry a sibling
+    # I.N.c.v entry-point convention: executable modules carry a sibling
     # entrypoint.json naming the entry class. Shared libraries must
     # not. Manifest-shape errors (9032-9035) fire from inside the
     # loader; semantic checks against the program AST (9036-9038)
@@ -229,7 +242,7 @@ def compile_module(
 
     # Resolve dependencies (skip kernel — always implicit)
     raw_deps, build_flags = load_dependencies(folder)
-    # Bug #274: this module's OWN relative -I/-L anchor at the module folder (not the
+    # This module's OWN relative -I/-L anchor at the module folder (not the
     # process cwd, which is `bootstrap/` for a normal build).
     build_flags.compiler = _anchor_buildflag_paths(build_flags.compiler, folder)
     build_flags.linker = _anchor_buildflag_paths(build_flags.linker, folder)
@@ -243,7 +256,7 @@ def compile_module(
             if ces._ces:
                 ces._ces.report_fatal(9019, *dependency_anchor(folder, dependency.name))
 
-    # Subgroup 6 (9020): same dep name listed twice in dependencies.json.
+    # Subgroup 6 (9020): same dep name listed twice in the module manifest.
     dependency_names_seen: set[str] = set()
     for dependency in raw_deps:
         # A second listing of the same name leaves its version and path ambiguous.
@@ -291,7 +304,7 @@ def compile_module(
                 )
             except (json.JSONDecodeError, OSError):
                 continue
-        # Bug #274: anchor the DEP's relative -I/-L at the DEP's own folder, so the
+        # Anchor the DEP's relative -I/-L at the DEP's own folder, so the
         # consumer inherits paths that still point into the dependency's tree.
         dependency_anchor_folder = dependency_folder
         build_flags.compiler.extend(
@@ -309,13 +322,13 @@ def compile_module(
     build_flags.compiler = _dedup_flags(build_flags.compiler)
     build_flags.linker = _dedup_flags(build_flags.linker)
 
-    # #33: expand ${OPENSSL_PREFIX} (and any env var) in the merged buildFlags,
+    # Expand ${OPENSSL_PREFIX} (and any env var) in the merged buildFlags,
     # running the OpenSSL discovery ladder lazily — only if a flag references it.
     # Replaces the old hardcoded /opt/homebrew/opt/openssl@3 paths, so Networking
     # (and epm, which depends on it) build off arm64-Homebrew, Linux included.
     _expand_buildflag_vars(build_flags)
 
-    # #34 Layer A, the AUTHORITATIVE check — AFTER expansion, never before.
+    # The AUTHORITATIVE check — AFTER expansion, never before.
     # `"${EVIL}"` with `EVIL=-fplugin=/tmp/x.dylib` passes every earlier check
     # and lands here as the real flag. Runs on the fully MERGED set, so a
     # dependency's flag is checked on the consumer's line too, which is where it
@@ -336,7 +349,6 @@ def compile_module(
     #
     # Profile is now stated by the caller everywhere — `PROFILE=` for make,
     # `--prod`/`--dev` for epm, `-prod` here — and inferred nowhere.
-    # (2026-09-04.)
     # `-prod` implies it; `--optimize` asks for it WITHOUT the posture change.
     # Posture — ASSERT stripping and `WHEN Build IS RELEASE` — remains keyed on
     # `prod_build` alone, a few lines down at resolve_build_conditionals.
@@ -346,8 +358,7 @@ def compile_module(
     # further policy is folded in. `-O3 -march=native` above is a PROFILE
     # decision, not something a manifest asked for, and publishing it under
     # `manifestBuildFlags` leaks policy into facts — a consumer that also applies
-    # its own profile would then apply it twice. (Found in phase 4: epm read the
-    # plan and would have double-applied.)
+    # its own profile would then apply it twice.
     manifest_build_flags_snapshot = (
         [flag for flag in build_flags.compiler if flag not in ("-O3", "-march=native")]
         if (prod_build or optimize)
@@ -370,7 +381,7 @@ def compile_module(
             ces._ces.report_fatal(9009, str(folder), 0, 0)
         raise ValueError(f"No .ev files found in {folder}")
 
-    # ── Incremental rebuild (design §3.1c) ───────────────────────────────────
+    # ── Incremental rebuild ──────────────────────────────────────────────────
     # Everything the decision needs is resolved by now — the manifest, the
     # dependency folders and the source set — and nothing expensive has happened
     # yet, so this is the last point at which a skip saves the whole cost.
@@ -381,16 +392,21 @@ def compile_module(
     # the module deserves the same answer a full `evc <module>` would give.
     # Never on for the bootstrap kernel: it
     # is compiled through a different path whose artifact set this does not model.
-    # The kernel is compiled through a different path (kernel_glue's topological
+    # The kernel is compiled through a different path (kernel_headers' topological
     # class walk) whose artifact set this does not model, so it never skips.
     # Computed here rather than reusing `is_bootstrap_kernel`, which is not
     # established until well after this point.
     module_is_the_kernel = manifest.name == "ENVZN"
-    # Tell kernel_glue which side of the bootstrap this build is on, BEFORE any
+    # Tell kernel_paths which side of the bootstrap this build is on, BEFORE any
     # kernel lookup. Only the kernel may proceed without `ENVZN.headers`; for
     # every other module their absence is E9024, not a guess.
     set_building_kernel(module_is_the_kernel)
-    if not ((emit_only and not incremental) or force_build or module_is_the_kernel):
+    # A lint run or a symbol export asks for diagnostics and declarations, not for an
+    # artifact, so a current build is no reason to skip it.
+    wants_analysis = bool(ces._ces and ces._ces.lint_mode) or bool(SYMBOLS_OUT)
+    if not (
+        (emit_only and not incremental) or force_build or module_is_the_kernel or wants_analysis
+    ):
         output_directory_for_staleness = _module_out_dir(folder)
         # The staged copies are a target only when THIS invocation stages them.
         #
@@ -404,7 +420,6 @@ def compile_module(
         # The split is the honest one: evc owns the EMIT and is stale when its
         # own emitted artifacts are missing; whoever stages owns staging, and
         # epm's `outputIsCurrent` already treats a missing staged copy as stale.
-        # (2026-09-04.)
         staged_libs_directory_for_targets = _resolve_libs_dir() if _INSTALL_MODULE else None
         staleness_targets = build_staleness.module_targets(
             output_directory_for_staleness,
@@ -494,15 +509,15 @@ def compile_module(
             print(f"[evc] rebuilding {manifest.name}: {rebuild_reason}")
 
     # The staged kernel, read and parsed ONCE for the whole build — after the
-    # up-to-date check, so a build with nothing to do parses nothing
-    # (kernel-headers-single-read-design.md). The kernel's own build reads none of
-    # its previous output: it declares every name it uses.
+    # up-to-date check, so a build with nothing to do parses nothing. The
+    # kernel's own build reads none of its previous output: it declares every
+    # name it uses.
     staged = None if module_is_the_kernel else staged_kernel()
     kernel_surface = kernel_build_surface() if staged is None else staged.surface
 
     # Parse every file, running the analyzer's per-file structure checks right
     # after each one, then the checks over the whole set, then the file-scoped
-    # ALIAS rewrite, then merge. Same order as before Phase 4 of 11.
+    # ALIAS rewrite, then merge.
     programs = parse_source_files(
         ev_files,
         after_each_file=lambda source_file, parsed_program: check_source_file_structure(
@@ -510,7 +525,7 @@ def compile_module(
         ),
     )
     # The rules that judge the module before the verdict ledger opens record what
-    # they found held, for the merged Program (Phase 9 of 11, step 4). Each name is
+    # they found held, for the merged Program. Each name is
     # added only once its rule has run over every file: a failure stops the build
     # (fatal) or fails it (recoverable), and a failed build's census is refused.
     # An aligned table: its columns are how it reads, so the formatter leaves it alone.
@@ -526,7 +541,7 @@ def compile_module(
     # fmt: on
     write_census(folder, manifest)
 
-    # #48 ALIAS — file-scoped dep-import resolution, also before merging (each
+    # ALIAS — file-scoped dep-import resolution, also before merging (each
     # Program still owns only its own file's aliases + TypeRefs → naturally
     # file-local). Rewrites bare aliased TypeRefs to their qualified form.
     _resolve_aliases_per_file(programs, kernel_surface)
@@ -543,27 +558,24 @@ def compile_module(
     for claim_name in sorted(held):
         hold_module_rule(program, claim_name)
 
-    # #5 build-mode: resolve `WHEN Build IS DEBUG/RELEASE` BEFORE any analysis,
-    # so the unmatched arm is never type-checked or emitted (§8.6). Posture =
+    # Build mode: resolve `WHEN Build IS DEBUG/RELEASE` BEFORE any analysis,
+    # so the unmatched arm is never type-checked or emitted (I.H.vi). Posture =
     # the explicit `-prod` flag (RELEASE), matching ASSERT stripping — NOT the
     # location-based `_IS_PROD_COMPILER` optimization marker.
     resolve_build_conditionals(program, release=prod_build)
 
-    # Load dependency .headers up-front so both the analyzer (Phase 4 namespace
+    # Load dependency .headers up-front so both the analyzer (namespace
     # resolution) and the emitter (cross-module type categorization) see the
     # same dep symbol set.
     #
-    # Burn-the-ships slice 2: the bootstrap kernel is also loaded as an
+    # The bootstrap kernel is also loaded as an
     # implicit dep program (under the "ENVZN" key) for every non-kernel
     # compile. This gives the emitter access to interfaces.ev's parsed
     # AST (Cloneable / Hashable / Equatable / Comparable / Iterator /
     # etc.) so consumer-module `IMPLEMENTS Iface` declarations can
     # resolve `override` markers and signature-shape decisions through
     # the same path user-declared interfaces use. The kernel itself
-    # (`is_bootstrap_kernel`) skips this load to avoid a self-loop;
-    # kernel probes (manifest name == "ENVZN" but folder != kernel_dir)
-    # DO pull in the bootstrap kernel — the probe is testing against the
-    # kernel's published API.
+    # (`is_bootstrap_kernel`) skips this load to avoid a self-loop.
     # When the target itself is the kernel, skip find_kernel_dir — it looks
     # for an already-built ENVZN.hpp, which is exactly what this build will
     # generate. Use the target folder as the kernel dir.
@@ -573,25 +585,29 @@ def compile_module(
     else:
         # Every other module builds against the kernel `find_kernel_dir` resolves.
         early_kernel_directory = find_kernel_dir()
-    is_bootstrap_kernel_early = (
-        is_kernel_module_early and folder.resolve() == early_kernel_directory.resolve()
-    )
+    # DEAD-CANDIDATE 2026-12-08 the folder test is always true for an ENVZN manifest,
+    # because early_kernel_directory is `folder` for one, so no ENVZN build is a
+    # "kernel probe"; remove after a clean full-suite run.
+    #     is_bootstrap_kernel_early = (
+    #         is_kernel_module_early and folder.resolve() == early_kernel_directory.resolve()
+    #     )
+    is_bootstrap_kernel_early = is_kernel_module_early
     early_kernel_paths = kernel_paths(early_kernel_directory)
     dependency_programs: dict[str, Program] = {}
-    # #30 Phase 4 — module name → the `.headers` file its declarations came
+    # Module name → the `.headers` file its declarations came
     # from. A header-parsed decl carries a LINE but no `source_file`
-    # (`kernel_glue.parse_headers_file` does not pass one), so `--symbols-out`
+    # (`kernel_paths.parse_headers_file` does not pass one), so `--symbols-out`
     # resolves the file from here instead. Stamping it in the parser would be
     # the smaller diff and the wrong one: filling a previously-empty
-    # `source_file` can move `#line` rows, which only golden can see (#15,
-    # spike 3). This map is read by the symbol export and by nothing else.
+    # `source_file` can move `#line` rows, which only golden can see. This map
+    # is read by the symbol export and by nothing else.
     dependency_header_files: dict[str, str] = {}
-    # Phase 3B — `{module_name: SidecarIndex}` for every dep whose `.evir` verified.
+    # `{module_name: SidecarIndex}` for every dep whose `.evir` verified.
     # INDEXES, not decoded modules: opening all 13 staged sidecars is 222 ms against
     # 4,611 ms to decode them, and every module build is its own `evc` process.
     dependency_sidecars: dict = {}
-    # The bootstrap kernel is not its own dependency; every other build,
-    # kernel probes included, checks against the kernel's published interface.
+    # The bootstrap kernel is not its own dependency; every other build
+    # checks against the kernel's published interface.
     if not is_bootstrap_kernel_early:
         kernel_headers = early_kernel_paths.headers
         # The one parse `staged_kernel` already made (and its E9024, when the headers
@@ -599,40 +615,7 @@ def compile_module(
         assert staged is not None
         dependency_programs["ENVZN"] = staged.headers.program
         dependency_header_files["ENVZN"] = str(kernel_headers)
-        # DEAD-CANDIDATE 2026-11-17 — the kernel's second parse, and its E9024 checks,
-        # now made once by `staged_kernel` (kernel-headers-single-read-design.md).
-        # Remove after a clean full-suite run.
-        #     if not kernel_headers.exists():
-        #         # E9024, not silence (2026-09-22). This `if` used to simply skip,
-        #         # leaving `dependency_programs` without the kernel — so every kernel type
-        #         # the module names became "does not resolve" and the developer was
-        #         # handed E2111 / E2051 / E2103 / E2149 against their own correct
-        #         # code. A module cannot be built against a kernel that is not
-        #         # staged, and saying so once is the whole remedy: `make install`.
-        #         kernel_not_found(
-        #             f"kernel headers not found at {kernel_headers}; build and "
-        #             f"stage the kernel (`make install`) before building a module "
-        #             f"against it."
-        #         )
-        #     # Always true by now — `kernel_not_found` above does not return — kept as
-        #     # the guard the block was written under.
-        #     if kernel_headers.exists():
-        #         try:
-        #             parsed_kernel_headers = parse_headers_file(kernel_headers)
-        #             dependency_programs["ENVZN"] = parsed_kernel_headers.program
-        #             dependency_header_files["ENVZN"] = str(kernel_headers)
-        #         except Exception as parse_error:
-        #             # NOT swallowed any more (2026-09-22). Continuing without the
-        #             # kernel program left every check that needs a kernel interface
-        #             # running on local-only logic, which reads to the developer as
-        #             # their own types not existing. If the kernel surface will not
-        #             # parse, that is a toolchain fault and the build stops on it.
-        #             kernel_not_found(
-        #                 f"kernel headers at {kernel_headers} could not be parsed "
-        #                 f"({parse_error}); a module cannot be checked against a kernel "
-        #                 f"surface that will not parse."
-        #             )
-        # The kernel's sidecar, read under the guard the block above was written in.
+        # The kernel's sidecar.
         if kernel_headers.exists():
             # The kernel is loaded HERE, not in the dep loop below, so it needs its own
             # sidecar call — the same asymmetry that makes kernel_emit.py carry its own
@@ -651,10 +634,8 @@ def compile_module(
                 # pointing this at the wrong directory would not fail — it would
                 # quietly stop validating the kernel's trust boundary for every
                 # consumer module. Flat kernels are unaffected (`build == root`).
-                # Phase 3B — COLLECTED, not discarded. The return value was
-                # dropped here since the reader was written: the file was opened,
-                # sealed-checked, and thrown away, which is the behaviour the
-                # sidecar design was opened by criticising. `dependency_sidecars` is what
+                # COLLECTED, not discarded: a sidecar opened and seal-checked only to
+                # be thrown away would validate nothing. `dependency_sidecars` is what
                 # carries a dep's BODIES, which `.headers` has never held.
                 kernel_sidecar = _load_dep_sidecar(
                     "ENVZN", early_kernel_paths.build, str(early_kernel_paths.headers)
@@ -668,33 +649,35 @@ def compile_module(
         )
         # A dependency with no staged `.headers` has no interface to load yet.
         if dependency_headers_file.exists():
-            dependency_headers = parse_headers_file(dependency_headers_file)
-            # 5.1 — Version cross-check: dependencies.json `version` must match
+            dependency_headers = parse_headers_file(
+                dependency_headers_file, Path(dependency_folder)
+            )
+            # 5.1 — Version cross-check: the manifest's dependency `version` must match
             # the VERSION line at the top of the dep's .headers. Protects against
             # linking against a recompiled-but-incompatible dep, or against a
             # stale dep.
-            # Build metadata (`+…`) is ignored, as SemVer §10 requires: the
+            # Build metadata (`+…`) is ignored, as SemVer requires: the
             # `.headers` VERSION drops it when read, so it is dropped here too.
             if (
                 dependency.version
                 and dependency_headers.version
                 and dependency.version.split("+", 1)[0] != dependency_headers.version
             ):
-                # Subgroup 7 (9021): dep version in dependencies.json doesn't
+                # Subgroup 7 (9021): the dep version in the module manifest doesn't
                 # match the dep's .headers VERSION. Point at the user-fixable
-                # artifact (dependencies.json).
+                # artifact (the manifest).
                 # Reported only inside a CES session; a direct API call still gets the ValueError.
                 if ces._ces:
                     ces._ces.report_fatal(9021, *dependency_anchor(folder, dependency.name))
                 raise ValueError(
                     f"Dependency '{dependency.name}' version mismatch: "
-                    f"dependencies.json declares '{dependency.version}' but "
+                    f"{manifest.name}.json declares '{dependency.version}' but "
                     f"{dependency_headers_file} VERSION is '{dependency_headers.version}'. "
-                    f"Rebuild the dependency or update dependencies.json."
+                    f"Rebuild the dependency or update {manifest.name}.json."
                 )
             dependency_programs[dependency.name] = dependency_headers.program
             dependency_header_files[dependency.name] = str(dependency_headers_file)
-            # `.evir` sidecar (Step 2, env-gated, READ-ONLY — see _load_dep_sidecar).
+            # `.evir` sidecar (env-gated, READ-ONLY — see _load_dep_sidecar).
             if _evir_sidecar_enabled():
                 dependency_sidecar = _load_dep_sidecar(
                     dependency.name,
@@ -713,7 +696,7 @@ def compile_module(
     # a direct dep's own artifact dir is the more specific location, and a `path`
     # dependency is not staged in `lib/` at all.
     if _evir_sidecar_enabled() and resolved_dependencies:
-        # A transitive miss is FATAL (E9018) like a direct one (#76 Phase 4); the
+        # A transitive miss is FATAL (E9018) like a direct one; the
         # closure no longer swallows its own failures.
         direct_dependency_artifact_directories = tuple(
             str(_dep_artifact_dir(dependency_folder))
@@ -727,16 +710,6 @@ def compile_module(
             skip=tuple(dependency_sidecars),
         ).items():
             dependency_sidecars.setdefault(transitive_module_name, transitive_sidecar_index)
-        # DEAD-CANDIDATE 2026-10-14 — the silent handler this replaced; a transitive
-        # miss is E9018 now (plan Phase 4). Remove after a clean full-suite run.
-        #     try:
-        #         ... load_transitive_sidecars(...) ...
-        #     except Exception:                            # noqa: BLE001
-        #         # The closure is ADDITIVE over the direct loop, which has already run.
-        #         # A failure here must not take down a build that one-level loading
-        #         # would have completed; the walk refuses on a reference it cannot
-        #         # follow, not on a registry that could not be assembled.
-        #         pass
 
     # What this build is asked to do (driver/build_request.py), and what the
     # analysis stage needs (analyze/driver.py).
@@ -780,7 +753,7 @@ def compile_module(
     )
 
     # Analyze, lower and emit: one stage pipeline for a module and for the kernel
-    # (driver/pipeline.py; the kernel joined it in Phase 5 of 11).
+    # (driver/pipeline.py).
     build_outcome = run_stages(program, build_request, analysis_arguments)
     # Lint mode stops after analysis, with the lint summary's exit code.
     if build_outcome.kind == "lint_finished":
@@ -794,7 +767,7 @@ def compile_module(
     native_cpp_files = finished_request.native_source_files
     native_subdirectory = finished_request.native_subdirectory
     is_kernel_module = finished_request.is_kernel_module
-    # Bug #98 follow-up: stop-before-emit guard. The parser + analyzer
+    # Stop-before-emit guard. The parser + analyzer
     # passes recover from RecoverableError at their per-method catch
     # boundaries and keep printing additional errors up to the
     # `--max-errors` cap. If even one error fired, every downstream
@@ -813,7 +786,7 @@ def compile_module(
         )
         sys.exit(1)
 
-    # Write Envzn declaration file. As of 2026-05-08, the kernel
+    # Write Envzn declaration file. The kernel
     # `ENVZN.headers` is auto-generated alongside every other module's
     # `.headers`: STATUS / ProcessResult moved to `structs.ev` and Process
     # moved to `Process.ev` so the parsed kernel program now carries the
@@ -835,12 +808,12 @@ def compile_module(
     # NAME — the mechanism `nativeSources` already uses — rather than by widening
     # the glob to `build/`, which would sweep up unrelated artifacts. It lives in
     # build/, not native/: `.gitignore` carries `!kernel/native/**`, so a file
-    # rewritten every build would leave the tree permanently dirty. (2026-09-03.)
+    # rewritten every build would leave the tree permanently dirty.
     buildinfo_c_source = output_directory / "EV_buildinfo_data.c"
     if buildinfo_c_source.exists() and buildinfo_c_source not in native_cpp_files:
         native_cpp_files.append(buildinfo_c_source)
 
-    # ── the build plan (phase 3) ─────────────────────────────────────────────
+    # ── the build plan ───────────────────────────────────────────────────────
     # Derived HERE, above the `--emit-only` return, so `evc --emit-only` is
     # exactly the front half a build system drives: emit the sources, publish what
     # was emitted and what it needs, stop. Everything below is pure derivation
@@ -851,7 +824,7 @@ def compile_module(
     # actually does. `.native.o` naming mirrors the loop exactly — a native source
     # must never collide with the generated `<Module>.o`.
     obj_path = output_directory / f"{manifest.name}.o"
-    # #76 Phase 6: each template instance's `.cpp` (written under the build
+    # Each template instance's `.cpp` (written under the build
     # directory by emit) is one more compiled unit, beside the native ones.
     for instance_source in build_outcome.instance_sources:
         if instance_source not in native_cpp_files:
@@ -871,7 +844,7 @@ def compile_module(
             f"-l{dependency.name}",
             f"-Wl,-rpath,{dependency_artifact_directory}",
         ]
-    # Bug #34: a kernel-named module IS the kernel and must not link -lENVZN
+    # A kernel-named module IS the kernel and must not link -lENVZN
     # against itself (clang refuses; the install_name collides).
     kernel_link_flags = (
         []
@@ -912,11 +885,11 @@ def compile_module(
         + [f"-I{_dep_artifact_dir(dependency_folder)}" for dependency_folder in dependency_folders]
         + [f"-I{output_directory}"]
     )
-    if build_outcome.instance_directory is not None:  # #76 Phase 6: the instance headers'
+    if build_outcome.instance_directory is not None:  # the instance headers'
         includes.append(f"-I{build_outcome.instance_directory}")
     if native_subdirectory.is_dir():  # src/-layout native/ shim headers
         includes.append(f"-I{native_subdirectory}")
-    # Bug #273: a FOREIGN dependency's PUBLIC header includes its native shim header
+    # A FOREIGN dependency's PUBLIC header includes its native shim header
     # (Regex's emitted `Regex.hpp` does `#include "native.hpp"`, and inlines calls to the
     # `ev_regex_*` functions it declares), so that header must resolve from the CONSUMER's
     # translation unit as well. The module gets `-I` for its OWN native/ dir just above;
@@ -927,7 +900,7 @@ def compile_module(
         # Only a FOREIGN dependency carries a native/ directory.
         if dependency_native_directory.is_dir():
             includes.append(f"-I{dependency_native_directory}")
-    # V1 Part E: native include / library flags from the manifest `foreign`
+    # Native include / library flags from the manifest `foreign`
     # block. `foreign_link_flags` is published in the build plan below.
     foreign_link_flags: list[str] = []
     if manifest.foreign is not None:
@@ -947,8 +920,8 @@ def compile_module(
     # empty list. epm's plan path then linked the library and staged nothing, so
     # the next module in the chain resolved against whatever an earlier build had
     # left in `lib/`. Gating a fact on a flag that does not change the fact is
-    # what made that invisible. (2026-09-04.)
-    # WHERE A MODULE INSTALLS DEPENDS ON WHAT IT IS (Brian, 2026-09-04):
+    # what made that invisible.
+    # WHERE A MODULE INSTALLS DEPENDS ON WHAT IT IS:
     # an EXECUTABLE goes to `bin/`, a LIBRARY and its faces go to `lib/`. The
     # Makefile has always done this (`bin/epm: $(E_OUTPUT)`); the plan did not
     # say so, and an earlier revision of this list ran the LIBRARY shape for
@@ -979,13 +952,13 @@ def compile_module(
                         Path(staged_libs_directory) / staged_file_name,
                     )
                 )
-            # A template instance's header (#76 Phase 6): the staged prelude
+            # A template instance's header: the staged prelude
             # `#include`s it by name, so it is part of the interface face — unless
             # the KERNEL stages the same instance. Its copy is authoritative: every
-            # consumer includes ENVZN.hpp first, so the shared guard (§9.3) is set
+            # consumer includes ENVZN.hpp first, so the shared include guard is set
             # before this module's header asks for the file, and the copies differ
             # in shape (the kernel's sits inside `namespace ENVZN`). Overwriting it
-            # broke every later kernel include (§9.2: a clash is refused, never
+            # broke every later kernel include (a clash is refused, never
             # overwritten; monoLinkageSmoke, flag-on).
             kernel_owned = _kernel_instance_headers(Path(staged_libs_directory))
             for instance_header in sorted(output_directory.glob("_*.hpp")):
@@ -1023,7 +996,7 @@ def compile_module(
         prod_build=prod_build,
     )
 
-    # Provenance moves ABOVE the seam (2026-09-04). `_write_module_buildinfo`
+    # Provenance moves ABOVE the seam. `_write_module_buildinfo`
     # used to run after a successful LINK — inside the half epm and make took
     # over — so once the plan path became the default, every module built
     # through epm silently stopped getting a `buildinfo.json`, which is exactly
@@ -1048,8 +1021,16 @@ def compile_module(
 
 
 def _kernel_instance_headers(libs_directory: Path) -> set:
-    """The instance headers the staged kernel includes (`EV_kernel_includes.hpp`
-    names each one) — the files a module must never overwrite in `lib/`."""
+    """Does:    lists the template instance headers the staged kernel includes — the files a
+             module must never overwrite in `lib/`.
+    When:    compile_module, building an installing library's stage list; also
+             tests/test_instance_header_staging.py.
+    Expects: libs_directory: the libs directory holding `EV_kernel_includes.hpp`.
+    Returns: the file names `EV_kernel_includes.hpp` names in `#include "_….hpp"` lines.
+    Mutates: nothing.
+    Fails:   returns an empty set when the aggregator cannot be read.
+    Errors:  never.
+    """
     import re
 
     aggregator = libs_directory / "EV_kernel_includes.hpp"

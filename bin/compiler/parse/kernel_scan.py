@@ -1,14 +1,16 @@
-# compiler/parse/kernel_scan.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/parse/kernel_scan.py — token scan of ENVZN.headers into a KernelInventory
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """Scan `ENVZN.headers` into a `KernelInventory` by reading declaration headers
-off the token stream (see `common/kernel_inventory.py` for why a token scan and
-not a parse). Split out of `compiler/kernel_inventory.py` in Phase 6 of 11 of the
-compiler stage restructure (experiment E26): the scan runs the lexer, so it lives
-with the lexer, and the inventory it returns lives in `common/`."""
+off the token stream. The scan runs the lexer, so it lives with the lexer; the
+inventory it returns lives in `common/`. The build does not call it: the
+inventory comes from the parsed headers (`kernel_inventory.inventory_from_program`).
+Tests (test_staged_kernel) still call `scan`."""
 
 from __future__ import annotations
 
@@ -154,11 +156,12 @@ def scan_tokens(toks: list) -> dict:
     return type_parameters_by_name
 
 
+# The token scan of a staged ENVZN.headers, kept for the staged-kernel tests; the compiler reads
+# the kernel inventory another way.
 def scan(headers_path: "Path | str") -> KernelInventory:
     """Does:    reads and scans `ENVZN.headers` into a KernelInventory.
-    When:    tests (test_staged_kernel); no caller in the compiler. The driver/module_build
-             line that imported it is commented out as a DEAD-CANDIDATE (2026-11-17): the
-             inventory now comes from the one parse of the headers.
+    When:    tests (test_staged_kernel); no caller in the compiler, where the inventory
+             comes out of the one parse of the headers.
     Expects: headers_path: the path to `ENVZN.headers`.
     Returns: the inventory of type parameters, group members, supertypes and declaration
              kinds; an EMPTY inventory when the file cannot be read or lexed.

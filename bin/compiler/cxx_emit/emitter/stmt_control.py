@@ -16,9 +16,6 @@ from typing import TYPE_CHECKING
 from compiler.common.resolved_type import TypeKind
 from compiler.evir import nodes as ir
 
-# DEAD-CANDIDATE 2026-11-05 — #19: only the retired array arm of FOR-IN read it. Remove
-# after a clean full run:
-# from compiler.cxx_emit.emitter.constant_tables import is_c_cells
 from compiler.cxx_emit import type_lowering as tl
 
 
@@ -32,11 +29,18 @@ else:
 
 @lru_cache(maxsize=None)
 def _emit_root_for(path: str) -> str:
-    """The tree root a source path should be reported relative to, or "".
+    """Does:    finds the tree root a source path should be reported relative to.
+    When:    _source_rel, for a PANIC's embedded source path.
+    Expects: path: a source path, absolute or relative to the working directory.
+    Returns: the nearest ancestor directory that holds a `bin/` directory; "" when none
+             does or the path cannot be resolved.
+    Mutates: nothing; results are cached per path (lru_cache).
+    Fails:   returns "" as above.
+    Errors:  never; a resolve failure is caught.
 
-    Anchored on a sibling `bin/` directory, which marks the root in BOTH layouts
-    the compiler sees: the internal repo, and the flat public bundle (§2 of
-    public-release-design.md puts `bin/` at the repo root there too).
+    Anchored on a sibling `bin/` directory, which marks the root in BOTH layouts the
+    compiler sees: the internal repo, and the flat public bundle, which puts `bin/` at
+    its root too.
     """
     try:
         p = Path(path).resolve()
@@ -49,25 +53,35 @@ def _emit_root_for(path: str) -> str:
 
 
 def _source_rel(path: str) -> str:
-    """A PANIC's embedded source path, made ROOT-RELATIVE.
+    """Does:    makes a PANIC's embedded source path ROOT-RELATIVE.
+    When:    _s_IrPanic, for the thrown error's `siteFile`.
+    Expects: path: the span's file path, or "".
+    Returns: a module-qualified location (`ENVZN:Array.ev`) unchanged; otherwise the path
+             relative to _emit_root_for's root, with `/` separators; "" for "";
+             the path unchanged when no root is found (a module built outside any tree),
+             which is no worse than before, or when the relative path cannot be made.
+    Mutates: nothing.
+    Fails:   returns the path unchanged as above.
+    Errors:  never; a failure making the relative path is caught.
 
-    The span carries whatever path the compiler was invoked with, and that path
-    is compiled into the artifact as data. Two consequences, both real:
+    The span carries whatever path the compiler was invoked with, and that path is
+    compiled into the artifact as data. Two consequences, both real:
 
       * NON-DETERMINISTIC EMIT. `make kernel` passes an absolute `$(EV_ROOT)/kernel`
-        while the golden harness passes a relative one, so the same sources
-        produced different bytes depending on invocation. `golden_normalize.py`
-        rewrites `#line` paths but cannot see a string literal embedded as data,
-        so golden could not referee it either.
-      * A PATH LEAK INTO A SHIPPED BINARY. `/Users/<name>/...` compiled into an
-        artifact a user receives — the same class as the pre-publish payload
-        audit, one layer down.
-
-    Falls back to the path unchanged when no root is found (a module built
-    outside any tree), which is no worse than before.
+        while the golden harness passes a relative one, so the same sources produced
+        different bytes depending on invocation. `golden_normalize.py` rewrites `#line`
+        paths but cannot see a string literal embedded as data, so golden could not
+        referee it either.
+      * A PATH LEAK INTO A SHIPPED BINARY. `/Users/<name>/...` compiled into an artifact
+        a user receives — the same class as the pre-publish payload audit, one layer
+        down.
     """
     if not path:
         return ""
+    from compiler.common.spans import is_module_location
+
+    if is_module_location(path):
+        return path  # `ENVZN:Array.ev` already names no machine
     root = _emit_root_for(path)
     if not root:
         return path
@@ -78,22 +92,31 @@ def _source_rel(path: str) -> str:
 
 
 def _u32_array_literal(text: str) -> str:
-    """A char[] (EvArray<char32_t> ≡ _ValueArray<char32_t>) literal for a Python
-    string — the form the emitter stamps into the compiler-injected
-    Error.siteFile char[] at a throw site (I.M.ii). Empty uses `()` not `{}` to
-    dodge the brace-init overload (matches expr_literal._e_IrStringLit)."""
+    """Does:    spells a Python string as a `char32[]` literal (the `NativeArray[char32]`
+             instance), the form the emitter stamps into the compiler-injected
+             Error.siteFile at a throw site (I.M.ii).
+    When:    _s_IrPanic.
+    Expects: text: the string, possibly "".
+    Returns: expr_literal.native_char32_literal's C++ text for it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from .expr_literal import native_char32_literal
 
     return native_char32_literal(text)
-    # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-    # if not text:
-    #     return "ENVZN::_ValueArray<char32_t>()"
-    # cps = ", ".join(f"0x{ord(c):X}" for c in text)
-    # return f"ENVZN::_ValueArray<char32_t>{{{cps}}}"
 
 
 class StmtControlMixin(_MixinBase):
     def _s_IrIf(self, s, indent):
+        """Does:    emits an IF as a C++ `if` / `else if` / `else` chain, one clause per IR clause.
+        When:    the statement dispatch, through node_lowering's IrIf entry.
+        Expects: s: an IrIf with at least one clause. indent: the chain's column.
+        Returns: the chain's C++ text; an empty body leaves no blank line.
+        Mutates: nothing of its own; the statement emitter may.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a condition or body propagates.
+        """
         pad = " " * indent
         out = []
         for i, cl in enumerate(s.clauses):
@@ -106,32 +129,19 @@ class StmtControlMixin(_MixinBase):
         out.append(f"{pad}}}")
         return "\n".join(x for x in out if x != "")
 
-    # DEAD-CANDIDATE 2026-11-05 — #19: build_ir writes `FOR (i, j) IN g` (nested counted loops) as EvIR
-    # (native-array-primitive-design §19.13), so no emitter lowers it. Remove after a
-    # clean full run:
-    # def _s_IrNdForEach(self, s, indent):
-    #     # #31 FOR (i, j) IN grid → `rank` nested loops with axis 0 (the contiguous,
-    #     # column-major axis) INNERMOST, so iteration is cache-optimal by
-    #     # construction. Outermost loop = highest axis; each extent is `_nd_extent`'s
-    #     # (a fixed array's constant, a runtime array's store field), which derefs a
-    #     # `REFERENCE float64[,]` param exactly as the subscript does.
-    #     out = []
-    #     for d in range(s.rank):
-    #         axis = s.rank - 1 - d          # d=0 → outer (highest axis); last → axis 0
-    #         var = s.coords[axis]
-    #         ipad = " " * (indent + d * 4)
-    #         ext = self._nd_extent(s.recv, ir.IrIntLit(value=axis))
-    #         out.append(f"{ipad}for (int64_t {var} = 0; {var} < {ext}; ++{var}) {{")
-    #     body = self._emit_body(s.body, indent + s.rank * 4)
-    #     if body:
-    #         out.append(body)
-    #     for d in range(s.rank - 1, -1, -1):
-    #         out.append(f'{" " * (indent + d * 4)}}}')
-    #     return "\n".join(out)
-
     def _emit_fill_after(self, s, pad) -> str:
-        """C3-fill: after a loop whose writes went through `_ev_write_proven_at`,
-        each filled array takes its length — once, not once per element."""
+        """Does:    after a loop whose writes went through `_ev_write_proven_at` (C3-fill), sets
+                 each filled array's length: once, not once per element.
+        When:    _s_IrLoop_form, after a FOR_RANGE or C-style loop.
+        Expects: s: the IrLoop; its `fill_after` holds (array, count) pairs, each array a local
+                 runtime `T[]` (loop_elision `_rule_c3_fill` proves no other kind). pad: the
+                 loop's indentation.
+        Returns: one `ENVZN::_ev_arr_set_filled(...)` line per pair, each led by a newline; ""
+                 when there are none. A REFERENCE-typed array is dereferenced first.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an operand propagates.
+        """
         out = []
         # C3-fill proves only a local runtime `T[]` (loop_elision `_rule_c3_fill`), so
         # every filled array is a native one.
@@ -140,16 +150,19 @@ class StmtControlMixin(_MixinBase):
             if d.type.kind is TypeKind.REFERENCE:
                 recv = f"(*{recv})"
             out.append(f"\n{pad}ENVZN::_ev_arr_set_filled(&({recv}).store, {self.emit_expr(c)});")
-            # DEAD-CANDIDATE 2026-11-05 — the old templates' `_ev_set_filled`; nothing but a
-            # native array reaches a fill. Remove after a clean full run:
-            # else:
-            #     out.append(f"\n{pad}{self.emit_expr(d)}._ev_set_filled({self.emit_expr(c)});")
         return "".join(out)
 
     def _const_step_sign(self, step) -> "int | None":
-        """+1 / -1 for a STEP whose sign is fixed in the source (absent → +1, an
-        integer literal, or `-` applied to one, through any implicit coercion);
-        None when only the running program can tell (gh #400)."""
+        """Does:    finds the sign of a FOR STEP when the source fixes it.
+        When:    _s_IrLoop_form, choosing a FOR_RANGE loop's test.
+        Expects: step: the step expression, or None when the loop has no STEP.
+        Returns: +1 for no STEP; +1 or -1 for an integer literal, or `-` applied to one,
+                 through any implicit coercion (a zero literal counts as +1); None when only
+                 the running program can tell.
+        Mutates: nothing.
+        Fails:   returns None for a step that is not a constant.
+        Errors:  never.
+        """
         if step is None:
             return 1
         e = step
@@ -165,95 +178,7 @@ class StmtControlMixin(_MixinBase):
             return -1 if v < 0 else 1
         return None
 
-    # DEAD-CANDIDATE 2026-11-05 — #19: build_ir writes a hoisted bounds check (an `IF` of guards ahead of the loop) as EvIR
-    # (native-array-primitive-design §19.13), so no emitter lowers it. Remove after a
-    # clean full run:
-    # def _emit_hoist_checks(self, s, pad) -> str:
-    #     """Emit ONE up-front bounds check per hoist obligation before the loop, so
-    #     the body's `.data()[i]` reads are provably in-range. Floor-safe: an OOB is
-    #     caught here, once, before any unchecked access. Each check is its own `{ }`
-    #     scope so the `_ho`/`_hn`/`_hs` temps don't collide across obligations.
-
-    #     The loop touches `arr[off + i]` for i in `[start, bound)`, so the check is
-
-    #         if (start < bound && (off+start < 0 || off+bound > arr.length())) throw
-
-    #     (each sum overflow-checked; an overflowing sum throws)
-
-    #     exactly covering that range and no more. The `start < bound` conjunct is
-    #     load-bearing, not an optimization: a loop that runs ZERO times touches
-    #     nothing, and a check that fired anyway would be a PANIC where the program
-    #     had no fault. (It also retires a latent spurious throw in the old FOR-only
-    #     form, which rejected `n < 0` outright even though such a loop never runs.)
-
-    #     Gated on the OBLIGATIONS, not on `hot`: the same hoist is now produced by the
-    #     automatic `analyze/loop_elision` pass for loops the developer never annotated,
-    #     and those loops are not `hot`. A loop with no obligations still emits nothing,
-    #     so non-elided output is unchanged.
-
-    #     The temps are `int64_t`, NOT `int32_t`. They are `int32` quantities, but
-    #     `_ho + _hn` in int32 is signed-overflow UB — in the one guard every unchecked
-    #     access downstream trusts. Latent while HOTLOOP was opt-in and rare; reachable
-    #     everywhere once the proof runs automatically. int64 makes the sum exact for any
-    #     int32 pair, so a hostile offset/bound can no longer wrap past the comparison."""
-    #     checks = getattr(s, "hoist_checks", ())
-    #     nd_checks = getattr(s, "nd_hoist_checks", ())
-    #     if not checks and not nd_checks:
-    #         return ""
-    #     lines = []
-    #     for (obj, offset, bound, start) in checks:
-    #         a = self._arr_ref_expr(obj)
-    #         off = self.emit_expr(offset)
-    #         bd = self.emit_expr(bound)
-    #         st = self.emit_expr(start)
-    #         # THE SEPARATOR IS THE RECEIVER'S, not a hardcoded `.` (2026-09-17).
-    #         # Under the borrow ABI a `String`/class parameter is a `const T*`, so
-    #         # the hoisted guard emitted `s.length()` against a pointer and clang
-    #         # refused it ("member reference type 'const String *' is a pointer").
-    #         # Every other receiver site already asks `_receiver_sep`; this one
-    #         # was written before the ABI flip and kept the dot.
-    #         # `_arr_ref_expr` ALREADY derefs a REFERENCE-shaped object, handing
-    #         # back `(*(x))` — a value, which takes `.`. It does NOT deref a
-    #         # class-typed BORROW (`const String*`, the gh #151 ABI), which takes
-    #         # `->`. So the separator has to agree with what it actually produced,
-    #         # not with the raw object: asking `_receiver_sep(obj)` unconditionally
-    #         # flipped the already-dereffed array cases to `->` and broke those
-    #         # instead.
-    #         _sep = "." if a.startswith("(*(") else self._receiver_sep(obj)
-    #         _alen = (f"{a}{_sep}store.length" if self._native_elem(getattr(obj, "type", None)) is not None
-    #                  else f"{a}{_sep}length()")
-    #         # The two sums are computed by `__builtin_add_overflow`, not `+`: with
-    #         # 64-bit lengths the offset and bound are int64, so `_ho + _hn` can wrap,
-    #         # and this is the guard every elided read below trusts. An overflowing
-    #         # sum is out of range by definition and throws. It is also what makes a
-    #         # read's `c + i` overflow-proven (`_prove_offset_add`, 2026-10-22).
-    #         lines.append(
-    #             f"{pad}{{ int64_t _ho = {off}, _hn = {bd}, _hs = {st}, _hb = 0, _he = 0; "
-    #             f"if (_hs < _hn && (__builtin_add_overflow(_ho, _hs, &_hb) || _hb < 0 "
-    #             f"|| __builtin_add_overflow(_ho, _hn, &_he) || _he > (int64_t){_alen})) "
-    #             f"ENVZN::_value_array_throw_oob((int32_t)_he, {_alen}); }}")
-    #     # A2-nd-range: one guard per (array, axis). A RANGE axis covers
-    #     # [coord+start, coord+bound) against dim(axis); a POINT axis checks the one
-    #     # coordinate. Both sit behind `start < bound`, so a zero-trip loop checks
-    #     # nothing. The N-D extents are int64 already.
-    #     for (obj, axis, coord, bound, start, point) in nd_checks:
-    #         c = self.emit_expr(coord)
-    #         bd = self.emit_expr(bound)
-    #         st = self.emit_expr(start)
-    #         if getattr(point, "value", False):
-    #             lines.append(
-    #                 f"{pad}{{ int64_t _hc = {c}, _hn = {bd}, _hs = {st}, _hd = {self._nd_extent(obj, axis)}; "
-    #                 f"if (_hs < _hn && (_hc < 0 || _hc >= _hd)) "
-    #                 f"ENVZN::_value_array_throw_oob(_hc, _hd); }}")
-    #         else:
-    #             lines.append(
-    #                 f"{pad}{{ int64_t _ho = {c}, _hn = {bd}, _hs = {st}, _hd = {self._nd_extent(obj, axis)}, _hb = 0, _he = 0; "
-    #                 f"if (_hs < _hn && (__builtin_add_overflow(_ho, _hs, &_hb) || _hb < 0 "
-    #                 f"|| __builtin_add_overflow(_ho, _hn, &_he) || _he > _hd)) "
-    #                 f"ENVZN::_value_array_throw_oob(_he, _hd); }}")
-    #     return "\n".join(lines) + "\n"
-
-    # #69 rule 4: the ENTRIES a jump has to unwind through. One stack, two kinds:
+    # The ENTRIES a jump has to unwind through. One stack, two kinds:
     #   ("loop",    <label or None>)  — a loop/labelled statement boundary
     #   ("finally", <ir body>)        — a TRY whose FINALLY the jump would cross
     # A jump walks it from the top, collecting FINALLY bodies until it reaches
@@ -266,8 +191,17 @@ class StmtControlMixin(_MixinBase):
     _exit_stack: list = []
 
     def _finallys_crossed(self, label):
-        """FINALLY bodies between here and the jump's target, innermost first.
-        `label` None = the innermost enclosing loop (plain BREAK/CONTINUE)."""
+        """Does:    collects the FINALLY bodies between a jump and its target, innermost first.
+        When:    _emit_exit_finallys.
+        Expects: label: the jump's LABEL, or None for the innermost enclosing loop (a plain
+                 BREAK / CONTINUE).
+        Returns: the FINALLY bodies found walking `_exit_stack` from the top until the target's
+                 boundary: the first "loop" entry for None, else the entry with that label;
+                 [] when none is crossed.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         out = []
         for kind, val in reversed(self._exit_stack):
             if kind == "finally":
@@ -277,57 +211,73 @@ class StmtControlMixin(_MixinBase):
         return out
 
     def _emit_exit_finallys(self, label, indent):
-        """Text for every crossed FINALLY, or "" when none — which is the case
-        for every jump in the corpus today, so emit stays byte-identical."""
+        """Does:    emits every FINALLY a jump crosses, innermost first, ahead of the jump.
+        When:    _s_IrBreak and _s_IrContinue.
+        Expects: label: the jump's LABEL, or None. indent: the jump's column.
+        Returns: each crossed FINALLY body followed by a newline; "" when none is crossed,
+                 which is the case for every jump in the corpus today, so emit stays
+                 byte-identical.
+        Mutates: nothing of its own; the statement emitter may.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a FINALLY body propagates.
+        """
         bodies = self._finallys_crossed(label)
         if not bodies:
             return ""
         return "".join(self._emit_body(b, indent) + "\n" for b in bodies)
 
     def _s_IrLoop(self, s, indent):
-        """#69: thin wrapper over the per-form emit. A LABELLED loop gets a
-        trailing `_ev_brk_<name>: ;` — the target of `BREAK <name>` — placed
-        immediately after the loop's closing brace, which is the ONLY placement
-        C++ accepts unconditionally: nothing is declared between the jump and the
-        label at the label's own scope, so it can never bypass an initialization.
-        The `CONTINUE` target is a different problem and lives in
-        `_emit_loop_body` below. Both shapes were measured in Phase 0."""
+        """Does:    emits a loop through its per-form emit; a LABELLED loop gets a trailing
+                 `_ev_brk_<name>: ;`, the target of `BREAK <name>`.
+        When:    the statement dispatch, through node_lowering's IrLoop entry.
+        Expects: s: an IrLoop. indent: the loop's column.
+        Returns: the loop's C++ text, with the break target on its own line after the closing
+                 brace when labelled.
+        Mutates: pushes a ("loop", label) entry on `_exit_stack` while the loop is emitted and
+                 pops it afterwards, even when emitting raises.
+        Fails:   never.
+        Errors:  none of its own; NotImplementedError and other errors from _s_IrLoop_form
+                 propagate.
+
+        The break target sits immediately after the loop's closing brace, which is the ONLY
+        placement C++ accepts unconditionally: nothing is declared between the jump and the
+        label at the label's own scope, so it can never bypass an initialization. The
+        `CONTINUE` target is a different problem and lives in `_emit_loop_body`. Both shapes
+        are measured.
+        """
         lbl = getattr(s, "label", None)
-        # # DEAD-CANDIDATE 2026-11-12 — superseded by the build_ir dump (snapshot-stacktrace-c-design §4.2); remove after a clean full run.
-        # (build_ir now tracks the lexical LABEL chain and bakes it into the dump.)
-        # # #69 P5b: the LEXICAL label chain, for SNAPSHOT / STACKTRACE. Pushed
-        # # around the body emit so a debug aid anywhere inside reports which
-        # # labelled blocks it is standing in. Static — the chain is known at emit
-        # # time, so it costs nothing at runtime and needs no kernel support.
-        # if lbl:
-        #     self._label_chain.append(lbl)
         self._exit_stack.append(("loop", lbl))
         try:
             out = self._s_IrLoop_form(s, indent)
         finally:
             self._exit_stack.pop()
-            # # DEAD-CANDIDATE 2026-11-12 — superseded by the build_ir dump (snapshot-stacktrace-c-design §4.2); remove after a clean full run.
-            # if lbl:
-            #     self._label_chain.pop()
         if lbl:
             out += f"\n{' ' * indent}_ev_brk_{self._lbl(lbl)}: ;"
         return out
 
     def _emit_loop_body(self, s, indent):
-        """Body text for a loop, with the `CONTINUE <name>` target if labelled.
+        """Does:    emits a loop's body, with the `CONTINUE <name>` target when the loop is
+                 labelled.
+        When:    _s_IrLoop_form, for every loop form.
+        Expects: s: the IrLoop. indent: the body's column.
+        Returns: the body's text; for a labelled loop, the body wrapped in its own `{ }` one
+                 level out, then `_ev_cnt_<name>: ;` as the last thing inside the loop braces.
+        Mutates: nothing of its own; the statement emitter may.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the body propagates.
 
-        THE LABEL MUST SIT ONE SCOPE SHALLOWER THAN THE BODY'S DECLARATIONS.
-        Phase 0 measured the naive placement being rejected outright:
+        THE LABEL MUST SIT ONE SCOPE SHALLOWER THAN THE BODY'S DECLARATIONS. The naive
+        placement is rejected outright:
 
             for (…) { if (c) goto cnt;  std::string s = "x";  cnt: ; }
             error: cannot jump from this goto statement to its label
             note: jump bypasses variable initialization
 
-        …which is an ordinary Envzn program (`CONTINUE outer` before a local
-        declaration). Wrapping the body in its own `{ }` puts every body
-        declaration a level deeper, so the label bypasses nothing. The label is
-        the LAST thing inside the loop braces, so the increment and condition
-        still run — a jump to the loop TOP would skip the increment and hang.
+        …which is an ordinary Envzn program (`CONTINUE outer` before a local declaration).
+        Wrapping the body in its own `{ }` puts every body declaration a level deeper, so the
+        label bypasses nothing. The label is the LAST thing inside the loop braces, so the
+        increment and condition still run — a jump to the loop TOP would skip the increment
+        and hang.
         """
         body = self._emit_body(s.body, indent)
         lbl = getattr(s, "label", None)
@@ -338,6 +288,22 @@ class StmtControlMixin(_MixinBase):
         return f"{pad}{{{inner}\n{pad}}}\n{pad}_ev_cnt_{self._lbl(lbl)}: ;"
 
     def _s_IrLoop_form(self, s, indent):
+        """Does:    emits one loop by its form: FOR/IN, WHILE, UNTIL, FOR_RANGE, REPEAT, DO_WHILE
+                 or C-style.
+        When:    _s_IrLoop.
+        Expects: s: an IrLoop whose `form` is one of those. indent: the loop's column.
+        Returns: the loop's C++ text. FOR/IN is the iterator protocol inside its own `{ }`:
+                 `iterator()`, then `hasNext()` / `next()` called as the functions they lower
+                 to, the loop variable bound to next()'s slot 0, and a `for` with the index in
+                 its increment slot under WITH INDEX. FOR_RANGE is a `for` over the counter
+                 type the EvIR states, its test chosen by the STEP's sign, with any
+                 C3-fill lengths after it. REPEAT is `for (;;)` bare or an int64 counter loop;
+                 C-style is a native `for` whose header holds the init and step inline.
+        Mutates: increments `_rep_n` for a counted REPEAT, naming its counter.
+        Fails:   never.
+        Errors:  NotImplementedError for a loop form it does not know; an error emitting a
+                 part propagates.
+        """
         pad = " " * indent
         if s.form is ir.LoopForm.FOR_IN:
             # FOR/IN → the iterator protocol: get an iterator, while-hasNext, bind
@@ -345,64 +311,15 @@ class StmtControlMixin(_MixinBase):
             # in a `{ }` block so `_ev_iter`/`_ev_nv` don't leak. Handled BEFORE the
             # shared `body` emit below — the body is emitted ONCE here (at the
             # deeper indent), so its `#line` directives aren't consumed twice.
-            # emit/emitter.py FOR-IN lowering.
             i1 = " " * (indent + 4)
             inner_body = self._emit_loop_body(s, indent + 8)
-            # DEAD-CANDIDATE 2026-11-05 — #19: `FOR x IN arr` over an array is a counted
-            # loop build_ir writes (native-array-primitive-design §19.2), so only a class
-            # collection reaches this lowering. Remove after a clean full run:
-            # it = self.emit_expr(s.iterable)
-            # it_t = getattr(s.iterable, "type", None)
-            # _inner = (it_t.inner if it_t is not None and it_t.kind is TypeKind.REFERENCE
-            #           else None)                  # `.inner` asserts on a non-wrapper
-            # if (_inner is not None
-            #         and _inner.kind in (TypeKind.ARRAY, TypeKind.FIXED_ARRAY, TypeKind.SSO_ARRAY)):
-            #     _recv, _sep = self._recv_form(s.iterable)
-            #     it = _recv if _sep == "." else f"(*{_recv})"
-            #     it_t = _inner
-            # if it_t is not None and it_t.kind in (
-            #         TypeKind.ARRAY, TypeKind.FIXED_ARRAY, TypeKind.SSO_ARRAY):
-            #     # A raw `T[]` array (NOT the `Array[T]` wrapper class): its kernel
-            #     # `iterator()` yields elements BY VALUE, but the shared body was
-            #     # lowered for a REFERENCE(elem) var it DEREFERENCES (`*x` / `x->`) —
-            #     # i.e. a POINTER — for EVERY element kind, value elements included
-            #     # (see refReturnForInSmoke: `total + (*x)`). A value-array's by-value
-            #     # `next()` can't hand back a stable pointer, so drive the loop by
-            #     # INDEX over the array buffer and bind the var to a borrow pointer
-            #     # INTO that buffer. `{it}` is bound once (it may be side-effecting,
-            #     # e.g. `coll->ref()`). Bug #264 (value-array param) / #294 (object).
-            #     if is_c_cells(
-            #             s.iterable, getattr(self, "_cur_const_tables", ()),
-            #             getattr(self, "_cur_owner", None)):
-            #         # A CONSTANT table is C's array of its cells: the
-            #         # bound is its extent, and each cell is borrowed in place.
-            #         out = [f"{pad}{{",
-            #                f"{i1}auto&& _ev_arr = {it};",
-            #                f"{i1}for (int64_t _ev_i = 0; _ev_i < (int64_t)std::extent_v<"
-            #                f"std::remove_reference_t<decltype(_ev_arr)>>; ++_ev_i) {{",
-            #                f"{i1}    auto {s.var} = &{self._arr_slot('_ev_arr', '_ev_i')};"]
-            #     else:
-            #         out = [f"{pad}{{",
-            #                f"{i1}auto&& _ev_arr = {it};",
-            #                f"{i1}for (int64_t _ev_i = 0; _ev_i < "
-            #                f"{'_ev_arr.store.length' if self._native_elem(it_t) is not None else '_ev_arr.length()'}; "
-            #                f"++_ev_i) {{",
-            #                f"{i1}    {self._raw_array_forin_bind(s.var, it_t)}"]
-            #     # #67: this branch is ALREADY an index loop, so `WITH INDEX`
-            #     # costs one const alias. `const` is not the enforcement of the
-            #     # read-only rule (E4032 in analyze is) — it is a second lock at
-            #     # the C++ level, free here because this branch never needs to
-            #     # mutate the user's name. `continue` is correct for free: the
-            #     # increment is in the for-slot, not the body tail.
-            #     if getattr(s, "index_var", None):
-            #         out.append(f"{i1}    const int64_t {s.index_var} = _ev_i;")
             # Class collection / user `Iterator OF T`: choose the member
             # accessor from the iterable's lowered form the way ordinary
             # method-call emit does (_recv_form) — an owning handle uses
-            # `->`, a `const T&` REFERENCE/value iterable uses `.` (issue
-            # #143). pipe-XOR `next()` extracted with `_EvGet<0>`.
+            # `->`, a `const T&` REFERENCE/value iterable uses `.`.
+            # pipe-XOR `next()` extracted with `_EvGet<0>`.
             recv, sep = self._recv_form(s.iterable)
-            # #67: with `WITH INDEX`, the `while` becomes a `for` so the
+            # With `WITH INDEX`, the `while` becomes a `for` so the
             # increment sits in the FOR-SLOT. This is load-bearing, not
             # cosmetic: locked rule 7 says the index advances on CONTINUE,
             # and a `++i` at the body tail is SKIPPED by `continue` —
@@ -411,7 +328,7 @@ class StmtControlMixin(_MixinBase):
             # triggering element after BREAK, which rule 7 also requires.
             # Without an index the `while` is emitted verbatim, so every
             # existing FOR/IN stays byte-identical against golden.
-            # Phase 3: `iterator()`, `hasNext()` and `next()` are the functions they
+            # `iterator()`, `hasNext()` and `next()` are the functions they
             # lower to, on the iterable's class or interface and on the iterator's.
             _it_t = (
                 s.iterable.type.inner
@@ -452,7 +369,7 @@ class StmtControlMixin(_MixinBase):
             # I.H(b): STEP "accepts a negative value for a countdown" — a
             # NEGATIVE step counts DOWN, so the test is `>=` (TO) / `>` (UNTIL).
             # The test was always `<=` / `<`, and `FOR n = 3 TO -3 STEP -2` ran
-            # zero times with no diagnostic (gh #400). A constant step's sign is
+            # zero times with no diagnostic. A constant step's sign is
             # known here; any other step is tested by its sign each iteration,
             # read as often as the increment reads it.
             up = "<" if s.exclusive else "<="
@@ -463,7 +380,7 @@ class StmtControlMixin(_MixinBase):
                 cond = f"(({stp}) >= 0 ? ({s.var} {up} {to}) : ({s.var} {down} {to}))"
             else:
                 cond = f"{s.var} {down if sign < 0 else up} {to}"
-            # int64_t, not int32_t (2026-08-24). Must agree with the analyzer's
+            # int64_t, not int32_t. Must agree with the analyzer's
             # type for the same variable (`expr_typing` FOR_RANGE arm) — the idiom
             # `FOR i = 0 UNTIL .length` counts against an int64 bound since item 4,
             # and an int32 counter mismatches it at every site.
@@ -472,7 +389,7 @@ class StmtControlMixin(_MixinBase):
             head = f"{pad}for ({self._ty(s.counter_type)} {s.var} = {frm}; {cond}; {step}) {{"
             return f"{head}{body_block}\n{pad}}}{self._emit_fill_after(s, pad)}"
         if s.form is ir.LoopForm.REPEAT:
-            # #69: `count is None` is the BARE infinite form `REPEAT { }`.
+            # `count is None` is the BARE infinite form `REPEAT { }`.
             # `for (;;)` rather than `while (true)` — it is the idiom that draws
             # no -Wall constant-condition complaint.
             if s.count is None:
@@ -482,8 +399,7 @@ class StmtControlMixin(_MixinBase):
                 self._rep_n += 1
                 count = self.emit_expr(s.count)
                 # int64_t: the count is an int64 expression, and an int32_t
-                # counter against it is the narrowing every other loop lost
-                # in Phase 4 (2026-09-08).
+                # counter against it would narrow the count.
                 head = f"{pad}for (int64_t _rep_{n} = 0; _rep_{n} < ({count}); ++_rep_{n}) {{"
             return f"{head}{body_block}\n{pad}}}"
         if s.form is ir.LoopForm.DO_WHILE:
@@ -497,7 +413,7 @@ class StmtControlMixin(_MixinBase):
             # CONTINUE (infinite loop). init is an IrLet (typed loop-var decl, C++
             # for-scoped), c_step an assignment; render each inline (strip the
             # statement emitter's indent + trailing ';' + #line directive) so they
-            # sit in the for-header. emit/emitter.py C-style for.
+            # sit in the for-header.
             init = self._inline_stmt(s.init) if s.init is not None else ""
             cond = self._emit_cond(s.cond) if s.cond is not None else ""
             step = self._inline_stmt(s.c_step) if s.c_step is not None else ""
@@ -505,33 +421,20 @@ class StmtControlMixin(_MixinBase):
             return f"{head}{body_block}\n{pad}}}{self._emit_fill_after(s, pad)}"
         raise NotImplementedError(f"loop form {s.form}: later 49c")
 
-    # DEAD-CANDIDATE 2026-11-05 — #19: build_ir writes `FOR x IN arr` over an array (a counted loop over proven cells) as EvIR
-    # (native-array-primitive-design §19.13), so no emitter lowers it. Remove after a
-    # clean full run:
-    # def _raw_array_forin_bind(self, var, arr_t):
-    #     """Bind a raw-array `FOR/IN` loop var to a borrow POINTER into the array buffer
-    #     at `_ev_arr.data()[_ev_i]`, matched to the pointer shape the (shared) body
-    #     expects for a `REFERENCE(elem)` var. A heap class / interface element is stored
-    #     as an owning handle, so `.get()` yields the referent pointer; a value / struct /
-    #     value-class element is stored bare, so `&` takes the element's address.
-    #     `arr_t` is the array type. Bug #264 / #294."""
-    #     # The array CELL storage is the ground truth: an owning handle
-    #     # (`_ev_unique<T>` / `_ev_shared<T>` — String and every heap class /
-    #     # interface) needs `.get()` to reach the referent; a bare cell (struct,
-    #     # value-class, primitive) needs `&` to take the element's address.
-    #     es = tl._array_elem(arr_t.inner, self.u).strip()
-    #     handle_stored = es.startswith(("_ev_unique<", "_ev_shared<",
-    #                                    "ENVZN::_ev_unique<", "ENVZN::_ev_shared<"))
-    #     elem = self._native_elem(arr_t)
-    #     if handle_stored:
-    #         return f"auto {var} = {self._arr_slot('_ev_arr', '_ev_i', elem)}.get();"
-    #     return f"auto {var} = &{self._arr_slot('_ev_arr', '_ev_i', elem)};"
-
     def _inline_stmt(self, s):
-        """Render a statement for a `for(...)` header: no indent, no trailing
-        ';', and no `#line` directive (either would break the one-line header).
-        Reuses the real statement emitters so the decl/assignment lowering is
-        never duplicated."""
+        """Does:    renders a statement for a `for(...)` header: no indent, no trailing `;`, and no
+                 `#line` directive, either of which would break the one-line header.
+        When:    _s_IrLoop_form, for a C-style loop's init and step.
+        Expects: s: an IR statement (the init IrLet or the step assignment).
+        Returns: the statement's text, stripped.
+        Mutates: sets `_suppress_line` while the statement is emitted and restores it after,
+                 even when emitting raises.
+        Fails:   never.
+        Errors:  none of its own; an error from the statement emitter propagates.
+
+        It reuses the real statement emitters, so the declaration and assignment lowering is
+        never duplicated.
+        """
         saved = self._suppress_line
         self._suppress_line = True
         try:
@@ -541,6 +444,21 @@ class StmtControlMixin(_MixinBase):
         return txt[:-1] if txt.endswith(";") else txt
 
     def _s_IrMatch(self, s, indent):
+        """Does:    emits a MATCH as an `if` / `else if` chain, by its subject kind.
+        When:    the statement dispatch, through node_lowering's IrMatch entry.
+        Expects: s: an IrMatch whose subject kind is VALUE, STATUS, CONDITION or GROUP. indent:
+                 the chain's column.
+        Returns: the chain's C++ text, the default body as its `else`. VALUE compares the
+                 subject to each pattern, or uses the arm's own condition (an
+                 implicit-subject WHEN); STATUS compares `.kind` and binds the message as a
+                 String for an arm that names a bind; CONDITION tests each
+                 arm's condition; GROUP tests `std::get_if<T>` per member type and binds the
+                 held alternative by reference when the arm names a bind.
+        Mutates: nothing of its own; the statement emitter may.
+        Fails:   never.
+        Errors:  NotImplementedError for a subject kind it does not know; an error emitting a
+                 part propagates.
+        """
         if s.subject_kind is ir.MatchSubject.VALUE:
             # value/enum-case MATCH → `if (subj == p0){…} else if (subj == p1){…}`.
             pad = " " * indent
@@ -549,7 +467,7 @@ class StmtControlMixin(_MixinBase):
             for i, arm in enumerate(s.arms):
                 kw = "if" if i == 0 else "} else if"
                 if arm.cond is not None:
-                    # Bug #18 implicit-subject WHEN (operator-prefix `WHEN == x`,
+                    # Implicit-subject WHEN (operator-prefix `WHEN == x`,
                     # range `WHEN a TO b`, leading-dot `.m()`): the parser already
                     # rewrote the pattern into a full condition referencing the
                     # subject, so build_ir set `arm.cond` (and left `arm.pattern`
@@ -564,10 +482,10 @@ class StmtControlMixin(_MixinBase):
             out.append(f"{pad}}}")
             return "\n".join(x for x in out if x != "")
         if s.subject_kind is ir.MatchSubject.STATUS:
-            # STATUS MATCH (Bug #34) → a kind-comparison chain `if (s.kind ==
+            # STATUS MATCH → a kind-comparison chain `if (s.kind ==
             # _EvStatus::StatusKind::X){…}`. A FAILURE/PARTIAL_SUCCESS arm with a bind
             # prepends `_ev_unique<String> {name} = ENVZN::_string_from_utf8(
-            # s.message);` to the body. emit/match.py:_emit_status_match.
+            # s.message);` to the body.
             pad = " " * indent
             ipad = " " * (indent + 4)
             subj = self.emit_expr(s.subject)
@@ -591,8 +509,7 @@ class StmtControlMixin(_MixinBase):
             # Subject-less MATCH (`MATCH { WHEN <cond>: … }`) → a bare if/else-if
             # chain on the arm conditions. The parser leaves each arm's condition
             # in `pattern` (is_condition defaults False for this form), so prefer
-            # `cond` when present and fall back to `pattern`. Mirrors first-gen
-            # emit_value_match (the `s.expr is None` branch).
+            # `cond` when present and fall back to `pattern`.
             pad = " " * indent
             out = []
             for i, arm in enumerate(s.arms):
@@ -630,23 +547,52 @@ class StmtControlMixin(_MixinBase):
         raise NotImplementedError(f"MATCH subject kind {s.subject_kind}: later 49c")
 
     def _s_IrTry(self, s, indent):
-        """TRY / CATCH / FINALLY. C++ has no `finally`, so a FINALLY body is
-        duplicated: once in a catch-all that rethrows (exception path) and once
-        after the try (normal-exit path). emit/match.py:emit_try."""
+        """Does:    emits TRY / RECOVER / FINALLY as C++ `try` / `catch`.
+        When:    the statement dispatch, through node_lowering's IrTry entry.
+        Expects: s: an IrTry with RECOVER clauses (`catches`), a FINALLY body, or both. indent:
+                 the statement's column.
+        Returns: the C++ text. With clauses and FINALLY: an inner try holding the clauses,
+                 inside an outer catch-all that runs FINALLY and rethrows, then FINALLY again
+                 on the normal path. With FINALLY alone: one catch-all, then FINALLY again.
+                 With clauses alone: the try and its one catch.
+        Mutates: pushes ("finally", body) on `_exit_stack` while the TRY body is emitted, so a
+                 jump out of it runs FINALLY, and pops it after, even when emitting raises.
+        Fails:   never.
+        Errors:  none of its own; an error emitting a part propagates.
+
+        C++ has no `finally`, so a FINALLY body is duplicated: once in a catch-all that
+        rethrows (the exception path) and once after the try (the normal-exit path).
+        """
         pad = " " * indent
         ipad = " " * (indent + 4)
 
         def recover_arms(out, catch_pad, body_indent):
-            # Phase 3 step 6 (Q3, X8): ONE `catch` of the carrier; the RECOVER
+            """Does:    emits the one `catch` of the raised carrier and the RECOVER clauses inside
+                     it.
+            When:    _s_IrTry, when the TRY has RECOVER clauses.
+            Expects: out: the line list being built. catch_pad: the column of the `catch`.
+                     body_indent: the column of the clause tests.
+            Returns: nothing.
+            Mutates: appends to `out`; adds each clause's bind name to `_cur_ref_var_names` while
+                     its body is emitted, and removes it after unless it was already there.
+            Fails:   never.
+            Errors:  none of its own; an error emitting a clause body propagates.
+
+            The clauses are tried in order with `ev_is` on the raised object's tag (a clause names
+            a class or any ancestor of it), and no match rethrows. The bind is the object seen
+            through the clause's class: a C++ value reference, so its members use value-dot (a
+            ref_var in the arm body). A cross-module type is spelled `Module::Type`.
+            """
+            # ONE `catch` of the carrier; the RECOVER
             # clauses are tried in order with `ev_is` on the raised object's tag (a
             # clause names a class or any ancestor of it), and no match rethrows.
             # The bind is the object seen through the clause's class: a C++ value
             # reference, so its members use value-dot (a ref_var in the arm body).
-            # Bug #280: `tl._qualified` emits `Module::Type` for a cross-module type.
+            # `tl._qualified` emits `Module::Type` for a cross-module type.
             cpad = " " * body_indent
             out.append(f"{catch_pad}}} catch (ENVZN::EvRaised& __ev_raised) {{")
             for k, c in enumerate(s.catches):
-                t = tl._qualified(c.error_type)
+                t = tl._qualified(c.error_type, self.u)
                 kw = "if" if k == 0 else "} else if"
                 out.append(f"{cpad}{kw} (::ev_is(::ev_tag_of(__ev_raised.obj), &{t}::_ev_type)) {{")
                 out.append(f"{cpad}    {t}& {c.bind_name} = *static_cast<{t}*>(__ev_raised.obj);")
@@ -696,13 +642,31 @@ class StmtControlMixin(_MixinBase):
         return "\n".join(x for x in out if x != "")
 
     def _s_IrPanic(self, s, indent):
+        """Does:    emits a PANIC: builds the error as a named local by its INIT, stamps its class
+                 tag and its throw-site fields, then raises it.
+        When:    the statement dispatch, through node_lowering's IrPanic entry.
+        Expects: s: an IrPanic naming the error class, its arguments and its span. indent: the
+                 statement's column.
+        Returns: the C++ block: the local built by `ENVZN::_ev_build_value`, its class stamped,
+                 `siteFile` (the root-relative source path), `line_number` and `siteThread`
+                 set, then `ENVZN::_ev_raise` (the carrier, Q3).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error emitting an argument propagates.
+
+        I.M.ii: the compiler injects the throw-site fields (filename, line_number, threadName)
+        onto the constructed error before throwing. `siteThread` reads the current PARALLEL
+        task's name (empty on the main thread) through the kernel helper, which reads it at
+        the C++ level. A cross-module error type is qualified `Module::Type`, as the
+        RECOVER catch spells it.
+        """
         # I.M.ii — the compiler injects the throw-site fields (filename,
         # line_number, threadName) onto the constructed error before throwing.
         # Error and its subclasses are value/copyable (char[]/int32 members), so
         # build the instance as a named local, stamp the site, then throw it.
         # `threadName` reads the current PARALLEL task's name (empty on the main
-        # thread) via the kernel helper — the "reading the Task name at the C++
-        # level" that sidesteps Bug #180.
+        # thread) via the kernel helper, which reads the Task name at the C++
+        # level.
         pad = " " * indent
         ip = " " * (indent + 4)
 
@@ -711,6 +675,16 @@ class StmtControlMixin(_MixinBase):
         # String — a literal, a handle, a `$!` read) routes through the borrow
         # adapter (→ `.get()` / pass); an `int32` code and the like stay by value.
         def _throw_arg(a):
+            """Does:    emits one PANIC argument in the shape the error's INIT takes.
+            When:    _s_IrPanic, for each argument.
+            Expects: a: the argument IR expression.
+            Returns: the borrow form (_emit_borrow_arg) for a handle-ABI class such as a String
+                     message, since an Error's String / ByteBuffer parameter is a `T*` borrow;
+                     else the plain expression, as for an `int32` code.
+            Mutates: nothing of its own.
+            Fails:   never.
+            Errors:  none of its own; an error emitting the argument propagates.
+            """
             at = getattr(a, "type", None)
             return (
                 self._emit_borrow_arg(a)
@@ -719,26 +693,22 @@ class StmtControlMixin(_MixinBase):
             )
 
         args = ", ".join(_throw_arg(a) for a in s.args)
-        # #296: qualify a cross-module error type (`Module::Type`) so the
+        # Qualify a cross-module error type (`Module::Type`) so the
         # constructed local names the dep namespace (mirror of the RECOVER catch).
-        cls = tl._qualified(s.cls)
-        # Phase 3: an object class has no constructor; the error is built by its INIT.
+        cls = tl._qualified(s.cls, self.u)
+        # An object class has no constructor; the error is built by its INIT.
         ctor = f"{cls} __ev_err = ENVZN::_ev_build_value<{cls}>({args});"
-        # DEAD-CANDIDATE 2026-11-10 — construction by C++ constructor; remove after a clean full run:
-        # ctor = f"{cls} __ev_err({args});" if args else f"{cls} __ev_err;"
         file_lit = _u32_array_literal(_source_rel(getattr(s.span, "file", "") or ""))
         line_no = int(getattr(s.span, "line", 0) or 0)
         return "\n".join(
             [
                 f"{pad}{{",
                 f"{ip}{ctor}",
-                # The error's tag names its concrete class (LENS_LOWERING_DESIGN §2.1):
+                # The error's tag names its concrete class:
                 # a thrown error is built here, never through make_ev_unique.
                 f"{ip}ENVZN::_ev_stamp_classname(&__ev_err);",
                 f"{ip}__ev_err.siteFile = {file_lit};",
                 f"{ip}__ev_err.line_number = {line_no};",
-                # DEAD-CANDIDATE 2026-11-04 — the gate's off arm read
-                #     `ENVZN::_ev_current_thread_name_chars()` (retired with EvArray).
                 f"{ip}__ev_err.siteThread = ev_clone(&ENVZN::_ev_current_thread_name()->data);",
                 f"{ip}ENVZN::_ev_raise(std::move(__ev_err));",  # the carrier (Q3)
                 f"{pad}}}",
@@ -746,27 +716,46 @@ class StmtControlMixin(_MixinBase):
         )
 
     def _s_IrBlock(self, s, indent):
+        """Does:    emits a block as a C++ `{ }` scope; a LABELLED block (the early-exit
+                 ladder) also gets a trailing `_ev_brk_<name>: ;`.
+        When:    the statement dispatch, through node_lowering's IrBlock entry.
+        Expects: s: an IrBlock. indent: the block's column.
+        Returns: the scope's C++ text, with the break target after it when labelled. A block is
+                 BREAK-only (it has no next iteration), so it needs no CONTINUE target.
+        Mutates: for a labelled block, pushes a ("loop", label) entry on `_exit_stack` while
+                 the body is emitted and pops it after, even when emitting raises.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the body propagates.
+        """
         pad = " " * indent
         lbl = getattr(s, "label", None)
         if lbl:
-            # # DEAD-CANDIDATE 2026-11-12 — superseded by the build_ir dump (snapshot-stacktrace-c-design §4.2); remove after a clean full run.
-            # self._label_chain.append(lbl)          # P5b — see _s_IrLoop
             self._exit_stack.append(("loop", lbl))
         try:
             body = self._emit_body(s.body, indent + 4)
         finally:
             if lbl:
                 self._exit_stack.pop()
-                # # DEAD-CANDIDATE 2026-11-12 — superseded by the build_ir dump (snapshot-stacktrace-c-design §4.2); remove after a clean full run.
-                # self._label_chain.pop()
         out = f"{pad}{{{chr(10) + body if body else ''}\n{pad}}}"
-        # #69: a LABELLED bare block — the early-exit ladder. BREAK-only (a block
+        # A LABELLED bare block — the early-exit ladder. BREAK-only (a block
         # has no next iteration), so it needs the trailing target and nothing else.
         if lbl:
             out += f"\n{pad}_ev_brk_{self._lbl(lbl)}: ;"
         return out
 
     def _s_IrUnsafe(self, s, indent):
+        """Does:    emits `UNSAFE { body }` as a plain C++ scope, like _s_IrBlock: UNSAFE is a
+                 compile-time gate (a memory-safety analyzer relaxation) with no runtime effect.
+        When:    the statement dispatch, through node_lowering's IrUnsafe entry.
+        Expects: s: an IrUnsafe. indent: the scope's column.
+        Returns: the scope's C++ text.
+        Mutates: sets `_in_unsafe` while the body is emitted, so a FOREIGN-call boundary
+                 unwraps and wraps opaque and typed handles (an `opaque` field carries an
+                 `SSL*` across calls), then restores it; it is not restored when emitting
+                 raises.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the body propagates.
+        """
         # `UNSAFE { body }` → a plain C++ scope. UNSAFE is a compile-time gate (a
         # memory-safety analyzer relaxation) with no runtime effect, so it lowers
         # like _s_IrBlock. `_in_unsafe` is set while emitting the body so a

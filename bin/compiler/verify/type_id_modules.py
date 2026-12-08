@@ -1,8 +1,10 @@
-# compiler/verify/type_id_modules.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/verify/type_id_modules.py — no type leaves the verifier without a module.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """No type leaves the verifier without a module (E9061).
 
@@ -194,6 +196,6 @@ def check_type_id_modules(evir) -> None:
     line = getattr(first_span, "line", 0) or 0
     col = getattr(first_span, "col", 0) or 0
     if ces._ces:
-        # `at=` carries the END of the range (#15 spans protocol).
+        # `at=` carries the END of the range.
         ces._ces.report_fatal(9061, file, line, col, detail=detail, at=first_span)
     raise ValueError(f"{file}:{line}:{col}: E9061 {detail}")

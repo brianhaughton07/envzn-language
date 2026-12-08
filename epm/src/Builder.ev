@@ -225,17 +225,16 @@ CLASS Builder {
     }
 
     /// A module's C signature catalog, `<module>/build/c-catalog.json`
-    /// (c-signature-catalog-design.md §3). Made only when the file is ABSENT and
-    /// never regenerated otherwise: a developer who adds a FOREIGN BIND deletes
-    /// it and rebuilds. Made BEFORE emit, because the analyzer reads it, and with
-    /// the toolchain's own clang, so it matches the compiler the build uses. The
-    /// toolchain is loaded only when the file is missing — a present catalog
-    /// costs one `exists`. `epm clean` deletes it, so a clean rebuild makes a fresh one. The generator is silent unless clang rejects a name the
-    /// module binds; that text is left in `.lastCompilerErr` for the caller.
+    /// (c-signature-catalog-design.md §3). Regenerated on EVERY build, so it always
+    /// matches the module's bindings and the compiler's schema, and a developer
+    /// never deletes it by hand. The generator replaces the file only when its
+    /// bytes change, so an unchanged catalog re-emits nothing. Made BEFORE emit,
+    /// because the analyzer reads it, and with the toolchain's own clang, so it
+    /// matches the compiler the build uses. The generator is silent unless clang
+    /// rejects a name the module binds; that text is left in `.lastCompilerErr`
+    /// for the caller.
     PRIVATE MODIFY METHOD ensureCatalog(REFERENCE String moduleFolder, REFERENCE String selfPath) RETURNS boolean {
         .lastCompilerErr := ""
-        Path catalog := CREATE Path(("$1/build/c-catalog.json")->format(moduleFolder))
-        IF catalog->exists() THEN { RETURN (TRUE) }
         // A module with external-dependencies is made here too, flags or not: the
         // generator finds an external's headers itself, through the same registry
         // evbuild reads (`nativeDeps`), so a workspace worker that carries no
@@ -281,7 +280,7 @@ CLASS Builder {
             exitCode = 127
             RETURN (exitCode)
         }
-        // 0. the C signature catalog, when absent — the emit's analyzer reads it.
+        // 0. the C signature catalog, regenerated — the emit's analyzer reads it.
         IF NOT ensureCatalog(moduleFolder, selfPath) THEN {
             exitCode = 1
             RETURN (exitCode)

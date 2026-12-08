@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.reference_field_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Bug #29 / #30 / #33 cluster — structural validation of every
+#   Structural validation of every
 #   REFERENCE-related assignment and return site. Three validators (fields,
 #   local handles, return sites) share one condition engine
 #   (`_structural_validate`) that checks the source against the four allowed
@@ -16,10 +16,10 @@
 #   REFERENCE-returning-method registries that downstream passes consume.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Codes fired: E10086 (general structural reject; carries detailed
-#   error context). Several call sites raise `ValueError` directly without
-#   routing through CES — the original `module_driver` callers used that
-#   for fatal-stop discipline; preserved here.
+#   Codes fired: W10086 (general structural reject, a warning; carries
+#   detailed error context), and the fatal E1120, E1121, E3032, E3034,
+#   E3039 and E6067. `_fire` reports through CES; with no CES
+#   engine (the pass-unit harness) it raises `ValueError` instead.
 #
 #   The condition engine accepts these source shapes for an `=@` to a
 #   REFERENCE field / handle local, or for a RETURN in a
@@ -39,36 +39,37 @@
 #   `_collect_reference_returning_methods_positions` build the registries
 #   passed in to dependents.
 #
-#   Extracted from `module_driver.py` (analyzer-pass / diagnostic-module
-#   split). Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
+#   Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   _validate_reference_fields(program, ...)              — Bug #29
+#   _validate_reference_fields(program, ...)
 #   _structural_validate(class_decl, field_name, ...)     — shared engine
 #   _collect_reference_returning_methods_positions(...)   — per-position flags
 #   _collect_reference_returning_methods(program, ...)    — flat name set
-#   _validate_local_handles(program, ...)                  — Bug #30
-#   _validate_reference_returns(program, ...)              — Bug #33 Ext. A
+#   _check_mirror_loosening(program, index)                — E6067
+#   _validate_local_handles(program, ...)
+#   _validate_reference_returns(program, ...)              — RETURN sites
+#   (helpers: _fire, _source_is_self_reachable, _returns_a_status, and
+#   the _vouch_* positive verdicts)
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.reference_field_diagnostics — REFERENCE field / handle /
-return-site structural validation (Bug #29 / #30 / #33).
+"""compiler.analyze.reference_field_diagnostics — REFERENCE field / handle /
+return-site structural validation.
 
 Three validators plus the shared `_structural_validate` engine and the
 two REFERENCE-returning-method collectors:
 
-  - `_validate_reference_fields`  — Bug #29: per-INIT `=@` coverage of
+  - `_validate_reference_fields`  — per-INIT `=@` coverage of
     non-optional REFERENCE fields + structural validation of every
     REFERENCE-field `=@` site.
-  - `_validate_local_handles`     — Bug #30: structural validation of
+  - `_validate_local_handles`     — structural validation of
     `=@`-bound locals + the V1 single mode-flip rule.
-  - `_validate_reference_returns` — Bug #33 Ext. A: every RETURN in a
+  - `_validate_reference_returns` — every RETURN in a
     REFERENCE-returning method yields a structurally valid referent.
   - `_structural_validate`        — the shared condition engine.
   - `_collect_reference_returning_methods` / `_..._positions` — build
     the REFERENCE-returning-method registries the validators consume.
 
-Extracted from `module_driver.py` (analyzer-pass / diagnostic-module
-split). Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
+Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
 """
 
 from __future__ import annotations
@@ -112,16 +113,26 @@ if TYPE_CHECKING:
 
 
 def _fire(code: int, src: str, line: int, msg: str, detail: str | None = None, at=None) -> None:
-    """Route a hard error through CES when live (real compile → report_fatal),
-    and ALWAYS raise ValueError so the pass-unit harness (ces._ces is None)
-    captures the code. Mirrors the dual-mode helper in the sibling
-    `*_diagnostics` passes. `detail` (when given) is the per-site context line
-    printed beneath the located message."""
+    """Does:    reports a fatal diagnostic, spanning `at` with its column.
+    When:    every hard error in this file.
+    Expects: code: the error number. src, line: the location. msg: the message used when no CES
+             engine is active. detail: the per-site context line, or None. at: the node to span, or
+             None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through CES, fatal, so the build fails; then, and with no CES engine, a
+             ValueError carrying msg and the code.
+
+    `at` was once accepted and then DROPPED before it reached the reporter, so every error routed
+    through here rendered as a bare point with no caret; `_warn` forwarded it correctly, and this is
+    the pair made consistent.
+    """
     if ces._ces:
         # `at` was accepted and then DROPPED — the parameter existed, callers
         # passed it, and it never reached the reporter, so every error routed
-        # through here rendered as a bare point with no caret. `_warn` next door
-        # forwards it correctly; this is the pair made consistent. The column
+        # through here rendered as a bare point with no caret. `_warn` forwarded
+        # it correctly; this made the two consistent. The column
         # comes from the node too, rather than a hardcoded 0.
         ces._ces.report_fatal(
             code,
@@ -134,29 +145,41 @@ def _fire(code: int, src: str, line: int, msg: str, detail: str | None = None, a
     raise ValueError(f"line {line}: {msg} (E{code})")
 
 
-def _warn(code: int, src: str, line: int, msg: str, at=None) -> None:
-    """Advisory (non-blocking): report through CES when live and RETURN so
-    compilation continues; raise ValueError only in the pass-unit harness
-    (ces._ces is None) so `run_pass` can capture the code."""
-    if ces._ces:
-        ces._ces.report_warning(code, src, line, at=at)
-        return
-    raise ValueError(f"line {line}: {msg} (W{code})")
+# DEAD-CANDIDATE 2026-12-03 — no caller: its one use was the retired W10092 check.
+# Remove after a clean full run:
+# def _warn(code: int, src: str, line: int, msg: str, at=None) -> None:
+#     """Does:    reports an advisory warning and lets compilation continue.
+#     When:    no caller: its one use was the retired W10092 check.
+#     Expects: code: the warning number. src, line: the location. msg: the message used when no CES
+#              engine is active. at: the node to span, or None.
+#     Returns: nothing.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  W<code> through CES, a warning, then it returns. With no CES engine (the pass-unit
+#              harness) a ValueError, so `run_pass` can capture the code.
+#     """
+#     if ces._ces:
+#         ces._ces.report_warning(code, src, line, at=at)
+#         return
+#     raise ValueError(f"line {line}: {msg} (W{code})")
 
 
 def _source_is_self_reachable(expr) -> bool:
-    """True when `expr` names storage reachable through SELF's own owning
-    chain — i.e. a borrow is *provable* because the holder (transitively)
-    owns the referent, so it outlives the holder. This is exactly Condition 1
-    of `_structural_validate` (1a bare SELF; 1b/1c/1d a FieldAccess chain
-    bottoming at SELF), unwrapping IndexExpr as that engine does.
+    """Does:    tests whether an expression names storage reachable through SELF's own owning chain,
+             so a borrow of it is provable: bare SELF or a FieldAccess chain bottoming at SELF,
+             after unwrapping IndexExpr (Condition 1 of _structural_validate).
+    When:    _validate_reference_fields, for E3032 and the SMR vouch.
+    Expects: expr: the `=@` source expression.
+    Returns: True for those shapes; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    ARC force-borrow baseline (E3032): this predicate IS the documented
-    "provable-borrow set" for stored references. It is deliberately purely
-    structural (no flow analysis) so the set is stable — widening it later
-    (e.g. proving more borrows via dataflow) would retroactively turn an
-    accepted strong handle into an error, which must be a conscious,
-    opt-in change, not a silent consequence of improving the prover."""
+    ARC force-borrow baseline (E3032): this predicate IS the documented "provable-borrow set" for
+    stored references. It is deliberately purely structural (no flow analysis) so the set is stable
+    — widening it later would retroactively turn an accepted strong handle into an error, which must
+    be a conscious, opt-in change, not a silent consequence of improving the prover.
+    """
     while isinstance(expr, IndexExpr):
         expr = expr.obj
     if isinstance(expr, SelfRef):
@@ -170,7 +193,15 @@ def _source_is_self_reachable(expr) -> bool:
 
 
 def _vouch_bound(program, cls) -> None:
-    """REFERENCE_FIELDS_BOUND (Phase 9 of 11, step 4)."""
+    """Does:    records REFERENCE_FIELDS_BOUND for a class.
+    When:    _validate_reference_fields, for a class with no REFERENCE field or one whose every INIT
+             bound them all.
+    Expects: program: the analyzed Program. cls: the ClassDecl.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open or the class does not owe the obligation.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -189,23 +220,27 @@ def _validate_reference_fields(
     ref_returning_methods: set[str] | None = None,
     ref_returning_by_class: dict | None = None,
 ) -> None:
-    """Bug #29 — REFERENCE-field validation across the program.
+    """Does:    validates the REFERENCE fields of every class: every INIT must bind each
+             non-optional REFERENCE field with `=@`, and every `=@` to a REFERENCE field must
+             have a structurally valid source.
+    When:    the analyzer pipeline's `reference_fields` pass (pipeline_definition);
+             tests/test_value_storage_escape.py.
+    Expects: program: the analyzed Program. ref_returning_methods: the flat name set from
+             _collect_reference_returning_methods, or None. ref_returning_by_class: the per-class
+             registry, or None.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: REFERENCE_FIELDS_BOUND per class and
+             SMR_REFERENT_NOT_SELF per SHARED MUTABLE REFERENCE binding.
+    Fails:   never quietly; a source no condition accepts draws W10086 through _structural_validate.
+    Errors:  E1121 for a class with non-optional REFERENCE fields and no INIT, or an INIT that does
+             not bind one; E1120 for `=` or `:=` on a REFERENCE field in an INIT; E3032 for a SHARED
+             MUTABLE REFERENCE field bound to a SELF-reachable referent (a borrow is provable, so
+             shared ownership is not justified); E3034 through _structural_validate. All fatal.
+             W10086, a warning.
 
-    Two checks per class with REFERENCE fields:
-
-    1. **Per-INIT verification**: every non-optional REFERENCE field must
-       be assigned with `=@` somewhere in the INIT body. Missing = error.
-    2. **Structural validation**: every `=@` site whose LHS is a REFERENCE
-       field must satisfy one of the two structural conditions:
-         - Condition 1: source is reachable through SELF's owning fields
-           (e.g. `._owned_field`, or chained owning access)
-         - Condition 2: in INIT, source is a parameter of that INIT
-           (mutation-locked at INIT — Bug #26 territory; here we just
-           record the condition is met)
-
-    MVP scope: Condition 1 accepts SELF or `._owning_field`. Chained
-    `._a._b.c` and Condition 1 via local-handle chains are deferred
-    (would need flow tracking).
+    V1 Part H: SHARED MUTABLE REFERENCE fields are lifetime-checked by the same structural
+    conditions as plain REFERENCE fields (only the exclusivity guarantee is waived). Only INIT and
+    METHOD bodies are walked for the `=@` sites.
     """
     for c in program.classes:
         # V1 Part H: SHARED MUTABLE REFERENCE fields are lifetime-checked by
@@ -239,7 +274,7 @@ def _validate_reference_fields(
             for ii in all_inits:
                 init_assigned: set[str] = set()
                 for sa in _iter_self_assigns(ii.body):
-                    # Bug #30: bare = or := on a REFERENCE field is a hard error.
+                    # Bare = or := on a REFERENCE field is a hard error.
                     # Catch this here (in the per-INIT pass) so the diagnostic
                     # eclipses the more generic "INIT does not assign X" message.
                     if sa.field in ref_names_for_init and sa.op != "=@":
@@ -286,23 +321,8 @@ def _validate_reference_fields(
         # heap-object reference. A structurally-proven one (Condition 1/2 —
         # e.g. every kernel iterator/view, mutation-locked at INIT) is fine.
         value_storage_ref_fields = {
-            f.name
-            for f in ref_fields
-            if getattr(f.type, "is_array", False)
-            # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-            #   or getattr(f.type, "is_brace", False)
+            f.name for f in ref_fields if getattr(f.type, "is_array", False)
         }
-        # ARC W10092: an SMR field whose referent is shared-eligible is a
-        # *strong* (refcounted) reference — unless force-borrow (E3032) rejects
-        # it. Surface every such promotion at its binding site so ARC's runtime
-        # cost is visible where the analyzer chose it.
-        # DEAD-CANDIDATE 2026-09-26 — only read by the retired W10092 check below.
-        # _shared_elig = getattr(program, "shared_eligible_types", None) or frozenset()
-        # strong_smr_fields = {
-        #     f.name for f in ref_fields
-        #     if getattr(f, "is_mutable_reference", False)
-        #     and getattr(f.type, "name", "") in _shared_elig
-        # }
         src_file = getattr(c, "source_file", "") or ""
         # Build owning-field name set: every non-REFERENCE class-typed field
         # whose value SELF owns. Used by Condition 1.
@@ -325,17 +345,10 @@ def _validate_reference_fields(
             for sa in _iter_self_assigns(mbody):
                 if sa.field not in ref_field_names:
                     continue
-                # Bug #30 ("REFERENCE fields require =@") used to be enforced
-                # here by a bare `raise ValueError` that hand-wrote all four
-                # protocol parts into an f-string — including a
-                # "§Memory Model > REFERENCE" ref in a form the catalog
-                # validator would reject. It was DEAD: E1111
+                # "REFERENCE fields require =@" is not checked here: E1111
                 # (syntax:reference-requires-rebind-op) covers the same
                 # condition and fires first, with a real code, location and
-                # remedy. Probed 2026-08-04 — `.peer = n` on a REFERENCE field
-                # reports E1111, never reached this branch. Removed rather than
-                # migrated: migrating dead code would have banked debt that did
-                # not exist.
+                # remedy — `.peer = n` on a REFERENCE field reports E1111.
                 # ARC force-borrow (E3032): a SHARED MUTABLE REFERENCE field
                 # bound to a SELF-reachable source has a provable borrow —
                 # shared (refcounted) ownership is not justified. Own the
@@ -353,22 +366,6 @@ def _validate_reference_fields(
                         f"justified; own the monitor directly or use a "
                         f"plain REFERENCE",
                     )
-                # ARC W10092: a permitted strong reference (shared-eligible
-                # referent, not force-borrow-rejected above) — surface the
-                # promotion here, where the analyzer mints the strong handle.
-                # DEAD-CANDIDATE 2026-09-26 — SHARED MUTABLE REFERENCE auto-promotion
-                # retired (Brian): nothing is promoted, so there is nothing to warn
-                # about; an unprovable binding is E3048 (verify/shared_ref_flow.py).
-                # Unreachable already — `strong_smr_fields` is built from the emptied
-                # shared-eligible set. Remove after a clean full-suite run.
-                # if (sa.field in strong_smr_fields
-                #         and not _source_is_self_reachable(sa.expr)):
-                #     line = getattr(sa.expr, "line", 0) or getattr(c, "line", 0)
-                #     _warn(10092, src_file, line,
-                #           f"class '{c.name}': SHARED MUTABLE REFERENCE field "
-                #           f"`.{sa.field}` is promoted to a strong (refcounted) "
-                #           f"ARC handle — the referent escapes and a borrow is "
-                #           f"not provable")
                 structural = _structural_validate(
                     c,
                     sa.field,
@@ -387,7 +384,7 @@ def _validate_reference_fields(
                     and not _source_is_self_reachable(sa.expr)
                     and (structural or sa.field not in value_storage_ref_fields)
                 ):
-                    # The positive branch (Phase 9 of 11, step 4): the SHARED MUTABLE
+                    # The positive branch: the SHARED MUTABLE
                     # REFERENCE binds a referent SELF does not reach (E3032), and no
                     # escaping reference lands in value storage (E3034).
                     _vouch_smr_binding(program, sa)
@@ -397,6 +394,15 @@ from .lifetime_analysis import guarantor_key  # noqa: E402
 
 
 def _vouch_smr_binding(program, write) -> None:
+    """Does:    records SMR_REFERENT_NOT_SELF for one SHARED MUTABLE REFERENCE binding.
+    When:    _validate_reference_fields, for a binding whose referent SELF does not reach and that
+             lands no escaping reference in value storage.
+    Expects: program: the analyzed Program. write: the `=@` SelfAssignStmt.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open or the binding does not owe the obligation.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -427,29 +433,32 @@ def _structural_validate(
     field_is_value_storage: bool = False,
     warn: bool = True,
 ) -> bool:
-    """Bug #29 (+ Bug #33): verify the source of an `=@` assignment to a
-    REFERENCE field, the source of an `=@` assignment to a HANDLE-mode
-    local, or the expression of a `RETURN` in a REFERENCE-returning
-    method satisfies one of the structural conditions. True where a condition
-    accepted it; False where none did (W10086 — the hard refusal, E3040, is the
-    verify phase's).
+    """Does:    judges the source of an `=@` to a REFERENCE field or a HANDLE local, or the
+             expression of a RETURN in a REFERENCE-returning method, against the structural
+             conditions.
+    When:    _validate_reference_fields, _validate_local_handles and _validate_reference_returns;
+             recursively through an IndexExpr.
+    Expects: class_decl: the enclosing class. field_name: the bound field, local or method name.
+             source_expr: the source. method_name: the enclosing member. is_init, init_params:
+             whether it is an INIT and its parameter names. owning_fields: SELF's owning fields.
+             ref_returning_methods, ref_returning_by_class: the registries, or None. context:
+             "field", "local" or "return". expr_types: the resolved types, or None.
+             method_handle_guarantors, method_ref_methods: the RETURN-context lifetime data.
+             field_is_value_storage: whether the field is a reference into value storage. warn:
+             whether a rejection draws W10086.
+    Returns: True when a condition accepts the source; False when none does.
+    Mutates: nothing.
+    Fails:   returns False, with W10086 when warn is set and CES is live: the hard refusal, E3040,
+             is the verify phase's.
+    Errors:  E3034, fatal, for an escaping reference into value storage in the field context.
 
-    Conditions accepted:
-      - Condition 1a: source is bare SELF.
-      - Condition 1b: source is `._owning_field` — FieldAccess on SelfRef
-        where the field is a non-REFERENCE owning field on this class.
-      - Condition 1c: source is `._reference_field` — accepted (REFERENCE
-        chains are reachable per the spec; conservative MVP).
-      - Condition 2: in INIT, source is a VarRef naming an INIT parameter.
-      - Condition 3 (Bug #33): source is a method call whose method is
-        declared `RETURNS REFERENCE T` (the method's body has its own
-        structural-source proof; the call-site receiver becomes the
-        local handle's lifetime guarantor).
-
-    Anything else is rejected. Chained access (`.a.b.c`), cross-method
-    REFERENCE chains, and the full lifetime-bound check on Condition 3
-    bindings (Extension C — "handle must not outlive its guarantor") are
-    deferred to V2.
+    Accepted: NONE; anything rooted at an `IDENTITY(…)` static; an IndexExpr
+    whose receiver is accepted; bare SELF (1a); a field chain bottoming at SELF (1b/1c/1d)
+    or, outside RETURN, at a local or parameter; in INIT, an INIT parameter (2); a bare local
+    outside RETURN, or in RETURN a handle whose guarantor is safe (1e); a call to a `RETURNS
+    REFERENCE` FOREIGN bind outside RETURN; a call to a REFERENCE- returning method, by
+    receiver class where known, with a safe receiver in RETURN (Condition 3). The
+    IndexExpr recursion does not pass field_is_value_storage on.
     """
     # NoneLit is always a structurally safe REFERENCE return — `NONE` is
     # a literal absence with no underlying handle, so there's nothing to
@@ -459,7 +468,7 @@ def _structural_validate(
     if isinstance(source_expr, NoneLit):
         return True
 
-    # `IDENTITY(…)` is a STATIC (serde design §4.2 A13): one read-only instance per
+    # `IDENTITY(…)` is a STATIC: one read-only instance per
     # value, built once and alive for the whole program. A reference into it — the
     # value itself, or a field / element path inside it — outlives every holder and
     # every method exit, so it is structurally safe in every context.
@@ -469,14 +478,14 @@ def _structural_validate(
     if isinstance(_root, IdentityExpr):
         return True
 
-    # Bug #60: IndexExpr unwrap. An indexed access `obj[i]` is reachable
+    # IndexExpr unwrap. An indexed access `obj[i]` is reachable
     # iff its `obj` is reachable — the element lives inside the storage
     # owned (or REFERENCE-anchored) by `obj`'s root. Recurse on `obj`,
     # threading every contextual flag through unchanged so the RETURN-
-    # context tightening (L-10.1), INIT-param paths, and method-handle-
+    # context tightening, INIT-param paths, and method-handle-
     # guarantor checks all apply to the underlying receiver exactly as
     # they would for a non-indexed source. The mutation-lock rule
-    # (Bug #26) already prevents the one risk indexed access introduces
+    # already prevents the one risk indexed access introduces
     # (vector reallocation invalidating element references) — while a
     # REFERENCE handle is held into a collection, the collection is
     # locked against mutation.
@@ -521,7 +530,7 @@ def _structural_validate(
         # iterator INIT pattern `.cursor_ref =@ source_head_node.next`).
         # Mutation-lock semantics keep the chain alive while the
         # REFERENCE field holds it.
-        # L-10.1 (Phase 5): tightened when context == "return". A
+        # Tightened when context == "return". A
         # local-rooted chain can't safely escape — the local dies at
         # RETURN. INIT_PARAM-rooted is allowed (param outlives call).
         if isinstance(cur, VarRef):
@@ -544,7 +553,7 @@ def _structural_validate(
     # method. C++-safe — std::move on unique_ptr doesn't relocate the
     # pointee — but the strict spec wording (Conditions 1 + 2) doesn't
     # cover it.
-    # L-10.1 (Phase 5): tightened when context == "return". A bare
+    # Tightened when context == "return". A bare
     # VarRef RETURN expression must be a HANDLE-mode local whose
     # recorded lifetime guarantor is SELF or INIT_PARAM — otherwise
     # the handle dangles past the method exit. Outside RETURN, the
@@ -563,21 +572,21 @@ def _structural_validate(
         else:
             return True
 
-    # Condition 3 (Bug #33): source is a method call whose target method is
+    # Condition 3: source is a method call whose target method is
     # declared `RETURNS REFERENCE T`. The lifetime guarantor is the method's
     # receiver, which is in scope at the binding site by syntactic
     # construction. Full lifetime-bound enforcement (rejecting
-    # outer-scope captures of the bound handle) is deferred — see L-10.1.
+    # outer-scope captures of the bound handle) is not built yet.
     #
-    # L-10.2 (analyzer-pass Phase 3): when receiver-class info is
+    # When receiver-class info is
     # available (via `expr_types` + `ref_returning_by_class`), prefer
     # the (class, method) lookup so a same-named non-REFERENCE method
     # on a different class no longer slips through Condition 3. Falls
     # back to the flat name-set lookup when class info is missing.
-    # L-10.1 (Phase 5): when context == "return", also check the
+    # When context == "return", also check the
     # call's receiver lifetime — a Condition-3 call on a local
     # receiver dangles past the method exit.
-    # Condition 3, FOREIGN form (gh #504): `FOREIGN::ev_arr_at[T](…)` is a call to a
+    # Condition 3, FOREIGN form: `FOREIGN::ev_arr_at[T](…)` is a call to a
     # bind declared `RETURNS REFERENCE T`, a borrow of a cell its argument owns, and
     # it has the standing a `RETURNS REFERENCE` method call has. The registry holds
     # such binds under their `FOREIGN::` spelling, which no method name can collide
@@ -619,7 +628,6 @@ def _structural_validate(
     # Otherwise: structural conditions not satisfied.
     src_file = getattr(class_decl, "source_file", "") or ""
     line = 0
-    # DEAD-CANDIDATE 2026-10-10 — dropped `src_line`, which no node has (step 16).
     for attr in ("line",):
         ln = getattr(source_expr, attr, 0)
         if ln:
@@ -662,11 +670,18 @@ def _structural_validate(
 def _collect_reference_returning_methods_positions(
     program: "Program", dep_programs: list | None = None
 ) -> dict[str, list[bool]]:
-    """Bug #33 multi-return extension — per-method per-position REFERENCE
-    flags. Index 0 is the primary return slot; extras follow `extra_returns`
-    order. Method appears in the dict iff at least one position is
-    REFERENCE. Seeded with kernel intrinsics (Dictionary's
-    `lookupReference`) and extended with user methods plus deps."""
+    """Does:    records, per method name, which return positions are REFERENCE (multi-return
+             methods included).
+    When:    the analyzer pipeline's `multi_assign_operator` pass (pipeline_definition), for
+             multi_return_diagnostics._validate_multi_assign_operator.
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs, or None.
+    Returns: {method name: [primary, *extras]} for every method with at least one REFERENCE
+             position, seeded with the kernel intrinsic `lookupReference` -> [True, False]. A later
+             same-named method overwrites an earlier one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: dict[str, list[bool]] = {"lookupReference": [True, False]}
     for c in program.classes:
         for m in c.methods:
@@ -688,20 +703,28 @@ def _collect_reference_returning_methods_positions(
 def _collect_reference_returning_methods(
     program: "Program", dep_programs: list | None = None
 ) -> set[str]:
-    """Bug #33: collect the names of every method declared `RETURNS
-    REFERENCE T` in this program plus its dependencies. Returned as a
-    flat name-set for the MVP — receiver-class-aware dispatch is deferred
-    until method-overload resolution lands. False-positive risk: a same-
-    named method without `RETURNS REFERENCE` on a *different* class would
-    also pass through Condition 3 — acceptable for MVP since the emitter
-    still requires the method's signature to match (mismatch surfaces at
-    the C++ stage)."""
+    """Does:    collects the names of every method declared `RETURNS REFERENCE T` in this program
+             and its dependencies, plus every FOREIGN bind declared `RETURNS (MUTABLE) REFERENCE
+             T` under its `FOREIGN::name` spelling.
+    When:    pipeline_definition.build_pipeline's preparation, into `p.ref_returning_methods`;
+             tests/test_passes.py.
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs, or None.
+    Returns: the flat name set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A flat name set: a same-named method without `RETURNS REFERENCE` on a different class also
+    passes Condition 3 by this set (the emitter still requires the signature to match).
+    _structural_validate prefers the per-class registry where it has receiver information. A
+    template instance's binds are on `program.foreigns` too (`templates.flip`).
+    """
     names: set[str] = set()
     for c in program.classes:
         for m in c.methods:
             if getattr(m, "returns_is_reference", False):
                 names.add(m.name)
-    # gh #504: a FOREIGN bind declared `RETURNS (MUTABLE) REFERENCE T`, keyed as the
+    # A FOREIGN bind declared `RETURNS (MUTABLE) REFERENCE T`, keyed as the
     # call site spells it. A template instance's binds are on `program.foreigns`
     # too: the instantiation round copies its home module's binds in
     # (`templates.flip`, `extra_foreigns`).
@@ -720,23 +743,27 @@ def _collect_reference_returning_methods(
 
 
 def _check_mirror_loosening(program: "Program", index=None) -> None:
-    """E6067 — the borrow-propagating ("mirror") loosening rule. A
-    `MUTABLE REFERENCE` local bound `=@` from an RHS whose stamped result is a
-    plain `REFERENCE` is the forbidden ref→mutable direction: the mirror was
-    reached through an immutable (REFERENCE) receiver, so its result is
-    read-only and may not widen back to mutable.
+    """Does:    rejects a `MUTABLE REFERENCE` bound `=@` from a read-only borrow: a VarDecl
+             local from a mirror result narrowed to REFERENCE (or an element of a read-only
+             array), or a MUTABLE REFERENCE field `.f =@ x` from a read-only borrow.
+    When:    _validate_local_handles, first; tests/test_mirror_loosening.py,
+             tests/test_param_modes_phase1_checks.py.
+    Expects: program: the analyzed Program. index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing without resolved types. A bare AssignStmt rebind is not checked: it would
+             need the local's declared type, deferred until a consumer needs it.
+    Errors:  E6067 at the first such binding; fatal, so the build fails.
 
-    `expr_typing._stamp_mirror_kind` has already narrowed a const-receiver
-    mirror result to `REFERENCE`; this is the analyzer comparing the `=@` LHS
-    kind against it (the missing piece per the Phase-0 findings — without it the
-    loosening reaches clang as a hard error, E9028). VarDecl `=@` binds only
-    (the `mirrorRefNeg` shape); a bare AssignStmt rebind would need the local's
-    declared type, deferred until a consumer needs it."""
+    `expr_typing._stamp_mirror_kind` has already narrowed a const-receiver mirror result to
+    REFERENCE; this compares the `=@` LHS kind against it. Without it the loosening reaches clang as
+    E9028, and the field form as "no viable overloaded '='". Every executable body is checked,
+    operators and CLEANUP included.
+    """
     expr_types = resolved_table(program, index)
     if not expr_types:
         return
-    # Every executable body — operators and CLEANUP were never checked
-    # (Phase 7 of 11, step 11).
+    # Every executable body, operators and CLEANUP included.
     index = index_for(program, index, getattr(program, "source_file", "") or "")
     for c, members in group_by_node(executable_bodies(index), key=lambda b: b[1]):
         src = getattr(c, "source_file", "") or getattr(program, "source_file", "") or ""
@@ -745,9 +772,9 @@ def _check_mirror_loosening(program: "Program", index=None) -> None:
         for body in bodies:
             for stmt in _iter_method_stmts_in_order(body or []):
                 # `.f =@ x` — a MUTABLE REFERENCE FIELD bound from a read-only
-                # borrow is the same loosening. It reached clang as "no viable
-                # overloaded '='" once `INIT(REFERENCE WorkerPoolCore core)` fed
-                # `.core =@ core` (param-modes Phase 1, WorkerBody).
+                # borrow is the same loosening. Unchecked, it reaches clang as "no
+                # viable overloaded '='" when `INIT(REFERENCE WorkerPoolCore core)`
+                # feeds `.core =@ core`.
                 if (
                     type(stmt).__name__ == "SelfAssignStmt"
                     and getattr(stmt, "op", "") == "=@"
@@ -795,27 +822,29 @@ def _validate_local_handles(
     ref_returning_by_class: dict | None = None,
     index=None,
 ) -> None:
-    """Bug #30 — local-handle (=@) validation.
+    """Does:    validates the `=@`-bound locals of every executable body: each `=@` source
+             must be structurally valid, and each local keeps one mode, with at most one OWNING
+             -> HANDLE flip (L-8); runs the mirror-loosening check first.
+    When:    the analyzer pipeline's `local_handles` pass (pipeline_definition);
+             tests/test_passes.py.
+    Expects: program: the analyzed Program. ref_returning_methods, ref_returning_by_class: the
+             registries, or None. index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   a source no condition accepts draws W10086, not an error. A NONE initializer needs no
+             source; a chained-LHS write is not a rebind; `x = value` on a MUTABLE REFERENCE
+             primitive local is a write-through, not a rebind.
+    Errors:  E6067 through _check_mirror_loosening; E3039 for a second OWNING -> HANDLE flip or a
+             HANDLE -> OWNING flip. All fatal. W10086, a warning.
 
-    Two checks per method body:
-
-    1. **Structural validation of `=@` init**: every `T x =@ source` site
-       must satisfy structural_validate (Condition 1: SELF-rooted ownership
-       chain; Condition 2: in INIT, source is an INIT parameter).
-    2. **Mode-flip rejection (V1 limitation)**: a local declared with `:=`
-       (OWNING) cannot later be reassigned with `=@`, and a local declared
-       with `=@` (HANDLE) cannot later be reassigned with `=` or `:=`.
-       Each local has ONE mode for its lifetime; mode flips are deferred
-       to a future enhancement (would need EvLocalHandle helper or
-       two-variable lift in the emitter).
-    3. **Mirror loosening (E6067)**: a `MUTABLE REFERENCE` `=@` bound from a
-       mirror result narrowed to `REFERENCE` by an immutable receiver.
+    Every executable body: a `=@` local in a CONVERSIONS operator or in CLEANUP dangles exactly as
+    one in a METHOD does, so both are checked. The walk is in source
+    order and ignores branching (MVP).
     """
     _check_mirror_loosening(program, index)
     # Every executable body: a `=@` local in a CONVERSIONS operator or in CLEANUP
-    # dangles exactly as one in a METHOD does, and neither was checked (Phase 7
-    # of 11, step 11). `member_name` keeps the "INIT" label the INIT-parameter
-    # condition keys on, for every INIT overload.
+    # dangles exactly as one in a METHOD does. `member_name` keeps the "INIT" label the
+    # INIT-parameter condition keys on, for every INIT overload.
     index = index_for(program, index, getattr(program, "source_file", "") or "")
     for c, members in group_by_node(executable_bodies(index), key=lambda b: b[1]):
         owning_field_names = {
@@ -834,7 +863,7 @@ def _validate_local_handles(
             is_init = mname == "INIT"
             # local_modes: var name → "HANDLE" or "OWNING" (set by VarDecl).
             local_modes: dict[str, str] = {}
-            # Bug #178: locals declared `MUTABLE REFERENCE <primitive> x =@ …`.
+            # Locals declared `MUTABLE REFERENCE <primitive> x =@ …`.
             # For these, a later `x = value` is a write-THROUGH the reference
             # (the whole point of a mutable reference — emits `*x = value`),
             # not a handle→owning rebind, so it must not be rejected below.
@@ -926,7 +955,7 @@ def _validate_local_handles(
                             flipped_once.add(stmt.name)
                         local_modes[stmt.name] = "HANDLE"
                     elif stmt.op in ("=", ":="):
-                        # Bug #178: write-through a MUTABLE REFERENCE local
+                        # Write-through a MUTABLE REFERENCE local
                         # (`m = value` → `*m = value`) is the defining use of
                         # a mutable reference, not a rebind. Permit it.
                         if stmt.op == "=" and stmt.name in mutable_ref_locals:
@@ -952,6 +981,14 @@ def _validate_local_handles(
 
 
 def _returns_a_status(program, expr) -> bool:
+    """Does:    tests whether an expression's proven type is STATUS.
+    When:    _validate_reference_returns, for a pipe method's failure RETURN.
+    Expects: program: the analyzed Program. expr: the RETURN expression.
+    Returns: True when the type is proven and its kind is STATUS.
+    Mutates: nothing.
+    Fails:   returns False for an unproven type.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.proof import is_proven, proven_type
     from compiler.common.resolved_type import TypeKind
 
@@ -960,9 +997,16 @@ def _returns_a_status(program, expr) -> bool:
 
 
 def _vouch_return_outlives(program, method, stmt) -> None:
-    """REFERENCE_RETURN_OUTLIVES (Phase 9 of 11, step 4): the returned REFERENCE is
-    structurally anchored past the call, and elision names one source — at most
-    one REFERENCE parameter (E6049)."""
+    """Does:    records REFERENCE_RETURN_OUTLIVES for a RETURN: the returned REFERENCE is
+             structurally anchored past the call, and elision names one source.
+    When:    _validate_reference_returns.
+    Expects: program: the analyzed Program. method: the returning member. stmt: the RETURN.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open, the RETURN does not owe the obligation, or the
+             member has two or more REFERENCE parameters (E6049).
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -983,17 +1027,23 @@ def _validate_reference_returns(
     ref_returning_methods: set[str] | None = None,
     ref_returning_by_class: dict | None = None,
 ) -> None:
-    """Bug #33 Extension A — every `RETURN` in a method declared `RETURNS
-    REFERENCE T` must yield a referent satisfying the structural
-    conditions. Reuses the same `_structural_validate` machinery as
-    `=@` sites.
+    """Does:    judges every RETURN of a member with a REFERENCE return position — a METHOD or an
+             OPERATOR `[]` — against the structural conditions, per REFERENCE position, and vouches
+             REFERENCE_RETURN_OUTLIVES where it holds.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers;
+             tests/test_passes.py.
+    Expects: program: the analyzed Program, with `handle_guarantors`. ref_returning_methods,
+             ref_returning_by_class: the registries, or None.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through _vouch_return_outlives.
+    Fails:   a RETURN no condition accepts draws W10086 only for a single-REFERENCE, non-MUTABLE
+             primary return; a pipe method's success slot and a MUTABLE REFERENCE return are judged
+             for the proof only. A STATUS RETURN is vouched.
+    Errors:  W10086, a warning, through _structural_validate.
 
-    Multi-return extension: a method declared with at least one REFERENCE
-    position in its parenthesized RETURNS — the primary slot
-    (`returns_is_reference=True`) or any extra-return Param flagged
-    `is_reference=True` — must satisfy the structural condition for
-    each REFERENCE position at every `MultiReturnStmt` (`RETURN (a, b, …)`)
-    site. Non-REFERENCE positions are not checked.
+    The guarantor map is keyed by the DECLARATION (guarantor_key), not `(class, name)`: an
+    overloaded ref-returning method used to receive whichever overload was written last. An OPERATOR
+    `[]` returns the cell it reads, and is walked too.
     """
     for c in program.classes:
         owning_field_names = {
@@ -1003,16 +1053,16 @@ def _validate_reference_returns(
             and not getattr(f, "is_mutable_reference", False)
             and not getattr(f, "foreign_cpp_type", None)
         }
-        # L-10.1 (Phase 5): per-method handle-guarantor map +
+        # Per-method handle-guarantor map +
         # REFERENCE-returning method names for receiver-class checks.
         guarantors_by_method = getattr(program, "handle_guarantors", {}) or {}
         # Every member that can return a REFERENCE — an OPERATOR `[]` returns the
-        # cell it reads, and was never walked (Phase 9 of 11, step 4).
+        # cell it reads, and is walked too.
         for m in [*c.methods, *(getattr(c, "operators", None) or [])]:
             if not hasattr(m, "extra_returns"):
                 continue
             # A MUTABLE REFERENCE return is a REFERENCE return too; it was never judged,
-            # so it is judged for the proof without a new advisory (Brian's call).
+            # so it is judged for the proof without a new advisory.
             mutable_only = getattr(m, "returns_is_mutable_reference", False) and not getattr(
                 m, "returns_is_reference", False
             )
@@ -1040,7 +1090,7 @@ def _validate_reference_returns(
                         # `not extra_ref_flags` read a `[False]` STATUS slot as
                         # "multi-return" and skipped every one. Judged for the
                         # proof only: W10086 was never shown for these, and adding
-                        # an advisory to every such kernel return is Brian's call.
+                        # an advisory to every such kernel return is a separate decision.
                         if _structural_validate(
                             c,
                             m.name,

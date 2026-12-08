@@ -5,11 +5,10 @@
 # SPDX-License-Identifier: MIT
 
 """Module-structure rules checked on a module's parsed source files before they are merged: one
-top-level declaration per file named after it (§17), the MODULE line (E9049 / E9050), an empty or
+top-level declaration per file named after it (I.N.g), the MODULE line (E9049 / E9050), an empty or
 declaration-less file (E9025), a type declared in two files (E9010), FOREIGN placement, and the
-file-scoped ALIAS rewrite. Moved out of module_driver.py in Phase 4 of 11 of the compiler stage
-restructure; the build runs the per-file half as the parse driver's `after_each_file`, so diagnostics
-keep their order."""
+file-scoped ALIAS rewrite. The build runs the per-file half as the parse driver's `after_each_file`,
+so diagnostics keep their order."""
 
 from __future__ import annotations
 
@@ -36,11 +35,24 @@ from compiler.common.ast_nodes import VarRef
 
 
 def _validate_file_org(path: Path, program: Program) -> None:
-    """Enforce §17 file-placement rules for module-mode `.ev` files."""
+    """Does:    nothing today: the I.N.g file-placement rules it once enforced on a module-mode
+             `.ev` file are the parser's (see the comments in its body).
+    When:    check_source_file_structure, for each parsed file.
+    Expects: path: the file's path. program: its parsed Program.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never; it returns early for `interfaces.ev`, `structs.ev` and `enums.ev`, and for any
+             other file falls off the end without a check.
+    Errors:  never.
+
+    The comments in the body call the three early returns load-bearing, exempting the special
+    files from "the one-decl-per-file rule at the end of the function"; no such rule remains
+    below them.
+    """
     name = path.name
-    # THE PARSER OWNS §17 PLACEMENT — do not re-check it here. `_file_rule`
-    # (parse/parser/support.py:229) classifies the file by basename, and
-    # `_check_decl_placement` (parse/parser/stmt_control.py:197) fires the
+    # THE PARSER OWNS I.N.g PLACEMENT — do not re-check it here. `_file_rule`
+    # (parse/parser/support.py) classifies the file by basename, and
+    # `_check_decl_placement` (parse/parser/stmt_control.py) fires the
     # located, coded diagnostic inline as each top-level keyword is consumed:
     #   interfaces.ev + CLASS/ENUM        -> E9003
     #   structs.ev + CLASS/ENUM/IFACE/GRP -> E9004
@@ -55,8 +67,7 @@ def _validate_file_org(path: Path, program: Program) -> None:
     # `source_file` only to stamp locations, and analyze/verify/emit never
     # branch on it. This function ran on the finished Program and could only
     # ever fire SECOND, so its copies of those five rules were unreachable
-    # (deleted 2026-08-05, #57; probe-verified per site, then a clean
-    # full-suite run).
+    # (deleted; probe-verified per site, then a clean full-suite run).
     #
     # The three early returns below ARE load-bearing: they exempt the three
     # special files from the one-decl-per-file rule at the end of the function.
@@ -72,23 +83,31 @@ def _validate_file_org(path: Path, program: Program) -> None:
 
 
 def _resolve_aliases_per_file(programs: list["Program"], kernel_surface: "KernelSurface") -> None:
-    """#48 ALIAS — FILE-SCOPED dep-import resolution. Runs after parsing every .ev
-    but BEFORE `_merge_programs`, so each Program still owns ONLY its own file's
+    """Does:    resolves ALIAS imports file by file: rewrites every BARE mention an alias binds,
+             in its own file only, to the qualified name.
+    When:    driver/module_build.py, after every file parses and before the programs are merged.
+    Expects: programs: one parsed Program per `.ev` file, in file order. kernel_surface: the
+             kernel's KernelSurface, for its NAMESPACE members.
+    Returns: nothing.
+    Mutates: each file's Program, in place (support.apply_aliases): a TYPE alias's TypeRefs and
+             class-name strings become `Mod::Type`; a namespace-function alias's bare calls become
+             `Ns.func` calls. A whole-namespace alias binds each of the namespace's members.
+    Fails:   a file with no aliases is left alone. A whole-namespace alias of an unknown namespace
+             binds nothing (E2107 is _validate_namespaces's).
+    Errors:  E2108 for a short name aliased twice, one that also names a type or method declared in
+             the same file, or a namespace member that collides with a local method or an earlier
+             alias to another target (any collision must fail); fatal through
+             _alias_error, so the build fails, and a ValueError with no CES engine.
+
+    It runs BEFORE `_merge_programs`, so each Program still owns ONLY its own file's
     `aliases` and TypeRefs — the alias binding is naturally scoped to its file (the
     merge would otherwise collapse per-file identity, and TypeRefs carry no source
     file). Doing it here is what makes `ALIAS` file-local without a per-file scope
-    container.
-
-    A TYPE alias (`ALIAS Mod::Type`) rewrites every BARE mention of `Type` in its
-    file — in a type annotation (`TypeRef`) or a CREATE/THROW/MATCH-WHEN class-name
-    position — to the qualified `Mod::Type` (via `apply_aliases`), so the downstream
-    namespace/symbol/emit pipeline resolves it as the dep type, exactly as if the
-    developer had written `Mod::Type` at each site. A short name that ALSO names a
-    type declared in the same file, or is aliased twice, is ambiguous → E2108 (any
-    collision must fail; Brian 2026-07-17). The alias TARGET's EXISTENCE (`Mod::Type`
-    is a real type) is checked in the second pass, `_validate_namespaces`, which
-    holds the dep universe. Namespace-function aliases (`ALIAS Ns.func`) bind a call
-    name, not a type, and are resolved at call sites (a later increment)."""
+    container. The rewrite makes the downstream namespace/symbol/emit pipeline resolve
+    the name as the dep type, exactly as if the developer had written `Mod::Type` at
+    each site. The alias TARGET's EXISTENCE (`Mod::Type` is a real type) is checked in
+    the second pass, `_validate_namespaces`, which holds the dep universe.
+    """
     # namespace → member function names, for the whole-namespace `ALIAS Ns` form
     # (import-all). Kernel namespaces (Math, HexCodec, …) + this module's own
     # namespaces (across all files). A dep namespace's members are not expandable
@@ -211,10 +230,18 @@ _GROUPING_FILES = ("interfaces.ev", "structs.ev", "enums.ev")
 
 
 def _class_file_types(ev_files, programs) -> dict:
-    """The module's class-file types, I.N (g.i): each STRUCT or ENUM declared at the
-    top level of a regular file whose principal is a CLASS (not a NAMESPACE, a
-    CONVERSIONS block or a PRIMITIVE). Returns name → (the declaring file's index,
-    the grouping file the type could move to)."""
+    """Does:    finds the module's class-file types, I.N (g.i): each STRUCT or ENUM declared at the
+             top level of a regular file whose principal is a CLASS (not a NAMESPACE, a CONVERSIONS
+             block or a PRIMITIVE).
+    When:    check_class_file_type_scope and check_signature_types_in_pool.
+    Expects: ev_files: the module's `.ev` paths. programs: their parsed Programs, in the same order.
+    Returns: name -> (the declaring file's index, the grouping file the type could move to,
+             `structs.ev` or `enums.ev`); the first declaration of a name wins. Empty when there is
+             none.
+    Mutates: nothing.
+    Fails:   skips the grouping files, a file with no CLASS, and a file that declares an interface.
+    Errors:  never.
+    """
     declared_in: dict = {}
     for file_index, (source_file, program) in enumerate(zip(ev_files, programs)):
         if Path(source_file).name in _GROUPING_FILES:
@@ -234,10 +261,18 @@ def _class_file_types(ev_files, programs) -> dict:
 
 
 def _type_name_mentions(node, own_module: str, seen: set):
-    """Yield (name, node) for every mention of a type by a bare (or own-module
-    qualified) name in the AST subtree `node`: a type annotation (`TypeRef`), a
-    CREATE / PANIC / MATCH-WHEN type name, an `IDENTITY(T)` subject, and a bare
-    name in expression position (`Mode.ON`, a static call on a type)."""
+    """Does:    yields every mention of a type by a bare, or own-module qualified, name in an AST
+             subtree: a type annotation (`TypeRef`), a CREATE / PANIC / MATCH-WHEN type name, an
+             `IDENTITY(T)` subject, and a bare name in expression position (`Mode.ON`, a static call
+             on a type).
+    When:    check_class_file_type_scope and check_signature_types_in_pool; recursively on itself.
+    Expects: node: an AST node, a list or tuple of them, a scalar, or None. own_module: the module's
+             name. seen: the ids of the nodes already visited; pass a new set.
+    Returns: a generator of `(name, node)` pairs.
+    Mutates: seen: adds each dataclass node visited, so a shared node is walked once.
+    Fails:   yields nothing for None, a scalar, or a name qualified by another module.
+    Errors:  never.
+    """
     if node is None or isinstance(node, (str, int, float, bool)):
         return
     if isinstance(node, (list, tuple)):
@@ -270,7 +305,14 @@ def _type_name_mentions(node, own_module: str, seen: set):
 
 
 def _class_file_holding(program):
-    """The one CLASS a class file holds (not a NAMESPACE or a PRIMITIVE), or None."""
+    """Does:    finds the one CLASS a class file holds.
+    When:    check_class_file_type_scope.
+    Expects: program: one file's parsed Program.
+    Returns: the first class that is not a NAMESPACE or a PRIMITIVE.
+    Mutates: nothing.
+    Fails:   returns None when the file holds no such class.
+    Errors:  never.
+    """
     for class_decl in program.classes:
         if not getattr(class_decl, "is_namespace", False) and not getattr(
             class_decl, "is_primitive", False
@@ -280,7 +322,16 @@ def _class_file_holding(program):
 
 
 def _report_9073(source_file, node, name: str, detail: str, situation: str | None = None) -> None:
-    """Report one E9073 at `node`; a direct API call (no CES engine) gets a ValueError."""
+    """Does:    reports one E9073 at a node.
+    When:    check_class_file_type_scope.
+    Expects: source_file: the file holding the node. node: the offending mention. name: the type's
+             name (unused). detail: the per-site message. situation: the message variant, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E9073, an error that fails the build; report_error stops the pass (RecoverableError
+             below the --max-errors cap). With no CES engine, a ValueError.
+    """
     line = getattr(node, "line", 0) or 0
     col = getattr(node, "col", 0) or 0
     if ces._ces:
@@ -292,15 +343,23 @@ def _report_9073(source_file, node, name: str, detail: str, situation: str | Non
 
 
 def check_class_file_type_scope(ev_files, programs, module_name: str) -> None:
-    """E9073 (I.N (g.i)): a STRUCT or ENUM declared beside its class, in the class's
-    file, is scoped to that file. Naming it from any other file of the module is
-    refused at the use; inside its own file it may be the type of the class's
-    PRIVATE fields (and appear in method bodies), never of a field that is not
-    PRIVATE, which would hand it to every file that reads the field. A parameter
-    or return type is E9074's (`check_signature_types_in_pool`). Runs before the
-    merge, while each Program is still one file, and after the file-scoped ALIAS
-    rewrite, so a name an ALIAS bound to a dependency's type is already qualified
-    and not mistaken for the local one."""
+    """Does:    enforces I.N (g.i): a STRUCT or ENUM declared beside its class, in the class's file,
+             is scoped to that file. Naming it from any other file is refused at the use; inside its
+             own file it may type the class's PRIVATE fields (and appear in method bodies), never a
+             field that is not PRIVATE, which would hand it to every file that reads the field.
+    When:    driver/module_build.py, after the file-scoped ALIAS rewrite and before the merge, while
+             each Program is still one file, so a name an ALIAS bound to a dependency's type is
+             already qualified and not mistaken for the local one.
+    Expects: ev_files: the module's `.ev` paths. programs: their parsed Programs, in the same order.
+             module_name: the module's name.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the module has no class-file types. Each name is reported once per
+             file, at its first mention; a constant field, or a name the class's type parameters or
+             nested declarations shadow, is not judged. A parameter or return type is E9074's
+             (`check_signature_types_in_pool`).
+    Errors:  E9073 through _report_9073.
+    """
     declared_in = _class_file_types(ev_files, programs)
     if not declared_in:
         return
@@ -361,9 +420,15 @@ def check_class_file_type_scope(ev_files, programs, module_name: str) -> None:
 
 
 def _signature_type_refs(signature):
-    """The TypeRefs of a method signature: each parameter's, the return type, and
-    each further return slot's (a MethodDecl, an InitDecl, or an interface's
-    MethodSig)."""
+    """Does:    yields the TypeRefs of a method signature: each parameter's, the return type, and
+             each further return slot's.
+    When:    check_signature_types_in_pool.
+    Expects: signature: a MethodDecl, an InitDecl, or an interface's MethodSig.
+    Returns: a generator of the TypeRefs; an absent one is yielded as None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for param in getattr(signature, "params", None) or []:
         yield getattr(param, "type", None)
     yield getattr(signature, "return_type", None)
@@ -372,10 +437,18 @@ def _signature_type_refs(signature):
 
 
 def _module_signatures(program):
-    """(owner, signature, type parameters in scope) for every method signature in
-    one file: a class's, a NAMESPACE's or a PRIMITIVE's METHODs and INITs, and an
-    interface's method signatures. FOREIGN BIND declarations are not methods and
-    live in `program.foreigns`, which this never reads."""
+    """Does:    yields every method signature in one file, with the type parameters in scope: a
+             class's, a NAMESPACE's or a PRIMITIVE's METHODs and INITs, and an interface's method
+             signatures.
+    When:    check_signature_types_in_pool.
+    Expects: program: one file's parsed Program.
+    Returns: a generator of `(signature, names in scope)`: the class's type parameters and nested
+             declarations, plus a method's own type parameters; an interface's type parameters.
+    Mutates: nothing.
+    Fails:   never. FOREIGN BIND declarations are not methods and live in `program.foreigns`, which
+             this never reads.
+    Errors:  never.
+    """
     for class_decl in list(program.classes) + list(getattr(program, "primitives", None) or []):
         class_scope = set(getattr(class_decl, "type_params", None) or []) | {
             getattr(nested, "name", None)
@@ -396,14 +469,22 @@ def _module_signatures(program):
 
 
 def check_signature_types_in_pool(ev_files, programs, module_name: str) -> None:
-    """E9074 (I.N (g.i)): a STRUCT or ENUM that is a parameter or return type of
-    any method — any visibility, an INIT, an interface's method — is declared in
-    `structs.ev` or `enums.ev`, where every file of the module (and every reader
-    of its `.headers`) finds it. Declared in its own file or beside a class, it is
-    refused at the signature. A class-file type named in another file's signature
-    is already E9073 there, so only its own file reports it here. Types of the
-    kernel and the dependencies are not declared in this module's files and are
-    never judged. Runs where E9073 does: before the merge, after the ALIAS rewrite."""
+    """Does:    enforces I.N (g.i): a STRUCT or ENUM that is a parameter or return type of any
+             method (any visibility, an INIT, an interface's method) is declared in `structs.ev` or
+             `enums.ev`, where every file of the module (and every reader of its `.headers`) finds
+             it. Declared in its own file or beside a class, it is refused at the signature.
+    When:    driver/module_build.py, where E9073 runs: before the merge, after the ALIAS rewrite.
+    Expects: ev_files: the module's `.ev` paths. programs: their parsed Programs, in the same order.
+             module_name: the module's name.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when every STRUCT and ENUM is in a grouping file. A class-file type named
+             in another file's signature is already E9073 there, so only its own file reports it
+             here; each name is reported once per file. Types of the kernel and the dependencies are
+             not declared in this module's files and are never judged.
+    Errors:  E9074, an error that fails the build; each report raises RecoverableError, ending the
+             pass below the --max-errors cap. With no CES engine, a ValueError for the first.
+    """
     outside_pool: dict = {}  # name → (declaring file's index, kind, grouping file)
     for file_index, (source_file, program) in enumerate(zip(ev_files, programs)):
         if Path(source_file).name in _GROUPING_FILES:
@@ -444,8 +525,16 @@ def check_signature_types_in_pool(ev_files, programs, module_name: str) -> None:
 
 
 def _first_declaration(program):
-    """The file's earliest top-level declaration: where a missing MODULE line is
-    reported, since the line belongs directly above it."""
+    """Does:    finds a file's earliest top-level declaration: where a missing MODULE line is
+             reported, since the line belongs directly above it.
+    When:    require_module_line.
+    Expects: program: one file's parsed Program.
+    Returns: the declaration (class, interface, struct, enum, group, FOREIGN or foreign type BIND)
+             with the smallest (line, col).
+    Mutates: nothing.
+    Fails:   returns None when no declaration carries a line.
+    Errors:  never.
+    """
     decls = [
         d
         for group in (
@@ -464,9 +553,18 @@ def _first_declaration(program):
 
 
 def require_module_line(program, source_file: str, expected: str | None = None) -> None:
-    """E9049: every `.ev` file opens with `MODULE <name>` (I.N.d.ii). A type's
-    module is the name written there, so a file without one has types that belong
-    to nothing. Fired by a module build (any target) and by a single-file build."""
+    """Does:    requires every `.ev` file to open with `MODULE <name>` (I.N.c.ii): a type's module
+             is the name written there, so a file without one has types that belong to nothing.
+    When:    check_source_file_structure, in a module build (any target); analyze/driver.py, in a
+             single-file build.
+    Expects: program: the file's parsed Program. source_file: its path. expected: the manifest's
+             module name, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the file has a MODULE line.
+    Errors:  E9049 at the first declaration (line 1 when there is none), fatal, so the build fails;
+             the detail names the expected MODULE line. With no CES engine, a ValueError.
+    """
     if program.module_name is not None:
         return
     first = _first_declaration(program)
@@ -479,17 +577,28 @@ def require_module_line(program, source_file: str, expected: str | None = None) 
 
 
 def check_source_file_structure(source_file, program, manifest) -> None:
-    """The module-structure rules for one parsed `.ev` file `source_file` (its
-    Program `program`): E9025 (no top-level declaration), the §17
-    one-declaration-per-file rule, and the MODULE line (E9049 required in every file, E9050 must match the
-    manifest). Run by the build right after each file parses — the parse driver's
-    `after_each_file` — so a fatal one stops the build where it always has."""
+    """Does:    checks the module-structure rules for one parsed `.ev` file: E9025 (no top-level
+             declaration), the I.N.g one-declaration-per-file rule (now the parser's), and the
+             MODULE line (E9049 required in every file, E9050 must match the manifest).
+    When:    driver/module_build.py, as the parse driver's `after_each_file`, right after each file
+             parses, so a fatal one stops the build where it always has;
+             tests/test_type_id_module.py.
+    Expects: source_file: the file's Path. program: its parsed Program. manifest: the module
+             manifest, for its name.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   E9025 is checked only when a CES engine is active.
+    Errors:  E9025 for a file declaring no class, enum, interface, struct, group, primitive or
+             CONVERSIONS, with the situation `foreign_only`, `empty` or `no_declaration`; E9049
+             (require_module_line); E9050 when the MODULE name differs from the manifest's. Each is
+             fatal, so the build fails. With no CES engine, E9049 and E9050 raise ValueError.
+    """
     # 9025: .ev file declaring no top-level type. A FOREIGN-only file used
     # to be EXCLUDED here (`and not p.foreigns`) and fell through to an
     # uncoded raise in `_validate_file_org` — a raw traceback for a real
-    # file shape (#57). It is now the `foreign_only` situation: a FOREIGN
+    # file shape. It is now the `foreign_only` situation: a FOREIGN
     # BIND declares an external symbol, it does not declare the type the
-    # file is named for, so the §17 one-decl-per-file rule still applies.
+    # file is named for, so the I.N.g one-decl-per-file rule still applies.
     if ces._ces and not (
         program.classes
         or program.enums
@@ -510,8 +619,8 @@ def check_source_file_structure(source_file, program, manifest) -> None:
         )
         ces._ces.report_fatal(9025, str(source_file), 0, 0, situation=situation)
     _validate_file_org(source_file, program)
-    # §17 MODULE declaration enforcement.
-    # - Required on every .ev, whatever the module's target (I.N.d.ii).
+    # I.N.c.ii MODULE declaration enforcement.
+    # - Required on every .ev, whatever the module's target (I.N.c.ii).
     # - When present, must match the module's declared name.
     require_module_line(program, str(source_file), manifest.name)
     if program.module_name is not None and program.module_name != manifest.name:
@@ -532,9 +641,22 @@ def check_source_file_structure(source_file, program, manifest) -> None:
 
 
 def check_module_source_set(ev_files, programs, manifest, kernel_surface=None) -> None:
-    """The rules over all of a module's parsed files together, before they are
-    merged: a type declared in two files (E9010), and FOREIGN placement per file
-    (each Program still owns its own `foreigns` list until the merge)."""
+    """Does:    checks the rules over all of a module's parsed files together, before they are
+             merged: a type declared in two files (E9010), FOREIGN placement per file, and every
+             FOREIGN BIND against the module's C catalog.
+    When:    driver/module_build.py, after every file parses and before the ALIAS rewrite.
+    Expects: ev_files: the module's `.ev` paths. programs: their parsed Programs, in the same order
+             (each still owns its own `foreigns` list until the merge). manifest: the module
+             manifest. kernel_surface: the kernel's KernelSurface, or None.
+    Returns: nothing.
+    Mutates: through check_against_c_catalog, each concrete foreign type bind's `category`.
+    Fails:   E9010 is reported only when a CES engine is active; without one the duplicate is
+             skipped. The kernel's STRUCTs are passed to the FOREIGN check only for a module other
+             than ENVZN.
+    Errors:  E9010 for a type declared again in a later file, fatal, so the build fails. The FOREIGN
+             and C catalog diagnostics of _validate_all_foreigns and check_against_c_catalog
+             propagate.
+    """
     # 9010: duplicate type name across .ev files in the same module.
     first_file_by_type_name: dict[str, str] = {}  # name → first file
     for source_file, program in zip(ev_files, programs):
@@ -549,7 +671,7 @@ def check_module_source_set(ev_files, programs, manifest, kernel_surface=None) -
                 break
             first_file_by_type_name[declaration.name] = source_file.name
 
-    # §17 FOREIGN — per-file enforcement, before merging. Runs here so each
+    # I.N.h FOREIGN — per-file enforcement, before merging. Runs here so each
     # Program still owns its own `foreigns` list (merging collapses that).
     _validate_all_foreigns(
         programs,

@@ -12,15 +12,14 @@
 #   A class with a `REFERENCE` or `MUTABLE REFERENCE` data field holds a borrow,
 #   and its own lifetime bounds that borrow's (holder_flow's rule: NO CLASS IS
 #   SPECIAL — iterators and views are holders like any other). The source must
-#   outlive the holder, whether or not the holder is read afterwards (Brian,
-#   2026-09-28).
+#   outlive the holder, whether or not the holder is read afterwards.
 #
 #   The walk is `ref_lifecycle`'s, shared with `shared_ref_flow`; this module
 #   supplies only which fields retain. SHARED fields are not here — they have
 #   their own entry point and E3048. WEAK fields are not here — a weak
 #   reference is checked at every use, so outliving its target is its design.
 #
-#   FIRES since 2026-09-30, once the census over clean code read zero (Phase 3):
+#   FIRES (the census over clean code reads zero):
 #   `run_verify` reports a PROVEN dangle as E3040, and a site the walk cannot
 #   decide as E3045 (a callee whose body cannot be read) or E3046 (the walk
 #   cannot name the owner or follow the holder) — never as E3040, which asserts

@@ -1,5 +1,5 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/cxx_emit/emitter/decl_method.py — DeclMethodMixin — method emit, return type, AUTO-clone body.
+# compiler/cxx_emit/emitter/decl_method.py — DeclMethodMixin — method emit, return type, parameters.
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -27,30 +27,55 @@ else:
 
 class DeclMethodMixin(_MixinBase):
     def _outofline_qual(self, owner: "ir.IrClass | ir.IrNamespace") -> str:
-        """The class-name qualifier for an out-of-line member definition. A
-        SINGLETON class is emitted as `_Name` (a global `Name` instance aliases
-        it), so its members qualify as `_Name::`."""
+        """Does:    gives the class-name qualifier for an out-of-line member definition or a free
+                 function's `self` type.
+        When:    emit_method, _nested_type_names, decl_init (emit_init_chain,
+                 emit_cleanup_chain, emit_init) and decl_class.emit_class.
+        Expects: owner: an IrClass or IrNamespace.
+        Returns: `_Name` for a SINGLETON class, which is emitted as `_Name` while a global `Name`
+                 instance aliases it; the bare name otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         n = owner.id.name
         return f"_{n}" if getattr(owner, "is_singleton", False) else n
 
     def _frame_guard(self, where: str, span) -> str:
-        """§28.7 STACKTRACE: under `-debug`, the line that pushes a shadow-stack frame
-        for the body it opens, and pops it on every exit (RAII — early RETURN and
-        unwind alike). Methods, INITs, CLEANUPs and conversion operators open with it
-        (Brian, 2026-11-12); lambdas do not — their body runs inside a frame already
-        pushed. "" without `-debug`, so default builds stay byte-identical. The line
-        is the declaration's (or, for a CLEANUP, which has no declaration node, its
-        first statement's)."""
+        """Does:    gives the II.M.a STACKTRACE line that pushes a shadow-stack frame for the body
+                 it opens and pops it on every exit (RAII: early RETURN and unwind alike).
+        When:    emit_method; decl_init's emit_init, _emit_init_link and emit_cleanup_chain;
+                 decl_class.emit_class for a destructor. Methods, INITs, CLEANUPs and conversion
+                 operators open with it; lambdas do not, since their body
+                 runs inside a frame already pushed.
+        Expects: where: the frame's name (`Class.method`, `Class.INIT`, `Class.CLEANUP`,
+                 `Host.INTO T`). span: the declaration's span, or for a CLEANUP, which has no
+                 declaration node, its first statement's.
+        Returns: a newline and the `ENVZN::_ev_frame_guard` declaration, carrying the name, the file
+                 relative to the module's source directory and the line; "" without `-debug`,
+                 so default builds stay byte-identical.
+        Mutates: nothing of its own; _frame_file caches the source base on first use.
+        Fails:   "" without `-debug`.
+        Errors:  never.
+        """
         if not self._debug_stmts_active():
             return ""
         src = self._frame_file(span.file or self.ir.target.source_file or "")
         return f'\n        ENVZN::_ev_frame_guard __ev_frame{{"{where}", "{src}", {span.line}}};'
 
     def _frame_file(self, path: str) -> str:
-        """A frame's file relative to the module's source directory — the common
-        ancestor of every declaration's file, the base the SNAPSHOT header and the
-        `.evir`'s spans use — so a binary's STACKTRACE never prints the build
-        machine's absolute path (Brian, 2026-11-12: relative paths only)."""
+        """Does:    makes a frame's file relative to the module's source directory, so a binary's
+                 STACKTRACE never prints the build machine's absolute path.
+        When:    _frame_guard.
+        Expects: path: the span's file, the target's source file, or "".
+        Returns: "<source>" for ""; a relative path unchanged; an absolute one relative to the
+                 base (the common ancestor of every root declaration's directory, the base the
+                 SNAPSHOT header and the `.evir`'s spans use); its basename when there is no base
+                 or no relative path exists.
+        Mutates: self: caches the base in `_frame_src_base` on the first absolute path.
+        Fails:   falls back to the basename, as above.
+        Errors:  never; a ValueError from os.path is caught.
+        """
         import os
 
         if not path:
@@ -92,10 +117,60 @@ class DeclMethodMixin(_MixinBase):
         fn_name: "str | None" = None,
         frame_name: "str | None" = None,
     ) -> str:
+        """Does:    emits one method in the form the caller asks for: an in-class declaration, a
+                 free-function prototype, an in-class body, an out-of-line definition, or a
+                 NAMESPACE or CONVERSIONS free function.
+        When:    decl_class (_method_decls, _method_defs and the in-class path), with
+                 `form="const"` and `form="mut"` for a mirror accessor; decl_namespace for a
+                 namespace's declarations and definitions; decl_conversions.emit_conversions
+                 for a host's helpers and operators.
+        Expects: m: the IrMethod. owner: its IrClass or IrNamespace. free_fn: a NAMESPACE method,
+                 emitted as a free `inline` function with no const, class scope or override.
+                 decl_only: the signature and `;` only. out_of_line: the namespace-scope
+                 definition. form: for a mirror (borrow-propagating) accessor, "const" emits
+                 `const T* f() const` and "mut" emits `T* f()` over the same body. as_class:
+                 emit `m`, declared by `owner`, as the function of the concrete class that holds
+                 it: `_self` is an `as_class*`, the function is
+                 named for it and self-calls bind through it, while the body, its return type
+                 and its `-debug` frame name stay `owner`'s (X28). fn_name: overrides the
+                 function's name (a SUPER helper). frame_name: the STACKTRACE frame's name when
+                 it is not `Class.method` (a conversion operator's `Host.INTO T`).
+        Returns: the C++ text, preceded by the dispatch entry when the method is dispatched. ""
+                 for an abstract method of a class whose methods are free functions, and for a
+                 declaration of such a class's method, whose prototype goes to
+                 `_pending_fn_protos` instead. A multi- or pipe-return method returns an
+                 `_EvTuple` of its slots, pre-declared in the prologue; a single named return
+                 pre-declares its slot local; a method-level generic is a C++ template.
+        Mutates: self: sets the per-method state (`_cur_owner`, `_cur_slots`, the return-shape
+                 flags, `_cur_move_params`, the parameter and local registries,
+                 `_cur_in_mirror_body`); appends prototypes to `_pending_fn_protos` and owed
+                 dispatcher declarations to `_pending_dispatch_decls`; while an out-of-line free
+                 function's body emits, sets `_free_self`, `_cur_class` and `_cur_body_owner`,
+                 restored afterwards, also on an exception.
+        Fails:   never.
+        Errors:  NotImplementedError for an AUTO method other than `clone` and for a pipe return
+                 with no extra returns; NotImplementedError from _narrowed_return_type for a
+                 parametric covariant return. AssertionError when a dispatched method has a
+                 variadic parameter or a non-class owner: a compiler bug, never a user error. An
+                 exception from a body's lowering propagates.
+
+        No method is `virtual`, so none is `override` or `final`
+        either; a call the object's class decides goes through a dispatcher (dispatch.py). A
+        dispatched method's name becomes its ENTRY and its body is `_ev_<name>`: in a FINAL class
+        the entry calls the body, otherwise the class method's dispatcher, which the executable
+        defines over the class's subclasses. A class whose methods are free functions
+        keeps no method member; its out-of-line definition is a free function whose
+        first parameter is `self`, `const Self*` for a METHOD and `Self*` for a MODIFY
+        METHOD or a mirror's mutable form, the two mirror forms overloaded on `self`'s constness.
+        A C++ template and a SINGLETON keep their members until their own items (C16, S1). A
+        C++-keyword method name is mangled at the declaration too (`delete` -> `delete_`), as the
+        call sites are. Under `-debug` the body opens with the II.M.a frame guard; V1's
+        frame line is the method declaration's.
+        """
         # frame_name: the STACKTRACE frame's name when it is not `Class.method` — a
         # conversion operator's `Host.INTO T` (decl_conversions.emit_conversions).
-        # as_class (Phase 3, 5d): emit `m` — declared by `owner` — as the function
-        # of concrete class `as_class` that holds it (§2.4 re-emission): `_self` is
+        # as_class: emit `m` — declared by `owner` — as the function
+        # of concrete class `as_class` that holds it (re-emission): `_self` is
         # an `as_class*`, the function is named for `as_class`, and self-calls bind
         # through it; the body, its return type and its `-debug` frame name stay
         # `owner`'s (X28). fn_name overrides the function's name (a SUPER helper).
@@ -109,7 +184,7 @@ class DeclMethodMixin(_MixinBase):
         if m.is_auto and m.name != "clone":
             raise NotImplementedError("non-clone AUTO method: later")
         self._cur_slots = None
-        # Mirror two-form: re-lower the success slot (#0) at the requested shape.
+        # Mirror two-form: re-lower the success slot at the requested shape.
         # For a pipe-XOR `RETURNS (MUTABLE REFERENCE V value | STATUS s)` the const
         # form's slot 0 is `const V*`, the mut form's is `V*` — the rest of the
         # tuple (the STATUS) is unchanged. Body-side `=@` ref-locals deduce via
@@ -126,13 +201,13 @@ class DeclMethodMixin(_MixinBase):
             # [return_name:return_type] + extra_returns; each gets a default-init
             # local in the prologue; RETURN assembles them into make_tuple. (The
             # pipe `|` vs multi `,` distinction is caller-side; the producer emit
-            # is identical.) emit/emitter.py:7312 / _emit_pipe_slot_tuple.
+            # is identical.)
             slots = [(m.return_name, _slot0_type, _slot0_type.kind is TypeKind.REFERENCE)]
             for p in m.extra_returns:
                 slots.append((p.name, p.type, p.ref_shape is not RefShape.NONE))
             # A REFERENCE slot lowers to a raw pointer (`const Payload*`) via _ty;
             # the prologue default-inits it and make_tuple returns it directly (no
-            # std::move — REFERENCE isn't a move-only kind). emit/emitter.py:7312.
+            # std::move — REFERENCE isn't a move-only kind).
             self._cur_slots = slots
             ret = "_EvTuple<" + ", ".join(self._ty(t) for _, t, _ in slots) + ">"
             self._cur_ret_class_shaped = False
@@ -154,7 +229,7 @@ class DeclMethodMixin(_MixinBase):
                 _shape = RefShape.IMMUT if form == "const" else RefShape.MUTABLE
                 ret = self._ty(_dc.replace(m.return_type, ref_shape=_shape))
             self._cur_ret_class_shaped = sq.is_class_shaped(m.return_type)
-            # Bug #317: the covariant-narrowed concrete return type, so a
+            # The covariant-narrowed concrete return type, so a
             # class-shaped RETURN wraps its value to match the (possibly narrowed)
             # signature rather than the value's own declared interface type.
             self._cur_ret_narrowed_type = (
@@ -181,7 +256,7 @@ class DeclMethodMixin(_MixinBase):
         # mut form) — keeping the body text identical across the two emitted forms.
         self._cur_in_mirror_body = form is not None
         params = ", ".join(self._param(p) for p in m.params)
-        # suffix order matches emit/emitter.py:7100 — `{const}{override}{final}`.
+        # suffix order — `{const}{override}{final}`.
         # A free function (NAMESPACE method) takes none of those, and an `inline`
         # prefix instead.
         if form == "const":
@@ -190,30 +265,22 @@ class DeclMethodMixin(_MixinBase):
             const_kw = ""  # mirror mutable form: `T* f()`
         else:
             const_kw = "" if (m.is_modify or free_fn) else " const"
-        # LENS_LOWERING_DESIGN.md Phase 2: no method is `virtual`, so none is
+        # No method is `virtual`, so none is
         # `override` or `final` either (both are virtual-only in C++). A call the
         # object's class decides goes through a dispatcher (dispatch.py).
         override_kw = ""
         final_kw = ""
         inline_kw = "inline " if free_fn else ""
         virtual_kw = ""
-        # DEAD-CANDIDATE 2026-11-09 — the virtual/override/final keywords, replaced by
-        # lens dispatch (Phase 2). Remove after a clean full-suite run:
-        #     override_kw = "" if free_fn else (" override" if m.is_override else "")
-        #     final_kw = "" if free_fn else (" final" if m.is_final else "")
-        #     virtual_kw = ("virtual " if (not free_fn and not out_of_line
-        #                                  and getattr(m, "is_base_virtual", False)
-        #                                  and not m.is_override and not m.is_abstract)
-        #                   else "")
         dispatched = not free_fn and dispatch.is_dispatched(m, owner)
-        # Phase 3: a class whose methods are free functions keeps no method member —
+        # A class whose methods are free functions keeps no method member —
         # no entry, no forwarder, no `_ev_<m>` body (worklist C12). A C++ template
         # and a SINGLETON keep theirs until their own items (C16, S1).
         freed = isinstance(owner, ir.IrClass) and not free_fn and not owner.type_params
         # Mangle a C++-keyword method name (`delete` → `delete_`) at the DECL too,
         # matching the call sites (which already route through cpp_method_name) — an
         # unmangled `delete()` decl is a clang keyword error AND mismatches the
-        # mangled call (Bug #196). emit/names.py:_cpp_method_name.
+        # mangled call. See names.cpp_method_name.
         name = nm.cpp_method_name(m.name)
         entry = ""
         if dispatched:
@@ -263,28 +330,31 @@ class DeclMethodMixin(_MixinBase):
                 )
             if not freed:
                 name = dispatch.body_name(name)
-        # 3C.0 (#84): a method-level generic emits a C++ member/free template.
+        # 3C.0: a method-level generic emits a C++ member/free template.
         # Monomorphization is clang's job — the call site already carries the
         # bound type args (IrCall.type_args), so each instantiation is direct.
-        tmpl_kw = ""
+        # One template head, read by the in-class signature, the free-function
+        # prototype and the out-of-line definition alike; "" for a non-generic method.
+        tmpl_head = ""
         if m.type_params:
             _tp = ", ".join(f"class {t}" for t in m.type_params)
-            tmpl_kw = f"    template <{_tp}>\n"
+            tmpl_head = f"template <{_tp}>\n"
+        tmpl_kw = f"    {tmpl_head}" if tmpl_head else ""
         sig = f"{tmpl_kw}    {inline_kw}{virtual_kw}{ret} {name}({params}){const_kw}{override_kw}{final_kw}"
         if m.is_abstract:
             # ABSTRACT METHOD → the entry alone: no body, and no out-of-line
             # definition (each concrete subclass provides one, reached through the
-            # dispatcher). It was a C++ pure-virtual declaration before Phase 2.
+            # dispatcher).
             return "" if freed else entry
         if decl_only:
             if isinstance(owner, ir.IrClass) and not owner.type_params:
-                # Phase 3: the free function's prototype, placed after the class
+                # The free function's prototype, placed after the class
                 # (decl_class), so any body can call it before its definition.
                 _host = as_class or owner
                 _q = self._outofline_qual(_host)
                 _fn = fn_name or dispatch.function_name(dispatch.owner_symbol(_host), m)
                 _self_t = f"{_q}*" if const_kw == "" else f"const {_q}*"
-                _tmpl = f"template <{_tp}>\n" if m.type_params else ""
+                _tmpl = tmpl_head
                 _nested = self._nested_type_names(_host)
                 self._pending_fn_protos.append(
                     f"{_tmpl}{self._qualify_nested(ret, _nested)} {_fn}({_self_t} _self"
@@ -301,14 +371,14 @@ class DeclMethodMixin(_MixinBase):
             # qualify the name, drop `override`/`final` (illegal out-of-line),
             # keep `const` and any method-level template prefix, force `inline`
             # (header ODR). The body machinery below is reused verbatim.
-            ool_tmpl = f"template <{_tp}>\n" if m.type_params else ""
+            ool_tmpl = tmpl_head
             head = (
                 f"{ool_tmpl}{self._definition_kw()}{ret} {self._outofline_qual(owner)}::"
                 f"{name}({params}){const_kw} {{"
             )
             if isinstance(owner, ir.IrClass) and not owner.type_params:
-                # Phase 3, step 5: a class method is a free function whose first
-                # parameter is `self` (LENS_LOWERING_DESIGN §2.7): `const Self*` for
+                # A class method is a free function whose first
+                # parameter is `self`: `const Self*` for
                 # a METHOD, `Self*` for a MODIFY METHOD and a mirror's mutable form.
                 # The member keeps its name and forwards to it, until every call
                 # site calls the function itself.
@@ -316,18 +386,13 @@ class DeclMethodMixin(_MixinBase):
                 qual = self._outofline_qual(host)
                 # A mirror accessor's two forms are one name, overloaded on `self`'s
                 # constness, so a call takes the form its receiver allows (C++
-                # resolved the member pair the same way; LLVM needs one, §2.7).
+                # resolved the member pair the same way; LLVM needs one).
                 fn = fn_name or dispatch.function_name(dispatch.owner_symbol(host), m)
                 self_t = f"{qual}*" if const_kw == "" else f"const {qual}*"
                 targs = ("<" + ", ".join(m.type_params) + ">") if m.type_params else ""
                 fwd_args = ", ".join(
                     f"static_cast<decltype({p.name})&&>({p.name})" for p in m.params
                 )
-                # DEAD-CANDIDATE 2026-11-10 — the member forwarder (step 5b.i); every call
-                # site calls the function now (5b.ii). Remove after a clean full run:
-                #     call = self._forward_to(fn + targs, fwd_args)
-                #     forwarder = ("\n" + head + "\n        " + ("" if ret == "void" else "return ")
-                #                  + call + ";\n    }")
                 del targs, fwd_args
                 _nested = self._nested_type_names(host)
                 _kw = self._library_kw(m.body, template=self._is_template_method(m))
@@ -351,7 +416,7 @@ class DeclMethodMixin(_MixinBase):
             )
         elif m.return_name and not m.extra_returns and not m.is_pipe_return:
             # Single NAMED return (`RETURNS (int32 r)`) pre-declares the slot
-            # local before the body. emit/emitter.py:7488. REFERENCE / value →
+            # local before the body. REFERENCE / value →
             # `{ret} r{};`; a class-typed slot → `_ev_unique<Class> r;` (no init,
             # covariant interface→self rewrite mirrors the signature).
             if self._cur_ret_class_shaped and not self._cur_ret_reference:
@@ -369,19 +434,13 @@ class DeclMethodMixin(_MixinBase):
                 )
             else:
                 prologue = f"\n        {ret} {m.return_name}{{}};"
-        # §28.7 STACKTRACE: under `-debug`, push a shadow-stack frame for the
+        # II.M.a STACKTRACE: under `-debug`, push a shadow-stack frame for the
         # duration of this method body. RAII (`_ev_frame_guard`) pops on every
         # exit (early RETURN or exception unwind), so no RETURN-site changes are
         # needed. Absent without `-debug`, so default / `-prod` stay byte-
-        # identical. V1: the frame line is the method-declaration line (§28.7's
-        # call-site refinement is reserved). Port of emit/emitter.py:7534.
+        # identical. V1: the frame line is the method-declaration line (the
+        # call-site refinement is reserved).
         guard = self._frame_guard(frame_name or f"{owner.id.name}.{m.name}", m.span)
-        # DEAD-CANDIDATE 2026-10-21 — AUTO clone() body is built in build_ir as EvIR (serde plan Phase 4); remove after a clean full-suite run.
-        # if m.is_auto:
-        #     assert isinstance(owner, ir.IrClass)     # AUTO clone() is class-only
-        #     body = self._emit_auto_clone_body(owner)
-        # else:
-        #     body = self._emit_body(m.body, 8)
         try:
             body = self._emit_body(m.body, 8)
         finally:
@@ -400,9 +459,17 @@ class DeclMethodMixin(_MixinBase):
         )
 
     def _nested_type_names(self, owner) -> list:
-        """The nested ENUM / STRUCT names of `owner` and its ancestors, nearest
-        first: a member body reached them through class scope, a free function
-        names them through the class (Phase 3)."""
+        """Does:    lists the nested ENUM and STRUCT names of `owner` and its ancestors, nearest
+                 first: a member body reached them through class scope, and a free function must
+                 name them through the class.
+        When:    emit_method, for a free function's prototype and its out-of-line definition.
+        Expects: owner: an IrClass.
+        Returns: (name, qualifier) pairs, the first class to declare a name winning; empty when
+                 there are none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         out: list = []
         seen: set = set()
         c = owner
@@ -415,6 +482,15 @@ class DeclMethodMixin(_MixinBase):
         return out
 
     def _qualify_nested(self, text: str, nested: list) -> str:
+        """Does:    qualifies each bare nested type name in `text` with its class.
+        When:    emit_method, on a free function's return type and parameter list.
+        Expects: text: C++ text. nested: the (name, qualifier) pairs from _nested_type_names.
+        Returns: the text with each whole-word name not already preceded by `:` or a word
+                 character rewritten to `qualifier::name`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         import re as _re
 
         for n, q in nested:
@@ -424,14 +500,23 @@ class DeclMethodMixin(_MixinBase):
     def _narrowed_return_type(
         self, m: "ir.IrMethod | ir.IrMethodSig", owner: "ir.IrClass | ir.IrNamespace"
     ):
-        """The covariant-narrowed return type, as a ResolvedType. A class-shaped
-        INTERFACE return that the (non-hidden, non-parametric) owner implements
-        narrows to the owner's OWN class, so an override emits `Self*` over
-        `Iface*`; otherwise the declared return type. Shared by _return_type (the
-        signature) and _s_IrReturn (Bug #317 — the return-VALUE wrap must follow
-        the narrowed signature, else `_ev_unique<Iface>(...).release()` → `Iface*`
-        clashes with the `Self*` return type). Parametric owners are left
-        un-narrowed here; _return_type raises on that (unbuilt) case."""
+        """Does:    gives a method's covariant-narrowed return type: a class-shaped INTERFACE
+                 return that the (non-hidden) owner implements narrows to the owner's OWN class,
+                 so an override emits `Self*` over `Iface*`.
+        When:    emit_method, which records it for _s_IrReturn as `_cur_ret_narrowed_type`, and
+                 _return_type, for the signature.
+        Expects: m: an IrMethod or IrMethodSig. owner: its IrClass or IrNamespace.
+        Returns: a ResolvedType for the owner's class when it narrows; the declared return type
+                 (possibly None) otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  NotImplementedError for a parametric owner that would narrow (not built yet).
+
+        The single source of truth for the signature and the RETURN value: the
+        return-value wrap must follow the narrowed signature, else
+        `_ev_unique<Iface>(...).release()` gives an `Iface*` that clashes with the `Self*` return
+        type. Only a direct IMPLEMENTS counts (_owner_implements).
+        """
         rt = m.return_type
         if (
             rt is not None
@@ -449,67 +534,42 @@ class DeclMethodMixin(_MixinBase):
     def _return_type(
         self, m: "ir.IrMethod | ir.IrMethodSig", owner: "ir.IrClass | ir.IrNamespace"
     ) -> str:
+        """Does:    lowers a method's return type for its signature.
+        When:    emit_method; decl_class._clone_hook; decl_interface_enum._interface_forms.
+        Expects: m: an IrMethod or IrMethodSig. owner: its IrClass or IrNamespace.
+        Returns: "void" for no return type or VOID; `<class>*` for a class-shaped type, using the
+                 covariant-narrowed type; the lowered storage type otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; NotImplementedError from _narrowed_return_type propagates.
+        """
         rt = m.return_type
         if rt is None or rt.kind is TypeKind.VOID:
             return "void"
         if sq.is_class_shaped(rt):
             # covariant narrowing (interface→own class) is in _narrowed_return_type,
-            # the single source of truth shared with _s_IrReturn (Bug #317).
+            # the single source of truth shared with _s_IrReturn.
             name_t = self._narrowed_return_type(m, owner)
             return f"{tl.lower_class_name(name_t, self.u)}*"
         return self._ty(rt)
 
-    # DEAD-CANDIDATE 2026-10-21 — AUTO clone() body is built in build_ir as EvIR (serde plan Phase 4); remove after a clean full-suite run.
-    # def _emit_auto_clone_body(self, owner: ir.IrClass) -> str:
-    #     """Synthesise the deep-copy body for `AUTO METHOD clone()` (Bug #23 /
-    #     #154). Walks the EXTENDS chain at emit time so an inherited field is
-    #     copied before an own field (most-distant ancestor first). Per field:
-    #     a REFERENCE field is skipped (non-owning); an owning heap-class field
-    #     (`_ev_unique<T>`) is null-guarded `field->clone()`-wrapped (EMPTY stays
-    #     EMPTY); everything else (primitive / String-value / enum / STRUCT /
-    #     value-class / class-array) is a direct `=` copy. Mirrors
-    #     emit/emitter.py:_emit_auto_clone_body (auto-clone-* markers)."""
-    #     cls = owner.id.name
-    #     lines = [f"        {cls}* _ev_copy = new {cls}();"]
-    #     for f in self._auto_clone_fields(owner):
-    #         if f.ref_shape is not RefShape.NONE:
-    #             continue                       # non-owning reference — not transferred
-    #         t = f.type
-    #         cpp_n = nm.cxx_spelling(f)
-    #         # Owning heap-class field (non-array, non-value-class) → null-guarded
-    #         # clone wrap. A class array's `_ObjectArray` copy-assign already
-    #         # deep-clones each element, so it falls to the direct-copy branch.
-    #         if (not t.is_wrapper and t.kind in (TypeKind.CLASS, TypeKind.INTERFACE)):
-    #             field_cpp = tl.lower_class_name(t, self.u)
-    #             lines.append(
-    #                 f"        _ev_copy->{cpp_n} = this->{cpp_n} ? "
-    #                 f"_ev_unique<{field_cpp}>(this->{cpp_n}->clone()) : nullptr;")
-    #             continue
-    #         lines.append(f"        _ev_copy->{cpp_n} = this->{cpp_n};")
-    #     lines.append("        return _ev_copy;")
-    #     return "\n".join(lines)
-    # def _auto_clone_fields(self, owner: ir.IrClass) -> list:
-    #     """Ancestor fields (oldest-first) followed by `owner`'s own fields, in
-    #     source order — the order a hand-written clone() walking the EXTENDS chain
-    #     would copy. Stops at the first ancestor whose IrClass can't be resolved
-    #     in the root module (dep-defined ancestors are deferred)."""
-    #     by_name = {c.id.name: c for c in self.ir.root.classes}
-    #     chain = []
-    #     cur = owner.extends
-    #     while cur is not None:
-    #         anc = by_name.get(cur.name)
-    #         if anc is None:
-    #             break
-    #         chain.append(anc)
-    #         cur = anc.extends
-    #     fields: list[ir.IrField] = []
-    #     for anc in reversed(chain):
-    #         fields.extend(f for f in anc.fields if not f.is_constant)
-    #     fields.extend(f for f in owner.fields if not f.is_constant)
-    #     return fields
     def _param(self, p: ir.IrParam) -> str:
+        """Does:    lowers one METHOD parameter and registers how the body must treat it.
+        When:    emit_method; decl_init._init_param, for a parameter with no INIT-specific
+                 form; dispatch._param_type; decl_interface_enum.emit_interface.
+        Expects: p: the IrParam.
+        Returns: the parameter's C++ declaration.
+        Mutates: self: adds the name to `_cur_borrowed_class_params` for a bare type-parameter
+                 parameter (`_ev_borrow_t<K>`, so a `DUPLICATE key` clones through the
+                 borrow, the single intended copy inside every `*Copy` method) and for a plain,
+                 non-owning heap-class parameter (`const _ev_unique<T>&`: forwarding it into a
+                 by-value collection slot clones rather than moves); to `_cur_ref_var_names`
+                 for a `const T&` parameter, whose members are reached with `.`, not `->`.
+        Fails:   never.
+        Errors:  none of its own; an exception from type lowering propagates.
+        """
         decl, is_ref_var = tl.lower_param(p, self.u)
-        # gh #151 — a bare type-param param now lowers to `_ev_borrow_t<K>`, i.e. a
+        # A bare type-param param now lowers to `_ev_borrow_t<K>`, i.e. a
         # BORROW. Register it so the body treats it as borrowed rather than owned:
         # a `DUPLICATE key` on it must clone THROUGH the borrow
         # (`_ev_duplicate_borrow<K>`), which is the single intended copy inside
@@ -532,11 +592,21 @@ class DeclMethodMixin(_MixinBase):
         ):
             # A heap-class const-ref borrow (`const _ev_unique<T>& p`): the caller
             # only borrows it, so forwarding it into a by-value collection slot
-            # clones rather than moves (bin's _const_ref_params, emit:3481).
+            # clones rather than moves.
             self._cur_borrowed_class_params.add(p.name)
         return decl
 
     def _owner_implements(self, owner: "ir.IrClass | ir.IrNamespace", iface_name: str) -> bool:
+        """Does:    tests whether `owner` directly IMPLEMENTS the named interface.
+        When:    emit_method, for a named class-shaped return slot, and _narrowed_return_type.
+        Expects: owner: an IrClass or IrNamespace. iface_name: the interface's name.
+        Returns: True for a direct IMPLEMENTS; False otherwise, always for an IrNamespace (free
+                 functions implement nothing, so there is no covariance).
+        Mutates: nothing.
+        Fails:   False for an interface reached only through the EXTENDS chain; that walk is
+                 deferred as rare.
+        Errors:  never.
+        """
         # direct IMPLEMENTS (the EXTENDS-chain walk is deferred — rare). An
         # IrNamespace owner (free functions) implements nothing → no covariance.
         return any(i.name == iface_name for i in getattr(owner, "implements", ()))

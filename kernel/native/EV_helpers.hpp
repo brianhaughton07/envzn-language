@@ -149,13 +149,15 @@ inline std::ostream& operator<<(std::ostream& os, const _ev_unique<String>& s) {
 // IDENTITY(x) where x is held through a parent class or an interface: the
 // object's own class's record, read through its type descriptor, with
 // currentLens naming the type it is held as when that is not exactly its class.
+// The modifier describes the binding, not the class, so it stays the call site's.
 //
 // Does:    the Identity record of an object held through a lens.
 // When:    IDENTITY on a value whose static type may not be its class.
-// Expects: lens: the static type's own record. tag: the object's descriptor, or
+// Expects: lens: the call site's record. tag: the object's descriptor, or
 //          nullptr. lensType: the static type's descriptor.
-// Returns: the object's class's record; `lens` itself when the descriptor
-//          carries none.
+// Returns: `lens` itself when the object is exactly its static type or its
+//          descriptor carries no record; otherwise its class's record, with the
+//          call site's modifier.
 // Frees:   nothing.
 // Fails:   never.
 // Panics:  out of memory only.
@@ -164,10 +166,12 @@ inline Identity _ev_identity_through(const Identity& lens, const ::EvType* tag,
     if (tag == nullptr || tag->identity == nullptr) {
         return lens;
     }
-    Identity out = *static_cast<const Identity*>(tag->identity());
-    if (!(tag->name_hash == lensType->name_hash && std::strcmp(tag->name, lensType->name) == 0)) {
-        out.currentLens = _ev_unique<String>(ev_clone(_ev_self(lens.fullname)));
+    if (tag->name_hash == lensType->name_hash && std::strcmp(tag->name, lensType->name) == 0) {
+        return lens;
     }
+    Identity out = *static_cast<const Identity*>(tag->identity());
+    out.currentLens = _ev_unique<String>(ev_clone(_ev_self(lens.fullname)));
+    out.modifier = _ev_unique<String>(ev_clone(_ev_self(lens.modifier)));
     return out;
 }
 

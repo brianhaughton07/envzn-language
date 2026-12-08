@@ -1,8 +1,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/type_hierarchy.py — L1 of the compiler-owned type-identity
-# model (DESIGN_QUEUE #12; design docs/specifications-implemented/
-# type-hierarchy-l1-design.md). The single owned is-a / implements hierarchy that
-# replaces the ~24 ad-hoc walkers each re-deriving these relations by hand.
+# compiler/analyze/type_hierarchy.py — the compiler-owned type-identity model.
+# The single owned is-a / implements hierarchy, so no pass re-derives these
+# relations by hand.
 #
 # HOME: attached as `SymbolTables.hierarchy` right after `build_symbol_tables`
 # + `populate_cloneable` (analyze/driver.py), so the analyzer pipeline's walkers can
@@ -20,7 +19,7 @@
 #   • cycle-safe — every transitive walk carries a seen-set;
 #   • cross-module PARTIAL resolution — an unresolved dep/forward-decl parent
 #     STOPS the walk silently (returns what it has), never raises;
-#   • identity — a type is keyed `(name, module)` (Phase 8 of 11, step 6b): an
+#   • identity — a type is keyed `(name, module)`: an
 #     edge's key comes from its ref by the universe's edge rule, a bare name is
 #     its local-first declaration, and a joined `ns::Name` spelling is refused;
 #   • direct vs transitive is a REAL distinction — kept as separate methods, never
@@ -47,30 +46,21 @@ if TYPE_CHECKING:
     from compiler.common.ast_nodes import ClassDecl
 
 
-# DEAD-CANDIDATE 2026-10-27 (Phase 8 step 6b) — unreferenced: the hierarchy keys a
-# type by `(name, module)` and reads edges from refs, so nothing bare-normalises a
-# string any more.
-# def _bare(name: str) -> str:
-#     """Strip template-arg brackets (`[...]` Envzn / `<...>` C++) and a trailing
-#     ` OF <T>` suffix, leaving the bare type name. Intentionally does NOT strip a
-#     `ns::` qualifier — dep symbols are indexed under `ns::Name`, so keeping it is
-#     what lets the walk resolve them. Byte-identical to
-#     template_qualifier_diagnostics._bare_type_name."""
-#     if template_names.is_instance_name(name):
-#         return name   # M1 (§6.3.1): an instance keeps its whole name — declaration_key
-#     s = name.split(" OF ", 1)[0]
-#     s = s.split("<", 1)[0]
-#     s = s.split("[", 1)[0]
-#     return s.strip()
-
-
 def _is_named(name: str, target: str) -> bool:
-    """Does the declaration `name` answer a query for `target`? By equality — and
-    an INSTANCE answers a query for its template's name (M2, #76 §6.3.1): run 1
-    read `IMPLEMENTS Equatable OF BinaryWord` as `Equatable`; after RETARGET the
-    edge names `ENVZN:Equatable[ENVZN:BinaryWord]`, and a qualifier asking for
-    `Equatable` must get the answer it got for the generic. A query for one
-    instance is still matched exactly."""
+    """Does:    tests whether the declaration `name` answers a query for `target`: by equality, or
+             an INSTANCE answering for its template's name.
+    When:    TypeHierarchy._answers.
+    Expects: name: a declaration's name, possibly an instance name. target: the queried name.
+    Returns: True when equal, or when `name` is an instance of the template `target` names; a query
+             for one instance is still matched exactly.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Run 1 read `IMPLEMENTS Equatable OF BinaryWord` as `Equatable`; after RETARGET the edge
+    names `ENVZN:Equatable[ENVZN:BinaryWord]`, and a qualifier asking for `Equatable` must
+    get the answer it got for the generic.
+    """
     if name == target:
         return True
     return (
@@ -90,15 +80,30 @@ class TypeHierarchy:
     """
 
     def __init__(self, tables: "SymbolTables") -> None:
+        """Does:    binds the view to a fully built SymbolTables, with an empty implements memo.
+        When:    build_type_hierarchy.
+        Expects: tables: the SymbolTables, stable for the view's lifetime, so the memo never goes
+                 stale.
+        Returns: nothing.
+        Mutates: self: `_t` and `_impl_memo`.
+        Fails:   never.
+        Errors:  never.
+        """
         self._t = tables
         self._impl_memo: dict[tuple[TypeKey, "str | TypeKey"], bool] = {}
 
-    # ── identity (Phase 8 of 11, step 6b) ───────────────────────────────────
+    # ── identity ────────────────────────────────────────────────────────────
     def key(self, name_or_key: "str | TypeKey") -> TypeKey:
-        """The hierarchy key for a bare name or a key. A bare name is the
-        local-first declaration of that name (Bug #301), so its module is the one
-        `declared_in` records; a key is returned as it is. A joined `ns::Name`
-        spelling is not an identity any more — a caller holding one is a defect."""
+        """Does:    turns a bare name or a key into the hierarchy key.
+        When:    every query here; support.py, for the supertype closure.
+        Expects: name_or_key: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: a key unchanged; for a bare name, (name, the module `declared_in` records, or None)
+                 — the local-first declaration.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError for a joined `ns::Name` spelling: it is not an identity any
+                 more, and a caller holding one is a defect.
+        """
         if isinstance(name_or_key, tuple):
             return name_or_key
         if "::" in name_or_key:
@@ -110,10 +115,18 @@ class TypeHierarchy:
         return (name_or_key, declared_in.get(name_or_key))
 
     def declaration_of(self, name_or_key: "str | TypeKey", kind_table: str):
-        """The declaration a key names in the `kind_table` table ("classes",
-        "interfaces", …), or None. The bare table answers when the key's module is
-        the local-first one; otherwise the module's own declaration
-        (`SymbolTables.declaration`) — a dependency's type a local one shadows."""
+        """Does:    finds the declaration a key names in one of the SymbolTables' kind tables.
+        When:    _class and _interface; immutable_class_diagnostics;
+                 tests/test_qualified_name_storage_6b.py.
+        Expects: name_or_key: a bare name (its local-first declaration) or a (name, module) key.
+                 kind_table: the table's name ("classes", "interfaces", ...).
+        Returns: the declaration: from the bare table when the key's module is unknown or the
+                 local-first one, otherwise the module's own (`SymbolTables.declaration`), as for a
+                 dependency's type a local one shadows; None when neither holds it.
+        Mutates: nothing.
+        Fails:   returns None for an unknown name.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         name, module = self.key(name_or_key)
         declared_in = getattr(self._t, "declared_in", None) or {}
         if module is None or declared_in.get(name) == module:
@@ -121,65 +134,136 @@ class TypeHierarchy:
         return self._t.declaration(kind_table, name, module)
 
     def display_name(self, name_or_key: "str | TypeKey") -> str:
-        """How a message spells a key (`display_key`): the bare name, or
-        `module::name` when the key names a declaration the bare name would not
-        reach. The spelling the retired joined keys carried, so diagnostic text is
-        unchanged."""
+        """Does:    spells a key for a message (`display_key`): the bare name, or `module::name`
+                 when the bare name would reach another declaration.
+        When:    oop_diagnostics and recovery_diagnostics, in diagnostic text.
+        Expects: name_or_key: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the spelling the retired joined keys carried, so diagnostic text is unchanged.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         return display_key(self.key(name_or_key), self._t)
 
     def _edge_key(self, declaration, reference) -> TypeKey:
-        """The key an edge ref names — `edge_table_key`, the one definition of the
-        rule, read from the ref and the declaring module, never from a string."""
+        """Does:    computes the key an edge ref names: `edge_table_key`, the one definition of the
+                 rule, read from the ref and the declaring module, never from a string.
+        When:    _class_parent_key, _class_interface_keys and parent_interfaces.
+        Expects: declaration: the declaring class or interface. reference: one of its supertype
+                 refs.
+        Returns: the (name, module) key.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; edge_table_key's propagate.
+        """
         return edge_table_key(declaration, reference, self._t)
 
     def _class_parent_key(self, declaration) -> TypeKey | None:
-        """The key of a class's EXTENDS parent, or None."""
+        """Does:    computes the key of a class's EXTENDS parent.
+        When:    parent_class, class_is_or_extends and class_implements_interface.
+        Expects: declaration: a ClassDecl.
+        Returns: the parent's key, or None for a class with no EXTENDS.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         reference = class_parent_ref(declaration)
         return self._edge_key(declaration, reference) if reference is not None else None
 
     def _class_interface_keys(self, declaration) -> list[TypeKey]:
-        """The keys of a class's IMPLEMENTS interfaces, in declaration order."""
+        """Does:    computes the keys of a class's IMPLEMENTS interfaces, in declaration order.
+        When:    direct_implements and class_implements_interface.
+        Expects: declaration: a ClassDecl.
+        Returns: the keys; empty for a class implementing none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return [
             self._edge_key(declaration, reference)
             for reference in class_interface_refs(declaration)
         ]
 
     def _class(self, name_or_key: "str | TypeKey"):
-        """The ClassDecl a key names, or None."""
+        """Does:    finds the ClassDecl a key names.
+        When:    the class queries here.
+        Expects: name_or_key: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the ClassDecl, or None when the tables hold no such class.
+        Mutates: nothing.
+        Fails:   returns None for an unknown or unresolved name.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         return self.declaration_of(name_or_key, "classes")
 
     def _interface(self, name_or_key: "str | TypeKey"):
-        """The InterfaceDecl a key names, or None."""
+        """Does:    finds the InterfaceDecl a key names.
+        When:    the interface queries here.
+        Expects: name_or_key: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the InterfaceDecl, or None when the tables hold no such interface.
+        Mutates: nothing.
+        Fails:   returns None for an unknown or unresolved name.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         return self.declaration_of(name_or_key, "interfaces")
 
     # ── direct edges ────────────────────────────────────────────────────────
     def parent_class(self, class_name: "str | TypeKey") -> TypeKey | None:
-        """The key of the immediate EXTENDS parent of `class_name`, or None.
-        Direct only."""
+        """Does:    names the immediate EXTENDS parent of a class. Direct only.
+        When:    class_ancestors and parent_class_decl; support.py, immutable_class_diagnostics;
+                 tests/test_type_hierarchy.py and others.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the parent's key, or None for a root class or a class the tables do not hold.
+        Mutates: nothing.
+        Fails:   returns None for an unknown class.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         c = self._class(class_name)
         if c is None:
             return None
         return self._class_parent_key(c)
 
     def direct_implements(self, class_name: "str | TypeKey") -> list[TypeKey]:
-        """The keys of the interfaces `class_name` names directly in its IMPLEMENTS
-        clause. Direct only — does not include ancestors' interfaces."""
+        """Does:    lists the interfaces a class names directly in its IMPLEMENTS clause. Direct
+                 only: ancestors' interfaces are not included.
+        When:    class_reaches_interface; support.py, templates/substitute;
+                 tests/test_type_hierarchy.py and others.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the interfaces' keys, in declaration order; empty for an unknown class.
+        Mutates: nothing.
+        Fails:   returns [] for an unknown class.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         c = self._class(class_name)
         if c is None:
             return []
         return self._class_interface_keys(c)
 
     def parent_class_decl(self, class_name: "str | TypeKey") -> "ClassDecl | None":
-        """The immediate EXTENDS parent's ClassDecl, or None. The shape the
-        direct-parent diagnostics want (they read `parent.is_final` etc.)."""
+        """Does:    finds the immediate EXTENDS parent's ClassDecl, the shape the direct-parent
+                 diagnostics want (they read `parent.is_final` etc.).
+        When:    oop_diagnostics; tests/test_type_hierarchy.py and others.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the parent's ClassDecl, or None for a root class or a parent the tables do not
+                 hold.
+        Mutates: nothing.
+        Fails:   returns None for an unknown class or parent.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         parent = self.parent_class(class_name)
         return self._class(parent) if parent is not None else None
 
     def parent_interfaces(self, iface_name: "str | TypeKey") -> list[TypeKey]:
-        """The keys of the immediate EXTENDS parents of `iface_name`.
+        """Does:    lists the immediate EXTENDS parents of an interface.
+        When:    interface_is_or_extends, interface_ancestors and parent_interface; support.py;
+                 tests/test_supertype_edges.py.
+        Expects: iface_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the parents' keys, in declaration order; empty for a root or unknown interface.
+        Mutates: nothing.
+        Fails:   returns [] for an unknown interface.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
 
-        A LIST since 2026-09-14 — I.K.ii(a) admits one or more parents. The
-        three queries below therefore walk a DAG rather than a chain: an
+        A LIST — I.K.ii(a) admits one or more parents. The
+        queries that walk it therefore walk a DAG rather than a chain: an
         interface reachable by two paths (the diamond `Dictionary EXTENDS
         Cloneable, Comparable` where `Comparable` also extends `Cloneable`)
         must be visited once, which is what `seen` is for. Order is
@@ -192,23 +276,37 @@ class TypeHierarchy:
         return [self._edge_key(i, reference) for reference in interface_parent_refs(i)]
 
     def parent_interface(self, iface_name: "str | TypeKey") -> TypeKey | None:
-        """DEPRECATED single-parent view — the FIRST parent, or None.
+        """Does:    gives the DEPRECATED single-parent view of an interface: its FIRST parent.
+        When:    no caller in the compiler or its tests: every in-tree caller moved to
+                 `parent_interfaces`; it exists for out-of-tree/probe code and should not gain new
+                 users.
+        Expects: iface_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the first parent's key, or None.
+        Mutates: nothing.
+        Fails:   returns None for a root or unknown interface.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
 
-        Kept so a caller written against the pre-list shape cannot silently
-        read a list where it expected a string. Every in-tree caller moved to
-        `parent_interfaces`; this exists for out-of-tree/probe code and should
-        not gain new users.
+        Kept so a caller written against the pre-list shape cannot silently read a list where it
+        expected a string.
         """
         parents = self.parent_interfaces(iface_name)
         return parents[0] if parents else None
 
     def first_ancestor_with_method(self, class_name: "str | TypeKey", method_name: str):
-        """The first `MethodDecl` named `method_name` declared on an EXTENDS
-        ancestor of `class_name` (excludes the class itself), nearest ancestor
-        first, or None. Cycle-safe. Mirrors the several ad-hoc chain-walks that
-        resolve an ancestor method decl (method_sig `_find_ancestor_method`,
-        param_mutation `_method_is_modify`) — an unresolved ancestor contributes
-        nothing and stops the walk, exactly as those did."""
+        """Does:    finds the first method of a name declared on an EXTENDS ancestor of a class,
+                 excluding the class itself, nearest ancestor first. Cycle-safe.
+        When:    method_sig_diagnostics; tests/test_type_hierarchy.py.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+                 method_name: the method's name.
+        Returns: the MethodDecl, or None.
+        Mutates: nothing.
+        Fails:   returns None when no ancestor declares it; an ancestor the tables do not hold
+                 contributes nothing.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+
+        Mirrors the ad-hoc chain-walks it replaced (method_sig `_find_ancestor_method`,
+        param_mutation `_method_is_modify`).
+        """
         for _ancestor, cls in self.class_ancestor_declarations(class_name):
             for m in getattr(cls, "methods", []) or []:
                 if getattr(m, "name", None) == method_name:
@@ -216,10 +314,17 @@ class TypeHierarchy:
         return None
 
     def resolve_method(self, class_name: "str | TypeKey", method_name: str):
-        """The first `MethodDecl` named `method_name` on `class_name` ITSELF or
-        an EXTENDS ancestor (self-INCLUSIVE), nearest first, or None. Stops (→
-        None) at an unresolved link. Mirrors param_mutation `_method_is_modify`'s
-        self-inclusive resolution."""
+        """Does:    finds the first method of a name on a class ITSELF or an EXTENDS ancestor
+                 (self-inclusive), nearest first. Mirrors param_mutation `_method_is_modify`'s
+                 resolution.
+        When:    param_mutation_diagnostics.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+                 method_name: the method's name.
+        Returns: the MethodDecl, or None.
+        Mutates: nothing.
+        Fails:   returns None at the first link the tables do not hold: the walk stops there.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         own = self.key(class_name)
         for c in [own] + self.class_ancestors(own):
             cls = self._class(c)
@@ -234,10 +339,20 @@ class TypeHierarchy:
     def class_is_or_extends(
         self, class_name: "str | TypeKey", target_name: "str | TypeKey"
     ) -> bool:
-        """True if `class_name` is `target_name`, or extends it transitively.
-        Replaces template_qualifier_diagnostics._class_is_or_extends — matches
-        by the declaration's own name (and module, when the target carries one),
-        walks the single-parent EXTENDS chain."""
+        """Does:    tests whether a class is the target, or extends it transitively along the
+                 single-parent EXTENDS chain. Replaces
+                 template_qualifier_diagnostics._class_is_or_extends.
+        When:    method_sig, recovery and template_qualifier diagnostics, support.py,
+                 templates/substitute; tests.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+                 target_name: the class asked about, likewise; an instance answers for its
+                 template's name.
+        Returns: True when a link of the chain answers for the target (same name, and same module
+                 when both are known).
+        Mutates: nothing.
+        Fails:   answers False when the chain reaches a parent the tables do not hold.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         current = self.key(class_name)
         cls = self._class(current)
         while cls is not None:
@@ -253,9 +368,19 @@ class TypeHierarchy:
     def interface_is_or_extends(
         self, iface_name: "str | TypeKey", target_name: "str | TypeKey"
     ) -> bool:
-        """True if interface `iface_name` IS `target_name` or extends it
-        transitively. Replaces template_qualifier_diagnostics
-        ._interface_is_or_extends — cycle- and diamond-safe multi-parent walk."""
+        """Does:    tests whether an interface IS the target or extends it transitively: a cycle-
+                 and diamond-safe multi-parent walk. Replaces
+                 template_qualifier_diagnostics._interface_is_or_extends.
+        When:    class_reaches_interface; method_sig, recovery and template_qualifier diagnostics,
+                 format_calls, support.py, templates/substitute; tests.
+        Expects: iface_name: a bare name (its local-first declaration) or a (name, module) key.
+                 target_name: the interface asked about, likewise.
+        Returns: True when any interface reached answers for the target; False otherwise.
+        Mutates: nothing.
+        Fails:   answers False when the walk runs out; an interface the tables do not hold
+                 contributes no parents.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         seen: set[TypeKey] = set()
         queue: list[TypeKey] = [self.key(iface_name)]
         while queue:
@@ -271,12 +396,22 @@ class TypeHierarchy:
     def class_implements_interface(
         self, class_name: "str | TypeKey", iface_name: "str | TypeKey"
     ) -> bool:
-        """True if `class_name` names `iface_name` in its IMPLEMENTS clause
-        directly, or via an ancestor in its EXTENDS chain. Replaces
-        template_qualifier_diagnostics._class_implements_interface — the check is
-        on the IMPLEMENTS entry's name; it deliberately does NOT chase
-        interface-EXTENDS (that is a distinct, richer query kept separate so this
-        migration stays byte-identical)."""
+        """Does:    tests whether a class names an interface in its IMPLEMENTS clause, directly or
+                 through an ancestor in its EXTENDS chain. Replaces
+                 template_qualifier_diagnostics._class_implements_interface.
+        When:    class_reaches_interface; method_sig and recovery diagnostics, format_calls,
+                 support.py; tests.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+                 iface_name: the interface asked about, likewise, or an instance name.
+        Returns: True when an IMPLEMENTS entry answers for the interface, or an untouched edge's
+                 arguments name that very instance (_edge_names_instance); False otherwise.
+        Mutates: self: the answer is memoized per (class key, interface).
+        Fails:   answers False when the chain reaches a class the tables do not hold.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+
+        It deliberately does NOT chase interface-EXTENDS: that is the distinct, richer query
+        `class_reaches_interface`, kept separate so this migration stayed byte-identical.
+        """
         memo_key = (self.key(class_name), iface_name)
         hit = self._impl_memo.get(memo_key)
         if hit is not None:
@@ -303,11 +438,17 @@ class TypeHierarchy:
     def class_reaches_interface(
         self, class_name: "str | TypeKey", iface_name: "str | TypeKey"
     ) -> bool:
-        """True if `class_name` implements `iface_name` directly, through an ancestor,
-        or through an interface it implements that EXTENDS it — `CLASS Circle
-        IMPLEMENTS Shape` with `INTERFACE Shape EXTENDS Cloneable` reaches
-        `Cloneable` (gh #497). The richer query `class_implements_interface` keeps
-        separate."""
+        """Does:    tests whether a class implements an interface directly, through an ancestor, or
+                 through an interface it implements that EXTENDS it: `CLASS Circle IMPLEMENTS Shape`
+                 with `INTERFACE Shape EXTENDS Cloneable` reaches `Cloneable`.
+        When:    template_qualifier_diagnostics.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+                 iface_name: the interface asked about, likewise.
+        Returns: True in any of those cases; False otherwise.
+        Mutates: self: the implements memo, through class_implements_interface.
+        Fails:   never.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         if self.class_implements_interface(class_name, iface_name):
             return True
         own = self.key(class_name)
@@ -319,22 +460,36 @@ class TypeHierarchy:
         return False
 
     def _answers(self, candidate: TypeKey, target: "str | TypeKey") -> bool:
-        """Does the declaration keyed `candidate` answer a query for `target`? The
-        same declaration — same name, and the same module when both are known (a
-        bare `target` means its local-first declaration, as the joined keys did) —
-        or an INSTANCE answering for its template's name (`_is_named`, M2)."""
+        """Does:    tests whether the declaration keyed `candidate` answers a query for `target`:
+                 the same declaration (same name, and the same module when both are known; a bare
+                 target means its local-first declaration), or an INSTANCE answering for its
+                 template's name (`_is_named`).
+        When:    class_is_or_extends, interface_is_or_extends and class_implements_interface.
+        Expects: candidate: a key. target: a bare name or a key.
+        Returns: True when it answers; False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         target_key = self.key(target)
         if candidate[0] == target_key[0]:
             return candidate[1] is None or target_key[1] is None or candidate[1] == target_key[1]
         return _is_named(candidate[0], target_key[0])
 
     def _edge_names_instance(self, cls, iface_name: str) -> bool:
-        """The other direction of `_is_named`: a declaration RETARGET never touched —
-        a dependency's class, read from its `.headers` — names `ValueIterator OF
-        binary`, and the query is for the instance `ENVZN:ValueIterator[binary]`.
-        The edge's arguments must name THAT instance (an `OF int32` edge does not
-        answer for `[binary]`), so its §9 symbol is computed the way SUBSTITUTE
-        names the instance and compared exactly (B2, monoInterfacesSmoke)."""
+        """Does:    tests the other direction of `_is_named`: whether a declaration RETARGET never
+                 touched (a dependency's class, read from its `.headers`, naming `ValueIterator OF
+                 binary`) answers a query for the instance `ENVZN:ValueIterator[binary]`.
+        When:    class_implements_interface, for each class on the chain.
+        Expects: cls: a ClassDecl. iface_name: the queried name.
+        Returns: True when an IMPLEMENTS ref with arguments mangles, the way SUBSTITUTE names the
+                 instance, to exactly `iface_name` (B2, monoInterfacesSmoke); an `OF int32` edge
+                 does not answer for `[binary]`.
+        Mutates: nothing.
+        Fails:   answers False for a non-instance query, and skips a ref with no arguments, no known
+                 home, or a name that cannot be mangled.
+        Errors:  never; mangled_name's ValueError is caught.
+        """
         if not template_names.is_instance_name(iface_name):
             return False
         declared_in = getattr(self._t, "declared_in", None) or {}
@@ -353,8 +508,18 @@ class TypeHierarchy:
 
     # ── chains / inventory ───────────────────────────────────────────────────
     def class_ancestors(self, class_name: "str | TypeKey") -> list[TypeKey]:
-        """The keys of the EXTENDS chain above `class_name`, nearest first
-        (excludes self). Cycle-safe."""
+        """Does:    lists the EXTENDS chain above a class, nearest first, excluding the class.
+                 Cycle-safe.
+        When:    resolve_method, class_ancestor_declarations, class_reaches_interface,
+                 visible_methods and inherited_fields; call_resolutions, oop, style and receiver
+                 diagnostics, support.py, templates/substitute; tests.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the ancestors' keys; empty for a root or unknown class. A parent the tables do not
+                 hold is listed, and the walk stops after it.
+        Mutates: nothing.
+        Fails:   stops at a repeated key, so a cycle ends the list.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         out: list[TypeKey] = []
         own = self.key(class_name)
         seen: set[TypeKey] = {own}
@@ -366,10 +531,16 @@ class TypeHierarchy:
         return out
 
     def class_ancestor_declarations(self, class_name: "str | TypeKey") -> list:
-        """`(key, ClassDecl)` for each EXTENDS ancestor of `class_name` the tables
-        hold, nearest first — the walk most callers want, with no second lookup by
-        name. An ancestor the tables do not hold (a forward or unresolved parent)
-        is skipped, as the callers' own lookups skipped it."""
+        """Does:    pairs each EXTENDS ancestor the tables hold with its ClassDecl, nearest first:
+                 the walk most callers want, with no second lookup by name.
+        When:    first_ancestor_with_method; oop_diagnostics.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: (key, ClassDecl) pairs; an ancestor the tables do not hold (a forward or unresolved
+                 parent) is skipped, as the callers' own lookups skipped it.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         out: list = []
         for ancestor in self.class_ancestors(class_name):
             declaration = self._class(ancestor)
@@ -378,8 +549,15 @@ class TypeHierarchy:
         return out
 
     def interface_ancestors(self, iface_name: "str | TypeKey") -> list[TypeKey]:
-        """The keys of the interface-EXTENDS chain above `iface_name`, nearest
-        first (excludes self). Cycle-safe."""
+        """Does:    lists the interface-EXTENDS DAG above an interface, nearest first
+                 (breadth-first), excluding the interface. Cycle- and diamond-safe.
+        When:    visible_methods; clone_diagnostics; tests/test_type_hierarchy.py.
+        Expects: iface_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the ancestors' keys, each listed once; empty for a root or unknown interface.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         out: list[TypeKey] = []
         own = self.key(iface_name)
         seen: set[TypeKey] = {own}
@@ -394,12 +572,18 @@ class TypeHierarchy:
         return out
 
     def visible_methods(self, type_name: "str | TypeKey") -> set[str]:
-        """The set of method NAMES callable through a handle of static type
-        `type_name` — the LENS surface (a Conveyance handle sees only
-        Conveyance's contract, even if it holds an Aircraft). For an interface:
-        its own methods plus every extended interface's. For a class: its own
-        methods plus every EXTENDS ancestor's. Names only — signature-level
-        resolution stays with the resolver; this is the membership view L1 owns."""
+        """Does:    collects the method NAMES callable through a handle of a static type: the LENS
+                 surface (a Conveyance handle sees only Conveyance's contract, even if it holds an
+                 Aircraft).
+        When:    expr_diagnostics; tests/test_type_hierarchy.py.
+        Expects: type_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: for an interface, its own methods plus every extended interface's; for a class, its
+                 own plus every EXTENDS ancestor's; empty for an unknown type. Names only:
+                 signature-level resolution stays with the resolver.
+        Mutates: nothing.
+        Fails:   returns an empty set for a type the tables do not hold.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+        """
         names: set[str] = set()
         own = self.key(type_name)
         if self._interface(own) is not None:
@@ -423,10 +607,18 @@ class TypeHierarchy:
         return names
 
     def inherited_fields(self, class_name: "str | TypeKey") -> list:
-        """Every FieldDecl reachable on `class_name` — the class's own fields
-        plus every EXTENDS ancestor's, ancestors first. This is what codec
-        synthesis walks (serialization sees the CONCRETE type's full field set,
-        not the lens surface). Cycle-safe."""
+        """Does:    lists every FieldDecl reachable on a class: its own fields plus every EXTENDS
+                 ancestor's, ancestors first. Cycle-safe.
+        When:    method_sig_diagnostics; tests/test_type_hierarchy.py.
+        Expects: class_name: a bare name (its local-first declaration) or a (name, module) key.
+        Returns: the FieldDecls; an ancestor the tables do not hold contributes none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError, from key, for a joined `ns::Name` spelling: a compiler bug.
+
+        Codec synthesis walks this: serialization sees the CONCRETE type's full field set, not
+        the lens surface.
+        """
         out: list = []
         own = self.key(class_name)
         chain = list(reversed(self.class_ancestors(own))) + [own]
@@ -439,7 +631,15 @@ class TypeHierarchy:
 
 
 def build_type_hierarchy(tables: "SymbolTables") -> TypeHierarchy:
-    """Construct the hierarchy view for a fully-built SymbolTables. Called from
-    analyze/driver.py right after `populate_cloneable`. Pure/derived — attaching it
-    changes no diagnostic and no emit (run_golden.sh stays byte-identical)."""
+    """Does:    constructs the hierarchy view for a fully built SymbolTables.
+    When:    analyze/driver (analyze_program and analyze_single_file), right after
+             `populate_cloneable`, attaching it as `SymbolTables.hierarchy`; symbols.py and the
+             passes that need a view of their own tables; tests.
+    Expects: tables: the fully built SymbolTables.
+    Returns: the TypeHierarchy.
+    Mutates: nothing; pure and derived, so attaching it changes no diagnostic and no emit
+             (run_golden.sh stays byte-identical).
+    Fails:   never.
+    Errors:  never.
+    """
     return TypeHierarchy(tables)

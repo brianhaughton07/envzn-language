@@ -1,17 +1,20 @@
-# compiler/common/conversions.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/conversions.py — shared conversion-operator helpers
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """Shared conversion-operator helpers.
 
 The `AS`/`INTO` conversion surface is resolved by a `(source-type, target-type)`
-registry keyed on a canonical *token* for each type. Both the emitter (which
-builds the registry and resolves use sites) and the analyzer coherence/orphan
+registry keyed on a canonical *token* for each type. Both build_ir (which
+builds the registry, `indexers._build_conv_registry`, and resolves use sites)
+and the analyzer coherence/orphan
 pass (`analyze/conversion_coherence_diagnostics.py`, codes E2088/E2089) must
 compute that token identically, or a pair that the analyzer treats as distinct
-could collide at emit (or vice-versa). This module is the single source of truth
+could collide in build_ir (or vice-versa). This module is the single source of truth
 for the token so the two phases cannot drift.
 """
 
@@ -22,8 +25,8 @@ for the token so the two phases cannot drift.
 # instead of a `<ns>::<fn>(value)` registry call. Shared so the two phases agree.
 DECIMAL_PARSE_FN = "__ev_decimal_parse"
 
-# A conversion into or out of a FOREIGN_TYPE scalar (`n AS Nfds`, `f INTO int128`,
-# foreign-scalar-type-design §4). The type is module-local, so no kernel CONVERSIONS
+# A conversion into or out of a FOREIGN_TYPE scalar (`n AS Nfds`,
+# `f INTO int128`). The type is module-local, so no kernel CONVERSIONS
 # host can declare it: build_ir tags the IrConvert with this name and the emitter
 # renders the checked narrowing inline, the same round-trip + sign test as a `C.*`
 # crossing, answering STATUS instead of raising.

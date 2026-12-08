@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/multi_return_diagnostics.py — Bug #33 multi-return validation
+# compiler/analyze/multi_return_diagnostics.py — multi-return validation
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,17 +8,17 @@
 # Module:   compiler.analyze.multi_return_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Bug #33 multi-return memory-model rules. Within a parenthesized `RETURNS
+#   Multi-return memory-model rules. Within a parenthesized `RETURNS
 #   (...)` clause, every class-typed position must agree on REFERENCE-ness
 #   (all REFERENCE or none); and at every `MultiAssignStmt` destructure of a
 #   method call, the operator must be `=@` iff the called method has at
 #   least one REFERENCE return position, else `:=`.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Two independent validators, both extracted from `module_driver.py` during
-#   the analyzer-pass / diagnostic-module split. Both raise `ValueError`
-#   directly on failure (no E/W code wiring — these are structural rules
-#   surfaced as fatal build errors per the original location).
+#   Two independent validators. Both report fatal CES errors: E3029 (mixed
+#   REFERENCE-ness), E3030 / E3031 (wrong destructure operator), E2073 and
+#   the refused-conversion codes (destructure shape). With no CES engine (a
+#   bare unit-test run) they raise `ValueError` instead.
 #
 #   `_validate_multi_return_homogeneity` walks every method's primary +
 #   `extra_returns` slots, filters to class-typed positions, and rejects
@@ -36,11 +36,15 @@
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   _validate_multi_return_homogeneity(program)               — class-position rule
+#   _vouch_agrees(program, method)                            — its positive verdict
 #   _resolve_method_decl_on_class(class_name, method, tables) — inheritance lookup
 #   _method_has_reference_return_position(method_decl)        — any-REFERENCE flag
+#   _kind_of(nm) / _returned_slot_types(m_decl)               — slot helpers
+#   _check_destructure_shape(...) / _vouch_destructure(...)   — slot count + types
+#   _is_pipe(decl)                                            — pipe-shaped callee
 #   _validate_multi_assign_operator(program, ref_pos_table)   — operator rule
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.multi_return_diagnostics — Bug #33 multi-return rules.
+"""compiler.analyze.multi_return_diagnostics — multi-return rules.
 
 Two checks on parenthesized multi-return method shapes:
 
@@ -50,8 +54,7 @@ Two checks on parenthesized multi-return method shapes:
     use `=@` iff the called method has a REFERENCE return position,
     and `:=` otherwise.
 
-Extracted from `module_driver.py` (analyzer-pass / diagnostic-module
-split). Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
+Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
 """
 
 from __future__ import annotations
@@ -62,7 +65,6 @@ from typing import TYPE_CHECKING
 
 from compiler.common import ces
 from compiler.analyze.support import (
-    # DEAD-CANDIDATE 2026-10-08 — `_all_inits`: the body list it fed is executable_bodies now.
     _is_class_typed,
     _iter_method_stmts_in_order,
 )
@@ -78,25 +80,33 @@ if TYPE_CHECKING:
 
 
 def _validate_multi_return_homogeneity(program: "Program", src: str = "", index=None) -> None:
-    """Bug #33 multi-return extension — class-position homogeneity rule.
+    """Does:    rejects a parenthesized RETURNS whose class-typed positions disagree on
+             REFERENCE-ness: either every class position is REFERENCE or none is.
+    When:    the analyzer pipeline's multi-return homogeneity pass (pipeline_definition);
+             also test_passes, test_returns_family_reach and test_return_proofs.
+    Expects: program: the analyzed Program; its `symbols` tables, when present, name a
+             dependency's classes. src: the fallback source file. index: the node index, or
+             None to build one.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_agrees: a declaration with one position, at
+             most one class position, or agreeing positions all judged here.
+    Fails:   a position naming another module's class is not judged, so a declaration with
+             one is not vouched unless it has at most one class position.
+    Errors:  E3029 for mixed positions, fatal, so the build fails, in the declaring class's
+             file. With no CES engine, a ValueError listing the positions.
 
-    Within a method's parenthesized RETURNS, every class-typed position
-    must agree on REFERENCE-ness. Either all class positions are flagged
-    REFERENCE (the method is a 'REFERENCE-returning' shape) or none are.
-    Mixed shapes are a compile error.
-
-    Primitives, String, and STATUS positions are exempt from this check
-    — they're value-shaped and have no ownership semantics to disagree
-    about.
+    Every declaration with a RETURNS list is read: METHODs, CONVERSIONS operators and
+    INTERFACE signatures — the rule is about the declared shape, and an operator or a
+    signature declares one too.
+    Primitives, String and STATUS positions are exempt — they are value-shaped and have no
+    ownership semantics to disagree about (String and ByteBuffer are left out of the
+    class-position count).
     """
     class_names = {c.name for c in program.classes}
     # Every declaration with a RETURNS list: METHODs, CONVERSIONS operators and
     # INTERFACE signatures — the rule is about the declared shape, and an
-    # operator or a signature declares one too; only METHODs were checked
-    # (Phase 7 of 11, step 12). `c` names the declaring class or interface.
-    # DEAD-CANDIDATE 2026-10-08 — the METHOD-only loop replaced below.
-    # for c in program.classes:
-    #     for m in c.methods:
+    # operator or a signature declares one too. `c` names the declaring class or
+    # interface.
     index = index_for(program, index, src)
     for entry in index.nodes_of_kind(("MethodDecl", "ConversionOp", "MethodSig")):
         m, c = entry.node, entry.nearest_declaration
@@ -163,7 +173,16 @@ def _validate_multi_return_homogeneity(program: "Program", src: str = "", index=
 
 
 def _vouch_agrees(program, method) -> None:
-    """The positive branch (Phase 9 of 11, step 4) of the E3029 rule."""
+    """Does:    vouches RETURN_REFERENCE_AGREES on a METHOD: the positive branch of the E3029
+             rule.
+    When:    _validate_multi_return_homogeneity, on each positive branch.
+    Expects: program: the Program, possibly carrying a verdict_ledger. method: the declaration.
+    Returns: nothing.
+    Mutates: the verdict ledger, recording the claim with source "multi_return".
+    Fails:   does nothing for an operator or a signature, when there is no ledger, or when the
+             method has no entry.
+    Errors:  none of its own; an error from vouch propagates.
+    """
     if type(method).__name__ != "MethodDecl":
         return
     _ledger = getattr(program, "verdict_ledger", None)
@@ -175,12 +194,18 @@ def _vouch_agrees(program, method) -> None:
 
 
 def _resolve_method_decl_on_class(class_name: str, method_name: str, tables):
-    """Find a method declaration named `method_name` on `class_name`,
-    walking the parent chain (class extends + interface fallback) until
-    found or exhausted. Returns the MethodDecl or None.
+    """Does:    finds the method named `method_name` on a class or interface, climbing a
+             class's EXTENDS chain until found or exhausted.
+    When:    _validate_multi_assign_operator, for a call whose receiver type resolved.
+    Expects: class_name: the receiver's class or interface name. method_name: the method.
+             tables: the symbol tables, or None.
+    Returns: the first matching MethodDecl; None for an empty name, no tables, an unknown
+             type, or a chain without the method. An interface's parents are not searched.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
 
-    Mirrors the inheritance lookup pattern in
-    `expr_typing._resolve_method_return_type`.
+    Mirrors the inheritance lookup in `expr_typing._resolve_method_return_type`.
     """
     if not class_name or tables is None:
         return None
@@ -198,9 +223,18 @@ def _resolve_method_decl_on_class(class_name: str, method_name: str, tables):
 
 
 def _method_has_reference_return_position(method_decl) -> bool:
-    """True iff `method_decl` declares at least one REFERENCE return
-    position (primary or any extra). Mirrors the per-position flags
-    collected in `_collect_reference_returning_methods_positions`."""
+    """Does:    tests whether a declaration has at least one REFERENCE return position,
+             primary or extra.
+    When:    _validate_multi_assign_operator, for a resolved method or a FOREIGN BIND.
+    Expects: method_decl: a MethodDecl or ForeignDecl.
+    Returns: True when `returns_is_reference` or any extra return's `is_reference` is set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Mirrors the per-position flags collected in
+    `reference_field_diagnostics._collect_reference_returning_methods_positions`.
+    """
     primary = getattr(method_decl, "returns_is_reference", False)
     extras = [
         getattr(p, "is_reference", False)
@@ -210,8 +244,16 @@ def _method_has_reference_return_position(method_decl) -> bool:
 
 
 def _kind_of(nm) -> str:
-    """string / primitive / class — the coarse classification E2021 already
-    uses to decide an `obviously wrong` landing without judging inheritance."""
+    """Does:    classifies a type name as "string", "primitive" or "class": the coarse split
+             E2021 uses to decide an obviously wrong landing without judging inheritance.
+    When:    no caller in the compiler or the tests.
+    Expects: nm: a type name.
+    Returns: "string" for String; "primitive" for an active primitive; "class" for anything
+             else.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if nm == "String":
         return "string"
     if primitives.is_active(nm):
@@ -220,13 +262,18 @@ def _kind_of(nm) -> str:
 
 
 def _returned_slot_types(m_decl):
-    """The value slots a call to `m_decl` yields, in declaration order.
+    """Does:    lists the value slots a call to a declaration yields, in declaration order.
+    When:    _check_destructure_shape and _is_pipe.
+    Expects: m_decl: a MethodDecl or ForeignDecl.
+    Returns: `[return_type] + extra_returns` types, with the last slot (the STATUS) dropped
+             for a pipe-XOR method: `RETURNS (T value | STATUS s)` yields ONE value.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `[return_type] + extra_returns`, with the STATUS dropped for a pipe-XOR
-    method: `RETURNS (T value | STATUS s)` yields ONE value, not two, because
-    the STATUS is the failure branch rather than a bound result. The parser
-    guarantees STATUS is the last slot for a pipe return and forbids it
-    anywhere else, so dropping the tail is exact, not a heuristic."""
+    The parser guarantees STATUS is the last slot for a pipe return and forbids it anywhere
+    else, so dropping the tail is exact, not a heuristic.
+    """
     slots = [getattr(m_decl, "return_type", None)]
     slots += [getattr(pp, "type", None) for pp in (getattr(m_decl, "extra_returns", None) or [])]
     if getattr(m_decl, "return_is_pipe", False):
@@ -237,15 +284,31 @@ def _returned_slot_types(m_decl):
 def _check_destructure_shape(
     stmt, m_decl, expr_types, src, owner_decl=None, _hier=None, program=None
 ) -> bool:
-    """(d) and (e) for a multi-assign destructure: does the call return as many
-    values as this statement binds names, and does each returned slot fit the
-    name it lands in?
+    """Does:    checks a destructure, or a one-name VarDecl, against the call it binds: the
+             call returns as many values as the statement binds names (d), and each returned
+             slot fits the declared type it lands in (e).
+    When:    _validate_multi_assign_operator, for a FOREIGN BIND call and for a method call
+             whose receiver type resolved.
+    Expects: stmt: a MultiAssignStmt or VarDecl. m_decl: the callee's declaration.
+             expr_types: the resolved types (not read). src: the source file. owner_decl: the
+             receiver's class or interface, for its type parameters, or None. _hier: the type
+             hierarchy, or None. program: the Program, for resolving types.
+    Returns: True when the counts match and every declared slot fits, or when the counts match
+             and the names are pre-declared (their types are the assignment arm's); False
+             after a report, and always False with no CES engine.
+    Mutates: nothing.
+    Fails:   returns False without judging when no CES engine is active.
+    Errors:  E2073 for a count mismatch; a refused conversion through
+             report_refused_conversion (E10096, or E2139 / E2145 / E2147 / E2149 for an
+             octet) for a slot that does not fit. Both fatal, so the build fails.
 
-    Neither was checked, and both reach clang. `int32 x, int32 y, int32 z :=
-    p->two()` against `RETURNS (int32 a, int32 b)` is reported by clang against
-    `EV_tuple.hpp` — a kernel header the developer never wrote — and a slot
-    bound to the wrong type fails the same way. Both are decidable here from
-    the declaration that `m_decl` already holds."""
+    Neither was checked, and both reach clang: `int32 x, int32 y, int32 z := p->two()`
+    against `RETURNS (int32 a, int32 b)` is reported by clang against `EV_tuple.hpp` — a
+    kernel header the developer never wrote — and a slot bound to the wrong type fails the
+    same way. The counts either match or they do not — there is no "too many" versus "too
+    few". The slot rule is slot_fits, shared with the pipe success-slot
+    check, so "what may land here" means one thing.
+    """
     if not ces._ces:
         return False
     returned = _returned_slot_types(m_decl)
@@ -262,7 +325,7 @@ def _check_destructure_shape(
     else:
         names = 1 + len(getattr(stmt, "extra_names", None) or [])
     # The counts either match or they do not — there is no "too many" versus
-    # "too few" to distinguish (Brian, 2026-08-31). A destructure is not a
+    # "too few" to distinguish. A destructure is not a
     # partial binding that could be short or long; it is a shape that either
     # is the call's shape or is not one.
     if len(returned) != names:
@@ -289,7 +352,7 @@ def _check_destructure_shape(
         got = resolve_operand(program, got, _scope)
         want = resolve_operand(program, want)
         # ONE admission rule, shared with the pipe success-slot check
-        # (`analyzer_support.slot_fits`): exact match by default, widened only
+        # (`analyze.support.slot_fits`): exact match by default, widened only
         # by `primitives.assignment_admits` and `TypeHierarchy`. Keeping it in
         # one place is what stops "what may land here" from meaning two
         # different things in two checks.
@@ -303,6 +366,17 @@ def _check_destructure_shape(
 
 
 def _vouch_destructure(program, stmt, claim_name: str) -> None:
+    """Does:    vouches one destructure claim on a statement where it is outstanding.
+    When:    _validate_multi_assign_operator, for SHAPE_MATCHES_CALL and
+             OPERATOR_MATCHES_REFERENCE.
+    Expects: program: the Program, possibly carrying a verdict_ledger. stmt: the
+             MultiAssignStmt. claim_name: an attribute name in acceptance.obligations.
+    Returns: nothing.
+    Mutates: the verdict ledger, recording the claim with source "multi_return".
+    Fails:   does nothing when there is no ledger, the statement has no entry, or the claim
+             is not outstanding.
+    Errors:  none of its own; an error from vouch propagates.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -317,6 +391,16 @@ def _vouch_destructure(program, stmt, claim_name: str) -> None:
 
 
 def _is_pipe(decl) -> bool:
+    """Does:    tests whether any value slot of a declaration is typed STATUS.
+    When:    _validate_multi_assign_operator, before vouching SHAPE_MATCHES_CALL.
+    Expects: decl: a MethodDecl or ForeignDecl.
+    Returns: True when a slot _returned_slot_types yields is named STATUS. A pipe-XOR
+             method's STATUS is already dropped there, so this is True only for a STATUS
+             that is a bound result, such as a comma `(T, STATUS)` return.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return any(getattr(t, "name", None) == "STATUS" for t in _returned_slot_types(decl))
 
 
@@ -326,20 +410,34 @@ def _validate_multi_assign_operator(
     src: str = "",
     index=None,
 ) -> None:
-    """Bug #33 multi-return extension — operator-selection rule.
+    """Does:    checks every destructure of a call: its shape against the callee
+             (_check_destructure_shape), and its operator: `=@` iff the callee has a
+             REFERENCE return position, else `:=`.
+    When:    the analyzer pipeline's multi-assign pass (pipeline_definition), given
+             _collect_reference_returning_methods_positions; also test_passes.
+    Expects: program: the analyzed Program. ref_returning_methods_positions: method name ->
+             per-position REFERENCE flags, the name-only fallback. src: the fallback source
+             file. index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_destructure: SHAPE_MATCHES_CALL for a
+             non-pipe shape that matched, OPERATOR_MATCHES_REFERENCE for an operator
+             judged from the declaration.
+    Fails:   a call whose callee cannot be found, by receiver type or FOREIGN BIND name, gets
+             no shape check; its operator is judged by name alone. A VarDecl gets the shape
+             check only.
+    Errors:  E2073 and refused conversions through _check_destructure_shape; E3030 for `=@`
+             over a callee with no REFERENCE position; E3031 for `:=` over one with a
+             REFERENCE position. All fatal, so the build fails, in the class's own file. With
+             no CES engine, a ValueError for E3030 / E3031.
 
-    When the RHS of a `MultiAssignStmt` is a method call whose declared
-    return shape has any REFERENCE position, the destructure operator
-    must be `=@`. When the method has no REFERENCE positions, the
-    operator must be `:=`.
-
-    Receiver-class-aware: when the receiver's static class can be
-    resolved (via `program.expr_types`), look up the called method on
-    THAT class (with inheritance fallback) and use ITS return-position
-    flags. This avoids false positives from same-named methods on
-    unrelated classes (e.g. Iterator.next vs HeterogeneousQueue.next).
-    When the receiver's class can't be resolved (UNKNOWN_TYPE, etc.),
-    falls back to the legacy name-only lookup.
+    Receiver-class-aware: when the receiver's static class resolves, the called method is
+    looked up on THAT class (with inheritance fallback), which avoids false positives from
+    same-named methods on unrelated classes (Iterator.next vs HeterogeneousQueue.next). A
+    FOREIGN call's receiver is the `FOREIGN` sentinel, which types as `?`, so its FOREIGN
+    BIND is found by name; a duplicate bind of the same C function declares the same
+    signature. Every executable body is walked — METHOD, INIT, extra INIT, CONVERSIONS
+    operator and CLEANUP. The merged program's `src` is empty for the kernel and every
+    multi-file module, so a report uses the offending class's own file.
     """
     expr_types = resolved_table(program, index) or {}
     tables = getattr(program, "symbols", None)
@@ -353,25 +451,11 @@ def _validate_multi_assign_operator(
     # and two that genuinely disagreed would be a defect this check is not the
     # place to catch.
     _foreign_by_name = {fd.name: fd for fd in (getattr(program, "foreigns", None) or [])}
-    # DEAD-CANDIDATE 2026-10-08 — the INIT-and-METHOD body list replaced by the loop below.
-    # for c in program.classes:
-    #     # Bug #169 (same lesson as pipe_caller_diagnostics): `src` here is the
-    #     # MERGED program-level source_file, which is EMPTY for kernel and every
-    #     # multi-file module build — so a diagnostic rendered as `:584:13` with
-    #     # no filename, which is not a structured `file:line:col` and so not a
-    #     # conforming CES report. The offending CLASS knows its own file.
-    #     csrc = getattr(c, "source_file", "") or src
-    #     bodies = []
-    #     for ii in _all_inits(c):
-    #         bodies.append(("INIT", ii.body))
-    #     for m in c.methods:
-    #         bodies.append((m.name, m.body))
-    #     for mname, body in bodies:
     # Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and
-    # CLEANUP; operators and CLEANUP were never walked (Phase 7 of 11, step 12).
+    # CLEANUP.
     index = index_for(program, index, src)
     for owner, c, body in executable_bodies(index):
-        # Bug #169 (same lesson as pipe_caller_diagnostics): `src` here is the
+        # As in pipe_caller_diagnostics, `src` here is the
         # MERGED program-level source_file, which is EMPTY for kernel and every
         # multi-file module build — so a diagnostic rendered as `:584:13` with
         # no filename, which is not a structured `file:line:col` and so not a

@@ -1,5 +1,5 @@
 /*
- Task.ev — user-visible handle for a CONCURRENT-spawned task.
+ Task.ev — the Task class, the handle of a task inside a CONCURRENT block.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,80 +9,27 @@
 MODULE ENVZN
 
 
+// Sleeps the calling thread.
 FOREIGN BIND ev_thread_sleep_ms(int64 millis)
 
 
-/// User-visible handle for a CONCURRENT-spawned task.
+/// The running task inside a CONCURRENT block, reached only as `currentTask`: its name,
+/// whether it has been cancelled, and a sleep.
 ///
-/// ──────────────────────────────────────────────────────────────────
-/// USER-FACING API
-/// ──────────────────────────────────────────────────────────────────
-///
-/// `Task` is the per-task handle carried as the `currentTask` reference
-/// inside a CONCURRENT block. User code can only obtain a Task through
-/// the compiler-injected `currentTask` identifier — Tasks cannot be
-/// stored in fields, assigned to variables, or passed as arguments
-/// (analyzer-enforced; see `concurrent_scope_diagnostics.py` rules R1–
-/// R5, with R6 rejecting bare `CREATE Task(...)`).
-///
-///   - currentTask->name()                  — assigned task name
-///   - currentTask->isCancelled()           — cooperative cancellation flag
-///   - currentTask->sleep(int64 millis)     — sleep the calling OS thread
-///
-/// ──────────────────────────────────────────────────────────────────
-/// NOT USER-CONSTRUCTIBLE
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Task has no public INIT. The only constructor is INTERNAL and is
-/// invoked by the CONCURRENT-block lowering (`_ev_task_scope::spawn`
-/// in EV_task_native.hpp): one Task per spawned child, installed
-/// as the new OS thread's `thread_local _ev_current_task` slot before
-/// the body runs and cleared on body exit.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// CANCELLATION
-/// ──────────────────────────────────────────────────────────────────
-///
-/// Cancellation is cooperative (Decision #2, threads-research §6.8).
-/// The enclosing CONCURRENT scope calls `task->cancel()` (INTERNAL) on
-/// every spawned Task whenever any sibling PANICs or the parent scope
-/// cancels. Body code polls `currentTask->isCancelled()` in long-
-/// running loops and returns at its own pace. There is no async tear-
-/// down at V1; the `_ev_task_scope` destructor still joins each spawned
-/// OS thread before unwinding.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// LIFETIME
-/// ──────────────────────────────────────────────────────────────────
-///
-/// The Task instance is heap-allocated by `_ev_task_scope::spawn` and
-/// lives until the enclosing scope's destructor runs. Task does NOT
-/// own its RawThread — the scope guard does, so the join order is
-/// driven by scope unwinding, not by Task CLEANUP.
+/// A Task cannot be created, stored, assigned or passed; the compiler refuses each. Cancellation
+/// is cooperative: when a sibling PANICs or the parent scope cancels, every task's flag is set,
+/// and a long loop should poll isCancelled() and return. The scope joins every task's thread
+/// before it ends.
 CLASS Task {
 
-    // Assigned task name. V1 spawn site auto-generates ("task-1",
-    // "task-2", ...); V2 will allow `CONCURRENT(name="worker-A") { … }`
-    // to set a user name.
+    // The task's name, such as "task-1".
     PRIVATE String myName
 
-    // Cooperative cancellation flag. Set by INTERNAL cancel() (invoked
-    // by the enclosing _ev_task_scope on sibling PANIC or parent
-    // cancel); read by body code via currentTask->isCancelled().
+    // Set by cancel(); read by isCancelled().
     INTERNAL AtomicBoolean cancelled
 
 
-    // ── INIT — kernel scope-guard only ───────────────────────────────
-    // The constitution (§17 Visibility) gives INIT no per-member
-    // modifier — visibility is controlled at the class level. Task
-    // intentionally stays PUBLIC so the compiler-injected `currentTask`
-    // identifier (whose static type is Task) can dispatch through to
-    // the public methods below from user code. Construction is locked
-    // down by the analyzer instead: `concurrent_scope_diagnostics.py`
-    // R6 (H.2.3 follow-up) rejects any `CREATE Task(...)` site in
-    // `.ev` source — the only legitimate construction path is the
-    // emit-time `new ENVZN::Task(...)` inside `_ev_task_scope::spawn`,
-    // which bypasses the analyzer entirely.
+    /// Creates a task named name; the compiler refuses `CREATE Task` in source.
     INIT(REFERENCE String name) {
         .myName := DUPLICATE name
         .cancelled := CREATE AtomicBoolean(FALSE)
@@ -90,47 +37,37 @@ CLASS Task {
 
 
     CLEANUP {
-        // No resources held. The AtomicBoolean dies with the object.
-        // The RawThread that ran this Task's body is owned by the
-        // enclosing _ev_task_scope.
+        // Nothing to do: the enclosing scope owns the task's thread.
     }
 
 
-    /// PUBLIC API
-
+    /// The task's name, such as "task-1".
+    ///
+    /// Fails:   never.
     METHOD name() RETURNS String {
         RETURN (.myName)
     }
 
 
-    /// Returns TRUE once the enclosing CONCURRENT scope has flipped
-    /// this task's cancellation flag. Body code is expected to call
-    /// this in any long-running loop and exit cooperatively.
+    /// Whether the enclosing CONCURRENT scope has cancelled this task; poll it in long loops.
+    ///
+    /// Fails:   never.
     METHOD isCancelled() RETURNS boolean {
         RETURN (.cancelled->load())
     }
 
 
-    /// Sleep the calling OS thread for `millis` milliseconds. Lowers
-    /// to `FOREIGN::ev_thread_sleep_ms(millis)` → POSIX `nanosleep` in
-    /// EV_unsafe_concurrency_native.cpp.
+    /// Sleeps the current task's thread for millis milliseconds; cancellation does not wake it,
+    /// so check isCancelled() after.
     ///
-    /// The receiver MUST be the current task: the analyzer rules
-    /// against storing/passing Task handles ensure `currentTask` is
-    /// the only reachable receiver. `sleep` does NOT observe the
-    /// cancellation flag — callers that want cancellable sleep check
-    /// isCancelled() before and after the call.
+    /// Fails:   never.
     METHOD sleep(int64 millis) {
         FOREIGN::ev_thread_sleep_ms(millis)
     }
 
 
-    // ── INTERNAL — scope-guard cancellation hook ─────────────────────
-    // Called by `_ev_task_scope` when the enclosing CONCURRENT scope
-    // cancels (sibling PANIC, parent cancel, scope-exit on failure
-    // path). Idempotent — multiple cancel() calls are safe; the
-    // underlying AtomicBoolean.store(TRUE) is itself idempotent.
-    INTERNAL MODIFY METHOD cancel() {
+    /// Sets the cancellation flag; calling it again is harmless.
+    INTERNAL METHOD cancel() {
         .cancelled->store(TRUE)
     }
 }

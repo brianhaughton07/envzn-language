@@ -11,7 +11,7 @@
 #   Nothing is elided that is not PROVEN unnecessary; a failed proof simply
 #   leaves the check in place.
 #
-#   WHY IT EXISTS. Measured 2026-07-31 across seven loop shapes. The cost of the
+#   WHY IT EXISTS. Measured across seven loop shapes. The cost of the
 #   overflow guarantee is REAL and shape-dependent — Rust with
 #   `-C overflow-checks=on` pays 1.8x (gather) to 7.3x (in-place write) over C on
 #   the same loops, so parity with C was never the target and any plan that used
@@ -29,7 +29,7 @@
 #
 #   CONTRAST WITH `hotloop_diagnostics.py`. That pass proves the SAME class of
 #   fact, but for an explicit `HOTLOOP` the developer wrote. Neither rejects
-#   (HOTLOOP has been a suggestion since 2026-10-09; it was E5027): an unproven
+#   (HOTLOOP is a suggestion, not an error): an unproven
 #   HOTLOOP keeps its checks and comes back here as an unannotated loop.
 #   This pass is automatic and so never rejects either: unprovable is the common
 #   case, not a defect. The two must never disagree about a shared fact, so the
@@ -42,7 +42,7 @@
 #   memory-safety hole or a missed overflow PANIC; an over-reject only leaves a
 #   check standing.
 #
-# ── Status: PHASE 3 — LIVE, three rules, ON by default ───────────────────────
+# ── Status: LIVE, ON by default ──────────────────────────────────────────────
 #   A1  — the induction-variable increment `i = i + 1` under a `WHILE i < n`
 #         guard. Restricted to `<`: `<=` only gives `i <= n <= T.max`, so `i + 1`
 #         genuinely can overflow and must still PANIC.
@@ -50,13 +50,13 @@
 #         of every enclosing loop's trip bound. Using only the immediate loop's
 #         bound was an early version of this pass and it was UNSOUND: it proved
 #         a nested `sum` elidable at N=2^31 when the true count was rows*cols.
-#         The SAME error, one axis over, was gh #156: an accumulator written at
+#         The SAME error, one axis over: an accumulator written at
 #         SEVERAL sites in one body had one site proven and a node picked by NAME
 #         stamped, so a bound computed for `+1` could discharge onto the node
 #         adding `+4` (DateTime advances `i` at eight sites, addends 4/3/2/…/1).
 #         Both are now over-approximated the same way — PRODUCT across enclosing
 #         loops, SUM across sites in one body — and every site is stamped or none
-#         is. GOVERNING RULE, and the lesson of #155/#156 together: an analysis
+#         is. GOVERNING RULE, and the lesson of both: an analysis
 #         that licenses REMOVING a check must fail CLOSED. Absence of evidence
 #         (a block the walk never entered, a site the proof never covered) is
 #         never evidence of absence.
@@ -66,6 +66,12 @@
 #         differences documented at `_rule_a2_read` — chiefly that an up-front
 #         check is EAGER, so the body must be straight-line and exit-free or a
 #         loop that would have stopped short now panics at the top.
+#   A2-nd-coord — a read `a[c0, …]` inside `FOR (c0, …) IN a`, in range by
+#         construction (`_rule_a2_nd_coord`).
+#   A4  — the insertion-sort shift's dominated writes (`_rule_a4_dominated_writes`).
+#   A5  — the naive substring scan's window reads (`_rule_window_scan`).
+#   C3-fill — a counted loop filling a fresh `CREATE(n)` array writes slot `i`
+#         and sets the length once (`_rule_c3_fill`; kill switch `EV_LOOP_FILL=0`).
 #
 #   Evidence for the default: `run_elision_verify.sh` rebuilds the benchmark
 #   corpus with every elided check REINSTATED and counts how many would have
@@ -103,7 +109,7 @@ from compiler.analyze.int_range import declared_width_bounds, width_bounds, cons
 from compiler.analyze.resolve_names import resolved_of, resolved_table
 from compiler.common.type_reading import array_dims, is_dynamic_array, is_fixed_array, is_ndarray
 
-# THE nested-block walk for this module (gh #155). It is hotloop's GENERIC,
+# THE nested-block walk for this module. It is hotloop's GENERIC,
 # dataclass-field-driven one — not an attribute-name list. This module used to
 # carry its own name-list copy, and four of its nine names (`then_body`,
 # `block`, `branches`, `clauses`, `recovers`) existed on no AST node, so it
@@ -117,7 +123,7 @@ from compiler.common.type_reading import array_dims, is_dynamic_array, is_fixed_
 from compiler.analyze.control_flow_scope import executable_bodies, index_for
 from compiler.analyze.hotloop_diagnostics import _stmt_child_blocks
 
-# Master switch — ON by default as of Phase 2.
+# Master switch — ON by default.
 #
 # `EV_LOOP_ELISION=0` is the KILL SWITCH: it forces every check back on for the
 # whole build, with no rebuild of the compiler, no promote, and no waiting. It
@@ -140,7 +146,7 @@ _REPORT = os.environ.get("EV_LOOP_ELISION_REPORT", "") == "1"
 # is what made the first estimate useless (it could only name a FOR loop's
 # variable, so every WHILE-heavy module counted zero).
 _SURVEY = os.environ.get("EV_LOOP_ELISION_SURVEY", "") == "1"
-# A3 census (gh #156): site-count + addend spread per accumulator. This is how
+# A3 census: site-count + addend spread per accumulator. This is how
 # the multi-site population was measured — 808 accumulator records across
 # kernel + smokes + benchmarks + modules, 803 of them single-site. Keep it:
 # the site count is the precondition the A3 proof now depends on, and a
@@ -153,12 +159,28 @@ _FILL_ENABLED = os.environ.get("EV_LOOP_FILL", "1") != "0"
 
 
 def elide_loops(program, src: str | None = None, index=None) -> None:
-    """Walk every executable body and stamp what can be proven.
+    """Does:    walks every executable body and stamps each check it can prove unnecessary: the A1,
+             A2, A3, A4, A5 (window) and C3-fill rules.
+    When:    the analyzer pipeline's loop-elision pass (pipeline_definition);
+             tests/test_proven_at_elision.py and tests/test_performance_family_reach.py.
+    Expects: program: the analyzed Program, carrying `expr_types`. src: the source file (unused).
+             index: the pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the AST: `unchecked` on proven subscripts and additions, `hoist_plan` / `nd_hoist_plan`
+             / `hoist_start` / `hoist_bound` and `fill_plan` / `fill_index` on loops and writes;
+             stderr under the report, survey and census switches.
+    Fails:   does nothing under EV_LOOP_ELISION=0 or when the program has no expression types
+             (without them nothing is provable); what a rule cannot prove keeps its check.
+    Errors:  never: the pass never rejects.
 
     Scope is `control_flow_scope.executable_bodies` — METHOD, INIT, extra INIT,
-    CONVERSIONS operator and CLEANUP (Phase 7 of 11, step 15); operators and
+    CONVERSIONS operator and CLEANUP; operators and
     CLEANUP were never offered to the rules. The rules are unchanged: what they
-    cannot prove keeps its check."""
+    cannot prove keeps its check.
+
+    Precondition A: only PLAIN LOCAL SCALARS declared in the body are candidate accumulators, so
+    aliasing never needs an analysis.
+    """
     if not _ENABLED:
         return
     # AST nodes do NOT carry `.type` — it lives in this nid-keyed side table
@@ -175,29 +197,33 @@ def elide_loops(program, src: str | None = None, index=None) -> None:
         # question disappear rather than need an analysis.
         ctx = {d.name: d for d in _local_scalar_decls(body)}
         _walk_stmts(body, types, ctx, 1)
-    # DEAD-CANDIDATE 2026-10-09 — the METHOD-and-INIT loop replaced above.
-    # for c in getattr(program, "classes", []):
-    #     inits = ([c.init] if getattr(c, "init", None) else [])
-    #     inits += list(getattr(c, "extra_inits", []) or [])
-    #     for m in inits + list(getattr(c, "methods", []) or []):
-    #         body = getattr(m, "body", None) or []
-    #         # Precondition A: only PLAIN LOCAL SCALARS declared in this method
-    #         # are candidate accumulators. Fields, params, REFERENCE binds and
-    #         # captures are excluded by construction — which is what makes the
-    #         # aliasing question disappear rather than need an analysis.
-    #         ctx = {d.name: d for d in _local_scalar_decls(body)}
-    #         _walk_stmts(body, types, ctx, 1)
 
 
 def _walk_stmts(stmts, types, ctx=None, n_enclosing: int = 1) -> None:
     # A4 proves WRITES from a shape spanning several statements of one block, so it
     # runs on the block, not on one statement.
+    """Does:    applies the rules to one block and, recursively, to every nested block, multiplying
+             the trip bound on entering a loop.
+    When:    elide_loops, for each body; itself, for nested blocks.
+    Expects: stmts: the block's statements. types: the resolved expression types. ctx: accumulator
+             name -> its local declaration, or None. n_enclosing: the product of the enclosing
+             loops' trip bounds.
+    Returns: nothing.
+    Mutates: the AST, through the rules.
+    Fails:   a `hot` loop whose HOTLOOP proof held is left to hotloop_diagnostics (C3-fill still
+             runs on it, since hotloop never claims a write).
+    Errors:  never.
+
+    A4 and the window scan prove from a shape spanning several statements, so they run on the whole
+    block first. An unproven HOTLOOP is exactly an unannotated loop (HOTLOOP is a
+    suggestion): annotating a loop must never make it slower than not annotating it.
+    """
     _rule_a4_dominated_writes(stmts, types)
     _rule_window_scan(stmts, types)
     for k, s in enumerate(stmts):
         # A `hot` loop belongs to hotloop_diagnostics — never double-prove it,
         # and never contradict it. UNLESS its proof failed: HOTLOOP is a
-        # suggestion (2026-10-09), so an unproven one is exactly an unannotated
+        # suggestion, so an unproven one is exactly an unannotated
         # loop, and the automatic rules may still elide what THEY can prove —
         # annotating a loop must never make it slower than not annotating it.
         if not getattr(s, "hot", False) or getattr(s, "hotloop_unproven", False):
@@ -215,7 +241,17 @@ def _walk_stmts(stmts, types, ctx=None, n_enclosing: int = 1) -> None:
 
 
 def _apply_rules(s, types, ctx=None, n_enclosing: int = 1, prev=()) -> None:
-    """Dispatch the registered rules at one statement."""
+    """Does:    dispatches the rules registered for one statement: the A2 survey, A1 and A3 on a
+             WHILE, A2-nd-coord on an N-D FOR-IN, then A2-read.
+    When:    _walk_stmts, for each statement not owned by a proven HOTLOOP.
+    Expects: s: the statement. types: the resolved expression types. ctx: accumulator name ->
+             declaration, or None. n_enclosing: the enclosing trip-bound product. prev: the
+             statements before `s` in its block.
+    Returns: nothing.
+    Mutates: the AST, through the rules.
+    Fails:   never.
+    Errors:  never.
+    """
     if _SURVEY:
         _survey_a2(s)
     if isinstance(s, WhileStmt):
@@ -228,7 +264,25 @@ def _apply_rules(s, types, ctx=None, n_enclosing: int = 1, prev=()) -> None:
 
 # ── A2-read — hoist the bounds check out of a counted loop ───────────────────
 def _rule_a2_read(s, types, prev=()) -> None:
-    """`WHILE i < n` / `FOR i = 0 UNTIL n` — replace the per-iteration bounds
+    """Does:    replaces the per-iteration bounds check on each read subscript `arr[c + i]` of a
+             counted loop (`WHILE i < n` / `FOR i = 0 UNTIL n`) with ONE range check before the
+             loop; A2-own relaxes the start and allows early exits for a FOR bounded by the array's
+             own length.
+    When:    _apply_rules, for every statement.
+    Expects: s: the statement. types: the resolved expression types. prev: the statements before `s`
+             in its block, where D2(a′) looks for a cached length.
+    Returns: nothing.
+    Mutates: s: `hoist_plan`, `nd_hoist_plan` and, for a WHILE, `hoist_start` / `hoist_bound`; each
+             proven subscript's `unchecked` and its offset add's proof; stderr, through _why, under
+             EV_LOOP_ELISION_REPORT=1.
+    Fails:   leaves every check in place for a loop that is not counted, is already planned, has an
+             impure or modified bound or start, an early exit (outside A2-own), or a reassigned loop
+             variable; a subscript keeps its check when it is conditional, not affine, over a
+             non-array or an unsafe array, or (for a field array) in a body that calls on SELF. A
+             guard D2 proves statically false is not emitted.
+    Errors:  never.
+
+    `WHILE i < n` / `FOR i = 0 UNTIL n` — replace the per-iteration bounds
     check on each read subscript `arr[c + i]` with ONE range check before the
     loop. This is exactly the proof `HOTLOOP` already performs (I.H.iii(f)), run
     automatically on loops nobody annotated, with three differences forced by
@@ -278,13 +332,13 @@ def _rule_a2_read(s, types, prev=()) -> None:
 
     The emitted check is range-exact (`start < bound && …`) — see
     `_emit_hoist_checks`. A loop that runs zero times touches nothing and must
-    not panic."""
+    not panic.
+    """
     # Every primitive comes from hotloop_diagnostics. Its GENERIC
     # (dataclass-field-driven) block walk is now this module's ONLY walk —
     # imported at module scope — because restrictions (2) below are only as
     # sound as the walk that finds nested blocks and early exits, and a block
-    # reached under an attribute name nobody listed is a silent hole. That hole
-    # was real everywhere except here until gh #155.
+    # reached under an attribute name nobody listed is a silent hole.
     from compiler.analyze.hotloop_diagnostics import (
         _collect,
         _var_names,
@@ -325,7 +379,7 @@ def _rule_a2_read(s, types, prev=()) -> None:
             "re-evaluated at the hoisted check",
         )
         return
-    # ── A2-own (2026-10-22) — a FOR bounded by the array's OWN length ─────────
+    # ── A2-own — a FOR bounded by the array's OWN length ─────────
     # The up-front check is EAGER, which is why plain A2 wants a zero start and an
     # exit-free body: a loop that would have stopped short must not panic at the
     # top. A scan-until loop — `FOR i = from UNTIL arr.length { c = arr[i] … BREAK }`
@@ -431,7 +485,7 @@ def _rule_a2_read(s, types, prev=()) -> None:
             continue
         # `_bound_names`: an offset naming a local DECLARED in the body cannot be
         # hoisted above that declaration — the guard would read a name not yet in
-        # scope (E9039 at build_ir, measured 2026-09-24 on `xs[i + k]` with
+        # scope (E9039 at build_ir, as on `xs[i + k]` with
         # `int64 k = 1` in the body). The same fail-closed test A2-nd applies.
         if (_var_names(off) & (written | _bound_names(body))) or not _pure(off):
             continue
@@ -484,11 +538,20 @@ def _rule_a2_read(s, types, prev=()) -> None:
     )
 
 
-# ── C3-fill — a fresh array filled once per iteration (Brian, 2026-10-21) ────
+# ── C3-fill — a fresh array filled once per iteration ────
 def _rule_c3_fill(s, prev=()) -> None:
-    """`dst[dst.length] = e` in a counted loop over `[0, n)` that fills an array
-    created by `CREATE(n)` just above it → iteration `i` writes slot `i` through
-    `_ev_write_proven_at`, and the length is set ONCE, to `n`, after the loop.
+    """Does:    turns `dst[dst.length] = e`, in a counted loop over `[0, n)` that fills an array
+             created by `CREATE(n)` just above it, into a write to slot `i` through
+             `_ev_write_proven_at`, with the length set ONCE, to `n`, after the loop.
+    When:    _walk_stmts, for every statement, HOTLOOP or not.
+    Expects: s: the statement. prev: the statements before `s` in its block.
+    Returns: nothing.
+    Mutates: s.fill_plan; each proven write's `fill_index`; stderr, through _why, under
+             EV_LOOP_ELISION_REPORT=1.
+    Fails:   does nothing under EV_LOOP_FILL=0, for a loop already planned, and for any shape the
+             proof does not cover; an unproven write keeps the grow-on-write proxy, which is correct
+             for every shape.
+    Errors:  never.
 
     THE PROOF. Every condition fails CLOSED — an unproven write keeps the
     grow-on-write proxy, which is correct for every shape.
@@ -509,7 +572,8 @@ def _rule_c3_fill(s, prev=()) -> None:
     to the capacity, so a wrong `n` cannot make an unwritten slot live).
 
     A panic part-way through leaves the length at 0: the written slots are never
-    live, and `dst` is a local of a block the panic has already left."""
+    live, and `dst` is a local of a block the panic has already left.
+    """
     if not _FILL_ENABLED or getattr(s, "fill_plan", None):
         return
     var, bound = _fill_loop_shape(s)
@@ -562,8 +626,15 @@ def _rule_c3_fill(s, prev=()) -> None:
 
 
 def _fill_loop_shape(s):
-    """(loop variable, bound VarRef) for the two counted shapes C3-fill proves —
-    `FOR i = 0 UNTIL n` and `FOR (T i = 0; i < n; <unit step>)` — else (None, None)."""
+    """Does:    recognises the two counted shapes C3-fill proves: `FOR i = 0 UNTIL n` and `FOR (T i
+             = 0; i < n; <unit step>)`.
+    When:    _rule_c3_fill.
+    Expects: s: a statement.
+    Returns: (loop variable, bound VarRef); (None, None) for any other shape.
+    Mutates: nothing.
+    Fails:   returns (None, None) when the shape does not match.
+    Errors:  never.
+    """
     from compiler.common.ast_nodes import CStyleForStmt
 
     if isinstance(s, ForStmt):
@@ -589,7 +660,14 @@ def _fill_loop_shape(s):
 
 
 def _is_unit_step(st, var: str) -> bool:
-    """`i++`, `++i` or `i = i + 1` — the C-style steps that advance by exactly one."""
+    """Does:    tells whether a C-style step advances by exactly one: `i++`, `++i` or `i = i + 1`.
+    When:    _fill_loop_shape.
+    Expects: st: the step statement or expression. var: the loop variable.
+    Returns: True for those three forms.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     e = getattr(st, "expr", None) if type(st).__name__ == "ExprStmt" else st
     if (
         isinstance(e, UnaryExpr)
@@ -611,9 +689,17 @@ def _is_unit_step(st, var: str) -> bool:
 
 
 def _fresh_fill_target(dst: str, n: str, prev) -> bool:
-    """`dst` is declared in `prev` (this block, above the loop) as a local `T[]`
-    of a plain primitive by `CREATE(n)`, and no later statement of `prev` names
-    `dst` or `n`."""
+    """Does:    tells whether `dst` is declared in `prev` (this block, above the loop) as a local
+             `T[]` of a plain primitive by `CREATE(n)`, and no later statement of `prev` names `dst`
+             or `n`.
+    When:    _rule_c3_fill.
+    Expects: dst: the array's name. n: the bound's name. prev: the statements before the loop.
+    Returns: True when all of that holds; False when the nearest declaration of `dst` fails it or
+             there is none.
+    Mutates: nothing.
+    Fails:   returns False when it cannot show it.
+    Errors:  never.
+    """
     from compiler.common.ast_nodes import CreateExpr
     from compiler.common.primitives import pod_primitive_names
 
@@ -647,7 +733,16 @@ def _fresh_fill_target(dst: str, n: str, prev) -> bool:
 
 
 def _count_refs(node, name: str) -> int:
-    """How many VarRefs named `name` the subtree holds."""
+    """Does:    counts the VarRefs named `name` in a subtree, skipping the plan fields this pass
+             stamps.
+    When:    _rule_c3_fill, _fresh_fill_target, _rule_a4_dominated_writes and _rule_window_scan;
+             itself.
+    Expects: node: a node, a list, or anything else. name: the name.
+    Returns: the count; 0 for a non-dataclass.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     if isinstance(node, list):
@@ -671,8 +766,15 @@ def _count_refs(node, name: str) -> int:
 
 
 def _passed_bare(node, name: str) -> bool:
-    """True when `name` is a bare call argument anywhere in the subtree — the one
-    way a callee could reassign it without an assignment the body shows."""
+    """Does:    tells whether `name` is a bare call argument anywhere in the subtree: the one way a
+             callee could reassign it without an assignment the body shows.
+    When:    _rule_c3_fill and _rule_window_scan; itself.
+    Expects: node: a node, a list, or anything else. name: the name.
+    Returns: True when some node's `args` holds a VarRef of that name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     if isinstance(node, list):
@@ -689,9 +791,17 @@ def _passed_bare(node, name: str) -> bool:
     )
 
 
-# ── D2 — static discharge of a hoisted guard (proven-at-elision-design §5) ───
+# ── D2 — static discharge of a hoisted guard ─────────────────────────────────
 def _is_length_of(e, akey) -> bool:
-    """`arr.length`, `arr->size()` or `arr->length()` of the array keyed `akey`."""
+    """Does:    tells whether an expression reads the length of the array keyed `akey`:
+             `arr.length`, `arr->size()` or `arr->length()`.
+    When:    _rule_a2_read, _rule_c3_fill, _cached_length_of and _discharged_1d.
+    Expects: e: an expression. akey: the array's key (`_array_key`).
+    Returns: True for those three forms on that array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.hotloop_diagnostics import _array_key
 
     if isinstance(e, FieldAccess) and e.field == "length":
@@ -702,8 +812,17 @@ def _is_length_of(e, akey) -> bool:
 
 
 def _has_call(node) -> bool:
-    """Any call or CREATE anywhere in `node` — D2(a′) refuses one between the
-    cached length and the loop rather than modelling what it might reach."""
+    """Does:    tells whether any call or CREATE appears anywhere in a node.
+    When:    _rule_a2_read (A2-own), _cached_length_of and _rule_a4_dominated_writes; itself.
+    Expects: node: a node, a list, or None.
+    Returns: True when any node's class name ends in CallExpr or starts with Create; False for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    D2(a′) refuses a call between the cached length and the loop rather than modelling what it might
+    reach.
+    """
     import dataclasses
 
     if node is None:
@@ -719,9 +838,18 @@ def _has_call(node) -> bool:
 
 
 def _cached_length_of(name, akey, prev) -> bool:
-    """D2(a′): `int64 n = arr.length` (or `arr->size()`) is an earlier statement of
-    the loop's own block, and nothing between it and the loop writes `n`, touches
-    `arr` other than by a read subscript, or makes any call at all."""
+    """Does:    tells whether `name` caches the array's length (D2(a′)): `int64 n = arr.length` (or
+             `arr->size()`) is an earlier statement of the loop's own block, and nothing between it
+             and the loop writes `n`, touches `arr` other than by a read subscript, or makes any
+             call at all.
+    When:    _rule_a2_read (A2-own) and _discharged_1d.
+    Expects: name: the bound's name. akey: the array's key. prev: the statements before the loop.
+    Returns: True when all of that holds.
+    Mutates: nothing.
+    Fails:   returns False when the nearest declaration of `name` is not such a cache, or there is
+             none.
+    Errors:  never.
+    """
     from compiler.analyze.hotloop_diagnostics import _collect
 
     for k in range(len(prev) - 1, -1, -1):
@@ -738,10 +866,20 @@ def _cached_length_of(name, akey, prev) -> bool:
 
 
 def _discharged_1d(s, arr_ref, akey, off, bound, types, prev):
-    """The D2 shape under which this 1-D guard
-    `start < bound && (off+start < 0 || off+bound > arr.length())` is false, or
-    None. FOR only: its start is the literal 0, where a WHILE starts wherever `i`
-    already is."""
+    """Does:    finds the D2 shape under which a 1-D hoisted guard `start < bound && (off+start < 0
+             || off+bound > arr.length())` can never fire.
+    When:    _rule_a2_read, for each new (array, offset) pair; hotloop_diagnostics.
+    Expects: s: the loop. arr_ref: the array expression. akey: its key. off: the offset. bound: the
+             loop bound. types: the resolved expression types. prev: the statements before the loop.
+    Returns: `fixed-shape` (a 1-D fixed array whose literal range fits), `own-length` or
+             `cached-length` (offset 0 and the bound is the array's length); None otherwise.
+    Mutates: nothing.
+    Fails:   returns None for a WHILE, whose start is wherever `i` already is, and for a negative or
+             non-literal offset.
+    Errors:  never.
+
+    FOR only: its start is the literal 0.
+    """
     if not isinstance(s, ForStmt):
         return None
     o = const_int(off)
@@ -761,17 +899,34 @@ def _discharged_1d(s, arr_ref, akey, off, bound, types, prev):
     return None
 
 
-# ── A2-nd — N-D subscripts (proven-at-elision-design D1) ─────────────────────
+# ── A2-nd — N-D subscripts ───────────────────────────────────────────────────
 def _is_nd(t) -> bool:
+    """Does:    tells whether a type is an N-D array.
+    When:    _rule_a2_nd_coord, _a2_nd_range and _extent_read.
+    Expects: t: a ResolvedType, or None.
+    Returns: type_reading.is_ndarray's answer.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return is_ndarray(t)
 
 
 def _nd_collect(node, reads, unsafe, written) -> None:
-    """The N-D twin of hotloop's `_collect`. `reads` gets every `a[i, j, …]` READ
-    over an array name or field path; `unsafe` every array used any other way
-    except as the target of an element WRITE — an N-D array has no growth
-    policy, so writing a cell cannot change an extent; `written` every scalar
-    assigned or ++/--."""
+    """Does:    collects, as hotloop's `_collect` does for 1-D: every N-D read `a[i, j, …]` over an
+             array name or field path; every array used any other way except as the target of an
+             element WRITE; every scalar assigned or incremented.
+    When:    _rule_a2_nd_coord and _a2_nd_range; itself.
+    Expects: node: a node, a list, or None. reads: the list to append reads to. unsafe: the set of
+             array keys used unsafely. written: the set of scalar names written.
+    Returns: nothing.
+    Mutates: reads, unsafe and written.
+    Fails:   never.
+    Errors:  never.
+
+    An element write is not unsafe: an N-D array has no growth policy, so writing a cell cannot
+    change an extent.
+    """
     import dataclasses
     from compiler.analyze.hotloop_diagnostics import (
         _array_key,
@@ -838,15 +993,32 @@ def _nd_collect(node, reads, unsafe, written) -> None:
 
 
 def _bound_names(node) -> set:
-    """Every name BOUND inside `node`: declared locals and the variables of nested
-    loops. A hoisted guard is evaluated before the loop, where none of them exist
-    yet, so a coordinate or offset that mentions one cannot be hoisted — and a
-    coordinate walk whose names are rebound inside cannot trust `g[i, j]`."""
+    """Does:    collects every name BOUND inside a node: declared locals and the variables of nested
+             loops (`var`, `index_var`, coordinates).
+    When:    _rule_a2_read, _rule_a2_nd_coord and _a2_nd_range.
+    Expects: node: a node or list.
+    Returns: the set of names.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A hoisted guard is evaluated before the loop, where none of them exist yet, so a coordinate or
+    offset that mentions one cannot be hoisted — and a coordinate walk whose names are rebound
+    inside cannot trust `g[i, j]`.
+    """
     import dataclasses
 
     out: set = set()
 
     def _w(n):
+        """Does:    adds the names bound in one node and walks its fields.
+        When:    _bound_names; itself.
+        Expects: n: a node, a list, or anything else.
+        Returns: nothing.
+        Mutates: the enclosing set of names.
+        Fails:   never.
+        Errors:  never.
+        """
         if isinstance(n, list):
             for x in n:
                 _w(x)
@@ -870,13 +1042,23 @@ def _bound_names(node) -> set:
 
 
 def _rule_a2_nd_coord(s, types, hot: bool = False) -> int:
-    """A2-nd-coord: inside `FOR (c0, …, cR-1) IN a`, a read `a[c0, …, cR-1]` — the
-    same array, the coordinates in declaration order — is in range by
-    construction: the walk's bounds ARE `a.dim(k)`. No guard is emitted, so the
-    body may be conditional or exit early. Holds while nothing in the body can
-    change `a`'s extents: `a` not reassigned, passed, method-called (`reshapeTo`)
-    or used other than by subscript; for a field array, no call on SELF; and no
-    coordinate name is assigned or rebound. Returns the number stamped."""
+    """Does:    marks unchecked each read `a[c0, …, cR-1]` inside `FOR (c0, …, cR-1) IN a` — the
+             same array, the coordinates in declaration order — which is in range by construction:
+             the walk's bounds ARE `a.dim(k)`.
+    When:    _apply_rules, for an NdForEachStmt; hotloop_diagnostics, with hot=True.
+    Expects: s: the NdForEachStmt. types: the resolved expression types. hot: True when HOTLOOP
+             asks, which only changes the report's tag.
+    Returns: the number of reads stamped.
+    Mutates: each proven read's `unchecked`; stderr, through _why, under EV_LOOP_ELISION_REPORT=1.
+    Fails:   returns 0 when the receiver is not a named N-D array, or the body could change its
+             extents or rebinds a coordinate.
+    Errors:  never.
+
+    No guard is emitted, so the body may be conditional or exit early. It holds while nothing in the
+    body can change `a`'s extents: `a` not reassigned, passed, method-called (`reshapeTo`) or used
+    other than by subscript; for a field array, no call on SELF; and no coordinate name is assigned
+    or rebound.
+    """
     from compiler.analyze.hotloop_diagnostics import _array_key, _calls_on_self
 
     coords = list(getattr(s, "coords", None) or [])
@@ -924,13 +1106,22 @@ def _rule_a2_nd_coord(s, types, hot: bool = False) -> int:
 
 
 def _a2_nd_range(s, var, bound, body, written, types) -> list:
-    """A2-nd-range: an N-D read `a[e0, …]` directly in a counted loop's body. Each
-    coordinate is a RANGE axis (affine `c + var`) or a POINT axis (does not mention
-    `var`; pure, unwritten, bound outside the loop). Stamps each fully-provable
-    read and returns the per-axis obligations `(array, axis, coord, kind)`, minus
-    those D2(b) discharges on a fixed shape. The caller has already required a
-    pure, invariant bound and an exit-free body; the reads are taken from the
-    body's unconditional top-level statements only, as for 1-D."""
+    """Does:    proves each N-D read `a[e0, …]` directly in a counted loop's body, axis by axis: a
+             RANGE axis (affine `c + var`) or a POINT axis (does not mention `var`; pure, unwritten,
+             bound outside the loop).
+    When:    _rule_a2_read; hotloop_diagnostics, for an N-D HOTLOOP.
+    Expects: s: the loop. var: the loop variable. bound: the loop bound. body: its statements.
+             written: the scalars the body writes. types: the resolved expression types.
+    Returns: the per-axis obligations `(array, axis, coord, kind)` still to guard, minus those D2(b)
+             discharges on a fixed shape; empty when nothing is proven.
+    Mutates: each fully provable read's `unchecked`.
+    Fails:   a read with an impure, written, locally bound or unstable coordinate, or a non-affine
+             use of the loop variable, keeps its checks.
+    Errors:  never.
+
+    The caller has already required a pure, invariant bound and an exit-free body; the reads are
+    taken from the body's unconditional top-level statements only, as for 1-D.
+    """
     from compiler.analyze.hotloop_diagnostics import (
         _array_key,
         _calls_on_self,
@@ -1008,15 +1199,33 @@ def _a2_nd_range(s, var, bound, body, written, types) -> list:
 
 
 def _fields_stable(e, unsafe, body) -> bool:
-    """A coordinate evaluated before the loop must mean the same thing inside it.
-    A field it reads (`.k`) can be reassigned in the body, or changed by any call
-    on SELF without being named — either one fails the proof."""
+    """Does:    tells whether a coordinate evaluated before the loop means the same thing inside it.
+    When:    _a2_nd_range, for each coordinate.
+    Expects: e: the coordinate expression. unsafe: the array keys used unsafely in the body. body:
+             the loop body.
+    Returns: True when it reads no field, or when the body makes no call on SELF and every field it
+             reads is a keyed path not used unsafely.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A field it reads (`.k`) can be reassigned in the body, or changed by any call on SELF without
+    being named — either one fails the proof.
+    """
     import dataclasses
     from compiler.analyze.hotloop_diagnostics import _array_key, _calls_on_self
 
     fields: list = []
 
     def _w(n):
+        """Does:    collects the field reads in an expression.
+        When:    _fields_stable; itself.
+        Expects: n: a node, a list, or anything else.
+        Returns: nothing.
+        Mutates: the enclosing list of fields.
+        Fails:   never.
+        Errors:  never.
+        """
         if isinstance(n, FieldAccess):
             fields.append(n)
             return
@@ -1036,10 +1245,18 @@ def _fields_stable(e, unsafe, body) -> bool:
 
 
 def _discharged_nd(s, t, axis, coord, kind, bound, key=None, types=None) -> bool:
-    """D2 for one N-D axis. (a) FOR only, start 0: a RANGE axis at offset 0 whose
-    bound is this array's own `dim(axis)`. (b) a fixed shape `T[d0, d1, …]`: a
-    literal point in `[0, d)`, or — FOR only — a literal range `[c, c + bound)`
-    inside it."""
+    """Does:    decides D2 for one N-D axis: whether its hoisted guard can never fire.
+    When:    _a2_nd_range, for each new axis obligation.
+    Expects: s: the loop. t: the array's type. axis: the axis. coord: the coordinate or offset.
+             kind: `range` or `point`. bound: the loop bound. key: the array's key, or None. types:
+             the resolved expression types, or None.
+    Returns: True for (a) FOR only, start 0: a RANGE axis at offset 0 whose bound is this array's
+             own `dim(axis)`; (b) a fixed shape `T[d0, d1, …]`: a literal point in `[0, d)`, or —
+             FOR only — a literal range `[c, c + bound)` inside it.
+    Mutates: nothing.
+    Fails:   returns False when the axis is not fixed or the coordinate is not a literal.
+    Errors:  never.
+    """
     if (
         kind == "range"
         and isinstance(s, ForStmt)
@@ -1062,22 +1279,38 @@ def _discharged_nd(s, t, axis, coord, kind, bound, key=None, types=None) -> bool
 
 
 def _is_array_type(t) -> bool:
-    """True for a raw `T[]` / `T[N]` / `T[N+]` array — the forms that lower to a
-    backing buffer with `.length()`. An N-D array (`fixed_dims` longer than one
-    axis) is excluded: its subscript is a MultiIndexExpr with a different range
-    obligation per axis, which this rule does not prove."""
+    """Does:    tells whether a type is a raw `T[]` / `T[N]` / `T[N+]` array — the forms that lower
+             to a backing buffer with `.length()`.
+    When:    _rule_a2_read and _extent_read.
+    Expects: t: a ResolvedType, or None.
+    Returns: True for a dynamic array or a one-axis fixed array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    An N-D array (`fixed_dims` longer than one axis) is excluded: its subscript is a MultiIndexExpr
+    with a different range obligation per axis, which this rule does not prove.
+    """
     if is_dynamic_array(t):
         return True
     return is_fixed_array(t) and len(array_dims(t)) == 1
 
 
 def _pure(e, types=None) -> bool:
-    """True when `e` can be re-evaluated at the hoisted check with no observable
-    effect: literals, plain names, field reads, and arithmetic over those. Calls,
-    CREATEs and subscripts are all rejected — a subscript because evaluating it
-    early could itself panic — with one exception, `_extent_read`: an array's own
-    extent (`a->dim(k)`, `xs->size()`), which is what an N-D nest counts to.
-    Admitting it needs the TYPE, so it is recognised only when `types` is given."""
+    """Does:    tells whether an expression can be re-evaluated at the hoisted check with no
+             observable effect: literals, plain names, field reads, and arithmetic over those.
+    When:    _rule_a2_read and _a2_nd_range; hotloop_diagnostics; itself.
+    Expects: e: an expression, or None. types: the resolved expression types, or None.
+    Returns: True for those forms, and — only when `types` is given — for `_extent_read`, an array's
+             own extent (`a->dim(k)`, `xs->size()`), which is what an N-D nest counts to; False for
+             None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Calls, CREATEs and subscripts are all rejected — a subscript because evaluating it early could
+    itself panic.
+    """
     if e is None:
         return False
     n = type(e).__name__
@@ -1100,10 +1333,17 @@ def _pure(e, types=None) -> bool:
 
 
 def _extent_read(e, types):
-    """`a->dim(k)` on an N-D array (k a literal) → ("dim", key, k); `xs->size()` /
-    `xs->length()` on a raw 1-D array → ("len", key, 0); anything else → None.
-    Both are native, side-effect-free reads of the array's own shape — a user
-    class's `dim()` is not, which is why the receiver's TYPE decides."""
+    """Does:    recognises a native, side-effect-free read of an array's own shape.
+    When:    _pure and _discharged_nd.
+    Expects: e: an expression. types: the resolved expression types.
+    Returns: ("dim", key, k) for `a->dim(k)` on an N-D array with k a non-negative literal; ("len",
+             key, 0) for `xs->size()` / `xs->length()` on a raw 1-D array; None otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A user class's `dim()` is not such a read, which is why the receiver's TYPE decides.
+    """
     from compiler.analyze.hotloop_diagnostics import _array_key
 
     if not isinstance(e, MethodCallExpr):
@@ -1125,6 +1365,16 @@ _EXIT_TYPES = ("BreakStmt", "ContStmt", "ReturnStmt", "PanicStmt")
 
 
 def _has_early_exit(stmts, blocks) -> bool:
+    """Does:    tells whether a block, or any block nested in it, holds a BREAK, CONTINUE, RETURN or
+             PANIC.
+    When:    _rule_a2_read, _rule_c3_fill and _rule_a4_dominated_writes; hotloop_diagnostics;
+             itself.
+    Expects: stmts: the statements. blocks: the function that yields a statement's nested blocks.
+    Returns: True when one is found.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for st in stmts:
         if type(st).__name__ in _EXIT_TYPES:
             return True
@@ -1136,7 +1386,19 @@ def _has_early_exit(stmts, blocks) -> bool:
 
 # ── A4 — dominated in-bounds writes (the insertion-sort shift) ─────────────────
 def _rule_a4_dominated_writes(stmts, types) -> None:
-    """Four consecutive statements of one block,
+    """Does:    finds the insertion-sort shift — a checked read of `a[i]`, `j = i - 1`, a `WHILE j
+             >= 0 AND …` loop that shifts `a[j + 1] = …`, then `a[j + 1] = e2` — and marks every
+             such write the PROVEN cell instead of the growing write.
+    When:    _walk_stmts, on every block.
+    Expects: stmts: the block's statements. types: the resolved expression types.
+    Returns: nothing.
+    Mutates: each proven write target's `unchecked`; stderr, through _why, under
+             EV_LOOP_ELISION_REPORT=1.
+    Fails:   any condition of the proof that does not hold leaves every write in that window
+             growing.
+    Errors:  never.
+
+    Four consecutive statements of one block,
 
         S1  T x = a[i]                       // a checked read, so 0 <= i < a.length
         S2  int j = i - 1
@@ -1168,7 +1430,8 @@ def _rule_a4_dominated_writes(stmts, types) -> None:
       • `a` is a 1-D native array (`T[]`), not a fixed or N-D one, and every write
         is a plain `=` at the top level of its block.
     Under `-DEV_VERIFY_ELISION` the proven cell re-checks `0 <= j + 1 < length`
-    and counts a violation, so `run_elision_verify.sh` sees a wrong proof."""
+    and counts a violation, so `run_elision_verify.sh` sees a wrong proof.
+    """
     for k in range(len(stmts) - 3):
         s1, s2, s3, s4 = stmts[k : k + 4]
         a, i = _a4_read_decl(s1, types)
@@ -1222,7 +1485,14 @@ def _rule_a4_dominated_writes(stmts, types) -> None:
 
 
 def _a4_read_decl(st, types):
-    """S1: `T x = a[i]` with `a` a 1-D native array and `i` a plain name → (a, i)."""
+    """Does:    recognises A4's S1: `T x = a[i]` with `a` a 1-D native array and `i` a plain name.
+    When:    _rule_a4_dominated_writes.
+    Expects: st: a statement. types: the resolved expression types.
+    Returns: (a, i); (None, None) for any other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not isinstance(st, VarDecl) or getattr(st, "op", "=") not in ("=", ":="):
         return None, None
     e = getattr(st, "init", None)
@@ -1234,7 +1504,14 @@ def _a4_read_decl(st, types):
 
 
 def _a4_counter_decl(st, i):
-    """S2: `int j = i - 1` → j."""
+    """Does:    recognises A4's S2: `int j = i - 1`.
+    When:    _rule_a4_dominated_writes.
+    Expects: st: a statement. i: S1's index name.
+    Returns: j; None for any other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not isinstance(st, VarDecl) or getattr(st, "op", "=") != "=":
         return None
     e = getattr(st, "init", None)
@@ -1250,7 +1527,14 @@ def _a4_counter_decl(st, i):
 
 
 def _a4_is_shift_target(st, a, j) -> bool:
-    """`a[j + 1] = e` — a plain store, index exactly `j + 1`."""
+    """Does:    recognises `a[j + 1] = e`: a plain store, index exactly `j + 1`.
+    When:    _rule_a4_dominated_writes.
+    Expects: st: a statement. a: the array's name. j: the counter's name.
+    Returns: True for that store.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not (isinstance(st, IndexedAssignStmt) and st.op == "="):
         return False
     t = st.target
@@ -1267,7 +1551,14 @@ def _a4_is_shift_target(st, a, j) -> bool:
 
 
 def _a4_is_unit_decrement(st, j) -> bool:
-    """`j = j - 1`."""
+    """Does:    recognises `j = j - 1`.
+    When:    _rule_a4_dominated_writes.
+    Expects: st: a statement. j: the counter's name.
+    Returns: True for that assignment.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not (isinstance(st, AssignStmt) and st.name == j and not st.chain and st.op == "="):
         return False
     x = st.expr
@@ -1281,7 +1572,14 @@ def _a4_is_unit_decrement(st, j) -> bool:
 
 
 def _a4_guard_floor(cond, j) -> bool:
-    """The guard is `j >= 0`, or an AND chain whose FIRST conjunct is `j >= 0`."""
+    """Does:    tells whether a guard is `j >= 0`, or an AND chain whose FIRST conjunct is `j >= 0`.
+    When:    _rule_a4_dominated_writes.
+    Expects: cond: the WHILE condition. j: the counter's name.
+    Returns: True for those forms.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while isinstance(cond, BinaryExpr) and cond.op in ("&&", "AND", "and"):
         cond = cond.left
     return (
@@ -1294,7 +1592,15 @@ def _a4_guard_floor(cond, j) -> bool:
 
 
 def _a4_subscript_refs(node, a) -> int:
-    """How many IndexExprs in the subtree have `a` (a bare name) as their object."""
+    """Does:    counts the IndexExprs in a subtree whose object is the bare name `a`, skipping the
+             plan fields this pass stamps.
+    When:    _rule_a4_dominated_writes and _rule_window_scan; itself.
+    Expects: node: a node, a list, or anything else. a: the array's name.
+    Returns: the count.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     if isinstance(node, list):
@@ -1322,7 +1628,15 @@ def _a4_subscript_refs(node, a) -> int:
 
 
 def _a4_count_writes(node, a) -> int:
-    """How many IndexedAssignStmts anywhere in the subtree store into `a[...]`."""
+    """Does:    counts the IndexedAssignStmts anywhere in a subtree that store into `a[...]`,
+             skipping the plan fields this pass stamps.
+    When:    _rule_a4_dominated_writes and _rule_window_scan; itself.
+    Expects: node: a node, a list, or anything else. a: the array's name.
+    Returns: the count.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     if isinstance(node, list):
@@ -1351,9 +1665,16 @@ def _a4_count_writes(node, a) -> int:
 
 
 def _a4_writes(node, name) -> bool:
-    """True when anything in the subtree assigns `name` — `=`, `:=`, `=@`, a
-    compound assignment, a multi-assign slot, `++`/`--`, or a
-    declaration that shadows it."""
+    """Does:    tells whether anything in a subtree assigns `name`: `=`, `:=`, `=@`, a compound
+             assignment, a multi-assign slot, `++`/`--`, or a declaration that shadows it.
+    When:    _rule_a4_dominated_writes, _rule_window_scan, _window_shape and _window_start_ok;
+             itself.
+    Expects: node: a node, a list, or anything else. name: the name.
+    Returns: True when such a write is found.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     if isinstance(node, list):
@@ -1384,7 +1705,16 @@ def _a4_writes(node, name) -> bool:
 
 # ── A5 — the window scan's read (substring search) ─────────────────────────────
 def _rule_window_scan(stmts, types) -> None:
-    """The naive substring scan, in one block:
+    """Does:    finds the naive substring scan and marks each read `hay[i + j]` in its inner loop
+             the proven cell (A5): statically in bounds, with no up-front check.
+    When:    _walk_stmts, on every block.
+    Expects: stmts: the block's statements. types: the resolved expression types.
+    Returns: nothing.
+    Mutates: each proven read's `unchecked`; stderr, through _why, under EV_LOOP_ELISION_REPORT=1.
+    Fails:   any condition of the proof that does not hold leaves the reads checked.
+    Errors:  never.
+
+    The naive substring scan, in one block:
 
         T n = hay.length                     // P: cached before the loop
         …                                    // nothing here names `hay`; `n` not written
@@ -1411,8 +1741,9 @@ def _rule_window_scan(stmts, types) -> None:
       length is the length P read.
     → the read is the proven cell (`unchecked` → IrProvenReadAt). The adds keep
     their overflow checks: proving those needs a runtime test (a versioned loop),
-    which is separate work (Brian, 2026-11-11). Under `-DEV_VERIFY_ELISION` the
-    proven cell re-checks its bounds."""
+    which is separate work. Under `-DEV_VERIFY_ELISION` the
+    proven cell re-checks its bounds.
+    """
     for p, dp in enumerate(stmts):
         if not (isinstance(dp, VarDecl) and getattr(dp, "op", "=") == "="):
             continue
@@ -1459,8 +1790,15 @@ def _rule_window_scan(stmts, types) -> None:
 
 
 def _window_shape(outer, n):
-    """(i, B, nl, (inner, j), reads, i increment exprs, j increment expr) when
-    `outer` is the window scan over a bound `n - nl`, else None."""
+    """Does:    recognises the window scan's loops over a bound `n - nl`.
+    When:    _rule_window_scan, for each WHILE after the cached length.
+    Expects: outer: the outer WhileStmt. n: the name caching the haystack's length.
+    Returns: (i, the bound, nl, (inner loop, j), the `hay[i + j]`-shaped reads, i's increment
+             expressions, j's increment expression); None when the shape does not match.
+    Mutates: nothing.
+    Fails:   returns None for any other shape.
+    Errors:  never.
+    """
     c = outer.cond
     if not (isinstance(c, BinaryExpr) and c.op in ("<=", "<") and isinstance(c.left, VarRef)):
         return None
@@ -1522,7 +1860,14 @@ def _window_shape(outer, n):
 
 
 def _a4_is_unit_increment(st, v) -> bool:
-    """`v = v + 1`."""
+    """Does:    recognises `v = v + 1`.
+    When:    _window_shape.
+    Expects: st: a statement. v: the variable's name.
+    Returns: True for that assignment.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not (isinstance(st, AssignStmt) and st.name == v and not st.chain and st.op == "="):
         return False
     x = st.expr
@@ -1536,7 +1881,16 @@ def _a4_is_unit_increment(st, v) -> bool:
 
 
 def _window_reads(node, i, j, out) -> None:
-    """Every IndexExpr whose index is exactly `i + j` (a plain-name array)."""
+    """Does:    collects every IndexExpr over a plain-name array whose index is exactly `i + j`,
+             skipping the plan fields this pass stamps.
+    When:    _window_shape; itself.
+    Expects: node: a node, a list, or anything else. i, j: the two loop variables. out: the list to
+             append to.
+    Returns: nothing.
+    Mutates: out.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     if isinstance(node, list):
@@ -1571,7 +1925,15 @@ def _window_reads(node, i, j, out) -> None:
 
 
 def _window_start_ok(between, i) -> bool:
-    """`i` is declared in `between` with an integer literal >= 0 and not written after."""
+    """Does:    tells whether `i` is declared in `between` with an integer literal >= 0 and not
+             written after.
+    When:    _rule_window_scan.
+    Expects: between: the statements between the cached length and the loop. i: the outer variable.
+    Returns: True when that holds; False when `i` is not declared there.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for k, d in enumerate(between):
         if isinstance(d, VarDecl) and d.name == i:
             v = const_int(getattr(d, "init", None))
@@ -1581,16 +1943,26 @@ def _window_start_ok(between, i) -> bool:
 
 # ── A3-ACC — the loop accumulator ────────────────────────────────────────────
 def _a3_census(s, ctx) -> None:
-    """One `A3CENSUS` line per (loop, accumulator) on stderr: how many accumulate
+    """Does:    prints one `A3CENSUS` line per (loop, accumulator) on stderr: how many accumulate
+             SITES the variable has in this body, and the distinct addends.
+    When:    _rule_a3_accumulator, under EV_A3_CENSUS=1.
+    Expects: s: the WHILE loop. ctx: accumulator name -> declaration.
+    Returns: nothing.
+    Mutates: stderr.
+    Fails:   never.
+    Errors:  never.
+
+    One `A3CENSUS` line per (loop, accumulator) on stderr: how many accumulate
     SITES the variable has in this body, and the distinct addends. Uses the
     prover's own `_accumulates`, so the census cannot be more generous than the
     thing it measures. Off unless EV_A3_CENSUS=1.
 
-    Answers the question the A3 proof now turns on (gh #156): a multi-site
+    Answers the question the A3 proof now turns on: a multi-site
     accumulator is proven against the SUM of its addends, so a change that
     silently grows the site count changes what must be proven. Measured
-    2026-08-03: 808 records corpus-wide, 803 single-site, 5 multi-site, of which
-    2 had differing addends (DateTime `i` x8, UTFCodec `i` x2)."""
+    on the corpus: 808 records, 803 single-site, 5 multi-site, of which
+    2 had differing addends (DateTime `i` x8, UTFCodec `i` x2).
+    """
     import sys
     from collections import defaultdict
 
@@ -1602,15 +1974,32 @@ def _a3_census(s, ctx) -> None:
 
 
 def _fmt_addend(e) -> str:
-    """A short, stable label for an addend expression: the literal when it is a
-    constant, else the node kind — enough to see whether sites agree."""
+    """Does:    labels an addend expression briefly and stably: the literal when it is a constant,
+             else the node kind — enough to see whether sites agree.
+    When:    _a3_census.
+    Expects: e: the addend expression.
+    Returns: the literal as text, or `<Kind>`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     c = const_int(e)
     return str(c) if c is not None else "<%s>" % type(e).__name__
 
 
 def _rule_a3_accumulator(s: WhileStmt, types, ctx: dict, n_enclosing: int = 1) -> None:
-    """`WHILE i < n DO { … total = total + E … }` — prove `total + E` cannot
-    overflow `total`'s declared width, across EVERY iteration.
+    """Does:    proves an accumulate `total = total + E` in `WHILE i < n DO { … }` cannot overflow
+             `total`'s declared width across EVERY iteration, and marks every site of it unchecked.
+    When:    _apply_rules, for a WhileStmt.
+    Expects: s: the WhileStmt. types: the resolved expression types. ctx: accumulator name -> its
+             local declaration. n_enclosing: the product of the enclosing loops' trip bounds.
+    Returns: nothing.
+    Mutates: each proven accumulate's `unchecked`; stderr, through _why, under
+             EV_LOOP_ELISION_REPORT=1; stderr under EV_A3_CENSUS=1.
+    Fails:   leaves every check when the guard is not counted, the bound is not a positive integer,
+             the accumulator is not a local scalar of this body, is written by anything else, or an
+             addend mentions it, or the result escapes the width.
+    Errors:  never.
 
     THE PROOF. Let N bound the loop's trip count and E the per-iteration addend.
     After k <= N iterations `total` lies in
@@ -1624,7 +2013,11 @@ def _rule_a3_accumulator(s: WhileStmt, types, ctx: dict, n_enclosing: int = 1) -
     SCALAR declared in this method. That single requirement discharges aliasing
     entirely — scalars cannot alias in Envzn (the invariant hotloop_diagnostics
     already relies on) and no callee can reach a local scalar, which is why
-    MODIFY calls in the body need no analysis here."""
+    MODIFY calls in the body need no analysis here.
+
+    The trip bound is the PRODUCT across enclosing loops and the addend the SUM across sites in one
+    body: both over-approximations, the conservative direction.
+    """
     var, bound = _counted_guard(s.cond)
     if var is None:
         return
@@ -1644,7 +2037,7 @@ def _rule_a3_accumulator(s: WhileStmt, types, ctx: dict, n_enclosing: int = 1) -
     n_hi = n_enclosing * n_hi
     if _A3_CENSUS:
         _a3_census(s, ctx)
-    # SOUNDNESS (gh #156): group by ACCUMULATOR, not by site. An accumulator may
+    # SOUNDNESS: group by ACCUMULATOR, not by site. An accumulator may
     # be written at SEVERAL accumulate sites in one body — `DateTime` advances
     # `i` at eight, with addends 4/3/2/2/2/2/2/1 — and `_only_accumulate_writes`
     # admits that, because every write there IS an accumulate. Proving one site
@@ -1702,10 +2095,18 @@ def _rule_a3_accumulator(s: WhileStmt, types, ctx: dict, n_enclosing: int = 1) -
 
 
 def _accumulates(stmts, ctx):
-    """Yield (name, addend_expr) for every `x = x + E` in this block, STOPPING at
-    a nested loop: that loop is walked separately and its accumulates are proven
-    against the multiplied trip bound. Recursing past it here would prove them
-    against this loop's bound alone, which is the unsound reading."""
+    """Does:    yields (name, addend) for every `x = x + E` in a block, STOPPING at a nested loop.
+    When:    _rule_a3_accumulator and _a3_census; itself.
+    Expects: stmts: the block's statements. ctx: unused here.
+    Returns: a generator of pairs.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A nested loop is walked separately and its accumulates are proven against the multiplied trip
+    bound. Recursing past it here would prove them against this loop's bound alone, which is the
+    unsound reading.
+    """
     for st in stmts:
         if _is_loop(st):
             continue
@@ -1724,13 +2125,19 @@ def _accumulates(stmts, ctx):
 
 
 def _accum_exprs(stmts, acc):
-    """EVERY `acc + E` BinaryExpr node for accumulator `acc` — one per site.
+    """Does:    yields EVERY `acc + E` BinaryExpr for accumulator `acc`: one per site.
+    When:    _rule_a3_accumulator, stamping a proven accumulator; itself.
+    Expects: stmts: the block's statements. acc: the accumulator's name.
+    Returns: a generator of BinaryExpr nodes.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Replaces the singular `_accum_expr`, which returned the FIRST match (gh
-    #156). Matching is by accumulator NAME only, so with several sites the node
-    returned need not be the one whose addend was proved; the caller now proves
-    the summed contribution and stamps them all, which makes name-matching
-    unambiguous again."""
+    Replaces the singular `_accum_expr`, which returned the FIRST match. Matching is by
+    accumulator NAME only, so with several sites the node returned need not be the one whose addend
+    was proved; the caller now proves the summed contribution and stamps them all, which makes
+    name-matching unambiguous again.
+    """
     for st in stmts:
         if (
             isinstance(st, AssignStmt)
@@ -1746,6 +2153,15 @@ def _accum_exprs(stmts, acc):
 
 
 def _only_accumulate_writes(stmts, acc: str) -> bool:
+    """Does:    tells whether every statement named `acc` in a block, nested blocks included, is the
+             accumulate `acc = acc + E`.
+    When:    _rule_a3_accumulator.
+    Expects: stmts: the block's statements. acc: the accumulator's name.
+    Returns: True when no other write is found.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for st in stmts:
         if getattr(st, "name", None) == acc:
             if not (
@@ -1765,6 +2181,15 @@ def _only_accumulate_writes(stmts, acc: str) -> bool:
 
 
 def _mentions(e, name: str) -> bool:
+    """Does:    tells whether an expression mentions `name`, through its operands, object, index and
+             call arguments.
+    When:    _rule_a3_accumulator, testing each addend; itself.
+    Expects: e: an expression. name: the name.
+    Returns: True when a VarRef of that name is found.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(e, VarRef) and e.name == name:
         return True
     for attr in ("left", "right", "expr", "obj", "index"):
@@ -1779,7 +2204,17 @@ def _mentions(e, name: str) -> bool:
 
 # ── A1 — the induction-variable increment ────────────────────────────────────
 def _rule_a1_induction_increment(s: WhileStmt, types) -> None:
-    """`WHILE i < n DO { … i = i + c … }` — prove `i + c` cannot overflow.
+    """Does:    proves the induction increment `i = i + 1` under `WHILE i < n` cannot overflow, and
+             marks it unchecked.
+    When:    _apply_rules, for a WhileStmt.
+    Expects: s: the WhileStmt. types: the resolved expression types.
+    Returns: nothing.
+    Mutates: each proven increment's `unchecked`; stderr, through _why, under
+             EV_LOOP_ELISION_REPORT=1.
+    Fails:   leaves the check when the guard is not `i < n`, the bound has no integer-primitive
+             type, `i` is written otherwise, there is no increment, or the increment's width
+             differs from the bound's.
+    Errors:  never.
 
     THE PROOF, and why it is restricted to `<`:
       reaching the increment means the guard held, so `i < n`, i.e. `i <= n - 1`.
@@ -1836,11 +2271,18 @@ def _rule_a1_induction_increment(s: WhileStmt, types) -> None:
 
 
 def _why(s, msg: str) -> None:
-    """Report a proof outcome. Silent unless EV_LOOP_ELISION_REPORT=1 — the
-    automatic pass never speaks on failure (unprovable is the normal case), but a
-    developer asking "why did this loop not get optimized?" needs an answer, and
-    that question is exactly what the drafted hotloop-report design exists to
-    serve."""
+    """Does:    reports a proof outcome on stderr, under EV_LOOP_ELISION_REPORT=1.
+    When:    every rule in this file, on success and on failure.
+    Expects: s: the statement, for its line. msg: the outcome.
+    Returns: nothing.
+    Mutates: stderr.
+    Fails:   says nothing unless the switch is on.
+    Errors:  never.
+
+    The automatic pass never speaks on failure (unprovable is the normal case), but a developer
+    asking "why did this loop not get optimized?" needs an answer, and that question is exactly what
+    the drafted hotloop-report design exists to serve.
+    """
     if _REPORT:
         import sys
 
@@ -1848,10 +2290,18 @@ def _why(s, msg: str) -> None:
 
 
 def _counted_guard(cond):
-    """`i < n` -> (name, bound_expr). Anything else -> (None, None).
+    """Does:    reads a counted guard `i < n`.
+    When:    _rule_a2_read, _fill_loop_shape, _rule_a3_accumulator, _rule_a1_induction_increment,
+             _trip_bound and _survey_a2.
+    Expects: cond: a condition, or None.
+    Returns: (name, bound expression); (None, None) for anything else.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `<=` is rejected here, at the single place the guard is interpreted, so no
-    later rule can accidentally inherit the weaker fact."""
+    `<=` is rejected here, at the single place the guard is interpreted, so no later rule can
+    accidentally inherit the weaker fact.
+    """
     if not isinstance(cond, BinaryExpr) or cond.op != "<":
         return (None, None)
     if not isinstance(cond.left, VarRef):
@@ -1860,10 +2310,17 @@ def _counted_guard(cond):
 
 
 def _only_increment_writes(stmts, var: str, out: list) -> bool:
-    """True when every write to `var` in the body is `var = var + 1`, collecting
-    those increment expressions into `out`. Any other assignment, any `++`/`--`,
-    or any nested-scope write returns False — a reassigned loop variable has no
-    provable range."""
+    """Does:    tells whether every write to `var` in a block is `var = var + 1`, collecting those
+             increments.
+    When:    _rule_a2_read, _rule_a1_induction_increment, _window_shape and _survey_a2; itself.
+    Expects: stmts: the block's statements. var: the loop variable. out: the list to append each
+             increment's BinaryExpr to.
+    Returns: True when no other write is found.
+    Mutates: out.
+    Fails:   returns False for any other assignment, any `++`/`--`, or any nested-scope write: a
+             reassigned loop variable has no provable range.
+    Errors:  never.
+    """
     for s in stmts:
         if isinstance(s, AssignStmt) and s.name == var and not s.chain:
             e = s.expr
@@ -1891,15 +2348,23 @@ def _only_increment_writes(stmts, var: str, out: list) -> bool:
     return True
 
 
-# `_stmt_child_blocks` DELETED here 2026-08-02 (gh #155) — imported from
-# hotloop_diagnostics at the top of this module instead. See the note there.
+# `_stmt_child_blocks` is imported from hotloop_diagnostics at the top of this
+# module, not defined here. See the note there.
 
 
 def _local_scalar_decls(stmts):
-    """Every `VarDecl` in this method body, at any nesting depth, whose declared
-    type is an integer primitive and whose binding op is a plain `=`. `:=` (move
-    / deep copy) and `=@` (non-owning bind) are excluded: neither is a plain
-    scalar value slot."""
+    """Does:    yields every VarDecl in a body, at any nesting depth, whose declared type is an
+             integer primitive and whose binding op is a plain `=`.
+    When:    elide_loops, building the accumulator candidates; itself.
+    Expects: stmts: the body's statements.
+    Returns: a generator of VarDecl nodes.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    `:=` (move / deep copy) and `=@` (non-owning bind) are excluded: neither is a plain scalar value
+    slot.
+    """
     for st in stmts:
         if (
             isinstance(st, VarDecl)
@@ -1926,14 +2391,28 @@ _LOOP_TYPES = (
 
 
 def _is_loop(s) -> bool:
+    """Does:    tells whether a statement is a loop.
+    When:    _accumulates and _trip_bound.
+    Expects: s: a statement.
+    Returns: True for any loop statement kind in _LOOP_TYPES.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return type(s).__name__ in _LOOP_TYPES
 
 
 def _trip_bound(s, types) -> int:
-    """An UPPER BOUND on how many times `s`'s body runs, for the enclosing-product.
-    A recognised counted `WHILE i < n` contributes hi(RANGE(n)); ANY other loop —
-    and any non-loop — contributes the widest signed bound, which makes the
-    product saturate and every enclosing proof fail closed."""
+    """Does:    bounds from above how many times a statement's body runs, for the enclosing product.
+    When:    _walk_stmts, on entering each statement's blocks.
+    Expects: s: a statement. types: the resolved expression types.
+    Returns: 1 for a non-loop; hi(RANGE(n)) for a counted `WHILE i < n` with a positive integer
+             bound; 2^63 for any other loop, which saturates the product so every enclosing proof
+             fails closed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not _is_loop(s):
         return 1
     if isinstance(s, WhileStmt):
@@ -1947,14 +2426,22 @@ def _trip_bound(s, types) -> int:
 
 # ── A2 survey (measurement only — stamps nothing) ────────────────────────────
 def _survey_a2(s) -> None:
-    """Tally bounds-elision candidates at one loop.
+    """Does:    tallies the bounds-elision candidates at one loop, stamping nothing.
+    When:    _apply_rules, under EV_LOOP_ELISION_SURVEY=1.
+    Expects: s: a statement.
+    Returns: nothing.
+    Mutates: stderr: one `A2SURVEY` line per counted loop.
+    Fails:   prints nothing for a statement that is not a counted loop or whose loop variable is
+             reassigned.
+    Errors:  never.
 
     A candidate is a subscript READ whose index is affine in the loop variable
     over an array that is never written / aliased / method-called in the body —
     the same four conditions hotloop_diagnostics._prove_for enforces, reused
     verbatim so the survey cannot be more optimistic than the real prover.
 
-    Emits one `A2SURVEY` line per loop on stderr; the caller aggregates."""
+    Emits one `A2SURVEY` line per loop on stderr; the caller aggregates.
+    """
     import sys
     from compiler.analyze.hotloop_diagnostics import (
         _collect,
@@ -2013,4 +2500,12 @@ def _survey_a2(s) -> None:
 
 
 def _is_zero_lit(e) -> bool:
+    """Does:    tells whether an expression is the integer constant 0.
+    When:    _rule_a2_read, _fill_loop_shape, _window_shape and _survey_a2.
+    Expects: e: an expression, or None.
+    Returns: True when const_int gives 0.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return const_int(e) == 0

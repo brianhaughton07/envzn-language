@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/driver/foreign_resolution.py — a dependency's FOREIGN name, `.headers`
-# first, then `.evir` (plan Phase 5; Brian, 2026-10-14).
+# first, then `.evir`.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -45,13 +45,29 @@ _NOMINAL = {
 
 
 def _typeref(rt) -> TypeRef | None:
-    """The TypeRef a FOREIGN signature slot was written as, or None."""
+    """Does:    turns one FOREIGN signature slot's ResolvedType back into the TypeRef it was
+             written as.
+    When:    _param and foreign_decl_of, converting an `.evir` bind; and itself, for an
+             array's element or a reference's referent.
+    Expects: rt: the slot's ResolvedType, or None.
+    Returns: a new TypeRef: `void`; a generic bind's own type parameter by name; a
+             nominal type with no type arguments, keeping its runtime adjectives (sorted);
+             an array of one of those, `is_array` set; a REFERENCE or MUTABLE REFERENCE to
+             one, the matching flag set.
+    Mutates: nothing outside the TypeRef it builds.
+    Fails:   returns None for None and for every shape it does not model: a nominal type
+             with type arguments, an array of arrays, any other kind or reference shape.
+    Errors:  never.
+
+    `UNSAFE.MUTEX` is `MUTEX` with an adjective; dropping it named a type that does
+    not exist (E2103 in every consumer of `Mutex[T]`), so the adjectives are kept.
+    """
     if rt is None:
         return None
     if rt.kind is TypeKind.VOID:
         return TypeRef(name="void")
     if rt.kind is TypeKind.TYPE_PARAM and rt.decl is not None:
-        # a generic bind's own `T` (`LOAD T out`, `LAYOUT OF T`; §16, §19.2)
+        # a generic bind's own `T` (`LOAD T out`, `LAYOUT OF T`)
         return TypeRef(name=rt.decl.name)
     if rt.kind in _NOMINAL and rt.decl is not None and not rt.args:
         # `UNSAFE.MUTEX` is `MUTEX` with an adjective; dropping it named a type that
@@ -80,6 +96,15 @@ def _typeref(rt) -> TypeRef | None:
 
 
 def _param(ip) -> Param | None:
+    """Does:    turns one `.evir` bind parameter (or extra return) into the analyzer's Param.
+    When:    foreign_decl_of, for each of a bind's params and extra_returns.
+    Expects: ip: the bind's IR parameter, with name, type, variadic, is_load, ref_shape.
+    Returns: a Param carrying the name, the TypeRef, variadic, LOAD, and the REFERENCE /
+             MUTABLE REFERENCE mode from `ref_shape`.
+    Mutates: nothing.
+    Fails:   returns None when _typeref cannot model the parameter's type.
+    Errors:  never.
+    """
     t = _typeref(ip.type)
     if t is None:
         return None
@@ -94,16 +119,37 @@ def _param(ip) -> Param | None:
 
 
 def _fact(f) -> Param:
-    """A generic bind's compiler-filled parameter, as the parser records it."""
+    """Does:    rebuilds a generic bind's compiler-filled parameter (a fact such as
+             `LAYOUT OF T`) as the parser records it: named `<kind>Of<T>`.
+    When:    foreign_decl_of, for each of a bind's facts.
+    Expects: f: the IR fact, with kind, pos and a type whose `decl` names the parameter.
+    Returns: a Param with `fact` and `fact_pos` set; the type name falls back to `T` when
+             the fact's type has no declaration.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     tname = f.type.decl.name if f.type.decl is not None else "T"
     return Param(name=f"{f.kind}Of{tname}", type=TypeRef(name=tname), fact=f.kind, fact_pos=f.pos)
 
 
 def foreign_decl_of(bind, module: str) -> ForeignDecl | None:
-    """An `IrForeignBind` as the declaration the analyzer reads, or None when its
-    signature carries a shape `_typeref` does not model."""
+    """Does:    converts an `IrForeignBind` from a dependency's `.evir` into the ForeignDecl
+             the analyzer reads.
+    When:    resolve_foreign, once `.headers` has no answer; also
+             tests/test_foreign_evir_fallback.py.
+    Expects: bind: the IrForeignBind. module: the dependency's name, recorded as
+             `resolved_from="evir:<module>"`.
+    Returns: the ForeignDecl, `is_bind` set; a `RETURNS [MUTABLE] REFERENCE T` names its
+             referent and carries the mode in its own flags. Line 0 and source ""
+             when the bind has no span.
+    Mutates: nothing.
+    Fails:   returns None when the return type, a parameter or an extra return carries a
+             shape _typeref does not model: never a guessed TypeRef.
+    Errors:  never.
+    """
     # `RETURNS [MUTABLE] REFERENCE T` is stored as the borrow; the declaration
-    # names its referent and carries the mode in its own flags (§2.1)
+    # names its referent and carries the mode in its own flags
     ret = _typeref(
         bind.return_type.inner if bind.returns_ref is not RefShape.NONE else bind.return_type
     )
@@ -134,7 +180,19 @@ def foreign_decl_of(bind, module: str) -> ForeignDecl | None:
 
 
 def resolve_foreign(name: str, headers_program, sidecar) -> ForeignDecl | None:
-    """`name` as one dependency declares it: its `.headers` first, its `.evir` second."""
+    """Does:    finds the FOREIGN BIND `name` as one dependency declares it: its `.headers`
+             first, its `.evir` second.
+    When:    the closure dependency_foreign_resolver returns, on a cache miss; also
+             tests/test_foreign_evir_fallback.py.
+    Expects: name: the bind's name. headers_program: the dependency's parsed `.headers`
+             Program, or None. sidecar: its `.evir` SidecarIndex, or None.
+    Returns: the published ForeignDecl when `.headers` has a bind of that name; otherwise
+             foreign_decl_of the `.evir` bind.
+    Mutates: nothing.
+    Fails:   returns None when neither artifact has the bind, when there is no sidecar, or
+             when the `.evir` bind's signature is not modelled.
+    Errors:  never.
+    """
     for fd in getattr(headers_program, "foreigns", None) or ():
         if fd.name == name and getattr(fd, "is_bind", False):
             return fd
@@ -145,12 +203,33 @@ def resolve_foreign(name: str, headers_program, sidecar) -> ForeignDecl | None:
 
 
 def dependency_foreign_resolver(dep_programs: dict, dep_sidecars: dict):
-    """A callable `(module, name) -> ForeignDecl | None` over every dependency, for
-    the analyzer (which may not import `evir/`). Answers are memoized: a template
-    instantiated twenty times asks for the same bind twenty times."""
+    """Does:    builds the analyzer's FOREIGN resolver: a callable
+             `(module, name) -> ForeignDecl | None` over every dependency.
+    When:    module_build.compile_module and single_file.compile_file, and the `evc`
+             script, when they hand the analyzer its `foreign_resolver`; the analyzer
+             (which may not import `evir/`) calls it from
+             templates/crossmodule.dependency_foreigns.
+    Expects: dep_programs: dependency name -> parsed `.headers` Program, or None.
+             dep_sidecars: dependency name -> SidecarIndex, or None.
+    Returns: the resolver closure. Answers are memoized: a template instantiated twenty
+             times asks for the same bind twenty times.
+    Mutates: nothing here; the closure fills its own memo.
+    Fails:   never; the closure returns None for an unknown module or bind.
+    Errors:  never.
+    """
     memo: dict = {}
 
     def resolve(module: str, name: str) -> ForeignDecl | None:
+        """Does:    answers one `(module, name)` FOREIGN lookup, through the memo.
+        When:    templates/crossmodule.dependency_foreigns, for each bind a dependency's
+                 template instance calls.
+        Expects: module: the dependency that declares the bind. name: the bind's name.
+        Returns: resolve_foreign's answer for that dependency, cached per pair.
+        Mutates: the memo, on the first ask for a pair.
+        Fails:   returns None (and caches it) when the module is not a dependency or the
+                 bind is not found or not modelled.
+        Errors:  never.
+        """
         key = (module, name)
         if key not in memo:
             memo[key] = resolve_foreign(

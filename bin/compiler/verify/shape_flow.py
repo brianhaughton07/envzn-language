@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/verify/shape_flow.py — #48 #1b-C: the verify-phase SHAPE-MATCH invariant.
+# compiler/verify/shape_flow.py — the verify-phase SHAPE-MATCH invariant.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -10,16 +10,17 @@
 # build_ir) is BRIDGEABLE to the shape the parameter requires (`param_value_shape`).
 # An unbridgeable edge is exactly the class of defect where the emitter would lower
 # a value into a slot whose C++ shape it does not fit — clang then rejects it
-# (#302/#305 borrow-ABI family, #304 "emitter emitted illegal C++"). Catching it
+# (the borrow-ABI family: the emitter emitting illegal C++). Catching it
 # HERE turns a clang-error (E9028, downstream, opaque) into a located compiler-
 # internal diagnostic, the analog of clang's own "reference cannot bind" rule.
 #
 # SAFETY: additive and golden-neutral. The bridge relation accepts every transition
 # the object-shape adapter already performs, so every edge the current corpus emits
 # passes — the invariant fires only on genuinely-unbridgeable IR (a future shape
-# regression), never on clean code. First-party only: callee params are resolved
-# from `evir.root`'s own methods; a call whose callee can't be resolved (a dep
-# method — the whole-program tier is freeze-gated on the .evir sidecar — or a free
+# regression), never on clean code. Enforcement is root-only: run_verify passes
+# no deps, so callee params are resolved from `evir.root`'s own methods (the
+# `EV_SHAPE_DEPS` census indexes deps; see the ENFORCEMENT STAYS ROOT-ONLY note in
+# verify/driver.py). A call whose callee can't be resolved (a dep method, a free
 # function / FOREIGN / lambda) is UNDECIDABLE here and skipped, exactly as
 # escape_flow leaves PARAM/UNKNOWN to the structural verdict.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -51,8 +52,8 @@ if TYPE_CHECKING:
 #                           (no object to point at → address-of-temporary).
 #   • consumer OWNING     — ONLY from OWNING (identity/move). A BORROW raw pointer
 #                           cannot become an owning handle without an explicit
-#                           clone/adopt (#302), nor can a value-ref — THIS is the
-#                           defect class the invariant catches (#302/#305 family).
+#                           clone/adopt, nor can a value-ref — THIS is the
+#                           defect class the invariant catches.
 def _bridgeable(producer: ValueShape, consumer: ValueShape, arg_type=None) -> bool:
     """Does:    decides whether a producer shape can be lowered into a consumer shape (the
              bridge relation above).
@@ -61,7 +62,7 @@ def _bridgeable(producer: ValueShape, consumer: ValueShape, arg_type=None) -> bo
              shape. arg_type: the argument's ResolvedType, or None.
     Returns: True for a VALUE or VALUE_REF consumer; for BORROW, True unless the producer
              is a bare VALUE — which still bridges when it is a VALUE CLASS, a 1-D array
-             or an SSO array (its address is taken, gh #420); for OWNING, True only from
+             or an SSO array (its address is taken); for OWNING, True only from
              OWNING.
     Mutates: nothing.
     Fails:   a VALUE producer with no `arg_type` never bridges to BORROW.
@@ -72,11 +73,11 @@ def _bridgeable(producer: ValueShape, consumer: ValueShape, arg_type=None) -> bo
     if consumer is ValueShape.BORROW:
         # A VALUE CLASS value bridges to a borrow: the emitter takes its address
         # (`a.equals(&b)`) or, for a temporary, `_ev_borrow_of(VPt(4))` — so
-        # `a->equals(b)` against `equals(REFERENCE VPt other)` lowers (gh #420).
+        # `a->equals(b)` against `equals(REFERENCE VPt other)` lowers.
         if producer is ValueShape.VALUE and arg_type is not None:
             from compiler.common.resolved_type import TypeKind
 
-            # A 1-D array IS the value class `NativeArray[T]` (§19.2): it borrows the
+            # A 1-D array IS the value class `NativeArray[T]`: it borrows the
             # same way, by its address.
             if arg_type.kind in (TypeKind.ARRAY, TypeKind.SSO_ARRAY):
                 return True

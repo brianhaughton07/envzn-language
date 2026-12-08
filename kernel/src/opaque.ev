@@ -1,135 +1,80 @@
-// opaque.ev
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
+/*
+ opaque.ev — the opaque primitive, a type-erased value.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 
 MODULE ENVZN
 
-// OpaqueType — one arm per kind. `obj` is the only owning arm; it is written
-// only into an Opaque that holds nothing (E6111) and released by CLEANUP.
+/// The storage of an opaque: one arm per kind of payload.
+///
+/// obj is the only owning arm. It is written only into an opaque that holds
+/// nothing (E6111), and CLEANUP releases it.
 UNION OpaqueType {
-    int8 i8
-    int16 i16
-    int32 i32
-    int64 i64
-    int128 i128
-    uint8 u8
-    uint16 u16
-    uint32 u32
-    uint64 u64
-    uint128 u128
-    float32 f32
-    float64 f64
-    boolean b
-    char8 c8
-    char16 c16
-    char32 c
-    binary o
-    number n
-    complex z
-    decimal128 d
-    UNSAFE.HANDLE h
-    Cloneable obj
+    int8 i8         WHEN OpaqueKind.INT8
+    int16 i16       WHEN OpaqueKind.INT16
+    int32 i32       WHEN OpaqueKind.INT32
+    int64 i64       WHEN OpaqueKind.INT64
+    int128 i128     WHEN OpaqueKind.INT128
+    uint8 u8        WHEN OpaqueKind.UINT8
+    uint16 u16      WHEN OpaqueKind.UINT16
+    uint32 u32      WHEN OpaqueKind.UINT32
+    uint64 u64      WHEN OpaqueKind.UINT64
+    uint128 u128    WHEN OpaqueKind.UINT128
+    float32 f32     WHEN OpaqueKind.FLOAT32
+    float64 f64     WHEN OpaqueKind.FLOAT64
+    boolean b       WHEN OpaqueKind.BOOLEAN
+    char8 c8        WHEN OpaqueKind.CHAR8
+    char16 c16      WHEN OpaqueKind.CHAR16
+    char32 c        WHEN OpaqueKind.CHAR
+    binary o        WHEN OpaqueKind.BINARY
+    number n        WHEN OpaqueKind.NUMBER
+    complex z       WHEN OpaqueKind.COMPLEX
+    decimal128 d    WHEN OpaqueKind.DECIMAL128
+    UNSAFE.HANDLE h WHEN OpaqueKind.HANDLE
+    Cloneable obj   WHEN OpaqueKind.OBJECT
 }
 
 
-/// opaque — type-erased value primitive.
+/// A type-erased value: any primitive, object, array or C handle behind a
+/// runtime kind tag, for storage that mixes types. Choose it only when the
+/// types are not known in advance; an interface is the typed alternative.
 ///
-/// Boxes a typed value behind a runtime type-tag for heterogeneous
-/// storage. It has exactly four methods: two statics called through the
-/// call-site template form `opaque[T]->...`, and two instance methods
-/// called on an opaque value `d->...`.
-///
-///     opaque   d := opaque[Esquire]->wrap(myEsquire)
-///     IF opaque[Esquire]->unwrap(d) THEN {              // pipe-XOR: moves the value out; d now empty
+///     opaque d := opaque[Esquire]->wrap(myEsquire)
+///     IF opaque[Esquire]->unwrap(d) THEN {
 ///         Esquire e := $RETURNED
-///         String name := e->getName()                   // call methods on the value, never on d
-///     }
-///     boolean   b =  d->loaded()                        // FALSE only after a successful unwrap
-///     opaque   c := d->clone()                          // non-destructive deep copy
-///
-/// `opaque` is *not* a parametric type. The `[T]` only appears at the
-/// call site of the two statics; the type position is always bare
-/// `opaque` (E2070).
-///
-/// No other method may be called on an opaque, whatever the receiver: a
-/// local, a parameter, a field, an `opaque[]` element or a call's result
-/// (E2078). To call a method on the value inside, unwrap it into a local
-/// or a field of the concrete type first.
-///
-/// `opaque` is move-only and bound like an object. Pass, store and return
-/// it with `:=` (a plain `opaque` parameter owns its argument), and the
-/// source is consumed: reading it afterwards is E3010. `=` from another
-/// opaque would give one value two owners and is E3023. `clone()` is the
-/// only copy.
-///
-/// ── C handles and UNSAFE (I.I.viii (c.i), (d)) ──────────────────────
-///
-/// A typed C pointer (`FOREIGN_TYPE BIND (sqlite3 *) SQLITE3`) lives only
-/// as a local inside an `UNSAFE` block: it may not be a field, a method
-/// parameter or a return type (E3037). A C handle that must persist across
-/// calls is held in an `opaque` field instead, the confinement-legal
-/// carrier. Inside an `UNSAFE` block the compiler converts between the
-/// opaque and the typed handle for you:
-///
-///     CLASS Database {
-///         PRIVATE opaque db                              // the persistent sqlite3*
-///         MODIFY METHOD open(String path) RETURNS (int32 rc) {
-///             UNSAFE {
-///                 SQLITE3 handle
-///                 rc = FOREIGN::sqlite3_open_v2(path, handle, flags, EMPTY)
-///                 .db = handle                           // wraps the typed handle into the opaque
-///             }
-///             RETURN (rc)
-///         }
-///         METHOD close() RETURNS (int32 rc) {
-///             UNSAFE { rc = FOREIGN::sqlite3_close_v2(.db) }   // unwraps at the FOREIGN call
-///             RETURN (rc)
-///         }
+///         String name := e->getName()
 ///     }
 ///
-/// The same conversion holds for an opaque local, for a declaration
-/// (`opaque o = handle`), for a `LOAD` out-parameter written straight into
-/// an opaque field, and for the explicit `opaque[H]->wrap(h)` /
-/// `opaque[H]->unwrap(d)`, which are legal only inside `UNSAFE` (E3050).
-/// Outside the block no conversion is offered.
+/// opaque is not parametric: `[T]` appears only on the call to wrap, unwrap
+/// or peek, and the type is always written bare (E2070). Call no other method
+/// on an opaque (E2078); unwrap it first. It is move-only: pass, store and
+/// return it with `:=`, and clone() is the only copy (E3010, E3023).
 ///
-/// A C object has exactly one owner, so an opaque carrying a C handle has
-/// no copy: its `clone()` raises CloneError. Lend it with `REFERENCE`
-/// instead. An *untyped* `void*`, or an OS mutex or condition variable,
-/// belongs in `UNSAFE.HANDLE` / `.MUTEX` / `.CONDVAR`, whose field is the
-/// bare pointer with a null check; reach for `opaque` when the handle is
-/// typed and worth carrying behind a tag.
-///
-/// `opaque` is the sole member of GROUP Inoperative (interfaces.ev), which
-/// generic kernel containers test with `WHEN T IS Inoperative` to opt out
-/// of clone, copy and iteration paths over a payload they cannot see.
-///
-/// Runtime: `PRIMITIVE Opaque` below — a kind and a union, every read of the
-/// union behind its kind (opaque-union-storage-design.md), as `number` is
-/// backed by `PRIMITIVE Number`. A primitive or a C handle is stored in its
-/// own arm and allocates nothing; a class or interface object, or an array
-/// held in an OpaqueArrayCell, is the owning `obj` arm and carries its own
-/// class, which is what `unwrap` asks: a class payload matches by IS-A, so a
-/// wrapped Circle answers `unwrap[Shape]`. `opaque[T]->wrap` / `->unwrap` are
-/// `Opaque.wrap[T]` / `Opaque.unwrap[T]`, generic members instantiated per T.
-///
-/// Spec reference: ENVZN_CONSTITUTION.md I.D.v ("opaque — type-erased
-/// value") and I.I.viii (c.i), (d).
+/// A typed C pointer may not be a field (E3037), so a C handle that must
+/// persist lives in an opaque field. Inside UNSAFE an opaque converts to and
+/// from the typed handle on assignment and at a FOREIGN call; outside it, wrap
+/// and unwrap refuse a handle (E3050). An untyped pointer, mutex or condition
+/// variable belongs in UNSAFE.HANDLE, UNSAFE.MUTEX or UNSAFE.CONDVAR instead.
+/// opaque is the one member of GROUP Inoperative (I.D.v, I.I.viii).
 PRIMITIVE Opaque {
     PRIVATE OpaqueKind kind
     PRIVATE OpaqueType store
 
-    /// Empty: UNLOADED, nothing held.
+    /// Creates an empty opaque that holds nothing.
     INIT() {
         .kind = OpaqueKind.UNLOADED
     }
 
-    /// `opaque[T]->wrap(value)` for a primitive, a class or an interface, a
-    /// runtime-shape array (held in an OpaqueArrayCell) or a C handle. The
-    /// value is moved in: the caller's binding is consumed (E3010 on a later read).
+    /// Wraps value in a new opaque, called as `opaque[T]->wrap(value)`. value
+    /// is a primitive, an object, an array or a C handle, and is moved in.
+    ///
+    /// Expects: T is a C handle type only inside UNSAFE.
+    /// Returns: an opaque holding value; a primitive or handle allocates nothing.
+    /// Fails:   never.
     TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque), FOREIGN_TYPE, ARRAY:
     METHOD wrap[T](T value) RETURNS opaque {
         opaque o := CREATE opaque()
@@ -233,11 +178,13 @@ PRIMITIVE Opaque {
         RETURN (o)
     }
 
-    /// `opaque[T]->unwrap(d)`: moves the payload out and empties `d`, or returns a
-    /// FAILURE and leaves `d` as it was. A primitive or a C handle matches by kind,
-    /// an array by its exact element type; an object by
-    /// what it IS — its own class or any class it extends or interface it
-    /// implements.
+    /// Moves the payload out of d and leaves d empty, called as
+    /// `opaque[T]->unwrap(d)`. A primitive or a C handle matches by kind, an
+    /// array by its exact element type, and an object by its class or any class
+    /// it extends or interface it implements: a wrapped Circle unwraps as Shape.
+    ///
+    /// Expects: T is a C handle type only inside UNSAFE.
+    /// Fails:   STATUS FAILURE when d's payload is not a T; d is unchanged.
     TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque), FOREIGN_TYPE, ARRAY:
     METHOD unwrap[T](MUTABLE REFERENCE opaque d) RETURNS (T value | STATUS status) {
         MATCH T {
@@ -249,7 +196,8 @@ PRIMITIVE Opaque {
                         value := cell.arr
                         d.kind = OpaqueKind.UNLOADED
                         RETURN (value)
-                    } ELSE {
+                    }
+                    ELSE {
                         d.store.obj := held
                     }
                 }
@@ -410,7 +358,8 @@ PRIMITIVE Opaque {
                         value := held
                         d.kind = OpaqueKind.UNLOADED
                         RETURN (value)
-                    } ELSE {
+                    }
+                    ELSE {
                         d.store.obj := held
                     }
                 }
@@ -420,8 +369,11 @@ PRIMITIVE Opaque {
         RETURN (status)
     }
 
-    /// The handle an opaque field lends a FOREIGN call inside UNSAFE (`.db` passed to
-    /// `sqlite3_close_v2`): read, not moved. Null when it holds no handle.
+    /// Returns the C handle d holds without moving it out, so an opaque field
+    /// can lend its handle to a FOREIGN call inside UNSAFE.
+    ///
+    /// Returns: the handle; null when d holds none.
+    /// Fails:   never.
     TEMPLATE: GIVEN TYPE H IS FOREIGN_TYPE:
     METHOD peek[H](REFERENCE opaque d) RETURNS H {
         H none
@@ -433,43 +385,60 @@ PRIMITIVE Opaque {
         RETURN (none)
     }
 
-    /// FALSE only when empty: never wrapped, or after a successful unwrap.
+    /// Whether the opaque holds a payload: FALSE for a new opaque and after
+    /// unwrap.
+    ///
+    /// Fails:   never.
     METHOD loaded() RETURNS boolean {
         RETURN (.kind != OpaqueKind.UNLOADED)
     }
 
-    /// A copy of what it holds: an object through its own `clone()`, a value by
-    /// value. A C handle has one owner and no copy (CloneError, I.D.v (c)).
+    /// Returns a copy of the payload: an object through its own clone(), any
+    /// other value by value. The original is unchanged.
+    ///
+    /// Fails:   PANIC CloneError when the payload is a C handle, which has one
+    ///          owner (I.D.v (c)).
     METHOD clone() RETURNS opaque {
         opaque copy := CREATE opaque()
         copy.kind = .kind
-        IF .kind == OpaqueKind.OBJECT THEN {
-            // The tag says the object arm is the live one; the test says it holds one.
-            IF .store.obj IS VALID THEN {
-                copy.store.obj := .store.obj->clone()
+        MATCH .kind {
+            WHEN UNLOADED: { }                            // nothing is held, so nothing is copied
+            WHEN OBJECT: {
+                // The tag says the object arm is the live one; the test says it holds one.
+                IF .store.obj IS VALID THEN {
+                    copy.store.obj := .store.obj->clone()
+                }
             }
-        }
-        ELSE IF .kind == OpaqueKind.HANDLE THEN {
-            PANIC CloneError("opaque: a C handle has one owner and cannot be cloned")
-        }
-        ELSE IF .kind == OpaqueKind.NUMBER THEN {
-            copy.store.n = .store.n
-        }
-        ELSE IF .kind == OpaqueKind.COMPLEX THEN {
-            copy.store.z = .store.z
-        }
-        ELSE IF .kind == OpaqueKind.DECIMAL128 THEN {
-            copy.store.d = .store.d
-        }
-        ELSE {
-            copy.store.u128 = .store.u128                 // every other kind: its bits
+            WHEN HANDLE: {
+                PANIC CloneError("opaque: a C handle has one owner and cannot be cloned")
+            }
+            WHEN INT8: { copy.store.i8 = .store.i8 }
+            WHEN INT16: { copy.store.i16 = .store.i16 }
+            WHEN INT32: { copy.store.i32 = .store.i32 }
+            WHEN INT64: { copy.store.i64 = .store.i64 }
+            WHEN INT128: { copy.store.i128 = .store.i128 }
+            WHEN UINT8: { copy.store.u8 = .store.u8 }
+            WHEN UINT16: { copy.store.u16 = .store.u16 }
+            WHEN UINT32: { copy.store.u32 = .store.u32 }
+            WHEN UINT64: { copy.store.u64 = .store.u64 }
+            WHEN UINT128: { copy.store.u128 = .store.u128 }
+            WHEN FLOAT32: { copy.store.f32 = .store.f32 }
+            WHEN FLOAT64: { copy.store.f64 = .store.f64 }
+            WHEN BOOLEAN: { copy.store.b = .store.b }
+            WHEN CHAR8: { copy.store.c8 = .store.c8 }
+            WHEN CHAR16: { copy.store.c16 = .store.c16 }
+            WHEN CHAR: { copy.store.c = .store.c }
+            WHEN BINARY: { copy.store.o = .store.o }
+            WHEN NUMBER: { copy.store.n = .store.n }
+            WHEN COMPLEX: { copy.store.z = .store.z }
+            WHEN DECIMAL128: { copy.store.d = .store.d }
         }
         RETURN (copy)
     }
 
-    /// Releases the held object, and only an object: a scalar has nothing to free
-    /// and a C handle is never freed by its opaque.
     CLEANUP {
+        // Only an object is released: a scalar has nothing to free, and an
+        // opaque never frees the C handle it holds.
         IF .kind == OpaqueKind.OBJECT THEN {
             .store.obj = EMPTY
         }

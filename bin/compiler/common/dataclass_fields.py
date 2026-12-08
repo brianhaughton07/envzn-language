@@ -11,9 +11,8 @@
 # your fields?" — and the answer depends only on the node's CLASS. The stdlib answers
 # afresh on every call: `fields()` re-filters the class's field table into a new
 # tuple each time. Over one kernel build that was 103 million `is_dataclass` calls
-# and 18 million `fields` calls, about a fifth of the build's CPU (2026-11-17,
-# compiler-happy-path-performance-review.md, finding 3; experiment F2 measured the
-# cache at 14% of a kernel build). These are the same two questions, answered once
+# and 18 million `fields` calls, about a fifth of the build's CPU (the cache
+# saves about 14% of a kernel build). These are the same two questions, answered once
 # per class. Same arguments, same answers: a dataclass's fields are fixed when its
 # class is defined.
 # ─────────────────────────────────────────────────────────────────────────────

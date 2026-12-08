@@ -1,6 +1,5 @@
 /*
- Path.ev — instance class wrapping a filesystem path with rich
- operations.
+ Path.ev — the Path class, a filesystem path and the operations on it.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,126 +8,76 @@
 
 MODULE ENVZN
 
-// filesystem operations via FOREIGN BIND, backed by the
-// C natives in EV_fs_native.c (stat / realpath / mkdir / nftw; nothing
-// fails across the boundary but by its return value): the predicates,
-// canonical, remove and mtime here, and the single steps makeDir and
-// listFiles loop over in Envzn (`ev_fs_make_dir`; the directory reader in
-// DirectoryReader.ev).
-// Predicates return int32 0/1; canonical returns an owned String
-// ($(ev_free) — the shim ev_malloc's it, the compiler frees it with
-// ev_free; `$*` would mean libc free, which is for foreign libraries) or EMPTY on
-// failure; remove returns 0 on success, -1 on failure; make_dir returns 0
-// when the directory is there, 1 when something else is in the way, -1
-// otherwise.
+// The C filesystem calls. The predicates return 0 or 1. canonical returns an owned String,
+// freed with ev_free, or "" on failure. remove_all returns 0 or -1. make_dir returns 0 when
+// the directory is there, 1 when something else is in the way, and -1 otherwise.
 FOREIGN BIND ev_fs_exists(String path) RETURNS int32
 FOREIGN BIND ev_fs_is_directory(String path) RETURNS int32
 FOREIGN BIND ev_fs_is_regular_file(String path) RETURNS int32
 FOREIGN BIND ev_fs_canonical(String path) RETURNS String $(ev_free)
 FOREIGN BIND ev_fs_make_dir(String path) RETURNS int32
 FOREIGN BIND ev_fs_remove_all(String path) RETURNS int32
-// Modification time in NANOSECONDS since the Unix epoch, -1 when stat fails.
-// Nanoseconds, not seconds: whole-second resolution cannot distinguish a source
-// edited in the same second as the build that read it, which is precisely the
-// comparison a build tool makes.
+// The modification time in nanoseconds since the Unix epoch, or -1 when stat fails.
 FOREIGN BIND ev_fs_mtime_ns(String path) RETURNS int64
 
 
-/// Instance class wrapping a filesystem path with rich operations.
+/// A filesystem path: ask what is there, take it apart and build new paths, and make,
+/// list or remove directories. Choose File to read and write a file's contents.
 ///
-/// Path is the comprehensive filesystem-path API in the kernel.
-/// Where File (File.ev) is minimal — just a path String + read/write
-/// — Path layers existence checks, directory operations, manipulation
-/// (parent, basename, stem, extension, join, withExtension, resolve),
-/// and tree traversal (listFiles, makeDir, remove).
-///
-/// Internally a Path is a value-type wrapper around a String. Path
-/// instances are cheap to construct and hand around; they don't
-/// hold OS resources beyond the String itself.
-///
-/// The filesystem-touching methods (exists / isDirectory /
-/// isFile / resolve / listFiles / makeDir / remove) are backed by the
-/// C natives in EV_fs_native.c via FOREIGN BIND. The
-/// manipulation methods (parent / basename / stem / extension / join /
-/// withExtension / toString) are pure Envzn — they never touch the
-/// filesystem.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// ERROR HANDLING
-/// ──────────────────────────────────────────────────────────────────
-///
-/// - I/O failures (resolve, listFiles, makeDir, remove) surface as a
-///   `FAILURE` STATUS in the method's multi-return — never PANIC. Per
-///   the kernel-wide error-handling convention, callers inspect the
-///   STATUS slot (`IF p->resolve() THEN { ... $RETURNED ... } ELSE { ... $ERR_MESSAGE }`).
-/// - Pure-string operations (parent, basename, stem, extension,
-///   join, withExtension, toString) never fail — they manipulate
-///   the path String, not the filesystem.
-/// - Existence checks (exists, isDirectory, isFile) return boolean;
-///   they do not fail on absence (that's the whole point of asking).
+/// A Path is just its String, cheap to create and pass around. parent, basename, stem,
+/// extension, withExtension and join work on the text alone, with '/' as the separator, and
+/// never touch the filesystem. The rest ask the system; most report a failure as a STATUS, and
+/// readText answers "" instead.
 CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formattable {
 
-    // The path String this instance wraps. Set at INIT; never
-    // mutated (manipulation methods return new Path instances).
+    // The path text; never changed, as the manipulators return new Paths.
     String value
 
 
+    /// Creates a Path for value.
     INIT(REFERENCE String value) {
         .value := DUPLICATE value
     }
 
 
-    // Path has no zero-arg INIT (the String value is required), so
-    // AUTO clone synthesis isn't applicable — write clone() by hand.
+    /// Returns a copy of the path.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS Cloneable {
         Path copy := CREATE Path(.value->clone())
         RETURN (copy)
     }
 
 
-    /// EXISTENCE CHECKS — never fail
+    // What is there.
 
-    /// TRUE iff something exists at this path (file, directory, or other).
+    /// Whether anything exists at the path.
+    ///
+    /// Fails:   never.
     METHOD exists() RETURNS boolean {
         int32 code = FOREIGN::ev_fs_exists(.value)
         RETURN (code != 0)
     }
 
-    /// TRUE iff this path exists and is a directory.
+    /// As exists, for a directory.
     METHOD isDirectory() RETURNS boolean {
         int32 code = FOREIGN::ev_fs_is_directory(.value)
         RETURN (code != 0)
     }
 
-    /// TRUE iff this path exists and is a regular file.
+    /// As exists, for a regular file.
     METHOD isFile() RETURNS boolean {
         int32 code = FOREIGN::ev_fs_is_regular_file(.value)
         RETURN (code != 0)
     }
 
 
-    // ──────────────────────────────────────────────────────────────
-    // PATH MANIPULATION — pure-string, never fail
-    // ──────────────────────────────────────────────────────────────
+    // Taking paths apart and building them. Paths are code-point strings; '/' separates.
 
-    /// PURE-ENVZN PATH MANIPULATION
+    /// The path with its last segment removed: "/a/b/c" gives "/a/b", and "/a/b/c/" gives "/a/b/c".
     ///
-    /// The six methods below — parent / basename / stem / extension /
-    /// withExtension / join — perform byte-level string manipulation
-    /// around the `/` separator. The filesystem is never touched, so
-    /// they are pure Envzn: cross-platform-consistent semantics
-    /// (forward-slash only), demagic-plan-aligned scrutability, and one
-    /// fewer dependency for the future LLVM-IR self-host.
-    ///
-    /// Paths are treated as code-point strings: `/` is 0x2F and `.` is
-    /// 0x2E (both ASCII, one code point each). Multi-byte codepoints
-    /// inside path segments pass through unchanged.
-
-    /// Returns the parent directory. For "/a/b/c" returns "/a/b".
-    /// For "/a/b/c/" returns "/a/b/c" (the trailing slash makes the
-    /// filename empty). For a relative single-segment path ("a"),
-    /// returns the empty path. For "/" returns "/" (root's own
-    /// parent — fixed point).
+    /// Returns: "" for a single relative segment such as "a"; "/" for "/".
+    /// Fails:   never.
     METHOD parent() RETURNS Path {
         int64 n = .value->length()
         IF n == 0 THEN {
@@ -153,9 +102,10 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (CREATE Path(prefix))
     }
 
-    /// Filename including extension. For "/a/b/file.txt" returns
-    /// "file.txt". For a path ending in "/" returns the empty
-    /// String.
+    /// The last segment, extension included: "/a/b/file.txt" gives "file.txt".
+    ///
+    /// Returns: "" when the path ends in '/'.
+    /// Fails:   never.
     METHOD basename() RETURNS String {
         int64 n = .value->length()
         IF n == 0 THEN {
@@ -174,10 +124,10 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (.value->substring(start, n - start))
     }
 
-    /// Filename without extension. For "/a/b/file.txt" returns
-    /// "file". For "file.tar.gz" returns "file.tar" (only the
-    /// last extension is stripped). For dotfiles like ".bashrc"
-    /// returns ".bashrc" (no leading-dot extension stripped).
+    /// The last segment without its final extension: "file.tar.gz" gives "file.tar".
+    ///
+    /// Returns: a dotfile such as ".bashrc" unchanged; its leading dot is not an extension.
+    /// Fails:   never.
     METHOD stem() RETURNS String {
         String name := basename()
         int64 nameLen = name->length()
@@ -199,11 +149,10 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (name->substring(0, lastDot))
     }
 
-    /// The file's extension including the leading dot. For
-    /// "file.txt" returns ".txt". For an extensionless filename
-    /// returns the empty String. For a leading-dot dotfile
-    /// (".bashrc") returns the empty String — the leading dot is
-    /// part of the stem, not an extension.
+    /// The final extension with its dot: "file.txt" gives ".txt".
+    ///
+    /// Returns: "" for no extension, and for a dotfile such as ".bashrc".
+    /// Fails:   never.
     METHOD extension() RETURNS String {
         String name := basename()
         int64 nameLen = name->length()
@@ -225,10 +174,10 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (name->substring(lastDot, nameLen - lastDot))
     }
 
-    /// Returns a new Path with the extension replaced. `ext` may
-    /// include or omit the leading dot. For `withExtension(".cpp")`
-    /// on "file.txt" returns Path "file.cpp". For `withExtension("")`
-    /// strips the extension entirely (returning the stem-form path).
+    /// The path with its extension replaced by ext, given with or without its dot:
+    /// "file.txt" with ".cpp" gives "file.cpp", and with "" drops the extension.
+    ///
+    /// Fails:   never.
     METHOD withExtension(REFERENCE String ext) RETURNS Path {
         int64 n = .value->length()
         int64 lastSlash = -1
@@ -254,7 +203,7 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         IF lastDot >= 0 THEN {
             cut = lastDot
         }
-        // Build prefix [0, cut) + ('.' if needed) + ext, in code points.
+        // The prefix before the cut, a '.' when ext lacks one, then ext.
         char32[] cps
         FOR k = 0 UNTIL cut {
             char32 c = .value[k]
@@ -275,12 +224,10 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (CREATE Path(result))
     }
 
-    /// Append `segment` as a child path component. The result is
-    /// `value + "/" + segment`, normalised so a trailing slash on
-    /// `value` or a leading slash on `segment` doesn't produce a
-    /// double "//". If `segment` is absolute (starts with '/') it
-    /// replaces `value` entirely — matches std::filesystem::path's
-    /// operator/ semantics.
+    /// The path with segment appended after one '/': "a" joined with "b" gives "a/b".
+    ///
+    /// Returns: segment itself when it is absolute (starts with '/').
+    /// Fails:   never.
     METHOD join(REFERENCE String segment) RETURNS Path {
         int64 segLen = segment->length()
         IF segLen > 0 THEN {
@@ -309,19 +256,15 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (CREATE Path(result))
     }
 
-    /// Resolve the path: if relative, prepend CWD; resolve any
-    /// symbolic links; canonicalise '.' and '..' segments. Canonical
-    /// resolution requires existence, so a missing path is FAILURE.
-    /// Pipe-XOR: SUCCESS populates the resolved Path; FAILURE the STATUS.
+    /// The absolute path, with symbolic links followed and '.' and '..' removed.
+    ///
+    /// Fails:   STATUS FAILURE when nothing exists at the path, or it cannot be resolved.
     METHOD resolve() RETURNS (Path result | STATUS s) {
         IF NOT exists() THEN {
             s = FAILURE(("Path.resolve: no such path '$1'")->format(.value))
             RETURN (s)
         }
-        // Bug #293: the FFI boundary marshals a NULL `char*` to the PRESENT empty
-        // string, never a null String handle (a String is never EMPTY, I.D.vii.b).
-        // `ev_fs_canonical` returns NULL on failure, and a canonical path is
-        // never the empty string — so an empty result IS the failure signal.
+        // C's failure arrives as "", and a resolved path is never empty.
         String absolute := FOREIGN::ev_fs_canonical(.value)
         IF absolute->isEmpty() THEN {
             s = FAILURE(("Path.resolve: cannot canonicalise '$1'")->format(.value))
@@ -332,19 +275,19 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
     }
 
 
-    /// DIRECTORY OPERATIONS — STATUS multi-return on failure
+    // Directories.
 
-    /// List the immediate children of this directory as Paths. Each
-    /// child is `this` joined with the entry's filename (forward-slash
-    /// semantics via join()). FAILURE if this path is not an existing
-    /// directory. An empty directory yields an empty Array (SUCCESS).
+    /// The entries of this directory, each joined onto this path.
+    ///
+    /// Returns: an empty Array for an empty directory.
+    /// Cost:    O(entries).
+    /// Fails:   STATUS FAILURE when the path is not a directory, or cannot be read.
     METHOD listFiles() RETURNS (Array[Path] result | STATUS s) {
         IF NOT isDirectory() THEN {
             s = FAILURE(("Path.listFiles: not a directory '$1'")->format(.value))
             RETURN (s)
         }
-        // One entry at a time (DirectoryReader, kernel-c-promotion-worklist.md
-        // item 1), so a filename holding a newline is one entry.
+        // One entry at a time, so a filename holding a newline is still one entry.
         DirectoryReader reader := CREATE DirectoryReader()
         IF reader->open(.value) IS FAILURE THEN {
             s = FAILURE(("Path.listFiles: cannot read directory '$1'")->format(.value))
@@ -366,15 +309,10 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (result)
     }
 
-    /// Create the directory (and any missing parents). No-op if it
-    /// already exists. FAILURE when something that is not a directory is
-    /// in the way, on a permission error, and for the empty path.
+    /// Makes the directory and any missing parents; a directory already there is success.
     ///
-    /// The walk over the parents is here; C makes one directory at a time
-    /// (`ev_fs_make_dir`). `parent()` is strictly shorter than its path for
-    /// every path but "/", which is always a directory, so the recursion
-    /// ends; a relative path's walk ends at "", whose parent is the current
-    /// directory and needs no making.
+    /// Fails:   STATUS FAILURE when something that is not a directory is in the way, the
+    ///          system refuses, or the path is empty.
     METHOD makeDir() RETURNS STATUS {
         IF isDirectory() THEN {
             RETURN (SUCCESS)
@@ -396,8 +334,9 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         RETURN (SUCCESS)
     }
 
-    /// Remove the file or directory tree. FAILURE on permission error
-    /// or unreachable entries during traversal.
+    /// Removes the file, or the directory and everything under it.
+    ///
+    /// Fails:   STATUS FAILURE when an entry cannot be reached or removed.
     METHOD remove() RETURNS STATUS {
         int32 code = FOREIGN::ev_fs_remove_all(.value)
         IF code != 0 THEN {
@@ -407,17 +346,21 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
     }
 
 
-    /// I/O — delegates to File
-    ///
-    /// Convenience wrappers — for callers that already have a Path,
-    /// it's natural to read/write directly without constructing a
-    /// separate File instance. These are equivalent to:
-    ///     File f := CREATE File(.value); f->readText() / writeText
+    // Contents, through File.
 
+    /// The file's contents as UTF-8 text, with each byte or code point that is
+    /// not valid text read as U+FFFD (UTFCodec.decodeUTF8Lossy).
+    ///
+    /// Returns: "" when the file cannot be read, as well as when it is empty;
+    ///          File.readText tells the two apart and reports invalid UTF-8, as a
+    ///          STATUS FAILURE.
+    /// Fails:   never.
     METHOD readText() RETURNS String {
         File f := CREATE File(.value)
-        IF f->readText() THEN {
-            String result := $RETURNED
+        IF f->read() THEN {
+            binary[] raw := $RETURNED
+            char32[] cps := UTFCodec.decodeUTF8Lossy(raw, 0, raw.length)
+            String result := CREATE String(cps)
             RETURN (result)
         }
         ELSE {
@@ -425,21 +368,19 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
         }
     }
 
+    /// Writes content as UTF-8 text, replacing the file, which is created if absent.
+    ///
+    /// Fails:   STATUS FAILURE when the file cannot be opened or written.
     METHOD writeText(REFERENCE String content) RETURNS STATUS {
         File f := CREATE File(.value)
         RETURN (f->writeText(content))
     }
 
-    /// Last modification time, in NANOSECONDS since the Unix epoch.
-    /// FAILURE when the path cannot be stat'd — it does not exist, or a
-    /// component of it is not searchable.
+    /// When the file was last modified, in nanoseconds since the Unix epoch.
     ///
-    /// Nanoseconds rather than whole seconds because the caller is a build
-    /// tool: a source edited in the same second as the build that consumed
-    /// it must still read as newer, or the rebuild is silently skipped.
-    /// An int64 of nanoseconds since the epoch runs to the year 2262.
-    ///
-    ///     IF p->modifiedAt() THEN { int64 ns := $RETURNED }
+    /// Returns: nanoseconds, so an edit in the same second as a build still reads as newer.
+    /// Fails:   STATUS FAILURE when the path cannot be examined: it does not exist, or a
+    ///          directory on the way cannot be searched.
     METHOD modifiedAt() RETURNS (int64 result | STATUS s) {
         int64 ns = FOREIGN::ev_fs_mtime_ns(.value)
         IF ns < 0 THEN {
@@ -451,17 +392,23 @@ CLASS Path IMPLEMENTS Cloneable, Comparable OF Path, Equatable OF Path, Formatta
     }
 
 
-    /// STRING REPRESENTATION
+    /// The path as text.
+    ///
+    /// Fails:   never.
     METHOD toString() RETURNS String {
         RETURN (.value)
     }
 
-    // for Equatable Interface
+    /// Whether the two paths have the same text; no filesystem lookup is made.
+    ///
+    /// Fails:   never.
     METHOD equals(REFERENCE Path other) RETURNS boolean {
         RETURN (.value->equals(other.value))
     }
 
-    // for Comparable Interface
+    /// Whether this path's text sorts before other's.
+    ///
+    /// Fails:   never.
     METHOD isLessThan(REFERENCE Path other) RETURNS boolean {
         RETURN (.value->isLessThan(other.value))
     }

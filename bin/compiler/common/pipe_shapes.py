@@ -1,13 +1,14 @@
-# compiler/common/pipe_shapes.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/pipe_shapes.py — the pipe-return shapes of a method declaration
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The pipe-return shapes of a method declaration: its slots, its success slots, and
 how a pipe condition reads. Read by the analyzer and by build_ir, so it lives in
-common/; moved out of analyze/support.py in Phase 6 of 11 of the compiler stage
-restructure (experiment E3), unchanged."""
+common/."""
 
 from __future__ import annotations
 
@@ -67,12 +68,11 @@ def pipe_cond_negated(cond) -> bool:
     every consumer that unwraps a NOT must also be able to ask whether there
     was one.
 
-    Nothing asked until 2026-09-02, and the answer was silently assumed to be
-    "no": `IF NOT call() THEN A ELSE B` lowered to `if (SUCCESS) A else B`,
-    running both branches INVERTED against the source with no diagnostic. The
-    emitter's own comment called negated pipe conditions "deferred", but the
-    analyzer's `_is_qualifying_condition` accepts them, so they were not
-    deferred — they were mis-lowered.
+    Unasked, the answer is silently assumed to be "no": `IF NOT call() THEN A
+    ELSE B` lowers to `if (SUCCESS) A else B`, running both branches INVERTED
+    against the source with no diagnostic. The analyzer's
+    `_is_qualifying_condition` accepts negated pipe conditions, so they cannot be
+    deferred; they must be lowered right.
     """
     current_node = cond
     while isinstance(current_node, BinaryExpr) and getattr(current_node, "op", "") in ("AND", "&&"):
@@ -137,7 +137,7 @@ def pipe_success_slots(m_decl):
 
     A pipe-XOR `RETURNS (T value | STATUS s)` yields ONE bindable value, not
     two: the STATUS is the failure branch, and `$=` is null/empty unless it is
-    SUCCESS (Brian, 2026-08-31), which is why the success slot may only be read
+    SUCCESS, which is why the success slot may only be read
     inside the proven-SUCCESS branch that E6053 already enforces.
     """
     slots, status_idx = pipe_slots_of(m_decl)

@@ -1,5 +1,5 @@
 /*
- Number.ev — the `number` primitive's backing value-class.
+ Number.ev — the Number primitive, the value behind `number`.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -7,60 +7,41 @@
 */
 MODULE ENVZN
 
-/// `number` is an ergonomic unified numeric — an integer XOR a float, never
-/// both and never neither — backed by this compiler-known value-class. It is
-/// NEVER dev-instantiated (there is no `CREATE Number`); it is driven entirely
-/// by the `number` primitive surface and by literals. It is copy-by-value (a
-/// value-class, NOT opaque's move-only model).
-///
-/// Storage is a `NumberKind` tag (INTEGER | UNSIGNED | FLOAT) selecting one arm of
-/// a raw `NumStore` UNION (int64 XOR uint64 XOR float64). The tag makes every access
-/// safe — the unsafe union read is encapsulated entirely behind this value-class
-/// surface (the north-star "relocate the cost inward" tiebreak). The UNSIGNED arm
-/// (number-unsigned-arm-design.md, #38) is value-classified, not surface-typed: it
-/// is reached only when an integer overflows the int64 arm into (int64_max,
-/// uint64_max], giving full [int64_min, uint64_max] integer fidelity.
-///
-/// See number-and-complex-design.md and ENVZN_CONSTITUTION.md I.D.i(g).
 
-
-/// NumberKind (the INTEGER|FLOAT subtype tag) lives in enums.ev per the kernel
-/// convention that all ENUMs are declared there (E9031).
-
-
-// NumStore — the kernel-internal raw storage for a `number`: the int64 XOR
-// float64 arms of the tagged union. Unsafe in isolation; the enclosing
-// `Number` value-class owns the `NumberKind` tag that makes every read safe.
+/// The raw storage of a number: an int64, a uint64 or a float64. Unsafe on its own;
+/// Number's tag says which one is live.
 UNION NumStore {
-    int64 i
-    uint64 u
-    float64 f
+    int64 i     WHEN NumberKind.INTEGER
+    uint64 u    WHEN NumberKind.UNSIGNED
+    float64 f   WHEN NumberKind.FLOAT
 }
 
 
+/// A number that is an integer or a float, never both: the value behind `number`.
+/// Choose it when a value's kind is not fixed in advance; it promotes instead of overflowing.
+///
+/// It is a kind tag over raw storage, and the tag makes every read safe. It is never created
+/// with CREATE; literals and conversions build it, and it copies by value. Integer arithmetic
+/// runs in int128 and lands on INTEGER, then UNSIGNED (up to uint64's maximum), then FLOAT,
+/// so a result too large for one kind moves to the next rather than wrapping.
 PRIMITIVE Number {
     NumberKind tag
     NumStore store
 
-    /// Default-initialize to zero, INTEGER subtype (constitution I.D.i(b): every
-    /// numeric primitive default-inits to zero). Without this the synthesized
-    /// zero-init would leave `tag` at 0 — not the INTEGER case — since kernel
-    /// enums start at 1.
+    /// Creates the integer 0.
     INIT() {
+        // The tag is set explicitly: enum values start at 1, so a zeroed tag is no kind.
         .tag = NumberKind.INTEGER
         .store.i = 0
     }
 
+    /// Creates the integer v.
     INIT(int64 v) {
         .tag = NumberKind.INTEGER
         .store.i = v
     }
 
-    /// Widen-in from an unsigned 64-bit value. Value-classified by the ladder:
-    /// a magnitude that still fits the signed arm (`v ≤ int64_max`) is stored as
-    /// INTEGER so it compares/prints identically to the same int literal; only a
-    /// value in (int64_max, uint64_max] takes the UNSIGNED arm. This is the total
-    /// `uint64 INTO number` edge (no fallible AS needed — every uint64 fits).
+    /// Creates the integer v: INTEGER when it fits int64, else UNSIGNED.
     INIT(uint64 v) {
         IF (v <= NumericLimits.INT64_MAX) {
             .tag = NumberKind.INTEGER
@@ -72,61 +53,51 @@ PRIMITIVE Number {
         }
     }
 
+    /// Creates the float v.
     INIT(float64 v) {
         .tag = NumberKind.FLOAT
         .store.f = v
     }
 
-    /// The subtype this number currently holds — INTEGER, UNSIGNED, or FLOAT. The
-    /// V1 introspection surface (the typed, MATCH-able stand-in for V2 runtime
-    /// `WHEN n IS int64`). A pure tag read; never touches the union arm.
+    /// The kind this number holds: INTEGER, UNSIGNED or FLOAT.
+    ///
+    /// Fails:   never.
     METHOD kind() RETURNS NumberKind {
         RETURN (.tag)
     }
 
-    /// Value-equality across subtypes (the Equatable surface `a == b` lowers to).
-    /// Any float-subtype operand compares by IEEE value (the integer arm promoted
-    /// to double) — so `number(3) == number(3.0)` is TRUE, `number(0.1+0.2) ==
-    /// number(0.3)` is FALSE. Two integer-kind operands are equal only when they
-    /// share an arm: INTEGER (≤ int64_max) and UNSIGNED ((int64_max, uint64_max])
-    /// hold DISJOINT value ranges, so a cross-arm compare is FALSE without ever
-    /// comparing signed to unsigned bits (no UB). Tolerance is `≈`; bit-exact is
-    /// `BEQUALS`. (Decision 2026-06-23: float `==` = IEEE value.)
+    /// Whether the two are equal in value; `a == b` calls it.
+    ///
+    /// Returns: with a float on either side, the float64 comparison, so `number(3) == number(3.0)`
+    ///          but not `number(0.1 + 0.2) == number(0.3)`. Use `≈` for a tolerance.
+    /// Fails:   never.
     METHOD equals(number other) RETURNS boolean {
-        IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
+        IF (.tag == NumberKind.FLOAT) OR (other.tag == NumberKind.FLOAT) {
             RETURN (.asF64() == other->asF64())
         }
-        IF (.tag != other->kind()) {
-            RETURN (FALSE)
-        }
-        IF (.tag == NumberKind.INTEGER) {
+        IF (.tag == NumberKind.INTEGER) AND (other.tag == NumberKind.INTEGER) {
             RETURN (.store.i == other.store.i)
         }
-        RETURN (.store.u == other.store.u)
+        IF (.tag == NumberKind.UNSIGNED) AND (other.tag == NumberKind.UNSIGNED) {
+            RETURN (.store.u == other.store.u)
+        }
+        // One is INTEGER and the other UNSIGNED: an UNSIGNED value is above INT64_MAX.
+        RETURN (FALSE)
     }
 
-    /// Ordering by mathematical value across arms (the `a < b` surface). Mirrors
-    /// `equals`: any float-subtype operand compares by IEEE value, so
-    /// `number(2) < number(2.5)` is TRUE. Two integer-kind operands compare in
-    /// the int128 domain, which unifies the INTEGER and UNSIGNED arms into one
-    /// signed-wide value — so a cross-arm compare is ORDERED (unlike equality,
-    /// where the disjoint ranges make it simply FALSE) and never compares signed
-    /// to unsigned bits.
+    /// Whether this value is less than other; `a < b` and, with the operands swapped, `a > b` call it.
     ///
-    /// NaN: the float path delegates to float64's own `<`, so every comparison
-    /// against a NaN is FALSE — the same answer `float64` gives. That is why the
-    /// four operators derive by SWAPPING operands and never by negating: `NOT (b
-    /// < a)` would make `NaN <= x` TRUE. (I.D.g.v, ordering added 2026-09-02.)
+    /// Returns: FALSE against NaN, as float64's `<` does.
+    /// Fails:   never.
     METHOD isLessThan(number other) RETURNS boolean {
+        // `>` and `>=` swap operands rather than negate: `NOT (b < a)` would make `NaN <= x` TRUE.
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() < other->asF64())
         }
         RETURN (.asI128() < other->asI128())
     }
 
-    /// `a <= b`. A separate method rather than `NOT isLessThan(b, a)` for the
-    /// NaN reason in `isLessThan` above: negation flips NaN's correct FALSE into
-    /// a wrong TRUE. `>` and `>=` are the operand-swapped forms of these two.
+    /// As isLessThan, for `<=`; a separate method so a NaN still answers FALSE.
     METHOD isLessThanOrEqual(number other) RETURNS boolean {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() <= other->asF64())
@@ -134,21 +105,17 @@ PRIMITIVE Number {
         RETURN (.asI128() <= other->asI128())
     }
 
-    /// This integer-kind value as int128 — the wide domain the arithmetic below
-    /// computes in so that int64-arm overflow is *visible* rather than wrapping.
-    /// Both arms widen through registered total edges (`int64 INTO int128`, and
-    /// the `uint64 INTO int128` cross-sign widen added for the UNSIGNED arm).
-    /// Precondition: not FLOAT — the float path never calls this.
+    /// This integer value as int128; never called on a FLOAT.
     PRIVATE METHOD asI128() RETURNS int128 {
-        IF (.tag == NumberKind.UNSIGNED) {
-            RETURN (.store.u INTO int128)
+        MATCH .tag {
+            WHEN INTEGER:  { RETURN (.store.i INTO int128) }
+            WHEN UNSIGNED: { RETURN (.store.u INTO int128) }
+            WHEN FLOAT:    { UNREACHABLE! => "asI128 is never called on a FLOAT" }
         }
-        RETURN (.store.i INTO int128)
+        UNREACHABLE! => "asI128: every NumberKind is an arm of the MATCH above"
     }
 
-    /// This value as float64 regardless of arm — the promote path taken when any
-    /// operand is a float subtype. Integer-kind arms route through `asI128` then
-    /// the registered int128→float64 edge (lossy for large magnitudes, as float).
+    /// This value as float64, whatever its kind.
     PRIVATE METHOD asF64() RETURNS float64 {
         IF (.tag == NumberKind.FLOAT) {
             RETURN (.store.f)
@@ -156,12 +123,7 @@ PRIMITIVE Number {
         RETURN (.asI128() INTO float64)
     }
 
-    /// Value-classify a wide integer result down the INTEGER→UNSIGNED→FLOAT ladder
-    /// (number-unsigned-arm-design.md). A value in the signed range stays INTEGER
-    /// (the common case); (int64_max, uint64_max] takes the UNSIGNED arm; anything
-    /// below int64_min or above uint64_max can't be held exactly and drops to a
-    /// lossy FLOAT. This is the single seam every integer-kind producer funnels
-    /// through, so "promote, don't wrap" is expressed once.
+    /// r as INTEGER, UNSIGNED, or, beyond uint64's range, the nearest FLOAT: the one place every integer result is placed.
     PRIVATE METHOD classifyFromI128(int128 r) RETURNS number {
         IF (r >= NumericLimits.INT64_MIN) AND (r <= NumericLimits.INT64_MAX) {
             RETURN (NumericUtilities.toInt64(NumericUtilities.truncateToUint64(r)))
@@ -172,11 +134,10 @@ PRIMITIVE Number {
         RETURN (r INTO float64)
     }
 
-    /// Arithmetic. Any float-subtype operand → float result (the integer arm
-    /// promoted to double — the common float path, unchanged). Otherwise both are
-    /// integer-kind: compute in int128 so int64 overflow is seen, then classify
-    /// down the ladder — so `number` overflow *promotes* (INTEGER→UNSIGNED→FLOAT)
-    /// instead of wrapping. `*`/`^` whose result exceeds int128 drop to FLOAT.
+    /// Adds. A float on either side gives a float; two integers give an integer, promoted
+    /// to UNSIGNED or FLOAT rather than overflowing.
+    ///
+    /// Fails:   never.
     OPERATOR +(number other) RETURNS number {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() + other->asF64())
@@ -184,6 +145,7 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(.asI128() + other->asI128()))
     }
 
+    /// As +, subtracting.
     OPERATOR -(number other) RETURNS number {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() - other->asF64())
@@ -191,11 +153,9 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(.asI128() - other->asI128()))
     }
 
-    /// Negation — `-n` lowers to this (number has no C++ unary `operator-`).
-    /// A FLOAT negates in float64, so `-0.0` stays a signed zero; an integer kind
-    /// negates in int128 and classifies back down the ladder, so negating a
-    /// uint64 past int64's range promotes instead of wrapping — the same rule
-    /// `0 - n` follows.
+    /// Returns -n; unary `-n` calls it. A float keeps a signed zero; an integer promotes as + does.
+    ///
+    /// Fails:   never.
     METHOD negate() RETURNS number {
         IF .tag == NumberKind.FLOAT THEN {
             float64 f = .asF64()
@@ -204,19 +164,14 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(0 - .asI128()))
     }
 
-    /// Multiply. Integer-kind operands compute in int128; the one integer op whose
-    /// product can exceed int128 (near-uint64_max × near-uint64_max ≈ 2^128), so a
-    /// recover-and-check (`a≠0 ∧ p/a≠b` ⇒ the multiply wrapped) drops to FLOAT.
+    /// As +, multiplying; an integer product beyond int128 becomes a float.
     OPERATOR *(number other) RETURNS number {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() * other->asF64())
         }
         int128 a = .asI128()
         int128 b = other->asI128()
-        // Overflow-detect-by-division: the product may exceed int128 (two 64-bit
-        // magnitudes → up to 2^128), so it is computed WRAPPING (&*) and the
-        // overflow is recovered from `(p / a) != b`, which promotes to float. A
-        // panicking `*` here would defeat the promote-not-wrap ladder (I.D.i(g.iv)).
+        // The product can pass int128, so it is computed wrapping and checked by division.
         int128 p = a &* b
         IF (a != 0) AND ((p / a) != b) {
             RETURN (.asF64() * other->asF64())
@@ -224,6 +179,9 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(p))
     }
 
+    /// Divides; two integers truncate toward zero.
+    ///
+    /// Fails:   PANIC MathError when both are integers and other is 0.
     OPERATOR /(number other) RETURNS number {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() / other->asF64())
@@ -231,10 +189,7 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(.asI128() / other->asI128()))
     }
 
-    /// Floor division (`~/`) — floors toward negative infinity (vs `/` which
-    /// truncates). Integer-kind → int128 floor then classify; any float → float
-    /// floor. Division shrinks magnitude so it never overflows the int128 domain
-    /// (int64_min ~/ -1 lands at 2^63, which the ladder classifies UNSIGNED).
+    /// As /, rounding toward negative infinity (`~/`).
     OPERATOR ~/(number other) RETURNS number {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() ~/ other->asF64())
@@ -242,11 +197,11 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(.asI128() ~/ other->asI128()))
     }
 
-    /// Power (`^`). Any float operand → float result. Integer-kind: a negative
-    /// exponent is fractional → FLOAT; otherwise iterate in int128, dropping to
-    /// FLOAT the moment a multiply would exceed int128. Bases 0/1/−1 are handled
-    /// directly so a huge exponent can't spin the loop (|base|≥2 overflows within
-    /// ~127 steps).
+    /// Raises this value to the power other.
+    ///
+    /// Returns: a float when either is a float or the exponent is negative, and a float once
+    ///          the result passes int128; otherwise an integer.
+    /// Fails:   never.
     OPERATOR ^(number other) RETURNS number {
         IF (.tag == NumberKind.FLOAT) OR (other->kind() == NumberKind.FLOAT) {
             RETURN (.asF64() ^ other->asF64())
@@ -274,8 +229,9 @@ PRIMITIVE Number {
         int128 result = 1
         int128 e = exp
         WHILE (e > 0) DO {
-            int128 next = result * base
-            IF ((next / base) != result) {
+            // The product can pass int128, so it is computed wrapping and checked by division.
+            int128 next = result &* base
+            IF (base != 0) AND ((next / base) != result) {
                 RETURN (.asF64() ^ other->asF64())
             }
             result = next
@@ -284,12 +240,10 @@ PRIMITIVE Number {
         RETURN (.classifyFromI128(result))
     }
 
-    /// Approximate equality (the `≈` / `≉` operator lowers to this). Two
-    /// int-subtype operands compare EXACTLY — integers carry no representation
-    /// error, so `≈` adds nothing there. Otherwise (any float involved) the
-    /// principled tolerance applies: |a − b| ≤ max(rtol·max(|a|,|b|), atol).
-    /// The `atol` floor is what makes comparison to zero work. Operator defaults
-    /// come from the desugar; this method is also the explicit-tolerance surface.
+    /// Whether |a − b| ≤ max(rtol × max(|a|, |b|), atol); `≈` and `≉` call it with default tolerances.
+    ///
+    /// Returns: for two integers, exact equality, as integers carry no rounding error.
+    /// Fails:   never.
     METHOD isClose(number other, float64 rtol, float64 atol) RETURNS boolean {
         IF (.tag != NumberKind.FLOAT) AND (other->kind() != NumberKind.FLOAT) {
             RETURN (.equals(other))

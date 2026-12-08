@@ -1,6 +1,5 @@
 /*
- Stdio.ev — the console: standard output, standard error, standard
- input. stdio-spec.md §2.
+ Stdio.ev — the Stdio singleton, the console.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,139 +8,185 @@
 
 MODULE ENVZN
 
-// POSIX I/O bound directly from libc. `ssize_t` is taken as `int32` —
-// every count here is bounded by an `int32` buffer length. Both
-// bindings trade in raw `binary[]` storage at the boundary plus an
-// explicit byte count (§21). `read` carries the `LOAD` modifier
-// (C writes through), `write` does not (C only reads). The two are
-// identical redeclarations of the bindings in File.ev — per-file
-// redeclaration with identical signatures is allowed.
+// POSIX write and read. read is LOAD because C writes into the array. File.ev
+// declares the same bindings; a binding is per file.
 FOREIGN BIND write(int32 fd, binary[] data, C.size_t nbyte) RETURNS C.ssize_t
 FOREIGN BIND read(int32 fd, LOAD binary[] data, C.size_t nbyte) RETURNS (C.ssize_t count)
 
 
-/// The console: standard output, standard error, standard input. stdio-spec.md §2.
+/// The console: print to standard output or standard error (the `Err`
+/// methods), and read standard input. Text is written as UTF-8.
 ///
-/// `Stdio` is a singleton. Twelve methods in three groups:
-///
-///   stdout — print · printline · formatPrint · formatPrintline · printBytes
-///   stderr — the same five, each with an `Err` suffix
-///   stdin  — read(int32 length) · readline()
-///
-/// `print` writes its text verbatim; `printline` appends a newline.
-/// The `formatPrint*` pair render a `$1`..`$9` template (stdio-spec.md
-/// §4) before writing. `printBytes*` write raw bytes with no formatting.
-///
-/// Writes return the pipe-XOR shape `(int64 written | STATUS status)` —
-/// `written` is the byte count. Reads return the comma shape
-/// `(value, boolean atEof)` — both slots are always populated, so an
-/// end-of-input read still delivers the bytes it managed to read.
-///
-/// The I/O layer is pure Envzn: `write` / `read` are bound directly
-/// from libc via `FOREIGN BIND` (no inline C++). `<unistd.h>` is listed
-/// in the ENVZN manifest's foreign block. A `ByteBuffer` argument
-/// crosses the boundary as a (pointer, length) pair (bind-spec §4); the
-/// C side of `read` writes through it.
-///
-/// V1 scope: a write is a single `write(2)` call (a rare short write
-/// under-reports the count, never corrupts); `read` / `readline` go
-/// one byte at a time, and a line ends at `\n` (0x0A). Buffered I/O,
-/// the full `splitLines` delimiter set, and EPIPE→FAILURE are V2.
+/// Writes are unbuffered: write(2) is called until every byte is written. Reads
+/// go a byte at a time; a line ends at LF. A read returns what it got together
+/// with whether input ended, so a final partial read is never lost.
 SINGLETON CLASS Stdio {
 
-    // ── stdout (file descriptor 1) ────────────────────────────────
+    // Standard output.
 
-    /// Write `text` to stdout verbatim — no trailing newline.
+    /// Writes text to standard output, with no newline.
+    ///
+    /// Returns: the number of bytes written, which is all of them.
+    /// Fails:   STATUS FAILURE when a write(2) call fails or writes nothing.
     METHOD print(REFERENCE String text) RETURNS (int64 written | STATUS status) {
-        written = writeAll(1, text INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(1, text INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Write `text` to stdout followed by a newline.
+    /// Writes text and a newline to standard output.
+    ///
+    /// Returns: the number of bytes written, which is all of them.
+    /// Fails:   STATUS FAILURE when a write(2) call fails or writes nothing.
     METHOD printline(REFERENCE String text) RETURNS (int64 written | STATUS status) {
         DynamicString line := CREATE DynamicString(text->length() + 1)
         line->append(text)
         line->append("\n")
-        written = writeAll(1, line->toString() INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(1, line->toString() INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Render `tmpl` against `args` (stdio-spec.md §4) and write the
-    /// result to stdout — no trailing newline.
+    /// Renders tmpl with args as Formatter.format does and writes it to
+    /// standard output, with no newline.
+    ///
+    /// Returns: the number of bytes written, which is all of them.
+    /// Fails:   STATUS FAILURE when a write(2) call fails or writes nothing.
     METHOD formatPrint(REFERENCE String tmpl, FormatArgument... args) RETURNS (int64 written | STATUS status) {
         Formatter f := CREATE Formatter()
         String rendered := f->format(tmpl, args)
-        written = writeAll(1, rendered INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(1, rendered INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Render `tmpl` against `args` and write the result to stdout
-    /// followed by a newline.
+    /// As formatPrint, followed by a newline.
     METHOD formatPrintline(REFERENCE String tmpl, FormatArgument... args) RETURNS (int64 written | STATUS status) {
         Formatter f := CREATE Formatter()
         String rendered := f->format(tmpl, args)
         DynamicString line := CREATE DynamicString(rendered->length() + 1)
         line->append(rendered)
         line->append("\n")
-        written = writeAll(1, line->toString() INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(1, line->toString() INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Write the raw bytes of `data` to stdout — no formatting.
+    /// Writes the bytes of data to standard output unchanged.
+    ///
+    /// Returns: the number of bytes written, which is all of them.
+    /// Fails:   STATUS FAILURE when a write(2) call fails or writes nothing.
     METHOD printBytes(REFERENCE ByteBuffer data) RETURNS (int64 written | STATUS status) {
-        written = writeAll(1, data)
-        RETURN (written)
+        IF writeAll(1, data) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    // ── stderr (file descriptor 2) ────────────────────────────────
+    // Standard error.
 
-    /// Write `text` to stderr verbatim — no trailing newline.
+    /// As print, to standard error.
     METHOD printErr(REFERENCE String text) RETURNS (int64 written | STATUS status) {
-        written = writeAll(2, text INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(2, text INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Write `text` to stderr followed by a newline.
+    /// As printline, to standard error.
     METHOD printlineErr(REFERENCE String text) RETURNS (int64 written | STATUS status) {
         DynamicString line := CREATE DynamicString(text->length() + 1)
         line->append(text)
         line->append("\n")
-        written = writeAll(2, line->toString() INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(2, line->toString() INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Render `tmpl` against `args` and write the result to stderr.
+    /// As formatPrint, to standard error.
     METHOD formatPrintErr(REFERENCE String tmpl, FormatArgument... args) RETURNS (int64 written | STATUS status) {
         Formatter f := CREATE Formatter()
         String rendered := f->format(tmpl, args)
-        written = writeAll(2, rendered INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(2, rendered INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Render `tmpl` against `args` and write the result to stderr
-    /// followed by a newline.
+    /// As formatPrintline, to standard error.
     METHOD formatPrintlineErr(REFERENCE String tmpl, FormatArgument... args) RETURNS (int64 written | STATUS status) {
         Formatter f := CREATE Formatter()
         String rendered := f->format(tmpl, args)
         DynamicString line := CREATE DynamicString(rendered->length() + 1)
         line->append(rendered)
         line->append("\n")
-        written = writeAll(2, line->toString() INTO ByteBuffer)
-        RETURN (written)
+        IF writeAll(2, line->toString() INTO ByteBuffer) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    /// Write the raw bytes of `data` to stderr — no formatting.
+    /// As printBytes, to standard error.
     METHOD printBytesErr(REFERENCE ByteBuffer data) RETURNS (int64 written | STATUS status) {
-        written = writeAll(2, data)
-        RETURN (written)
+        IF writeAll(2, data) THEN {
+            written = $RETURNED
+            RETURN (written)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE, $ERR_CODE)
+            RETURN (status)
+        }
     }
 
-    // ── stdin (file descriptor 0) ─────────────────────────────────
+    // Standard input.
 
-    /// Read from stdin. `length > 0` reads up to that many bytes;
-    /// `length == 0` reads one line, the `\n` delimiter included.
-    /// Comma shape: `loaded` always holds what was read; `atEof` is
-    /// TRUE when end-of-input was reached before the request was met.
+    /// Reads up to length bytes from standard input, or with length 0 one
+    /// line including its LF.
+    ///
+    /// Returns: the bytes read, and whether input ended first.
+    /// Cost:    O(n), one read(2) call per byte.
+    /// Fails:   never.
     METHOD read(int32 length) RETURNS (ByteBuffer loaded, boolean atEof) {
         DynamicByteBuffer acc := CREATE DynamicByteBuffer()
         boolean eof = FALSE
@@ -178,9 +223,14 @@ SINGLETON CLASS Stdio {
         RETURN (loaded, atEof)
     }
 
-    /// Read one line from stdin, the trailing `\n` stripped. Comma
-    /// shape: at end-of-input `line` is empty and `atEof` is TRUE,
-    /// distinguishing EOF from a genuine blank line.
+    /// Reads one line from standard input, without its LF.
+    ///
+    /// Returns: the line, and atEof TRUE only when input ends before any
+    ///          byte, which tells the end of input from a blank line. Each byte
+    ///          or code point that is not valid text reads as U+FFFD
+    ///          (UTFCodec.decodeUTF8Lossy).
+    /// Cost:    O(n), one read(2) call per byte.
+    /// Fails:   never.
     METHOD readline() RETURNS (String line, boolean atEof) {
         DynamicByteBuffer acc := CREATE DynamicByteBuffer()
         boolean sawByte = FALSE
@@ -200,31 +250,46 @@ SINGLETON CLASS Stdio {
                 }
             }
         }
-        line = ""
-        IF (acc->toByteBuffer() INTO String) THEN {
-            line := $RETURNED
-        }
+        ByteBuffer bytes := acc->toByteBuffer()
+        char32[] cps := UTFCodec.decodeUTF8Lossy(bytes->data(), 0, bytes->size())
+        String text := CREATE String(cps)
+        line := text
         atEof = NOT sawByte
         RETURN (line, atEof)
     }
 
-    // ── internal ──────────────────────────────────────────────────
+    // Private helpers.
 
-    /// Write every byte of `data` to `fd`; returns the byte count, or
-    /// 0 if the underlying `write` reported an error.
-    PRIVATE METHOD writeAll(int32 fd, REFERENCE ByteBuffer data) RETURNS int64 {
-        // `write` takes C's `size_t`; the binding names it, so the length crosses
-        // with the I.D.x check at the call (c-signature-catalog-design.md §5).
-        int64 n = FOREIGN::write(fd, data->data(), data->size())
-        IF n < 0 THEN {
-            RETURN (0)
+    /// Writes all of data to fd, calling write(2) again for the rest after a short write;
+    /// FAILURE when a call fails or writes nothing.
+    PRIVATE METHOD writeAll(int32 fd, REFERENCE ByteBuffer data) RETURNS (int64 written | STATUS status) {
+        int64 total = data->size()
+        int64 done = 0
+        WHILE done < total DO {
+            int64 n = 0
+            IF done == 0 THEN {
+                // The length crosses as C.size_t, checked at the call (I.D.x).
+                n = FOREIGN::write(fd, data->data(), total)
+            }
+            ELSE {
+                // write takes the array from its start, so the rest goes from a copy.
+                binary[] rest := CREATE(total - done)
+                FOR i = done UNTIL total {
+                    rest[rest.length] = data[i]
+                }
+                n = FOREIGN::write(fd, rest, rest.length)
+            }
+            IF n <= 0 THEN {
+                status = FAILURE(("Stdio: write to fd $1 failed after $2 of $3 bytes")->format(fd, done, total))
+                RETURN (status)
+            }
+            done = done + n
         }
-        RETURN (data->size())
+        written = done
+        RETURN (written)
     }
 
-    /// Read a single byte from stdin. Comma shape: `ok` is FALSE at
-    /// end-of-input (then `value` is 0). The byte crosses through a
-    /// one-byte `binary[]` local that the C `read` writes into.
+    /// Reads one byte from standard input; ok is FALSE, and value 0, at the end of input.
     PRIVATE METHOD readByte() RETURNS (binary value, boolean ok) {
         binary[] slot = CREATE(1)
         value = 0x00

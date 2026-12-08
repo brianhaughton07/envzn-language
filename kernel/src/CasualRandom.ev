@@ -1,9 +1,5 @@
 /*
- CasualRandom.ev — a fast, OS-seeded Random for games, sampling, jitter,
- and other non-reproducible, non-security uses. Seeds an xoshiro256**
- engine once at construction from operating-system entropy; thereafter it
- is a pure (fast) PRNG. NOT reproducible (the seed is fresh each time) and
- NOT for secrets — use SecureRandom for tokens/keys.
+ CasualRandom.ev — the CasualRandom class, fast random numbers seeded by the operating system.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -16,33 +12,45 @@ MODULE ENVZN
 FOREIGN BIND ev_random_u64() RETURNS uint64
 
 
-/// A fast, OS-seeded Random for games, sampling, jitter, and other 
-/// non-reproducible, non-security uses. Seeds an xoshiro256** engine 
-/// once at construction from operating-system entropy; thereafter it 
-/// is a pure (fast) PRNG. NOT reproducible (the seed is fresh each time) 
-/// and NOT for secrets — use SecureRandom for tokens/keys.
+/// Fast random numbers for games, sampling and jitter, seeded once from operating-system
+/// entropy. Choose SeededRandom to reproduce a sequence, and SecureRandom for tokens and keys.
 ///
-/// Thread-affine (see the `Random` interface note): not a SHARED CLASS.
+/// The engine is xoshiro256**: only INIT calls the operating system, and every draw is pure
+/// computation.
+/// It is not a SHARED CLASS: an instance stays on one thread.
 FINAL CLASS CasualRandom IMPLEMENTS Random {
     INTERNAL Xoshiro256 engine
 
+    /// Creates a generator with a fresh seed from the operating system.
     INIT() {
         uint64 seed = FOREIGN::ev_random_u64()
         .engine := CREATE Xoshiro256(seed)
     }
 
+    /// Returns a uniform random integer in 0 ..< bound.
+    ///
+    /// Fails:   PANIC RandomError when bound <= 0.
     MODIFY METHOD nextInt(int64 bound) RETURNS int64 {
         RETURN (.engine->nextInt(bound))
     }
 
+    /// Returns a uniform random uint128 over its whole range.
+    ///
+    /// Fails:   never.
     MODIFY METHOD nextUInt128() RETURNS uint128 {
         RETURN (.engine->nextUInt128())
     }
 
+    /// Returns a uniform random float64 in [0, 1), with 53 random bits.
+    ///
+    /// Fails:   never.
     MODIFY METHOD nextFloat() RETURNS float64 {
         RETURN (.engine->nextFloat())
     }
 
+    /// Returns TRUE or FALSE with equal probability.
+    ///
+    /// Fails:   never.
     MODIFY METHOD nextBoolean() RETURNS boolean {
         RETURN (.engine->nextBoolean())
     }

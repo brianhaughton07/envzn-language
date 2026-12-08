@@ -1,0 +1,34 @@
+/*
+ ChannelHandle.ev — the ChannelHandle[T] class, a co-owning handle on one Channel.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// A co-owning handle on one Channel: the channel lives at least as long as the handle.
+/// MessageBroker.publish copies its subscriber list into these under its lock, so it can
+/// send after releasing the lock without a channel being freed under the send.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+INTERNAL CLASS ChannelHandle[T] {
+
+    PRIVATE SHARED MUTABLE REFERENCE Channel[T] channelRef
+
+
+    /// Creates a handle that co-owns channel.
+    INIT(MUTABLE REFERENCE Channel[T] channel) {
+        .channelRef =@ channel
+    }
+
+
+    /// Sends value on the channel; see Channel.send.
+    ///
+    /// Fails:   STATUS FAILURE when Channel.send fails.
+    METHOD send(T value) RETURNS STATUS {
+        STATUS s = .channelRef->send(value)
+        RETURN (s)
+    }
+}

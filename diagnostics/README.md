@@ -43,8 +43,12 @@ Levels are cumulative: `--level 2` runs level 1 first.
   (`docs/specifications-drafted/diagnostics-level3-build-plan.md`); its budget is
   under 5 minutes, build included, for levels 1–3 together.
 
-Level 4 is designed and not built; asking for it exits 2 rather than reporting a
-health it never measured.
+- **Level 4** is the *exhaustive* tier, `diagnostics/exhaustive/`: boundary values at
+  each width and the conversion pairs. `--level 4` runs levels 1–4.
+- **Level 5** is *robustness*, `diagnostics/robustness/`: huge inputs, growth bounds
+  and termination. `--level 5` runs levels 1–4 first, then level 5; no lower level
+  includes it. It measures cost, not correctness. A green level 5 says the measured operations grow as their
+  documented `Cost:` lines say, and nothing more.
 
 ## Level 2: `diagnostics/core/`
 
@@ -125,14 +129,20 @@ by naming them, and a naive grep would flag the explanation.
 
 ## What is in scope
 
-> **If a language CONSTRUCT lowers to it, it is IN. If you have to call it by
-> NAME, it is OUT.**
+> **If a language CONSTRUCT lowers to it, or the constitution SPECIFIES it, it
+> is IN. A kernel type the constitution never names is OUT.**
 
 So `String`, `T[]`, `Array[T]`, `STATUS`, pipe-XOR, `"$1"->format()`, `FOR IN`,
-`CLEANUP`, `WHEN K IMPLEMENTS` and overflow-PANIC are in — a program reaches
-them through syntax. `Path`, `DateTime`, `Random`, `WorkerPool`, the hashers and
-the codecs are out: they are library surface and belong to `kernel/tests/`.
-Built any other way, two suites assert the same things and the weaker one rots.
+`CLEANUP`, `WHEN K IMPLEMENTS` and overflow-PANIC are in: a program reaches them
+through syntax. A type the constitution specifies is in too, at the level of the
+clause that specifies it. That covers the collections (I.J.ii), `Channel` (I.L.iii),
+`MessageBroker` (I.L.iv), `WorkerPool` (I.L.vi), and the library surface I.O
+describes, `DateTime` and `Path` among them.
+
+What stays out is kernel machinery no clause names, such as the hashers, the codecs
+and the iterators' internal helpers. It belongs to `kernel/tests/`. A behaviour is
+asserted in one suite only: two suites asserting the same thing means the weaker one
+rots.
 
 ## What a green level licenses you to say
 

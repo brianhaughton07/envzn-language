@@ -1,5 +1,5 @@
 /*
- File.ev — full file-interaction class over the POSIX byte-I/O surface.
+ File.ev — the File class, reads, writes and manages one file.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,10 +8,8 @@
 
 MODULE ENVZN
 
-// ── FOREIGN BIND surface — all libc, no shim ──────────────────────────────
-// open is File-unique → SETS_ERRNO for rich errno. close stays plain. read /
-// write are ALSO bound in Stdio.ev, so they must keep the plain signature.
-// Every File-UNIQUE syscall below carries SETS_ERRNO(-1).
+// The C library's file calls. Each call only File binds reports errno through SETS_ERRNO;
+// read and write are bound the same way in Stdio.ev, so they keep the plain signature.
 FOREIGN BIND open(String path, int32 flags, int32 mode) RETURNS (int32 fd | STATUS status) SETS_ERRNO(-1)
 FOREIGN BIND close(int32 fd) RETURNS int32
 FOREIGN BIND read(int32 fd, LOAD binary[] data, C.size_t nbyte) RETURNS (C.ssize_t count)
@@ -27,7 +25,7 @@ FOREIGN BIND unlink(String path) RETURNS (int32 result | STATUS status) SETS_ERR
 FOREIGN BIND rename(String oldpath, String newpath) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
 FOREIGN BIND chmod(String path, C.mode_t mode) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
 
-// Open flags (fcntl.h)
+// Open flags.
 FOREIGN BIND CONSTANT int32 O_RDONLY
 FOREIGN BIND CONSTANT int32 O_WRONLY
 FOREIGN BIND CONSTANT int32 O_RDWR
@@ -35,70 +33,44 @@ FOREIGN BIND CONSTANT int32 O_CREAT
 FOREIGN BIND CONSTANT int32 O_TRUNC
 FOREIGN BIND CONSTANT int32 O_APPEND
 FOREIGN BIND CONSTANT int32 O_EXCL
-// Seek whence (unistd.h)
+// Seek origins.
 FOREIGN BIND CONSTANT int32 SEEK_SET
 FOREIGN BIND CONSTANT int32 SEEK_CUR
 FOREIGN BIND CONSTANT int32 SEEK_END
-// access() modes (unistd.h)
+// access modes.
 FOREIGN BIND CONSTANT int32 F_OK
 FOREIGN BIND CONSTANT int32 R_OK
 FOREIGN BIND CONSTANT int32 W_OK
 FOREIGN BIND CONSTANT int32 X_OK
-// flock() operations (sys/file.h)
+// flock operations.
 FOREIGN BIND CONSTANT int32 LOCK_SH
 FOREIGN BIND CONSTANT int32 LOCK_EX
 FOREIGN BIND CONSTANT int32 LOCK_UN
 FOREIGN BIND CONSTANT int32 LOCK_NB
 
 
-/// Full file-interaction class over the POSIX byte-I/O surface.
+/// One file, named by its path: read and write it whole, as bytes or UTF-8 text, or open it
+/// and work through a cursor, positioned I/O, advisory locks and permissions.
 ///
-/// Pure Envzn making C system calls (no C++ shim). Two fd lifecycle modes on
-/// ONE class via an optional `fd` field:
-///
-///   • Persistent — open() (or a named opener) stores the fd; subsequent
-///     reads/writes/append/seek reuse it; close() releases it (CLEANUP closes
-///     any still-open fd on scope exit).
-///   • Per-operation — never call open(): the convenience methods open their own
-///     fd, do the op, and close. They are ADAPTIVE: if a persistent fd is open
-///     they use it, otherwise they open-and-close.
-///
-/// Thread safety: a per-File `Lock` (gate) guards the shared OS fd offset in
-/// persistent mode via raw acquire/release around the critical section
-/// (SYNCHRONIZED cannot be used inside pipe-shaped methods — E6051). Positioned
-/// I/O (readAt/writeAt → pread/pwrite) is offset-stable and needs no lock.
-///
-/// Failure model: `open` and every File-UNIQUE syscall carry SETS_ERRNO(-1), so
-/// failures return a STATUS with the real strerror message + errno code.
-/// `read`/`write` are co-bound (identically) in Stdio.ev, so they keep the plain
-/// signature — their errors are detected by the (<0) return.
-///
-/// Pipe-XOR idioms (kernel-first use of SETS_ERRNO): a pipe-shaped
-/// (`X | STATUS status`) method returns via the NAMED slot (`status = FAILURE(…)
-/// RETURN (status)`; `slot = local  RETURN (slot)`), binds `$RETURNED` to a LOCAL
-/// in the THEN arm (never `slot = $RETURNED`), and uses `$ERR_MESSAGE`/`$ERR_CODE` only inside the
-/// ELSE arm.
-///
-/// Text I/O is UTF-8: String is the decoded char32 form; bytes on disk are UTF-8,
-/// transcoded at the boundary via TextConverter (String↔ByteBuffer). Byte I/O is
-/// binary[] (Readable/Writable contract).
+/// It works two ways. Open it (openRead, openWrite and the rest) and the methods share one
+/// descriptor until close or CLEANUP; or never open it, and read, write, appendBytes and the
+/// text methods each open, act and close. The cursor, size, positioned, flush and lock methods
+/// need it open. A per-File Lock guards the shared offset for read, write and appendBytes.
+/// Failures carry the system's message and errno code where the call reports one.
 CLASS File IMPLEMENTS Readable, Writable {
 
-    /// 0o644 `rw-r--r--` — the default creation mode: owner writes, everyone
-    /// reads. Written in DECIMAL because Envzn has no octal literal, which is
-    /// exactly why it needs a name: `420` carries none of the meaning `0644`
-    /// does to anyone who has used `chmod`.
+    // 0644 (rw-r--r--), the mode a created file gets, in decimal: Envzn has no octal literal.
     PRIVATE CONSTANT int32 DEFAULT_CREATE_MODE = 420
 
-    /// Stack scratch for a single read/copy hop. One page-ish chunk — big
-    /// enough to amortise the syscall, small enough to leave on the stack.
-    PRIVATE CONSTANT int64 SCRATCH_BYTES = 65536   // 64 KiB per read(2); was 512
+    // The chunk one read call fills: large enough to amortize the call.
+    PRIVATE CONSTANT int64 SCRATCH_BYTES = 65536
 
-    String path        // immutable; the file this instance names
-    int32  fd          // -1 = no persistent handle open
-    Lock   gate        // guards fd-offset critical sections in persistent mode
+    String path        // the file this instance names
+    int32  fd          // the open descriptor, or -1
+    Lock   gate        // guards the open descriptor's offset
 
 
+    /// Creates a File for path; nothing is opened.
     INIT(REFERENCE String path) {
         .path := DUPLICATE path
         .fd   = -1
@@ -112,13 +84,9 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── lifecycle / persistent mode ───────────────────────────────────────
+    // Opening and closing.
 
-    /// Open with explicit POSIX flags + mode, storing the fd for reuse.
-    /// Raw open. INTERNAL for the same reason as `seek` above — `flags` can only
-    /// be built from the O_* FOREIGN constants, which no consumer can name. The
-    /// six named forms below are the surface, and they already covered every
-    /// combination worth having; this is what they delegate to.
+    /// Opens with raw open flags and mode; the named openers are the public surface.
     INTERNAL MODIFY METHOD open(int32 flags, int32 mode) RETURNS STATUS {
         IF .fd >= 0 THEN { RETURN (FAILURE("File.open: already open")) }
         IF FOREIGN::open(.path, flags, mode) THEN {
@@ -130,41 +98,47 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Open read-only (O_RDONLY).
+    /// Opens the file for reading.
+    ///
+    /// Fails:   STATUS FAILURE when the file is already open or cannot be opened.
     MODIFY METHOD openRead() RETURNS STATUS {
         RETURN (.open(O_RDONLY, 0))
     }
 
-    /// Open for writing, creating + truncating (O_WRONLY|O_CREAT|O_TRUNC, 0644).
+    /// As openRead, for writing: creates the file with mode 0644, or empties it.
     MODIFY METHOD openWrite() RETURNS STATUS {
         int32 flags := O_WRONLY BOR O_CREAT BOR O_TRUNC
         RETURN (.open(flags, DEFAULT_CREATE_MODE))
     }
 
-    /// Open for appending, creating if absent (O_WRONLY|O_CREAT|O_APPEND, 0644).
+    /// As openRead, for appending: creates the file with mode 0644 if absent, and every write goes to the end.
     MODIFY METHOD openAppend() RETURNS STATUS {
         int32 flags := O_WRONLY BOR O_CREAT BOR O_APPEND
         RETURN (.open(flags, DEFAULT_CREATE_MODE))
     }
 
-    /// Open for reading + writing, creating if absent (O_RDWR|O_CREAT, 0644).
+    /// As openRead, for reading and writing: creates the file with mode 0644 if absent.
     MODIFY METHOD openReadWrite() RETURNS STATUS {
         int32 flags := O_RDWR BOR O_CREAT
         RETURN (.open(flags, DEFAULT_CREATE_MODE))
     }
 
-    /// Open exclusively — fails if the file exists (O_WRONLY|O_CREAT|O_EXCL).
+    /// As openWrite, but fails when the file already exists.
     MODIFY METHOD openExclusive() RETURNS STATUS {
         int32 flags := O_WRONLY BOR O_CREAT BOR O_EXCL
         RETURN (.open(flags, DEFAULT_CREATE_MODE))
     }
 
-    /// TRUE while a persistent fd is open.
+    /// Whether the file is open.
+    ///
+    /// Fails:   never.
     METHOD isOpen() RETURNS boolean {
         RETURN (.fd >= 0)
     }
 
-    /// Close the persistent fd (no-op if not open).
+    /// Closes the file; closing a file that is not open does nothing.
+    ///
+    /// Fails:   STATUS FAILURE when the system reports an error on close; the file is closed either way.
     MODIFY METHOD close() RETURNS STATUS {
         IF .fd < 0 THEN { RETURN (SUCCESS) }
         int32 rc := FOREIGN::close(.fd)
@@ -174,10 +148,12 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── byte I/O (Readable / Writable; binary[]) ───────────────────────────
+    // Bytes.
 
-    /// Read the entire file's bytes (Readable). Adaptive: persistent fd
-    /// (gate-guarded) if open, else opens O_RDONLY, drains, closes.
+    /// Reads the file's bytes: from the cursor to the end when open, else the whole file.
+    ///
+    /// Cost:    O(n), one read call per 64 KiB.
+    /// Fails:   STATUS FAILURE when the file cannot be opened or a read fails.
     MODIFY METHOD read() RETURNS (binary[] content | STATUS status) {
         binary[] acc = CREATE(0)
         boolean errored = FALSE
@@ -185,9 +161,6 @@ CLASS File IMPLEMENTS Readable, Writable {
             .gate->acquire()
             binary[] scratch = CREATE(SCRATCH_BYTES)
             boolean done = FALSE
-            // `read` takes C's `size_t` and returns its `ssize_t`, and the binding
-            // says so (c-signature-catalog-design.md §5): the capacity crosses with
-            // the I.D.x check at the call, and the count comes back as an int64.
             WHILE NOT done DO {
                 int64 got = FOREIGN::read(.fd, scratch, scratch.capacity)
                 IF got < 0 THEN {
@@ -198,7 +171,7 @@ CLASS File IMPLEMENTS Readable, Writable {
                     done = TRUE
                 }
                 ELSE {
-                        acc->appendRange(scratch)   // one bulk append per read, not a per-byte loop
+                        acc->appendRange(scratch)
                         scratch->clear()
                 }
             }
@@ -219,7 +192,7 @@ CLASS File IMPLEMENTS Readable, Writable {
                         done2 = TRUE
                     }
                     ELSE {
-                        acc->appendRange(scratch2)   // one bulk append per read, not a per-byte loop
+                        acc->appendRange(scratch2)
                         scratch2->clear()
                     }
                 }
@@ -240,8 +213,10 @@ CLASS File IMPLEMENTS Readable, Writable {
         RETURN (content)
     }
 
-    /// Write every byte of `content`, replacing contents (Writable). Adaptive.
-    /// The extent is `content.length` — see the Writable contract (gh #195).
+    /// Writes content: at the cursor when open, else replacing the file, which is created if absent.
+    ///
+    /// Returns: the number of bytes written, which a single write call may leave short of content.length.
+    /// Fails:   STATUS FAILURE when the file cannot be opened or the write fails.
     MODIFY METHOD write(REFERENCE binary[] content) RETURNS (int64 bytesWritten | STATUS status) {
         IF .fd >= 0 THEN {
             .gate->acquire()
@@ -272,7 +247,10 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Append `length` bytes to the end (creating if absent). Adaptive.
+    /// Appends content to the end of the file, creating it if absent.
+    ///
+    /// Returns: the number of bytes written.
+    /// Fails:   STATUS FAILURE when the file cannot be opened, or the seek or write fails.
     MODIFY METHOD appendBytes(REFERENCE binary[] content) RETURNS (int64 bytesWritten | STATUS status) {
         IF .fd >= 0 THEN {
             int64 n = -1
@@ -315,9 +293,12 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── positioned I/O (pread/pwrite — offset-stable, lock-free) ──────────
+    // Positioned I/O, which leaves the cursor where it is.
 
-    /// Read up to `max` bytes at absolute `offset` (pread). Persistent fd.
+    /// Reads up to max bytes starting at offset.
+    ///
+    /// Returns: the bytes read; fewer than max near the end of the file.
+    /// Fails:   STATUS FAILURE when no file is open, or the read fails.
     METHOD readAt(int64 offset, int32 max) RETURNS (binary[] content | STATUS status) {
         IF .fd < 0 THEN {
             status = FAILURE("File.readAt: file not open")
@@ -337,7 +318,10 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Write `length` bytes at absolute `offset` (pwrite). Persistent fd.
+    /// Writes content starting at offset.
+    ///
+    /// Returns: the number of bytes written.
+    /// Fails:   STATUS FAILURE when no file is open, or the write fails.
     MODIFY METHOD writeAt(int64 offset, REFERENCE binary[] content) RETURNS (int64 bytesWritten | STATUS status) {
         IF .fd < 0 THEN {
             status = FAILURE("File.writeAt: file not open")
@@ -355,20 +339,11 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── text I/O (UTF-8 via TextConverter; String) ────────────────────────
+    // UTF-8 text.
 
-    // DEAD-CANDIDATE 2026-10-20 — no caller: the read/write family now binds C's own
-    // `size_t` (c-signature-catalog-design.md §5, Brian 2026-10-20), so a length crosses
-    // with the I.D.x check at the call instead of narrowing to int32 first. Remove after
-    // a clean full-suite run.
-    // /// A length or capacity narrowed for a SYSTEM CALL's `int` parameter.
-    // PRIVATE METHOD sysLen(int64 v) RETURNS int32 {
-    //     int32 r = 0
-    //     IF v AS int32 THEN { r = $RETURNED }
-    //     RETURN (r)
-    // }
-
-    /// Read the whole file as UTF-8 text. Invalid UTF-8 → FAILURE.
+    /// As read, decoding the bytes as UTF-8.
+    ///
+    /// Fails:   STATUS FAILURE when read fails or the bytes are not valid UTF-8.
     MODIFY METHOD readText() RETURNS (String content | STATUS status) {
         IF .read() THEN {
             binary[] raw := $RETURNED
@@ -389,7 +364,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Write `content` as UTF-8 text, replacing the file's contents.
+    /// As write, encoding content as UTF-8.
     MODIFY METHOD writeText(REFERENCE String content) RETURNS STATUS {
         ByteBuffer bb := content INTO ByteBuffer
         int64 len := bb->size()
@@ -405,7 +380,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Append `content` as UTF-8 text to the end of the file.
+    /// As appendBytes, encoding content as UTF-8.
     MODIFY METHOD appendText(REFERENCE String content) RETURNS STATUS {
         ByteBuffer bb := content INTO ByteBuffer
         int64 len := bb->size()
@@ -422,32 +397,36 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── cursor / size (persistent fd; lseek/ftruncate/fsync — no stat) ────
+    // The cursor and size, for an open file.
 
-    /// Move the cursor to `offset` relative to `whence`; returns the new position.
-    /// Raw lseek. INTERNAL because `whence` can only be spelled with SEEK_SET /
-    /// SEEK_CUR / SEEK_END, and those are FOREIGN BIND CONSTANTs whose scope is
-    /// per-file (§17) — a consumer naming one gets E2051, so this was public and
-    /// uncallable. The three intent-named wrappers below are the surface
-    /// (DESIGN_QUEUE #82); this stays as the one place lseek is touched.
+    /// Moves the cursor by offset from a raw seek origin; seekFromStart, seekFromCurrent and seekFromEnd are the public surface.
     INTERNAL MODIFY METHOD seek(int64 offset, int32 whence) RETURNS (int64 position | STATUS status) {
         IF .fd < 0 THEN {
             status = FAILURE("File.seek: file not open")
             RETURN (status)
         }
+        int64 p = 0
+        boolean failed = FALSE
+        .gate->acquire()
         IF FOREIGN::lseek(.fd, offset, whence) THEN {
-            int64 p := $RETURNED
-            position = p
-            RETURN (position)
+            p := $RETURNED
         }
         ELSE {
             status = FAILURE(("File.seek '$1': $2")->format(.path, $ERR_MESSAGE), $ERR_CODE)
+            failed = TRUE
+        }
+        .gate->release()
+        IF failed THEN {
             RETURN (status)
         }
+        position = p
+        RETURN (position)
     }
 
-    /// Move the cursor to `offset` bytes from the START of the file.
-    /// Returns the resulting absolute position.
+    /// Moves the cursor to offset bytes from the start of the file.
+    ///
+    /// Returns: the new position from the start.
+    /// Fails:   STATUS FAILURE when no file is open, or the seek fails.
     MODIFY METHOD seekFromStart(int64 offset) RETURNS (int64 position | STATUS status) {
         IF .seek(offset, SEEK_SET) THEN {
             position = $RETURNED
@@ -459,8 +438,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Move the cursor `offset` bytes from where it currently sits — negative
-    /// moves backward. Returns the resulting absolute position.
+    /// As seekFromStart, moving offset bytes from the cursor; a negative offset moves back.
     MODIFY METHOD seekFromCurrent(int64 offset) RETURNS (int64 position | STATUS status) {
         IF .seek(offset, SEEK_CUR) THEN {
             position = $RETURNED
@@ -472,11 +450,8 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Move the cursor `offset` bytes from the END of the file — 0 is the end
-    /// itself and negative moves back into the content. Returns the resulting
-    /// absolute position. (A POSITIVE offset here is legal and seeks PAST the
-    /// end; writing there creates a hole. That is lseek's behaviour and this
-    /// wrapper does not change it.)
+    /// As seekFromStart, moving offset bytes from the end; 0 is the end and a negative offset
+    /// moves back. A positive offset seeks past the end, and a write there leaves a hole.
     MODIFY METHOD seekFromEnd(int64 offset) RETURNS (int64 position | STATUS status) {
         IF .seek(offset, SEEK_END) THEN {
             position = $RETURNED
@@ -488,55 +463,74 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Current cursor position (lseek SEEK_CUR, no move).
+    /// The cursor's position from the start of the file.
+    ///
+    /// Fails:   STATUS FAILURE when no file is open, or the system cannot report it.
     MODIFY METHOD tell() RETURNS (int64 position | STATUS status) {
         IF .fd < 0 THEN {
             status = FAILURE("File.tell: file not open")
             RETURN (status)
         }
+        int64 p = 0
+        boolean failed = FALSE
+        .gate->acquire()
         IF FOREIGN::lseek(.fd, 0, SEEK_CUR) THEN {
-            int64 p := $RETURNED
-            position = p
-            RETURN (position)
+            p := $RETURNED
         }
         ELSE {
             status = FAILURE(("File.tell '$1': $2")->format(.path, $ERR_MESSAGE), $ERR_CODE)
+            failed = TRUE
+        }
+        .gate->release()
+        IF failed THEN {
             RETURN (status)
         }
+        position = p
+        RETURN (position)
     }
 
-    /// File size in bytes — seek to end then restore the cursor (no stat).
-    /// Nested so no top-level statement follows a pipe consume.
+    /// The file's size in bytes; the cursor ends where it was.
+    ///
+    /// Fails:   STATUS FAILURE when no file is open, or a seek fails.
     MODIFY METHOD size() RETURNS (int64 bytes | STATUS status) {
         IF .fd < 0 THEN {
             status = FAILURE("File.size: file not open")
             RETURN (status)
         }
+        int64 total = 0
+        boolean failed = TRUE
+        // The three seeks run under one hold, so no other call sees the cursor at the end.
+        .gate->acquire()
         IF FOREIGN::lseek(.fd, 0, SEEK_CUR) THEN {
             int64 cur := $RETURNED
             IF FOREIGN::lseek(.fd, 0, SEEK_END) THEN {
                 int64 endpos := $RETURNED
                 IF FOREIGN::lseek(.fd, cur, SEEK_SET) THEN {
-                    bytes = endpos
-                    RETURN (bytes)
+                    total = endpos
+                    failed = FALSE
                 }
                 ELSE {
                     status = FAILURE(("File.size '$1' restore: $2")->format(.path, $ERR_MESSAGE), $ERR_CODE)
-                    RETURN (status)
                 }
             }
             ELSE {
                 status = FAILURE(("File.size '$1': $2")->format(.path, $ERR_MESSAGE), $ERR_CODE)
-                RETURN (status)
             }
         }
         ELSE {
             status = FAILURE(("File.size '$1': $2")->format(.path, $ERR_MESSAGE), $ERR_CODE)
+        }
+        .gate->release()
+        IF failed THEN {
             RETURN (status)
         }
+        bytes = total
+        RETURN (bytes)
     }
 
-    /// Truncate (or extend) the file to `length` bytes (ftruncate).
+    /// Cuts or extends the file to length bytes.
+    ///
+    /// Fails:   STATUS FAILURE when no file is open, or the system refuses.
     MODIFY METHOD truncateTo(int64 length) RETURNS STATUS {
         IF .fd < 0 THEN { RETURN (FAILURE("File.truncateTo: file not open")) }
         IF FOREIGN::ftruncate(.fd, length) THEN {
@@ -547,7 +541,9 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Flush buffered writes to disk (fsync).
+    /// Waits until the file's written data reaches the disk.
+    ///
+    /// Fails:   STATUS FAILURE when no file is open, or the system refuses.
     MODIFY METHOD flush() RETURNS STATUS {
         IF .fd < 0 THEN { RETURN (FAILURE("File.flush: file not open")) }
         IF FOREIGN::fsync(.fd) THEN {
@@ -559,9 +555,11 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── advisory locking (flock; cross-process; persistent fd) ────────────
+    // Advisory locks, shared with other processes, for an open file.
 
-    /// Acquire an exclusive advisory lock. `blocking` FALSE → non-blocking.
+    /// Takes an exclusive advisory lock, waiting for it when blocking is TRUE.
+    ///
+    /// Fails:   STATUS FAILURE when no file is open, or the lock is not granted, including at once when blocking is FALSE.
     MODIFY METHOD lockExclusive(boolean blocking) RETURNS STATUS {
         IF .fd < 0 THEN { RETURN (FAILURE("File.lockExclusive: file not open")) }
         int32 op := LOCK_EX
@@ -574,7 +572,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Acquire a shared advisory lock.
+    /// As lockExclusive, for a shared lock.
     MODIFY METHOD lockShared(boolean blocking) RETURNS STATUS {
         IF .fd < 0 THEN { RETURN (FAILURE("File.lockShared: file not open")) }
         int32 op := LOCK_SH
@@ -587,7 +585,9 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Release any advisory lock held on the file (LOCK_UN).
+    /// Releases the advisory lock this File holds.
+    ///
+    /// Fails:   STATUS FAILURE when no file is open, or the system refuses.
     MODIFY METHOD unlockFile() RETURNS STATUS {
         IF .fd < 0 THEN { RETURN (FAILURE("File.unlockFile: file not open")) }
         IF FOREIGN::flock(.fd, LOCK_UN) THEN {
@@ -599,9 +599,11 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── presence / permission predicates (access — scalar) ────────────────
+    // Presence and permissions.
 
-    /// TRUE if the path exists (access F_OK).
+    /// Whether the path exists.
+    ///
+    /// Fails:   never.
     METHOD exists() RETURNS boolean {
         IF FOREIGN::access(.path, F_OK) THEN {
             RETURN (TRUE)
@@ -611,7 +613,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// TRUE if readable by the caller (access R_OK).
+    /// As exists, for whether this process may read the file.
     METHOD isReadable() RETURNS boolean {
         IF FOREIGN::access(.path, R_OK) THEN {
             RETURN (TRUE)
@@ -621,7 +623,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// TRUE if writable by the caller (access W_OK).
+    /// As exists, for whether this process may write the file.
     METHOD isWritable() RETURNS boolean {
         IF FOREIGN::access(.path, W_OK) THEN {
             RETURN (TRUE)
@@ -631,7 +633,7 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// TRUE if executable by the caller (access X_OK).
+    /// As exists, for whether this process may execute the file.
     METHOD isExecutable() RETURNS boolean {
         IF FOREIGN::access(.path, X_OK) THEN {
             RETURN (TRUE)
@@ -642,9 +644,11 @@ CLASS File IMPLEMENTS Readable, Writable {
     }
 
 
-    // ── path management (unlink / rename / chmod) ─────────────────────────
+    // Managing the path.
 
-    /// Delete the file (unlink). Named deleteFile — `delete` is a C++ keyword.
+    /// Deletes the file.
+    ///
+    /// Fails:   STATUS FAILURE when the system refuses.
     MODIFY METHOD deleteFile() RETURNS STATUS {
         IF FOREIGN::unlink(.path) THEN {
             RETURN (SUCCESS)
@@ -654,9 +658,12 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Rename / move the file to `dest` (rename).
+    /// Renames or moves the file to dest; on success this File names dest.
+    ///
+    /// Fails:   STATUS FAILURE when the system refuses.
     MODIFY METHOD renameTo(REFERENCE String dest) RETURNS STATUS {
         IF FOREIGN::rename(.path, dest) THEN {
+            .path := DUPLICATE dest
             RETURN (SUCCESS)
         }
         ELSE {
@@ -664,7 +671,9 @@ CLASS File IMPLEMENTS Readable, Writable {
         }
     }
 
-    /// Change the file's permission bits (chmod); `mode` is an octal value.
+    /// Sets the file's permission bits to mode, given in decimal (420 for 0644).
+    ///
+    /// Fails:   STATUS FAILURE when the system refuses.
     MODIFY METHOD setPermissions(int32 mode) RETURNS STATUS {
         IF FOREIGN::chmod(.path, mode) THEN {
             RETURN (SUCCESS)

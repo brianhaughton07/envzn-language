@@ -1,29 +1,29 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/evir/facts.py — first-class, typed analyzer facts (the genuinely cross-cutting
-# ones). Step 45: landed definitional layer, INERT until build_ir (step 46).
-# Design: evir-step2-design/DESIGN.md §4.
+# ones).
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# IMPORTANT REFINEMENT vs IR_DESIGN.md §1's AnalysisFacts sketch.
-#   The recon (DESIGN.md §4 "Fact Inventory") found ~20 distinct analyzer outputs
-#   the emitter consumes. Most are PER-CLASS or PER-METHOD properties
+# WHAT IS A FACT, AND WHAT IS A NODE FIELD.
+#   The emitter consumes ~20 distinct analyzer outputs. Most are PER-CLASS or PER-METHOD properties
 #   (singleton/abstract/value-class sets, pipe-return info, ref-return positions,
 #   __op_index__ presence, mutating methods, reference fields, field renames).
 #   In a real IR those belong ON the declaration nodes (IrClass / IrMethod /
 #   IrField — see nodes.py), NOT in a side map keyed by name. Attaching them to
 #   nodes is the entire point of the IR — it is what lets the emitter delete its
-#   ~16 __init__ registries (IMPLIED_IR §6.3).
+#   ~16 __init__ registries.
 #
 #   So this AnalysisFacts is deliberately LEAN. It holds only what is NOT a
 #   property of a single decl node:
-#     • moves     (a CFG-point × var lattice — inert in V2, load-bearing in V3)
+#     • moves     (a CFG-point × var lattice — a verify-phase output; build_ir
+#       leaves it None)
 #     • handle_guarantors (lifetime pass output; not emitter-consumed, kept whole)
-#     • cross-module instantiation catalog (Step-3 monomorphization needs it;
-#       nothing produces it today — IR_DESIGN council D2)
-#   Everything else from the inventory is a documented node field (see nodes.py).
+#     • cross-module instantiation catalog (template monomorphization; filled from the
+#       analyzer's template collector)
+#     • per-method contracts (a cache filled by build_contracts)
+#   Everything else is a documented node field (see nodes.py).
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ from typing import Mapping
 from compiler.common.resolved_type import ResolvedType, TypeId
 
 
-# NOTE (2026-07-13): the `Nid = int` alias is GONE, with the `narrowing` side map
+# NOTE: the `Nid = int` alias is GONE, with the `narrowing` side map
 # it existed to key. A Nid was a PROCESS-LOCAL counter (`ast_nodes._nid_counter =
 # itertools.count(0)`, restarting at 0 every compiler process), so serializing one
 # into a `.evir` and overlaying it into a consumer that numbered its own AST from 0
@@ -46,8 +46,8 @@ from compiler.common.resolved_type import ResolvedType, TypeId
 class MethodId:
     """The COMPLETE identity of a method: owner + name + the full signature.
 
-    `arity: int` was the identity here until 2026-07-13, and it was NOT unique —
-    Envzn overloads by arg TYPE, not just count, so an arity key silently collides.
+    An `arity: int` identity is NOT unique — Envzn overloads by arg TYPE, not just
+    count, so an arity key silently collides.
     Measured across the tree: 12 METHOD collisions (`DynamicString.equals/1`,
     `DynamicString.find/1`, `Convert.toString/1`, …) and 8 INIT collisions
     (`DataValue.INIT/1` alone has FOUR overloads: boolean / number / String /
@@ -58,12 +58,13 @@ class MethodId:
     So identity is the full signature. Return types are included deliberately: they
     are not needed to disambiguate overloads, they are there so any drift between a
     `.headers`-lowered member and its `.evir` counterpart fails AT THE SEAM rather
-    than being trusted on a partial match (Brian, 2026-07-13).
+    than being trusted on a partial match.
 
     Two constructors, one type:
       • from a DECLARATION — the full signature is already in hand when lowering.
-      • from a CALL SITE   — via `type_inference.resolve_overload`, which picks the
-        overload ONCE here so the emitter never re-resolves.
+      • from a CALL SITE   — via `type_inference.method_id`, from the overload the
+        analyzer chose (`program.call_resolutions`), so the emitter never
+        re-resolves.
 
     `params` is the RESOLVED CALLEE'S DECLARED param types, not the call's argument
     types (they differ under widening). For an owner-less call (FOREIGN bind, LAMBDA
@@ -75,7 +76,7 @@ class MethodId:
     name: str
     params: tuple[ResolvedType, ...] = ()
     returns: tuple[ResolvedType, ...] = ()  # multi-/pipe-returns included
-    # Phase 4d.1: True only when `params` was resolved against a DECLARATION
+    # True only when `params` was resolved against a DECLARATION
     # (a normal owner method, a FOREIGN BIND signature, or an inferred LAMBDA
     # param signature) — False when it is the arg-type fallback (an
     # unresolvable owner-less call: a type-param receiver, a `_cxx*`
@@ -109,12 +110,11 @@ class NarrowFact:
     (nodes.py) — one per IF/ELIF condition, which is what a narrowing IS. It is
     NOT keyed into an `AnalysisFacts` side map any more (see the Nid note above).
 
-    Per IR_DESIGN council E1 we carry TWO sets:
-      • emit    — the WEAKER set the current emitter computes flow-positionally
-                  (emitter.py:967, _narrowed_locals/_narrowed_self_fields). This
-                  is the byte-identical flip target.
+    It carries TWO sets:
+      • emit    — the WEAKER set the C++ emitter computes flow-positionally.
+                  This is the byte-identical flip target.
       • strong  — the STRONGER field-validity set (branch-merge / loop-fixpoint /
-                  OR-intersection). The delta `strong - emit` IS the Bug #181
+                  OR-intersection). The delta `strong - emit` IS the WHEN-IS
                   ledger (negatives/whenIsMethodSourced).
     Conflating them fails the moment a kernel method uses an OR-cond narrowing."""
 
@@ -124,7 +124,7 @@ class NarrowFact:
     strong_self_fields: frozenset[str] = frozenset()
 
 
-# ── moves (CFG-point lattice — NOT node-keyed; council E2) ───────────────────
+# ── moves (CFG-point lattice — NOT node-keyed) ────────────────────────────────
 @dataclass(frozen=True)
 class MoveFact:
     """Whether `var` is (definitely / possibly) moved at a CFG block. Keyed by
@@ -133,7 +133,7 @@ class MoveFact:
     lattice merged by intersection/union). INERT in V2 (clang RAII handles
     drops); the IR carries it forward for V3 drop insertion.
 
-    The `MethodId` in the key is LOAD-BEARING (fixed 2026-07-13). `block_id` comes
+    The `MethodId` in the key is LOAD-BEARING. `block_id` comes
     from a PER-METHOD CFG and restarts at 0 in every method, so a bare
     (block_id, var) key — which is what this map used to have — makes two different
     methods that each own a block `3` with a var `x` COLLIDE, inside a single
@@ -145,7 +145,7 @@ class MoveFact:
     reason: str = ""
 
 
-# ── per-method summary (the tier-1 cache of the sidecar design §3.1) ─────────
+# ── per-method summary (the sidecar's tier-1 cache) ──────────────────────────
 @dataclass(frozen=True)
 class MethodContract:
     """What a walk would learn by entering this method, cached so it need not.
@@ -163,7 +163,7 @@ class MethodContract:
     guarantor: str = "UNKNOWN"
     #: params/returns contributing a `_ev_shared` strong edge — a CONTRIBUTION,
     #: not a boolean, so the acyclicity DAG assembles ACROSS a module seam. This
-    #: is what closes the cross-module Bug #275 / gh #78 case.
+    #: is what closes the cross-module case.
     strong_edges: tuple[str, ...] = ()
 
 
@@ -177,19 +177,19 @@ class GuarantorInfo:
     handles: Mapping[str, str] = field(default_factory=dict)
 
 
-# ── cross-module instantiation catalog (Step-3 producer; none today) ─────────
+# ── cross-module instantiation catalog (no producer today) ────────────────────
 @dataclass(frozen=True)
 class Instantiation:
     """A concrete parametric instantiation seen across the module boundary —
     e.g. `Array[Foo]` materialized in a consumer against a `.headers` decl. The
-    Step-3 monomorphization engine's work-list seed (E12/E18, IR_DESIGN D2).
+    monomorphization engine's work-list seed.
     Nothing produces this today; build_ir's terminal walk + the dep catalog do.
     Inert in V2 (clang instantiates templates)."""
 
     template: TypeId
     args: tuple[ResolvedType, ...]
     # The use that required it, `(file, line, col)` — the `at=` a consumer's
-    # diagnostic needs, carried rather than recomputed (#76 Phase 4). Not
+    # diagnostic needs, carried rather than recomputed. Not
     # identity: one instantiation used in two places is one catalog member.
     site: tuple[str, int, int] | None = field(default=None, compare=False)
 
@@ -198,17 +198,16 @@ class Instantiation:
 @dataclass(frozen=True)
 class AnalysisFacts:
     """The lean, first-class facts object. No `getattr`-default escape hatch:
-    a field is populated by build_ir or the build is malformed (IR_DESIGN §1).
+    a field is populated by build_ir or the build is malformed.
 
-    Block ids are CFG basic-block identities (analyze/cfg.py, Step-1 U5). The
-    move facts are produced by passes that today only fire diagnostics
-    (move_analysis.py:186 stores nothing) — Step-1 U6/U7 make them record.
+    Block ids are CFG basic-block identities (analyze/cfg.py). The
+    move facts are a verify-phase output: build_ir leaves `moves` None.
 
-    `narrowing` is GONE (2026-07-13): a NarrowFact is a property of one IF/ELIF
+    `narrowing` is GONE: a NarrowFact is a property of one IF/ELIF
     condition, so it lives on `IrClause.narrow` (nodes.py) rather than in a map
     keyed by a process-local Nid.
 
-    ── ABSENCE IS NOT EMPTINESS (2026-09-05) ────────────────────────────────────
+    ── ABSENCE IS NOT EMPTINESS ────────────────────────────────────
     Every field here defaults to `None`, which means NOT COMPUTED. An empty
     container means COMPUTED, AND THERE ARE NONE. They used to be the same value,
     so `instantiations == ()` meant both "this program instantiates nothing" and
@@ -221,14 +220,14 @@ class AnalysisFacts:
 
     moves: Mapping[tuple[MethodId, int, str], MoveFact] | None = None
     guarantors: Mapping[MethodId, GuarantorInfo] | None = None
-    # A SET (#76 Phase 4): a consumer asks membership, never position.
+    # A SET: a consumer asks membership, never position.
     instantiations: frozenset[Instantiation] | None = None
     # A per-MethodId summary: escape verdict per REFERENCE/SHARED/owning param and
     # return, lifetime guarantor, and the strong-edge CONTRIBUTION that lets the
     # E3033 acyclicity DAG assemble across a module seam.
     #
-    # A CACHE, not a frozen contract. The library open world was CUT (Brian,
-    # 2026-09-01): epm ships source only, so a dependency's bodies are always
+    # A CACHE, not a frozen contract. There is no library open world: epm ships
+    # source only, so a dependency's bodies are always
     # present and the executable's closed-world walk always applies and is
     # strictly more precise. This slot exists so the common cross-module lookup is
     # an O(1) hit instead of a body decode — it never becomes an authority that
@@ -237,8 +236,8 @@ class AnalysisFacts:
 
 
 def seam_key(mid: "MethodId") -> "MethodId":
-    """Does:    rewrites `mid` so every template instance in it is written ONE way: as its §9 type
-             symbol, under the template's HOME module (gh #486).
+    """Does:    rewrites `mid` so every template instance in it is written ONE way: as its type
+             symbol, under the template's HOME module.
     When:    both sides of the dependency seam: SidecarIndex (evir/sidecar_index.py) keys its raw
              method map and contract table with it, and looks a MethodId up through it. Also
              tests/test_seam_key.py.
@@ -261,9 +260,9 @@ def seam_key(mid: "MethodId") -> "MethodId":
         with `args=(char32,)`, which is what the `.headers` tier lowers to.
 
     A full-signature `MethodId` built from one never equals one built from another,
-    so a dependency body was unreachable from every consumer for every method whose
-    signature names an instance, and the walks that needed it skipped it in silence
-    (#248). Both sides of the seam pass through here, so each reads one rule.
+    so without one key a dependency body is unreachable from every consumer for every
+    method whose signature names an instance, and the walks that need it skip it in
+    silence. Both sides of the seam pass through here, so each reads one rule.
 
     The symbol is the instance's identity — template, home and every argument — so
     nothing about the full-signature match is relaxed: two instances of one template
@@ -276,12 +275,12 @@ def seam_key(mid: "MethodId") -> "MethodId":
     nominal = (TypeKind.CLASS, TypeKind.VALUE_CLASS, TypeKind.INTERFACE, TypeKind.STRUCT)
 
     def symbol(t) -> "str | None":
-        """Does:    spells `t` as a §9 type ARGUMENT (the rule `common/template_names._arg` writes).
+        """Does:    spells `t` as a type ARGUMENT (the rule `common/template_names._arg` writes).
         When:    seam_key.ty, for a nominal type with arguments or an instance name, and recursively
                  on itself for each argument.
         Expects: t: a resolved type.
         Returns: the bare name of a declared primitive; `ENVZN:NativeArray[<inner>]` for a
-                 one-argument array (§19.2); an instance's own name; `<module>:<Name>[<args>]` for a
+                 one-argument array; an instance's own name; `<module>:<Name>[<args>]` for a
                  nominal type declared in a real module. None for anything else.
         Mutates: nothing.
         Fails:   None for a type with no declaration, a non-nominal kind, a language-module or
@@ -293,7 +292,7 @@ def seam_key(mid: "MethodId") -> "MethodId":
             return d.name
         if t.kind is TypeKind.ARRAY and len(t.args or ()) == 1:
             inner = symbol(t.args[0])
-            return None if inner is None else f"ENVZN:NativeArray[{inner}]"  # §19.2
+            return None if inner is None else f"ENVZN:NativeArray[{inner}]"
         if t.kind not in nominal or d is None:
             return None
         if looks_like_instance(d.name):
@@ -428,7 +427,7 @@ def method_id_of(owner, decl, resolve=None) -> "MethodId":
             returns = (got,)
     returns = returns + _types(getattr(decl, "extra_returns", None))
     # `params_declared=True`, and leaving it at its default was a silent
-    # catastrophe. The field (added 2026-09-09) means "this signature came from a
+    # catastrophe. The field means "this signature came from a
     # real declaration match" as opposed to the arg-type fallback the analyzer uses
     # for a call that will not resolve. THIS FUNCTION IS HANDED A DECLARATION — the
     # most declared a signature can be — so False was a false statement about the

@@ -13,21 +13,21 @@
 #   classes (`Mutex`, `Atomic[T]`, `Error` subclasses).
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Burn-the-ships slice 2.5 (2026-05-05). The `_cxx*` types wrap C++
+#   The `_cxx*` types wrap C++
 #   stdlib primitives that aren't safe for general use — std::mutex /
 #   std::condition_variable / std::atomic<T> / std::thread are non-
 #   copyable and non-movable; std::string and the SSO types are
 #   kernel-internal storage details.
 #
 #   `_validate_cxx_reserved_use(program, module_name)` walks every
-#   TypeRef in the program (via `analyzer_support._iter_type_refs`) and
-#   raises `ValueError` on the first `_cxx*` reference outside the
+#   TypeRef in the program (via `analyze.support._iter_type_refs`) and
+#   reports E6059, fatal, on the first `_cxx*` reference outside the
 #   ENVZN kernel. It also iterates every class's EXTENDS / IMPLEMENTS
-#   list — template tails stripped to the bare base name — and raises
-#   if any of them target a `_cxx*` type.
+#   list — template tails stripped to the bare base name — and reports
+#   E6060 if any of them target a `_cxx*` type. With no CES engine (the
+#   pass-unit harness) each raises `ValueError` instead.
 #
-#   Phase 8.8 (2026-05-26) retired the `_validate_cxxexception_inheritance`
-#   partner check along with the `_cxxexception` alias itself; the kernel
+#   There is no `_cxxexception` alias and no partner inheritance check; the kernel
 #   `Error` class is now magic-by-name in the emitter (no surface EXTENDS
 #   clause needed) and `std::exception` is its implicit C++ base.
 #
@@ -37,17 +37,16 @@
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.cxx_restriction_diagnostics — `_cxx*` reserved-namespace use.
 
-Burn-the-ships slice 2.5: the `_cxx*` reserved-namespace types wrap C++
+The `_cxx*` reserved-namespace types wrap C++
 stdlib primitives that are not safe for general use (non-copyable
 mutexes, raw std::string storage, …). Outside the ENVZN kernel module
 every use of a `_cxx*` type is a fatal error.
 
-Phase 8.8 (2026-05-26) retired the `_cxxexception` alias and its partner
-`_validate_cxxexception_inheritance` check; the kernel `Error` class is
-now magic-by-name in the emitter, no Envzn-surface EXTENDS clause.
+There is no `_cxxexception` alias and no partner inheritance check; the
+kernel `Error` class is magic-by-name in the emitter, with no Envzn-surface
+EXTENDS clause.
 
-Extracted from `module_driver.py` (analyzer-pass / diagnostic-module
-split). Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
+Wired into the pipeline by `analyze/pipeline_definition.build_pipeline()`.
 """
 
 from __future__ import annotations
@@ -69,16 +68,32 @@ if TYPE_CHECKING:
 def _validate_cxx_reserved_use(
     program: "Program", module_name: str, src: str = "", index=None
 ) -> None:
-    """Outside the ENVZN kernel, every use of a `_cxx*` type — as a
-    class field, method parameter, return type, EXTENDS base,
-    IMPLEMENTS interface, or local variable declaration — is a fatal
-    error. The kernel itself has unrestricted access (those types are
-    how it bridges to the C++ stdlib); consumer modules use the
-    kernel-provided wrapper classes instead (`Mutex`, `Atomic[T]`, an
-    `Error` subclass)."""
+    """Does:    rejects any use of a `_cxx*` reserved type outside the ENVZN kernel: a field,
+             parameter, return type, EXTENDS base, IMPLEMENTS interface, local declaration,
+             or a type named by a string (a CREATE target, a PANIC class, a RECOVER type).
+    When:    the analyzer pipeline's cxx-restriction pass (pipeline_definition); also
+             test_passes, test_foreign_family_reach and test_templates_home_exemptions.
+    Expects: program: the analyzed Program. module_name: the module being built; "ENVZN" is
+             the kernel. src: the fallback source file. index: the node index, or None to
+             build one.
+    Returns: nothing.
+    Mutates: the verdict ledger: BASE_NOT_CXX vouched on every kernel class, and on every
+             kernel template instance analyzed in another module, which keeps the kernel's
+             access (D-a). Through _check_cxx_inheritance, on every clean non-kernel class.
+    Fails:   does nothing for the kernel, beyond the vouching.
+    Errors:  E6060 first (through _check_cxx_inheritance), then E6059 for the first `_cxx*`
+             name met; each is fatal, so the build fails. With no CES engine, a ValueError.
+
+    The kernel has unrestricted access because those types are how it bridges to the C++
+    stdlib; consumer modules use the kernel-provided wrapper classes instead (`Mutex`,
+    `Atomic[T]`, an `Error` subclass). A qualified `ENVZN::_cxxmutex` is caught like the bare
+    name: the parser stores the written `ENVZN::` apart. The string-named sites are checked
+    because otherwise `CREATE _cxxmutex()` slips past E6059 and fails at emit as the generic
+    E9039.
+    """
     if module_name == "ENVZN":
         # The kernel's unrestricted access is the rule's answer for every kernel
-        # class: BASE_NOT_CXX holds there by definition (Phase 9 of 11, step 4).
+        # class: BASE_NOT_CXX holds there by definition.
         _ledger = getattr(program, "verdict_ledger", None)
         if _ledger is not None:
             from compiler.analyze.acceptance.obligations import BASE_NOT_CXX
@@ -113,13 +128,9 @@ def _validate_cxx_reserved_use(
     # reports the general E6059 and `report_fatal` ends the pass — whichever
     # runs first is the only code the developer sees.
     #
-    # THE ORDER USED TO NOT MATTER, which is why it was never made explicit:
-    # `ClassDecl.extends` was a bare `str`, so a supertype name was INVISIBLE to
-    # `_iter_type_refs` and E6060 was the only check that could see it. Adding
-    # `extends_ref` / `implements_refs` as real TypeRefs on 2026-09-03 (for the
-    # E2103 / E6007 carets) put the supertype into that walk for the first time,
-    # and E6059 silently began shadowing E6060 — `e6060_cxxInheritance` failed
-    # with "neither code was E6060". WIDENING WHAT A WALK CAN SEE CAN CHANGE
+    # The supertype names are real TypeRefs (`extends_ref` / `implements_refs`,
+    # for the E2103 / E6007 carets), so the TypeRef walk sees them too, and run
+    # first it would shadow E6060 with E6059. WIDENING WHAT A WALK CAN SEE CAN CHANGE
     # WHICH OF TWO DIAGNOSTICS WINS; make the precedence explicit, not
     # incidental.
     index = index_for(program, index, src)
@@ -131,13 +142,12 @@ def _validate_cxx_reserved_use(
             _fire_6059(tr.name, module_name, file_of(tr) or src, tr)
     # A type can also be named by a STRING, not a TypeRef — a CREATE target, a
     # PANIC class, a RECOVER type — and the TypeRef walk above cannot see those.
-    # `CREATE _cxxmutex()` passed straight into a call declared no `_cxx*` type
-    # anywhere, slipped past E6059, and failed at emit as the generic E9039
-    # (Phase 7 of 11, step 14).
+    # Unchecked, `CREATE _cxxmutex()` passes straight into a call declared no
+    # `_cxx*` type anywhere, slips past E6059, and fails at emit as the generic
+    # E9039.
     # The BARE name is compared, qualifier or not: the parser stores a written
-    # `ENVZN::` apart (Phase 8 step 4), so `CREATE ENVZN::_cxxmutex()` is caught
-    # exactly like `CREATE _cxxmutex()` — before, the joined string matched no
-    # entry of `_CXX_TYPES` and the qualified spelling slipped past E6059.
+    # `ENVZN::` apart, so `CREATE ENVZN::_cxxmutex()` is caught exactly like
+    # `CREATE _cxxmutex()`; a joined string would match no entry of `_CXX_TYPES`.
     for entry in index.nodes_of_kind(("CreateExpr", "PanicStmt", "RecoverClause")):
         node = entry.node
         named = getattr(node, "class_name", None) or getattr(node, "error_type", None) or ""
@@ -148,7 +158,16 @@ def _validate_cxx_reserved_use(
 
 
 def _fire_6059(name: str, module_name: str, file: str, at) -> None:
-    """E6059 — a `_cxx*` type named outside the kernel, at `at` in `file`."""
+    """Does:    reports E6059, a `_cxx*` type named outside the kernel.
+    When:    _validate_cxx_reserved_use, at the first use of each reserved name.
+    Expects: name: the reserved type's bare name. module_name: the module being built. file:
+             the source file. at: the node to span.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6059, fatal, so the build fails; the CES engine anchors it on `at` at line 0.
+             With no engine, a ValueError naming the wrapper class to use instead.
+    """
     if ces._ces:
         ces._ces.report_fatal(6059, file, 0, 0, at=at)
     raise ValueError(
@@ -160,24 +179,32 @@ def _fire_6059(name: str, module_name: str, file: str, at) -> None:
     )
 
 
-# Phase 8.8 (2026-05-26): `_validate_cxxexception_inheritance` retired.
-# The `_cxxexception` reserved-type alias is gone; the kernel `Error`
-# class is now magic-by-name in the emitter (no Envzn-surface EXTENDS
-# clause) and acquires `std::exception` as its C++ base implicitly. Any
-# `.ev` file mentioning `_cxxexception` post-Phase-8.8 hits the standard
-# unknown-name diagnostic before reaching this layer. Diagnostic codes
-# E6061 / E6062 retire alongside the function; the catalog entries can
-# be removed in a follow-up doc-sweep.
+# No `_cxxexception` inheritance check: there is no `_cxxexception` reserved-type alias;
+# the kernel `Error` class is magic-by-name in the emitter (no Envzn-surface EXTENDS
+# clause) and acquires `std::exception` as its C++ base implicitly. Any `.ev` file
+# mentioning `_cxxexception` hits the standard unknown-name diagnostic before reaching
+# this layer. Diagnostic codes E6061 / E6062 are retired with the check.
 
 
 def _check_cxx_inheritance(program: "Program", module_name: str, src: str = "", index=None) -> None:
-    """E6060 — EXTENDS / IMPLEMENTS a `_cxx*` type.
+    """Does:    rejects a class or interface whose EXTENDS or IMPLEMENTS names a `_cxx*` type,
+             and vouches BASE_NOT_CXX on each class that names none.
+    When:    _validate_cxx_reserved_use, before its general E6059 walk; also
+             test_object_shape_proofs.
+    Expects: program: the analyzed Program. module_name: the module, for the message. src: the
+             fallback source file. index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: the verdict ledger: BASE_NOT_CXX on each clean ClassDecl that has an entry.
+    Fails:   does nothing when no class or interface has a `_cxx*` supertype.
+    Errors:  E6060, fatal, so the build fails, anchored on the supertype ref itself (a
+             ClassDecl span covers the whole body; a multi-line ref drops the span). With no
+             CES engine, a ValueError.
 
-    Split out of `_validate_cxx_reserved_use` on 2026-09-03 so it runs BEFORE
-    that function's general E6059 TypeRef walk; the ordering note lives there.
-    An INTERFACE's EXTENDS list is a supertype position too: only classes were
-    checked, so an interface extending a `_cxx*` type got the general E6059
-    instead (Phase 7 of 11, step 14)."""
+    Kept apart from `_validate_cxx_reserved_use` so it runs BEFORE that function's
+    general E6059 TypeRef walk; the ordering note lives there. An INTERFACE's EXTENDS list is
+    a supertype position too, so an interface extending a `_cxx*` type gets E6060, not the
+    general E6059.
+    """
     index = index_for(program, index, src)
     for entry in index.nodes_of_kind(("ClassDecl", "InterfaceDecl")):
         c = entry.node
@@ -185,7 +212,7 @@ def _check_cxx_inheritance(program: "Program", module_name: str, src: str = "", 
         # class's one parent, an interface's several), then a class's IMPLEMENTS.
         bases = parent_refs(c) + class_interface_refs(c)
         for base in bases:
-            bare = qualified_edge_name(base)  # M1: an instance keeps its whole name
+            bare = qualified_edge_name(base)  # an instance keeps its whole name
             if bare in _CXX_TYPES:
                 if ces._ces:
                     # SPANS PROTOCOL: anchor on the supertype REF itself — a
@@ -206,7 +233,7 @@ def _check_cxx_inheritance(program: "Program", module_name: str, src: str = "", 
                     f"types are kernel-internal. Only the ENVZN kernel "
                     f"may use them directly."
                 )
-        # The positive branch (Phase 9 of 11, step 4): no edge names a `_cxx*` type.
+        # The positive branch: no edge names a `_cxx*` type.
         if type(c).__name__ == "ClassDecl":
             _ledger = getattr(program, "verdict_ledger", None)
             if _ledger is not None and _ledger.has_entry(c):

@@ -12,8 +12,8 @@
 #   the error / warning catalog facade, the build-log writer, the
 #   `Compiler` state machine that drives interactive prompts / log
 #   replay / `.evrc` pre-answers, and the process-wide `_ces`
-#   singleton (rebound by `__main__` at startup). The diagnostic
-#   message catalog itself (~3.3k lines of data) lives in the sibling
+#   singleton (set by the `evc` entry script at startup). The diagnostic
+#   message catalog itself (~9.4k lines of data) lives in the sibling
 #   `compiler.common.diagnostic_messages` module — separated so the engine
 #   stays readable.
 #
@@ -44,41 +44,55 @@
 #   `from compiler.common.ces import ErrorMessage` consumers keep working.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   ─ Phase 1: Error / warning log entries
+#   ─ Locations
+#     span_of(node) / file_of(node)        — a node's position and file
+#     _format_see(ref)                     — render a `See:` citation
+#
+#   ─ Error / warning log entries
 #     class LogEntry                       — one error log line
 #     class WarningEntry                   — one warning log line
 #
-#   ─ Phase 2: Catalog + logger
+#   ─ Catalog + logger
 #     class ErrorCatalog                   — lookup facade over the dict
 #     class BuildLogger                    — `.ev_build.log` writer
 #     load_evrc(config_path)               — `.evrc` parser
 #
-#   ─ Multi-error recovery
+#   ─ Exceptions and records
 #     class RecoverableError               — skip-ahead sentinel exception
+#     class CompilerInvariantError         — a compiler bug, never a user error
+#     class Finding                        — one collected lint finding
+#     class LintBudgetExceeded             — the lint cap was reached
 #
-#   ─ Phases 3-5: Compiler state machine
+#   ─ Compiler state machine
 #     class Compiler
 #       __init__(...)                      — flags, catalogs, logger, replay
 #       report_error(...)                  — main diagnostic entry
 #       _count_and_stop_or_recover(...)    — multi-error cap + raise
+#       _json_collect(...) / dump_json_diagnostics(out)
+#       _frame_rows / _location_line / _display_location / _render_remedy
+#       _effective_severity / _lint_collect / _print_finding
+#       print_lint_summary()
 #       report_fatal(...)                  — non-returning error
 #       report_warning(...)                — warning emit (respects --quiet)
 #       _prompt(...)                       — interactive A/B/C/X dialog
 #       _log_answer(...) / _log_warning(...)
+#     class DiagnosticCollector(Compiler)  — collects instead of reporting
+#     _located(file, line, col, at)        — fill a location from `at`
 #
 #   ─ Module-level singleton
-#     _ces                                 — set in __main__; None until then
+#     _ces                                 — set by `evc`; None until then
+#     active()                             — `_ces`, typed as set
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.common.ces — CES (Compiler Error Strategy) infrastructure.
 
 Owns the dispatch logic: LogEntry, WarningEntry, ErrorCatalog,
 BuildLogger, load_evrc, Compiler, and the process-wide _ces singleton
-(rebound by __main__ at startup).
+(set by the `evc` entry script at startup).
 
 The diagnostic catalog itself (the ErrorMessage dataclass plus
 ERROR_MESSAGES and WARNING_MESSAGES dicts) lives in the sibling
 `compiler.common.diagnostic_messages` module — pulled out so editing or
-auditing diagnostics doesn't mean scrolling through 3k lines of
+auditing diagnostics doesn't mean scrolling through 9k lines of
 unrelated dispatch code. Names re-exported here via the import line
 below so existing `from compiler.common.ces import ErrorMessage` consumers
 continue to work transparently.
@@ -103,14 +117,14 @@ from compiler.common.diagnostic_messages import (
 )
 
 
-# Section-address shape, e.g. `I.K`, `II.L` (Phase C: constitution refs are now
-# Section addresses, not `#anchor` links). Render them as a constitution citation;
-# leave a non-address ref (an external design-doc path) exactly as written.
+# Section-address shape, e.g. `I.K`, `II.L` (a constitution ref is a Section
+# address, not an `#anchor` link). Render one as a constitution citation; leave a
+# non-address ref (a path to another document) exactly as written.
 _SECTION_ADDR_RE = re.compile(r"^[IVX]+\.[A-Z](\.[ivx]+)?(\.[a-z])?$")
 
 
 def span_of(node) -> tuple[int, int, int, int]:
-    """Does:    reads a node's position as `(line, col, end_line, end_col)` (#15 Phase 3).
+    """Does:    reads a node's position as `(line, col, end_line, end_col)`.
     When:    Compiler.report_error and report_warning, resolving `at=`; _json_collect,
              _frame_rows, _display_location and _located; analyzer passes that locate a
              diagnostic themselves (cross_module_diagnostics, cxx_wrapper_diagnostics,
@@ -146,7 +160,7 @@ def span_of(node) -> tuple[int, int, int, int]:
 
 
 def file_of(node) -> str:
-    """Does:    names the source file a node came from (#15 Phase 3).
+    """Does:    names the source file a node came from.
     When:    Compiler.report_error and report_warning, when the caller's `file` is empty and
              `at=` names a node; _located; driver/stage_guard (E9039) and
              driver/kernel_header_checks; analyzer passes that locate a diagnostic
@@ -179,7 +193,7 @@ def _format_see(ref: Optional[str]) -> str:
              driver/build_plan, filling a planned diagnostic's `see` field.
     Expects: ref: the catalog entry's `constitution` string, or None or "".
     Returns: `ENVZN_CONSTITUTION.md §I.K` for a Section address such as `I.K`; any other ref
-             (an external doc such as `stdio-spec.md#…`) exactly as written; "" for None or
+             (a link to another document) exactly as written; "" for None or
              "".
     Mutates: nothing.
     Fails:   never.
@@ -192,7 +206,7 @@ def _format_see(ref: Optional[str]) -> str:
     return ref
 
 
-# ── CES Phase 1: Error Infrastructure ─────────────────────────────────────────
+# ── Error infrastructure ──────────────────────────────────────────────────────
 
 
 @dataclass
@@ -316,7 +330,8 @@ class ErrorCatalog:
 
 
 class BuildLogger:
-    """File-backed writer for `.ev_build.log` — header + per-entry append."""
+    """File-backed writer for `.ev_build.log`: each build starts a fresh log in its own
+    `build/` folder (`start_build`), then appends one entry per answered error or warning."""
 
     def __init__(self, log_path: str = ".ev_build.log", version: str = "v2.0.0"):
         """Does:    sets up a logger for `log_path` without touching the file.
@@ -335,10 +350,28 @@ class BuildLogger:
         self.entries: list[LogEntry] = []
         self.warnings: list[WarningEntry] = []
 
+    def start_build(self, log_path: "str | Path", module_name: str = "") -> None:
+        """Does:    points the logger at a build's own log file and starts it afresh.
+        When:    driver/module_build.compile_module (`<module>/build/.ev_build.log`) and
+                 driver/single_file.compile_file (`<file's folder>/build/<stem>.ev_build.log`), at
+                 the start of a build.
+        Expects: log_path: the build's log file. module_name: the module or file stem.
+        Returns: nothing.
+        Mutates: sets self.log_path; creates the file's folder; truncates the file through
+                 write_header.
+        Fails:   never.
+        Errors:  OSError when the folder or the file cannot be written.
+
+        One log per build, holding only that build: a log appended to forever grew without
+        bound at whatever folder evc ran from, and `--from-log` replays one build anyway.
+        """
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+        self.log_path = str(log_path)
+        self.write_header(module_name)
+
     def write_header(self, module_name: str = "") -> None:
         """Does:    truncates the log file and writes the build-header preamble.
-        When:    no caller in the compiler, so the compiler never truncates `.ev_build.log`:
-                 log and log_warning only ever append to it.
+        When:    start_build, at the start of each build.
         Expects: module_name: the module for the `# Module:` line, or "".
         Returns: nothing.
         Mutates: overwrites the file at self.log_path with four `#` lines (log format version,
@@ -480,12 +513,12 @@ class RecoverableError(Exception):
 # failure carry a code?", and a bare `ValueError` cannot answer, because in
 # this codebase `ValueError` means both "the developer wrote something wrong"
 # and "the compiler is broken". Naming the second frees the first to be
-# checked. (Introduced 2026-08-04 with the diagnostic-protocol gate.)
+# checked.
 class CompilerInvariantError(Exception):
     """A compiler-internal invariant failed — a compiler bug, not user error."""
 
 
-# ── Lint mode (linter-design.md) ──────────────────────────────────────────────
+# ── Lint mode ─────────────────────────────────────────────────────────────────
 #
 # `envzn lint` reuses the analyzer's diagnostic chokepoint (report_error /
 # report_warning / report_fatal) as a collecting sink. Lint behaviour is gated
@@ -515,7 +548,7 @@ class LintBudgetExceeded(Exception):
     pass
 
 
-# ── CES Phase 3-5: Compiler class ─────────────────────────────────────────────
+# ── Compiler class ────────────────────────────────────────────────────────────
 
 
 class Compiler:
@@ -558,7 +591,7 @@ class Compiler:
                  `from_log` or `config_path` that does not exist loads no answers.
         Errors:  none of its own; an OSError reading either answer file propagates.
 
-        The cap was raised 9 -> 20 on 2026-08-24: a width migration surfaces errors in BATCHES —
+        The cap is 20, not 9: a width migration surfaces errors in BATCHES —
         one edit to a shared signature lights up every caller — and stopping at 9 turns one pass
         over the corpus into three. Seeing twenty at a time is the difference between fixing a
         file and fixing a file per run.
@@ -577,7 +610,7 @@ class Compiler:
         # warning prompt text. Errors still print. Warning answers still
         # come from .evrc / log replay (no terminal interaction added).
         self.quiet_warnings = quiet_warnings
-        # Multi-error reporting (Bug #98 follow-up). The parser /
+        # Multi-error reporting. The parser /
         # analyzer report each error as encountered (printed to stderr —
         # no buffering or accumulation); the count tracks how many have
         # fired. When the count reaches `max_errors`, the next
@@ -594,15 +627,15 @@ class Compiler:
         # `--lint-strict` widens which advisories RUN; `--strict` (above) changes
         # how loudly they land. Orthogonal on purpose — see STRICT_ONLY_WARNINGS.
         self.lint_strict = lint_strict
-        # `--strict-templates` (#76 §6.7): also check this module's templates over
-        # stand-in types. Opt-in — it re-analyzes the module (Brian, 2026-10-15).
+        # `--strict-templates`: also check this module's templates over stand-in
+        # types. Opt-in — it re-analyzes the module.
         self.strict_templates = strict_templates
         self.max_issues = max(1, max_issues)
-        # "text" | "json" — the #15 Phase 4 structured-output channel.
+        # "text" | "json" — the structured-output channel.
         # Collected BESIDE the text render; never replaces it.
         self.diagnostics = diagnostics
         self.json_findings: list = []
-        # #15 Phase 4 — the source frame, ON by default. It is additive: a frame
+        # The source frame, ON by default. It is additive: a frame
         # is drawn only when the source is readable AND the column is known, so
         # a diagnostic that cannot draw one prints exactly what it printed
         # before. `--no-source-frame` restores the bare form for a terminal that
@@ -677,17 +710,17 @@ class Compiler:
                 raise RecoverableError(code, file, line, col)
             return None
 
-        # #15 Phase 3 — `at=` supplies the position from a node, so call sites
-        # stop passing `col` as a literal 0. Explicit line/col still win, so a
-        # site that already computes a precise position is untouched.
+        # `at=` supplies the position from a node, so call sites need not pass `col`
+        # as a literal 0. Explicit line/col still win, so a site that already
+        # computes a precise position is untouched.
         if at is not None and not col:
             _l, _c, _el, _ec = span_of(at)
             line = line or _l
             col = _c
-            file = file or file_of(at)  # #15 — see file_of
+            file = file or file_of(at)  # see file_of
         location = f"{file}:{line}:{col}"
 
-        # Phase 4: replay mode
+        # Replay mode
         if self.from_log:
             if location in self.log_answers:
                 ans = self.log_answers[location]
@@ -699,7 +732,7 @@ class Compiler:
                 print("  Run with --interactive to resolve, or add answer to .evrc")
                 sys.exit(1)
 
-        # Phase 4: config answers
+        # Config answers
         if location in self.config_answers:
             ans = self.config_answers[location]
             self._log_answer(code, file, line, col, ans, "config")
@@ -710,7 +743,7 @@ class Compiler:
         # situation key is supplied and present in this code's `situations` family.
         sel_msg = error.situations.get(situation, error.message) if situation else error.message
         print(f"\nerror [E{code}] {error.category}: {sel_msg}", file=sys.stderr)
-        # #15 Phase 4 — the source frame, when one can be drawn. It goes BESIDE
+        # The source frame, when one can be drawn. It goes BESIDE
         # `at {location}`, never instead of it: `location` is the replay key for
         # `--from-log` / `.evrc`, so the point string must keep appearing
         # verbatim. `_frame_rows` returns [] whenever the source is unavailable
@@ -734,15 +767,14 @@ class Compiler:
         if error.constitution:
             print(f"  See: {_format_see(error.constitution)}", file=sys.stderr)
 
-        # Phase 4: non-interactive
+        # Non-interactive
         if self.is_non_interactive:
-            # The ".evrc / --interactive" hint line was REMOVED 2026-09-16
-            # (Brian). It printed after EVERY error in non-interactive mode —
-            # which is every build — so a run with a dozen diagnostics carried a
-            # dozen copies of the same advice, doubling the output a developer
-            # has to read past to reach the next real error. The advice is
-            # discoverable where it belongs (`--help`, docs/BUILD.md) rather than
-            # repeated once per failure.
+            # No ".evrc / --interactive" hint line here. Printed after EVERY error
+            # in non-interactive mode — which is every build — a run with a dozen
+            # diagnostics would carry a dozen copies of the same advice, doubling
+            # the output a developer has to read past to reach the next real
+            # error. The advice is discoverable where it belongs (`--help`, the
+            # build documentation) rather than repeated once per failure.
             #
             # PURELY PRESENTATIONAL: the `.evrc` pre-answer mechanism and
             # `--from-log` replay are untouched — they key on the `at {location}`
@@ -761,7 +793,7 @@ class Compiler:
             self.error_count += 1
             return None
 
-        # Phase 3: interactive prompt
+        # Interactive prompt
         if error.prompt and self.is_interactive:
             resp = self._prompt(error.prompt)
             self._log_answer(code, file, line, col, resp, "user")
@@ -772,8 +804,7 @@ class Compiler:
         return None
 
     def _count_and_stop_or_recover(self, code: int, file: str, line: int, col: int) -> NoReturn:
-        """Does:    counts one error, then exits at the `--max-errors` cap or recovers below it
-                 (Bug #98 follow-up).
+        """Does:    counts one error, then exits at the `--max-errors` cap or recovers below it.
         When:    report_error, for an error that stops compilation; report_fatal, when
                  report_error returned instead of stopping.
         Expects: code: the error number. file, line, col: its location, carried on the
@@ -810,7 +841,7 @@ class Compiler:
         severity: Optional[str] = None,
         fix=None,
     ) -> None:
-        """Does:    records one diagnostic for `--diagnostics=json` (#15 Phase 4).
+        """Does:    records one diagnostic for `--diagnostics=json`.
         When:    report_error and report_warning, beside their text render; _lint_collect, for
                  each lint finding it keeps.
         Expects: code: the number. entry: its catalog ErrorMessage. kind: "E" or "W". file,
@@ -871,7 +902,7 @@ class Compiler:
 
         dump(self.json_findings, out)
 
-    # ── #15 Phase 4: source frame + range-aware display location ─────────────
+    # ── source frame + range-aware display location ──────────────────────────
     def _frame_rows(self, file: str, line: int, col: int, at=None) -> list:
         """Does:    draws the rustc-style source frame under a diagnostic.
         When:    report_error and report_warning, just above the location line.
@@ -883,7 +914,7 @@ class Compiler:
                  reporting.
         Errors:  never.
 
-        Gated on `self.rich_diagnostics`, which __init__ sets ON (#15 Phase 4) and
+        Gated on `self.rich_diagnostics`, which __init__ sets ON and
         `--no-source-frame` turns off. Golden, the battery and negatives all read this stream,
         so a reskin is not something to switch on silently.
         """
@@ -900,8 +931,7 @@ class Compiler:
             return []  # a diagnostic must never fail while reporting
 
     def _location_line(self, file: str, line: int, col: int, at=None, scope: str = "source") -> str:
-        """Does:    builds the location line under a diagnostic, in one of TWO formats —
-                 Brian's ruling, 2026-09-23.
+        """Does:    builds the location line under a diagnostic, in one of TWO formats.
         When:    report_error, report_warning and _print_finding.
         Expects: file, line, col: the location. at: the node, for a range, or None. scope: the
                  code's declared `ErrorMessage.scope`, "source" or "resource".
@@ -912,8 +942,8 @@ class Compiler:
         Errors:  never.
 
         There are two classes of diagnostic and they do not want the same shape. A SOURCE
-        diagnostic is about a token: it has a line, a column, usually a range, and `#15` spans
-        exist to draw a caret under it. A RESOURCE diagnostic is about a file, folder or tool that
+        diagnostic is about a token: it has a line, a column, usually a range, and spans exist
+        to draw a caret under it. A RESOURCE diagnostic is about a file, folder or tool that
         is ABSENT or unreadable — no manifest in this folder, no `clang++` on PATH — and there is
         no token to point at because there is no text.
 
@@ -925,7 +955,7 @@ class Compiler:
         The class is DECLARED on the code (`ErrorMessage.scope`), not inferred from the
         coordinates. Inferring it from `line == 0` was the first cut and was wrong: ~84 fire sites
         pass a hardcoded 0 today and most are ordinary SOURCE diagnostics that merely owe a span,
-        so the `in <path>` format would have spread across the whole #15 spans debt and made it
+        so the `in <path>` format would have spread across the whole spans debt and made it
         read as intentional. A source code with no span still renders `:0:0` — which looks
         broken, because it is.
         """
@@ -943,7 +973,7 @@ class Compiler:
         Fails:   falls back to `file:line:col` on any exception.
         Errors:  never.
 
-        Separate from `location` by design (spike 4): that string is the KEY for replay and
+        Separate from `location` by design: that string is the KEY for replay and
         `.evrc` answers, and widening it would invalidate every stored answer. This one is
         display only.
         """
@@ -978,7 +1008,7 @@ class Compiler:
                 print(f"    {i}. {opt}", file=file)
         elif entry.corrected:
             print(f"  Corrected:  {entry.corrected}", file=file)
-        # #15 Phase 5 — the CONCRETE edit, beneath the prose exemplar. `Corrected:`
+        # The CONCRETE edit, beneath the prose exemplar. `Corrected:`
         # teaches the shape; `help:` is the literal text to apply at this site.
         # Duck-typed rather than importing FixIt: `ces` is imported by nearly every
         # module and `evir.nodes` must not become a dependency of it.
@@ -1001,7 +1031,7 @@ class Compiler:
         Fails:   an override outside the four values is ignored.
         Errors:  never.
 
-        `--strict` never resurrects an `off` code: config wins, per linter-design.md §2.
+        `--strict` never resurrects an `off` code: config wins.
         """
         eff = normalize_severity(base_severity)
         override = self.severity_overrides.get(code)
@@ -1043,7 +1073,7 @@ class Compiler:
             return
         sel_msg = entry.situations.get(situation, entry.message) if situation else entry.message
         self.findings.append(Finding(code, eff, kind, file, line, col, sel_msg))
-        # #15 Phase 4 — lint mode is the OTHER path into the JSON channel, and
+        # Lint mode is the OTHER path into the JSON channel, and
         # it bypasses both reporters' render blocks entirely. Collecting here
         # rather than at the two call sites keeps the budget semantics: a
         # finding that is suppressed (`off`) or beyond `--max-issues` is absent
@@ -1182,11 +1212,9 @@ class Compiler:
                 fix=fix,
             )
             raise RecoverableError(code, file, line, col)
-        # #15 Phase 3 — forward `at=` so a fatal keeps the node's column. This
-        # was the ONE line that made the migration lossy: report_fatal is 79% of
-        # all reporter calls, so dropping `at` here silently turned every
-        # migrated fatal back into a point (caught by diffing every battery
-        # case's location against PROD — e3039 went col 9 -> 0).
+        # Forward `at=` so a fatal keeps the node's column: report_fatal is 79% of
+        # all reporter calls, so dropping `at` here would silently turn every
+        # fatal back into a point.
         self.report_error(
             code,
             file,
@@ -1246,21 +1274,20 @@ class Compiler:
         Errors:  SystemExit(1) when the response is N (stopped at user request) or X (exit at
                  user request); LintBudgetExceeded in lint mode at `--max-issues`.
 
-        Prompted warnings honour replay / `.evrc` / interactive / non-interactive resolution
-        (Bug #35); non-interactive always answers Y. Once per place (#76 §8): a template's body is
+        Prompted warnings honour replay / `.evrc` / interactive / non-interactive resolution;
+        non-interactive always answers Y. Once per place: a template's body is
         analyzed in every instance of it, and each instance reads the template's own lines, so
         the same finding arrives once per instance at the same file:line:col.
 
-        `detail` was added 2026-09-03. The plumbing already had the slot — every call below
-        passed a literal `None` into it — so a warning could name its code, its location and its
-        remedy but never the THING it was about: W10002 said "Local variable declared but never
-        used" without saying which variable, in a method that may declare a dozen.
+        `detail` names the THING a warning is about, beside its code, location and remedy:
+        without it W10002 says "Local variable declared but never used" without saying which
+        variable, in a method that may declare a dozen.
         """
         warning = self.warning_catalog.get(code)
         if not warning:
             return
 
-        # Once per place (#76 §8). A template's body is analyzed in every instance
+        # Once per place. A template's body is analyzed in every instance
         # of it, and each instance reads the template's own lines, so the same
         # finding arrives once per instance at the same file:line:col — it is ONE
         # finding, reported once. Two different findings never share a key.
@@ -1272,7 +1299,7 @@ class Compiler:
             return
         seen.add(key)
 
-        # Lint-only advisory warnings (linter-design.md "build = errors only"):
+        # Lint-only advisory warnings (a build reports errors only):
         # produced by core passes but suppressed in a normal build and surfaced
         # only under `envzn lint`. In lint mode the collect-branch below handles
         # them (honouring severity_overrides). Keeps normal builds quiet without
@@ -1317,11 +1344,9 @@ class Compiler:
             self._log_warning(code, file, line, col, "Y")
             return
 
-        # #15 Phase 4 — warnings get the same treatment as errors. They were
-        # left out of both the frame and the JSON channel when the channel first
-        # shipped, which broke the very property it exists for: a build emitting
-        # only warnings produced `"diagnostics": []`, indistinguishable from a
-        # clean build.
+        # Warnings get the same treatment as errors, in the frame and in the JSON
+        # channel: otherwise a build emitting only warnings would produce
+        # `"diagnostics": []`, indistinguishable from a clean build.
         self._json_collect(
             code, warning, "W", file, line, col, sel_msg, situation, detail, at, fix=fix
         )
@@ -1340,15 +1365,15 @@ class Compiler:
             if warning.constitution:
                 print(f"  See: {_format_see(warning.constitution)}")
 
-        # Bug #35: honour `.evrc` / --from-log answers for warnings, same as
+        # Honour `.evrc` / --from-log answers for warnings, same as
         # errors. Lets the iterative kernel-compile workflow pre-answer
         # warnings without typing through every prompt.
-        # #15 Phase 3 — same `at=` resolution as report_error.
+        # Same `at=` resolution as report_error.
         if at is not None and not col:
             _l, _c, _el, _ec = span_of(at)
             line = line or _l
             col = _c
-            file = file or file_of(at)  # #15 — see file_of
+            file = file or file_of(at)  # see file_of
         location = f"{file}:{line}:{col}"
         resp = "Y"
         if warning.prompt:
@@ -1360,13 +1385,12 @@ class Compiler:
                 resp = self._prompt(warning.prompt, valid=("Y", "N", "X"))
             elif self.is_non_interactive:
                 # Non-interactive mode: warnings always proceed with "Y"
-                # (compilation continues). Behaviour matches the historical
-                # default before Bug #35.
+                # (compilation continues).
                 resp = "Y"
 
         self._log_warning(code, file, line, col, resp)
 
-        # Bug #35: honour the documented response semantics. `Y` continues;
+        # Honour the documented response semantics. `Y` continues;
         # `N` stops at user request (clean exit, no traceback); `X` exits.
         if resp == "N":
             print(f"\nstopped at user request (W{code} at {location})", file=sys.stderr)
@@ -1471,12 +1495,12 @@ class Compiler:
 class DiagnosticCollector(Compiler):
     """A CES engine that RECORDS diagnostics instead of reporting them.
 
-    Run 2 of the template-instantiation round (#76 §6.4) analyzes a COPY of the
+    Run 2 of the template-instantiation round analyzes a COPY of the
     program with the instantiated classes added. Its diagnostics are findings
     about that copy, not about the build: reported through the build's own engine
-    they printed beside run 1's, counted toward the build's error total, and an
-    error both runs saw was reported twice. While run 2 runs, `ces._ces` is this
-    collector instead (compiler stage restructure, Phase 4 of 11, decision 2).
+    they would print beside run 1's, count toward the build's error total, and an
+    error both runs saw would be reported twice. While run 2 runs, `ces._ces` is this
+    collector instead.
 
     It filters as a build does — an unknown code and a lint-only warning are
     dropped — and records each diagnostic as `E1234 file:line:col` /
@@ -1556,7 +1580,7 @@ class DiagnosticCollector(Compiler):
         Returns: nothing.
         Mutates: self._seen_warnings, self.collected and self.details.
         Fails:   drops an unknown code, a lint-only advisory, and a repeat of the same (code,
-                 place, detail), as a build does (#76 §8). A strict-tier code is recorded, not
+                 place, detail), as a build does. A strict-tier code is recorded, not
                  dropped.
         Errors:  never.
         """
@@ -1564,7 +1588,7 @@ class DiagnosticCollector(Compiler):
         if not self.warning_catalog.get(code) or code in LINT_ONLY_WARNINGS:
             return
         file, line, col = _located(file, line, col, at)
-        # Once per place, as in a build (`Compiler.report_warning`, #76 §8).
+        # Once per place, as in a build (`Compiler.report_warning`).
         key = (code, file, line, col, detail)
         if key in self._seen_warnings:
             return

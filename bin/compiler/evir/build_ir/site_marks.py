@@ -42,16 +42,27 @@ from .errors import IrBuildError
 
 
 def _classify(stmt, *, in_ref_returning_method: bool) -> "tuple[ir.SiteMark, ...]":
-    """The three escape shapes P0.9 enumerated over the staged corpus, plus NONE.
+    """Does:    classifies one statement as a hazard site: one of the three escape shapes found
+             over the staged corpus, or NONE.
+    When:    _stamp_any, on every IrStmt it reaches, after the statement's children are stamped.
+    Expects: stmt: an IR statement. in_ref_returning_method: True when the nearest enclosing
+             declaration returns a REFERENCE.
+    Returns: a one-mark tuple: ESCAPE_FIELD_STORE for `.field =@ src` (a self-rooted REFBIND
+             IrAssign); ESCAPE_INDEX_REFBIND for `.items[i] =@ src` (a REFBIND IrIndexAssign);
+             ESCAPE_REF_RETURN for an IrReturn or IrMultiReturn inside a RETURNS REFERENCE
+             method; otherwise NONE, "classified, not a hazard site". Never UNSET.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Counts measured 2026-09-02 across 13 modules: 25 field-store · 59
+    Counts measured across 13 modules: 25 field-store · 59
     reference-RETURNING methods · 0 IrIndexAssign REFBIND · 0 IrLambda. The
     index-refbind arm therefore stamps nothing today — it is here because
     `IrIndexAssign` is NOT a subclass of `IrAssign` (both derive from IrStmt) yet
     carries the same `AssignKind.REFBIND`, so `.items[i] =@ src` is structurally
     invisible to `escape_flow._is_field_store`. Zero instances is why that hole is
-    latent rather than live, and stamping it now is what stops the first instance
-    from being silent.
+    latent rather than live, and stamping it now is what stops the first
+    instance from being silent.
     """
     # `.field =@ src` — the shape escape_flow finds today.
     if (
@@ -74,7 +85,16 @@ def _classify(stmt, *, in_ref_returning_method: bool) -> "tuple[ir.SiteMark, ...
 
 
 def _declares_a_return(v) -> bool:
-    """Does `v` introduce a new return context? Only a node that DECLARES a return.
+    """Does:    tests whether `v` introduces a new return context: only a node that DECLARES a
+             return type does.
+    When:    _stamp_any, on every node it enters, to decide whether the return context changes
+             there.
+    Expects: v: any value found in an IR field.
+    Returns: True for an IR node that is not a statement and has a `return_type` attribute; False
+             for everything else, including a clause, an INIT and a CLEANUP body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     This predicate supplies context and nothing else — `_stamp_any` stamps every
     statement it reaches regardless. Getting that separation right took three
@@ -100,12 +120,32 @@ def _declares_a_return(v) -> bool:
 
 
 def _returns_reference(method) -> bool:
+    """Does:    tests whether a declaration's return type is a REFERENCE.
+    When:    _stamp_any, on a node _declares_a_return accepted, to set the return context for its
+             subtree.
+    Expects: method: a node with a `return_type`, which may be None.
+    Returns: True when the return type's kind is REFERENCE; False when it is anything else or
+             None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     rt = getattr(method, "return_type", None)
     return rt is not None and getattr(rt, "kind", None) == TypeKind.REFERENCE
 
 
 def _stamp_any(node, ref_ret: bool = False):
-    """Stamp every IrStmt in `node`'s subtree, bottom-up, carrying return context.
+    """Does:    stamps every IrStmt in `node`'s subtree with its site marks, bottom-up, carrying the
+             return context down.
+    When:    _stamp_field, for each value it reaches, starting from stamp_site_marks.
+    Expects: node: any value found in an IR field. ref_ret: whether the enclosing declaration
+             returns a REFERENCE; False at the module root, which is right for an INIT or a
+             CLEANUP.
+    Returns: the node with its stamped children and, when it is a statement, its marks; the same
+             object when nothing changed. A value that is not an IR node is returned as given.
+    Mutates: nothing; changed nodes are replaced with dataclasses.replace.
+    Fails:   never.
+    Errors:  never.
 
     NO STATEMENT NEEDS A METHOD TO BE STAMPED. An earlier cut stamped only what
     it found under a method-like node, and the kernel promptly produced 25
@@ -146,6 +186,16 @@ def _stamp_any(node, ref_ret: bool = False):
 
 
 def _stamp_field(v, ref_ret: bool):
+    """Does:    stamps one field value, which is a node or a tuple of values.
+    When:    stamp_site_marks, on each module field, and _stamp_any, on each child field; itself,
+             for a nested tuple.
+    Expects: v: a field value. ref_ret: the return context, as in _stamp_any.
+    Returns: the stamped value. A tuple comes back as the same object when no element changed, so
+             a no-op stamp keeps the tree `is`-equal.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(v, tuple):
         parts = tuple(_stamp_field(x, ref_ret) for x in v)
         return parts if any(a is not b for a, b in zip(parts, v)) else v
@@ -153,10 +203,16 @@ def _stamp_field(v, ref_ret: bool):
 
 
 def stamp_site_marks(root: "IrModule") -> "IrModule":
-    """Stamp every statement in `root`. Returns a new module (or `root` unchanged).
-
-    Identity-preserving where nothing changed, so a no-op stamp leaves the tree
-    `is`-equal and golden byte-identical.
+    """Does:    stamps every statement in `root` with its site marks.
+    When:    build_ir, on the final tree of the root module and of each dependency, after
+             verify_call_kinds and before verify_site_marks.
+    Expects: root: an IrModule.
+    Returns: a new module, or `root` unchanged when no mark changed. Identity-preserving where
+             nothing changed, so a no-op stamp leaves the tree `is`-equal and golden
+             byte-identical.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
     """
     changes: dict = {}
     for f in fields_of(root):
@@ -168,7 +224,15 @@ def stamp_site_marks(root: "IrModule") -> "IrModule":
 
 
 def verify_site_marks(root: "IrModule") -> None:
-    """A well-formed module contains no UNSET statement. FAILS THE BUILD if it does.
+    """Does:    checks that a well-formed module contains no UNSET statement, and fails the build if
+             it does.
+    When:    build_ir, right after stamp_site_marks, on the root module and on each dependency.
+    Expects: root: an IrModule, already stamped.
+    Returns: nothing.
+    Mutates: nothing; one read-only walk.
+    Fails:   never.
+    Errors:  IrBuildError naming the count and up to five offending statements with their spans;
+             the stage guard reports it as E9039, so the build fails.
 
     Reflective for the same reason `_stamp_any` is: a checker that enumerates the
     fields it knows about can only ever confirm the stamper covered the fields the
@@ -195,6 +259,16 @@ def verify_site_marks(root: "IrModule") -> None:
 
 
 def _iter_stmts(node):
+    """Does:    yields every IrStmt in `node`'s subtree, `node` itself first when it is one.
+    When:    verify_site_marks, over a module; build_site_index, over one member or CLEANUP body;
+             itself, for each child.
+    Expects: node: an IR node, an IrModule or a _CleanupBody (a dataclass the field reflection
+             understands).
+    Returns: a generator of statements, in walk order.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(node, ir.IrStmt):
         yield node
     for field_name in child_field_names(type(node)):
@@ -204,13 +278,13 @@ def _iter_stmts(node):
                 yield from _iter_stmts(x)
 
 
-# ── the module-level site index (S0 D11 + §G.1's retention summary) ──────────
+# ── the module-level site index (and the retention summary) ───────────────────
 #
 # LAYERING NOTE, labelled rather than left to be discovered: `shape_peel` lives
 # under `verify/` and this is `build_ir/`, so the import runs against the phase
 # order. It is taken deliberately and narrowly — `shape_peel` imports nothing but
 # `evir.nodes` (a pure node-reading leaf, no verify state, no cycle), and the
-# alternative is a THIRD copy of "see through the #48 reference-source
+# alternative is a THIRD copy of "see through the reference-source
 # transitions", which is the duplication this file has already been bitten by
 # twice. The right long-term home is the shared root beside `compiler/common/retention.py`
 # — the same argument that put the retention RULE there — and relocating it is a
@@ -220,7 +294,13 @@ from compiler.common import retention as _retention
 
 
 def _field_path(stmt) -> str:
-    """ "self.x.y" for a field store. Mirrors `escape_flow._field_path`.
+    """Does:    spells the path of a field store, `self.x.y`; mirrors `escape_flow._field_path`.
+    When:    build_site_index, for an ESCAPE_FIELD_STORE entry.
+    Expects: stmt: a field-store IrAssign with `name` and `chain`.
+    Returns: "self." followed by the dotted name and chain; "self." alone when both are missing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     A SPELLING, not a decision — the two may not drift on what a path looks like,
     but nothing here judges whether the store is safe. Contrast `param_index`
@@ -231,12 +311,31 @@ def _field_path(stmt) -> str:
 
 
 def _source_name(stmt) -> str:
+    """Does:    names the local a site statement takes its value from, seen through the
+             reference-source transitions.
+    When:    build_site_index, for each marked statement.
+    Expects: stmt: a statement; its `value`, if any, is peeled with shape_peel.peel.
+    Returns: the IrVarRef's name when the peeled value is one; "" otherwise, including for a
+             statement with no value.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     src = _peel(getattr(stmt, "value", None))
     return src.name if isinstance(src, ir.IrVarRef) else ""
 
 
 def _members_of(host):
-    """(name, node-or-body) for everything in `host` that owns statements.
+    """Does:    yields (name, node-or-body) for everything in `host` that owns statements: the INIT,
+             each extra INIT, each method and the CLEANUP.
+    When:    build_site_index, for each host.
+    Expects: host: a class, namespace, interface, struct or conversion IR node.
+    Returns: a generator of pairs. An INIT with no name is named "INIT", a method with none "?",
+             and the CLEANUP comes as "CLEANUP" wrapped in a _CleanupBody. Operators and helpers
+             are not yielded.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     CLEANUP is included as a synthetic member, because `IrClass.cleanup` is a bare
     `tuple[IrStmt, ...]` with no declaration node — the same shape that made the
@@ -274,7 +373,17 @@ class _CleanupBody:
 
 
 def build_site_index(root: "IrModule") -> "tuple[ir.SiteEntry, ...]":
-    """Gather every marked statement in `root` into the flat module-level index.
+    """Does:    gathers every marked statement in `root` into the flat module-level site
+             index.
+    When:    build_ir, after verify_site_marks, on the root module and on each dependency; the
+             index feeds build_contracts.
+    Expects: root: an IrModule already stamped by stamp_site_marks.
+    Returns: a tuple of SiteEntry, one per mark on each statement marked neither NONE nor UNSET:
+             its host id, member name, field path (for a field store only, else ""), the retained
+             parameter's position or None, and span. Empty when the module has no site.
+    Mutates: nothing.
+    Fails:   never; a site whose source is not a retained parameter gets param_index None.
+    Errors:  never.
 
     Runs AFTER `stamp_site_marks`, over the stamped tree, so the index and the
     statements can never disagree about what a site is — the index reports marks,
@@ -285,8 +394,8 @@ def build_site_index(root: "IrModule") -> "tuple[ir.SiteEntry, ...]":
     must not become a third opinion: a site's source name is matched against the
     member's parameters, and the position is recorded only if the shared rule
     agrees it is retained. Re-implementing "a parameter that is the source of a
-    self-field REFBIND is retained" here is exactly the mistake the Part-D.3 spike
-    made when it re-derived blittability and disagreed on 26 of 98 types.
+    self-field REFBIND is retained" here is exactly the mistake of a second
+    blittability walk, which re-derives the rule and disagrees on 26 of 98 types.
     """
     out: list = []
     for hf in ("classes", "namespaces", "interfaces", "structs", "conversions"):

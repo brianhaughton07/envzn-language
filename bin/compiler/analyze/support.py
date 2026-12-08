@@ -8,18 +8,13 @@
 # Module:   compiler.analyze.support
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Generic AST-walk helpers — recursive `yield`-walkers over the
-#   dataclass AST plus a couple of small predicates — that the
-#   `*_diagnostics.py` passes share. Pure structural utilities; nothing
-#   here fires a diagnostic or depends on compiler state.
+#   Helpers the `*_diagnostics.py` passes share: recursive `yield`-walkers
+#   over the dataclass AST, small predicates, the `.headers` serialization
+#   context, the callee index and call-site resolution, and the slot
+#   admission rule (`slot_fits` and its kin). One reporter lives here too:
+#   `report_refused_conversion` fires E10096 / E2139 / E2145 / E2147 / E2149.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   These helpers were previously private to `module_driver.py`. They
-#   moved here so the extracted diagnostic passes can reuse them without
-#   importing `module_driver` (which would form an import cycle —
-#   `module_driver` imports every diagnostic module to build the
-#   analyzer pipeline).
-#
 #   The walkers share a common shape: each `_iter_<NodeType>` recurses
 #   through lists, tuples, and dataclass fields, yielding every node of
 #   the requested type. They short-circuit on `str | int | float | bool
@@ -30,10 +25,10 @@
 #   `'CREATE'`, `'WHEN'`, `'EXTENDS'`, `'IMPLEMENTS'`, `'GROUP member'`.
 #   It deliberately stops descent at `StructDecl.nested_decls` so
 #   constant-case names inside a nested GROUP/ENUM aren't mistaken for
-#   type names (Bug #61).
+#   type names.
 #
 #   `_iter_method_stmts_in_order` walks statements in source order,
-#   descending into IF/WHILE/FOR/MATCH/TRY/BLOCK bodies. Bug #30's
+#   descending into IF/WHILE/FOR/MATCH/TRY/BLOCK bodies. The
 #   local-mode tracking depends on order, so this is its own helper.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
@@ -48,25 +43,28 @@
 #   _iter_var_refs(obj)                        — every VarRef
 #   _is_class_typed(t, class_names)            — predicate
 #   _iter_method_stmts_in_order(body)          — source-order stmt walker
+#
+#   The file defines about 50 functions; the walkers above are the original
+#   core. The rest: `.headers` serialization (`set_headers_own_ctx`,
+#   `_typeref_to_str`), the callee index (`build_callee_index`,
+#   `populate_callee_index`, `resolve_callee`), receiver and lens helpers,
+#   the slot rule (`slot_fits`, `slot_admits`, `slot_verdict`,
+#   `slot_kind_fits`), `report_refused_conversion`, and the lambda-parameter
+#   resolvers.
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.analyze.support — generic AST-walk helpers shared by the
 analyzer / diagnostic passes.
 
-These are pure structural utilities (recursive `yield`-walkers over the
-dataclass AST, plus a couple of tiny predicates). They were previously
-private helpers inside `module_driver.py`; they moved here so the
-extracted `*_diagnostics.py` passes can reuse them without importing
-`module_driver` (which would form an import cycle — `module_driver`
-imports every diagnostic module to build the pipeline).
-
-Nothing here fires a diagnostic or depends on compiler state.
+Mostly structural utilities (recursive `yield`-walkers over the
+dataclass AST, plus small predicates), with the callee index, the slot
+admission rule and one reporter, `report_refused_conversion`, beside them.
 """
 
 from __future__ import annotations
 
 from enum import Enum
 
-# Moved to common/ in Phase 6 of 11; the two marked names are re-exported for older importers.
+# These live in common/; the two marked names are re-exported for older importers.
 from compiler.common.overload_resolution import (
     Resolution,
     _CROSS_FAMILY,  # noqa: F401
@@ -112,20 +110,36 @@ from compiler.common.supertype_edges import (
 SERDE_SYNTH = "__serde_synth__"
 
 
+# POSSIBLE DEAD-CANDIDATE — nothing in compiler/ sets SERDE_SYNTH since the serde injection pass
+# is retired, so this answers False for every method a build makes; only tests set it.
 def is_injected_codec(method) -> bool:
-    """True for a serde-injected codec method. Until build_ir fills it, its body
-    is empty, so a check that judges a method BODY (does it return on every
-    path, are its parameters read) has nothing of the developer's to judge.
-    Since Phase 7 step 1 every check runs after the injection."""
+    """Does:    tests whether a method is a serde-injected codec SIGNATURE, whose body build_ir's
+             codec synthesis supplies later.
+    When:    the checks that judge a method BODY (does it return on every path, are its parameters
+             read): definite_return_diagnostics, usage_scan_diagnostics, cfg_crosscheck.
+    Expects: method: a MethodDecl.
+    Returns: True when it carries the SERDE_SYNTH marker; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Until build_ir fills it, its body is empty, so such a check has nothing of the developer's
+    to judge. Every check runs after the injection.
+    """
     return bool(getattr(method, SERDE_SYNTH, False))
 
 
 def _all_inits(c: "ClassDecl") -> list:
-    """Multi-INIT support: yield every InitDecl on a class — `c.init`
-    (the primary, first-source-order INIT) plus any subsequent
-    overloads collected in `c.extra_inits`. Validators and the
-    emitter walk this to apply per-INIT rules to all overloads.
-    Returns [] when the class declares no INIT at all."""
+    """Does:    lists every InitDecl on a class (multi-INIT support): `c.init`, the primary,
+             first-source-order INIT, then any overloads in `c.extra_inits`.
+    When:    the validators that apply per-INIT rules to every overload (method_sig, arg_ownership,
+             clone, reference_* and more), move_analysis, callsite_conformance; build_callee_index.
+    Expects: c: a ClassDecl.
+    Returns: the InitDecls; [] when the class declares no INIT at all.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out = []
     if c.init is not None:
         out.append(c.init)
@@ -134,14 +148,25 @@ def _all_inits(c: "ClassDecl") -> list:
 
 
 def _operator_scopes(c: "ClassDecl") -> list:
-    """Every `OPERATOR AS|INTO` body on `c`, as `(MethodDecl, declaring_target)`.
+    """Does:    presents every `OPERATOR AS|INTO` body on a class as a synthesized MethodDecl,
+             paired with the primitive it declares it returns.
+    When:    the statement and return arms that walk callables: expr_diagnostics, octet_diagnostics,
+             callsite_conformance; evir/build_ir/coerce_pass.
+    Expects: c: a ClassDecl, typically a CONVERSIONS host.
+    Returns: (MethodDecl, declaring_target) per operator. The MethodDecl's `name` is the operator's
+             readable signature, because E2052/E2053 print it. `declaring_target` is the canonical
+             primitive the operator RETURNS, or None for a non-primitive or array return.
+    Mutates: nothing; the synthesized decl is LOCAL to the caller's loop, never appended to
+             `c.methods`, so nothing downstream can mistake it for a declared method.
+    Fails:   never.
+    Errors:  never.
 
     A CONVERSIONS host is parked in `program.classes` as a NAMESPACE-kinded
     `ClassDecl` whose PRIVATE helpers are its `methods` and whose operators sit
     alongside in `operators` (`parse/parser/decl_toplevel.py`). So every arm
     that enumerates `c.methods` walked the helpers and skipped the operators —
     which is how 122 findings sat unreported inside the kernel's conversion
-    hosts (Phase 4d.3).
+    hosts.
 
     **Why a synthesized `MethodDecl` and not an adapter.** A `ConversionOp`
     carries no `name` and no `params`, the statement arms index the enclosing
@@ -152,13 +177,9 @@ def _operator_scopes(c: "ClassDecl") -> list:
     anticipated. An adapter would have cost the same eleven fields PLUS an
     `isinstance` widening at both return-arm guards and a signature widening on
     four `_check_return_*` helpers, i.e. strictly more code for the same reach.
-    The synthesized decl is LOCAL to the caller's loop — never appended to
-    `c.methods` — so nothing downstream can mistake it for a declared method.
-    `name` is the operator's readable signature because E2052/E2053 print it.
 
-    **`declaring_target`** is the canonical primitive name the operator declares
-    it RETURNS, and is the one input `coercion.coercion_kind`'s
-    `NARROW_BY_OPERATOR` arm needs (Brian's ruling, 2026-09-09): inside a
+    **`declaring_target`** is the one input `coercion.coercion_kind`'s
+    `NARROW_BY_OPERATOR` arm needs: inside a
     conversion operator, a crossing INTO the type the operator declares it
     returns is admitted, because the operator IS the language's door for that
     narrowing and its own preceding range check is the proof. It is the TARGET,
@@ -198,7 +219,20 @@ def _operator_scopes(c: "ClassDecl") -> list:
 
 
 def _iter_type_refs(obj):
-    """Recursively walk any AST value; yield every TypeRef encountered."""
+    """Does:    yields every TypeRef in any AST value, at any depth.
+    When:    the type-name validators: cross_module, method_sig, module_checks, dict_key, group,
+             cxx_restriction, cxx_wrapper and unused_dependency diagnostics;
+             parse/parser/decl_class.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of TypeRefs, a TypeRef's own nested params included; nothing for a leaf.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    E2067 follow-on: a bare-name multi-assign (`name1, name2 := expr`) has no leading type, so
+    its placeholder `first_type` TypeRef("?") is skipped and type validation never tries to
+    resolve "?".
+    """
     if isinstance(obj, TypeRef):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -220,28 +254,28 @@ def _iter_type_refs(obj):
 
 
 # The string type-name fields `apply_aliases` rewrites, each paired with the
-# field that holds its module qualifier apart (Phase 8 step 4).
+# field that holds its module qualifier apart.
 _ALIASABLE_NAME_FIELDS = (("class_name", "class_namespace"), ("type_name", "type_name_namespace"))
 
 
 def apply_aliases(obj, type_map: dict, func_map: dict | None = None) -> None:
-    """#48 ALIAS — recursively rewrite every BARE aliased mention in `obj` (an AST
-    subtree) to its fully-qualified form, in place. Two alias kinds:
-
-      TYPE aliases (`type_map`, `ALIAS Mod::Type`) rewrite:
-      • a bare `TypeRef` (a type-annotation position) → set `namespace`+`name`;
-      • the string class/type-name fields `class_name` / `type_name` (a CREATE
-        target, a THROW class, a MATCH-WHEN type) → the qualified `Mod::Type` string.
-
-      NAMESPACE-FUNCTION aliases (`func_map`, `ALIAS Ns.func`) rewrite a bare CALL:
-      • an implicit-self `MethodCallExpr(obj=SelfRef(), method=<func>, …)` → a
-        namespace call `MethodCallExpr(obj=VarRef(Ns), method=<func>, used_arrow=False)`,
-        so bare `func(args)` lowers to `Ns.func(args)` — the `Ns.` qualifier is no
-        longer required after the alias.
-
-    Everything else — already-qualified names, and every non-type / non-aliased
-    identifier — is left untouched, so the alias replaces exactly the mentions the
-    developer meant, file-wide."""
+    """Does:    rewrites every BARE aliased mention in an AST subtree to its fully qualified form,
+             in place (ALIAS).
+    When:    module_structure_diagnostics, file-wide once the file's ALIAS lines are read;
+             tests/test_qualified_name_storage.py.
+    Expects: obj: an AST subtree. type_map: bare type name -> its `ALIAS Mod::Type`. func_map: bare
+             function name -> its `ALIAS Ns.func`, or None.
+    Returns: nothing.
+    Mutates: obj, in place: a bare TypeRef gets `namespace` and `name`; a bare `class_name` /
+             `type_name` string (a CREATE target, a THROW class, a MATCH-WHEN type) gets the short
+             name with its qualifier in `class_namespace` / `type_name_namespace`;
+             a bare implicit-self call of an aliased function becomes a namespace `.`-call,
+             `MethodCallExpr(obj=VarRef(Ns), used_arrow=False)`, so bare `func(args)` lowers to
+             `Ns.func(args)`.
+    Fails:   leaves untouched every already-qualified name and every non-type, non-aliased
+             identifier, so the alias replaces exactly the mentions the developer meant.
+    Errors:  never.
+    """
     fmap = func_map or {}
     if isinstance(obj, (str, int, float, bool)) or obj is None:
         return
@@ -264,8 +298,8 @@ def apply_aliases(obj, type_map: dict, func_map: dict | None = None) -> None:
         obj.obj = VarRef(ns_name, line=getattr(obj, "line", 0))
         obj.used_arrow = False
     else:
-        # A string type-name field and the field its qualifier is stored in
-        # (Phase 8 step 4): CREATE / PANIC targets, a MATCH-WHEN arm type.
+        # A string type-name field and the field its qualifier is stored in:
+        # CREATE / PANIC targets, a MATCH-WHEN arm type.
         for name_field, namespace_field in _ALIASABLE_NAME_FIELDS:
             val = getattr(obj, name_field, None)
             if (
@@ -283,7 +317,15 @@ def apply_aliases(obj, type_map: dict, func_map: dict | None = None) -> None:
 
 
 def _iter_vardecls(obj):
-    """Recursively walk any AST value; yield every VarDecl encountered."""
+    """Does:    yields every VarDecl in any AST value, at any depth.
+    When:    clone, cross_module, over_retention and receiver diagnostics; expr_typing.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of the VarDecl nodes, in field order; nothing for a leaf (str, int, float,
+             bool, None).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, VarDecl):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -297,7 +339,17 @@ def _iter_vardecls(obj):
 
 
 def _iter_method_calls(obj):
-    """Recursively walk any AST value; yield every MethodCallExpr encountered."""
+    """Does:    yields every MethodCallExpr in any AST value, at any depth.
+    When:    many analyzer passes (call_resolutions, expr_typing, expr, receiver, clone, serde,
+             param_mutation, cross_module diagnostics, callsite_conformance ...);
+             templates/crossmodule.foreign_calls; tests/test_type_param_scope.py.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of the MethodCallExpr nodes, in field order; nothing for a leaf (str, int,
+             float, bool, None).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, MethodCallExpr):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -311,8 +363,15 @@ def _iter_method_calls(obj):
 
 
 def _iter_try_stmts(obj):
-    """Recursively walk any AST value; yield every TryStmt encountered (so a
-    nested TRY inside an IF/FOR/RECOVER body is reached)."""
+    """Does:    yields every TryStmt in any AST value, at any depth, so a nested TRY inside an
+             IF/FOR/RECOVER body is reached.
+    When:    no caller in the compiler or its tests.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of TryStmts, in field order; nothing for a leaf.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, TryStmt):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -326,7 +385,15 @@ def _iter_try_stmts(obj):
 
 
 def _iter_field_accesses(obj):
-    """Recursively walk any AST value; yield every FieldAccess encountered."""
+    """Does:    yields every FieldAccess in any AST value, at any depth.
+    When:    module_checks, receiver_diagnostics, move_analysis; tests/test_passes.py.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of the FieldAccess nodes, in field order; nothing for a leaf (str, int,
+             float, bool, None).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, FieldAccess):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -340,7 +407,15 @@ def _iter_field_accesses(obj):
 
 
 def _iter_self_assigns(obj):
-    """Recursively walk any AST value; yield every SelfAssignStmt encountered."""
+    """Does:    yields every SelfAssignStmt in any AST value, at any depth.
+    When:    reference_op_diagnostics and reference_field_diagnostics.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of the SelfAssignStmt nodes, in field order; nothing for a leaf (str, int,
+             float, bool, None).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, SelfAssignStmt):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -354,9 +429,14 @@ def _iter_self_assigns(obj):
 
 
 def _iter_nidded_nodes(obj):
-    """Recursively walk any AST value; yield every node carrying a `nid` — every
-    AST node since Phase 7 of 11, step 17 (expression nodes only before that).
-    Used by the step-10 nid-uniqueness assertion below."""
+    """Does:    yields every node carrying a `nid`: every AST node.
+    When:    assert_nid_unique; tests/test_node_ids.py.
+    Expects: obj: any AST value.
+    Returns: a generator of the nidded nodes; nothing for a leaf.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, (str, int, float, bool)) or obj is None:
         return
     if isinstance(obj, (list, tuple)):
@@ -370,16 +450,22 @@ def _iter_nidded_nodes(obj):
 
 
 def assert_nid_unique(programs, where=""):
-    """Step 10: assert every node across the given parsed programs carries a
-    unique `nid` (every AST node since Phase 7 of 11, step 17; expressions only
-    before). A collision means a node was duplicated without
-    re-stamping (e.g. a stray deepcopy that inherited its source's nid) — and
-    the side-table re-key (step 13) plus the whole nid foundation depend on
-    per-node uniqueness. Runs post-parse / pre-emit (before the emit-time
-    rewrite/deepcopy sites that step 11 re-stamps), so it scopes to fresh
-    parser output across the local program + every dep program in this process.
+    """Does:    checks that every node across the given programs carries a unique `nid`.
+    When:    module_checks, post-parse and pre-emit (before the emit-time rewrite/deepcopy sites
+             re-stamp); tests/test_node_ids.py.
+    Expects: programs: the parsed programs (the local one and every dependency in this process);
+             None entries are skipped. where: a label for the message, or "".
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never; one node reached down two paths (`program.conversions` is a derived VIEW of the
+             NAMESPACE classes carrying operators) is not a collision.
+    Errors:  AssertionError naming up to ten colliding nids when two DISTINCT nodes share one: a
+             compiler bug, never a user error.
 
-    Pure check. Raises AssertionError naming the colliding nids on failure."""
+    A collision means a node was duplicated without re-stamping (e.g. a stray deepcopy that
+    inherited its source's nid) — and the nid-keyed side tables and the whole nid
+    foundation depend on per-node uniqueness.
+    """
     seen = {}
     collisions = {}
     for prog in programs:
@@ -407,26 +493,33 @@ def assert_nid_unique(programs, where=""):
 
 
 def _iter_class_name_refs(obj):
-    """Recursively walk any AST value; yield (name_string, context, owner_node)
-    for every place a user-supplied class/type name appears as a string
-    (possibly with a module qualifier 'ns::Name').
-
-    Contexts: 'CREATE', 'WHEN', 'EXTENDS', 'IMPLEMENTS', 'GROUP member'.
+    """Does:    yields (name, context, owner node) for every place a user-supplied class or type
+             name appears as a string, possibly module-qualified (`ns::Name`).
+    When:    cross_module_diagnostics, validating the names; callsite_conformance;
+             parse/parser/decl_class; common/supertype_edges.
+    Expects: obj: any AST value.
+    Returns: a generator of triples whose context is 'CREATE', 'WHEN', 'EXTENDS', 'IMPLEMENTS' or
+             'GROUP member'; nothing for a leaf. The owner is the CreateExpr for CREATE, the
+             WhenClause for WHEN, the GroupDecl for a member, and the span-carrying edge ref for
+             EXTENDS/IMPLEMENTS (the ClassDecl spans the whole class body, which would put the caret
+             under `CLASS`).
+    Mutates: nothing.
+    Fails:   does not descend into a STRUCT's `nested_decls`: a nested GROUP / ENUM inside
+             a STRUCT body (`STRUCT STATUS { GROUP Kind { SUCCESS, PARTIAL_SUCCESS, FAILURE } ; Kind
+             kind }`) is enum-like, its members constant cases, NOT type names; the fields still
+             walk normally.
+    Errors:  never.
 
     THE THIRD ELEMENT IS THE OWNING NODE, and it is why this yields a triple
-    rather than the pair it carried until 2026-09-03. Every name here is parked
+    rather than a pair. Every name here is parked
     in a bare `str` — `ClassDecl.implements` is a `list[str]`, `GroupDecl.members`
     likewise — so the name itself has no position, and the one consumer
     (`cross_module_diagnostics`) could not report a location for it. It raised a
     bare `ValueError` instead, and an undeclared `IMPLEMENTS` reached the
-    developer as a PYTHON TRACEBACK (gh #260).
-
-    The node is the DECLARATION that holds the name, not the name: a `ClassDecl`
-    for EXTENDS/IMPLEMENTS, the `CreateExpr` for CREATE, the `WhenClause` for
-    WHEN. So the caret lands on the class header rather than under the offending
-    identifier — the best available, because a `list[str]` cannot carry a span.
-    Tightening that means giving those lists real nodes, which is a parser
-    change and a separate piece of work."""
+    developer as a PYTHON TRACEBACK. Tightening the caret further means
+    giving those lists real nodes, which is a parser change and a separate piece
+    of work.
+    """
     if isinstance(obj, CreateExpr):
         if obj.class_name:
             yield (obj.qualified_class_name, "CREATE", obj)
@@ -445,9 +538,9 @@ def _iter_class_name_refs(obj):
         for impl in class_interface_refs(obj):
             yield (render_edge(impl), "IMPLEMENTS", impl)
     elif isinstance(obj, StructDecl):
-        # Bug #61: nested GROUP / ENUM inside a STRUCT body (e.g.
-        # `STRUCT STATUS { GROUP Kind { SUCCESS, PARTIAL_SUCCESS, FAILURE }
-        # ; Kind kind }`) are enum-like — their members are constant
+        # A nested GROUP / ENUM inside a STRUCT body (e.g.
+        # `STRUCT STATUS { GROUP Kind { SUCCESS, PARTIAL_SUCCESS, FAILURE };
+        # Kind kind }`) are enum-like — their members are constant
         # cases, NOT type names. Recurse only into the regular fields,
         # not `nested_decls`, so the bare-name validator doesn't try to
         # resolve `SUCCESS` etc. as a type. The fields themselves still
@@ -467,7 +560,16 @@ def _iter_class_name_refs(obj):
 
 
 def _iter_var_refs(obj):
-    """Recursively walk any AST value; yield every VarRef encountered."""
+    """Does:    yields every VarRef in any AST value, at any depth.
+    When:    cross_module, usage_scan and over_retention diagnostics, move_analysis;
+             tests/test_cohort_c10a_usage_scan.py.
+    Expects: obj: any AST value: a node, a list or tuple, or a leaf.
+    Returns: a generator of the VarRef nodes, in field order; nothing for a leaf (str, int, float,
+             bool, None).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(obj, VarRef):
         yield obj
     if isinstance(obj, (str, int, float, bool)) or obj is None:
@@ -481,67 +583,46 @@ def _iter_var_refs(obj):
 
 
 def _is_class_typed(t: "TypeRef", class_names: set) -> bool:
-    """A return-position type counts as 'class-typed' for the multi-
-    return REFERENCE homogeneity rule when its name resolves to a
-    user-declared CLASS (not a primitive, String, STATUS, or array).
-    Arrays of class types are also class-typed for this rule's purposes."""
+    """Does:    tests whether a return-position type is class-typed for the multi-return REFERENCE
+             homogeneity rule: its name is a user-declared CLASS.
+    When:    multi_return_diagnostics.
+    Expects: t: a TypeRef, or None. class_names: the user-declared class names.
+    Returns: True when `t.name` is in `class_names` (an array of a class type counts too, since its
+             name is the element's); False for None, a primitive, String, STATUS or anything else.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return False
     return t.name in class_names
 
 
 def _iter_method_stmts_in_order(body):
-    """Yield statements in source order, descending into every nested block
-    (IF / ELSE IF / ELSE arms, loops, MATCH and VALUE MATCH arms, WHEN IMPLEMENTS
-    arms, TRY / RECOVER / FINALLY). Used by Bug #30's local-mode tracking — order
-    matters for mode-flip detection. MVP: scope is shared across nested blocks (a
-    HANDLE-declared local stays HANDLE inside an IF body); no per-branch
-    isolation. Sufficient for the V1 'no mode flips' rule.
+    """Does:    yields statements in source order, descending into every nested block (IF / ELSE IF
+             / ELSE arms, loops, MATCH and VALUE MATCH arms, WHEN IMPLEMENTS arms, TRY / RECOVER /
+             FINALLY).
+    When:    local-mode tracking and the other order-sensitive walks: param_mutation,
+             multi_return, clone, octet, shift, reference_field and empty_block diagnostics;
+             tests/test_primitives_family_reach.py.
+    Expects: body: a statement list.
+    Returns: a generator of statements. MVP: scope is shared across nested blocks (a HANDLE-declared
+             local stays HANDLE inside an IF body); no per-branch isolation. Sufficient for the V1
+             'no mode flips' rule.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     The descent is `control_flow_scope.iter_statements`, derived from the nodes'
-    fields (Phase 7 of 11, step 11). The named list it replaces never entered a
-    WHEN IMPLEMENTS arm and read an IF's ELSE before its THEN."""
+    fields, so it reaches every nested block in source order, a WHEN IMPLEMENTS arm
+    included, and an IF's THEN before its ELSE.
+    """
     yield from iter_statements(body)
 
 
-# DEAD-CANDIDATE 2026-10-08 — replaced by control_flow_scope.iter_statements
-# (Phase 7 of 11, step 11): the named list missed WhenImplementsStmt.if_body and
-# probed a `then_body` no node has. Remove after a clean full-suite run.
-#     """Yield statements in source order, descending into IF/WHILE/FOR/MATCH/
-#     TRY/BLOCK bodies. Used by Bug #30's local-mode tracking — order matters
-#     for mode-flip detection. MVP: scope is shared across nested blocks (a
-#     HANDLE-declared local stays HANDLE inside an IF body); no per-branch
-#     isolation. Sufficient for the V1 'no mode flips' rule."""
-#     for stmt in body:
-#         yield stmt
-#         # Recurse into block-bodied statements.
-#         for attr in ("body", "then_body", "else_body", "finally_body"):
-#             sub = getattr(stmt, attr, None)
-#             if isinstance(sub, list):
-#                 yield from _iter_method_stmts_in_order(sub)
-#         # IfStmt: if_clause + elif_clauses
-#         if hasattr(stmt, "if_clause"):
-#             yield from _iter_method_stmts_in_order(stmt.if_clause.body)
-#         if hasattr(stmt, "elif_clauses"):
-#             for ec in stmt.elif_clauses:
-#                 yield from _iter_method_stmts_in_order(ec.body)
-#         # MatchStmt + ValueMatchStmt: when_clauses
-#         if hasattr(stmt, "when_clauses"):
-#             for wc in stmt.when_clauses:
-#                 yield from _iter_method_stmts_in_order(wc.body)
-#         if hasattr(stmt, "none_body") and isinstance(stmt.none_body, list):
-#             yield from _iter_method_stmts_in_order(stmt.none_body)
-#         if hasattr(stmt, "default_body") and isinstance(stmt.default_body, list):
-#             yield from _iter_method_stmts_in_order(stmt.default_body)
-#         # TryStmt catch_clauses
-#         if hasattr(stmt, "catch_clauses"):
-#             for cc in stmt.catch_clauses:
-#                 yield from _iter_method_stmts_in_order(cc.body)
+# ── headers serialization ────────────────────────────────────────────────────
 
-
-# ── headers serialization (relocated from module_driver.py, 3b) ──────────────
-
-# Header-serialization context (Bug #301). While `write_headers_file` runs, a
+# Header-serialization context. While `write_headers_file` runs, a
 # module's references to its OWN declared types are serialized FULLY-QUALIFIED
 # (`mda::TextColumn`, `ENVZN::String`) — a module's .headers is its public
 # contract, and stating own types by fully-qualified name is what lets a consumer
@@ -555,7 +636,28 @@ _HEADERS_OWN_CTX: "tuple[str, frozenset[str]] | None" = None
 
 
 def _typeref_to_str(t: TypeRef) -> str:
-    """Serialize a TypeRef back to Envzn declaration syntax."""
+    """Does:    serializes a TypeRef back to Envzn declaration syntax.
+    When:    driver/headers_writer, writing a module's `.headers`; cross_module_diagnostics, in
+             messages.
+    Expects: t: a TypeRef.
+    Returns: the spelling: `LAMBDA(t1, t2) -> r` for an inferred lambda signature (I.F.v); `Name[A,
+             B]` for any parameterized type, `{{ T }}` for a Set; then `[,]` / `[3,4]` for an N-D
+             array, `[N]` / `[N+]` for fixed and SSO arrays, `[]` for a dynamic one, and `?`
+             for an optional. A module's own type is qualified (`mda::Column`) while
+             write_headers_file runs.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A single-param type uses the BRACKET form, not `OF`: the reader parses
+    `Array OF T` as the RAW array `T[]`, so a single-param kernel CLASS `Array[T]` did not
+    survive its own round trip (the declaring module lowered `const Array<...>*` while every
+    consumer re-read `const EvArray<...>&`, clang E9028, `Networking/tests` unbuildable). The
+    multi-param comma form matches the reader, which has no `[K: V]` colon syntax. Without the
+    fixed/SSO brackets `DynamicString`'s `PRIVATE char32[128+] data` reached a consumer as a
+    plain `char32`, and the kernel and a module build disagreed about whether DynamicString was
+    trivially copyable (identitySmoke's `relocatable` assertions).
+    """
     # Cross-module lambda signature (I.F.v): a `LAMBDA` param with an inferred
     # signature serializes as `LAMBDA(t1, t2) -> r` so a consumer can type a
     # lambda literal passed to it. A bare (uninferred) LAMBDA falls through.
@@ -564,7 +666,7 @@ def _typeref_to_str(t: TypeRef) -> str:
         _lrt = t.lambda_return_type
         _rt = _typeref_to_str(_lrt) if _lrt is not None else "void"
         return f"LAMBDA({_pts}) -> {_rt}"
-    # The (possibly fully-qualified) HEAD name — #301: a module's own type is
+    # The (possibly fully-qualified) HEAD name: a module's own type is
     # stated FQN (`mda::Column`). Computed once so the parametric forms below
     # carry the qualifier too (`mda::Column[K, V]`), not just the bare head.
     if t.namespace:
@@ -577,31 +679,30 @@ def _typeref_to_str(t: TypeRef) -> str:
     if len(t.params) >= 2:
         # Any multi-param parametric type (`ChainedHashEntry[K, V]`,
         # `Dictionary[K, V, H]`, …) serialises with the comma form.
-        # (Phase 2 removed the legacy `[K: V]` colon syntax from the
-        # reader; the writer must match it, or the headers reader chokes —
-        # a leading `[K` is misread as a fixed-array bound, firing E2042.
-        # The single-param `OF` branch below would also silently drop
-        # params[1:], so multi-param types must NOT route through it.)
+        # (The reader has no `[K: V]` colon syntax; the writer must match it,
+        # or the headers reader chokes — a leading `[K` is misread as a
+        # fixed-array bound, firing E2042. The single-param `OF` branch below
+        # would also silently drop params[1:], so multi-param types must NOT route through it.)
         inner = ", ".join(_typeref_to_str(p) for p in t.params)
         base = f"{qname}[{inner}]"
     elif t.name == "Set" and t.params:
         base = f"{{{{ {_typeref_to_str(t.params[0])} }}}}"
     elif t.params:
-        # BRACKET form, not `OF` — gh #206. The reader's `X OF Y` arm special-cases
+        # BRACKET form, not `OF`. The reader's `X OF Y` arm special-cases
         # `Array`: `Array OF T` parses to `TypeRef(T, is_array=True)`, i.e. the RAW
         # array `T[]`, because `OF`/`Array<T>` are the legacy spellings of the raw
         # array. But the writer reached this branch for the kernel CLASS `Array[T]`,
         # so a single-param `Array` did not survive its own round trip: the declaring
         # module lowered the param `const Array<...>*` while every consumer re-read it
         # as `const EvArray<...>&`, and the call site handed an owning handle to a
-        # pointer (clang E9028, `Networking/tests` unbuildable since 2026-08-10).
+        # pointer (clang E9028, `Networking/tests` unbuildable).
         # The bracket form is what the multi-param branch above already emits and what
         # `_format_type_params` calls canonical; for every OTHER single-param type the
         # two spellings re-parse identically, so this is a no-op except where it is a
         # fix. A genuine raw array never reaches here — it carries `is_array` with no
         # `params` and renders as `T[]` below.
         base = f"{qname}[{_typeref_to_str(t.params[0])}]"
-    # #31 dense N-D array types (`float64[,]` spine, `float64[3,4]` fixed) — the
+    # Dense N-D array types (`float64[,]` spine, `float64[3,4]` fixed) — the
     # comma form. Without this the `[,]` was dropped and a spine param serialized
     # as a bare scalar (`float64`), so a consumer's `.headers` mis-saw ND params.
     if getattr(t, "is_ndarray", False):
@@ -639,26 +740,31 @@ def _typeref_to_str(t: TypeRef) -> str:
 
 
 def set_headers_own_ctx(v) -> None:
-    """Set/clear the headers self-qualification context.
+    """Does:    sets or clears the headers self-qualification context that
+             `_typeref_to_str` reads.
+    When:    driver/headers_writer.write_headers_file, around the write.
+    Expects: v: (module name, the module's own type names), or None to clear it.
+    Returns: nothing.
+    Mutates: the module global `_HEADERS_OWN_CTX`.
+    Fails:   never.
+    Errors:  never.
 
     `_typeref_to_str` lives here but `write_headers_file` (the only writer) lives
     in driver/headers_writer.py, and a plain assignment there would bind a DIFFERENT
-    module global — invisible to the reader. This setter is the seam."""
+    module global — invisible to the reader. This setter is the seam.
+    """
     global _HEADERS_OWN_CTX
     _HEADERS_OWN_CTX = v
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Universal call-site resolution — DESIGN_QUEUE, `universal-callsite-checker`
-#
-# Plan: docs/specifications-drafted/universal-callsite-checker-design.md
+# Universal call-site resolution
 #
 # WHY THIS LIVES HERE. It must be callable from `analyze/` (which is obliged to
 # ask the five call-site questions) and from `evir/` (which currently answers
 # them, in `build_ir/type_inference.method_id`, one phase too late to reject
-# anything). `analyzer_support` is the module both already import — indeed
-# `type_inference.py:11` already imports `resolve_overload` from here, so the
-# seam is half-built and this finishes it rather than inventing one.
+# anything). Today only `analyze/` calls it (call_resolutions, callsite
+# conformance); `evir/` does not import this module.
 #
 # WHY A SECOND MATCHER, rather than reusing `resolve_overload` above. That
 # function ends `return candidates[0]` — the documented "historical first-match"
@@ -709,39 +815,21 @@ _STRUCT_FIELDS_KEY = "\x00fields"
 
 # Reserved top-level key holding the program the index was built from, so a
 # candidate's declared parameter types resolve in that program's universe
-# (`resolve_callee`; Phase 8 of 11, steps 11–16).
+# (`resolve_callee`).
 _PROGRAM_KEY = "\x00program"
 
 
-# DEAD-CANDIDATE 2026-11-11 — moved to common/overload_resolution._const_int (imported
-# above) so overload resolution folds `0 - 2` as the adoption rule does; remove after a
-# clean full-suite run.
-# def _const_int(expr):
-#     """The value of a compile-time-constant integer expression, or None.
-#
-#     `computeBitsN(52, 0 - 1074, ...)` writes a negative constant as a
-#     subtraction, and the adoption rule should treat it exactly as it treats
-#     `-1074`: the value is known at compile time, so the expression has no more
-#     inherent width than a literal does. Only `+`/`-` over constants — this is a
-#     width question, not a constant folder, and anything it cannot evaluate
-#     simply falls through to the ordinary type comparison.
-#     """
-#     if isinstance(expr, INTEGER_LITERALS):
-#         return getattr(expr, "value", None)
-#     if isinstance(expr, UnaryExpr) and getattr(expr, "op", None) in ("-", "+"):
-#         v = _const_int(getattr(expr, "expr", None))
-#         return None if v is None else (-v if expr.op == "-" else v)
-#     if isinstance(expr, BinaryExpr) and getattr(expr, "op", None) in ("+", "-"):
-#         l = _const_int(getattr(expr, "left", None))
-#         r = _const_int(getattr(expr, "right", None))
-#         if l is None or r is None:
-#             return None
-#         return l + r if expr.op == "+" else l - r
-#     return None
-
-
 def _const_fits(expr, param_type) -> bool:
-    """`_literal_fits` widened to any compile-time-constant integer expression."""
+    """Does:    tests whether a compile-time-constant integer expression fits an integer parameter
+             type: `_literal_fits` widened to `0 - 1074` and the like.
+    When:    no caller in the compiler or its tests.
+    Expects: expr: an expression. param_type: the parameter's type.
+    Returns: True when `_const_int` folds the expression and its value lies in the range of a
+             signed, unsigned, byte or binary primitive; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     v = _const_int(expr)
     if v is None:
         return False
@@ -753,7 +841,16 @@ def _const_fits(expr, param_type) -> bool:
 
 
 def _signature_of(decl, owner, name, origin):
-    """A declaration -> CalleeSignature. Reads the DECLARED shape only."""
+    """Does:    builds a CalleeSignature from a declaration, reading its DECLARED shape only.
+    When:    resolve_callee, once a declaration is chosen.
+    Expects: decl: the MethodDecl, InitDecl, MethodSig or ForeignDecl. owner: its owner key. name:
+             the member name. origin: `init` or `class`.
+    Returns: the signature: params, return slots (the return type then each extra return), variadic
+             when any parameter is.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     params = tuple(getattr(decl, "params", None) or ())
     variadic = any(getattr(p, "variadic", False) for p in params)
     slots = []
@@ -776,11 +873,19 @@ def _signature_of(decl, owner, name, origin):
 
 
 def _callee_bare_name(raw):
-    """A declaration key from a possibly module-qualified / templated name:
-    `mod::Widget[T]` -> `Widget`. Mirrors the peeling `_bare_type_name` does in
-    the evir indexers, kept local so this module stays import-free of `evir`."""
+    """Does:    peels a possibly module-qualified, templated name to its declaration key:
+             `mod::Widget[T]` -> `Widget`. Mirrors the evir indexers' `_bare_type_name`, kept local
+             so this module stays import-free of `evir`.
+    When:    build_callee_index and resolve_callee; tests/test_templates_m1.py.
+    Expects: raw: a name, possibly empty or None.
+    Returns: the bare name; a template instance's name unchanged (declaration_key); None
+             for an empty name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if template_names.is_instance_name(raw):
-        return raw  # M1 (§6.3.1): an instance keeps its whole name — declaration_key
+        return raw  # an instance keeps its whole name — declaration_key
     if not raw:
         return None
     s = str(raw).split("::")[-1]
@@ -791,11 +896,15 @@ def _callee_bare_name(raw):
 
 
 def _iter_nested_structs(container, _depth=0):
-    """Every STRUCT reachable from a program or decl, nested ones included.
-
-    A struct may be declared at file scope or inside a class/struct body
-    (`PRIVATE STRUCT FirstUnitInfo` inside UTFCodec), and both are constructible
-    from a CREATE site, so both must be indexed.
+    """Does:    yields every STRUCT reachable from a program or declaration, nested ones included: a
+             struct declared inside a class or struct body (`PRIVATE STRUCT FirstUnitInfo` inside
+             UTFCodec) is constructible from a CREATE site too.
+    When:    build_callee_index.
+    Expects: container: a Program or declaration, or None. _depth: the recursion depth.
+    Returns: a generator of StructDecls; nothing for None.
+    Mutates: nothing.
+    Fails:   stops below a nesting depth of 8.
+    Errors:  never.
     """
     if container is None or _depth > 8:
         return
@@ -811,8 +920,18 @@ def _iter_nested_structs(container, _depth=0):
 
 
 def _type_shape(t, subst):
-    """A written type as a comparable value, with type parameters read through
-    `subst` (parameter name -> the shape of the type it stands for)."""
+    """Does:    turns a written type into a comparable value, reading type parameters through a
+             substitution.
+    When:    _method_param_shape; build_callee_index, mapping a parent's type parameters to the
+             EXTENDS edge's arguments; itself.
+    Expects: t: a TypeRef, or None. subst: type-parameter name -> the shape of the type it stands
+             for.
+    Returns: ((name, namespace, argument shapes), is_array, dims); for a bare type parameter, its
+             substituted shape with this use's array flag and dims added; None for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return None
     name = getattr(t, "name", None)
@@ -831,8 +950,15 @@ def _type_shape(t, subst):
 
 
 def _method_param_shape(method, subst) -> tuple:
-    """A method's parameter list as the overload matcher tells overloads apart:
-    each parameter's written type, in order."""
+    """Does:    describes a method's parameter list the way the overload matcher tells overloads
+             apart: each parameter's written type, in order.
+    When:    build_callee_index, deciding whether a child's method hides its parent's.
+    Expects: method: a MethodDecl. subst: the type-parameter substitution.
+    Returns: a tuple of parameter shapes.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return tuple(
         _type_shape(getattr(p, "type", None), subst)
         for p in (getattr(method, "params", None) or ())
@@ -840,59 +966,68 @@ def _method_param_shape(method, subst) -> tuple:
 
 
 def build_callee_index(program, dep_programs=None):
-    """{owner_name: {member_name: [decl, ...]}} — every overload of every method,
-    own + EXTENDS chain, own-first so a child override shadows the parent's, AND
-    the class's OWN `INIT`s. A constructor builds the class it names, so `CREATE
-    Foo(args)` and `PANIC Foo(args)` resolve against Foo's INITs only, never a
-    parent's: the rule `SUPER` follows (Brian, 2026-10-19; 2026-10-28). An
-    interface has no INIT.
+    """Does:    indexes every overload of every method, own plus EXTENDS chain (a child override
+             shadows the parent's), and each class's OWN INITs, for the universal call-site
+             resolution.
+    When:    populate_callee_index; callsite_conformance; the translate-request and qualified-name
+             tests.
+    Expects: program: the module's Program. dep_programs: the dependencies' Programs, as a dict by
+             module or a list, or None.
+    Returns: {owner: {member: [decl, ...]}}, owner a bare name or (name, module) key, with INITs
+             under `INIT`, FOREIGN binds under the owner `FOREIGN`, a template's type parameters
+             under reserved keys (as a set and in declaration order), a STRUCT's fields under a
+             reserved key, and the program under `_PROGRAM_KEY`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Mirrors `evir/build_ir/indexers._index_class_method_overloads`, with two
-    deliberate differences:
-
-    * **`INIT`s are indexed too**, under the reserved key `INIT`. A `CREATE
-      Foo(args)` is a call site like any other and resolves to an `InitDecl`;
-      `_all_inits` above already enumerates the primary INIT plus `extra_inits`.
-      Constructor argument-TYPE checking has had no cover since E6072 was retired
-      (2026-08-28), whose own docstring hands the job to this checker by name.
-    * it is built from `analyze`'s inputs (`program` + `dep_programs`), which are
-      the same two the evir indexer takes — nothing evir-only is involved, which
-      is what makes the resolver hostable on this side of the phase boundary.
-
-    PRIMITIVE blocks (`PRIMITIVE Number { }`, `PRIMITIVE opaque { }`) are NOT
-    indexed here yet — that is a later phase, and it is the single cause of ~46
-    of the kernel's unresolved call sites. Until then those resolve UNDECIDABLE,
-    which is the honest answer and never a diagnosis.
+    A constructor builds the class it names, so `CREATE Foo(args)` and `PANIC Foo(args)`
+    resolve against Foo's INITs only, never a parent's: the rule `SUPER` follows. An
+    interface has no INIT. Mirrors
+    `evir/build_ir/indexers._index_class_method_overloads`, with two deliberate differences:
+    INITs are indexed (constructor argument-TYPE checking has had no cover since E6072 was
+    retired, whose own docstring hands the job to this checker by name), and it is
+    built from `analyze`'s inputs only, which is what makes the resolver hostable on this side
+    of the phase boundary. PRIMITIVE blocks (`PRIMITIVE Number { }`) are registered and their
+    primitive spelling (`number`) aliased onto the declaring class, which
+    resolved ~46 kernel call sites; STRUCTs, nested ones included, are registered (335 kernel
+    CREATE sites) but get NO synthesised constructor (a STRUCT carries no functions:
+    `Pow5Entry(lo, hi)` is aggregate initialisation against its fields).
+    Identical FOREIGN re-declarations FOLD (I.N.h scopes a bind per file; four identical binds
+    made 51 kernel call sites AMBIGUOUS), while a bind that genuinely differs stays a real
+    overload.
     """
     by_name: dict = {}
     idx_foreign: dict = {}
 
     def register(decl, module):
-        """Index a decl under its BARE name and, for a dependency, additionally
-        under `module::Name`.
+        """Does:    indexes a declaration under its BARE name (local-first: the program is walked
+                 before the dependencies and the first winner is kept) and, for a module, under its
+                 (name, module) key.
+        When:    build_callee_index, for each class, interface, PRIMITIVE block and STRUCT.
+        Expects: decl: the declaration. module: its module name, or None.
+        Returns: nothing.
+        Mutates: the enclosing `by_name` table.
+        Fails:   does nothing for a declaration with no name.
+        Errors:  never.
 
-        The qualified key is what stops a LOCAL class shadowing a dependency's
-        same-named one. `Data` declares its own `TextColumn` AND holds a field
-        typed `mda::TextColumn`; with bare keys only, whichever registered first
-        won and 15 call sites resolved against the wrong class — reported as
-        "no such method" for methods that plainly exist. `_check_create_args`
-        hit this same hazard and settled for DECLINING to check a qualified head
-        ("that dropped the qualifier and fired a spurious E2057"); keeping the
-        qualifier resolves it properly instead of stepping around it.
-        `negatives/localClassShadowedByDep` and `qualifiedCreateDepShadowed`
-        pin the shape.
+        The qualified key is what stops a LOCAL class shadowing a dependency's same-named one.
+        `Data` declares its own `TextColumn` AND holds a field typed `mda::TextColumn`; with bare
+        keys only, whichever registered first won and 15 call sites resolved against the wrong
+        class. `negatives/localClassShadowedByDep` and `qualifiedCreateDepShadowed` pin the
+        shape.
         """
         nm = getattr(decl, "name", None)
         if not nm:
             return
         bare = _callee_bare_name(nm)
-        # Local-first for the BARE key (the #301 local-shadow rule): `program`
+        # Local-first for the BARE key (the local-shadow rule): `program`
         # is walked before the deps and `setdefault` keeps the first winner.
         if bare:
             by_name.setdefault(bare, decl)
         if module:
-            # The module's own key, `(name, module)` (Phase 8 of 11, step 6b;
-            # it was the joined `module::Name` string).
+            # The module's own key, `(name, module)`, never a joined
+            # `module::Name` string.
             by_name.setdefault((bare or nm, module), decl)
 
     srcs = [(program, getattr(program, "module_name", None) or None)]
@@ -910,7 +1045,7 @@ def build_callee_index(program, dep_programs=None):
         # `PRIMITIVE opaque { }`. `_index_class_method_overloads` indexes only
         # classes and interfaces, which is why `number->asF64`, `number->kind`,
         # `number->asI128` and `opaque->loaded` — ~46 kernel call sites — resolved
-        # against nothing at all. Brian's ruling (2026-08-28): number / complex /
+        # against nothing at all. The rule: number / complex /
         # decimal128 are classes with methods and get checked like any other.
         #
         # The name is registered BOTH as declared (`Number`) and folded to its
@@ -944,17 +1079,17 @@ def build_callee_index(program, dep_programs=None):
     # FOREIGN binds live on `program.foreigns`, a flat list that the symbol
     # tables never fold in — which is exactly why an FFI call's return type reads
     # UNKNOWN in `analyze` and why `FOREIGN::log(x)` censused as `?->log`. They
-    # are indexed here under the reserved owner "FOREIGN" (Brian's ruling,
-    # 2026-08-28: every callee has an owner), so an FFI call resolves like any
+    # are indexed here under the reserved owner "FOREIGN" (every callee has
+    # an owner), so an FFI call resolves like any
     # other and its declared signature is available for checks (b)-(e).
     #
     # A ForeignDecl parallels a MethodSig — name, params, return_type — so it
-    # needs no special shape. FOREIGN scope is PER-FILE (§17), which this index
+    # needs no special shape. FOREIGN scope is PER-FILE (I.N.h), which this index
     # does not model; that is safe in the resolving direction (a bind declared in
     # another file of the same module resolves rather than being reported
     # missing) and the per-file scoping stays with `_validate_all_foreigns`,
     # whose diagnostic half is P7's business.
-    # A FOREIGN bind is declared at the top of EVERY FILE that uses it (§17
+    # A FOREIGN bind is declared at the top of EVERY FILE that uses it (I.N.h
     # scopes it per-file), so one C function is bound many times over a module:
     # four files each declare `ev_convert_u32_to_i32(uint32) RETURNS int32`
     # identically. Appending them all makes one declaration look like four
@@ -969,6 +1104,15 @@ def build_callee_index(program, dep_programs=None):
     # conflict worth reporting, which P7 does with a located diagnostic rather
     # than by silently keeping one.
     def _bind_shape(fd):
+        """Does:    computes a FOREIGN bind's identity for folding re-declarations: name, parameter
+                 type names in order, return type name.
+        When:    build_callee_index, for each ForeignDecl.
+        Expects: fd: a ForeignDecl.
+        Returns: the (name, params, return) tuple.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         params = tuple(
             getattr(getattr(pp, "type", None), "name", None)
             for pp in (getattr(fd, "params", None) or ())
@@ -1004,6 +1148,23 @@ def build_callee_index(program, dep_programs=None):
         idx["FOREIGN"] = idx_foreign
 
     def collect(decl, bucket, seen, own=True, subst=None, shapes=None):
+        """Does:    fills an owner's bucket with its methods and, for the owner itself, its INITs,
+                 then recurses into every EXTENDS parent with the parent's type parameters read as
+                 the edge's arguments.
+        When:    build_callee_index, per owner; itself, per parent.
+        Expects: decl: the declaration. bucket: the owner's member table. seen: the parent keys
+                 already walked. own: True for the owner itself. subst: the type-parameter
+                 substitution. shapes: member name -> the parameter shapes already indexed.
+        Returns: nothing.
+        Mutates: bucket and seen; shapes.
+        Fails:   skips a parent method whose shape the child already declares (`Dictionary`
+                 re-declares `iterator()` that `Collection OF K` also declares; `Queue` overrides
+                 `Stack`'s `peek()`), and a parent not in the index.
+        Errors:  never.
+
+        INITs are not inherited: merging the chain's made `PANIC IndexOutOfBoundsError(msg)`
+        AMBIGUOUS against `Error`'s INIT(String).
+        """
         # A method the child declares again hides its parent's: `Dictionary`
         # re-declares `iterator()` that `Collection OF K` also declares, and
         # `Queue` overrides `Stack`'s `peek()`. Indexing both made one method two
@@ -1031,7 +1192,7 @@ def build_callee_index(program, dep_programs=None):
             for ini in _all_inits(decl):
                 bucket.setdefault("INIT", []).append(ini)
         # A STRUCT gets NO synthesised constructor. It is not allowed to carry
-        # functions at all — it is a frame for data fields (Brian, 2026-08-29) —
+        # functions at all — it is a frame for data fields —
         # so inventing an InitDecl for it would model a capability the language
         # does not give it, and would be a FABRICATED signature of exactly the
         # kind this resolver exists to stop trusting. `Pow5Entry(lo, hi)` is
@@ -1042,7 +1203,7 @@ def build_callee_index(program, dep_programs=None):
         for parent_ref in parent_refs(decl):
             bare_parent = _callee_bare_name(parent_ref.name)
             # A qualified parent is its module's declaration; an unqualified one
-            # the bare, local-first entry (Phase 8 of 11, step 6b).
+            # the bare, local-first entry.
             pname = (
                 (bare_parent, parent_ref.namespace)
                 if getattr(parent_ref, "namespace", None)
@@ -1070,13 +1231,13 @@ def build_callee_index(program, dep_programs=None):
         # unbound `T` from a concrete type it simply does not recognise. Without
         # this, `CREATE Column[T](float64[])` compares `T[]` against `float64[]`,
         # finds no match, and reports NO_MATCH — a hard error — for a call that
-        # is correct and cannot be decided until monomorphization (#76).
+        # is correct and cannot be decided until monomorphization.
         tps = getattr(decl, "type_params", None)
         if tps:
             bucket[_TYPE_PARAMS_KEY] = frozenset(tps)
             # ...and IN DECLARATION ORDER, for the one consumer that binds them
             # positionally against a receiver's type arguments
-            # (`expr_diagnostics._bind_receiver_type_param`, 2026-09-08). A
+            # (`expr_diagnostics._bind_receiver_type_param`). A
             # frozenset answers "is this name a type parameter"; it cannot
             # answer "which argument is `V`".
             bucket[_TYPE_PARAMS_ORDER_KEY] = tuple(tps)
@@ -1098,34 +1259,43 @@ def build_callee_index(program, dep_programs=None):
 
 
 # A receiver this pass CAN read but which has no declared method surface yet
-# (gh #251/#252 — the array surface is a name-keyed dict in expr_typing, not a
+# (the array surface is a name-keyed dict in expr_typing, not a
 # declaration). Distinct from `None`, which means the receiver was unreadable.
 ARRAY_RECEIVER = "\x00array"
 
 
 def is_array_receiver(t) -> bool:
-    """Does this resolved type denote an ARRAY rather than its element type?
+    """Does:    tests whether a resolved type denotes an ARRAY rather than its element type, in any
+             of its four spellings (`T[]`, `T[N]`, `T[N+]`, `T[R,C]`).
+    When:    receiver_type_name; receiver_diagnostics.
+    Expects: t: a resolved type.
+    Returns: True for an array of any kind (`is_array_like`); False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A TypeRef for `String[2,2]` carries the ELEMENT name in `.name` with the
-    array-ness recorded BESIDE it, so reading `.name` alone attributes
-    `names->dim(0)` to `String` and reports a missing method for one that
-    exists on the array. That mis-attribution is gh #251/#252.
-
-    All four spellings count, and missing one is how the bug comes back:
-    the dynamic `T[]` (`is_array`), the fixed `T[N]` and SSO `T[N+]` (both
-    `fixed_dims`), and the N-D `T[R,C]` (`is_ndarray`). N-D is the one that
-    sets NEITHER `is_array` NOR `fixed_dims`, which is exactly how
-    `ndObjectArraySmoke` regressed when a blanket receiver skip stopped
-    covering for the incomplete test underneath it. A resolved type states every
-    spelling as its kind (`is_array_like`)."""
+    A TypeRef for `String[2,2]` carries the ELEMENT name in `.name` with the array-ness
+    recorded BESIDE it, so reading `.name` alone attributed `names->dim(0)` to `String` and
+    reported a missing method that exists on the array. N-D is the spelling
+    that sets NEITHER `is_array` NOR `fixed_dims`, which is how `ndObjectArraySmoke`
+    regressed; a resolved type states every spelling as its kind.
+    """
     return is_array_like(t)
 
 
-def receiver_type_name(call, expr_types) -> str | None:
-    """The receiver's declared type name, or None when it cannot be read.
-
-    None is not a failure — it is the honest 'this pass cannot see the receiver
-    here', and it tallies as UNDECIDABLE rather than as a missing method.
+def receiver_type_name(call, expr_types, home: str) -> str | None:
+    """Does:    spells a call's receiver type: its name, module-qualified when a dependency
+             declares it.
+    When:    receiver_type_key.
+    Expects: call: a MethodCallExpr. expr_types: the resolved expression-type table, or None.
+             home: the module being compiled (home_of), against which a type is local.
+    Returns: `FOREIGN` for a `FOREIGN::name(...)` call; ARRAY_RECEIVER for an array receiver (its
+             surface is not a declaration yet); `ns::name` or `name` otherwise; None
+             when the receiver cannot be read, which tallies as UNDECIDABLE rather than as a missing
+             method.
+    Mutates: nothing.
+    Fails:   returns None for no receiver or an untyped one.
+    Errors:  never.
     """
     recv = getattr(call, "obj", None)
     if recv is None:
@@ -1149,35 +1319,49 @@ def receiver_type_name(call, expr_types) -> str | None:
     # An ARRAY receiver's TypeRef carries the ELEMENT name with an array flag
     # beside it, so reading `.name` alone attributes `a->dim(0)` on a
     # `float64[,]` to `float64` — the element — and reports a missing method for
-    # one that exists on the array. That mis-attribution IS gh #251/#252. The
+    # one that exists on the array. The
     # array method surface is a flat name-keyed dict in expr_typing rather than
     # a declaration, so it cannot be resolved here yet; report it as its own
     # class of unknown instead of blaming the element type.
     if is_array_receiver(t):
         return ARRAY_RECEIVER
-    ns = head_namespace(t)
+    ns = head_namespace(t, home)
     return f"{ns}::{name}" if ns else name
 
 
-def receiver_type_key(call, expr_types):
-    """The receiver's declared type as the callee index keys it: the bare name, or
-    `(name, module)` when the receiver's type is module-qualified — so a
-    dependency's class is never answered by a same-named local one (Bug #301).
-    None and `ARRAY_RECEIVER` as `receiver_type_name` returns them; `FOREIGN` for
-    an FFI call. Phase 8 of 11, step 6b: the key replaces the joined spelling."""
-    spelled = receiver_type_name(call, expr_types)
+def receiver_type_key(call, expr_types, home: str):
+    """Does:    gives a call's receiver type as the callee index keys it, so a dependency's class is
+             never answered by a same-named local one.
+    When:    call_resolutions, operator_plans, pipe_caller and expr diagnostics,
+             callsite_conformance; tests.
+    Expects: call: a MethodCallExpr. expr_types: the resolved expression-type table, or None.
+             home: the module being compiled (home_of).
+    Returns: the bare name, or (name, module) for a dependency's type; None, ARRAY_RECEIVER and
+             `FOREIGN` as receiver_type_name returns them.
+    Mutates: nothing.
+    Fails:   returns None when the receiver cannot be read.
+    Errors:  never.
+    """
+    spelled = receiver_type_name(call, expr_types, home)
     if spelled is None or spelled is ARRAY_RECEIVER or spelled == "FOREIGN":
         return spelled
     recv = getattr(call, "obj", None)
     t = expr_types.get(getattr(recv, "nid", None)) if expr_types else None
-    namespace = head_namespace(t)
+    namespace = head_namespace(t, home)
     name = head_name(t)
     return (name, namespace) if namespace else name
 
 
 def owner_spelling(owner) -> str:
-    """How a message spells a callee-index owner: the bare name, or
-    `module::name` for a `(name, module)` key."""
+    """Does:    spells a callee-index owner for a message: the bare name, or `module::name` for a
+             (name, module) key.
+    When:    callsite_conformance.
+    Expects: owner: a bare name or a (name, module) key.
+    Returns: the spelling.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(owner, tuple):
         name, module = owner
         return f"{module}::{name}" if module else name
@@ -1185,13 +1369,18 @@ def owner_spelling(owner) -> str:
 
 
 def call_arg_types(call, expr_types) -> list:
-    """The call's argument resolved types, in order, for overload discrimination
-    (`expr_types` is the resolved table, `program.expr_resolved_types`).
+    """Does:    lists a call's argument resolved types, in order, for overload discrimination.
+    When:    call_resolutions, pipe_caller and expr diagnostics, callsite_conformance.
+    Expects: call: a call node. expr_types: the resolved table, `program.expr_resolved_types`, or
+             None.
+    Returns: one type per argument; None for a slot this pass cannot type, which the strict matcher
+             treats as a WILDCARD that cannot disqualify a candidate.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A slot this pass cannot type reads as `None`, which the strict matcher
-    treats as a WILDCARD — it cannot disqualify a candidate. That is deliberate:
-    an unknown argument must never be the thing that rejects an overload, or the
-    resolver would turn its own blind spots into other people's errors.
+    An unknown argument must never be the thing that rejects an overload, or the resolver
+    would turn its own blind spots into other people's errors.
     """
     out = []
     for a in getattr(call, "args", None) or []:
@@ -1200,28 +1389,68 @@ def call_arg_types(call, expr_types) -> list:
     return out
 
 
-def _type_key(t):
-    """A resolved type as the hierarchy keys it: `(name, module)` when it was
-    written with a module qualifier, else its bare name (Phase 8 of 11, step 6b)."""
-    namespace = head_namespace(t)
+def _type_key(t, home: str):
+    """Does:    gives a resolved type as the hierarchy keys it: (name, module) for a dependency's
+             type, else its bare name.
+    When:    lens_distance, slot_verdict and slot_kind_fits; conversion_proofs.
+    Expects: t: a resolved type. home: the module being compiled (home_of the hierarchy).
+    Returns: the key.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    namespace = head_namespace(t, home)
     name = head_name(t)
     return (name, namespace) if namespace else name
 
 
+def home_of(where) -> str:
+    """Does:    names the module being compiled, from what an analysis site already holds.
+    When:    the callers of receiver_type_key, receiver_type_name and _type_key.
+    Expects: where: a SymbolTables, a TypeHierarchy, a callee index (with its program under
+             `_PROGRAM_KEY`), a Program, or None.
+    Returns: the SymbolTables' `current_module`; "" when none can be read.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    if where is None:
+        return ""
+    if isinstance(where, dict):
+        where = where.get(_PROGRAM_KEY)
+    tables = getattr(where, "_t", None) or getattr(where, "symbols", None) or where
+    return getattr(tables, "current_module", "") or ""
+
+
 def lens_distance(hier, got, want) -> "int | None":
-    """How many EXTENDS / IMPLEMENTS edges lead from class or interface `got` to
-    `want` — 0 for the type itself — or None when `want` is not one of its lenses.
-    Breadth-first, so the nearest path counts and a diamond's top is reached once.
-    What overload resolution ranks a lens argument by (gh #510); the edges are the
-    ones `target_is_ancestor` reads, walked on the hierarchy's (name, module) keys."""
+    """Does:    counts the EXTENDS / IMPLEMENTS edges from a class or interface to one of its
+             lenses, breadth-first, so the nearest path counts and a diamond's top is reached once.
+    When:    resolve_callee, handed to common/overload_resolution to rank a lens argument;
+             tests/test_overload_lens.py.
+    Expects: hier: the TypeHierarchy, or None. got: the argument's type. want: the parameter's type.
+    Returns: 0 for the type itself, the edge count for a lens, or None when `want` is not one of its
+             lenses.
+    Mutates: nothing.
+    Fails:   returns None with no hierarchy or an unnamed type.
+    Errors:  never; a joined `ns::Name` spelling's CompilerInvariantError is caught and the spelling
+             skipped.
+    """
     from collections import deque
 
     if hier is None or not head_name(got) or not head_name(want):
         return None
 
     def keys(t) -> set:
+        """Does:    collects the hierarchy keys of every spelling a type is held under.
+        When:    lens_distance, for both ends.
+        Expects: t: a resolved type.
+        Returns: the set of keys.
+        Mutates: nothing.
+        Fails:   skips a joined `ns::Name` spelling: it is no identity.
+        Errors:  never.
+        """
         out = set()
-        for spelling in _ancestor_spellings(hier, _type_key(t)):
+        for spelling in _ancestor_spellings(hier, _type_key(t, home_of(hier))):
             try:
                 out.add(hier.key(spelling))
             except CompilerInvariantError:
@@ -1249,13 +1478,19 @@ def lens_distance(hier, got, want) -> "int | None":
 
 
 def _ancestor_spellings(hier, name) -> list:
-    """`name` under every spelling the symbol tables might hold it.
+    """Does:    lists a type name under every spelling the symbol tables might hold it: the name
+             itself (its local-first declaration), then a (name, module) key for each module that
+             declares that bare name.
+    When:    lens_distance and target_is_ancestor.
+    Expects: hier: the TypeHierarchy. name: a bare name or a key.
+    Returns: the spellings; a key alone for a key, which names one declaration already.
+    Mutates: hier: a `_spelling_memo` cache attached to it, when it accepts one.
+    Fails:   never.
+    Errors:  never.
 
-    A dependency's class is registered under BOTH its bare name and its
-    module-qualified one (`LinkedListIterator` and `ENVZN::LinkedListIterator`
-    are both keys), and an IMPLEMENTS entry may be written either way. Asking
-    under one spelling only makes cross-module ancestry look absent when it is
-    merely spelled differently (Brian, 2026-09-01)."""
+    Memoised because the scan walks every class in the symbol tables and is asked once per
+    checked slot, per argument, per call site: recomputing it made a linear scan quadratic.
+    """
     # MEMOISED on the hierarchy. The scan below walks every class in the symbol
     # tables (hundreds), and this is asked once per ancestry query — which is
     # once per checked slot, per argument, per call site. Recomputing it made a
@@ -1274,8 +1509,7 @@ def _ancestor_spellings(hier, name) -> list:
         return hit
     # The name itself (its local-first declaration), then the same bare name in
     # every module that declares it, as a `(name, module)` key — a dependency's
-    # class a local one shadows (Phase 8 of 11, step 6b; this scanned the joined
-    # `module::Name` table keys before).
+    # class a local one shadows.
     out: list = [name]
     _t = getattr(hier, "_t", None)
     by_module = (getattr(_t, "declarations_by_module", None) or {}) if _t is not None else {}
@@ -1289,23 +1523,25 @@ def _ancestor_spellings(hier, name) -> list:
 
 
 def target_is_ancestor(hier, got_name: str, want_name: str) -> bool:
-    """Is `want_name` a supertype of `got_name` — a parent through EXTENDS, or
-    an interface through IMPLEMENTS?
+    """Does:    tests whether `want_name` is a supertype of `got_name`: a parent through EXTENDS, or
+             an interface through IMPLEMENTS, interface-EXTENDS included, under any of their
+             spellings.
+    When:    slot_verdict and slot_kind_fits; conversion_proofs.
+    Expects: hier: the TypeHierarchy. got_name, want_name: bare names or keys.
+    Returns: True when an ancestry path exists, and also when the tables know nothing about the
+             source type at all; False otherwise.
+    Mutates: nothing.
+    Fails:   DECLINES (answers True) when nothing in the tables speaks about the source type:
+             "cannot say" is not "not an ancestor".
+    Errors:  never.
 
-    Composed from predicates `TypeHierarchy` already owns; nothing new is
-    derived here. `class_implements_interface` deliberately stops at the bare
-    IMPLEMENTS entry and does NOT chase interface-EXTENDS (its own docstring
-    says so), which is why the interface chain needs `interface_is_or_extends`
-    on top: `ArrayIterator IMPLEMENTS BidirectionalIterator`, and
-    `ReferenceIterator` is reached only by following BidirectionalIterator's own
-    EXTENDS.
-
-    Ancestry is a fact about the CLASS, not about the type arguments it carries:
-    `LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T` says
-    LinkedListIterator implements ReferenceIterator, and the `OF T` is not part
-    of that question. `direct_implements` already bare-normalizes its entries;
-    the spellings loop covers the other half, where the class or the interface
-    is reached under a module-qualified name.
+    Composed from predicates `TypeHierarchy` already owns; nothing new is derived here.
+    `class_implements_interface` stops at the bare IMPLEMENTS entry, which is why the interface
+    chain needs `interface_is_or_extends` on top: `ArrayIterator IMPLEMENTS
+    BidirectionalIterator`, and `ReferenceIterator` is reached only through its EXTENDS.
+    Ancestry is a fact about the CLASS, not the type arguments it carries:
+    `LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T` says LinkedListIterator
+    implements ReferenceIterator.
     """
     gots = _ancestor_spellings(hier, got_name)
     wants = _ancestor_spellings(hier, want_name)
@@ -1343,25 +1579,28 @@ def target_is_ancestor(hier, got_name: str, want_name: str) -> bool:
 
 
 def report_refused_conversion(got, want, file: str, line: int, col: int, at=None) -> None:
-    """Report a REFUSED implicit conversion from `got` to `want` — the one fire
-    site behind the declaration, assignment, argument, return, multi-return,
-    pipe-slot and FFI arms.
+    """Does:    reports a REFUSED implicit conversion from `got` to `want`: the one fire site behind
+             the declaration, assignment, argument, return, multi-return, pipe-slot and FFI arms.
+    When:    multi_return, pipe_caller, octet and expr diagnostics; tests/test_octet_rules.py.
+    Expects: got, want: the value's and the slot's types. file, line, col: the location. at: the
+             value's node, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no CES engine is active.
+    Errors:  fatal, so the build fails, with one of: E2149 (binary -> boolean: an octet has no truth
+             value), E2139 (binary -> anything else: an octet is not a number), E2147 (an integer
+             literal into binary that failed the by-value fit: its magnitude), E2145 (anything else
+             -> binary: a number is not an octet), for an integer literal into a char E2183 (a
+             decimal or negated one), E8006 (a char32 bit pattern past U+10FFFF) or E1027 (a
+             char8 / char16 bit pattern past 0xFF / 0xFFFF), E10096 with an enum detail (an enum
+             is a name, read its integer with `.value`, I.K.viii(a)), or E10096.
 
-    E10096 is the generic answer ("may lose or reinterpret the value"), and for
-    every numeric pair it is the right one. An OCTET is not a numeric pair: the
-    developer who wrote `int32 n = b` did not narrow anything, they read a bit
-    pattern as a number without saying so, and a message about widths sends
-    them to the wrong remedy. So an octet on either side gets the sentence I.D.i
-    actually means (Brian, 2026-09-08 — the five octet refusals):
-
-        binary -> boolean        2149  an octet has no truth value
-        binary -> anything else  2139  an octet is not a number
-        anything -> binary       2145  a number is not an octet
-
-    ONE door, so the routing cannot drift between the seven arms — and LITERAL
-    codes in four branches rather than one computed code, because
-    `run_diagnostic_protocol.sh` CHECK E refuses a `report_*` whose code is a
-    variable (it can no longer tell whether the code is in the catalog).
+    E10096 is the generic answer ("may lose or reinterpret the value"), and for every
+    numeric pair it is the right one; an octet on either side gets the sentence I.D.i
+    actually means (the five octet refusals). ONE door, so the routing
+    cannot drift between the seven arms — and LITERAL codes in each branch rather than one
+    computed code, because `run_diagnostic_protocol.sh` CHECK E refuses a report whose code
+    is a variable.
     """
     from compiler.common import ces
 
@@ -1385,6 +1624,26 @@ def report_refused_conversion(got, want, file: str, line: int, col: int, at=None
             ces._ces.report_fatal(2147, file, line, col, at=at)
         else:
             ces._ces.report_fatal(2145, file, line, col, at=at)
+    elif want_prim is not None and want_prim.kind == "char" and _is_integer_literal(at):
+        # An integer constant into a char (I.D.i(b.ii)): only a bit pattern inside the
+        # char's code-unit range lands, so the complaint is which of the two it broke.
+        bare = at.expr if isinstance(at, UnaryExpr) else at
+        if isinstance(bare, IntLit) or isinstance(at, UnaryExpr):
+            ces._ces.report_fatal(
+                2183,
+                file,
+                line,
+                col,
+                at=at,
+                detail=f"write the {want_name} as a character or a hex/binary code point",
+            )
+        elif want_prim.bit_width == 32:
+            ces._ces.report_fatal(8006, file, line, col, at=at)
+        else:
+            ceiling = 0xFF if want_prim.bit_width == 8 else 0xFFFF
+            ces._ces.report_fatal(
+                1027, file, line, col, at=at, detail=f"a {want_name} stops at {ceiling:#X}"
+            )
     elif _is_enum_type(got):
         # An enum is a name, not a number: its integer is read with `.value`
         # (I.K.viii(a)), never by an implicit conversion.
@@ -1401,31 +1660,63 @@ def report_refused_conversion(got, want, file: str, line: int, col: int, at=None
 
 
 def _is_enum_type(t) -> bool:
+    """Does:    tests whether a resolved type is an ENUM.
+    When:    report_refused_conversion.
+    Expects: t: a resolved type, or None.
+    Returns: True for an ENUM kind; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.resolved_type import TypeKind
 
     return getattr(t, "kind", None) is TypeKind.ENUM
 
 
 def _is_integer_literal(node) -> bool:
-    """An integer literal in either spelling, optionally under a unary sign."""
+    """Does:    tests whether a node is an integer literal in either spelling, optionally under a
+             unary sign.
+    When:    report_refused_conversion, choosing E2147.
+    Expects: node: an expression, or None.
+    Returns: True for an integer literal, bare or under `-`/`+`; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(node, UnaryExpr) and node.op in ("-", "+"):
         node = node.expr
     return isinstance(node, INTEGER_LITERALS)
 
 
 def _instance_head(t) -> "str | None":
-    """The template an instance-named type came from, or None for any other."""
+    """Does:    names the template an instance-named type came from.
+    When:    _one_spelling, _native_array_spelling and slot_verdict.
+    Expects: t: a resolved type or TypeRef.
+    Returns: the template's name, or None for any other type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = head_name(t) or ""
     return template_names.origin(name)[1] if template_names.is_instance_name(name) else None
 
 
 def _one_spelling(got, want) -> bool:
-    """Are `got` and `want` two spellings of one template use — one side an
-    instance RETARGET named, the other the generic spelling run 1 compared by
-    head (M2/M6, #76 §6.3.1)? `ReferenceIterator OF K`, typed through an
-    interface, meets a retargeted `ENVZN:ReferenceIterator[ENVZN:BinaryWord]`;
-    run 1 compared `ReferenceIterator` with `ReferenceIterator` and admitted it.
-    Two INSTANCES are never one spelling: they are compared exactly."""
+    """Does:    tests whether two types are two spellings of one template use: one side an instance
+             RETARGET named, the other the generic spelling run 1 compared by head; or a native
+             array and its NativeArray backing class.
+    When:    slot_verdict and slot_kind_fits.
+    Expects: got, want: the two types.
+    Returns: True when so; False otherwise. Two INSTANCES are never one spelling: they are compared
+             exactly.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    `ReferenceIterator OF K`, typed through an interface, meets a retargeted
+    `ENVZN:ReferenceIterator[ENVZN:BinaryWord]`; run 1 compared `ReferenceIterator` with
+    `ReferenceIterator` and admitted it.
+    """
     if _native_array_spelling(got, want) or _native_array_spelling(want, got):
         return True
     g, w = _instance_head(got), _instance_head(want)
@@ -1435,9 +1726,15 @@ def _one_spelling(got, want) -> bool:
 
 
 def _native_array_spelling(arr, other) -> bool:
-    """Behind the switch gate `T[]` IS `NativeArray[T]` (native-array-primitive-
-    design §19.2): an array and the backing class over the same element — the
-    template's spelling or its instance's — are one type, two spellings."""
+    """Does:    tests whether a dynamic or SSO array and a NativeArray over the same element are one
+             type: behind the switch gate `T[]` IS `NativeArray[T]`.
+    When:    _one_spelling, both ways round.
+    Expects: arr: the array side. other: the other type, the template's spelling or its instance's.
+    Returns: True when the elements' bare names match; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not (is_dynamic_array(arr) or is_sso_array(arr)):
         return False
     oname = head_name(other) or ""
@@ -1452,7 +1749,7 @@ def _native_array_spelling(arr, other) -> bool:
 
 
 class SlotVerdict(Enum):
-    """The admission rule's three answers (Phase 9 of 11, step 4): the value lands
+    """The admission rule's three answers: the value lands
     in the slot, it does not, or the rule declines to judge (an unresolved type, an
     unbound type parameter, a `void` that means "not declared", no hierarchy)."""
 
@@ -1462,60 +1759,92 @@ class SlotVerdict(Enum):
 
 
 def _verdict(admitted: bool) -> SlotVerdict:
+    """Does:    turns a yes/no admission into a SlotVerdict.
+    When:    slot_verdict.
+    Expects: admitted: the answer.
+    Returns: ADMITTED for True, REFUSED for False.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return SlotVerdict.ADMITTED if admitted else SlotVerdict.REFUSED
 
 
 def slot_fits(got, want, hier=None, type_params=(), expr=None) -> bool:
-    """May a value of resolved type `got` land in a slot of resolved type `want`?
+    """Does:    decides whether a value of resolved type `got` may land in a slot of resolved type
+             `want`: THE admission rule, not refused counting as a fit.
+    When:    the destructure, pipe success-slot, lambda-result and CREATE argument checks
+             (multi_return, pipe_caller, expr diagnostics, expr_typing), conversion_proofs; tests.
+    Expects: got, want: the value's and the slot's resolved types (or TypeRefs). hier: the
+             TypeHierarchy, or None. type_params: the type-parameter names in scope. expr: the
+             value's expression, for the literal carve-out, or None.
+    Returns: True unless slot_verdict answers REFUSED: an undecidable pair fits.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    THE admission rule for a returned or passed value meeting its receiver,
-    shared by the destructure, pipe success-slot, lambda-result and CREATE
-    argument checks so the four can never drift apart.
-
-    The order is fixed (Brian, 2026-09-01):
+    Shared so the four checks can never drift apart. The order is fixed:
 
       1. EXACT type match — always admitted, and the default expectation.
-      2. Undecidable — an unresolved type, an unbound type parameter (#76), or a
+      2. Undecidable — an unresolved type, an unbound type parameter, or a
          `void` that means "not declared" (a no-RETURNS method whose real return
          is inferred, e.g. `AUTO METHOD clone()`). Never judged.
-      3. Then the source's KIND decides which single question is asked, and the
-         other is not asked at all:
-
-         * a PRIMITIVE source skips the ancestor lookup and goes straight to
-           WIDENING. `primitives.assignment_admits` is the authority — why an
-           int32 lands in an int64 and why a char8 does NOT land in a char32.
-           A primitive can never descend from a class, so asking the hierarchy
-           about it is meaningless; if the target is not a primitive the answer
-           is simply no.
-         * an OBJECT source does the ANCESTOR lookup and skips widening. A class
-           may land in a slot naming its parent (EXTENDS) or an interface it
-           implements (IMPLEMENTS) — that is not a conversion but the same
-           object seen through a declared supertype — and there is no such thing
-           as widening one class into another.
+      3. Then the source's KIND decides which single question is asked:
+         * a PRIMITIVE source goes straight to WIDENING; `primitives.assignment_admits`
+           is the authority (why an int32 lands in an int64 and a char8 does NOT land
+           in a char32). A primitive can never descend from a class.
+         * an OBJECT source does the ANCESTOR lookup and skips widening: a class may
+           land in a slot naming its parent (EXTENDS) or an interface it implements
+           (IMPLEMENTS) — the same object seen through a declared supertype.
 
     Two carve-outs belong to the primitive path only, because both are width
     questions: a LITERAL adopts the slot it lands in, and a C-ABI type is
     widthless by I.D.x so no width comparison against it is answerable.
 
-    FUTURE (lens lowering, docs/c-backend-sketch/LENS_LOWERING_DESIGN.md): once
+    FUTURE (lens lowering): once
     EXTENDS/IMPLEMENTS lower to lenses rather than inheritance, the object path
     must check the LENS on the RHS type instead of walking the ancestor chain.
 
-    Both sides are RESOLVED types (Phase 8 of 11, steps 11–16), read through
-    `common/type_reading`; the rule reads the facts it read from the TypeRefs.
+    Both sides are RESOLVED types, read through
+    `common/type_reading`.
     """
     return slot_verdict(got, want, hier, type_params, expr) is not SlotVerdict.REFUSED
 
 
 def slot_admits(got, want, hier=None, type_params=(), expr=None) -> bool:
-    """The PROOF's question (design D6): admitted, never merely not refused. A rule
-    declines to judge what it cannot and so lets it pass (`slot_fits`); a proof
-    that accepted the same would accept what nothing judged."""
+    """Does:    answers the PROOF's question (design D6): admitted, never merely not refused.
+    When:    tests/test_slot_verdict.py; no caller in the compiler.
+    Expects: got, want: the value's and the slot's resolved types (or TypeRefs). hier: the
+             TypeHierarchy, or None. type_params: the type-parameter names in scope. expr: the
+             value's expression, for the literal carve-out, or None.
+    Returns: True only when slot_verdict answers ADMITTED.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A rule declines to judge what it cannot and so lets it pass (`slot_fits`); a proof that
+    accepted the same would accept what nothing judged.
+    """
     return slot_verdict(got, want, hier, type_params, expr) is SlotVerdict.ADMITTED
 
 
 def slot_verdict(got, want, hier=None, type_params=(), expr=None) -> SlotVerdict:
-    """`slot_fits`'s rule, answered three ways; see `slot_fits` for the order."""
+    """Does:    answers `slot_fits`'s rule three ways; see `slot_fits` for the order.
+    When:    slot_fits and slot_admits; common/overload_resolution, pipe_caller and expr
+             diagnostics, array_allocation, qualifier_licence, conversion_proofs, return_proofs,
+             expr_typing; tests.
+    Expects: got, want: the value's and the slot's resolved types (or TypeRefs). hier: the
+             TypeHierarchy, or None. type_params: the type-parameter names in scope. expr: the
+             value's expression, for the literal carve-out, or None.
+    Returns: ADMITTED, REFUSED or UNDECIDABLE. A primitive never becomes an object and an object
+             never narrows into a primitive (REFUSED); with no hierarchy an object pair is
+             UNDECIDABLE; an instance meeting the generic spelling is judged by asking ancestry of
+             the two heads (s09_json).
+    Mutates: nothing.
+    Fails:   answers UNDECIDABLE, never a guess, for an unnamed or `?` type, a `void` source, a type
+             parameter, or an object pair with no hierarchy.
+    Errors:  never.
+    """
     from compiler.common import primitives
 
     gname = head_name(got)
@@ -1553,24 +1882,27 @@ def slot_verdict(got, want, hier=None, type_params=(), expr=None) -> SlotVerdict
         # ask it of the two heads — the question run 1 asked, as `_one_spelling`
         # does for the exact case.
         return _verdict(target_is_ancestor(hier, g_head or gname, w_head or wname))
-    return _verdict(target_is_ancestor(hier, _type_key(got), _type_key(want)))
+    home = home_of(hier)
+    return _verdict(target_is_ancestor(hier, _type_key(got, home), _type_key(want, home)))
 
 
 def slot_kind_fits(got, want, hier=None, type_params=()) -> bool:
-    """The KIND half of `slot_fits`, for callers that ask the WIDTH question
-    separately through `_conversion_is_implicit`.
+    """Does:    answers the KIND half of `slot_fits`, for callers that ask the WIDTH question
+             separately through `_conversion_is_implicit`: may this value land in that slot AT ALL.
+    When:    expr_diagnostics; tests/test_type_param_scope.py.
+    Expects: got, want: the value's and the slot's resolved types. hier: the TypeHierarchy, or None.
+             type_params: the type-parameter names in scope.
+    Returns: True for two primitives unconditionally (width is the other predicate's question), an
+             exact or one-spelling match, or an object pair whose target is an ancestor; False for a
+             mixed primitive/object pair (`String -> int32` is not a narrowing, but a mismatch by
+             construction).
+    Mutates: nothing.
+    Fails:   answers True, declining to judge, for an unnamed or `?` type, a `void` source, a type
+             parameter, or an object pair with no hierarchy.
+    Errors:  never.
 
-    Same source-kind split as `slot_fits`, minus the widening step: two
-    PRIMITIVES are admitted here unconditionally, because whether an int64 may
-    enter an int32 is a width question and the width rule owns the carve-outs
-    that make it answerable — a literal adopting its slot, a provably-bounded
-    value (§28.3), and the widthless C-ABI types.
-
-    What it does answer is what no width rule can: may this value land in that
-    slot AT ALL. `String -> int32` is not a narrowing, so the width rule says
-    yes; a mixed pair is a mismatch by construction, because a primitive cannot
-    descend from a class and a class cannot widen into a primitive. Both sides
-    are resolved types, as at `slot_fits`.
+    The width rule owns the carve-outs that make a width question answerable: a literal
+    adopting its slot, a provably-bounded value (I.D.viii), and the widthless C-ABI types.
     """
     from compiler.common import primitives
 
@@ -1589,39 +1921,50 @@ def slot_kind_fits(got, want, hier=None, type_params=()) -> bool:
         return False  # an object never narrows into a primitive
     if hier is None:
         return True  # no hierarchy to ask — decline to judge
-    return target_is_ancestor(hier, _type_key(got), _type_key(want))
+    home = home_of(hier)
+    return target_is_ancestor(hier, _type_key(got, home), _type_key(want, home))
 
 
 def populate_callee_index(program, dep_programs=None) -> None:
-    """Build the callee index ONCE per compile and hang it on `program`.
+    """Does:    builds the callee index ONCE per compile and hangs it on the program.
+    When:    the analyzer pipeline's callee-index pass (pipeline_definition,
+             `produces={"callee_index"}`, so `pass_registry.validate_pipeline` refuses an ordering
+             where a consumer runs first); callsite_conformance; tests.
+    Expects: program: the module's Program. dep_programs: the dependencies' Programs, or None.
+    Returns: nothing.
+    Mutates: program.callee_index.
+    Fails:   never.
+    Errors:  never.
 
-    The index is a whole-program walk (own decls plus every dependency's), so a
-    diagnostic arm that built its own per call site would be quadratic. The
-    analyzer already has the shape for this: `populate_cloneable`,
-    `populate_group_closure` and `populate_blittable_types` are the same
-    pattern — a pass that produces a side-table, declared in the pipeline as
-    `produces={"callee_index"}` so `pass_registry.validate_pipeline` refuses an
-    ordering where a consumer runs first.
-
-    Idempotent: a second call rebuilds, which keeps it safe to invoke from a
-    test that hands in a hand-built program.
+    The index is a whole-program walk, so a diagnostic arm that built its own per call site
+    would be quadratic; `populate_cloneable`, `populate_group_closure` and
+    `populate_blittable_types` are the same pattern. Idempotent: a second call rebuilds,
+    which keeps it safe to invoke from a test that hands in a hand-built program.
     """
     program.callee_index = build_callee_index(program, dep_programs)
 
 
 def resolve_callee(index, owner_name, member_name, arg_types=None, arg_exprs=None):
-    """The universal call-site resolution: `(CalleeSignature | None, Resolution)`.
+    """Does:    resolves a call site to its declared signature: the universal call-site resolution.
+    When:    call_resolutions, pipe_caller and expr diagnostics, operator_plans,
+             callsite_conformance; common/overload_resolution; tests.
+    Expects: index: the callee index. owner_name: the receiver's type key from receiver_type_key (a
+             bare name or (name, module)), or the CREATE target. member_name: the member, `INIT` for
+             a constructor. arg_types: the argument types, used ONLY to pick among overloads, never
+             to synthesise a signature. arg_exprs: the argument expressions, or None.
+    Returns: (CalleeSignature or None, Resolution). A STRUCT answers its field list for `INIT`
+             (origin `struct-aggregate`) and NOT_FOUND for any other member, since it can never have
+             one. When resolution fails the signature is None and the Resolution is the REASON.
+    Mutates: nothing.
+    Fails:   answers UNDECIDABLE, never NOT_FOUND, for an owner this index cannot speak about (an
+             unbound type parameter inside a template body, a `_cxx*` builtin, a qualified module
+             not indexed here): "I cannot see it" and "it does not exist" are different answers and
+             only the second is ever a diagnosis.
+    Errors:  CompilerInvariantError for a joined `module::Name` owner (a retired spelling): a
+             compiler bug.
 
-    `owner_name` is the receiver's type name (or the CREATE target); pass
-    `member_name="INIT"` for a constructor. `arg_types` are the call-site
-    argument TypeRefs, used ONLY to pick among overloads — never to synthesise a
-    signature. When resolution fails, the caller gets a REASON, and the signature
-    is `None` rather than something reconstructed from those same arguments.
-
-    Returns UNDECIDABLE — never NOT_FOUND — for an owner this index cannot speak
-    about (an unbound type parameter inside a template body, a PRIMITIVE block, a
-    `_cxx*` builtin). "I cannot see it" and "it does not exist" are different
-    answers and only the second is ever a diagnosis.
+    A qualified receiver (`mda::TextColumn`) resolves in its own module and never against a
+    same-named local shadow; only an unqualified one falls back to the bare, local-first key.
     """
     if not owner_name or not member_name:
         return None, Resolution.UNDECIDABLE
@@ -1630,7 +1973,7 @@ def resolve_callee(index, owner_name, member_name, arg_types=None, arg_exprs=Non
     # qualified key first and fall back to the bare one only for an unqualified
     # receiver, which is where the local-first rule belongs.
     # The owner is a bare name or a `(name, module)` key (`receiver_type_key`);
-    # the joined `module::Name` spelling is retired (Phase 8 of 11, step 6b).
+    # the joined `module::Name` spelling is retired.
     if isinstance(owner_name, tuple) and owner_name[1] is None:
         owner_name = owner_name[0]
     if isinstance(owner_name, str) and "::" in owner_name:
@@ -1674,7 +2017,7 @@ def resolve_callee(index, owner_name, member_name, arg_types=None, arg_exprs=Non
             Resolution.RESOLVED,
         )
     cands = bucket.get(member_name) or []
-    # A class argument may reach a parameter typed as one of its lenses (gh #510);
+    # A class argument may reach a parameter typed as one of its lenses;
     # the program's hierarchy measures how far.
     program = index.get(_PROGRAM_KEY)
     hier = getattr(getattr(program, "symbols", None), "hierarchy", None)
@@ -1695,9 +2038,16 @@ def resolve_callee(index, owner_name, member_name, arg_types=None, arg_exprs=Non
 
 
 def _parameter_resolver(index, bucket, candidates):
-    """The resolver for a candidate's declared parameter types: the operand
-    resolver of the index's program, in the CALLEE'S scope — the owner's type
-    parameters and each candidate's own."""
+    """Does:    builds the resolver for a candidate's declared parameter types: the operand resolver
+             of the index's program, in the CALLEE's scope (the owner's type parameters and each
+             candidate's own).
+    When:    resolve_callee, handed to resolve_overload_strict.
+    Expects: index: the callee index. bucket: the owner's member table. candidates: the overloads.
+    Returns: a function from a TypeRef to its resolved type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import resolve_operand
 
     program = index.get(_PROGRAM_KEY)
@@ -1711,9 +2061,15 @@ def _parameter_resolver(index, bucket, candidates):
 
 
 def lambda_parameter(enclosing, name):
-    """The `LAMBDA` parameter of `enclosing` named `name`, or None — a parameter
-    of another type is not callable, and a name the method does not declare is
-    not its parameter."""
+    """Does:    finds the `LAMBDA` parameter of a method with a given name.
+    When:    resolve_lambda_param; call_resolutions.
+    Expects: enclosing: the enclosing method, or None. name: the called name.
+    Returns: the Param, or None: a parameter of another type is not callable, and a name the method
+             does not declare is not its parameter.
+    Mutates: nothing.
+    Fails:   returns None for no method or no name.
+    Errors:  never.
+    """
     if enclosing is None or not name:
         return None
     for p in getattr(enclosing, "params", None) or []:
@@ -1726,28 +2082,25 @@ def lambda_parameter(enclosing, name):
 
 
 def resolve_lambda_param(enclosing, name, owner_label=None):
-    """LAST-RESORT resolution: is `name` a `LAMBDA` PARAMETER of `enclosing`?
+    """Does:    resolves, as a LAST RESORT, a call whose name is a `LAMBDA` PARAMETER of the
+             enclosing method: `IF pred(cell) THEN` inside `countWhere(LAMBDA pred)` arrives looking
+             like `TextColumn->pred`.
+    When:    callsite_conformance, only after every declaration-based path has failed: a method
+             of the same name must always win.
+    Expects: enclosing: the enclosing method. name: the called name. owner_label: the owner to
+             record, or None.
+    Returns: (a `lambda` CalleeSignature whose params are positional slots, RESOLVED) when the
+             parameter has an inferred signature; (None, UNDECIDABLE) for a bare `LAMBDA`, whose
+             name resolved (check (a)) but whose shape carries nothing to check arity or types
+             against; (None, NOT_FOUND) when the method declares no such parameter.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Invoking a lambda parameter — `IF pred(cell) THEN` inside
-    `countWhere(LAMBDA pred)` — is syntactically an implicit-SELF method call,
-    so it arrives at the resolver looking like `TextColumn->pred`. No method of
-    that name exists and none ever will: the callee is a value in scope.
-
-    Deliberately tried ONLY after every declaration-based path has failed
-    (Brian, 2026-08-28). A method of the same name must always win — a lambda
-    parameter is the narrowest, most local meaning of a name and so is the last
-    interpretation reached for, not the first.
-
-    Scope-keyed, not name-keyed: it asks whether THIS method declares that
-    parameter. That is what makes a typo — `preds(cell)` where the parameter is
-    `pred` — a genuine NOT_FOUND rather than silence, which a program-wide name
-    set could never distinguish.
-
-    Returns UNDECIDABLE when the parameter is a bare `LAMBDA` with no inferred
-    signature. `expr_typing` exports `lambda_param_types` only when EVERY param
-    type resolved ("when any param type is unknown, leave the param bare
-    LAMBDA"), so a bare one genuinely carries nothing to check arity or types
-    against — but its NAME still resolved, which is check (a) satisfied.
+    Scope-keyed, not name-keyed: it asks whether THIS method declares that parameter. That
+    is what makes a typo — `preds(cell)` where the parameter is `pred` — a genuine NOT_FOUND
+    rather than silence, which a program-wide name set could never distinguish. `expr_typing`
+    exports `lambda_param_types` only when EVERY param type resolved.
     """
     p = lambda_parameter(enclosing, name)
     if p is not None:
@@ -1780,6 +2133,15 @@ class _LambdaSlot:
     __slots__ = ("type", "name", "variadic")
 
     def __init__(self, t):
+        """Does:    presents one positional lambda parameter type with the `.type` shape the checker
+                 reads, without pretending there is a ParamDecl behind it.
+        When:    resolve_lambda_param, per inferred parameter type.
+        Expects: t: the parameter's TypeRef.
+        Returns: nothing.
+        Mutates: self: `type`, `name` = None, `variadic` = False.
+        Fails:   never.
+        Errors:  never.
+        """
         self.type = t
         self.name = None
         self.variadic = False

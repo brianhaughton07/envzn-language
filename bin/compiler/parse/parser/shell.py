@@ -1,147 +1,43 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/shell.py — recursive-descent parser
+# compiler/parse/parser/shell.py — the Parser class and the `parse` entry
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
+#   Recursive-descent parser entry. Consumes a Token stream from
+#   `compiler.parse.tokens` and produces an AST rooted at a `Program` node
+#   (`compiler.common.ast_nodes`). The parser package is the sole source of
+#   truth for Envzn syntax acceptance.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
+#   `parse(tokens, headers_mode=, source_file=, single_file_mode=)` builds a
+#   `Parser`, runs `parse_program`, and returns the `Program`.
 #
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
+#   `Parser` is composed from seven mixins (decl_toplevel, decl_class,
+#   decl_method, typeref, stmt_simple, stmt_control, expr). This file holds
+#   its one-per-compile state: the token stream and cursor; user-declared
+#   GROUP names (`_user_group_names`, checked with
+#   `primitives.BAKED_GROUP_NAMES` to refuse CREATE on a GROUP type); the
+#   depth counters and stacks that gate diagnostics (`_loop_depth`,
+#   `_method_depth`, `_cleanup_depth`, `_nest_depth`, `_open_scopes`,
+#   `_label_stack`); and `_file_placement_rule` for I.N.g file placement.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
+#   `parse_X`   — grammar productions (parse_program, parse_class,
 #                 parse_method, parse_expr, parse_stmt, …).
 #   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
 #   `_consume_X` / `_expect_X` — token-stream navigation primitives.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
 #   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#     __init__(...)
+#     spanned(node, start_tok)          — stamp a node's source span
+#     peek() / peek_ahead(offset) / advance() / expect(kind, value)
+#   parse(tokens, ...)                  — public entry
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.shell — the Parser class and the `parse` entry."""
 
 from __future__ import annotations
 
@@ -149,7 +45,7 @@ from compiler.parse.tokens import TK, Token
 from compiler.common.ast_nodes import *
 from typing import TYPE_CHECKING, TypeVar  # noqa: F401
 
-_SpannedT = TypeVar("_SpannedT")  # #15 Phase 2 — see `spanned`
+_SpannedT = TypeVar("_SpannedT")  # see `spanned`
 from .decl_toplevel import DeclToplevelMixin
 from .decl_class import DeclClassMixin
 from .decl_method import DeclMethodMixin
@@ -201,13 +97,13 @@ class Parser(
         # decrements in a finally block so depth is correct even on parse error.
         self._loop_depth = 0
         self._lambda_depth = 0
-        # #69: the LEXICALLY enclosing LABEL names, outermost-first. Pushed by
+        # The LEXICALLY enclosing LABEL names, outermost-first. Pushed by
         # parse_label_stmt for its statement's extent and popped in a finally, so
         # it is accurate even when the inner parse raises. Sits beside the depth
         # counters for the same reason they do: it is parse-time lexical state
         # that later phases cannot reconstruct from the tree alone.
         self._label_stack: list[str] = []
-        # Bug #129: structural-nesting guard. A single shared counter tracks
+        # Structural-nesting guard. A single shared counter tracks
         # current parse-tree depth across the three unbounded recursive-descent
         # axes — expressions (parse_expr, re-entered per `(`), statement blocks
         # (parse_block, per `{`), and types (parse_typeref, per `[`). Each axis
@@ -222,22 +118,22 @@ class Parser(
         # keyword (ELSE/RECOVER/FINALLY/DO-loop tail) reads it via
         # _check_continuation_layout to enforce the next-line-after-multiline rule.
         self._last_block_span: tuple[int, int] | None = None
-        # Subgroup 5: file-content placement rule for the current source file
+        # File-content placement rule for the current source file
         # ('interfaces' / 'structs' / 'regular' / None). Set by parse_program
         # before any decl is dispatched; consumed by _check_decl_placement.
         self._file_placement_rule: str | None = None
-        # Subgroup 9: instance-method/INIT body depth — used by 1029 (SELF
+        # Instance-method/INIT body depth — used by 1029 (SELF
         # outside a method body) gate. Incremented around parse_method/
         # parse_init body parses; SELF in parse_primary fires 1029 when 0.
         self._method_depth = 0
-        # Subgroup 9: parent class name (or None) of the class whose body is
+        # Parent class name (or None) of the class whose body is
         # currently being parsed — used by 4026 (SUPER non-subclass) gate.
         # Set by parse_class around the body-parse loop, restored on exit.
         self._class_extends: str | None = None
-        # Subgroup 18: depth of CLEANUP-block nesting — used by 3022
+        # Depth of CLEANUP-block nesting — used by the 3022
         # (RETURN inside CLEANUP) gate.
         self._cleanup_depth = 0
-        # Bug #98: stack of currently-open block scopes — pushed when
+        # Stack of currently-open block scopes — pushed when
         # `parse_block` consumes a `{`, popped on the matching `}`.
         # Each entry is `(open_line, open_col, scope_kind)`. The
         # statement-dispatch check for a class-leader keyword (METHOD,
@@ -247,15 +143,15 @@ class Parser(
         # mid-method dispatch sees one of those keywords — the canonical
         # "the parser drifted upward because an inner block ate the
         # outer `}`" pattern.
-        self._open_scopes: list[tuple[int, int, str]] = []
-        # Subgroup 21: current method's named-return count — used by 7025
+        self._open_scopes: list[tuple[int, int, str, Token]] = []
+        # Current method's named-return count — used by 7025
         # (RETURN must use parens when method has named returns) gate.
         self._cur_named_returns = 0
         # User-declared GROUP names seen so far — consulted by 2016
         # ("CREATE on a GROUP type is illegal"). Combined with the
         # compiler-baked groups (Numeric, Foreign_*) at check time.
         self._user_group_names: set[str] = set()
-        # V1 Part G: True while parsing the body of a PRIMITIVE declaration.
+        # True while parsing the body of a PRIMITIVE declaration.
         # Gates the `METHOD [T] name(...)` syntax — type-param brackets
         # between METHOD and the name parse only when this flag is set;
         # CLASS-context method decls continue to reject method-level
@@ -264,8 +160,8 @@ class Parser(
 
     def spanned(self, node: _SpannedT, start_tok: Token) -> _SpannedT:
         """Does:    stamps `node` with the source range from `start_tok` to the last consumed token,
-                 filling only the coordinates and `source_file` the node declares and has left empty
-                 (#15 Phase 2).
+                 filling only the coordinates and `source_file` the node declares and has left
+                 empty.
         When:    the parser's construction sites (about 130 across parse/parser/), after the node's
                  tokens have been consumed, and the entry-level wrappers parse_typeref, parse_class,
                  parse_method and parse_field_decl.
@@ -279,7 +175,7 @@ class Parser(
         Errors:  never.
 
         Called AFTER the node's tokens have been consumed, so `tokens[pos-1]` is its last token
-        and the end comes from that token's RECORDED `end_line`/`end_col` (Phase 1) — never
+        and the end comes from that token's RECORDED `end_line`/`end_col` — never
         derived from text, which is unrecoverable for string/char/hex literals.
 
         Three shapes are load-bearing, each learned the hard way:
@@ -288,7 +184,7 @@ class Parser(
             back-fill couples `line` and `source_file` under ONE `if line == 0`
             guard, so pre-stamping only `line` made that guard skip, left
             `source_file` empty, and silently dropped `#line` directives —
-            67/158 kernel headers drifted in spike 3, visible to golden alone.
+            67/158 kernel headers drifted, visible to golden alone.
             A partial stamp is unsafe.
 
         (ii) TypeVar, not `Any`: wrapping a construction site must not erase the
@@ -297,7 +193,7 @@ class Parser(
 
         (iii) WRITE ONLY FIELDS THE NODE DECLARES. 49 of 103 AST dataclasses
             carry no `line`; `col`/`end_*` now live on `_NodeMeta` but `line`
-            does not (spike 8). Probing per field lets nodes gain coordinates
+            does not. Probing per field lets nodes gain coordinates
             incrementally without this factory tracking which have arrived.
         """
         # `start_tok` may be a TOKEN or an already-spanned NODE. A composite
@@ -375,17 +271,17 @@ class Parser(
         Mutates: self.pos: advanced by one, also when the check fails.
         Fails:   never quietly.
         Errors:  SyntaxError when the kind or the text does not match, carrying the six-element
-                 location tuple (file, line, col, None, end_line, end_col). It reports no diagnostic
-                 itself: one that escapes to parse/driver becomes E1032.
+                 location tuple (file, line, col, None, end_line, end_col); a reserved word where
+                 a name is required is named as reserved. It reports no diagnostic itself: one
+                 that escapes to parse/driver becomes E1032.
 
-        DELIBERATELY UNCODED (#57, tried and reverted): reporting here logged a diagnostic for
-        every abandoned speculative parse, and the kernel produced three spurious errors. The
-        location rides on SyntaxError's own second argument (#30 Phase 2 for the start, the end
-        added 2026-09-15). The comments in the body say why the raise stays a literal
-        `raise SyntaxError(...)` rather than a helper.
+        DELIBERATELY UNCODED (tried and reverted): reporting here logged a diagnostic for every
+        abandoned speculative parse, and the kernel produced three spurious errors. The location,
+        start and end, rides on SyntaxError's own second argument. The comments in the body say
+        why the raise stays a literal `raise SyntaxError(...)` rather than a helper.
         """
         t = self.advance()
-        # DELIBERATELY UNCODED — do not wire a diagnostic here (#57, tried and
+        # DELIBERATELY UNCODED — do not wire a diagnostic here (tried and
         # reverted). `expect` is the parser's BACKTRACKING primitive, not a
         # user-facing failure: callers speculatively parse, catch this
         # SyntaxError and rewind. Reporting here logged a diagnostic for every
@@ -394,9 +290,8 @@ class Parser(
         # routinely swallows is control flow, and only the raises that ESCAPE
         # to the top level are user-facing.
         #
-        # #30 Phase 2: the raise stays uncoded — that revert stands — but it now
-        # CARRIES its location, via SyntaxError's OWN second argument
-        # `(filename, lineno, offset, text)`. A swallowed raise pays one tuple;
+        # The raise stays uncoded, but it CARRIES its location, via SyntaxError's
+        # OWN second argument `(filename, lineno, offset, text)`. A swallowed raise pays one tuple;
         # an ESCAPING one reaches the parse driver's catch (`parse/driver.py`) with a real line AND
         # column instead of a line scraped back out of the message text, which
         # is what puts the caret under the offending token. Attaching data is
@@ -409,21 +304,27 @@ class Parser(
         # — a gate bypass dressed as a refactor, and the ratchet would have
         # accepted it silently as an improvement.
         # The location tuple is the SIX-element form (3.10+):
-        # `(filename, lineno, offset, text, end_lineno, end_offset)`. #30 Phase 2
-        # carried the START so the caret could sit under the offending token;
-        # the END came 2026-09-15, because a start alone renders as a ONE-COLUMN
-        # point and E1032 was the last user-facing diagnostic with no range.
-        # `Token` has carried `end_line`/`end_col` since #15 Phase 1, so the
-        # extent was already in hand at every one of these raises — it was
-        # simply not being passed on.
+        # `(filename, lineno, offset, text, end_lineno, end_offset)`. The START
+        # puts the caret under the offending token; the END is there because a
+        # start alone renders as a ONE-COLUMN point, and E1032 would be a
+        # user-facing diagnostic with no range. `Token` carries
+        # `end_line`/`end_col`, so the extent is in hand at every one of these
+        # raises.
         #
         # Still a LITERAL `raise SyntaxError(...)`, for the reason above: a
         # helper would change the callee `run_diagnostic_protocol.py:_raised_name`
         # resolves, dropping both sites out of CHECK A's count — a gate bypass
         # dressed as a refactor.
         if t.kind != kind:
+            # A reserved word where a name belongs (`ENUM Mode { NONE }`): say it is reserved,
+            # which is the whole problem, rather than naming two token kinds.
+            got = (
+                f"the reserved word {t.value!r}, which cannot be used as a name"
+                if kind == TK.IDENT and t.kind == TK.KEYWORD
+                else f"{t.kind.value} ({t.value!r})"
+            )
             raise SyntaxError(
-                f"Line {t.line}: expected {kind.value} but got {t.kind.value} ({t.value!r})",
+                f"Line {t.line}: expected {kind.value} but got {got}",
                 (self.source_file, t.line, t.col, None, t.end_line or t.line, t.end_col or t.col),
             )
         # Same reason as above — backtracking primitive, deliberately uncoded.

@@ -56,21 +56,45 @@ _VOID_NAMES = frozenset({None, "", "void", "Void", "VOID"})
 
 # Statement node type-names that unconditionally terminate a path.
 # `UnreachableStmt` (`UNREACHABLE!`) diverges — it aborts unconditionally, so a
-# branch ending in it satisfies definite-return / exhaustiveness (#4).
+# branch ending in it satisfies definite-return / exhaustiveness.
 _TERMINATORS = frozenset(
     {"ReturnStmt", "PanicStmt", "RaiseStmt", "MultiReturnStmt", "UnreachableStmt"}
 )
 
 
 def _block_returns(stmts) -> bool:
-    """A block definitely returns iff its LAST statement definitely returns."""
+    """Does:    tests whether a block definitely returns: true iff its LAST statement does.
+    When:    _stmt_returns, for every nested body; diagnose_definite_return;
+             field_validity_diagnostics and cfg_crosscheck, with _needs_definite_return.
+    Expects: stmts: a list of statements, possibly empty or None.
+    Returns: _stmt_returns of the last statement; False for an empty block.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not stmts:
         return False
     return _stmt_returns(stmts[-1])
 
 
 def _stmt_returns(s) -> bool:
-    """Does control definitely leave the method (RETURN/THROW) via `s`?"""
+    """Does:    tests whether control definitely leaves the method (RETURN or THROW) through
+             statement `s`.
+    When:    _block_returns, on a block's last statement.
+    Expects: s: a statement node; its class name selects the rule.
+    Returns: True for a terminator (RETURN, PANIC, RAISE, a multi-RETURN, UNREACHABLE!); for
+             an IF with an ELSE whose every branch returns; for a WHEN IMPLEMENTS whose both
+             arms return; for a SYNCHRONIZED, block or UNSAFE body that returns; for a MATCH
+             with a NONE arm whose every arm returns; for a TRY whose body and every RECOVER
+             arm return. False for loops and every other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A TRY's FINALLY runs on the way out and changes neither answer; an error no arm recovers
+    propagates out of the method, which is leaving it too. Read as a plain statement, a TRY
+    would draw a false E1119 on a method whose TRY and RECOVER arms all return.
+    """
     kind = type(s).__name__
     if kind in _TERMINATORS:
         return True
@@ -103,8 +127,8 @@ def _stmt_returns(s) -> bool:
         # Control leaves through a TRY when its body does and every RECOVER arm
         # does: an error no arm recovers propagates out of the method, which is
         # leaving it too. FINALLY runs on the way out and changes neither.
-        # (Phase 7 of 11, step 16b — this read TRY as a plain statement, so a
-        # method whose TRY and RECOVER arms all returned drew a false E1119.)
+        # (Read as a plain statement, a TRY would draw a false E1119 on a
+        # method whose TRY and RECOVER arms all return.)
         if not _block_returns(getattr(s, "body", None) or []):
             return False
         for clause in getattr(s, "catch_clauses", None) or []:
@@ -116,10 +140,22 @@ def _stmt_returns(s) -> bool:
 
 
 def _fall_reason(stmts) -> str:
-    """The teaching `situation` key for *why* a non-returning block falls through
-    — read off its LAST statement (the immediate, most teaching-relevant cause).
-    Mirrors the `_stmt_returns` shapes; assumes `_block_returns(stmts)` is False.
-    Keys match the `situations` family on E1119 in `diagnostic_messages.py`."""
+    """Does:    names why a non-returning block falls through, as the teaching `situation` key,
+             read off its LAST statement (the immediate cause).
+    When:    diagnose_definite_return, for each offender; test_diagnostic_catalog checks every
+             key it can return exists on E1119.
+    Expects: stmts: a block for which _block_returns is False.
+    Returns: "if_no_else" or "if_branch_fallthrough" for an IF; "match_no_none" or
+             "match_branch_fallthrough" for a MATCH; "when_branch_fallthrough" for a WHEN
+             IMPLEMENTS; the inner body's reason for a SYNCHRONIZED, block or UNSAFE; otherwise
+             "no_return", the empty block, a loop and a TRY included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Mirrors the `_stmt_returns` shapes. The keys match the `situations` family on E1119 in
+    `diagnostic_messages.py`.
+    """
     if not stmts:
         return "no_return"
     s = stmts[-1]
@@ -138,8 +174,17 @@ def _fall_reason(stmts) -> str:
 
 
 def _needs_definite_return(m) -> bool:
-    """True for a method whose body must return on every path (non-void, and
-    not a plain-STATUS / AUTO / abstract exemption)."""
+    """Does:    tests whether a method's body must return on every path.
+    When:    diagnose_definite_return; also field_validity_diagnostics and cfg_crosscheck.
+    Expects: m: a MethodDecl.
+    Returns: False for an AUTO or abstract method, and for one with no pipe or comma return
+             slots whose return type is void (None, "", void, Void, VOID) or plain STATUS
+             (a fall-through implicitly succeeds); True otherwise, pipe-XOR `(T | STATUS)`
+             and comma `(T, STATUS)` returns included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if getattr(m, "is_auto", False) or getattr(m, "is_abstract", False):
         return False
     rt = getattr(m, "return_type", None)
@@ -155,6 +200,15 @@ def _needs_definite_return(m) -> bool:
 
 
 def _vouch_returns(program, method) -> None:
+    """Does:    vouches RETURNS_ON_EVERY_PATH on a method.
+    When:    diagnose_definite_return, for a method with no pipe or comma return slots that is
+             exempt or whose body returns on every path.
+    Expects: program: the Program, carrying its verdict ledger. method: the MethodDecl.
+    Returns: nothing.
+    Mutates: the verdict ledger, recording the claim with source "definite_return".
+    Fails:   never.
+    Errors:  none of its own; an error from vouch propagates.
+    """
     from compiler.analyze.acceptance.obligations import RETURNS_ON_EVERY_PATH
     from compiler.analyze.acceptance.proof import vouch
 
@@ -162,17 +216,31 @@ def _vouch_returns(program, method) -> None:
 
 
 def diagnose_definite_return(program: "Program", src: str = "", index=None) -> None:
-    """Fire E1119 on every non-void method whose body can fall through without
-    a RETURN/THROW on some path.
+    """Does:    reports every non-void method whose body can fall off its end without a
+             RETURN or THROW on some path, and vouches RETURNS_ON_EVERY_PATH where proven.
+    When:    the analyzer pipeline's definite-return pass (pipeline_definition); also
+             test_definite_return, test_walker_gaps_reach, test_diagnostic_catalog and
+             test_structural_proofs.
+    Expects: program: the analyzed Program. src: the source file, or "" for the program's.
+             index: the node index, or None to build one.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_returns, for each slotless method that is
+             exempt (also an injected codec) or that returns on every path.
+    Fails:   does nothing more when no method falls through.
+    Errors:  E1119 for each offender, with its _fall_reason situation, at the METHOD's own file
+             (a module build's program.source_file is empty, and an instance's methods live in
+             the template's file). Each report recovers so every offender surfaces in one
+             compile; at the --max-errors cap the build exits. With no CES engine (the
+             pass-unit harness), a ValueError naming the E1119 codes and the offenders.
 
-    Two run contexts (mirrors the `_fire` convention used across the analyzer):
-    a real compile routes each offender through `ces._ces.report_error` with
-    `stop_compilation=False` so the whole program's offenders surface in one
-    pass; the pass-unit harness runs with `ces._ces is None`, where the contract
-    is to RAISE a `ValueError` whose message names the fired `E####` codes."""
+    METHODs only, deliberately: a CONVERSIONS operator with a pipe-XOR return ends by
+    assigning its named return (I.D.viii), so it is not this rule's. RETURNS_ON_EVERY_PATH
+    also covers named slots populated on every success path (E2081/E2082), so only a method
+    with no pipe or comma slots is proven here.
+    """
     source = src or getattr(program, "source_file", "") or ""
     offenders = []
-    # Phase 7 of 11, step 3: the METHODs of every class, from the node index.
+    # The METHODs of every class, from the node index.
     # METHODs only, deliberately: a CONVERSIONS operator with a pipe-XOR return
     # ends by assigning its named return (I.D.viii), so it is not this rule's.
     index = index_for(program, index, source)
@@ -181,7 +249,7 @@ def diagnose_definite_return(program: "Program", src: str = "", index=None) -> N
             continue
         m = entry.node
         c = entry.nearest_declaration
-        # The positive branches (Phase 9 of 11, step 4). RETURNS_ON_EVERY_PATH also
+        # The positive branches. RETURNS_ON_EVERY_PATH also
         # covers named slots populated on every success path (E2081/E2082), which a
         # method with no pipe or comma slots does not have; only such a method is
         # proven here.

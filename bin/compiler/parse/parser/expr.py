@@ -1,147 +1,41 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/expr.py — recursive-descent parser
+# compiler/parse/parser/expr.py — expressions
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   ExprMixin: the expression grammar, a precedence chain from parse_expr
+#   down to parse_primary and its postfix suffixes.
+#   One of the seven mixins that `shell.Parser` composes. It reads and writes the shared
+#   parser state through `self` (typed for mypy by `_surface.ParserSurface`).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   _ARRAY_CELL_OPS                     — native-array cell accessors by name
+#   class ExprMixin — precedence chain, loosest first
+#     parse_expr()                      — parse_or, then E1164 on a `??`
+#     parse_or() / parse_and()          — `||`, `&&`
+#     _check_bitwise_comparison_mix()
+#     parse_bor() / parse_bxor() / parse_band()
+#     parse_not()                       — prefix `NOT` and `BNOT`
+#     parse_comparison()                — `==`, `<`, `≈`, `IS` forms, …
+#     parse_shift()                     — `LSHIFT`, `RSHIFT`, rotates
+#     parse_additive()                  — `+`, `-`, `|+|`, `|-|`, `&+`, `&-`
+#     parse_multiplicative()            — `*`, `/`, `~/`, `%`, `|&|`, `&*`
+#     parse_hash()                      — binary `#`
+#     parse_convert()                   — `AS` / `INTO` Type
+#     parse_unary()                     — prefix `-`, `#`, `++`, `--`
+#     parse_power()                     — `im`, factorial `!`, `^`
+#     parse_primary()                   — literals, names, parens, CREATE
+#       _parse_status_lit() / _parse_foreign_primary()
+#       _foreign_generic_call_ahead() / _parse_create_expr()
+#       _parse_array_lit() / _parse_duplicate_expr() / _parse_identity_expr()
+#       _maybe_imaginary()
+#     _type_args_call() / _parse_postfix(expr)
+#     parse_lambda()
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.expr — expressions."""
 
 from __future__ import annotations
 
@@ -176,9 +70,9 @@ class ExprMixin(_MixinBase):
         Mutates: self: consumes the expression; `_nest_depth` is raised by _enter_nest on entry and
                  lowered again on exit, also on an error.
         Fails:   never quietly.
-        Errors:  E1118 through _enter_nest when nesting passes the limit (Bug #129). E1164 for `??`,
-                 which is not an Envzn operator (Brian, 2026-10-26: absence is tested with IS VALID
-                 / IS NOT VALID, I.D.iv(d)); it is reported with stop_compilation set, so it is
+        Errors:  E1118 through _enter_nest when nesting passes the limit. E1164 for `??`, which is
+                 not an Envzn operator (absence is tested with IS VALID / IS NOT VALID,
+                 I.D.iv(d)); it is reported with stop_compilation set, so it is
                  fatal and the build fails, and is a SyntaxError with no CES engine. The tiers'
                  diagnostics propagate.
         """
@@ -187,7 +81,7 @@ class ExprMixin(_MixinBase):
             left = self.parse_or()
             t = self.peek()
             if t.kind == TK.QCOALESCE:
-                # `??` is not an Envzn operator (Brian, 2026-10-26): absence is tested
+                # `??` is not an Envzn operator: absence is tested
                 # with IS VALID / IS NOT VALID (I.D.iv(d)). The lexer still knows the
                 # pair so the developer gets this located E1164, not a stray `?`.
                 if ces._ces:
@@ -287,7 +181,7 @@ class ExprMixin(_MixinBase):
                 line = getattr(operand, "line", None) or anchor_tok.line
                 col = getattr(operand, "col", None) or getattr(anchor_tok, "col", 0)
                 if ces._ces:
-                    ces._ces.report_fatal(1116, self.source_file, line, col)  # type: ignore[arg-type]
+                    ces._ces.report_fatal(1116, self.source_file, line, col, at=operand)  # type: ignore[arg-type]
                 raise SyntaxError(
                     f"Line {line}: bitwise op `{op}` mixed with comparison "
                     f"`{operand.op}` on its {side} operand without paren "
@@ -296,11 +190,11 @@ class ExprMixin(_MixinBase):
                     f"ENVZN_CONSTITUTION.md §Control Flow."
                 )
 
-    # Bug #17: bitwise binary tier — BOR (loosest) → BXOR → BAND (tightest),
+    # Bitwise binary tier — BOR (loosest) → BXOR → BAND (tightest),
     # below logical AND/OR and above logical NOT.
     def parse_bor(self) -> Expr:
         """Does:    parses one precedence tier of the expression grammar: bitwise `BOR`, the loosest
-                 bitwise tier (Bug #17: BOR, then BXOR, then BAND, below logical AND / OR and above
+                 bitwise tier (BOR, then BXOR, then BAND, below logical AND / OR and above
                  NOT), left-associative over parse_bxor. Each node is spanned from its left operand.
         When:    parse_and.
         Expects: nothing; the cursor is at the operand's first token.
@@ -359,7 +253,7 @@ class ExprMixin(_MixinBase):
 
     def parse_not(self) -> Expr:
         """Does:    parses one precedence tier of the expression grammar: the prefix `NOT` (built as
-                 UnaryExpr `!`) and `BNOT`, which share one precedence (Bug #17) and nest to the
+                 UnaryExpr `!`) and `BNOT`, which share one precedence and nest to the
                  right.
         When:    parse_band, and itself for a repeated prefix.
         Expects: nothing; the cursor is at the prefix or the operand's first token.
@@ -367,10 +261,10 @@ class ExprMixin(_MixinBase):
                  is at the cursor.
         Mutates: self: consumes the tier's tokens.
         Fails:   never quietly.
-        Errors:  W10018 for `NOT NOT x`, with a fix-it deleting through to the operand (#15 Phase 5;
-                 None when the operand has no span). The lower tiers' diagnostics propagate.
+        Errors:  W10018 for `NOT NOT x`, with a fix-it deleting through to the operand
+                 (None when the operand has no span). The lower tiers' diagnostics propagate.
         """
-        # Bug #17: BNOT shares precedence with NOT (unary prefix).
+        # BNOT shares precedence with NOT (unary prefix).
         if self.peek().kind == TK.KEYWORD and self.peek().value == "BNOT":
             self.advance()
             _u = self.peek()
@@ -380,9 +274,9 @@ class ExprMixin(_MixinBase):
             inner = self.parse_not()
             # 10018: double negation (NOT NOT) collapses to the operand.
             if ces._ces and isinstance(inner, UnaryExpr) and inner.op == "!":
-                # #15 Phase 5 — `NOT NOT x` collapses to `x`, so the fix deletes
+                # `NOT NOT x` collapses to `x`, so the fix deletes
                 # the gap between the outer NOT and the surviving operand. The
-                # operand is `inner.expr`, spanned in Phase 2; without that span
+                # operand is `inner.expr`, which carries a span; without that span
                 # there is no way to know where the two keywords stop and the
                 # expression starts, so the fix degrades to None.
                 from compiler.common.fixits import delete_through
@@ -402,8 +296,8 @@ class ExprMixin(_MixinBase):
 
     def parse_comparison(self) -> Expr:
         """Does:    parses one precedence tier of the expression grammar: `==`, `!=`, `<`, `>`,
-                 `<=`, `>=`, `≈`, `≉`, `BEQUALS` / `BNEQUALS` (Bug #15) and the `IS` forms: `IS
-                 [NOT] VALID` (Bug #31) and the STATUS narrowings `IS SUCCESS` / `FAILURE` /
+                 `<=`, `>=`, `≈`, `≉`, `BEQUALS` / `BNEQUALS` and the `IS` forms: `IS [NOT]
+                 VALID` and the STATUS narrowings `IS SUCCESS` / `FAILURE` /
                  `PARTIAL_SUCCESS`, with `OK` and `PARTIAL` as aliases. Left-associative over
                  parse_shift. Each node is spanned from its left operand.
         When:    parse_not.
@@ -412,7 +306,7 @@ class ExprMixin(_MixinBase):
                  `OK` and `PARTIAL` are stored as their canonical SUCCESS / PARTIAL_SUCCESS.
         Mutates: self: consumes the tier's tokens.
         Fails:   never quietly.
-        Errors:  E1164 for `IS NONE` / `IS NOT NONE` (NONE is retired, Brian, 2026-10-12) and E1176
+        Errors:  E1164 for `IS NONE` / `IS NOT NONE` (NONE is retired) and E1176
                  for `IS NOT <status>`, each reported with stop_compilation set, so fatal; E1007 for
                  any other word after IS, fatal. Each is a SyntaxError with no CES engine, and each
                  fails the build.
@@ -428,7 +322,7 @@ class ExprMixin(_MixinBase):
             TK.APPROX: "≈",
             TK.NAPPROX: "≉",  # number approximate-equality
         }
-        # Bug #15: BEQUALS / BNEQUALS share the equality precedence tier.
+        # BEQUALS / BNEQUALS share the equality precedence tier.
         bit_eq_ops = {"BEQUALS": "BEQUALS", "BNEQUALS": "BNEQUALS"}
         while (
             self.peek().kind in cmp_ops
@@ -437,19 +331,19 @@ class ExprMixin(_MixinBase):
         ):
             if self.peek().kind == TK.KEYWORD and self.peek().value == "IS":
                 self.advance()
-                # Optional `NOT` for Bug #31's `IS NOT VALID` / `IS NOT NONE`.
+                # Optional `NOT` for `IS NOT VALID` / `IS NOT NONE`.
                 negated = False
                 if self.peek().kind == TK.KEYWORD and self.peek().value == "NOT":
                     self.advance()
                     negated = True
                 kind_tok = self.peek()
-                # Optional-presence forms (Bug #31).
+                # Optional-presence forms.
                 if kind_tok.kind == TK.KEYWORD and kind_tok.value == "VALID":
                     self.advance()
                     left = self.spanned(IsValidExpr(left, negated), left)
                 elif kind_tok.kind == TK.KEYWORD and kind_tok.value == "NONE":
-                    # `NONE` is retired; absence has one spelling, EMPTY (Brian,
-                    # 2026-10-12). `IS NONE` reads as `IS NOT VALID`, so say that.
+                    # `NONE` is retired; absence has one spelling, EMPTY.
+                    # `IS NONE` reads as `IS NOT VALID`, so say that.
                     if ces._ces:
                         ces._ces.report_error(
                             1164,
@@ -463,10 +357,6 @@ class ExprMixin(_MixinBase):
                         f"Line {kind_tok.line}: `IS NONE` is retired — write "
                         f"`IS NOT VALID` (and `IS NOT NONE` as `IS VALID`)."
                     )
-                    # DEAD-CANDIDATE 2026-10-12 the legacy `IS NONE` ≡ `IS NOT VALID`
-                    # lowering, replaced by the E1164 report above.
-                    # self.advance()
-                    # left = self.spanned(IsValidExpr(left, not negated), left)
                 # STATUS-narrowing forms — the `IS OK` / `IS PARTIAL`
                 # spellings alias the verbose `IS SUCCESS` /
                 # `IS PARTIAL_SUCCESS`. `IS NOT <status>` is rejected
@@ -523,10 +413,10 @@ class ExprMixin(_MixinBase):
                 left = self.spanned(BinaryExpr(op, left, self.parse_shift()), left)
         return left
 
-    # Bug #17: shift / rotate tier — between comparison and additive.
+    # Shift / rotate tier — between comparison and additive.
     def parse_shift(self) -> Expr:
         """Does:    parses one precedence tier of the expression grammar: `LSHIFT`, `RSHIFT`,
-                 `ASHIFT`, `LROTATE` and `RROTATE` (Bug #17), between comparison and additive,
+                 `ASHIFT`, `LROTATE` and `RROTATE`, between comparison and additive,
                  left-associative over parse_additive. Each node is spanned from its left operand.
         When:    parse_comparison.
         Expects: nothing; the cursor is at the operand's first token.
@@ -544,10 +434,10 @@ class ExprMixin(_MixinBase):
 
     def parse_additive(self) -> Expr:
         """Does:    parses one precedence tier of the expression grammar: `+`, `-`, the set
-                 operators `|+|` and `|-|` (Bug #28) and the wrapping `&+` and `&-`,
+                 operators `|+|` and `|-|` and the wrapping `&+` and `&-`,
                  left-associative over parse_multiplicative; a `+` / `-` between a real operand and
-                 a pure-imaginary term fuses them into one ComplexLit, in either order (V1 Part D;
-                 commutative since 2026-06-23).
+                 a pure-imaginary term fuses them into one ComplexLit, in either order (the fusion
+                 is commutative).
         When:    parse_shift.
         Expects: nothing; the cursor is at the operand's first token.
         Returns: the operand alone, or the left-nested chain of BinaryExpr and fused ComplexLit
@@ -555,10 +445,9 @@ class ExprMixin(_MixinBase):
                  negated right operand.
         Mutates: self: consumes the tier's tokens.
         Fails:   never quietly.
-        Errors:  W10037 when a `+` chain has three or more string-literal operands (prefer
-                 `->format()`). The lower tiers' diagnostics propagate.
+        Errors:  none of its own; the lower tiers' diagnostics propagate.
         """
-        # Bug #28 set algebra: `|+|` (union) and `|-|` (difference) sit at
+        # Set algebra: `|+|` (union) and `|-|` (difference) sit at
         # additive precedence alongside the arithmetic `+` / `-`.
         _additive = (TK.PLUS, TK.MINUS, TK.SET_UNION, TK.SET_DIFF, TK.WRAPADD, TK.WRAPSUB)
         _additive_op = {
@@ -580,8 +469,8 @@ class ExprMixin(_MixinBase):
             # imaginary term (`4im + 3`) is a compile error, keeping the literal a
             # single left-to-right parse (write-equals-print canonical form).
             if op in ("+", "-"):
-                # `real ± coeff im` fuses into one complex value. COMMUTATIVE
-                # (decision 2026-06-23): `3 + 4im` and `4im + 3` both → (3, ±4),
+                # `real ± coeff im` fuses into one complex value. COMMUTATIVE:
+                # `3 + 4im` and `4im + 3` both → (3, ±4),
                 # because `im` is the complex constant (0,1) and the operands
                 # commute like any arithmetic. The real part may be ANY non-
                 # imaginary expression (a literal, a `number` var, a paren expr),
@@ -592,12 +481,11 @@ class ExprMixin(_MixinBase):
                 _r_imag = isinstance(right, ComplexLit) and right.real is None
                 if isinstance(right, ComplexLit) and right.real is None and not _l_imag:
                     # real-first: left is the real part, right the coefficient.
-                    # #15 Phase 2 gap, closed in Phase 5: the composite spans
-                    # from its LEFT child to the last consumed token, exactly
-                    # like the BinaryExpr below — it was the only arm of this
-                    # loop not routed through spanned(), so every two-part
-                    # complex literal reached the analyzer with span 0:0. E2120
-                    # then had no extent to parenthesise.
+                    # The composite spans from its LEFT child to the last
+                    # consumed token, exactly like the BinaryExpr below;
+                    # without that span a two-part complex literal reaches the
+                    # analyzer with span 0:0 and E2120 has no extent to
+                    # parenthesise.
                     _start = left
                     left = self.spanned(
                         ComplexLit(real=left, imag=right.imag, imag_negated=(op == "-")), _start
@@ -615,29 +503,33 @@ class ExprMixin(_MixinBase):
                     )
                     continue
             left = self.spanned(BinaryExpr(op, left, right), left)
-        # 10037: 3+ string-literal operands in a `+` chain — prefer ->format().
-        if ces._ces and isinstance(left, BinaryExpr) and left.op == "+":
-            _count = 0
-            _cur = left
-            while isinstance(_cur, BinaryExpr) and _cur.op == "+":
-                if isinstance(_cur.right, StringLit):
-                    _count += 1
-                _cur = _cur.left  # type: ignore[assignment]
-            if isinstance(_cur, StringLit):
-                _count += 1
-            if _count >= 3:
-                ces._ces.report_warning(
-                    10037,
-                    self.source_file,
-                    self.tokens[self.pos - 1].line,
-                    0,
-                    at=self.tokens[self.pos - 1],
-                )
+        # DEAD-CANDIDATE 2026-12-08 W10037 retired: `+` is not defined on String
+        # (I.F.vi(a)), so a chain of string literals is E2060 however many pieces and
+        # this warning can never apply to compiling code; remove after a clean
+        # full-suite run.
+        #     # 10037: 3+ string-literal operands in a `+` chain — prefer ->format().
+        #     if ces._ces and isinstance(left, BinaryExpr) and left.op == "+":
+        #         _count = 0
+        #         _cur = left
+        #         while isinstance(_cur, BinaryExpr) and _cur.op == "+":
+        #             if isinstance(_cur.right, StringLit):
+        #                 _count += 1
+        #             _cur = _cur.left  # type: ignore[assignment]
+        #         if isinstance(_cur, StringLit):
+        #             _count += 1
+        #         if _count >= 3:
+        #             ces._ces.report_warning(
+        #                 10037,
+        #                 self.source_file,
+        #                 self.tokens[self.pos - 1].line,
+        #                 0,
+        #                 at=self.tokens[self.pos - 1],
+        #             )
         return left
 
     def parse_multiplicative(self) -> Expr:
         """Does:    parses one precedence tier of the expression grammar: `*`, `/`, `~/`, `%`, the
-                 set intersection `|&|` (Bug #28, tighter than union and difference) and the
+                 set intersection `|&|` (tighter than union and difference) and the
                  wrapping `&*`, left-associative over parse_hash. Each node is spanned from its left
                  operand.
         When:    parse_additive.
@@ -648,7 +540,7 @@ class ExprMixin(_MixinBase):
         Errors:  none of its own; the lower tiers' diagnostics propagate.
         """
         left = self.parse_hash()
-        # Bug #28 set algebra: `|&|` (intersection) sits at multiplicative
+        # Set algebra: `|&|` (intersection) sits at multiplicative
         # precedence — like `*` over `+`, intersection binds tighter than
         # union/difference.
         mul_ops = {
@@ -709,7 +601,7 @@ class ExprMixin(_MixinBase):
     def parse_unary(self) -> Expr:
         """Does:    parses the prefix operators: unary `-` over a full power expression (so `-2 ^ 2`
                  is `-(2 ^ 2)`), unary `#` over a unary operand (the hash word, I.F.ii(a)), and
-                 prefix `++` / `--` over a primary (Bug #11).
+                 prefix `++` / `--` over a primary.
         When:    parse_convert; parse_power for an exponent; itself after a unary `#`;
                  _parse_duplicate_expr for its operand.
         Expects: nothing; the cursor is at the prefix or the operand's first token.
@@ -719,13 +611,13 @@ class ExprMixin(_MixinBase):
         Fails:   never quietly.
         Errors:  none of its own; the operand parsers' diagnostics propagate.
         """
-        _op = self.peek()  # #15 Phase 2 — the prefix operator
+        _op = self.peek()  # the prefix operator
         if self.peek().kind == TK.MINUS:
             self.advance()
             # Unary minus's operand is a full power expression, so
             # `-2 ^ 2` parses as `-(2 ^ 2)` (math/Python convention).
             return self.spanned(UnaryExpr("-", self.parse_power()), _op)
-        # Bug #11: prefix ++ / -- (binds tighter than `*`/`/`/`%`; same precedence
+        # Prefix ++ / -- (binds tighter than `*`/`/`/`%`; same precedence
         # tier as unary `-`, looser than postfix ++/-- which lives in _parse_postfix).
         # Unary `#` (I.F.ii(a)): the operand's hash word, its value mod 2^64 as a
         # uint64. Like unary `-` it takes a full unary operand, so `#-x` and
@@ -775,9 +667,8 @@ class ExprMixin(_MixinBase):
             and not isinstance(base, ComplexLit)
         ):
             self.advance()
-            # #15 Phase 6 — span from the BASE through the consumed `im`, the
-            # same shape as a BinaryExpr. Found by test_span_population, which
-            # parses instead of inspecting declared fields.
+            # Span from the BASE through the consumed `im`, the same shape as a
+            # BinaryExpr.
             base = self.spanned(ComplexLit(real=None, imag=base), base)
         # Postfix factorial `!` binds tighter than `^` and applies to ANY
         # primary (literals included — parse_primary returns literals without
@@ -827,26 +718,25 @@ class ExprMixin(_MixinBase):
         return None
 
     def _parse_foreign_primary(self, t) -> "Expr | None":
-        """Does:    parses a FOREIGN expression: an inline `FOREIGN { cpp }` block (Bug #22), a
-                 `FOREIGN::name(args)` or generic `FOREIGN::name[T](args)` call (§16), or a
-                 `FOREIGN::NAME` bound-constant reference (V1 Part E). Extracted from parse_primary
-                 (T1-E.4).
+        """Does:    parses a FOREIGN expression: an inline `FOREIGN { cpp }` block, a
+                 `FOREIGN::name(args)` or generic `FOREIGN::name[T](args)` call, or a
+                 `FOREIGN::NAME` bound-constant reference.
         When:    parse_primary.
         Expects: t: the token at the cursor.
         Returns: a ForeignBlockExpr; a MethodCallExpr on the synthetic receiver VarRef("FOREIGN")
-                 (used_arrow=True, Bug #19); or a FieldAccess on it for a constant; the last two
+                 (used_arrow=True); or a FieldAccess on it for a constant; the last two
                  pass through _parse_postfix. None when `t` is not FOREIGN.
         Mutates: self: consumes the expression.
         Fails:   returns None, consuming nothing, when `t` is not FOREIGN.
         Errors:  SyntaxError from expect on a malformed form; the argument and type parsers'
                  diagnostics propagate.
 
-        The synthetic `FOREIGN` receiver is deliberately never spanned (#15 Phase 2): it is not a
+        The synthetic `FOREIGN` receiver is deliberately never spanned: it is not a
         name the developer wrote, and stamping it made the analyzer try to resolve it and fire E2051
         across the kernel. The ForeignBlockExpr carries only a line.
         """
         if t.kind == TK.KEYWORD and t.value == "FOREIGN":
-            # Bug #22: inline FOREIGN { ... } expression block — embeds a
+            # Inline FOREIGN { ... } expression block — embeds a
             # raw C++ expression. The lexer captures the body as a single
             # TK.RAW_TEXT token (see tokens.py FOREIGN-block raw mode).
             if self.peek_ahead(1).kind == TK.LBRACE:
@@ -855,7 +745,7 @@ class ExprMixin(_MixinBase):
                 cpp_text = self.expect(TK.RAW_TEXT).value
                 self.expect(TK.RBRACE)
                 return ForeignBlockExpr(cpp_text.strip(), line=fb_tok.line)
-            # §17 FOREIGN call site: `FOREIGN::name(args)`. We build this as
+            # FOREIGN call site (I.N.h): `FOREIGN::name(args)`. We build this as
             # `MethodCallExpr(VarRef("FOREIGN"), name, args)`; the emitter
             # recognises the `FOREIGN` sentinel and produces the qualified
             # free-function call in C++.
@@ -868,10 +758,10 @@ class ExprMixin(_MixinBase):
             if self.peek().kind != TK.LPAREN and not (
                 self.peek().kind == TK.LBRACKET and self._foreign_generic_call_ahead()
             ):
-                # #15 Phase 2 — synthetic receiver unstamped (see the FOREIGN::
+                # Synthetic receiver unstamped (see the FOREIGN::
                 # call note below); the FieldAccess itself is real source.
                 return self._parse_postfix(self.spanned(FieldAccess(VarRef("FOREIGN"), name), t))
-            # `FOREIGN::name[T](args)` — a call of a generic FOREIGN BIND (§16).
+            # `FOREIGN::name[T](args)` — a call of a generic FOREIGN BIND.
             ftype_args: list[TypeRef] = []
             if self.peek().kind == TK.LBRACKET:
                 self.advance()
@@ -888,9 +778,9 @@ class ExprMixin(_MixinBase):
                     self.advance()
             self.expect(TK.RPAREN)
             return self._parse_postfix(
-                # Bug #19: synthetic FOREIGN call. Source uses `FOREIGN::name(...)`
+                # Synthetic FOREIGN call. Source uses `FOREIGN::name(...)`
                 # (no source `.`), so used_arrow=True bypasses the dot-vs-arrow check.
-                # #15 Phase 2 — DO NOT STAMP THE SYNTHETIC RECEIVER. `FOREIGN` is
+                # DO NOT STAMP THE SYNTHETIC RECEIVER. `FOREIGN` is
                 # not a variable the developer wrote; it has no source extent.
                 # Stamping it gave it a real position and the analyzer then tried
                 # to RESOLVE it, firing E2051 across the kernel (AtomicBoolean.ev
@@ -954,7 +844,7 @@ class ExprMixin(_MixinBase):
             was_shortcut = False
             type_args: list[TypeRef] = []
             # The target's module qualifier, stored apart from the bare name
-            # (TypeRef.namespace's convention, Phase 8 step 4).
+            # (TypeRef.namespace's convention).
             class_namespace: str | None = None
             array_element = None
             if self.peek().kind == TK.LPAREN:
@@ -978,13 +868,6 @@ class ExprMixin(_MixinBase):
                     self.advance()
                     if self.peek().kind != TK.RBRACKET:
                         type_args.append(self.parse_typeref())
-                        # DEAD-CANDIDATE 2026-10-12 the colon type-arg form `Foo[K: V]`
-                        # is replaced by the comma form `Foo[K, V, H]` (Brian, 2026-10-12;
-                        # every Constitution example uses commas). No live .ev writes it.
-                        # if self.peek().kind == TK.COLON:
-                        #     self.advance()  # consume :
-                        #     type_args.append(self.parse_typeref())
-                        # else:
                         while self.peek().kind == TK.COMMA:
                             self.advance()
                             type_args.append(self.parse_typeref())
@@ -1080,7 +963,7 @@ class ExprMixin(_MixinBase):
 
     def _parse_identity_expr(self, t) -> "Expr | None":
         """Does:    parses `IDENTITY(subject)`, the compile-time reflection intrinsic (family of
-                 CREATE and DUPLICATE; identity-reflection-design.md). The subject is a bare or
+                 CREATE and DUPLICATE). The subject is a bare or
                  `mod::` name (value, type or type parameter), a type with arguments
                  (`Array[int32]`), or a value data-field path (`person.spouse`).
         When:    parse_primary.
@@ -1104,7 +987,7 @@ class ExprMixin(_MixinBase):
         type_args: list[TypeRef] = []
         head = self.peek()
         if head.kind == TK.IDENT:
-            # bare `Foo` or `Mod::Foo`; the qualifier is stored apart (Phase 8 step 6b).
+            # bare `Foo` or `Mod::Foo`; the qualifier is stored apart.
             subject_namespace, _separator, name = self._parse_qualified_name().rpartition("::")
             nxt = self.peek()
             if nxt.kind == TK.LBRACKET:
@@ -1112,12 +995,6 @@ class ExprMixin(_MixinBase):
                 self.advance()
                 if self.peek().kind != TK.RBRACKET:
                     type_args.append(self.parse_typeref())
-                    # DEAD-CANDIDATE 2026-10-12 colon type-arg form `Foo[K: V]`,
-                    # replaced by the comma form (see _parse_create_expr).
-                    # if self.peek().kind == TK.COLON:
-                    #     self.advance()
-                    #     type_args.append(self.parse_typeref())
-                    # else:
                     while self.peek().kind == TK.COMMA:
                         self.advance()
                         type_args.append(self.parse_typeref())
@@ -1182,11 +1059,11 @@ class ExprMixin(_MixinBase):
         Returns: the atom's node, spanned; names, pipe-return tokens, leading-dot forms, `opaque[T]`
                  and parenthesised groups also pass through _parse_postfix. A parenthesised group
                  and its postfix result are both marked `was_parenthesized`. A `0x` / `0b` integer
-                 is a BinaryLit, any other an IntLit (Phase 4b, 2026-09-08). `SUPER->m(args)` is a
+                 is a BinaryLit, any other an IntLit. `SUPER->m(args)` is a
                  MethodCallExpr on the unspanned synthetic receiver VarRef("__super__").
         Mutates: self: consumes the atom.
         Fails:   never quietly.
-        Errors:  E1164 for `NONE` (retired, Brian, 2026-10-12), E1177 for `.iterator`, each reported
+        Errors:  E1164 for `NONE` (retired), E1177 for `.iterator`, each reported
                  with stop_compilation set, so fatal. E1085 for a bare SELF; E4026 for SUPER in a
                  class with no EXTENDS; E4029 for `SUPER.field`; E2072 when `opaque[T]` is not
                  followed by `->`; E2071 for a bare `opaque`; E1023 for `=>`; E1136 for `$?`; E1009
@@ -1195,7 +1072,7 @@ class ExprMixin(_MixinBase):
         """
         t = self.peek()
 
-        # Phase 4: pipe-return caller tokens `$=` and `$!`. The parser
+        # Pipe-return caller tokens `$=` and `$!`. The parser
         # produces the AST node here; analyzer-level passes validate that
         # the use site is inside a qualifying THEN / ELSE / WHILE-DO body
         # and resolve the read's type.
@@ -1203,7 +1080,7 @@ class ExprMixin(_MixinBase):
             self.advance()
             # `$=` may head a postfix chain — `$=->method()`, `$=.field`,
             # `$=[i]` — so route through `_parse_postfix` like any other
-            # primary (Bug #79).
+            # primary.
             return self._parse_postfix(self.spanned(PipeResultExpr(kind="slot"), t))
         if t.kind == TK.PIPE_STATUS:
             self.advance()
@@ -1255,7 +1132,7 @@ class ExprMixin(_MixinBase):
             return self.spanned(StringLit(t.value), t)
         if t.kind == TK.INT_LIT:
             self.advance()
-            # A `0x`/`0b` spelling is a BinaryLit (Phase 4b, 2026-09-08): the
+            # A `0x`/`0b` spelling is a BinaryLit: the
             # spelling decides the node, the value decides the type.
             literal_class = BinaryLit if t.fmt in ("hex", "bin") else IntLit
             return self._maybe_imaginary(
@@ -1267,12 +1144,8 @@ class ExprMixin(_MixinBase):
                 )
             )
         if t.kind == TK.FLOAT_LIT:
-            # Float literals at general expression position. The lexer
-            # has recognised the `<int>.<frac>` form since the CONSTANT
-            # work (2026-04-30); the parser previously only consumed
-            # them at CONSTANT initializer sites, so a float literal in
-            # any other expression position fired E1009. Surfaced by
-            # `Math.ev` / `Convert.ev` calling `.sqrt(2.0)` etc.
+            # Float literals at general expression position (the lexer
+            # yields the `<int>.<frac>` form as FLOAT_LIT).
             self.advance()
             return self._maybe_imaginary(self.spanned(FloatLit(float(t.value), text=t.value), t))
         # `im` alone — the imaginary unit, the `complex` value 0 + 1im (V1 Part D).
@@ -1287,7 +1160,7 @@ class ExprMixin(_MixinBase):
             self.advance()
             return self.spanned(NoneLit(), t)
         if t.kind == TK.KEYWORD and t.value == "NONE":
-            # `NONE` is retired; absence has one spelling, EMPTY (Brian, 2026-10-12).
+            # `NONE` is retired; absence has one spelling, EMPTY.
             if ces._ces:
                 ces._ces.report_error(
                     1164,
@@ -1298,9 +1171,6 @@ class ExprMixin(_MixinBase):
                     at=t,
                 )
             raise SyntaxError(f"Line {t.line}: `NONE` is retired — write `EMPTY`.")
-            # DEAD-CANDIDATE 2026-10-12 `NONE` as a synonym of EMPTY, replaced by
-            # the E1164 report above.
-            # self.advance(); return self.spanned(NoneLit(), t)
 
         r = self._parse_status_lit(t)
         if r is not None:
@@ -1368,9 +1238,9 @@ class ExprMixin(_MixinBase):
                 if self.peek().kind == TK.COMMA:
                     self.advance()
             self.expect(TK.RPAREN)
-            # Bug #19: synthetic SUPER call. Source uses `SUPER->method(...)`
+            # Synthetic SUPER call. Source uses `SUPER->method(...)`
             # (no source `.`), so used_arrow=True bypasses the dot-vs-arrow check.
-            # #15 Phase 2 — synthetic receiver, deliberately unstamped; see the
+            # Synthetic receiver, deliberately unstamped; see the
             # FOREIGN:: note above. `__super__` is not a source name.
             return self.spanned(
                 MethodCallExpr(VarRef("__super__"), mname, margs, used_arrow=True), t
@@ -1396,7 +1266,7 @@ class ExprMixin(_MixinBase):
                     f"`<expr>->iterator()`) and switch `=` to `:=` on the "
                     f"binding line. See ENVZN_CONSTITUTION.md §Iterator."
                 )
-            # gh #402: `.echo[int32](5)` — the SELF form of `p->echo[int32](5)`.
+            # `.echo[int32](5)` — the SELF form of `p->echo[int32](5)`.
             _self = self.spanned(SelfRef(), t)
             _tcall = self._type_args_call(_self, fname, True)
             if _tcall is not None:
@@ -1437,7 +1307,7 @@ class ExprMixin(_MixinBase):
             if self.peek().kind == TK.DOUBLE_COLON:
                 self.advance()
                 suffix = self.expect(TK.IDENT).value
-                # The qualifier is stored apart from the name (Phase 8 of 11, step 6b).
+                # The qualifier is stored apart from the name.
                 return self._parse_postfix(self.spanned(VarRef(suffix, qualifier=t.value), t))
             return self._parse_postfix(self.spanned(VarRef(t.value), t))
 
@@ -1462,7 +1332,7 @@ class ExprMixin(_MixinBase):
         if r is not None:
             return r
 
-        # Bug #14: reserved-token discipline — `=>` only valid after `ASSERT(...)`.
+        # Reserved-token discipline — `=>` only valid after `ASSERT(...)`.
         if t.kind == TK.FAT_ARROW:
             if ces._ces:
                 ces._ces.report_fatal(
@@ -1502,8 +1372,8 @@ class ExprMixin(_MixinBase):
         """Does:    parses `name[T, …](args)` after a `.`: a call with call-site type arguments.
                  Legal because Envzn has no first-class functions, so `name[...](` can only be
                  type-args-then-call, never index-then-call (that is E1178).
-        When:    _parse_postfix for the infix `.` (`Codec.parse[Person](text)`, 3C.0 / #84);
-                 parse_primary for the leading-dot SELF form (`.echo[int32](5)`, gh #402).
+        When:    _parse_postfix for the infix `.` (`Codec.parse[Person](text)`);
+                 parse_primary for the leading-dot SELF form (`.echo[int32](5)`).
         Expects: recv: the receiver expression. fname: the name after the `.`. used_arrow: the
                  MethodCallExpr's used_arrow flag.
         Returns: the MethodCallExpr spanned from `recv`; None when no `[` is at the cursor or the
@@ -1545,9 +1415,9 @@ class ExprMixin(_MixinBase):
         )
 
     def _parse_postfix(self, expr: Expr) -> Expr:
-        """Does:    parses the postfix chain after an expression: `++` / `--` (Bug #11), `(args)`,
-                 `[i]`, the slice `[start:length]` (desugared to `->substring`, Phase 8.5), the
-                 multi-index `[i, j, …]` (#31), `.field`, `.name[T](args)` and `->method[T](args)`.
+        """Does:    parses the postfix chain after an expression: `++` / `--`, `(args)`, `[i]`,
+                 the slice `[start:length]` (desugared to `->substring`), the multi-index
+                 `[i, j, …]`, `.field`, `.name[T](args)` and `->method[T](args)`.
                  Each step chains only when its operator is on the same line as the token before it,
                  so a next line's leading `.field` is not taken.
         When:    parse_primary, for names, pipe-return tokens, leading-dot forms, `opaque[T]` and
@@ -1555,9 +1425,8 @@ class ExprMixin(_MixinBase):
         Expects: expr: the expression the chain starts from.
         Returns: the expression with every postfix step applied, each spanned from its receiver. A
                  call on a VarRef is an implicit-self MethodCallExpr, except bare `print` /
-                 `printline`, which call the `Stdio` singleton and are marked io_shortcut
-                 (stdio-spec.md §5). A call on a FieldAccess becomes a MethodCallExpr keeping
-                 used_arrow False, except on SELF.
+                 `printline`, which call the `Stdio` singleton and are marked io_shortcut. A call
+                 on a FieldAccess becomes a MethodCallExpr keeping used_arrow False, except on SELF.
         Mutates: self: consumes the chain.
         Fails:   never quietly; a postfix operator on the next line ends the chain.
         Errors:  E1178 for a call on anything but a name or a field, and E1177 for
@@ -1566,7 +1435,7 @@ class ExprMixin(_MixinBase):
                  for a literal template passed to `format` or `formatPrint*`. W10030 for a chain of
                  four or more method calls. The argument parsers' diagnostics propagate.
         """
-        # Bug #11: postfix ++ / -- (binds tighter than prefix; only fires when
+        # Postfix ++ / -- (binds tighter than prefix; only fires when
         # the operator is on the same line as the preceding token to avoid
         # gobbling a leading ++ on a following line).
         while (
@@ -1589,7 +1458,7 @@ class ExprMixin(_MixinBase):
                 self.expect(TK.RPAREN)
                 if isinstance(expr, VarRef):
                     if expr.qualifier is None and expr.name in ("print", "printline"):
-                        # stdio-spec.md §5: bare `print` / `printline` are
+                        # Bare `print` / `printline` are
                         # the one shorthand — they resolve to the `Stdio`
                         # singleton (not an implicit-self call) and carry an
                         # implicit `$?` discard so the fire-and-forget
@@ -1601,7 +1470,7 @@ class ExprMixin(_MixinBase):
                         expr = _mc
                     else:
                         # greet("World") → implicit self method call.
-                        # Bug #19: synthetic implicit-self call (no source `.`),
+                        # Synthetic implicit-self call (no source `.`),
                         # so used_arrow=True bypasses the dot-vs-arrow check.
                         # The method is the reference as written: a qualified
                         # `Util::ping(...)` keeps its qualifier in the method name,
@@ -1619,7 +1488,7 @@ class ExprMixin(_MixinBase):
                     # `obj.method(val)` — parsed earlier as FieldAccess, now
                     # promoted to MethodCallExpr. used_arrow stays False to
                     # preserve the fact that the source used `.`, not `->`.
-                    # Bug #19: exception for the leading-dot SELF shortcut —
+                    # Exception for the leading-dot SELF shortcut —
                     # `.method(args)` is shorthand for `SELF->method(args)`,
                     # not a receiver-method dot. Mark used_arrow=True so the
                     # dot-vs-arrow check doesn't fire.
@@ -1631,7 +1500,7 @@ class ExprMixin(_MixinBase):
                 else:
                     if ces._ces:
                         # At the `(`, not `self.peek()`: the arguments are already
-                        # consumed, so the next token is the NEXT statement (gh #402).
+                        # consumed, so the next token is the NEXT statement.
                         ces._ces.report_error(
                             1178,
                             self.source_file,
@@ -1644,7 +1513,7 @@ class ExprMixin(_MixinBase):
             elif self.peek().kind == TK.LBRACKET:
                 self.advance()
                 index = self.parse_expr()
-                # Phase 8.5: `recv[start:length]` slice form — desugars to
+                # `recv[start:length]` slice form — desugars to
                 # `recv->substring(start, length)`. Detected by a COLON in
                 # the trailing position after the first expression. The
                 # type-position `Dictionary[K: V]` form is parsed elsewhere;
@@ -1659,7 +1528,7 @@ class ExprMixin(_MixinBase):
                         expr,
                     )
                     continue
-                # #31 `a[i, j, …]` — dense N-D multi-coordinate subscript. A
+                # `a[i, j, …]` — dense N-D multi-coordinate subscript. A
                 # top-level comma (parse_expr is comma-free) marks the multi-index
                 # form; collect coordinates into MultiIndexExpr, not 1-D IndexExpr.
                 if self.peek().kind == TK.COMMA:
@@ -1675,12 +1544,12 @@ class ExprMixin(_MixinBase):
                 # ANALYZER (analyze/expr_diagnostics.py), not here: the parser can't
                 # see the receiver's type, and a negative literal is only illegal on a
                 # genuine indexed sequence — a user `operator[]` KEY of -1 is valid
-                # (Bug #285). Firing it here false-positived on dict subscripts.
+                # (firing it here would false-positive on dict subscripts).
                 expr = self.spanned(IndexExpr(expr, index), expr)
             elif self.peek().kind == TK.DOT:
                 dot_tok = self.advance()
                 fname = self.expect(TK.IDENT).value
-                # 3C.0 (#84): call-site type arguments on a `.`-form call —
+                # Call-site type arguments on a `.`-form call —
                 # `Codec.parse[Person](text)`. A NAMESPACE is reached with `.`
                 # (I.F.i), so the serde facade cannot use the `->` form. Legal by
                 # the same argument the arrow branch relies on: Envzn has no
@@ -1711,7 +1580,7 @@ class ExprMixin(_MixinBase):
                 expr = self.spanned(FieldAccess(expr, fname), expr)
             else:
                 # ARROW branch: `obj->method(args)` — record used_arrow=True
-                # so the analyzer can enforce §19's singleton-access rule.
+                # so the analyzer can enforce I.K.ii's singleton-access rule.
                 arrow_tok = self.peek()
                 self.advance()
                 mname = self.expect(TK.IDENT).value
@@ -1799,19 +1668,20 @@ class ExprMixin(_MixinBase):
     def parse_lambda(self) -> LambdaExpr:
         """Does:    parses a LAMBDA: the block form `LAMBDA (x, y) { body }`, the parenthesised
                  expression form `LAMBDA (x, y): expr` and the bare form `LAMBDA x, y: expr` (zero
-                 or more parameters; Bug #12). Parameters are names alone; their types come from the
+                 or more parameters). Parameters are names alone; their types come from the
                  call (I.F).
         When:    parse_primary, at the LAMBDA keyword.
         Expects: nothing; the cursor is at LAMBDA.
         Returns: the LambdaExpr spanned from LAMBDA, with is_block True for the block form.
         Mutates: self: consumes the lambda; `_lambda_depth` is raised for the lambda's extent and
-                 lowered again on exit, also on an error.
+                 lowered again on exit, also on an error; `_loop_depth` is zero for a block
+                 body and restored after it.
         Fails:   never quietly.
         Errors:  E1023 for a head that is not `(`, a name or `:`, for a typed parameter such as
                  `LAMBDA (int32 v)`, and for `: {` after the list; E7022 for a block with more than
                  one RETURN and E7023 for one with none. Each is fatal, so the build fails. W10023
                  for a lambda nested in another, and W10045 for a block body of more than ten
-                 statements (the catalog says lines; logged in detector-wiring/catalog-drift.md).
+                 statements (the catalog says lines).
         """
         lambda_tok = self.expect(TK.KEYWORD, "LAMBDA")
         # 1023: invalid lambda syntax — head must be `(` (block), IDENT (single-param expr), or `:` (no-param expr).
@@ -1862,7 +1732,7 @@ class ExprMixin(_MixinBase):
                             f"`LAMBDA ({bad.value}) {{ … }}`; separate several with commas",
                         )
                 self.expect(TK.RPAREN)
-                # Bug #12: parenthesized expression form: LAMBDA(x): expr or LAMBDA(x, y): expr.
+                # Parenthesized expression form: LAMBDA(x): expr or LAMBDA(x, y): expr.
                 if self.peek().kind == TK.COLON:
                     self.advance()
                     if self.peek().kind == TK.LBRACE and ces._ces:
@@ -1881,11 +1751,18 @@ class ExprMixin(_MixinBase):
                         )
                     expr = self.parse_expr()
                     return self.spanned(LambdaExpr(params, expr, is_block=False), lambda_tok)
-                # Block form: LAMBDA(x, y) { body }
-                body = self.parse_block()
+                # Block form: LAMBDA(x, y) { body }. The body is a function of its own: a
+                # loop around the LAMBDA does not enclose it, so an unlabelled BREAK /
+                # CONTINUE in it has no loop to leave (E4004 / E4005). A labelled one
+                # crossing it is E4036 (analyze/label_diagnostics).
+                outer_loop_depth = self._loop_depth
+                self._loop_depth = 0
+                try:
+                    body = self.parse_block()
+                finally:
+                    self._loop_depth = outer_loop_depth
                 # 10045: lambda block body too long. Counts statements (what
-                # the AST exposes) — catalog text says "lines"; logged as
-                # drift in catalog-drift.md.
+                # the AST exposes) — catalog text says "lines".
                 if ces._ces and len(body) > 10:
                     ces._ces.report_warning(
                         10045,
@@ -1898,13 +1775,18 @@ class ExprMixin(_MixinBase):
                 # 7023: lambda block must have a RETURN.
                 if ces._ces:
                     _ret_count = sum(1 for _s in body if isinstance(_s, ReturnStmt))
-                    _lline = self.tokens[self.pos - 1].line
+                    # At the LAMBDA keyword: the rule is about the whole lambda's body.
+                    _lcol = getattr(lambda_tok, "col", 0)
                     if _ret_count > 1:
-                        ces._ces.report_fatal(7022, self.source_file, _lline, 0)
+                        ces._ces.report_fatal(
+                            7022, self.source_file, lambda_tok.line, _lcol, at=lambda_tok
+                        )
                     elif _ret_count == 0:
-                        ces._ces.report_fatal(7023, self.source_file, _lline, 0)
+                        ces._ces.report_fatal(
+                            7023, self.source_file, lambda_tok.line, _lcol, at=lambda_tok
+                        )
                 return self.spanned(LambdaExpr(params, body, is_block=True), lambda_tok)
-            # Bug #12: Expression form: LAMBDA [x [, y, ...]]: expr  (zero or more comma-separated params).
+            # Expression form: LAMBDA [x [, y, ...]]: expr  (zero or more comma-separated params).
             if self.peek().kind == TK.IDENT:
                 params.append(self.advance().value)
                 while self.peek().kind == TK.COMMA:

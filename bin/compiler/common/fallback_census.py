@@ -1,18 +1,17 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/common/fallback_census.py — count the emitter's RE-DERIVATION fallbacks.
+# compiler/common/fallback_census.py — count the RE-DERIVATION fallbacks of the
+# emitter and of build_ir.
 #
-# ROOT MODULE (moved from compiler/cxx_emit/fallback_census.py, Phase 4d.1):
-# evir/build_ir/coerce_pass.py needs this counter too (coerce.unstated /
-# coerce.unslotted), and evir/ may import root modules but never cxx_emit/ —
-# so the counter lives at the root and cxx_emit/fallback_census.py becomes a
-# one-line re-export, keeping every existing `from compiler.cxx_emit import
-# fallback_census` import working unchanged.
+# A `common/` module: build_ir counts through it too (coerce_pass:
+# coerce.unstated / coerce.unslotted; literal_counters), and evir/ may import
+# common/ but never cxx_emit/. cxx_emit/fallback_census.py re-exports it, so
+# `from compiler.cxx_emit import fallback_census` imports work unchanged.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# WHY. The #48 direction is to move decisions upstream: build_ir stamps a fact,
+# WHY. The direction is to move decisions upstream: build_ir stamps a fact,
 # the emitter reads it. But every one of those moves left a FALLBACK behind — a
 # branch that re-derives the same answer when the stamp is absent. A fallback is
 # not neutral. It is the thing that makes a missing stamp SILENT: the emitter
@@ -27,7 +26,7 @@
 #
 # `_borrow_norm_stat` was the right instinct and shows why measurement alone is
 # not enough: it is opt-in, record-only, and its verdict is frozen in a comment
-# ("every residual fallback was examined 2026-07-18 — no defect"). True when
+# ("every residual fallback was examined — no defect"). True when
 # written; unmaintained by construction. A comment cannot notice a count rising.
 #
 # WHAT THIS IS. A per-site counter with a BASELINE that may only DECREASE — the

@@ -1,17 +1,16 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/cxx_emit/lowering_env.py — the read-only context the emitter threads into type
-# lowering. STEP 49a: landed. A trivial frozen view over EvIR.types. INERT until
-# the IrEmitter uses it. Design: evir-step2-design/DESIGN.md §6.
+# lowering. A trivial frozen view over EvIR.types; the IrEmitter builds one
+# (emitter/shell.py).
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Today `LoweringEnv` (bin/compiler/emit/type_lowering.py) is built inside the
-# Emitter from program scans + the analyzer side-tables. In the IR design it
-# becomes a trivial VIEW over the EvIR: every field it needs is already on
-# `EvIR.types` (TypeUniverse) or `EvIR.facts`. It carries no derived state — that
-# is the point (the emitter stops re-deriving).
+# The first-gen emitter built its `LoweringEnv` from program scans + the analyzer
+# side-tables. Here it is a trivial VIEW over the EvIR: every field it needs is
+# already on `EvIR.types` (TypeUniverse) or `EvIR.facts`. It carries no derived
+# state — that is the point (the emitter does not re-derive).
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -30,4 +29,12 @@ class LoweringEnv:
 
     @classmethod
     def of(cls, evir: EvIR) -> "LoweringEnv":
+        """Does:    builds the view over one EvIR: its TypeUniverse and nothing else.
+        When:    the IrEmitter's constructor (cxx_emit/emitter/shell.py), once per emitter.
+        Expects: evir: the EvIR being emitted; its `types` is already built.
+        Returns: a new LoweringEnv holding `evir.types`; no scan, nothing derived.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return cls(types=evir.types)

@@ -55,7 +55,23 @@ _OWN_TYPE = {
 
 
 def prove_expression_types(program, context) -> None:
-    """Vouch for every typed claim the analyzer's types prove."""
+    """Does:    vouches every typed claim the analyzer's types prove: an expression's own `*_TYPED`
+             claim, an operator's operands, a call's arguments and pipe result, a declaration's and
+             an assignment's target and value, name resolution, and a lambda's parameters and
+             result.
+    When:    the analyzer pipeline's expression_type_proofs pass (pipeline_definition), once the
+             types have settled and the verdict ledger is open; tests/test_expression_type_proofs.py
+             and the conversion, resolution and structural proof tests.
+    Expects: program: the analyzed Program, carrying the ledger, expression types, call_resolutions,
+             resolved_declared_types and symbols. context: the analysis context, whose node_index
+             lists the nodes.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: each claim proven is discharged.
+    Fails:   does nothing for a node whose type is unknown or absent: its claim stays outstanding,
+             the measurement Phase 9 drives to zero. With no ledger, every vouch does nothing.
+    Errors:  none of its own; _prove_names_and_targets' AttributeError on a missing ledger
+             propagates.
+    """
     node_index = context.node_index
     for kind, obligation in _OWN_TYPE.items():
         for entry in node_index.nodes_of_kind(kind):
@@ -115,6 +131,16 @@ def prove_expression_types(program, context) -> None:
 
 
 def _binds_or_names_super(node_index, entry) -> bool:
+    """Does:    tests whether a VarRef is the parser's `__super__` (SUPER) or the `msg` a `WHEN
+             FAILURE(msg):` pattern binds, neither of which reads a name that could fail to resolve.
+    When:    _prove_names_and_targets, for every VarRef.
+    Expects: node_index: the program's node index. entry: the VarRef's node-index entry.
+    Returns: True for `__super__`, or for a StatusLit's `msg` that is the `pattern` of a
+             WhenValueClause; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if entry.node.name == "__super__":
         return True
     if type(entry.parent).__name__ != "StatusLit" or entry.field_name != "msg":
@@ -128,7 +154,20 @@ def _binds_or_names_super(node_index, entry) -> bool:
 
 
 def _prove_names_and_targets(program, node_index, declared: dict) -> None:
-    """Resolution the typer decided before the ledger opened (types-expressions T2).
+    """Does:    vouches the resolution the typer decided before the ledger opened (types-expressions
+             T2): a name read's NAME_RESOLVED, a declaration's and a bound assignment's
+             ASSIGNMENT_TARGET_RESOLVED, and a bound assignment's ASSIGNMENT_TARGET_TYPED.
+    When:    prove_expression_types, after the typed claims.
+    Expects: program: the analyzed Program, whose `verdict_ledger` is open. node_index: its node
+             index. declared: resolved_declared_types, keyed by TypeRef nid.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, as above; a `__super__` or bound `msg` VarRef also has
+             every one of NAME_RESOLVED, NAME_TYPED, NAME_IS_VALUE and REFERENCE_BOUND_BEFORE_READ
+             it still owes discharged, and a receiver that names a type gets NAME_TYPED too.
+    Fails:   leaves owed a name with no type that names no type, an assignment the typer's scope
+             lookup did not bind, and a bound target whose type is unproven.
+    Errors:  AttributeError when a `__super__` or bound `msg` VarRef is met with no ledger open (it
+             reads the ledger directly): the pipeline always opens one first.
 
     A name read is resolved when the typer gave it a type: it types a name only by
     binding it (a local, parameter, field or constant) or by finding the type it
@@ -136,7 +175,8 @@ def _prove_names_and_targets(program, node_index, declared: dict) -> None:
     is resolved when the typer's scope lookup bound it (`bound_assign_targets`, the
     positive branch of `_resolve_assign_target`), and typed when that binding's
     written type resolved; a chained target's is the last field's, the typer's fold of
-    the chain (`chained_target_types`)."""
+    the chain (`chained_target_types`).
+    """
     ledger = program.verdict_ledger
     for entry in node_index.nodes_of_kind("VarRef"):
         if _binds_or_names_super(node_index, entry):
@@ -184,14 +224,32 @@ def _prove_names_and_targets(program, node_index, declared: dict) -> None:
 
 
 def _names_a_type(program, entry) -> bool:
+    """Does:    tests whether a name in receiver position names a type (`Mode.FAST`, a static call).
+    When:    _prove_names_and_targets, for a VarRef the typer gave no type.
+    Expects: program: the analyzed Program. entry: the VarRef's node-index entry.
+    Returns: True when acceptance/proof.names_a_type resolves it strictly in its own scope.
+    Mutates: nothing.
+    Fails:   answers False for a name not in receiver position or one that names no type.
+    Errors:  none of its own; names_a_type's propagate.
+    """
     from compiler.analyze.acceptance.proof import names_a_type
 
     return names_a_type(program, entry) is not None
 
 
 def _pipe_slots_resolve(program, record) -> bool:
-    """The resolved callee returns a pipe-XOR — `(T value | STATUS s)` — and every
-    slot it declares resolves to a proven type."""
+    """Does:    tests whether a call's resolved callee returns a pipe-XOR, `(T value | STATUS s)`,
+             every slot of which resolves to a proven type.
+    When:    prove_expression_types, for a call the typer gave no type (a pipe call read as a
+             condition).
+    Expects: program: the analyzed Program. record: the call's call-resolution record, or None.
+    Returns: True when the callee is a MethodDecl, ForeignDecl or MethodSig with a return type, one
+             of its slots is STATUS, and every slot resolves; False otherwise.
+    Mutates: nothing.
+    Fails:   answers False for no record, no callee, a callee of another kind, no STATUS slot, or a
+             slot whose resolution raises CompilerInvariantError.
+    Errors:  never; resolve_operand's CompilerInvariantError is caught.
+    """
     decl = record.decl if record is not None else None
     if decl is None or type(decl).__name__ not in ("MethodDecl", "ForeignDecl", "MethodSig"):
         return False

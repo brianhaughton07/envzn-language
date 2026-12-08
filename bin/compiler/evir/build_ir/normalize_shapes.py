@@ -10,16 +10,18 @@
 # transition nodes (#1b-A) at CONSUMER edges, so the emitter stops DECIDING the
 # bridge and just lowers what it is handed.
 #
-# This first, narrow step covers the borrow-argument positions of METHOD calls:
-# a bare `IrVarRef` argument at a plain borrow class/interface parameter is wrapped
+# It covers the borrow-argument positions of method calls and CREATEs (the CREATE
+# against the class's INITs), plus three fixed-ABI borrow slots: a conversion
+# source, a format call's handle and a set-algebra right operand. A named argument
+# (`IrVarRef`, or an `IrFieldRead` for the array bridge) at a borrow parameter is
+# wrapped by its shape
 #   OWNING    → IrGetPointee   (lowers `x.get()`)
 #   VALUE_REF → IrAddressOf    (lowers `&x`)
 #   BORROW    → left as-is     (already a `const T*`)
-# — exactly the emitter's `_is_borrow_class_param` + class/ref-arg guard, so the
-# wrapped arg lands precisely where `_emit_borrow_arg` runs. Every other shape
-# (IrSelf, IrCall, IrIndex, CREATE args, the proxy/slot specials) is left to the
-# emitter's residual adapter, so the pass is byte-identical: the emitter recognises
-# a pre-transitioned arg and lowers it to the SAME C++ its inline bridge produced.
+# a temporary array at an IMMUT borrow slot takes IrRefOf, and a fixed array at a
+# runtime-array REFERENCE slot takes IrArrayView. Every other shape is left to the
+# emitter, which recognises a pre-transitioned arg and lowers it to the SAME C++
+# its inline bridge produced, so the pass is byte-identical.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -40,8 +42,8 @@ if TYPE_CHECKING:
 # VALUE_CLASS joined this set when the object->pointer bridge moved upstream: a
 # NON-blittable value class (DynamicString / DynamicByteBuffer) borrows as
 # `const T*`, so a bare value-class argument needs `&`.
-# The ARRAY family, added 2026-09-16 when `REFERENCE T[]` joined the pointer ABI:
-# a `REFERENCE T[]` parameter is now `const EvArray<T>*`, so an ARRAY argument is a
+# The ARRAY family, because `REFERENCE T[]` is in the pointer ABI:
+# a `REFERENCE T[]` parameter is `const EvArray<T>*`, so an ARRAY argument is a
 # borrow-consumer edge exactly as a class argument is.
 _ARRAY_KINDS = (
     TypeKind.ARRAY,
@@ -58,22 +60,31 @@ _CLASS_REF_KINDS = (
 ) + _ARRAY_KINDS
 
 
-# The method/init index + overload resolve (a self-contained copy of verify/
-# shape_flow's helpers — replicated, not imported, to avoid a build_ir→verify
-# import cycle; both are thin and stable). Indexes root FIRST then deps, so a
-# same-name/same-signature collision (rare) prefers root's method.
+# The method/init index and overload resolution come from evir/shape_queries
+# (`index_methods`, `resolve_params`, `resolve_init_params`), shared with verify.
+# The index holds root FIRST then deps, so a same-name/same-signature collision
+# (rare) prefers root's method.
 
 
 def _borrows_by_value(at, u) -> bool:
-    """Does this type BORROW BY VALUE — i.e. is it blittable?
+    """Does:    tests whether a type BORROWS BY VALUE, that is, whether it is blittable.
+    When:    normalize_borrow_transitions' `fn`, before taking the address of a bare value-class,
+             struct or class value at a borrow slot.
+    Expects: at: the argument's ResolvedType. u: the TypeUniverse, whose `blit_named` carries the
+             ANALYZER's copyable axis (the single blittability authority) rather than re-deciding
+             here.
+    Returns: True when the copyable verdict for the type's head declaration is True; False when
+             it is False or unknown, when the universe has no `blit_named`, when the head has no
+             declaration, or when the lookup raises (unknown: keep today's behaviour).
+    Mutates: nothing.
+    Fails:   returns False, as above; an exception from the lookup is swallowed.
+    Errors:  never.
 
     `_ev_borrow_t<T>` is `T` for a blittable type and `const T*` otherwise, so a
     blittable argument must NOT have its address taken: `contains((5 + 2im))`
     passes a `Complex` straight into a `Complex` slot. A NON-blittable value class
     (`DynamicString`, 512-byte SSO) borrows as a pointer and does need `&`.
-
-    Reads the ANALYZER's copyable axis (the single blittability authority, carried
-    on the TypeUniverse as `blit_named`) rather than re-deciding here."""
+    """
     named = getattr(u, "blit_named", None)
     head = at.head
     if named is None or head.decl is None:
@@ -89,8 +100,17 @@ _SET_OPS = frozenset({"|+|", "|&|", "|-|"})
 
 
 def _owning_class_local(e):
-    """`e` when it is an OWNING class/interface local — the one shape whose borrow
-    is `<name>.get()` — else None."""
+    """Does:    finds an OWNING class or interface local: the one shape whose borrow is
+             `<name>.get()`.
+    When:    normalize_borrow_transitions' `fn`, at a conversion source, a format call's handle
+             argument, a set-algebra right operand and a `REFERENCE T` type-parameter slot.
+    Expects: e: an IR expression.
+    Returns: `e` when it is an OWNING IrVarRef whose type is a bare (not wrapper) CLASS or
+             INTERFACE; None otherwise.
+    Mutates: nothing.
+    Fails:   returns None, as above.
+    Errors:  never.
+    """
     t = getattr(e, "type", None)
     if (
         isinstance(e, ir.IrVarRef)
@@ -104,22 +124,52 @@ def _owning_class_local(e):
 
 
 def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "IrModule":
-    """Insert IrGetPointee / IrAddressOf at the borrow-argument positions of method
-    calls (narrow #1b-B opt i). `deps` are the lowered dependency modules — indexed
-    alongside root so a call to a DEP method resolves its params (else it would fall
-    back to the emitter). Returns the (immutably) rewritten module; a no-op walk
-    returns the module by identity, so golden stays byte-identical."""
+    """Does:    inserts the borrow transitions, IrGetPointee, IrAddressOf, IrRefOf and IrArrayView,
+             at the borrow-argument positions of method calls and CREATEs (narrow #1b-B opt i),
+             plus a conversion source, a format call's handle and a set-algebra right operand.
+    When:    build_ir, after normalize_constant_args and before normalize_reference_sources.
+    Expects: root: the IrModule. deps: the lowered dependency modules, indexed alongside root so
+             a call to a DEP method resolves its params (else it would fall back to the emitter).
+             u: the TypeUniverse.
+    Returns: the (immutably) rewritten module; a no-op walk returns the module by identity, so
+             golden stays byte-identical.
+    Mutates: nothing.
+    Fails:   never; an argument whose callee does not resolve is left for the emitter.
+    Errors:  never.
+    """
     idx = sq.index_methods((root, *(deps or ())))
 
     def fn(node):
-        # The value-consuming operand derefs (UNARY / value-operand BINARY) moved to
-        # normalize_value_derefs (#48 cluster 6) — this pass now owns ONLY the borrow-
-        # ARGUMENT transitions at method-call sites.
+        # The value-consuming operand derefs (UNARY / value-operand BINARY) live in
+        # normalize_value_derefs — this pass owns the borrow-ARGUMENT
+        # transitions at call and CREATE sites, and the three borrow slots below.
         # An `INTO`/`AS` SOURCE and a set-algebra RIGHT operand are borrow
         # slots with a fixed C++ ABI (a conversion's FROM param and
         # `unionWith(REFERENCE Set other)` are `T*`), so an owning local there
         # takes the same `.get()` bridge — decided here, not re-derived in
         # `_emit_conv_source` / `_emit_set_op`.
+        """Does:    inserts the borrow transition at each argument of one call or CREATE, or at the
+                 single borrow operand of a conversion, a format object or a set operation.
+        When:    map_exprs, bottom-up on every expression of the module.
+        Expects: node: an IR expression. It closes over the method index `idx` and the universe
+                 `u`.
+        Returns: a copy of the node with its bridged operand or arguments, or `node` itself when
+                 nothing changed. A call whose receiver is a hand-written substrate array (any
+                 array kind but ARRAY, SSO_ARRAY and NDARRAY, seen through a REFERENCE) keeps its
+                 own C++ ABI and is never touched. Per argument, the first that applies: an
+                 IrRefOf for a temporary array (call, CREATE or pipe read) at an IMMUT BORROW
+                 slot; an IrArrayView for a fixed array at a runtime-array REFERENCE slot; an
+                 IrAddressOf for a named value class at a concrete `REFERENCE V` VALUE
+                 CLASS or INTERFACE slot; an IrGetPointee for an owning class local at a
+                 `REFERENCE T` type-parameter slot; then, at a BORROW slot or a bare non-owning
+                 type-parameter slot, an IrGetPointee for an OWNING var, an IrAddressOf
+                 for a VALUE_REF var, an owned array, or a non-blittable VALUE CLASS, STRUCT or
+                 CLASS var. An argument past the last parameter takes a variadic last parameter,
+                 else is skipped.
+        Mutates: nothing.
+        Fails:   returns `node` unchanged when a call's or CREATE's parameters do not resolve.
+        Errors:  never.
+        """
         if isinstance(node, ir.IrConvert):
             v = _owning_class_local(node.value)
             return (
@@ -130,7 +180,7 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
         # A format call's handle argument is read as a BORROW (IrFormatObject: a
         # null test, then the object tested for Formattable), so an owning local
         # there takes the same `.get()` bridge — decided here, not re-derived in
-        # the emitter's `_e_IrFormatObject` (Formatter/opaque plan Phase 4).
+        # the emitter's `_e_IrFormatObject`.
         if isinstance(node, ir.IrFormatObject) and node.tests_object:
             v = _owning_class_local(node.value)
             return (
@@ -159,7 +209,7 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
             params = sq.resolve_params(node.callee, idx)
             if params is None:
                 return node
-        # A SUBSTRATE RECEIVER KEEPS ITS OWN C++ ABI (2026-09-16). When the
+        # A SUBSTRATE RECEIVER KEEPS ITS OWN C++ ABI. When the
         # receiver is a storage shorthand, the callee is a HAND-WRITTEN method on
         # `_ValueArray`/`_ObjectArray`/`_NdArray`, whose parameters are
         # `const _ObjectArray<…>&` — C++ references, not the pointers ENVZN's own
@@ -180,14 +230,14 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
             _rt is not None
             and getattr(_rt, "kind", None) in _ARRAY_KINDS
             # A 1-D array's methods are NativeArray's own Envzn declarations, and
-            # a `T[,]`'s NativeNdArray's (§19.2), so the bridge applies as to any.
+            # a `T[,]`'s NativeNdArray's, so the bridge applies as to any.
             and _rt.kind not in (TypeKind.ARRAY, TypeKind.SSO_ARRAY, TypeKind.NDARRAY)
         ):
             return node
         new_args = list(node.args)
         changed = False
         for i, arg in enumerate(node.args):
-            # VarRefs, plus FIELD READS for the array bridge only (2026-09-16).
+            # VarRefs, plus FIELD READS for the array bridge only.
             # `needle.data` — a `binary[]` field handed to a `REFERENCE binary[]`
             # slot — is an IrFieldRead, so the VarRef-only narrowing skipped it and
             # the verifier refused the call. A field read is as much a NAMED LVALUE
@@ -200,8 +250,8 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
             _is_varref = isinstance(arg, ir.IrVarRef)
             # A TEMPORARY array (a call result) or a pipe slot (`$RETURNED` of
             # `file->read()`) handed to a `REFERENCE T[]` slot —
-            # `rebuildAs(name, allRows())`, `parseBytes($RETURNED)` (Data,
-            # param-modes Phase 1). `&tmp` is
+            # `rebuildAs(name, allRows())`, `parseBytes($RETURNED)` (Data).
+            # `&tmp` is
             # ill-formed, but `_ev_ref_of(const T&)` binds the temporary and lends
             # its address for the full-expression, which is the whole call.
             if (
@@ -231,7 +281,7 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
             _psh = param_value_shape(p, u)
             _pt = getattr(p, "type", None)
             # A fixed array handed to a runtime-array REFERENCE slot (`REFERENCE T[]`,
-            # `REFERENCE T[,]`) is borrowed as a view of its cells (§19.2, E8): it owns
+            # `REFERENCE T[,]`) is borrowed as a view of its cells: it owns
             # nothing and cannot grow, so a REFERENCE slot is the one that may take it.
             _fa = getattr(arg, "type", None)
             if _fa is not None and _fa.kind is TypeKind.REFERENCE and _fa.args:
@@ -273,14 +323,14 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
             # pointer slot whatever V's blittability (`lower_param`: `const V*`) —
             # blittable borrows-by-value is a fact of the TYPE-PARAMETER slot
             # (`_ev_borrow_t<T>`), not of this one. A named value-class argument
-            # takes its address. The method-call emitter already did (`&v`); a
-            # CREATE did not, and `Mutex[VPt]`'s `INIT(REFERENCE T initial)` got the
-            # object itself (monoConcurrencySmoke, flag-on, #76).
+            # takes its address, at a CREATE as at a method call (`&v`) — or
+            # `Mutex[VPt]`'s `INIT(REFERENCE T initial)` gets the object itself
+            # (monoConcurrencySmoke).
             #
             # An INTERFACE slot is the same pointer: a value class borrowed through
-            # a lens (§2.1, amended 2026-11-10) is lent by its address, the object
-            # whose tag the dispatcher reads. `show(c)` with `show(REFERENCE Area a)`
-            # handed clang the object itself (lens lowering Phase 3, step 5).
+            # a lens is lent by its address, the object whose tag the dispatcher
+            # reads — or `show(c)` with `show(REFERENCE Area a)` hands clang the
+            # object itself.
             if (
                 _is_varref
                 and _pt is not None
@@ -295,9 +345,9 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
                 new_args[i] = ir.IrAddressOf(inner=arg, type=arg.type, span=arg.span)
                 changed = True
                 continue
-            # gh #151: a BARE non-owning TYPE_PARAM param lowers to `_ev_borrow_t<K>`
-            # — a borrow — but `param_value_shape` reports VALUE for it, so the
-            # plain BORROW gate skipped it and `pushBackCopy(d)` handed a bare
+            # A BARE non-owning TYPE_PARAM param lowers to `_ev_borrow_t<K>` — a
+            # borrow — but `param_value_shape` reports VALUE for it, so the plain
+            # BORROW gate skips it, and `pushBackCopy(d)` would hand a bare
             # `DynamicString` to a `const DynamicString*` slot.
             _tp_borrow = (
                 _pt is not None
@@ -305,7 +355,7 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
                 and not getattr(p, "owns", False)
                 and getattr(p, "ref_shape", None) in (None, RefShape.NONE)
             )
-            # A `REFERENCE T` param (param-modes Phase 1: `appendCopy(REFERENCE T
+            # A `REFERENCE T` param (`appendCopy(REFERENCE T
             # value)`, `lookup(REFERENCE K key)`) is the same `_ev_borrow_t<T>`
             # borrow, said out loud; its declared type is REFERENCE-wrapping-T.
             # Only an OWNING CONCRETE-CLASS local is bridged here (`.get()`): an
@@ -348,22 +398,14 @@ def normalize_borrow_transitions(root: "IrModule", deps, u: "TypeUniverse") -> "
                 # Tested on `at.kind`, NOT `at.head.kind`: `head` PEELS an array to
                 # its element type, so an array argument reads as `binary` there
                 # and would never match. Without this arm the verifier correctly
-                # refused the call — "argument #0 to `find` has representation
+                # refuses the call — its argument to `find` "has representation
                 # shape VALUE which cannot be lowered into the parameter's required
-                # BORROW shape" (ByteBuffer.ev:224) — which is the analyzer doing
+                # BORROW shape" (ByteBuffer.ev) — which is the analyzer doing
                 # its job, and the reason this bridge belongs upstream of emit.
                 #
                 # Behind the switch gate a fixed `T[N]` handed to a `T[]` slot is
-                # borrowed through a VIEW over its cells (§19.2): the bridge is typed
+                # borrowed through a VIEW over its cells: the bridge is typed
                 # as the SLOT, so the backend can tell it from a `REFERENCE T[N]` one.
-                # DEAD-CANDIDATE 2026-11-05 — the view switch: a fixed `T[N]` into a `T[]`
-                # slot is an IrArrayView, decided above; the bridge no longer carries it
-                # as a type mismatch for the emitter to read. Remove after a clean full run:
-                # _slot = getattr(_pt, "inner", None) if _pt is not None and _pt.kind is TypeKind.REFERENCE else _pt
-                # _view = (at.kind is TypeKind.FIXED_ARRAY and _slot is not None
-                #          and _slot.kind in (TypeKind.ARRAY, TypeKind.SSO_ARRAY))
-                # new_args[i] = ir.IrAddressOf(inner=arg, type=(_pt if _view else arg.type),
-                #                              span=arg.span); changed = True
                 new_args[i] = ir.IrAddressOf(inner=arg, type=arg.type, span=arg.span)
                 changed = True
             elif (

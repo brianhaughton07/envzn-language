@@ -1,8 +1,6 @@
 /*
- HashBucketIterator.ev — forward key iterator shared by BOTH hash dictionaries
- (ChainedHashDictionary at HASH=uint64, ProHashDictionary at HASH=uint128). Replaces
- the former per-dictionary ChainedHashDictionaryIterator / ProHashDictionaryIterator,
- now that both store the same `HashBucket[K,V,HASH][]`.
+ HashBucketIterator.ev — the HashBucketIterator[K, V, HASH] class, the key iterator
+ of the bucketed hash dictionaries.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,30 +9,11 @@
 
 MODULE ENVZN
 
-/// HashBucketIterator walks the dictionary's `HashBucket[K,V,HASH][] buckets` (a raw value-array of inline
-/// buckets) in bucket order, yielding a non-owning REFERENCE to each entry's key. Holds
-/// a mutation-locked REFERENCE to the buckets array (set in INIT from a by-reference
-/// parameter — §REFERENCE condition 2); the lock pins the source dictionary against
-/// mutation for the iterator's declaring-block lifetime.
+/// The key iterator of ChainedHashDictionary and ProHashDictionary: walks
+/// the keys bucket by bucket, in no particular order.
 ///
-/// CURSOR MODEL: `(bi, ei)` is the NEXT position to read — bucket `bi`, entry `ei`
-/// within that bucket (0→slot0, 1→slot1, k≥2→spill[k-2]). `advanceToValid()` normalises
-/// the pair so it either names a live entry (`bi < nbuckets`, `ei < bucket.size()`) or
-/// sits at end (`bi >= nbuckets`). hasNext is `bi < nbuckets`. Iteration order is
-/// unspecified (bucket order, and within a bucket the 2 slots then the hash-sorted
-/// spill) — the Dictionary interface promises no order for the hash impls.
-///
-/// The per-entry key is reached by binding directly to the bucket's / node's INTERNAL
-/// fields (same ENVZN module) — `=@ node.key` — rather than via a value-class accessor
-/// method, whose inlining into a `=@` bind would drop the reference and copy the
-/// move-only key (the long-standing key-bind gotcha). The bucket count is read through
-/// `size()`.
-///
-/// Parameterised over [K, V, HASH] — the dictionary's hasher type is not needed here
-/// (the iterator never hashes), so it is left off the iterator's contract; HASH is
-/// carried only to name the bucket/node types.
-
-/// HashBucketIterator[K, V, HASH] — forward-only key iterator over a bucket array.
+/// It borrows the bucket array, so the dictionary cannot change while it is
+/// held. Each key is bound straight from its node, never copied.
 TEMPLATE: GIVEN TYPES K, V, HASH;
     K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]),  
           PRIMITIVE(EXCEPT opaque,boolean,complex);
@@ -42,16 +21,16 @@ TEMPLATE: GIVEN TYPES K, V, HASH;
     HASH IS int32, int64, int128, uint32, uint64, uint128:
 FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
 
-    // Non-owning REFERENCE to the source dictionary's bucket array.
-    // Mutation-locks the dictionary while this iterator is held.
+    // The dictionary's buckets, borrowed for the iterator's life.
     PRIVATE REFERENCE HashBucket[K, V, HASH][] buckets_ref
 
     PRIVATE int64 nbuckets
-    // Next position to read: bucket bi, entry ei within bucket bi.
+    // The next position to read: entry ei of bucket bi; at the end bi >= nbuckets.
     PRIVATE int64 bi
     PRIVATE int64 ei
 
 
+    /// Creates an iterator at the first key in buckets, which it borrows.
     INIT(REFERENCE HashBucket[K, V, HASH][] buckets) {
         .buckets_ref =@ buckets
         .nbuckets = buckets.length
@@ -61,7 +40,7 @@ FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
     }
 
 
-    // Normalise (bi, ei) to the next live entry, or to end (bi >= nbuckets).
+    /// Moves (bi, ei) to the next live entry, or to the end.
     PRIVATE MODIFY METHOD advanceToValid() {
         boolean settled = FALSE
         WHILE NOT settled DO {
@@ -83,11 +62,18 @@ FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
     }
 
 
+    /// Whether a key remains ahead of the cursor.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.bi < .nbuckets)
     }
 
 
+    /// Returns the next key and advances past it.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     MODIFY METHOD next() RETURNS (REFERENCE K key | STATUS s) {
         IF .bi >= .nbuckets THEN {
             s = FAILURE("end of iteration")
@@ -102,6 +88,10 @@ FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
     }
 
 
+    /// The next key, without advancing.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     METHOD peek() RETURNS (REFERENCE K key | STATUS s) {
         IF .bi >= .nbuckets THEN {
             s = FAILURE("end of iteration")
@@ -114,10 +104,21 @@ FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
     }
 
 
+    /// Moves the cursor forward n keys and returns the key there, without
+    /// stepping past it. skip(0) is the same as peek().
+    ///
+    /// Returns: a reference to the key at the new position.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the new position is past the end; the cursor
+    ///          is then unchanged.
     MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K key | STATUS s) {
-        uint32 stepsTaken = 0
+        int64 startBucket = .bi
+        int64 startEntry = .ei
+        uint64 stepsTaken = 0
         WHILE stepsTaken < n DO {
             IF .bi >= .nbuckets THEN {
+                .bi = startBucket
+                .ei = startEntry
                 s = FAILURE("skip past end")
                 RETURN (s)
             }
@@ -126,6 +127,8 @@ FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
             stepsTaken = stepsTaken + 1
         }
         IF .bi >= .nbuckets THEN {
+            .bi = startBucket
+            .ei = startEntry
             s = FAILURE("skip landed past end")
             RETURN (s)
         }

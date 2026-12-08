@@ -1,41 +1,41 @@
-// DecimalText.ev — decimal text → (coefficient, exponent) scanning for the
-// `String INTO decimal128` conversion. A String-level NAMESPACE (depends on
-// String + the DecimalParts struct), kept OUT of the low-level NumericUtilities
-// floor so the kernel include order stays acyclic.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// It returns only the PARTS, never a `decimal128`: the kernel cannot construct a
-// value-class-backed primitive, so the compiler's `String INTO decimal128`
-// lowering assembles Decimal128(coeff, exp) from these parts — the same
-// construction the decimal literal path emits.
+/*
+ DecimalText.ev — the DecimalText namespace, scans decimal text for `String INTO decimal128`.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+/// Scans decimal text into a coefficient and exponent; `String INTO decimal128` builds its value from them.
+///
+/// It returns parts rather than a decimal128 because the kernel cannot construct one.
 NAMESPACE DecimalText {
 
-    /// INT32_MAX / 10 — one more decimal digit past this overflows the int32
-    /// exponent accumulator.
+    // Past this, one more exponent digit could overflow int32.
     PRIVATE CONSTANT int32 EXP_ACC_LIMIT = 214748363
-    /// UINT128_MAX / 10 — the same guard for the 128-bit coefficient
-    /// accumulator (0xCCC…C, thirty-one C's).
+    // INT128_MAX / 10, the same guard for the coefficient.
     PRIVATE CONSTANT uint128 COEFF_ACC_LIMIT = 17014118346046923173168730371588410572
+    // 10^34, the first coefficient with more digits than decimal128 holds.
+    PRIVATE CONSTANT int128 PRECISION_LIMIT = 10000000000000000000000000000000000
 
-    /// Scan EXACT decimal text into its (coefficient, exponent) parts — an optional
-    /// sign, integer digits, and an optional '.' with fractional digits ("19.99",
-    /// "-0.01", "100", "+5.0"). The coefficient is every digit as a signed int128;
-    /// the exponent is −(fractional digit count), so the text's scale is preserved
-    /// ("1.00" → coefficient 100, exponent −2). Fallible: empty input, a stray
-    /// character, a second '.', no digits, or int128-overflow of the coefficient.
+    /// Scans exact decimal text, such as "19.99", "-0.01", "+5.0" or "1.5e3", into a coefficient and exponent.
+    ///
+    /// Returns: every digit as one signed coefficient, and an exponent that keeps the text's
+    ///          scale: "1.00" gives coefficient 100, exponent -2.
+    /// Cost:    O(length of s).
+    /// Fails:   STATUS FAILURE when s is empty, has no digits, a stray character, a second '.',
+    ///          an exponent with no digits, a coefficient of more than 34 significant digits
+    ///          once trailing zeros move into the exponent, or a coefficient or exponent that
+    ///          overflows, including a final exponent, after the fraction digits, outside int32.
     METHOD parseDecimalParts(REFERENCE String s) RETURNS (DecimalParts parts | STATUS status) {
         int64 n = s->length()
         IF n == 0 THEN {
             status = FAILURE("parseDecimalParts: empty input")
             RETURN (status)
         }
-        int32 i = 0
+        int64 i = 0
         boolean negative = FALSE
         char32 lead = s[0]
         IF lead == '-' THEN {
@@ -60,7 +60,7 @@ NAMESPACE DecimalText {
                 seenDot = TRUE
             }
             ELSE IF (c == 'e') OR (c == 'E') THEN {
-                // Scientific notation: fold `(e|E)[+|-]digits` into the scale.
+                // Scientific notation: `(e|E)[+|-]digits` adds to the scale.
                 IF NOT seenDigit THEN {
                     status = FAILURE("parseDecimalParts: exponent before any digit")
                     RETURN (status)
@@ -85,7 +85,6 @@ NAMESPACE DecimalText {
                         status = FAILURE("parseDecimalParts: invalid exponent digit")
                         RETURN (status)
                     }
-                    // INT32_MAX = 2147483647; guard the accumulator before *10.
                     IF expAcc > EXP_ACC_LIMIT THEN {
                         status = FAILURE("parseDecimalParts: exponent overflow")
                         RETURN (status)
@@ -110,7 +109,7 @@ NAMESPACE DecimalText {
                     RETURN (status)
                 }
                 int32 d = c - '0'
-                // INT128_MAX = (10 * 17014118346046923173168730371588410572) + 7
+                // INT128_MAX is 10 × COEFF_ACC_LIMIT + 7.
                 IF acc > COEFF_ACC_LIMIT THEN {
                     status = FAILURE("parseDecimalParts: coefficient overflow")
                     RETURN (status)
@@ -131,14 +130,34 @@ NAMESPACE DecimalText {
             status = FAILURE("parseDecimalParts: no digits")
             RETURN (status)
         }
+        // decimal128 holds 34 significant digits. Digits past that are exact only as
+        // trailing zeros, which move into the exponent; any other is a round, and
+        // INTO never rounds.
+        int64 dropped = 0
+        WHILE (acc >= PRECISION_LIMIT) AND ((acc % 10) == 0) DO {
+            acc = acc ~/ 10
+            dropped = dropped + 1
+        }
+        IF acc >= PRECISION_LIMIT THEN {
+            status = FAILURE("parseDecimalParts: more than 34 significant digits")
+            RETURN (status)
+        }
         int128 coeff = acc
         IF negative THEN {
             coeff = 0 - acc
         }
-        DecimalParts result
-        result.coefficient = coeff
-        result.exponent = (0 - fracDigits) + expExtra
-        parts = result
-        RETURN (parts)
+        // The sum runs in int64: fraction digits can push a near-minimum exponent past int32.
+        int64 exponent = expExtra
+        exponent = exponent - fracDigits + dropped
+        IF exponent AS int32 THEN {
+            int32 scale = $RETURNED
+            DecimalParts result
+            result.coefficient = coeff
+            result.exponent = scale
+            parts = result
+            RETURN (parts)
+        }
+        status = FAILURE("parseDecimalParts: exponent overflow")
+        RETURN (status)
     }
 }

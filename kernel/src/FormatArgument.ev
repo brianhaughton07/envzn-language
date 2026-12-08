@@ -1,5 +1,5 @@
 /*
- FormatArgument.ev — one argument of a format call, read in place.
+ FormatArgument.ev — the FormatArgument class, one argument of a format call.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -7,210 +7,341 @@
 */
 MODULE ENVZN
 
-/// A format call (`("$1 of $2")->format(a, b)`, `Stdio->formatPrint`, …) takes
-/// its arguments as `FormatArgument...`. A developer never names this type: the
-/// compiler builds one per argument at the call site, inside the call's own
-/// expression, so each borrow it holds outlives the call (format-argument-
-/// design.md). It copies a scalar or a 16-byte value and BORROWS anything wider —
-/// a String, a byte buffer, a Formattable object — so a format call copies no
-/// argument and allocates nothing per argument.
+/// The storage of one FormatArgument: a copied scalar or 16-byte value, or a
+/// borrowed String, byte buffer or Formattable.
 ///
-/// It is confined: a FormatArgument may be the element of a `FormatArgument...`
-/// parameter or a `REFERENCE FormatArgument[]` renderer parameter, and nothing
-/// else, because a borrow in one would dangle the moment it outlived its call.
-///
-/// Integers and floats are WIDENED to one kind each (FormatKind), and `width`
-/// keeps the source width in bits so the renderer prints the value as written.
-
-
-// FormatValue — the storage of one argument. Scalars and the 16-byte value
-// classes are copied; the text types and Formattable are borrowed. No arm owns,
-// so the union is copied by its bytes (I.D(h)).
+/// No arm owns anything, so the union copies by its bytes (I.D(h)).
 UNION FormatValue {
-    int64 i
-    uint64 u
-    int128 i128
-    uint128 u128
-    float64 f
-    float32 g
-    boolean b
-    char c
-    binary o
-    number n
-    complex z
-    decimal128 d
-    REFERENCE String s
-    REFERENCE DynamicString ds
-    REFERENCE ByteBuffer bb
-    REFERENCE DynamicByteBuffer dbb
-    REFERENCE Formattable fm
+    int64 i                          WHEN FormatKind.INT
+    uint64 u                         WHEN FormatKind.UINT
+    int128 i128                      WHEN FormatKind.INT128
+    uint128 u128                     WHEN FormatKind.UINT128
+    float64 f                        WHEN FormatKind.FLOAT
+    float32 g                        WHEN FormatKind.FLOAT32
+    boolean b                        WHEN FormatKind.BOOLEAN
+    char c                           WHEN FormatKind.CHAR
+    binary o                         WHEN FormatKind.BINARY
+    number n                         WHEN FormatKind.NUMBER
+    complex z                        WHEN FormatKind.COMPLEX
+    decimal128 d                     WHEN FormatKind.DECIMAL128
+    REFERENCE String s               WHEN FormatKind.STRING
+    REFERENCE DynamicString ds       WHEN FormatKind.DYNAMIC_STRING
+    REFERENCE ByteBuffer bb          WHEN FormatKind.BYTE_BUFFER
+    REFERENCE DynamicByteBuffer dbb  WHEN FormatKind.DYNAMIC_BYTE_BUFFER
+    REFERENCE Formattable fm         WHEN FormatKind.FORMATTABLE
 }
 
 
+/// One argument of a format call such as `("$1 of $2")->format(a, b)`, built
+/// at the call site for each argument; you never name it. It copies a scalar
+/// and borrows anything wider, so a format call copies no argument.
+///
+/// It may appear only as a `FormatArgument...` or `REFERENCE FormatArgument[]`
+/// parameter, so its borrows cannot outlive the call. Integers widen to one
+/// kind, INT or UINT; a float keeps its own kind, FLOAT or FLOAT32; and width
+/// keeps the source width in bits.
 VALUE CLASS FormatArgument {
     PRIVATE FormatKind kind
     PRIVATE int32 width
     PRIVATE FormatValue value
 
+    /// Creates an argument of kind UNKNOWN.
     INIT() {
         .kind = FormatKind.UNKNOWN
     }
 
-    /// ABSENT (an EMPTY handle) or UNKNOWN (nothing a format call can print).
+    /// Creates an argument of kind k with no value: ABSENT for an EMPTY handle,
+    /// or UNKNOWN for something a format call cannot print.
     INIT(FormatKind k) {
         .kind = k
     }
 
+    /// Creates an INT argument of width 8.
     INIT(int8 v) {
         .kind = FormatKind.INT
         .width = 8
         .value.i = v
     }
 
+    /// As INIT(int8), for int16: kind INT, width 16.
     INIT(int16 v) {
         .kind = FormatKind.INT
         .width = 16
         .value.i = v
     }
 
+    /// As INIT(int8), for int32: kind INT, width 32.
     INIT(int32 v) {
         .kind = FormatKind.INT
         .width = 32
         .value.i = v
     }
 
+    /// As INIT(int8), for int64: kind INT, width 64.
     INIT(int64 v) {
         .kind = FormatKind.INT
         .width = 64
         .value.i = v
     }
 
+    /// As INIT(int8), for uint8: kind UINT, width 8.
     INIT(uint8 v) {
         .kind = FormatKind.UINT
         .width = 8
         .value.u = v
     }
 
+    /// As INIT(int8), for uint16: kind UINT, width 16.
     INIT(uint16 v) {
         .kind = FormatKind.UINT
         .width = 16
         .value.u = v
     }
 
+    /// As INIT(int8), for uint32: kind UINT, width 32.
     INIT(uint32 v) {
         .kind = FormatKind.UINT
         .width = 32
         .value.u = v
     }
 
+    /// As INIT(int8), for uint64: kind UINT, width 64.
     INIT(uint64 v) {
         .kind = FormatKind.UINT
         .width = 64
         .value.u = v
     }
 
+    /// Creates an INT128 argument.
     INIT(int128 v) {
         .kind = FormatKind.INT128
         .width = 128
         .value.i128 = v
     }
 
+    /// Creates a UINT128 argument.
     INIT(uint128 v) {
         .kind = FormatKind.UINT128
         .width = 128
         .value.u128 = v
     }
 
-    /// A float32 keeps its own arm: it renders by its own shortest round-trip
-    /// (`3.1415927`), which the same value read as a float64 does not.
+    /// Creates a FLOAT32 argument of width 32. It keeps its own storage so it
+    /// renders its own shortest text, such as `3.1415927`.
     INIT(float32 v) {
-        .kind = FormatKind.FLOAT
+        .kind = FormatKind.FLOAT32
         .width = 32
         .value.g = v
     }
 
+    /// Creates a FLOAT argument of width 64.
     INIT(float64 v) {
         .kind = FormatKind.FLOAT
         .width = 64
         .value.f = v
     }
 
+    /// Creates a BOOLEAN argument.
     INIT(boolean v) {
         .kind = FormatKind.BOOLEAN
         .value.b = v
     }
 
+    /// Creates a CHAR argument.
     INIT(char v) {
         .kind = FormatKind.CHAR
         .value.c = v
     }
 
+    /// Creates a BINARY argument.
     INIT(binary v) {
         .kind = FormatKind.BINARY
         .value.o = v
     }
 
+    /// Creates a NUMBER argument.
     INIT(number v) {
         .kind = FormatKind.NUMBER
         .value.n = v
     }
 
+    /// Creates a COMPLEX argument.
     INIT(complex v) {
         .kind = FormatKind.COMPLEX
         .value.z = v
     }
 
+    /// Creates a DECIMAL128 argument.
     INIT(decimal128 v) {
         .kind = FormatKind.DECIMAL128
         .value.d = v
     }
 
+    /// Creates a STRING argument that borrows v.
     INIT(REFERENCE String v) {
         .kind = FormatKind.STRING
         .value.s =@ v
     }
 
+    /// Creates a DYNAMIC_STRING argument that borrows v.
     INIT(REFERENCE DynamicString v) {
         .kind = FormatKind.DYNAMIC_STRING
         .value.ds =@ v
     }
 
+    /// Creates a BYTE_BUFFER argument that borrows v.
     INIT(REFERENCE ByteBuffer v) {
         .kind = FormatKind.BYTE_BUFFER
         .value.bb =@ v
     }
 
+    /// Creates a DYNAMIC_BYTE_BUFFER argument that borrows v.
     INIT(REFERENCE DynamicByteBuffer v) {
         .kind = FormatKind.DYNAMIC_BYTE_BUFFER
         .value.dbb =@ v
     }
 
+    /// Creates a FORMATTABLE argument that borrows v.
     INIT(REFERENCE Formattable v) {
         .kind = FormatKind.FORMATTABLE
         .value.fm =@ v
     }
 
+    /// The kind of value held.
+    ///
+    /// Fails:   never.
     METHOD kindOf() RETURNS FormatKind { RETURN (.kind) }
 
-    /// The source width in bits of an INT, UINT or FLOAT (8, 16, 32, 64; 128 for
-    /// the 128-bit kinds); 0 for every other kind.
+    /// The source width in bits of an integer or float argument: 8, 16, 32, 64
+    /// or 128. It is 0 for every other kind.
+    ///
+    /// Fails:   never.
     METHOD widthOf() RETURNS int32 { RETURN (.width) }
 
-    METHOD asInt() RETURNS int64 { RETURN (.value.i) }
-    METHOD asUint() RETURNS uint64 { RETURN (.value.u) }
-    METHOD asInt128() RETURNS int128 { RETURN (.value.i128) }
-    METHOD asUint128() RETURNS uint128 { RETURN (.value.u128) }
-    METHOD asFloat() RETURNS float64 { RETURN (.value.f) }
-    METHOD asFloat32() RETURNS float32 { RETURN (.value.g) }
-    METHOD asBoolean() RETURNS boolean { RETURN (.value.b) }
-    METHOD asChar() RETURNS char { RETURN (.value.c) }
-    METHOD asBinary() RETURNS binary { RETURN (.value.o) }
-    METHOD asNumber() RETURNS number { RETURN (.value.n) }
-    METHOD asComplex() RETURNS complex { RETURN (.value.z) }
-    METHOD asDecimal128() RETURNS decimal128 { RETURN (.value.d) }
-    METHOD asString() RETURNS REFERENCE String { RETURN (.value.s) }
-    METHOD asDynamicString() RETURNS REFERENCE DynamicString { RETURN (.value.ds) }
-    METHOD asByteBuffer() RETURNS REFERENCE ByteBuffer { RETURN (.value.bb) }
-    METHOD asDynamicByteBuffer() RETURNS REFERENCE DynamicByteBuffer { RETURN (.value.dbb) }
-    METHOD asFormattable() RETURNS REFERENCE Formattable { RETURN (.value.fm) }
+    /// The value of an INT argument.
+    ///
+    /// Fails:   PANIC LensMismatchError when kindOf() is not INT.
+    METHOD asInt() RETURNS int64 {
+        IF .kind == FormatKind.INT THEN { RETURN (.value.i) }
+        PANIC LensMismatchError(mismatch("asInt()"))
+    }
+    /// As asInt, for UINT.
+    METHOD asUint() RETURNS uint64 {
+        IF .kind == FormatKind.UINT THEN { RETURN (.value.u) }
+        PANIC LensMismatchError(mismatch("asUint()"))
+    }
+    /// As asInt, for INT128.
+    METHOD asInt128() RETURNS int128 {
+        IF .kind == FormatKind.INT128 THEN { RETURN (.value.i128) }
+        PANIC LensMismatchError(mismatch("asInt128()"))
+    }
+    /// As asInt, for UINT128.
+    METHOD asUint128() RETURNS uint128 {
+        IF .kind == FormatKind.UINT128 THEN { RETURN (.value.u128) }
+        PANIC LensMismatchError(mismatch("asUint128()"))
+    }
+    /// As asInt, for FLOAT, a float64.
+    METHOD asFloat() RETURNS float64 {
+        IF .kind == FormatKind.FLOAT THEN { RETURN (.value.f) }
+        PANIC LensMismatchError(mismatch("asFloat()"))
+    }
+    /// As asInt, for FLOAT32.
+    METHOD asFloat32() RETURNS float32 {
+        IF .kind == FormatKind.FLOAT32 THEN { RETURN (.value.g) }
+        PANIC LensMismatchError(mismatch("asFloat32()"))
+    }
+    /// As asInt, for BOOLEAN.
+    METHOD asBoolean() RETURNS boolean {
+        IF .kind == FormatKind.BOOLEAN THEN { RETURN (.value.b) }
+        PANIC LensMismatchError(mismatch("asBoolean()"))
+    }
+    /// As asInt, for CHAR.
+    METHOD asChar() RETURNS char {
+        IF .kind == FormatKind.CHAR THEN { RETURN (.value.c) }
+        PANIC LensMismatchError(mismatch("asChar()"))
+    }
+    /// As asInt, for BINARY.
+    METHOD asBinary() RETURNS binary {
+        IF .kind == FormatKind.BINARY THEN { RETURN (.value.o) }
+        PANIC LensMismatchError(mismatch("asBinary()"))
+    }
+    /// As asInt, for NUMBER.
+    METHOD asNumber() RETURNS number {
+        IF .kind == FormatKind.NUMBER THEN { RETURN (.value.n) }
+        PANIC LensMismatchError(mismatch("asNumber()"))
+    }
+    /// As asInt, for COMPLEX.
+    METHOD asComplex() RETURNS complex {
+        IF .kind == FormatKind.COMPLEX THEN { RETURN (.value.z) }
+        PANIC LensMismatchError(mismatch("asComplex()"))
+    }
+    /// As asInt, for DECIMAL128.
+    METHOD asDecimal128() RETURNS decimal128 {
+        IF .kind == FormatKind.DECIMAL128 THEN { RETURN (.value.d) }
+        PANIC LensMismatchError(mismatch("asDecimal128()"))
+    }
+    /// As asInt, for STRING.
+    METHOD asString() RETURNS REFERENCE String {
+        IF .kind == FormatKind.STRING THEN { RETURN (.value.s) }
+        PANIC LensMismatchError(mismatch("asString()"))
+    }
+    /// As asInt, for DYNAMIC_STRING.
+    METHOD asDynamicString() RETURNS REFERENCE DynamicString {
+        IF .kind == FormatKind.DYNAMIC_STRING THEN { RETURN (.value.ds) }
+        PANIC LensMismatchError(mismatch("asDynamicString()"))
+    }
+    /// As asInt, for BYTE_BUFFER.
+    METHOD asByteBuffer() RETURNS REFERENCE ByteBuffer {
+        IF .kind == FormatKind.BYTE_BUFFER THEN { RETURN (.value.bb) }
+        PANIC LensMismatchError(mismatch("asByteBuffer()"))
+    }
+    /// As asInt, for DYNAMIC_BYTE_BUFFER.
+    METHOD asDynamicByteBuffer() RETURNS REFERENCE DynamicByteBuffer {
+        IF .kind == FormatKind.DYNAMIC_BYTE_BUFFER THEN { RETURN (.value.dbb) }
+        PANIC LensMismatchError(mismatch("asDynamicByteBuffer()"))
+    }
+    /// As asInt, for FORMATTABLE.
+    METHOD asFormattable() RETURNS REFERENCE Formattable {
+        IF .kind == FormatKind.FORMATTABLE THEN { RETURN (.value.fm) }
+        PANIC LensMismatchError(mismatch("asFormattable()"))
+    }
+
+    /// The message for an accessor called on the wrong kind: the accessor, then the stored kind
+    /// with its article, such as "asInt() on a FLOAT argument".
+    PRIVATE METHOD mismatch(REFERENCE String accessor) RETURNS String {
+        // Built by appending, not format: Formatter reads FormatArgument, so format here
+        // would make each depend on the other. Appending valid text never fails.
+        String phrase := kindPhrase()
+        DynamicString text := CREATE DynamicString(accessor)
+        $? := text->append(" on ")
+        $? := text->append(phrase)
+        $? := text->append(" argument")
+        RETURN (text->toString())
+    }
+
+    /// The stored kind with its article, such as "an INT", for a mismatch message.
+    PRIVATE METHOD kindPhrase() RETURNS String {
+        MATCH .kind {
+            WHEN INT: { RETURN ("an INT") }
+            WHEN UINT: { RETURN ("a UINT") }
+            WHEN INT128: { RETURN ("an INT128") }
+            WHEN UINT128: { RETURN ("a UINT128") }
+            WHEN FLOAT: { RETURN ("a FLOAT") }
+            WHEN FLOAT32: { RETURN ("a FLOAT32") }
+            WHEN BOOLEAN: { RETURN ("a BOOLEAN") }
+            WHEN CHAR: { RETURN ("a CHAR") }
+            WHEN BINARY: { RETURN ("a BINARY") }
+            WHEN NUMBER: { RETURN ("a NUMBER") }
+            WHEN COMPLEX: { RETURN ("a COMPLEX") }
+            WHEN DECIMAL128: { RETURN ("a DECIMAL128") }
+            WHEN STRING: { RETURN ("a STRING") }
+            WHEN DYNAMIC_STRING: { RETURN ("a DYNAMIC_STRING") }
+            WHEN BYTE_BUFFER: { RETURN ("a BYTE_BUFFER") }
+            WHEN DYNAMIC_BYTE_BUFFER: { RETURN ("a DYNAMIC_BYTE_BUFFER") }
+            WHEN FORMATTABLE: { RETURN ("a FORMATTABLE") }
+            WHEN ABSENT: { RETURN ("an ABSENT") }
+            WHEN UNKNOWN: { RETURN ("an UNKNOWN") }
+        }
+        UNREACHABLE! => "kindPhrase: every FormatKind is an arm of the MATCH above"
+    }
 }

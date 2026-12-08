@@ -11,17 +11,16 @@
 #   Load-bearing analyzer pass for `language_version: "2.0"`. Implements
 #   the three core reference-validity rules: lifetime non-escape, shared
 #   XOR mutable, and no mutation through other paths while referenced.
-#   Plus lifetime-elision rejection in method signatures. Gated to
-#   2.0 — under 1.x the older `lifetime_analysis` + Bug #26 mutation-
-#   lock infrastructure handles the looser model.
+#   Plus lifetime-elision rejection in method signatures. Runs on every
+#   module; no `language_version` gate applies.
 #
-# ── The provable fragment (IR transition step 36 — the noalias bound) ─────────
+# ── The provable fragment (the noalias bound) ───────────────────────────────────
 #   This (symbolic-key, intraprocedural) prover is what licenses the compiler to
-#   ever emit `noalias`/`restrict` (Step 3+). For that licence to be honest the
+#   ever emit `noalias`/`restrict`. For that licence to be honest the
 #   prover must be SOUND, which means a small set of aliasing patterns it cannot
 #   verify is held OUTSIDE a "provable fragment" — by a mix of hard diagnostics
 #   here and protections already shipped elsewhere. The five constructs and their
-#   disposition (the constitution-level call, 2026-06-11):
+#   disposition (a constitution-level rule):
 #     C1  `=@` reference-to-reference chains  — RESTRICTED here, E6054 (a `=@`
 #           source may not itself be a REFERENCE local/param; bind to the place).
 #     C3  call-argument aliasing (same place to two MUTABLE REFERENCE params)
@@ -31,81 +30,76 @@
 #     C2  reference-field / interprocedural escape — BOUNDED by ARC (E3032–E3034,
 #           acyclicity): escaping refs become refcounted `_ev_shared` handles, so
 #           lifetime is closed. The residual *aliasing* (two strong handles, one
-#           referent) is deferred to Step 3, where noalias actually pays rent.
+#           referent) is left open until `noalias` is emitted, where it pays rent.
 #     C4  dynamic-index `coll[i]`/`coll[j]` — BOUNDED by iterator/collection
 #           locking (analyzer.py `_check_locked`); the bare-index residual is
-#           deferred to Step 3.
+#           left open until `noalias` is emitted.
 #     C5  lambda capture — CLOSED by the lambda spec's non-escaping rule (no
 #           diagnostic needed); the prover gains LambdaExpr walking when lambdas
 #           land. Full constitution write-up follows once C3 closes the fragment.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Public entry: `check_references(program)`. No-op for 1.x; for 2.0 it
-#   walks every class, INIT, and method body, applying the rule layers.
+#   Public entry: `check_references(program)`. It walks every executable
+#   body (METHOD, INIT, CONVERSIONS operator, CLEANUP), applying the rule layers.
 #
-#   Rule 1 (Phase 3b) — references don't outlive referent. Per-method
+#   Rule 1 — references don't outlive referent. Per-method
 #   walk tracks each binding's declaration depth; a `=@` rebind fires
 #   E6046 when the new source is at a strictly-narrower depth than the
 #   reference target. The RETURN-escape half of Rule 1 stays in
 #   `lifetime_analysis.py`.
 #
-#   Rule 2 (Phase 3c) — shared XOR mutable. For any source, either zero
+#   Rule 2 — shared XOR mutable. For any source, either zero
 #   or more `REFERENCE T` may coexist OR exactly one
 #   `MUTABLE REFERENCE T` may exist — never both. Fires E6047 on
 #   violation. Source identity is tracked by symbolic key (VarRef name,
 #   SELF, SELF-rooted or VarRef-rooted field path); method-call /
 #   indexed-access sources are out of scope for the MVP.
 #
-#   Rule 3 (Phase 3d) — no mutation through other paths while referenced.
+#   Rule 3 — no mutation through other paths while referenced.
 #   Folds into the Rule 2 walk so it reads the live `ref_state`. Fires
 #   E6048 when a source with live references is reassigned via `=`/`:=`
 #   or hit with a known structural-mutation method (`append`, `remove`,
 #   `clear`, ...).
 #
-#   Phase 3f — lifetime-elision rejection. Fires E6049 when a method
+#   Lifetime-elision rejection. Fires E6049 when a method
 #   returns a reference but has two or more reference-shaped parameters
 #   — elision can't disambiguate. V1 has no explicit lifetime
-#   annotations; the dev restructures. Phase 3e (flow-sensitive pipe-
-#   slot narrowing) is deferred.
+#   annotations; the dev restructures. Flow-sensitive pipe-slot narrowing
+#   is not built yet.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
 #   `_REF_IMMUT` (`"ref"`) / `_REF_MUT` (`"mut"`) — reference-kind markers.
 #   `_MUTATING_METHODS` — frozenset of known structural-mutation method
 #                         names. Method-name-only matching is conservative
-#                         on purpose; per-class lookups would be Phase X.
+#                         on purpose; per-class lookups are not built.
 #   Per-binding scope-depth dict for Rule 1; per-source `ref_state` dict
 #   for Rules 2 + 3.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   check_references(program)                  — public entry; 1.x no-op
-#   _all_inits(c)                              — primary + extra INITs
+#   check_references(program, index)          — public entry
 #
 #   ─ Rule 1 — references don't outlive referent
-#     _check_rule_1_method(body, init_params, source_file)
-#     _walk_scope(stmts, binding_depths, depth, source_file)
-#     _walk_stmt(stmt, binding_depths, depth, source_file, declared_here)
-#     _check_rebind_scope(source, target_depth, binding_depths, …)
+#     _check_rule_1_method, _walk_scope, _walk_stmt, _walk_pipe_body,
+#     _call_anchors_outlive, _outlives_method, _check_rebind_scope, _vouch_claim
+#
+#   ─ C1 / C3 — provable-fragment bounds
+#     _check_no_ref_chain (E6054), _check_call_arg_aliasing (E6055), _fire
 #
 #   ─ Rule 2 / 3 — shared XOR mutable + no mutation while referenced
-#     _check_rule_2_method(body, init_params, source_file)
-#     _walk_rule2(stmts, bindings, ref_state, depth, source_file)
-#     _step_rule2(stmt, bindings, ref_state, depth, source_file, …)
-#     _walk_with_snapshot(stmts, bindings, ref_state, depth, …)
-#     _check_xor_and_register(name, new_kind, src_key, …)
-#     _fire_e6047(source_file, line, src_key, others, new_kind)
-#     _ref_kind_of(typeref)                    — None / "ref" / "mut"
-#     _source_key(expr)                        — symbolic key for a source
-#     _check_rule_3(stmt, ref_state, source_file)
-#     _fire_e6048(source_file, line, src_key, holders, mutation)
+#     _RefCtx, _check_rule_2_method, _walk_rule2, _step_rule2, _walk_with_snapshot,
+#     _loop_state_sig, _walk_loop_fixpoint, _merge_borrow_state, _walk_try,
+#     _check_xor_and_register, _fire_e6047, _ref_kind_of (None / "ref" / "mut"),
+#     _source_key (symbolic key for a source), _check_rule_3, _vouch_not_borrowed,
+#     _buried_expressions, _calls_within, _mutates, _mutation_verdict,
+#     _check_buried_mutations, _fire_e6048
 #
-#   ─ Phase 3f — lifetime elision in method signatures
+#   ─ lifetime elision in method signatures
 #     _check_lifetime_elision(c, method, source_file)
 #     _check_lifetime_elision_sig(sig, source_file)
 # ─────────────────────────────────────────────────────────────────────────────
 """Reference checker — load-bearing analyzer pass for `language_version: "2.0"`.
 
-Implements the three core rules from CONSTITUTION §Reference Checker
-(2026-05-13):
+Implements the three core rules from CONSTITUTION §Reference Checker:
 
   1. **References do not outlive their referent.** Every reference has a
      lifetime that starts at its `=@` site and ends at the last use of
@@ -126,22 +120,19 @@ Plus:
   - **Flow-sensitive pipe-slot narrowing** — for methods returning
     `(REFERENCE T t | STATUS s)`, `t` is reference-valid only in the
     `WHEN t IS VALID DO` branch. Outside, any read of `t` is a compile
-    error. (Implementation in Phase 3e; depends on Phase 4 pipe-
-    destructure LHS parsing.)
+    error. Not built yet: it waits on parsing a pipe-destructure LHS.
   - **Lifetime elision in method signatures** — covers single-reference-
-    input and receiver-referencing-method cases. (Phase 3f.)
+    input and receiver-referencing-method cases.
 
-The pass is gated to `program.language_version == "2.0"`. Under 1.x the
-existing infrastructure (`lifetime_analysis.py`, Bug #26 mutation lock)
-handles the looser pre-reference-checker model.
+The pass runs on every module; no `language_version` gate applies.
+`lifetime_analysis.py` handles the RETURN-escape half of Rule 1.
 
-Phase 3a — scaffolding (shipped).
-Phase 3b — Rule 1 scope-mismatch on `=@` rebind. Catches the case where
+Rule 1 — scope-mismatch on `=@` rebind. Catches the case where
   a reference declared at outer scope is rebound to a source declared in
   a narrower inner scope. Existing `lifetime_analysis.py` already
   handles the RETURN-escape half of Rule 1; this complements it with
   the rebind half. Fires E6046.
-Phase 3c — Rule 2 shared XOR mutable. At any program point, for any
+Rule 2 — shared XOR mutable. At any program point, for any
   source, EITHER zero or more REFERENCE handles may coexist OR exactly
   one MUTABLE REFERENCE may exist — never both. Fires E6047 when a new
   reference would violate the exclusion against any currently-live
@@ -149,28 +140,23 @@ Phase 3c — Rule 2 shared XOR mutable. At any program point, for any
   key — VarRef name, SELF, SELF-rooted field path, or VarRef-rooted
   field path; method-call and indexed-access sources are out of scope
   for the MVP and don't participate.
-Phase 3d — Rule 3 no mutation through other paths while referenced.
+Rule 3 — no mutation through other paths while referenced.
   Folds into the same walk as Rule 2 so it can read the live ref_state.
   While any reference of a source is alive, the source cannot be (a)
   reassigned via `=` / `:=`, (b) called via a known structural-mutation
   method (`append`, `remove`, `clear`, etc.). Fires E6048.
-Phase 3f — Lifetime elision in method signatures (this commit). Fires
+Lifetime elision in method signatures. Fires
   E6049 when a method returns a reference but has two or more REFERENCE
   / MUTABLE REFERENCE parameters — elision can't disambiguate which
   input the return's lifetime ties to. V1 has no explicit lifetime
-  annotations; the dev restructures. (Phase 3e — flow-sensitive
-  pipe-slot narrowing — is deferred and will land alongside Phase 4
-  pipe-destructure LHS parser support.)
-
-See `[[reference-checker-v2-plan]]` (memory) for the 11-phase roadmap.
+  annotations; the dev restructures. Flow-sensitive pipe-slot narrowing
+  is not built yet; it waits on parsing a pipe-destructure LHS.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-# DEAD-CANDIDATE 2026-10-08 — used only by the retired `_collect_method_calls`:
-# from dataclasses import fields as dc_fields, is_dataclass
 
 from compiler.analyze.resolve_names import resolved_of, resolved_table
 from compiler.common.type_reading import head_name
@@ -209,7 +195,7 @@ from compiler.common.ast_nodes import (
     SelfAssignStmt,
 )
 
-# Every loop-statement node the borrow walk iterates to a fixpoint (B3).
+# Every loop-statement node the borrow walk iterates to a fixpoint.
 _LOOP_STMTS = (WhileStmt, ForInStmt, ForStmt, UntilStmt, DoWhileStmt, RepeatStmt)
 
 if TYPE_CHECKING:
@@ -217,12 +203,28 @@ if TYPE_CHECKING:
 
 
 def check_references(program: "Program", index=None) -> None:
-    """Run the reference checker over `program`. No-op under language
-    version 1.x; runs the wired-in rules under 2.0.
+    """Does:    runs the reference checker: Rule 1 (a reference does not outlive its referent),
+             Rules 2 and 3 (shared XOR mutable; no mutation while referenced), the C1 and C3
+             provable-fragment bounds, and the lifetime-elision check on methods and interface
+             signatures.
+    When:    the analyzer pipeline's `check_references` pass (pipeline_definition, family
+             references-ownership); tests/test_mutation_soundness.py.
+    Expects: program: the analyzed Program, carrying `ref_returning_methods`, `modify_method_names`,
+             `call_resolutions` and a verdict ledger, any of them possibly absent. index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the module globals `_program` and `_rule1_scope`; the verdict ledger:
+             LIFETIME_ELISION_CLEAR per method, and the `=@` and receiver claims the walks vouch.
+    Fails:   a source the symbolic-key walk cannot name is not tracked, and C3 skips a callee
+             outside `program.classes`.
+    Errors:  E6046, E6047, E6048, E6049, E6054 and E6055, each fatal, so the build fails; with no
+             CES engine (the pass-unit harness), a ValueError naming the code.
 
-    Phase 3a: skeleton only.
-    Phase 3b: Rule 1 scope-mismatch on `=@` rebind.
-    Phase 3c/3d/3e/3f: pending.
+    Every executable body is walked — METHOD, INIT, extra INIT, CONVERSIONS operator and CLEANUP —
+    and each finding names its class's file: operators were never checked, and every finding named
+    the merged program's file, empty on a multi-file module. Without
+    `modify_method_names` (the pass-unit harness, `--single`) the mutator set is the
+    `_MUTATING_METHODS` floor alone.
     """
     global _program
     _program = program
@@ -233,7 +235,7 @@ def check_references(program: "Program", index=None) -> None:
     ref_returning = getattr(program, "ref_returning_methods", None)
     # B2: the metadata-derived MODIFY name-set (program + deps + kernel
     # baseline), unioned with the `_MUTATING_METHODS` floor. Absent under the
-    # pass-unit harness / `--single` (no Phase E) → the floor alone.
+    # pass-unit harness / `--single` (no MODIFY name-set) → the floor alone.
     metadata_modify = getattr(program, "modify_method_names", None)
     modify_names = (
         frozenset(metadata_modify) | _MUTATING_METHODS if metadata_modify else _MUTATING_METHODS
@@ -242,8 +244,7 @@ def check_references(program: "Program", index=None) -> None:
     _check_call_arg_aliasing(program, source_file, index)  # C3 (fragment bound)
     # Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and
     # CLEANUP. Operators were never checked, and every finding named the merged
-    # program's file, empty on a multi-file module, rather than the class's
-    # (Phase 7 of 11, step 11).
+    # program's file, empty on a multi-file module, rather than the class's.
     for owner, c, body in executable_bodies(index):
         file = getattr(c, "source_file", "") or source_file
         ctx = _RefCtx(file, ref_returning, modify_names)
@@ -255,7 +256,7 @@ def check_references(program: "Program", index=None) -> None:
         _check_rule_2_method(body, params, ctx)
         if type(owner).__name__ == "MethodDecl":
             _check_lifetime_elision(c, owner, file)
-            # The positive branch (Phase 9 of 11, step 4).
+            # The positive branch.
             _ledger = getattr(program, "verdict_ledger", None)
             if _ledger is not None and _ledger.has_entry(owner):
                 from compiler.analyze.acceptance.obligations import LIFETIME_ELISION_CLEAR
@@ -269,26 +270,22 @@ def check_references(program: "Program", index=None) -> None:
             _check_lifetime_elision_sig(sig, source_file)
 
 
-# DEAD-CANDIDATE 2026-10-08 — unreferenced since check_references reads executable_bodies (Phase 7 of 11, step 11). Remove after a clean full-suite run.
-# def _all_inits(c) -> list:
-#     """Return every INIT on class `c` — primary + `extra_inits`."""
-#     out = []
-#     if c.init is not None:
-#         out.append(c.init)
-#     out.extend(getattr(c, "extra_inits", []) or [])
-#     return out
-
-
 # ── Rule 1: references don't outlive referent ────────────────────────
 
 
 def _check_rule_1_method(body, init_params: set[str], source_file: str) -> None:
-    """Walk one method body; track per-binding scope depth; fire E6046
-    on any `=@` rebind whose source has a strictly-narrower scope than
-    the target reference.
+    """Does:    applies Rule 1 to one body: tracks each binding's scope depth and refuses an `=@`
+             rebind whose source has a strictly narrower scope than the target reference.
+    When:    check_references, for each executable body.
+    Expects: body: the statement list. init_params: the names of the body's parameters, which live
+             at method scope (depth 0). source_file: the file to report in.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _walk_stmt.
+    Fails:   never.
+    Errors:  E6046, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
 
-    Parameters live at method scope (depth 0). Variables declared inside
-    nested blocks (IF / WHILE / FOR / MATCH arms) live at increasing
+    Variables declared inside nested blocks (IF / WHILE / FOR / MATCH arms) live at increasing
     depths, popped on block exit.
     """
     binding_depths: dict[str, int] = {p: 0 for p in init_params}
@@ -296,7 +293,16 @@ def _check_rule_1_method(body, init_params: set[str], source_file: str) -> None:
 
 
 def _walk_scope(stmts, binding_depths: dict[str, int], depth: int, source_file: str) -> None:
-    """Walk a block at the given depth; pop bindings declared here on exit."""
+    """Does:    walks a block at the given depth for Rule 1, then pops the bindings it declared.
+    When:    _check_rule_1_method, _walk_stmt and _walk_pipe_body.
+    Expects: stmts: the statement list, or None. binding_depths: name -> declaration depth. depth:
+             this block's depth. source_file: the file to report in.
+    Returns: nothing.
+    Mutates: binding_depths: names declared here are added, then removed on exit.
+    Fails:   does nothing for an empty block.
+    Errors:  E6046, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+    """
     if not stmts:
         return
     # Track names declared at this depth so we can pop them on block exit.
@@ -311,7 +317,24 @@ def _walk_scope(stmts, binding_depths: dict[str, int], depth: int, source_file: 
 def _walk_stmt(
     stmt, binding_depths: dict[str, int], depth: int, source_file: str, declared_here: list[str]
 ) -> None:
-    """Rule 1 step — record bindings, check `=@` rebinds against source scope."""
+    """Does:    takes one Rule 1 step: records a new binding's depth, checks an `=@` rebind against
+             its source's scope, or walks a nested block one level deeper.
+    When:    _walk_scope, for each statement.
+    Expects: stmt: a statement. binding_depths: name -> declaration depth. depth: the current depth.
+             source_file: the file to report in. declared_here: the names this block has declared.
+    Returns: nothing.
+    Mutates: binding_depths and declared_here; the verdict ledger: REBIND_SOURCE_OUTLIVES on a
+             VarDecl or AssignStmt `=@` whose source is judged to outlive it.
+    Fails:   a chained `=@` target is left to other paths; a MultiAssignStmt `=@` is checked but
+             vouches nothing.
+    Errors:  E6046, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+
+    An `=@` to a target this walk does not track (a parameter or a return slot) is judged only for a
+    place rooted at SELF or anchored to one (_outlives_method). MATCH arms are walked through
+    `when_clauses`. Every other block-bearing statement's blocks are derived from its fields, so
+    WHEN IMPLEMENTS arms are reached and no field name is hand-listed.
+    """
     # New binding via VarDecl.
     if isinstance(stmt, VarDecl):
         # Record binding depth BEFORE checking the rebind (the target
@@ -389,8 +412,6 @@ def _walk_stmt(
         return
 
     # MatchStmt — recurse into WHEN-clause bodies + the NONE arm at depth+1.
-    # (Was buggy: read a non-existent `stmt.arms`, so MATCH arms were never
-    # walked — the borrow prover silently skipped them. IR step 35 / §C1.)
     if isinstance(stmt, MatchStmt):
         for wc in getattr(stmt, "when_clauses", None) or []:
             body = getattr(wc, "body", None)
@@ -425,11 +446,10 @@ def _walk_stmt(
 
     # Fallback: recurse into generic block-bearing attributes for any
     # other statement type at depth+1. Includes the value-match NONE/DEFAULT
-    # arms and (below) the CATCH / value-match WHEN clause bodies — previously
-    # unwalked (IR step 35).
+    # arms and (below) the CATCH / value-match WHEN clause bodies.
     # Every other block-bearing statement, its blocks derived from its fields.
     # The hand-listed fields this replaces missed WHEN IMPLEMENTS arms and named
-    # `then_body`, `stmts` and `block`, which no node has (Phase 7 of 11, step 11).
+    # `then_body`, `stmts` and `block`, which no node has.
     for block in statement_blocks(stmt):
         _walk_scope(block, binding_depths, depth + 1, source_file)
 
@@ -439,7 +459,17 @@ _pipe_calls: list = []
 
 
 def _walk_pipe_body(cond, body, binding_depths, depth, source_file) -> None:
-    """Walk a clause's body with its condition's pipe call (if any) in reach of `$=`."""
+    """Does:    walks a clause's body with its condition's pipe call in reach of `$=`.
+    When:    _walk_stmt, for IF, ELIF and WHILE bodies.
+    Expects: cond: the clause's condition. body: its statements. binding_depths, depth, source_file:
+             as _walk_scope takes them.
+    Returns: nothing.
+    Mutates: the module's pipe-call stack: the condition is pushed for the walk and popped after,
+             when it is a MethodCallExpr or an IndexExpr (`IF arr[i] THEN` is `at()`).
+    Fails:   never.
+    Errors:  E6046, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+    """
     pushed = isinstance(cond, (MethodCallExpr, IndexExpr))  # `IF arr[i] THEN` is `at()`
     if pushed:
         _pipe_calls.append(cond)
@@ -451,11 +481,20 @@ def _walk_pipe_body(cond, body, binding_depths, depth, source_file) -> None:
 
 
 def _call_anchors_outlive(call, target_depth: int, binding_depths: dict) -> bool:
-    """A REFERENCE a call returns is anchored, by elision, to its receiver or to a
-    REFERENCE argument (E6049). True when every place it could be anchored to — the
-    receiver (SELF for an implicit-self call) and each argument that is a place —
-    is rooted at SELF or at a tracked binding no narrower than the target. A deeper
-    or untracked root is not judged here (the verify phase's E3040 sees it)."""
+    """Does:    tells whether a REFERENCE a call returns outlives the target: it is anchored, by
+             elision (E6049), to its receiver or a REFERENCE argument.
+    When:    _check_rebind_scope, for a call source or the pipe call behind `$=`.
+    Expects: call: the MethodCallExpr. target_depth: the target reference's depth. binding_depths:
+             name -> declaration depth.
+    Returns: True when every place it could be anchored to — the receiver (SELF for an implicit-self
+             call) and each argument that is a place, limited to REFERENCE, MUTABLE REFERENCE and
+             LOAD parameters when the resolved declaration's arity matches — is rooted at SELF or at
+             a tracked binding no narrower than the target.
+    Mutates: nothing.
+    Fails:   returns False for a deeper or untracked root, which is not judged here (the verify
+             phase's E3040 sees it).
+    Errors:  never.
+    """
     record = (getattr(_program, "call_resolutions", None) or {}).get(call.nid)
     params = list(getattr(record.decl if record is not None else None, "params", None) or [])
     args = list(call.args or [])
@@ -489,11 +528,21 @@ _rule1_scope: "tuple | None" = None  # (body, params) of the body Rule 1 is walk
 
 
 def _outlives_method(source) -> bool:
-    """Does the place `source` names outlive the method — rooted at SELF, at a
-    REFERENCE parameter, or at a local REFERENCE every `=@` binding of which is
-    itself such a place (`cursor =@ .head` … `cursor =@ cursor.next`)? What a
-    return slot may be bound to (Phase 9 of 11, step 4); E6048 owns whether the
-    referent is kept alive while the reference is held."""
+    """Does:    tells whether the place `source` names outlives the method: rooted at SELF, at a
+             REFERENCE parameter, or at a local REFERENCE every `=@` binding of which is itself such
+             a place (`cursor =@ .head` … `cursor =@ cursor.next`).
+    When:    _walk_stmt, for an `=@` to a target the walk does not track (a return slot).
+    Expects: source: the `=@` source expression.
+    Returns: True when anchored as above; for `$=` (a pipe slot), when the enclosing condition's
+             pipe call is anchored.
+    Mutates: nothing.
+    Fails:   returns False outside a Rule 1 walk, for `$=` with no enclosing pipe call, and for a
+             local that owns its value.
+    Errors:  never.
+
+    What a return slot may be bound to; E6048 owns whether the referent is
+    kept alive while the reference is held.
+    """
     if _rule1_scope is None:
         return False
     body, params = _rule1_scope
@@ -510,12 +559,31 @@ def _outlives_method(source) -> bool:
     }
 
     def root_of(expr):
+        """Does:    finds the root of a place: the object under every field read and index.
+        When:    anchored.
+        Expects: expr: a place expression.
+        Returns: the root node (a SelfRef, VarRef, or anything else).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         root = expr.obj if isinstance(expr, IndexExpr) else expr
         while isinstance(root, (FieldAccess, IndexExpr)):
             root = root.obj
         return root
 
     def anchored(expr, seen) -> bool:
+        """Does:    tells whether a place is rooted at SELF, at a REFERENCE parameter, or at a local
+                 whose every binding is an `=@` to such a place.
+        When:    _outlives_method and call_anchored; itself, for a local's bindings.
+        Expects: expr: a place expression. seen: the local names already being judged.
+        Returns: True when anchored; True for a name in `seen` (the loop's own step, judged by its
+                 other bindings).
+        Mutates: nothing.
+        Fails:   returns False for a root that is not a name, or a local that owns its value, which
+                 dies with the method.
+        Errors:  never.
+        """
         root = root_of(expr)
         if isinstance(root, SelfRef):
             return True
@@ -539,6 +607,17 @@ def _outlives_method(source) -> bool:
     def call_anchored(call) -> bool:
         # A call's REFERENCE result is anchored, by elision (E6049), to its receiver
         # or a REFERENCE argument: it outlives the method when every one of them does.
+        """Does:    tells whether a call's REFERENCE result outlives the method: anchored, by
+                 elision (E6049), to its receiver or a REFERENCE argument, every one of which does.
+        When:    _outlives_method, for the pipe call behind `$=`.
+        Expects: call: a MethodCallExpr.
+        Returns: True when every REFERENCE, MUTABLE REFERENCE or LOAD argument and the receiver is a
+                 place that is anchored.
+        Mutates: nothing.
+        Fails:   returns False when the call has no recorded declaration or its arity does not
+                 match.
+        Errors:  never.
+        """
         record = (getattr(_program, "call_resolutions", None) or {}).get(call.nid)
         decl = record.decl if record is not None else None
         if decl is None:
@@ -576,15 +655,25 @@ def _outlives_method(source) -> bool:
 def _check_rebind_scope(
     source, target_depth: int, binding_depths: dict[str, int], source_file: str, line: int
 ) -> bool:
-    """If `source` is a VarRef to a binding whose depth is strictly
-    greater than `target_depth`, fire E6046. True where it judged the source's
-    lifetime and it holds: a tracked binding no narrower than the target, or a
-    place rooted at SELF (which outlives the method). A field or element of a
-    LOCAL is not judged here (gh #535), nor a binding this walk does not track. Source forms other than
-    VarRef (SelfRef/FieldAccess/MethodCallExpr) are bounded by SELF
-    or by method-result lifetimes handled elsewhere — Rule 1's
-    scope-mismatch case is specifically VarRef-source narrower than
-    target."""
+    """Does:    judges an `=@` source's lifetime against the target reference's depth, and refuses a
+             source declared in a strictly narrower scope.
+    When:    _walk_stmt, for each `=@`.
+    Expects: source: the `=@` source expression. target_depth: the target's depth (-1 for an
+             untracked target). binding_depths: name -> declaration depth. source_file, line: where
+             to report.
+    Returns: True where it judged the lifetime and it holds: a tracked binding no narrower than the
+             target, a place rooted at SELF (which outlives the method), an IDENTITY(T) static
+             value, or a call or `$=` whose anchors outlive the target.
+    Mutates: nothing.
+    Fails:   returns False for a source it does not judge: an untracked binding, a root that is not
+             a name, `$=` with no enclosing pipe call.
+    Errors:  E6046 when the source, or the local a field or element of it hangs from, is
+             narrower than the target; fatal, so the build fails; with no CES engine (the pass-unit
+             harness), a ValueError naming the code.
+
+    Rule 1's scope-mismatch case is specifically a VarRef source narrower than the target; other
+    source forms are bounded by SELF or by method-result lifetimes handled elsewhere.
+    """
     if isinstance(source, MethodCallExpr):
         return _call_anchors_outlive(source, target_depth, binding_depths)
     if type(source).__name__ == "IdentityExpr":
@@ -616,7 +705,7 @@ def _check_rebind_scope(
             return False
         if isinstance(root, SelfRef):
             return True
-        # A field or element of a local lives only as long as the local (gh #535):
+        # A field or element of a local lives only as long as the local:
         # judged by the local's depth exactly as a bare VarRef source is.
         if not isinstance(root, VarRef):
             return False
@@ -647,7 +736,15 @@ def _check_rebind_scope(
 
 
 def _vouch_claim(stmt, claim: str) -> None:
-    """Vouch one of the `=@` source claims this checker judges (Phase 9 of 11, step 4)."""
+    """Does:    vouches one of the `=@` source claims this checker judges.
+    When:    _walk_stmt (REBIND_SOURCE_OUTLIVES) and _step_rule2 (REBIND_SOURCE_NOT_A_REFERENCE).
+    Expects: stmt: the VarDecl or AssignStmt. claim: the obligation's name.
+    Returns: nothing.
+    Mutates: the verdict ledger: one discharge.
+    Fails:   does nothing when no ledger is open, or the statement has no entry or does not owe the
+             claim.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(stmt) or not ledger.entry_of(stmt).owes(claim):
         return
@@ -665,17 +762,17 @@ _REF_MUT = "mut"
 
 # Fallback structural-mutation method names for collection sources. Used
 # by Rule 3 to flag a `coll->append(...)`-style call on a source that has
-# live references. As of B2 (IR step 38) this is only the BASELINE — the
+# live references. This is only the BASELINE — the
 # real mutator set is the metadata-derived MODIFY name-set computed by
 # `analyzer._collect_modify_method_names` (program + deps + kernel baseline)
 # and threaded in via `_RefCtx.modify_names`. This list is retained as the
 # floor for contexts that never ran analyze/module_checks.analyze_module (the pass-unit
 # harness, `--single` mode), where `program.modify_method_names` is absent.
 #
-# MOVED to `compiler/common/mutation.py` (gh #191): `verify/loan_flow.py` now needs the
+# MOVED to `compiler/common/mutation.py`: `verify/loan_flow.py` now needs the
 # same floor to fire on a mutation of a RETAINED borrow, and `verify/` has zero
-# imports from `analyze/`. Two copies of a name list is the shape that produced
-# gh #207 and gh #209 — one side goes stale, silently. Alias kept so this
+# imports from `analyze/`. Two copies of a name list is a shape where
+# one side goes stale, silently. Alias kept so this
 # module's own references read unchanged.
 _MUTATING_METHODS: frozenset[str] = _mutation.STRUCTURAL_MUTATION_METHODS
 
@@ -697,26 +794,38 @@ class _RefCtx:
     __slots__ = ("source_file", "ref_returning", "modify_names")
 
     def __init__(self, source_file: str, ref_returning=None, modify_names=None):
+        """Does:    bundles the per-call facts the Rule 2 / 3 walk reads.
+        When:    check_references, once per executable body.
+        Expects: source_file: the file to report in. ref_returning: the REFERENCE-returning method
+                 names, or None. modify_names: the effective mutator names, or None for
+                 the `_MUTATING_METHODS` floor.
+        Returns: nothing.
+        Mutates: self.
+        Fails:   never.
+        Errors:  never.
+        """
         self.source_file = source_file
         self.ref_returning = ref_returning
         self.modify_names = modify_names or _MUTATING_METHODS
 
 
 def _check_rule_2_method(body, params, ctx: "_RefCtx") -> None:
-    """Walk one method body; track per-source reference holders; fire
-    E6047 on any new `=@` that violates shared-XOR-mutable.
+    """Does:    applies Rules 2 and 3 to one body: tracks each source's live reference holders,
+             refuses an `=@` that breaks shared-XOR-mutable, and refuses a mutation of a referenced
+             source.
+    When:    check_references, for each executable body.
+    Expects: body: the statement list. params: the body's Param nodes (a bare string is skipped).
+             ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: the verdict ledger, through the walk.
+    Fails:   never.
+    Errors:  E6047, E6048 and E6054, each fatal, so the build fails; with no CES engine (the
+             pass-unit harness), a ValueError naming the code.
 
-    State:
-      - `ref_state[source_key]` is a dict { binding_name → kind } where
-        kind ∈ {"ref", "mut"}.
-      - `bindings[binding_name]` records (source_key, kind, depth) so a
-        rebind or scope-exit can remove the binding from its old source.
-
-    Branching scopes (IF/MATCH/WHILE/FOR) are walked with a saved
-    snapshot of `ref_state` / `bindings` and restored afterwards — a
-    reference acquired inside a branch doesn't leak into the post-branch
-    state. This is a conservative MVP; full join-point analysis comes
-    when the analyzer-pass plan needs it.
+    `ref_state[source_key]` maps each binding name to its kind ("ref" or "mut"); `bindings[name]`
+    records (source_key, kind, depth) so a rebind or scope exit can remove the binding from its old
+    source. Reference parameters are seeded into `bindings` only, as `param:<name>`, so an `=@`
+    whose source is one is recognised as a chain (C1) without touching shared-XOR-mutable.
     """
     ref_state: dict[str, dict[str, str]] = {}
     bindings: dict[str, tuple[str, str, int]] = {}
@@ -734,18 +843,33 @@ def _check_rule_2_method(body, params, ctx: "_RefCtx") -> None:
 
 
 def _fire(code: int, source_file: str, line: int, msg: str, at=None) -> None:
-    """Fire a hard reference diagnostic in both run contexts: report through CES
-    on a real compile, and raise ValueError (naming the code) under the pass-unit
-    harness where `ces._ces is None`."""
+    """Does:    reports a hard reference diagnostic and stops the pass.
+    When:    _check_no_ref_chain (E6054) and _check_call_arg_aliasing (E6055).
+    Expects: code: the diagnostic number. source_file, line: where to report. msg: the message when
+             no engine is active. at: the node to span, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code>, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+    """
     if ces._ces:
         ces._ces.report_fatal(code, source_file, line, at=at)
     raise ValueError(f"line {line}: {msg} See E{code}.")
 
 
 def _check_no_ref_chain(source, bindings, source_file: str, line: int) -> None:
-    """C1 (provable-fragment bound): a `=@` whose source is itself a REFERENCE
-    binding (a reference-to-reference chain) creates two keys for one referent,
-    which the symbolic-key prover cannot relate. Forbid it (E6054)."""
+    """Does:    refuses an `=@` whose source is itself a REFERENCE binding: a reference-to-reference
+             chain gives one referent two keys the symbolic-key prover cannot relate (C1).
+    When:    _step_rule2, for a VarDecl or AssignStmt `=@`.
+    Expects: source: the `=@` source. bindings: the walk's reference bindings, reference parameters
+             included. source_file, line: where to report.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing unless the source is a VarRef naming a binding.
+    Errors:  E6054, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+    """
     if isinstance(source, VarRef) and source.name in bindings:
         _fire(
             6054,
@@ -759,39 +883,25 @@ def _check_no_ref_chain(source, bindings, source_file: str, line: int) -> None:
 
 # ── C3 (provable-fragment bound): call-argument aliasing ─────────────────────
 
-# DEAD-CANDIDATE 2026-10-08 — unreferenced since the aliasing check reads its calls off the node index (Phase 7 of 11, step 11). Remove after a clean full-suite run.
-# def _collect_method_calls(node, acc, visited):
-#     """Reflectively collect every MethodCallExpr reachable from `node`. Cycle-safe
-#     via an id() visited-set (a non-keying intra-walk identity, whitelisted in
-#     test_nid_grep_zero)."""
-#     if node is None:
-#         return
-#     oid = id(node)
-#     if oid in visited:
-#         return
-#     if isinstance(node, MethodCallExpr):
-#         visited.add(oid)
-#         acc.append(node)
-#         _collect_method_calls(node.obj, acc, visited)
-#         for a in (node.args or []):
-#             _collect_method_calls(a, acc, visited)
-#         return
-#     if isinstance(node, (list, tuple)):
-#         for x in node:
-#             _collect_method_calls(x, acc, visited)
-#         return
-#     if is_dataclass(node):
-#         visited.add(oid)
-#         for f in dc_fields(node):
-#             _collect_method_calls(getattr(node, f.name, None), acc, visited)
-
 
 def _check_call_arg_aliasing(program, source_file: str, index=None) -> None:
-    """C3: forbid passing the SAME place to two MUTABLE REFERENCE parameters of
-    one call — the prover can't relate two aliases of one referent across a call.
-    Sound only where the callee is resolvable: the receiver's type comes from
-    `program.expr_types` (so the right overload is picked); cross-module callees
-    (not in program.classes) are skipped — the residual is documented."""
+    """Does:    refuses a call that passes the SAME place to two MUTABLE REFERENCE parameters: the
+             prover cannot relate two aliases of one referent across a call (C3).
+    When:    check_references, before the per-body walks.
+    Expects: program: the Program. source_file: the fallback file. index: the node index, or None to
+             build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing without resolved expression types; skips a call whose receiver's class is
+             not one of `program.classes` (cross-module callees, the documented residual) or whose
+             arguments have no source key.
+    Errors:  E6055, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+
+    Sound only where the callee is resolvable: the receiver's type comes from the resolved types, so
+    the right overload is picked. Every call in every executable body is checked, CLEANUP and
+    CONVERSIONS operators included.
+    """
     expr_types = resolved_table(program, index)
     if expr_types is None:
         return
@@ -804,7 +914,7 @@ def _check_call_arg_aliasing(program, source_file: str, index=None) -> None:
             for m in c.methods
         }
     # Every call in every executable body, CLEANUP and CONVERSIONS operators
-    # included — they were never checked (Phase 7 of 11, step 11).
+    # included.
     index = index_for(program, index, source_file)
     for entry, _owner, _cls in owned(index, "MethodCallExpr"):
         call = entry.node
@@ -832,7 +942,17 @@ def _check_call_arg_aliasing(program, source_file: str, index=None) -> None:
 
 
 def _walk_rule2(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:
-    """Walk a block for Rules 2 + 3; drop block-scoped bindings on exit."""
+    """Does:    walks a block for Rules 2 and 3, then drops the bindings it declared from both
+             tables.
+    When:    _check_rule_2_method, _walk_with_snapshot, _walk_loop_fixpoint and _walk_try.
+    Expects: stmts: the statement list, or None. bindings, ref_state: the walk's tables. depth: this
+             block's depth. ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: bindings and ref_state.
+    Fails:   does nothing for an empty block.
+    Errors:  E6047, E6048 and E6054, each fatal, so the build fails; with no CES engine (the
+             pass-unit harness), a ValueError naming the code.
+    """
     if not stmts:
         return
     declared_here: list[str] = []
@@ -854,7 +974,24 @@ def _walk_rule2(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:
 def _step_rule2(
     stmt, bindings, ref_state, depth: int, ctx: "_RefCtx", declared_here: list[str]
 ) -> None:
-    """One step of Rules 2 + 3 — register a reference, mutate, or recurse."""
+    """Does:    takes one Rules 2 / 3 step: checks the statement for a mutation of a referenced
+             source, then registers an `=@` reference, rebinds one, or walks a nested block.
+    When:    _walk_rule2, for each statement.
+    Expects: stmt: a statement. bindings, ref_state: the walk's tables. depth: the current depth.
+             ctx: the _RefCtx. declared_here: the names this block has declared.
+    Returns: nothing.
+    Mutates: bindings, ref_state and declared_here; the verdict ledger:
+             REBIND_SOURCE_NOT_A_REFERENCE on a VarDecl or AssignStmt `=@`, and
+             RECEIVER_NOT_BORROWED through _check_rule_3.
+    Fails:   a source with no symbolic key is not tracked; a rebound name whose new source has none
+             is dropped from the tables; a chained `=@` target is skipped.
+    Errors:  E6047, E6048 and E6054, each fatal, so the build fails; with no CES engine (the
+             pass-unit harness), a ValueError naming the code.
+
+    Branches (IF, MATCH, and every other block-bearing statement) are walked with a saved snapshot;
+    a TRY goes through _walk_try and a loop through _walk_loop_fixpoint. An AssignStmt rebind keeps
+    the binding's old kind.
+    """
     source_file = ctx.source_file
     ref_returning = ctx.ref_returning
     # Rule 3 (this step): before processing the `=@` machinery, check
@@ -984,17 +1121,26 @@ def _step_rule2(
         return
 
     # Generic fallback — recurse into any block-bearing attributes, including
-    # value-match NONE/DEFAULT arms and CATCH / value-match WHEN clause bodies
-    # (previously unwalked — IR step 35).
-    # Every other block-bearing statement, its blocks derived from its fields
-    # (WHEN IMPLEMENTS arms were missed; Phase 7 of 11, step 11).
+    # value-match NONE/DEFAULT arms, CATCH / value-match WHEN clause bodies and
+    # WHEN IMPLEMENTS arms: every block-bearing statement, its blocks derived
+    # from its fields.
     for block in statement_blocks(stmt):
         _walk_with_snapshot(block, bindings, ref_state, depth + 1, ctx)
 
 
 def _walk_with_snapshot(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:
-    """Walk a branch with a saved snapshot of state. The branch's
-    reference acquisitions don't leak past the branch end."""
+    """Does:    walks a branch with a saved snapshot of the state, so the branch's reference
+             acquisitions do not leak past its end.
+    When:    _step_rule2, for IF, ELIF, ELSE, MATCH arms and every other block; _walk_try, for CATCH
+             and FINALLY.
+    Expects: stmts: the branch's statements. bindings, ref_state: the walk's tables. depth: the
+             branch's depth. ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: bindings and ref_state: changed by the walk, then put back to the snapshot.
+    Fails:   never.
+    Errors:  E6047, E6048 and E6054, each fatal, so the build fails; with no CES engine (the
+             pass-unit harness), a ValueError naming the code.
+    """
     saved_bindings = {k: v for k, v in bindings.items()}
     saved_state = {k: dict(v) for k, v in ref_state.items()}
     _walk_rule2(stmts, bindings, ref_state, depth, ctx)
@@ -1013,9 +1159,15 @@ def _walk_with_snapshot(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") 
 
 
 def _loop_state_sig(bindings: dict, ref_state: dict):
-    """A hashable snapshot of the borrow state — used to detect when the loop
-    body walk has reached a fixpoint. `bindings` values are `(src, kind, depth)`
-    tuples (hashable); `ref_state` slots are `{name: kind}` dicts."""
+    """Does:    snapshots the borrow state in hashable form, to detect when a loop body's walk
+             reaches a fixpoint.
+    When:    _walk_loop_fixpoint, before and after each walk.
+    Expects: bindings: name -> (source, kind, depth). ref_state: source -> {name: kind}.
+    Returns: a pair of frozensets.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     b = frozenset(bindings.items())
     r = frozenset((k, frozenset(slot.items())) for k, slot in ref_state.items())
     return (b, r)
@@ -1028,23 +1180,25 @@ _LOOP_FIXPOINT_CAP = 8
 
 
 def _walk_loop_fixpoint(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:
-    """B3 (IR step 39): walk a loop body to a fixpoint instead of the MVP
-    snapshot-and-restore.
+    """Does:    walks a loop body to a fixpoint instead of once from the pre-loop state,
+             then restores the pre-loop state.
+    When:    _step_rule2, for every loop statement.
+    Expects: stmts: the loop body. bindings, ref_state: the walk's tables. depth: the body's depth.
+             ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: bindings and ref_state: changed by the walks, then restored to the pre-loop state.
+    Fails:   stops re-walking after _LOOP_FIXPOINT_CAP walks; that bounds the walks and never causes
+             a false positive.
+    Errors:  E6047, E6048 and E6054, each fatal, so the build fails; with no CES engine (the
+             pass-unit harness), a ValueError naming the code.
 
-    `_walk_rule2` already drops body-block-scoped bindings at block exit, so a
-    re-walk naturally carries only references DECLARED OUTSIDE the loop and
-    REBOUND inside (e.g. MessageBroker's `cursor =@ cursor.next`). Re-walking with
-    those carried makes a mutation at the top of the body — which would hit the
-    rebound reference on the *next* iteration — visible (the single MVP walk,
-    starting each time from the pre-loop state, misses it).
-
-    Iterate until the borrow state stops changing (MessageBroker converges in 2 walks
-    once the rebound source-key reproduces), bounded by `_LOOP_FIXPOINT_CAP`.
-
-    Post-loop state = the pre-loop state (the loop may run 0 times, so block-
-    scoped body references are not live afterwards). Propagating an outer-ref
-    rebind PAST the loop (the 0-vs-N-iteration merge) is a documented residual,
-    kept out to preserve precision=1.0 — same conservative stance as C4.
+    `_walk_rule2` drops body-scoped bindings at block exit, so a re-walk carries only references
+    DECLARED OUTSIDE the loop and REBOUND inside (MessageBroker's `cursor =@ cursor.next`).
+    Re-walking with those carried makes a mutation at the top of the body — which would hit the
+    rebound reference on the *next* iteration — visible. MessageBroker converges in 2 walks once the
+    rebound source key reproduces. Post-loop state is the pre-loop state (the loop may run 0 times);
+    propagating an outer-ref rebind PAST the loop (the 0-vs-N-iteration merge) is a documented
+    residual, kept out to preserve precision=1.0 — the same conservative stance as C4.
     """
     saved_bindings = {k: v for k, v in bindings.items()}
     saved_state = {k: dict(v) for k, v in ref_state.items()}
@@ -1063,9 +1217,16 @@ def _walk_loop_fixpoint(stmts, bindings, ref_state, depth: int, ctx: "_RefCtx") 
 
 
 def _merge_borrow_state(bindings: dict, ref_state: dict, other_b: dict, other_s: dict) -> None:
-    """Union the `other_*` borrow state INTO `bindings`/`ref_state` in place.
-    A reference present on a source in either state is live on that source in
-    the result — used to model a handler reached from multiple predecessors."""
+    """Does:    unions another borrow state into this one: a reference live on a source in either
+             state is live in the result.
+    When:    _walk_try, modelling a handler reached from several predecessors.
+    Expects: bindings, ref_state: the state to merge into. other_b, other_s: the state to
+             merge from.
+    Returns: nothing.
+    Mutates: bindings and ref_state: entries from the other state are added where absent.
+    Fails:   never.
+    Errors:  never.
+    """
     for src_key, slot in other_s.items():
         dst = ref_state.setdefault(src_key, {})
         for name, kind in slot.items():
@@ -1075,34 +1236,28 @@ def _merge_borrow_state(bindings: dict, ref_state: dict, other_b: dict, other_s:
 
 
 def _walk_try(stmt, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:
-    """B4 (IR step 40): consume the CFG exceptional (unwind) edges.
+    """Does:    walks a TRY with its exceptional edges: the body from the pre-TRY
+             state, then each CATCH and FINALLY against that state merged with the pre-TRY one, then
+             restores the pre-TRY state.
+    When:    _step_rule2, for a TryStmt.
+    Expects: stmt: the TryStmt. bindings, ref_state: the walk's tables. depth: the current depth.
+             ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: bindings and ref_state: changed by the walks, then restored to the pre-TRY state.
+    Fails:   never.
+    Errors:  E6047, E6048 and E6054, each fatal, so the build fails; with no CES engine (the
+             pass-unit harness), a ValueError naming the code.
 
-    A CATCH / FINALLY block is reached not only from the normal end of the TRY
-    body but from the EXCEPTIONAL edge out of any potentially-throwing statement
-    inside it (cfg.py `EDGE_EXCEPTIONAL`). So a reference DECLARED OUTSIDE the
-    TRY and REBOUND inside it — before a throw — is live on its rebound source
-    along that edge. The old structural walk handled the three blocks
-    independently from the pre-TRY state, missing this.
-
-    Walk the TRY body from the pre-TRY state (its block-scoped references are
-    dropped at block exit by `_walk_rule2`, so only outer-ref rebinds survive),
-    then merge the pre-TRY state back in so a rebound reference is live on BOTH
-    its pre-TRY and rebound sources, and walk each CATCH + FINALLY against that
-    merged (exceptional) state. Post-TRY state = pre-TRY (every reference
-    introduced in TRY/CATCH/FINALLY is block-scoped).
-
-    When nothing is rebound (the entire current corpus — no `=@` inside any TRY
-    body), the merge is a no-op and this is identical to the structural walk.
-
-    Known imprecision (no silent limit): the merge over-approximates by treating
-    *every* TRY-body statement as a potential throw point, so a rebound reference
-    is modeled as live on its original source too — even when the rebind precedes
-    every throwing statement (where the original source is in fact free in the
-    handler). This is sound (it can only over-reject, never miss) and is
-    invisible on the current corpus. The precise version is throw-point-aware:
-    consume cfg.py's per-statement `EDGE_EXCEPTIONAL` edges so the handler-in
-    state is the union of borrow states only at *actual* throw points — deferred
-    to the Step-2 IR, where the borrow walk is reformulated as CFG dataflow.
+    A CATCH / FINALLY block is reached not only from the normal end of the TRY body but from the
+    EXCEPTIONAL edge out of any potentially-throwing statement inside it (cfg.py
+    `EDGE_EXCEPTIONAL`), so a reference DECLARED OUTSIDE the TRY and REBOUND inside it — before a
+    throw — is live on its rebound source along that edge. When nothing is rebound (the entire
+    current corpus — no `=@` inside any TRY body) the merge is a no-op. Known imprecision (no silent
+    limit): the merge treats *every* TRY-body statement as a potential throw point, so a rebound
+    reference is modelled as live on its original source too, even when the rebind precedes every
+    throwing statement. This is sound (it can only over-reject, never miss) and is invisible on the
+    current corpus; the throw-point-aware version is deferred to the Step-2 IR, where the borrow
+    walk is reformulated as CFG dataflow.
     """
     saved_b = {k: v for k, v in bindings.items()}
     saved_s = {k: dict(v) for k, v in ref_state.items()}
@@ -1129,8 +1284,19 @@ def _walk_try(stmt, bindings, ref_state, depth: int, ctx: "_RefCtx") -> None:
 def _check_xor_and_register(
     name: str, new_kind: str, src_key: str, ref_state: dict, source_file: str, line: int, at=None
 ) -> None:
-    """Enforce shared-XOR-mutable against the current holders of
-    `src_key`, then register the new binding."""
+    """Does:    enforces shared-XOR-mutable against the current holders of `src_key`, then registers
+             the new binding.
+    When:    _step_rule2, for each `=@` reference with a source key.
+    Expects: name: the new binding. new_kind: "ref" or "mut". src_key: the source's symbolic key.
+             ref_state: source -> {name: kind}. source_file, line: where to report. at: the new
+             reference's source expression, or None.
+    Returns: nothing.
+    Mutates: ref_state: the binding is added under its source.
+    Fails:   never.
+    Errors:  E6047 (mutable_while_mutable, mutable_while_shared or shared_while_mutable), fatal, so
+             the build fails; with no CES engine (the pass-unit harness), a ValueError naming the
+             code.
+    """
     slot = ref_state.get(src_key, {})
     others = {n: k for n, k in slot.items() if n != name}
     has_mut = any(k == _REF_MUT for k in others.values())
@@ -1154,11 +1320,21 @@ def _check_xor_and_register(
 def _fire_e6047(
     source_file: str, line: int, src_key: str, others: dict, new_kind: str, situation: str, at=None
 ) -> None:
-    """Fire E6047 — shared XOR mutable violation; route through CES then raise.
+    """Does:    reports a shared-XOR-mutable violation, naming the references still alive over the
+             same source.
+    When:    _check_xor_and_register.
+    Expects: source_file, line: where to report. src_key: the source's key. others: the other
+             holders, name -> kind. new_kind: the new reference's kind. situation: the E6047
+             situation. at: the new reference's SOURCE expression, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6047, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
 
-    `at` is the new reference's SOURCE expression: it carries the file and the
-    span. Without it the report read `at :14:0` — no file (a module build's
-    program-level source_file is empty) and no column (2026-09-23)."""
+    `at` carries the file and the span. Without it the report read `at :14:0` — no file (a module
+    build's program-level source_file is empty) and no column.
+    """
     if ces._ces:
         holders = ", ".join(
             f"`{n}` ({'MUTABLE REFERENCE' if k == _REF_MUT else 'REFERENCE'})"
@@ -1187,7 +1363,14 @@ def _fire_e6047(
 
 
 def _ref_kind_of(typeref) -> str | None:
-    """Return 'mut' / 'ref' / None for the type's reference shape."""
+    """Does:    reads a type's reference shape.
+    When:    _check_rule_2_method, _check_call_arg_aliasing and _step_rule2.
+    Expects: typeref: a TypeRef, or None.
+    Returns: "mut" for MUTABLE REFERENCE, "ref" for REFERENCE; None otherwise.
+    Mutates: nothing.
+    Fails:   returns None for None or a non-reference type.
+    Errors:  never.
+    """
     if typeref is None:
         return None
     if getattr(typeref, "is_mutable_reference", False):
@@ -1198,30 +1381,24 @@ def _ref_kind_of(typeref) -> str | None:
 
 
 def _source_key(expr, ref_returning: set | None = None) -> str | None:
-    """Derive a string key identifying the source storage location.
-    Returns None when the source shape isn't statically pinned.
+    """Does:    derives a string key identifying the storage a source names.
+    When:    _step_rule2, _check_call_arg_aliasing, _check_rule_3 and _check_buried_mutations;
+             itself, for a base; tests/test_b1_source_key.py.
+    Expects: expr: an expression. ref_returning: the REFERENCE-returning method names, or None.
+    Returns: `var:<name>` for a local or parameter; `self`; `self.f.g…` or `var:<name>.f.g…` for a
+             field chain; `<base>[#<n>]` for a constant-index subscript; `<recv>-><m>()` for a
+             no-arg call of a REFERENCE-returning method. None when the source is not
+             statically pinned.
+    Mutates: nothing.
+    Fails:   returns None for any other shape.
+    Errors:  never.
 
-    Keys:
-      - `var:<name>`               — bare local / parameter
-      - `self`                     — SELF
-      - `self.f.g...`              — SELF-rooted field chain
-      - `var:<name>.f.g...`        — local-rooted field chain
-      - `<base>[#<n>]`             — constant-index subscript (B1). The index
-                                     MUST be an integer literal; a DYNAMIC index
-                                     (`coll[i]`, `coll[.cursor]`, `coll[.len-1]`)
-                                     stays None — that is the C4 case, bounded
-                                     by iterator-locking and deferred to Step 3,
-                                     never tracked here. (This is what keeps the
-                                     kernel's `Array.swap`, which holds two refs
-                                     `=@ .data[i]`/`=@ .data[j]` over a mutation,
-                                     from being falsely rejected.)
-      - `<recv>-><m>()`            — no-arg call of a REFERENCE-returning method
-                                     (B1). Same receiver + same ref-returning
-                                     method + no args ⇒ the same receiver-owned
-                                     storage, so this is a sound identity. Needs
-                                     the `ref_returning` method-name set; without
-                                     it (or for a non-ref-returning / arg-bearing
-                                     call) the source stays None.
+    A DYNAMIC index (`coll[i]`, `coll[.cursor]`, `coll[.len-1]`) stays None — that is the C4 case,
+    bounded by iterator-locking and left open until `noalias` is emitted, never tracked here. That
+    is what keeps the kernel's `Array.swap`, which holds two refs `=@ .data[i]`/`=@ .data[j]` over
+    a mutation, from being falsely rejected. Same receiver + same ref-returning method + no args
+    means the same receiver-owned storage, so the call key is a sound identity; without the
+    `ref_returning` set, or for a non-ref-returning or arg-bearing call, the source stays None.
     """
     if isinstance(expr, VarRef):
         return f"var:{expr.name}"
@@ -1265,27 +1442,26 @@ def _source_key(expr, ref_returning: set | None = None) -> str | None:
 
 
 def _check_rule_3(stmt, ref_state: dict, ctx: "_RefCtx") -> None:
-    """At a statement, look for mutations of any source key that has
-    live references in `ref_state`. Fire E6048 on hit.
+    """Does:    applies Rule 3 at a statement: refuses a mutation of a source that has live
+             references.
+    When:    _step_rule2, before anything else in each step.
+    Expects: stmt: a statement. ref_state: source -> {name: kind}. ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: the verdict ledger: RECEIVER_NOT_BORROWED for a statement call whose receiver it can
+             name and no live reference holds, and through _check_buried_mutations.
+    Fails:   does nothing for an `=@` (a rebind does not mutate the source) or a chained assignment.
+    Errors:  E6048 (assignment, mutator_call) for `s = …` / `s := …` on a tracked source, a
+             statement call `s->m(…)` whose name is in ctx.modify_names, and a mutating call buried
+             in an expression; fatal, so the build fails; with no CES engine (the pass-unit
+             harness), a ValueError naming the code.
 
-    Covered mutation shapes:
-      - AssignStmt on a tracked source (`s = ...`, `s := ...`) where
-        the operator is not `=@` (rebind doesn't mutate the source).
-      - ExprStmt wrapping `s->mutator(...)` where mutator is a MODIFY
-        method. B2 (IR step 38): `ctx.modify_names` is the metadata-derived
-        set of `MODIFY METHOD` names (program + deps + kernel baseline),
-        not a hand-maintained list — so a `.ev`-declared MODIFY method is
-        recognised as a mutator without being enumerated here.
-
-    Out of scope (deferred; analyzer-pass plan):
-      - Receiver-class-aware dispatch (a same-named non-MODIFY method on a
-        different class also matches — name-only, like the iterator-lock
-        check; acceptable since the receiver-identity is pinned by source-key).
-      - Field writes that overwrite a tracked source's storage.
-
-    A mutation buried inside an expression — an IF / WHILE condition, a RETURN
-    value, an initializer, an argument — is checked too (gh #530): the call
-    mutates the source exactly as it would as a statement.
+    Mutators are matched by name, from `ctx.modify_names`: the metadata-derived MODIFY set (program
+    + deps + kernel baseline), so a `.ev`-declared MODIFY method is recognised
+    without being enumerated. Out of scope (deferred): receiver-class-aware dispatch for the
+    statement call (a same-named non-MODIFY method on a different class also matches; acceptable
+    since the receiver identity is pinned by source key), and field writes that overwrite a tracked
+    source's storage. A mutation buried inside an expression — an IF / WHILE condition, a RETURN
+    value, an initializer, an argument — is checked too.
     """
     source_file = ctx.source_file
     _check_buried_mutations(stmt, ref_state, ctx)
@@ -1315,7 +1491,7 @@ def _check_rule_3(stmt, ref_state: dict, ctx: "_RefCtx") -> None:
         if isinstance(expr, MethodCallExpr):
             _held = _source_key(expr.obj, ctx.ref_returning)
             if _held is not None and not ref_state.get(_held):
-                # The positive branch (Phase 9 of 11, step 4): a receiver this rule
+                # The positive branch: a receiver this rule
                 # can name, and no live REFERENCE holds it. A receiver it cannot name,
                 # or a call inside an expression, is not judged here.
                 _vouch_not_borrowed(expr)
@@ -1335,11 +1511,20 @@ def _check_rule_3(stmt, ref_state: dict, ctx: "_RefCtx") -> None:
                 )
 
 
-# The program under analysis, for the proof a call vouches (Phase 9 of 11, step 4).
+# The program under analysis, for the proof a call vouches.
 _program = None
 
 
 def _vouch_not_borrowed(call) -> None:
+    """Does:    vouches that no live reference holds a call's receiver.
+    When:    _check_rule_3 and _check_buried_mutations, in their positive branches.
+    Expects: call: a MethodCallExpr.
+    Returns: nothing.
+    Mutates: the verdict ledger: RECEIVER_NOT_BORROWED.
+    Fails:   does nothing when no ledger is open, or the call has no entry or does not owe the
+             claim.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if (
         ledger is None
@@ -1354,8 +1539,17 @@ def _vouch_not_borrowed(call) -> None:
 
 
 def _buried_expressions(stmt) -> list:
-    """The expressions a statement evaluates in place, excluding the call an
-    ExprStmt IS (the statement arm below judges that one) and an `=@` source."""
+    """Does:    lists the expressions a statement evaluates in place, for the buried-mutation check.
+    When:    _check_buried_mutations.
+    Expects: stmt: a statement.
+    Returns: an ExprStmt's call receiver and arguments (the call it IS is the statement arm's), or
+             its expression; IF / ELIF and WHILE conditions; a VarDecl initializer; an assignment's
+             or RETURN's value; an indexed assignment's value and index; a multi-assignment's right
+             side. Empty for an `=@` (its source is not evaluated) and any other statement.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(stmt, ExprStmt):
         call = getattr(stmt, "expr", None)
         if isinstance(call, MethodCallExpr):
@@ -1382,7 +1576,14 @@ def _buried_expressions(stmt) -> list:
 
 
 def _calls_within(expr):
-    """Every method call inside `expr`, at any depth; a lambda body is not entered."""
+    """Does:    yields every method call inside an expression, at any depth, outer ones first.
+    When:    _check_buried_mutations.
+    Expects: expr: an expression, a list or tuple, or anything else.
+    Returns: a generator of MethodCallExpr nodes.
+    Mutates: nothing.
+    Fails:   yields nothing for a non-dataclass; a lambda body is not entered.
+    Errors:  never.
+    """
     from dataclasses import fields, is_dataclass
 
     if isinstance(expr, (list, tuple)):
@@ -1400,17 +1601,36 @@ def _calls_within(expr):
 
 
 def _mutates(call) -> bool:
-    """Whether a buried call mutates its receiver, asked of the receiver's own class:
-    a MODIFY method of that name there (the statement arm matches names alone, and
-    a buried `arr->size()` would match `File.size()`, which is MODIFY). A receiver
-    whose class does not resolve falls back to the structural mutators."""
+    """Does:    tells whether a buried call mutates its receiver: the first half of
+             _mutation_verdict.
+    When:    no caller in the compiler or its tests.
+    Expects: call: a MethodCallExpr.
+    Returns: True when the call mutates its receiver, as _mutation_verdict judges it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Asked of the receiver's own class: a MODIFY method of that name there (the statement arm matches
+    names alone, and a buried `arr->size()` would match `File.size()`, which is MODIFY). A receiver
+    whose class does not resolve falls back to the structural mutators.
+    """
     mutates, _known = _mutation_verdict(call)
     return mutates
 
 
 def _mutation_verdict(call) -> "tuple[bool, bool]":
-    """(whether the call mutates its receiver, whether the receiver's class
-    resolved — so that a False is known rather than a name-list fallback)."""
+    """Does:    judges whether a call mutates its receiver, and whether that answer is known.
+    When:    _check_buried_mutations, for each buried call; _mutates.
+    Expects: call: a MethodCallExpr.
+    Returns: (mutates, known): from the recorded declaration's `is_modify` when the call resolved to
+             a method (inherited, or through T's qualifier); else from the receiver's class,
+             interface (a lens) or primitive backing class; known is False when the answer falls
+             back to the `_MUTATING_METHODS` name list.
+    Mutates: nothing.
+    Fails:   falls back to the name list when the receiver's class does not resolve or does not
+             declare the method.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import resolved_of, resolved_table
     from compiler.common.type_reading import head_name
     from compiler.common import primitives
@@ -1443,6 +1663,17 @@ def _mutation_verdict(call) -> "tuple[bool, bool]":
 
 
 def _check_buried_mutations(stmt, ref_state: dict, ctx: "_RefCtx") -> None:
+    """Does:    refuses a mutating call, buried in a statement's expressions, on a source that has
+             live references.
+    When:    _check_rule_3, first.
+    Expects: stmt: a statement. ref_state: source -> {name: kind}. ctx: the _RefCtx.
+    Returns: nothing.
+    Mutates: the verdict ledger: RECEIVER_NOT_BORROWED for a call known not to mutate, or a mutating
+             call whose receiver it names and no live reference holds.
+    Fails:   a call whose receiver has no source key is not judged.
+    Errors:  E6048 (mutator_call), fatal, so the build fails; with no CES engine (the pass-unit
+             harness), a ValueError naming the code.
+    """
     for expr in _buried_expressions(stmt):
         for call in _calls_within(expr):
             mutates, known = _mutation_verdict(call)
@@ -1471,7 +1702,17 @@ def _check_buried_mutations(stmt, ref_state: dict, ctx: "_RefCtx") -> None:
 def _fire_e6048(
     source_file: str, line: int, src_key: str, holders: dict, mutation: str, situation: str
 ) -> None:
-    """Fire E6048 — mutate-while-referenced violation; route through CES then raise."""
+    """Does:    reports a mutate-while-referenced violation.
+    When:    _check_rule_3 and _check_buried_mutations.
+    Expects: source_file, line: where to report. src_key: the source's key. holders: its live
+             references. mutation: how it is mutated, for the message. situation: the E6048
+             situation.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6048, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+    """
     if ces._ces:
         ces._ces.report_fatal(6048, source_file, line, 0, situation=situation)
     raise ValueError(
@@ -1481,21 +1722,39 @@ def _fire_e6048(
     )
 
 
-# ── Phase 3f: lifetime elision ──────────────────────────────────────
+# ── lifetime elision ────────────────────────────────────────────────────
 
 
 def _check_lifetime_elision(c, method, source_file: str) -> None:
-    """Fire E6049 on a concrete method whose signature is ambiguous
-    under V1 elision: returns a reference + has 2+ reference parameters.
-    The class receiver is an implicit single-reference input; 0 explicit
-    reference params + return-reference → elision picks the receiver.
-    1 explicit reference param + return-reference → elision picks that
-    param. 2+ → ambiguous."""
+    """Does:    refuses a concrete method whose signature is ambiguous under V1 elision: it returns
+             a reference and has two or more reference parameters.
+    When:    check_references, for each method body.
+    Expects: c: the owning class (unused). method: the MethodDecl. source_file: the file to report
+             in.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for an unambiguous signature.
+    Errors:  E6049, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+
+    The class receiver is an implicit single-reference input: with 0 explicit reference parameters
+    elision picks the receiver, with 1 it picks that parameter; 2 or more are ambiguous. V1 has no
+    explicit lifetime annotations; the developer restructures.
+    """
     _check_lifetime_elision_sig(method, source_file)
 
 
 def _check_lifetime_elision_sig(sig, source_file: str) -> None:
-    """Same elision check on an interface method-sig."""
+    """Does:    applies the elision check to a method or interface signature.
+    When:    _check_lifetime_elision; check_references, for every interface method signature.
+    Expects: sig: a MethodDecl or MethodSig. source_file: the file to report in.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no return slot is a reference (a pipe return's extra slots count) or
+             fewer than two parameters are references.
+    Errors:  E6049, fatal, so the build fails; with no CES engine (the pass-unit harness), a
+             ValueError naming the code.
+    """
     rt = getattr(sig, "return_type", None)
     returns_reference = (
         getattr(sig, "returns_is_reference", False)

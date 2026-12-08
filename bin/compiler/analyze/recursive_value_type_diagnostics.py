@@ -55,10 +55,19 @@ if TYPE_CHECKING:
 
 
 def _base_name(name: str) -> str:
-    """Strip a namespace qualifier and any generic/array tail:
-    `a::Box[T]` → `Box`, `Foo<X>` → `Foo`."""
+    """Does:    strips a type name's namespace and generic tail: `a::Box[T]` -> `Box`, `Foo<X>` ->
+             `Foo`.
+    When:    diagnose_recursive_value_type, matching EXTENDS targets and field types against the
+             value-type universe.
+    Expects: name: a type name as written, possibly "".
+    Returns: the bare name; "" for ""; a template instance's generated name unchanged, since an
+             instance keeps its whole name (declaration_key).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if template_names.is_instance_name(name):
-        return name  # M1 (§6.3.1): an instance keeps its whole name — declaration_key
+        return name  # an instance keeps its whole name — declaration_key
     if not name:
         return ""
     if "::" in name:
@@ -70,14 +79,37 @@ def _base_name(name: str) -> str:
 
 
 def _fire(code: int, src: str, line: int, msg: str, at=None) -> None:
+    """Does:    reports a fatal diagnostic and ends the pass.
+    When:    diagnose_recursive_value_type's depth-first walk, on the first back-edge.
+    Expects: code: the diagnostic number. src, line: its location. msg: the message used when no CES
+             engine is active. at: the node to span, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through the CES engine, which never returns: RecoverableError below the
+             --max-errors cap, so later errors are still collected, and SystemExit at it. With no
+             engine, a ValueError carrying msg and the code.
+    """
     if ces._ces:
         ces._ces.report_fatal(code, src, line, at=at)
     raise ValueError(f"line {line}: {msg} (E{code})")
 
 
 def diagnose_recursive_value_type(program: "Program", dep_programs: Optional[dict] = None) -> None:
-    """Reject a value type that contains itself by value (E4028). No-op when no
-    STRUCT / VALUE CLASS exists — nothing can be embedded by value."""
+    """Does:    rejects a value type that contains itself by value, directly or through a chain of
+             by-value fields and EXTENDS bases, so it has no finite size.
+    When:    the analyzer pipeline, through pipeline_definition._recursive_value_types, which then
+             vouches VALUE_TYPES_FINITE; tests/test_recursive_value_type.py.
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs by name, or
+             None; their STRUCTs and VALUE CLASSes can be embedded too.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no STRUCT or VALUE CLASS exists (the common case), or when the
+             by-value graph has no cycle. REFERENCE, MUTABLE REFERENCE, FOREIGN and CONSTANT fields,
+             dynamic arrays and fields of a regular CLASS type are never edges.
+    Errors:  E4028 at the edge that closes the first cycle the walk finds; it is fatal, so the build
+             fails.
+    """
     # Universe of by-value-embeddable types: STRUCTs + VALUE CLASSes, this
     # program's plus dependencies' (a field may name an imported value type).
     struct_names = {s.name for s in getattr(program, "structs", None) or ()}
@@ -100,6 +132,17 @@ def diagnose_recursive_value_type(program: "Program", dep_programs: Optional[dic
     base_src = getattr(program, "source_file", "") or ""
 
     def _node(name, fields, extends, src, line):
+        """Does:    packs one graph node: a STRUCT or class with its fields, EXTENDS target and
+                 location.
+        When:    diagnose_recursive_value_type, building its node list.
+        Expects: name: the type's name. fields: its fields, or None. extends: the EXTENDS target as
+                 written, or None. src: its source file, or "". line: its line, or 0.
+        Returns: (name, fields, extends, src, line); fields () for None, src the program's source
+                 path for "", line 0 for a missing one.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (name, fields or (), extends, src or base_src, line or 0)
 
     nodes = [
@@ -152,6 +195,14 @@ def diagnose_recursive_value_type(program: "Program", dep_programs: Optional[dic
     stack: list = []
 
     def _dfs(u: str) -> None:
+        """Does:    walks the by-value graph depth-first from `u`, firing on the first back-edge.
+        When:    diagnose_recursive_value_type, once per node not yet visited; recursively.
+        Expects: u: a node name.
+        Returns: nothing.
+        Mutates: the enclosing `color` map and `stack` list.
+        Fails:   never.
+        Errors:  E4028 through _fire, fatal, at the edge u -> v whose v is still on the stack.
+        """
         color[u] = GREY
         stack.append(u)
         for v in sorted(edges.get(u, ())):

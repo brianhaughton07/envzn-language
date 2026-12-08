@@ -13,7 +13,7 @@
 #
 #   THE SHAPE ANSWER, used wherever it is available: the method is declared
 #   `MODIFY`. `analyze/reference_checker.py` gets it from
-#   `program.modify_method_names` (module + deps + kernel, gathered in Phase E);
+#   `program.modify_method_names` (module + deps + kernel);
 #   `verify/` reads `IrMethod.is_modify` straight off the IR. That is a fact the
 #   developer wrote, and it is always preferred.
 #
@@ -29,16 +29,16 @@
 #   RETAINED borrow, and a retained borrow reaches a value array exactly as a
 #   `=@` one does. `verify/` has zero imports from `analyze/`, so the shared root is the
 #   only place both can read, and it is where such facts already live
-#   (`primitives.BORROW_PARAM_CLASS_NAMES`, `retention.retaining_indices`).
+#   (`primitives.borrow_param_class_names`, `retention.retaining_indices`).
 #
 #   Duplicating it instead would be the same failure this codebase keeps paying
-#   for: `_NON_OWNING_CLASS_NAMES` missing `String` (gh #207), `t.name ==
-#   "String"` missing `ByteBuffer` (gh #209). A name list with two copies goes
+#   for: `_NON_OWNING_CLASS_NAMES` missing `String`, `t.name == "String"` missing
+#   `ByteBuffer`. A name list with two copies goes
 #   stale on one side, silently, and the silence is the whole problem.
 #
 # ── Deliberately conservative, deliberately by NAME ──────────────────────────
 #   Method-name-only matching, with no per-class lookup, is the long-standing
-#   choice here (`reference_checker` has carried it since Phase 3d) and it stays.
+#   choice here (`reference_checker` makes it too) and it stays.
 #   Both directions of the error are bounded: a name in this set that is not
 #   actually a mutator makes the borrow model over-strict on a legal program (a
 #   nuisance, visible immediately), while a mutator missing from it makes the

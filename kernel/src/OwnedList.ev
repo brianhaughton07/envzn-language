@@ -1,5 +1,5 @@
 /*
- OwnedList.ev — owning, move-only, non-Cloneable list.
+ OwnedList.ev — the OwnedList[T] class, a move-only list of owned elements.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,56 +9,26 @@
 MODULE ENVZN
 
 
-/// Owning, move-only, non-Cloneable list.
+/// A list that owns its elements and only ever moves them, so T need only be
+/// Shareable. Choose it to hold objects that cannot be cloned, such as
+/// Channels or Mutexes, which the Cloneable collections reject.
 ///
-/// ──────────────────────────────────────────────────────────────────
-/// WHAT IT IS
-/// ──────────────────────────────────────────────────────────────────
-///
-/// `OwnedList[T]` is a singly-linked list that OWNS its elements and only
-/// ever MOVES them — it never copies or clones. Because it is not itself
-/// Cloneable, it imposes no Cloneable requirement on `T`; its bound is
-/// `T IS Shareable`, so it can hold non-Cloneable kernel concurrency
-/// primitives (Channel, Mutex, Future, …) that the standard collections
-/// (Array / Dictionary / LinkedList / Set, all `IMPLEMENTS Cloneable`)
-/// reject.
-///
-/// It is the registry behind `MessageBroker[T]` (a list of per-subscriber
-/// Channels), and is reusable for any "hold a set of owned, non-copyable
-/// objects, walk them, add/remove by id" need.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// API (minimal)
-/// ──────────────────────────────────────────────────────────────────
-///
-///   - add(T value) RETURNS uint64   — take ownership, prepend,
-///                                          return a stable id for removal
-///   - removeById(uint64 id) RETURNS boolean — splice out that node
-///                                          (close/drop its element)
-///   - iterator() RETURNS OwnedListIterator[T] — forward walk by REFERENCE
-///   - length (field) / isEmpty()         — count of user nodes
-///
-/// Structure mirrors LinkedList: a head sentinel (id 0) and an ender
-/// sentinel (id 1) bracket the user nodes (id ≥ 2). Splices use the
-/// move-out-before-overwrite ordering. Singly-linked, owning-
-/// forward; dropping `.head` cascade-frees the chain.
-///
-/// Built to back MessageBroker[T].
+/// add returns an id for removeById and findById. The list itself is not
+/// Cloneable. It backs the subscriber registry of MessageBroker[T].
 TEMPLATE: GIVEN TYPE T IS Shareable:
 FINAL CLASS OwnedList[T] IMPLEMENTS Collection OF T {
 
-    // Owning head sentinel; holds the whole forward chain via `.next`.
+    // The head sentinel; it owns the whole chain through .next.
     INTERNAL OwnedListNode[T] head
 
-    // Monotonic id counter for new user nodes. Starts at 2 (0 = head
-    // sentinel, 1 = ender sentinel). Never decremented.
+    // The id for the next element: 0 and 1 are the sentinels'. It only grows.
     INTERNAL uint64 nextId
 
-    // Public count of user nodes (sentinels excluded). Kept in sync on
-    // every add / removeById.
+    // The element count, sentinels excluded.
     int32 length
 
 
+    /// Creates an empty list.
     INIT() {
         .length = 0
         .nextId = 2
@@ -68,17 +38,23 @@ FINAL CLASS OwnedList[T] IMPLEMENTS Collection OF T {
 
 
     CLEANUP {
-        // No-op. `head` is owning; dropping it cascade-frees the chain.
+        // Frees every node and its element, the sentinels included.
+        // Each node owns the next, so letting .head drop the chain would recurse once per
+        // node and overflow the stack on a long one. Unlink one node at a time instead.
+        IF .head IS VALID THEN {
+            WHILE .head.next IS VALID DO {
+                OwnedListNode[T] popped := .head.next
+                .head.next := popped.next
+            }
+        }
     }
 
 
-    /// Take ownership of `value` and prepend it (right after the head
-    /// sentinel). O(1). Returns the new node's stable id, which the
-    /// caller passes to removeById later.
+    /// Adds value at the front, taking ownership of it.
     ///
-    /// Splice ordering (Bug #32 move-out-before-overwrite):
-    ///   step 1: newNode.next := .head.next   (move old first into newNode.next)
-    ///   step 2: .head.next := newNode         (move newNode into .head.next)
+    /// Returns: the element's id, for removeById and findById.
+    /// Cost:    O(1).
+    /// Fails:   never.
     MODIFY METHOD add(T value) RETURNS uint64 {
         OwnedListNode[T] newNode := CREATE OwnedListNode[T](.nextId, value)
         uint64 assignedId = .nextId
@@ -92,21 +68,21 @@ FINAL CLASS OwnedList[T] IMPLEMENTS Collection OF T {
     }
 
 
-    /// Remove the user node with the given id. Returns TRUE if found and
-    /// removed; FALSE if no live node carries that id. Walks from the
-    /// head sentinel tracking the predecessor, then splices the target
-    /// out (its owned element is dropped as `popped` leaves scope).
+    /// Removes and drops the element added under id.
+    ///
+    /// Returns: FALSE when no element has that id.
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD removeById(uint64 id) RETURNS boolean {
         MUTABLE REFERENCE OwnedListNode[T] cursor =@ .head
         WHILE cursor.next IS VALID DO {
-            // Reached the ender without a match.
+            // The ender: no match.
             IF cursor.next.id == 1 THEN {
                 RETURN (FALSE)
             }
             IF cursor.next.id == id THEN {
-                // Splice out cursor.next (move-out-before-overwrite):
-                //   step 1: popped := cursor.next     (move; cursor.next now EMPTY)
-                //   step 2: cursor.next := popped.next (move successor in)
+                // Take the node out, then move its successor in; the
+                // element drops with popped.
                 OwnedListNode[T] popped := cursor.next
                 cursor.next := popped.next
                 .length = .length - 1
@@ -118,10 +94,11 @@ FINAL CLASS OwnedList[T] IMPLEMENTS Collection OF T {
     }
 
 
-    /// Return a REFERENCE to the element of the node with the given id.
-    /// Pipe-XOR: SUCCESS yields the reference; FAILURE if no live node
-    /// carries that id. Used by MessageBroker.subscribe to hand a Subscription
-    /// a non-owning handle to its just-added channel.
+    /// The element added under id, left in place.
+    ///
+    /// Returns: a reference to the element.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when no element has that id.
     METHOD findById(uint64 id) RETURNS (REFERENCE T value | STATUS s) {
         MUTABLE REFERENCE OwnedListNode[T] cursor =@ .head
         WHILE cursor.next IS VALID DO {
@@ -139,22 +116,26 @@ FINAL CLASS OwnedList[T] IMPLEMENTS Collection OF T {
     }
 
 
-    /// Countable — the count of user nodes (sentinels excluded). `.length` is
-    /// the int32 field; `size()` is the int64 contract, and int32 -> int64 is
-    /// a widening, so the assignment carries it with no stated conversion.
+    /// The number of elements.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         int64 n = .length
         RETURN (n)
     }
 
+    /// Whether the list holds no elements.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (.length == 0)
     }
 
 
-    /// Fresh forward cursor positioned at the first user node (or the
-    /// ender if empty). Pass `.head` by-`&` so the iterator's REFERENCE
-    /// binding is mutation-locked at INIT without moving `.head` out.
+    /// Returns an iterator over the elements, newest first.
+    ///
+    /// Expects: the list is not changed while the iterator is in use.
+    /// Fails:   never.
     METHOD iterator() RETURNS OwnedListIterator[T] {
         OwnedListIterator[T] result := CREATE OwnedListIterator[T](.head)
         RETURN (result)

@@ -1,8 +1,5 @@
 /*
- CharWidthConverter.ev — CONVERSIONS host for cross-char-width NARROWING.
- The `AS` surface over char16/char32 → a narrower char,
- and its implementation — the single-code-unit narrowing decision lives here,
- delegating only to UTFCodec's bulk transcoders (the UTF authority).
+ CharWidthConverter.ev — the AS conversions to a narrower character type.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,24 +8,16 @@
 
 MODULE ENVZN
 
-/// CONVERSIONS host for cross-char-width NARROWING. The `AS` surface over char16/char32 → a narrower char, and its implementation — the single-code-unit narrowing decision lives here, delegating only to UTFCodec's bulk transcoders (the UTF authority).
+/// The AS conversions from a wider character type to a narrower one, which
+/// succeed only when the character encodes as one unit of the narrower type.
+/// Widening, which always succeeds, is `INTO` in PrimitiveConversions.
 ///
-///   char16/char32 AS char8   — lossy, fallible  (multi-byte UTF-8     → FAILURE)
-///   char32        AS char16  — lossy, fallible  (UTF-16 surrogate pair → FAILURE)
-///
-/// UTFCodec emits the full encoded sequence; the narrowing succeeds only when the
-/// result is exactly one code unit. UTF validation (scalar range, surrogate
-/// rejection) is owned by UTFCodec — an invalid source scalar surfaces as STATUS.
-///
-/// Char-width WIDENING (char8 INTO char16/char32, char16 INTO char32) is lossless
-/// and lives in PrimitiveConversions; only the fallible narrowing direction needs
-/// UTFCodec, so this host depends on UTFCodec and orders AFTER it (later than the
-/// early PrimitiveConversions / CharConverter hosts).
+/// UTFCodec encodes the character, so it also decides what is a valid scalar.
 CONVERSIONS CharWidthConverter {
 
-    /// char16 → char8 — BMP units widen to a code point; only a single-byte
-    /// (ASCII) UTF-8 encoding fits a char8. Surrogate halves are not legal
-    /// scalars and UTFCodec rejects them.
+    /// Narrows a UTF-16 unit to a UTF-8 unit, which only ASCII fits.
+    ///
+    /// Fails:   STATUS FAILURE when v is above U+007F or a surrogate.
     OPERATOR AS (FROM char16 v) RETURNS (char8 result | STATUS status) {
         char32 cp = v INTO char32
         char32[] cps = [cp]
@@ -45,7 +34,10 @@ CONVERSIONS CharWidthConverter {
         RETURN (status)
     }
 
-    /// char32 → char8 — succeeds only for single-byte (ASCII) code points.
+    /// As AS char8 from char16, for char32.
+    ///
+    /// Fails:   STATUS FAILURE when v is above U+007F or is not a Unicode
+    ///          scalar.
     OPERATOR AS (FROM char32 v) RETURNS (char8 result | STATUS status) {
         char32[] cps = [v]
         IF UTFCodec.encodeToUTF8(cps) THEN {
@@ -61,8 +53,10 @@ CONVERSIONS CharWidthConverter {
         RETURN (status)
     }
 
-    /// char32 → char16 — succeeds only for BMP code points (a single UTF-16
-    /// unit); a supplementary-plane code point needs a surrogate pair.
+    /// Narrows a code point to one UTF-16 unit.
+    ///
+    /// Fails:   STATUS FAILURE when v is above U+FFFF or is not a Unicode
+    ///          scalar.
     OPERATOR AS (FROM char32 v) RETURNS (char16 result | STATUS status) {
         char32[] cps = [v]
         IF UTFCodec.encodeToUTF16(cps) THEN {

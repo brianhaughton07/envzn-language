@@ -1,18 +1,19 @@
-# compiler/common/c_catalog.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/c_catalog.py — a FOREIGN BIND checked against the C it names
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The C signature catalog check: a FOREIGN BIND against the C it names.
 
-Design: docs/specifications-drafted/c-signature-catalog-design.md §5. The catalog is
-`<module>/build/c-catalog.json`, written by `epm/tools/c_catalog.py` before evc runs.
-The driver loads it; this module only compares. Like `foreign_bounds`, it takes its
-own small description of a binding, so it is pure and imports no phase: the analyzer
-adapts its AST to `BindSig`, and the tests write signatures by hand.
+The catalog is `<module>/build/c-catalog.json`, written by `epm/tools/c_catalog.py`
+before evc runs. The driver loads it; this module only compares. Like `foreign_bounds`,
+it takes its own small description of a binding, so it is pure and imports no phase:
+the analyzer adapts its AST to `BindSig`, and the tests write signatures by hand.
 
-Values are compared by ABI (width and signedness), pointers by exact type (§5):
+Values are compared by ABI (width and signedness), pointers by exact type:
 
   E2161 NOT_IN_CATALOG  the name is in no list: the catalog predates the binding
   E2162 ARITY           a parameter count that differs, or a return where C has none
@@ -23,11 +24,10 @@ Values are compared by ABI (width and signedness), pointers by exact type (§5):
                         `int`, a float): the callee would read another width
   E2167 CONSTANT        a FOREIGN BIND CONSTANT is missing, or does not fit its type
 
-A name the catalog lists as `unresolved` is a C++ function; it is never reported
-(Brian, 2026-10-20: the list is the worklist for moving off C++). Three rules carry
-no code and are recorded only for the census: a read array or String against a
-non-const pointer (wrinkle 9), a LOAD array against a const pointer, and a C or
-Envzn type the check does not model.
+A name the catalog lists as `unresolved` is a C++ function; it is never reported:
+the list is the worklist for moving off C++. Three rules carry no code and are
+recorded only for the census: a read array or String against a non-const pointer, a
+LOAD array against a const pointer, and a C or Envzn type the check does not model.
 """
 
 from __future__ import annotations
@@ -41,8 +41,8 @@ from enum import Enum
 from compiler.common import primitives
 from compiler.common.foreign_bounds import Shape
 
-# 3 (2026-12-02): `layouts` carries each declared field's canonical C type, `types`, which
-# check_field compares (foreign-scalar-type-design P4).
+# 3: `layouts` carries each declared field's canonical C type, `types`, which
+# check_field compares.
 SCHEMA = 3
 
 
@@ -339,7 +339,7 @@ def classify_foreign(spelling: str, catalog: Mapping) -> str:
     """Does:    decides the category of a concrete FOREIGN_TYPE BIND from the platform's catalog:
              "scalar", "aggregate", "pointer" or "unknown".
     When:    _check_position, before comparing a FOREIGN_TYPE argument with C's type; the category
-             is the catalog's, never the spelling's (foreign-scalar-type-design.md §3).
+             is the catalog's, never the spelling's.
     Expects: spelling: the C text the FOREIGN_TYPE BIND declares (`nfds_t`, `SSL *`). catalog: the
              module's loaded C catalog.
     Returns: on the canonical type (`types[spelling_key(spelling)]`, else the key itself):
@@ -374,10 +374,10 @@ def _foreign_scalar_abi(
              mapped to its C spelling, None for the opaque form. catalog: the module's loaded C
              catalog.
     Returns: (canon, abi), abi being (bits, signed, is_float) from _c_scalar_abi, or None for a C
-             enum the catalog's `scalars` does not list; None when `type_name` is not a FOREIGN_TYPE,
-             is opaque, or classify_foreign does not say "scalar".
+             enum the catalog's `scalars` does not list.
     Mutates: nothing.
-    Fails:   never.
+    Fails:   returns None when `type_name` is not a FOREIGN_TYPE, is opaque, or classify_foreign
+             does not say "scalar".
     Errors:  none of its own; a KeyError from a malformed catalog `scalars` entry propagates.
     """
     spelled = foreign_types.get(type_name)
@@ -506,12 +506,10 @@ def _check_position(
     Errors:  none of its own; it reports nothing (check_against_c_catalog reports the coded
              findings). A KeyError from a malformed catalog `scalars` entry propagates.
 
-    Values are compared by ABI (width and signedness), pointers by exact type (§5 of
-    docs/specifications-drafted/c-signature-catalog-design.md). A FOREIGN_TYPE that
-    classify_foreign calls a scalar is a value: by value or returned it is compared by
-    the ABI of its canonical C type, and under LOAD by that ABI against C's pointee
-    (foreign-scalar-type-design.md §3). A pointer or aggregate FOREIGN_TYPE keeps the
-    exact-type comparison.
+    Values are compared by ABI (width and signedness), pointers by exact type. A
+    FOREIGN_TYPE that classify_foreign calls a scalar is a value: by value or returned it
+    is compared by the ABI of its canonical C type, and under LOAD by that ABI against C's
+    pointee. A pointer or aggregate FOREIGN_TYPE keeps the exact-type comparison.
     """
     c = _c_type(c_text)
     env = _describe(arg)
@@ -531,7 +529,7 @@ def _check_position(
 
     if "(" in c.text:  # a function pointer
         # Only a FOREIGN_TYPE naming that same C type crosses here (a destructor such as
-        # SQLITE_TRANSIENT); a callback written in Envzn is out of scope (bind-spec §13).
+        # SQLITE_TRANSIENT); a callback written in Envzn is out of scope.
         canon = _canonical_foreign(arg.type_name, foreign_types, catalog)
         if canon is not None and canon.replace(" ", "") == c.text.replace(" ", ""):
             return []
@@ -730,8 +728,7 @@ def check_bind(
     A ByteBuffer parameter crosses as (pointer, length): the pointer as a read byte
     array, the length as uint64. A variadic function takes its fixed parameters and then
     a tail: the binding's parameters past C's fixed ones are passed as C passes variadic
-    arguments (Brian, 2026-10-20; translate lowers the call form from the catalog,
-    §12.1).
+    arguments (translate lowers the call form from the catalog).
     """
     functions = catalog.get("functions", {})
     fn = functions.get(sig.name)
@@ -760,7 +757,7 @@ def check_bind(
             expanded.append((i, arg))
     # A variadic function takes its fixed parameters and then a tail: the binding's
     # parameters past C's fixed ones are passed as C passes variadic arguments
-    # (Brian, 2026-10-20; translate lowers the call form from the catalog, §12.1).
+    # (translate lowers the call form from the catalog).
     variadic = bool(fn.get("variadic"))
     if (len(expanded) < len(c_params)) or (not variadic and len(expanded) != len(c_params)):
         least = "at least " if variadic else ""

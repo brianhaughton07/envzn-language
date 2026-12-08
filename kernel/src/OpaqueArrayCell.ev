@@ -1,5 +1,5 @@
 /*
- OpaqueArrayCell.ev — the owner of an array an `opaque` holds.
+ OpaqueArrayCell.ev — the OpaqueArrayCell[A] class, the holder of an array in an opaque.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -7,19 +7,24 @@
 */
 MODULE ENVZN
 
-/// An array has no class of its own to carry, so an `opaque` holds it in one
-/// of these, in its `obj` arm: the cell's class says what the array is
-/// (`OpaqueArrayCell[int32[]]` is not `OpaqueArrayCell[String[]]`), and
-/// `unwrap` matches it with `WHEN held IS OpaqueArrayCell[A]` (opaque-union-
-/// storage-design §10 x4). A fixed-size array is never a payload (E2171).
+/// The holder of an array stored in an `opaque`. An array has no class of
+/// its own, so the cell's type names it: `OpaqueArrayCell[int32[]]` is not
+/// `OpaqueArrayCell[String[]]`, and unwrap matches on that. A fixed-size
+/// array is never stored this way.
 TEMPLATE: GIVEN TYPE A IS ARRAY:
 CLASS OpaqueArrayCell[A] IMPLEMENTS Cloneable {
+    // The held array.
     A arr
 
+    /// Creates a cell holding value, taking ownership of it.
     INIT(A value) {
         .arr := value
     }
 
+    /// Returns a cell holding a deep copy of the array.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS OpaqueArrayCell[A] {
         RETURN (CREATE OpaqueArrayCell[A](DUPLICATE .arr))
     }

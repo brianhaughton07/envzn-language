@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/evir/sidecar_registry.py — transitive dependency resolution (§3.2).
+# compiler/evir/sidecar_registry.py — transitive dependency resolution.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,9 +8,9 @@
 # Module:   compiler.evir.sidecar_registry
 #
 # THE DEFECT THIS FIXES. Dependency resolution is strictly ONE LEVEL —
-# compile_module's own comment (driver/module_build.py) says "(One level, matching what each dep's manifest
-# declares for itself.)" — so a walk following a `MethodId` whose owner lives two
-# hops away has no path to that file:
+# compile_module's own comment (driver/module_build.py) says "(One level,
+# matching what each dep's manifest declares for itself.)" — so a walk following a
+# `MethodId` whose owner lives two hops away has no path to that file:
 #
 #     app ──► mlearn ──► AdvancedMath ──► ENVZN         (three hops)
 #                  └───► stats ────────► AdvancedMath   (shared — two paths)
@@ -32,10 +32,10 @@
 # resolve correctly only by coincidence of this repo's layout, so a resolver that
 # followed them would work here and break anywhere else.
 #
-# TERMINATION IS BY FIXPOINT, NOT A DEPTH CAP. A module is visited once; the
-# bound is the number of modules in the program. Memoization is per MODULE, never
-# per path — the graph is a DAG with sharing, and P0.1 measured 7 reach attempts
-# collapsing to 4 opens for `mlearn` (Data 6→4, quant 4→3).
+# TERMINATION IS BY FIXPOINT, NOT A DEPTH CAP. A module is visited once; the bound is
+# the number of modules in the program. Memoization is per MODULE, never per path — the
+# graph is a DAG with sharing: 7 reach attempts collapse to 4 opens for `mlearn` (Data
+# 6→4, quant 4→3).
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -49,8 +49,8 @@ class SidecarRegistry:
     # THE KERNEL IS AN IMPLICIT DEPENDENCY OF EVERY MODULE. No manifest declares
     # it — verified against the real staged workspace, where `mlearn`, `Data` and
     # `quant` name their siblings and never `ENVZN`. A closure built purely from
-    # declarations therefore omits the one module every program depends on, which
-    # is why §3.2 notes "only ENVZN survives because the kernel is implicit".
+    # declarations therefore omits the one module every program depends on: only
+    # ENVZN survives, because the kernel is implicit.
     #
     # Found by running against `lib/` rather than the fixture: the synthetic
     # workspace had modules declaring ENVZN explicitly, so it agreed with a

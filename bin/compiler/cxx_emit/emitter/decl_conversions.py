@@ -67,8 +67,7 @@ class DeclConversionsMixin(_MixinBase):
 
     def _conv_frame_name(self, c, op) -> str:
         """Does:    names a conversion operator's STACKTRACE frame as its source reads,
-                 `Host.INTO T` or `Host.AS T`, rather than by its C++ function name
-                 (Brian, 2026-11-12).
+                 `Host.INTO T` or `Host.AS T`, rather than by its C++ function name.
         When:    emit_conversions, for each operator.
         Expects: c: the IrConversions host. op: one of its IrConversionOps.
         Returns: the frame name, with `[]` after an array target (`TextConverter.INTO

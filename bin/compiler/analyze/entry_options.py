@@ -7,8 +7,7 @@
 #
 # Module:   compiler.analyze.entry_options
 #
-# Program-entry design (docs/specifications-drafted/program-entry-design.md §1–§3a,
-# Brian 2026-10-30). A program that takes arguments implements
+# A program that takes arguments implements
 #
 #     CLASS Greet IMPLEMENTS TaskStarterWithOptions OF GreetOptions {
 #         METHOD start(REFERENCE GreetOptions options) RETURNS STATUS { ... }
@@ -22,7 +21,7 @@
 #
 #   on the options class   describe(args)       one CommandLineArguments declaration per field
 #                          load(args)           each parsed value into its field
-#                          forwarded(dest)      the words to hand to another program (§3a)
+#                          forwarded(dest)      the words to hand to another program
 #                          forwardedWords / forwardedTo   where load keeps them
 #   on the entry class     entryRun(argv)       fill the options through the kernel's
 #                                               EntryOptions[T], then call start(options)
@@ -31,7 +30,7 @@
 # a generator slip is a located diagnostic, not a clang error. The generated names carry
 # no leading `_` (reserved for compiler-injected C++); declaring one by hand is E9071.
 #
-# Commands (§3b): the one field marked `"command": true` is an enum whose cases are the
+# Commands: the one field marked `"command": true` is an enum whose cases are the
 # command words (`toolEXTERNAL_DEPS` is `external-deps`); `describe` declares the globals,
 # then each command and the fields it lists, and `load` reads each command's fields only
 # when that command was chosen. A `String[]` field is a positional that takes the rest of
@@ -93,12 +92,30 @@ class _Leaf:
 
 
 def option_word(path: str) -> str:
-    """A field's command-line word: each part of the path in kebab case, joined by `.`
-    (`noInline` is `no-inline`, `maxHTTPRetries` is `max-http-retries`, `snake_case` is
-    `snake-case`). The manifest names the field; the command line spells it this way,
-    as command words are spelled from enum cases (§3b)."""
+    """Does:    spells a field's command-line word: each part of the path in kebab case, joined by
+             `.` (`noInline` is `no-inline`, `maxHTTPRetries` is `max-http-retries`, `snake_case` is
+             `snake-case`).
+    When:    _leaves, for every leaf; _load_forwarded, for each forwarded option;
+             tests/test_entry_options_synthesis.py.
+    Expects: path: a field path, `times` or `window.cols`.
+    Returns: the word, e.g. `outer-box.inner-width`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The manifest names the field; the command line spells it this way, as command words are
+    spelled from enum cases.
+    """
 
     def part(name: str) -> str:
+        """Does:    puts one path part into kebab case.
+        When:    option_word, for each part of the path.
+        Expects: name: one part, in camel, Pascal or snake case.
+        Returns: the part lower-cased, with a `-` at each word boundary and in place of each `_`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", name)
         name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "-", name)
         return name.replace("_", "-").lower()
@@ -107,6 +124,16 @@ def option_word(path: str) -> str:
 
 
 def _fail(code: int, node, fallback_file: str, detail: str) -> NoReturn:
+    """Does:    reports an entry-options diagnostic at a node and stops the synthesis.
+    When:    every refusal in this module: _leaves, _check, _check_command_field and synthesize.
+    Expects: code: 9070 or 9071. node: the node to locate, or None. fallback_file: the file used
+             when the node names none. detail: the message's specific part.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through the CES engine, fatal, so the build fails; with no CES engine, a
+             ValueError naming the code.
+    """
     if ces._ces:
         line, col = ces.span_of(node)[:2] if node is not None else (0, 0)
         ces._ces.report_fatal(
@@ -121,11 +148,27 @@ def _fail(code: int, node, fallback_file: str, detail: str) -> NoReturn:
 
 
 def _string(text: str) -> str:
-    """`text` as an Envzn string literal."""
+    """Does:    writes `text` as an Envzn string literal.
+    When:    the source generators: _describe, _declare, _load, _load_leaf and _load_forwarded.
+    Expects: text: any string.
+    Returns: the text in double quotes, each backslash and double quote escaped with a backslash.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def _norm(name: str) -> str:
+    """Does:    normalises a type alias to its primitive: `int` and `integer` to int64, `float` to
+             float32.
+    When:    _leaves and _check, comparing types.
+    Expects: name: a type name.
+    Returns: the aliased name, or `name` unchanged.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _ALIASES.get(name, name)
 
 
@@ -133,13 +176,35 @@ def _norm(name: str) -> str:
 
 
 def _leaves(cls, program, src: str) -> list[_Leaf]:
-    """Every option the class offers, in field declaration order (E9070 on a field that
-    is not blittable or String)."""
+    """Does:    lists every option the options class offers, in field declaration order, descending
+             into blittable struct fields.
+    When:    synthesize, before checking the class against the manifest.
+    Expects: cls: the options ClassDecl. program: the Program, for its enums and structs. src: the
+             fallback file for a report.
+    Returns: one _Leaf per option, its `word` set by option_word.
+    Mutates: nothing.
+    Fails:   never returns on a bad field (see Errors).
+    Errors:  E9070 for a field that is FOREIGN, an array other than a top-level String[], a kernel
+             class, a type from another module, a reference, a String inside a struct, a type with
+             no command-line form yet, or a class; fatal, so the build fails; with no CES engine, a
+             ValueError naming the code.
+    """
     enums = {e.name: e for e in program.enums or []}
     structs = {s.name: s for s in program.structs or []}
     out: list[_Leaf] = []
 
     def walk(fields, prefix: str, access: str, owner_node, in_struct: bool) -> None:
+        """Does:    turns each field into a leaf, recursing into a struct field's members.
+        When:    _leaves, over the class's fields; itself, for a struct.
+        Expects: fields: the fields to walk. prefix: the path so far, `window.` or "". access: the
+                 Envzn place so far. owner_node: the field or class that owns them. in_struct:
+                 whether they are a struct's members.
+        Returns: nothing.
+        Mutates: the enclosing list of leaves.
+        Fails:   never returns on a bad field.
+        Errors:  E9070 as _leaves describes; fatal, so the build fails; with no CES engine, a
+                 ValueError naming the code.
+        """
         for f in fields:
             if getattr(f, "foreign_cpp_type", None):
                 _fail(9070, f, src, f"{prefix}{f.name}: a FOREIGN field has no command-line form")
@@ -216,7 +281,20 @@ def _leaves(cls, program, src: str) -> list[_Leaf]:
 
 
 def _check(entry_cls, opt_cls, leaves: list[_Leaf], ep, src: str) -> dict:
-    """The manifest's options against the class (E9071). Returns each leaf's spec."""
+    """Does:    checks the manifest's options block against the options and entry classes.
+    When:    synthesize, after _leaves.
+    Expects: entry_cls: the entry ClassDecl. opt_cls: the options ClassDecl. leaves: _leaves' list.
+             ep: the manifest's entry point. src: the fallback file for a report.
+    Returns: option name -> its manifest spec.
+    Mutates: nothing.
+    Fails:   never returns on a disagreement.
+    Errors:  E9071 for two fields with one command-line word, an option or command option the class
+             lacks, a type mismatch, a positional out of order (after the String[] rest, or required
+             after optional), a generated member written by hand, or an options class with no
+             INIT(); E9070 for a String[] not described as positional; each fatal, so the build
+             fails; with no CES engine, a ValueError naming the code. _check_command_field's E9071
+             too.
+    """
     by_path = {leaf.path: leaf for leaf in leaves}
     by_word: dict = {}
     for leaf in leaves:
@@ -326,17 +404,42 @@ def _check(entry_cls, opt_cls, leaves: list[_Leaf], ep, src: str) -> dict:
 
 
 def command_word(case: str) -> str:
-    """An enum case's command word: the leading lower-case prefix dropped, lower-cased,
-    `_` as `-` (`epmBUILD` is `build`, `epmEXTERNAL_DEPS` is `external-deps`)."""
+    """Does:    spells an enum case's command word: the leading lower-case prefix dropped,
+             lower-cased, `_` as `-`.
+    When:    _check_command_field and _load.
+    Expects: case: an enum case name.
+    Returns: the word: `epmBUILD` is `build`, `epmEXTERNAL_DEPS` is `external-deps`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return re.sub(r"^[a-z][a-z0-9]*(?=[A-Z])", "", case).lower().replace("_", "-")
 
 
 def _command_leaf(leaves, specs) -> "_Leaf | None":
+    """Does:    finds the leaf the manifest marks `"command": true`.
+    When:    _check_command_field, _describe and _load.
+    Expects: leaves: the options' leaves. specs: option name -> manifest spec.
+    Returns: the first such leaf; None for a program without commands.
+    Mutates: nothing.
+    Fails:   returns None when no field receives the command.
+    Errors:  never.
+    """
     return next((leaf for leaf in leaves if leaf.path in specs and specs[leaf.path].command), None)
 
 
 def _check_command_field(opt_cls, leaves, specs, ep, src: str) -> None:
-    """The command field is an enum whose cases are exactly the command words (E9071)."""
+    """Does:    checks that the command field is an enum whose cases are exactly the command words.
+    When:    _check.
+    Expects: opt_cls: the options ClassDecl. leaves: the options' leaves. specs: option name ->
+             manifest spec. ep: the manifest's entry point. src: the fallback file for a report.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no field receives the command.
+    Errors:  E9071 when the field is not an enum, two cases name one word, a case's word is not a
+             listed command, or a listed command has no case; fatal, so the build fails; with no CES
+             engine, a ValueError naming the code.
+    """
     leaf = _command_leaf(leaves, specs)
     if leaf is None:
         return
@@ -372,16 +475,39 @@ def _check_command_field(opt_cls, leaves, specs, ep, src: str) -> None:
 
 
 def _scope(leaf: _Leaf, ep) -> tuple:
-    """The commands a leaf belongs to, in manifest order; () for a global."""
+    """Does:    lists the commands a leaf belongs to, in manifest order.
+    When:    _groups, _describe and _load.
+    Expects: leaf: a _Leaf. ep: the manifest's entry point.
+    Returns: the command words that list the leaf's path or a prefix of it; () for a global.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
 
     def lists(c) -> bool:
+        """Does:    tells whether a command lists the leaf, by its path or an enclosing struct's.
+        When:    _scope, for each command.
+        Expects: c: a manifest command.
+        Returns: True when one of the command's option names is the leaf's path or a prefix of it
+                 ending at a `.`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return any(leaf.path == n or leaf.path.startswith(n + ".") for n in c.options)
 
     return tuple(c.word for c in ep.commands if lists(c))
 
 
 def _groups(leaves, ep) -> dict:
-    """The leaves each command line reads: per command, or "" for a program without."""
+    """Does:    groups the leaves each command line reads.
+    When:    _check, checking positional order per command line.
+    Expects: leaves: the options' leaves. ep: the manifest's entry point.
+    Returns: command word -> its leaves; {"": every leaf} for a program without commands.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not ep.commands:
         return {"": list(leaves)}
     return {c.word: [leaf for leaf in leaves if c.word in _scope(leaf, ep)] for c in ep.commands}
@@ -391,11 +517,25 @@ def _groups(leaves, ep) -> dict:
 
 
 def _describe(leaves, specs, ep) -> list[str]:
+    """Does:    writes the body lines of the generated `describe(args)`: the globals, each command
+             and its options, then the trailing switches.
+    When:    _options_source.
+    Expects: leaves: the options' leaves. specs: option name -> manifest spec. ep: the manifest's
+             entry point.
+    Returns: the Envzn source lines, unindented.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    One `declared` set serves the whole method: an enum option scoped to two commands is declared
+    under each, and its default local must be declared only the first time (E3012 redeclaration
+    otherwise; found by epm's `--emit`).
+    """
     command = _command_leaf(leaves, specs)
     numbered = [(n, leaf) for n, leaf in enumerate(leaves) if leaf is not command]
     # One set for the whole method: an enum option scoped to two commands is declared
     # under each, and its default local must be declared only the first time (E3012
-    # redeclaration otherwise; found by epm's `--emit`, publish design §24.14).
+    # redeclaration otherwise; found by epm's `--emit`).
     declared: set[int] = set()
     out = _declare([(n, leaf) for n, leaf in numbered if not _scope(leaf, ep)], specs, declared)
     for c in ep.commands:
@@ -413,6 +553,17 @@ def _describe(leaves, specs, ep) -> list[str]:
 
 
 def _declare(numbered, specs, declared: set[int]) -> list[str]:
+    """Does:    writes the `args->add…` lines that declare a list of options.
+    When:    _describe, for the globals and for each command.
+    Expects: numbered: (field position, leaf) pairs. specs: option name -> manifest spec. declared:
+             the positions whose enum default local is already declared.
+    Returns: the Envzn source lines: a positional, a flag, a text, integer or float option (widened
+             to int64 / float64), or an enum declared through a String default local, then
+             `args->require` for a required one.
+    Mutates: declared: adds each enum position the first time.
+    Fails:   never.
+    Errors:  never.
+    """
     out = []
     for n, leaf in numbered:
         spec = specs.get(leaf.path)
@@ -454,6 +605,16 @@ def _declare(numbered, specs, declared: set[int]) -> list[str]:
 
 
 def _load(leaves, specs, ep) -> list[str]:
+    """Does:    writes the body lines of the generated `load(args)`: the command word first, then
+             each option, guarded by its commands, then the forwarded words.
+    When:    _options_source.
+    Expects: leaves: the options' leaves. specs: option name -> manifest spec. ep: the manifest's
+             entry point.
+    Returns: the Envzn source lines, unindented, ending in `RETURN (SUCCESS)`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out = []
     command = _command_leaf(leaves, specs)
     if command is not None:
@@ -482,6 +643,17 @@ def _load(leaves, specs, ep) -> list[str]:
 
 
 def _load_leaf(n: int, leaf: _Leaf, spec) -> list[str]:
+    """Does:    writes the lines that read one option into its field.
+    When:    _load, for each leaf but the command.
+    Expects: n: the field's position, used to name locals. leaf: the _Leaf. spec: its manifest spec,
+             or None.
+    Returns: the Envzn source lines: a flag's isSet, a rest's remaining(), or a text read and, for a
+             number or enum, its conversion with a FAILURE status naming the word when the text does
+             not fit.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: list[str] = []
     name = _string(leaf.word)
     positional = spec is not None and spec.positional
@@ -540,6 +712,17 @@ def _load_leaf(n: int, leaf: _Leaf, spec) -> list[str]:
 
 
 def _load_forwarded(ep) -> list[str]:
+    """Does:    writes the lines that keep the words to forward to each destination, and the
+             final `RETURN (SUCCESS)`.
+    When:    _load, at its end.
+    Expects: ep: the manifest's entry point.
+    Returns: the Envzn source lines: per destination, the options spelled as given and, for the
+             after-`--` destination, the words after the double dash, appended to forwardedWords and
+             forwardedTo.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: list[str] = []
     destinations: list[str] = []
     for spec in ep.options:
@@ -567,6 +750,16 @@ def _load_forwarded(ep) -> list[str]:
 
 
 def _options_source(module, opt_cls, leaves, specs, ep) -> str:
+    """Does:    writes the Envzn source of the options class's generated members: the forwardedWords
+             and forwardedTo fields, describe, load and forwarded.
+    When:    synthesize.
+    Expects: module: the module name. opt_cls: the options ClassDecl. leaves: its leaves. specs:
+             option name -> manifest spec. ep: the manifest's entry point.
+    Returns: a whole `MODULE … CLASS …` source text.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     body = [
         "    PRIVATE String[] forwardedWords",
         "    PRIVATE String[] forwardedTo",
@@ -597,6 +790,17 @@ def _options_source(module, opt_cls, leaves, specs, ep) -> str:
 
 
 def _entry_source(module, entry_cls, opt_name) -> str:
+    """Does:    writes the Envzn source of the entry class's generated `entryRun(argv)`: fill the
+             options through the kernel's EntryOptions[T], then call start(options).
+    When:    synthesize.
+    Expects: module: the module name. entry_cls: the entry ClassDecl. opt_name: the options class's
+             name.
+    Returns: a whole `MODULE … CLASS …` source text; entryRun returns the filler's code when it is
+             non-negative, else 0 for a SUCCESS from start and 1 otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return f"""MODULE {module}
 
 CLASS {entry_cls.name} {{
@@ -614,18 +818,44 @@ CLASS {entry_cls.name} {{
 
 
 def _merge(target, generated) -> None:
+    """Does:    appends a generated class's fields and methods to the written class.
+    When:    synthesize, for the options class and the entry class.
+    Expects: target: the written ClassDecl. generated: the parsed generated ClassDecl.
+    Returns: nothing.
+    Mutates: target.fields and target.methods: replaced by new lists with the generated members
+             appended.
+    Fails:   never.
+    Errors:  never.
+    """
     target.fields = list(target.fields or []) + list(generated.fields or [])
     target.methods = list(target.methods or []) + list(generated.methods or [])
 
 
 def interface_head(name: str) -> str:
-    """`ENVZN::TaskStarterWithOptions<GreetOptions>` → `TaskStarterWithOptions`: the
-    parser keeps an IMPLEMENTS name with its type arguments folded in."""
+    """Does:    strips an IMPLEMENTS name to its bare head:
+             `ENVZN::TaskStarterWithOptions<GreetOptions>` → `TaskStarterWithOptions`.
+    When:    options_class_of.
+    Expects: name: an interface name, as the parser keeps it with its type arguments folded in.
+    Returns: the head, with no module and no type arguments.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return name.split("<", 1)[0].split("::")[-1]
 
 
 def options_class_of(entry_cls) -> "str | None":
-    """The options class a `TaskStarterWithOptions OF T` entry names, else None."""
+    """Does:    finds the options class a `TaskStarterWithOptions OF T` entry names.
+    When:    synthesize.
+    Expects: entry_cls: the entry ClassDecl.
+    Returns: T's name, qualified as written; None when the class does not implement
+             TaskStarterWithOptions or names no argument.
+    Mutates: nothing.
+    Fails:   returns None for a plain TaskStarter.
+    Errors:  never.
+
+    An instance ref (after monomorphization) keeps the template's name in origin[0].
+    """
     for ref in class_interface_refs(entry_cls):
         # An instance ref (after monomorphization) keeps the template's name in origin[0].
         origin = getattr(ref, "origin", None)
@@ -637,9 +867,21 @@ def options_class_of(entry_cls) -> "str | None":
 
 
 def synthesize(program, entry_point, parse_source) -> None:
-    """Check the entry's options against the manifest and write the generated members,
-    before run 1. Does nothing for a library, or for a plain TaskStarter program with
-    no `options` block."""
+    """Does:    checks the entry's options against the manifest and writes the generated members as
+             Envzn source parsed into the classes: describe, load, forwarded and the two forwarding
+             fields on the options class, entryRun on the entry class.
+    When:    analyze/driver.analyze_program, before run 1, after the AUTO codecs are written.
+    Expects: program: the parsed Program. entry_point: the manifest's entry point, or None for a
+             library. parse_source: the parser entry, taking (source, file name).
+    Returns: nothing.
+    Mutates: the options and entry classes: the generated members are merged in.
+    Fails:   does nothing for a library, without a parser, or when the entry class is missing (E9036
+             is the entry checks'); returns after a plain TaskStarter with no `options` block.
+    Errors:  E9071 for options on a plain TaskStarter, an options class not declared in this module
+             or not IMPLEMENTS TaskStarterOptions, and every disagreement _check finds; E9070 from
+             _leaves; each fatal, so the build fails; with no CES engine, a ValueError naming the
+             code.
+    """
     if entry_point is None or parse_source is None:
         return
     src = getattr(program, "source_file", "") or ""

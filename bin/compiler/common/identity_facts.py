@@ -1,8 +1,10 @@
-# compiler/common/identity_facts.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/identity_facts.py — the `Identity` fields of an `IDENTITY(subject)`
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """identity_facts — compute the `Identity` fields for an `IDENTITY(subject)`
 intrinsic from the analyzer's static type + binding knowledge, including the
@@ -16,13 +18,12 @@ here, during expr-typing (which alone carries both `scope` and `SymbolTables`), 
 recorded in a side-table keyed by the IdentityExpr node id. `build_ir` reads the
 side-table and synthesizes the literal `IrCreate(Identity, …)` — it never re-resolves.
 
-See docs/specifications-drafted/identity-reflection-design.md for the field semantics
-and the closed `kind` / `modifier` vocabularies. `type` (and `fullname`) is the
+The `kind` and `modifier` vocabularies are closed. `type` (and `fullname`) is the
 fully qualified spelling: primitives bare, everything else `module::Name[args]`.
 `lenses` and `currentLens` use the same spelling, and every fact is looked up by the
 subject's SymbolTables key `(bare name, module)` — the module set for a dependency
 type, whose bare slot may hold a same-named local type, and read through
-`SymbolTables.declaration` (Phase 8 of 11, step 6b).
+`SymbolTables.declaration`.
 
 A DEPENDENCY type's members come from that dependency's `.evir` sidecar
 (`tables.dep_sidecars[module].declared_class(name)`), because `.headers` publishes
@@ -105,7 +106,7 @@ class IdentityFields:
     current_lens: str = ""  # the qualified static type, when viewed through an ancestor lens
     # A VALUE subject held through an object-CLASS lens: the object may be a subclass,
     # so name / fullname / currentLens are read from its tag at run time
-    # (LENS_LOWERING_DESIGN.md §2.8, Q20). An interface lens is Phase 2's.
+    # (an object held through an interface lens is read the same way).
     runtime_lens: bool = False
     lenses: list = field(default_factory=list)  # qualified ancestors in order (list[str])
     blittable: bool = False  # trivially COPYABLE — byte-copy duplicates
@@ -117,8 +118,8 @@ class IdentityFields:
 
 # The kinds whose value is an object that a subclass may be standing in for.
 OBJECT_CLASS_KINDS = frozenset({"Class", "Abstract Class", "Shared Class", "Hidden Class"})
-# The lenses whose holds reach the object's tag (LENS_LOWERING_DESIGN.md Q20): every
-# object-class lens, and since Phase 2 an interface too, whose hold is the object's
+# The lenses whose holds reach the object's tag: every object-class lens, and an
+# interface too, whose hold is the object's
 # own address with its tag at offset 0.
 RUNTIME_LENS_KINDS = OBJECT_CLASS_KINDS | {"Interface"}
 
@@ -131,7 +132,7 @@ IDENTITY_FACTS: dict[int, IdentityFields] = {}
 
 # (module, class name) -> the class's own IdentityFields, as `IDENTITY(<Class>)`
 # reports it: what a descriptor points at, so `IDENTITY(x)` on a lens-held object
-# returns its concrete class's record (LENS_LOWERING_DESIGN.md §2.8, Q20).
+# returns its concrete class's record.
 CLASS_IDENTITY: dict[tuple, IdentityFields] = {}
 
 
@@ -210,8 +211,8 @@ def get(nid: int) -> "IdentityFields | None":
 
 
 def static_key(fields: IdentityFields) -> str:
-    """Does:    names the ONE static instance an `IDENTITY(…)` of this value reads (serde design
-             §4.2 A13): `identity_` + 16 hex digits of a SHA-1 over the facts.
+    """Does:    names the ONE static instance an `IDENTITY(…)` of this value reads:
+             `identity_` + 16 hex digits of a SHA-1 over the facts.
     When:    build_ir's _identity_static (evir/build_ir/lower_expr.py), for an `IDENTITY(…)`
              expression and for a class's own record.
     Expects: fields: an IdentityFields.
@@ -338,6 +339,27 @@ def _resolve_module(name: str, namespace, owner_module: str, tables) -> str:
     return _module_of(name, namespace, tables)
 
 
+def _instance_ref(name: str, tables) -> "tuple[tuple[str, str | None], str] | None":
+    """Does:    keys a supertype named by a template instance's symbol.
+    When:    _class_chain, _iface_lenses and _iface_closure, before they cut a name to its head.
+    Expects: name: an EXTENDS or IMPLEMENTS name as the declaration now carries it. tables: the
+             SymbolTables.
+    Returns: `(key, home)` when `name` is an instance symbol (`ENVZN:Equatable[ENVZN:String]`,
+             the form monomorphization leaves on a module's own declarations): the table holds
+             the instance under its whole symbol, so the key keeps it. None for any other name.
+    Mutates: nothing.
+    Fails:   returns None for a name that is not an instance symbol.
+    Errors:  never.
+    """
+    from compiler.common.instance_names import instance_template, looks_like_instance
+
+    if not looks_like_instance(name):
+        return None
+    parts = instance_template(name)
+    home = parts[0] if parts is not None else ""
+    return _key(name, home, tables), home
+
+
 def _key(bare: str, module: str, tables) -> "tuple[str, str | None]":
     """Does:    builds the SymbolTables key for a type, `(bare name, module)`.
     When:    render_typeref, render_resolved, compute_fields, _class_chain and the interface
@@ -351,7 +373,7 @@ def _key(bare: str, module: str, tables) -> "tuple[str, str | None]":
     Errors:  never.
 
     A dependency's bare slot may hold a same-named LOCAL type (`surface::Square` beside
-    `linkpeer::Square`, #301), so its key carries its module. Read a key through `_lookup`.
+    `linkpeer::Square`), so its key carries its module. Read a key through `_lookup`.
     """
     if module and module != getattr(tables, "current_module", ""):
         for table in _DECLARATION_KINDS:
@@ -404,8 +426,7 @@ def _kind_of(bare: str, tables, key: "tuple[str, str | None] | None" = None) -> 
              decl flag yet (slice-A).
     Errors:  never.
 
-    A CONVERSIONS block and a NAMESPACE are labels on the members they scope, not types
-    (Brian, 2026-10-21).
+    A CONVERSIONS block and a NAMESPACE are labels on the members they scope, not types.
     """
     key = key or (bare, None)
     if primitives.is_primitive(bare):
@@ -423,7 +444,7 @@ def _kind_of(bare: str, tables, key: "tuple[str, str | None] | None" = None) -> 
     cls = _lookup("classes", key, tables)
     if cls is not None:
         # A CONVERSIONS block parses to a NAMESPACE class carrying its operators;
-        # both are labels on the members they scope, not types (Brian, 2026-10-21).
+        # both are labels on the members they scope, not types.
         if getattr(cls, "operators", None):
             return "Conversions"
         if getattr(cls, "is_namespace", False):
@@ -514,9 +535,14 @@ def _iface_lenses(ref, owner_module: str, tables, subst) -> list:
     while queue:
         r, owner, sub = queue.pop(0)
         name = getattr(r, "name", "") or ""
-        module = _resolve_module(name, getattr(r, "namespace", None), owner, tables)
-        bare = _bare(_head(name))
-        key = _key(bare, module, tables)
+        inst = _instance_ref(name, tables)
+        if inst is not None:
+            key, module = inst
+            bare = name
+        else:
+            module = _resolve_module(name, getattr(r, "namespace", None), owner, tables)
+            bare = _bare(_head(name))
+            key = _key(bare, module, tables)
         idecl = _lookup("interfaces", key, tables)
         if idecl is None or key in seen:
             continue
@@ -1278,11 +1304,15 @@ def _class_chain(key: "tuple[str, str | None]", decl, tables, subst) -> list:
         ref = class_parent_ref(cur)
         if ref is None:
             break
-        pname = _head(ref.name)
-        pmodule = _resolve_module(pname, getattr(ref, "namespace", None), module, tables)
-        if not pmodule and module and "::" not in pname:
-            pmodule = module
-        pkey = _key(_bare(pname), pmodule, tables)
+        inst = _instance_ref(ref.name, tables)
+        if inst is not None:
+            pkey = inst[0]
+        else:
+            pname = _head(ref.name)
+            pmodule = _resolve_module(pname, getattr(ref, "namespace", None), module, tables)
+            if not pmodule and module and "::" not in pname:
+                pmodule = module
+            pkey = _key(_bare(pname), pmodule, tables)
         pdecl = _lookup("classes", pkey, tables)
         if pdecl is None:
             break
@@ -1308,12 +1338,17 @@ def _iface_closure(refs, owner_module: str, tables, subst, out: list, seen: set)
     """
     for r in refs or []:
         name = getattr(r, "name", "") or ""
-        module = (
-            _resolve_module(name, getattr(r, "namespace", None), owner_module, tables)
-            or owner_module
-        )
-        bare = _bare(_head(name))
-        key = _key(bare, module, tables)
+        inst = _instance_ref(name, tables)
+        if inst is not None:
+            key, module = inst
+            bare = name
+        else:
+            module = (
+                _resolve_module(name, getattr(r, "namespace", None), owner_module, tables)
+                or owner_module
+            )
+            bare = _bare(_head(name))
+            key = _key(bare, module, tables)
         idecl = _lookup("interfaces", key, tables)
         if idecl is None or key in seen:
             continue
@@ -1461,8 +1496,7 @@ def _scope_methods(key: "tuple[str, str | None]", tables, args) -> list:
     Fails:   returns [] when no class table declares `key`.
     Errors:  none of its own; render_typeref's errors propagate.
 
-    No data fields: the name is a label on the members it scopes, and a CONSTANT is not data
-    (Brian, 2026-10-21).
+    No data fields: the name is a label on the members it scopes, and a CONSTANT is not data.
     """
     decl = _lookup("classes", key, tables)
     if decl is None:
@@ -1542,7 +1576,7 @@ def compute_fields(concrete, static, modifier: str, tables) -> IdentityFields:
              (modifier_of), "" for a type subject. tables: the SymbolTables, after the
              blittability pass has set `blit_of_typeref`.
     Returns: a filled IdentityFields: `name` the short form (`int32[]`, `float64[3,2]`,
-             `Array[int32]`: module qualifiers dropped, the shape kept; Brian, 2026-11-04),
+             `Array[int32]`: module qualifiers dropped, the shape kept),
              `fullname` and `type` the qualified spelling, `home` the declaring module ("ENVZN"
              for a primitive, a template instance's home read from its symbol), `current_lens`
              the static type's spelling when it differs, and the kind, generic, internal,
@@ -1565,8 +1599,7 @@ def compute_fields(concrete, static, modifier: str, tables) -> IdentityFields:
 
     A value-class-backed primitive (`number`, `complex`, `decimal128`) carries its backing
     class's data fields and methods (`complex` -> `real`, `imag`), each declared in the
-    primitive, not in a class the developer cannot name (native-array-primitive-design §12.2,
-    §18; Brian, 2026-11-02).
+    primitive, not in a class the developer cannot name.
     """
     cname = getattr(concrete, "name", "") or ""
     bare = _bare(cname)
@@ -1591,8 +1624,8 @@ def compute_fields(concrete, static, modifier: str, tables) -> IdentityFields:
     # symbol (`written_type`, the renderer `names.display` uses too): never the
     # identifier. Its members and kind still come from the instance's declaration.
     # `name` is the short form of the same type: `int32[]`, `float64[3,2]`,
-    # `Array[int32]` — the module qualifiers dropped, the shape kept (Brian,
-    # 2026-11-04); `fullname` is the fully qualified one.
+    # `Array[int32]` — the module qualifiers dropped, the shape kept; `fullname` is
+    # the fully qualified one.
     shown_name, shown_home = render_typeref(concrete, tables, qualified=False)[0] or bare, home
     _sym = _instance_symbol(cname, bare)
     if _sym is not None:
@@ -1623,9 +1656,9 @@ def compute_fields(concrete, static, modifier: str, tables) -> IdentityFields:
     data_fields, methods = _members_of(bare, key, kind, concrete, tables)
     # A value-class-backed primitive (`number`, `complex`, `decimal128`) is reached only
     # by its own name, so its identity reflects the backing class's data fields and
-    # methods (`complex` -> `real`, `imag`) while naming the primitive. It carried none,
-    # so `IDENTITY(Complex)` was the only way to read a `complex` back out of a
-    # DataValue (native-array-primitive-design §12.2, §18; Brian, 2026-11-02).
+    # methods (`complex` -> `real`, `imag`) while naming the primitive. Without them
+    # `IDENTITY(Complex)` would be the only way to read a `complex` back out of a
+    # DataValue.
     if is_prim and primitives.is_value_class_backed(bare):
         backing = primitives.backing_class(bare) or ""
         bkey = _key(backing, "ENVZN", tables)

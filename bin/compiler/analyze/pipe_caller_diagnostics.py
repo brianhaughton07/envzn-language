@@ -8,15 +8,15 @@
 # Module:   compiler.analyze.pipe_caller_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Phase 4c of the language_version 2.0 reference-checker. Restricts the
+#   Part of the reference checker. Restricts the
 #   pipe-result tokens `$=` and `$!` (and `$#`) to the body of a THEN /
 #   ELSE / WHILE-DO arm whose enclosing condition is a method-call shape
 #   the emitter can lower as a pipe-call. Anywhere else the tokens point
 #   at an uninitialised temp and are rejected (E6053).
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Walks every method / INIT / CLEANUP body threading an `in_qualifying`
-#   flag. The flag flips to True when entering the THEN / ELIF / ELSE body
+#   Walks every method / INIT / CLEANUP body threading a `_PipeScope`
+#   tracker. A fresh tracker opens when entering the THEN / ELIF / ELSE body
 #   of an IfStmt whose `cond` is a qualifying call, or the body of a
 #   WhileStmt whose `cond` is qualifying. FOR-IN / MATCH inherit the
 #   parent's flag but introduce no new qualifying scope.
@@ -30,15 +30,15 @@
 #   intentionally NOT qualifying — short-circuit can skip the call.
 #
 #   The pass does NOT verify that the called method is actually pipe-shaped
-#   (`return_is_pipe == True`); that's an emit-time concern (Phase 4d).
+#   (`return_is_pipe == True`); that's an emit-time concern.
 #
-#   Gated to `program.language_version == "2.0"`.
+#   Runs on every module; no `language_version` gate applies.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   diagnose_pipe_caller(program)                     — public entry (2.0 gated)
-#   _walk_stmts(stmts, in_qualifying, source_file, pctx)    — recursive stmt walker
-#   _walk_stmt(stmt, in_qualifying, source_file, pctx)      — per-stmt dispatch
-#   _walk_expr(expr, in_qualifying, source_file, pctx)      — recursive expr walker
+#   diagnose_pipe_caller(program, index)              — public entry
+#   _walk_stmts(stmts, tracker, source_file, pctx)    — recursive stmt walker
+#   _walk_stmt(stmt, tracker, source_file, pctx)      — per-stmt dispatch
+#   _walk_expr(expr, tracker, source_file, pctx)      — recursive expr walker
 #   _is_qualifying_condition(cond)                    — condition shape test
 #   _cond_consume_leaf(cond)                          — the legal pipe producer of a cond
 #                                                       (call OR fallible conversion)
@@ -46,8 +46,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 """Pipe-caller `$=` / `$!` scope diagnostic (E6053).
 
-Phase 4c of the reference-checker REFERENCE redesign. Validates that
-the Phase 4a tokens `$=` and `$!` only appear inside a qualifying
+Part of the reference checker. Validates that
+the pipe-result tokens `$=` and `$!` only appear inside a qualifying
 THEN / ELSE / WHILE-DO body whose enclosing IF / WHILE condition is
 a method-call expression. Outside any such body, the tokens are a
 compile error (E6053).
@@ -63,13 +63,13 @@ The analyzer does NOT verify that the called method is actually
 pipe-shaped (`return_is_pipe == True`); that's a downstream concern
 the emitter handles when it tries to lower `$=` / `$!`. A `$=` against
 a non-pipe call is a different error class — invalid emission target
-— and lives with Phase 4d.
+— and is checked elsewhere.
 
 The pass also walks bodies linked off each statement (nested IFs,
 loops, MATCH arms, etc.) so a `$=` deeply nested inside a qualifying
 block is still accepted.
 
-Gated to `program.language_version == "2.0"`.
+Runs on every module; no `language_version` gate applies.
 """
 
 from __future__ import annotations
@@ -142,14 +142,25 @@ if TYPE_CHECKING:
 
 
 def diagnose_pipe_caller(program: "Program", index=None) -> None:
-    """Walk every method / INIT / cleanup body; fire E6053 on every
-    PipeResultExpr seen outside a qualifying THEN / ELSE / WHILE-DO
-    body, E6061 on a second read of a pipe success slot within one
-    qualifying block, and E6064 on a pipe-XOR PRODUCER whose result is
-    used directly as a value (assigned / passed / operated on) instead
-    of being consumed via the `IF <producer> THEN { … $= … }` idiom —
-    a pipe-shaped CALL, or a FALLIBLE `AS`/`INTO` conversion (I.D.viii(e),
-    the return-shape fallibility axis of (d))."""
+    """Does:    checks the pipe-result tokens and pipe producers of every executable body: a token
+             outside a qualifying THEN / ELSE / WHILE-DO body or on the wrong arm, a second read
+             of a success slot, a `$=` used without being bound, a pipe-XOR producer (a call or a
+             FALLIBLE `AS`/`INTO`, I.D.viii(e)) used as a value, and a non-boolean call or
+             conversion condition; vouching the positive verdicts on the way.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers with
+             ctx.node_index; tests/test_returns_family_reach.py.
+    Expects: program: the analyzed Program, with symbols, resolved types and `callee_index`. index:
+             the node index, or None to build one through index_for.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through the walks' vouches.
+    Fails:   never quietly on its own; the walks decline what they cannot resolve.
+    Errors:  E6053, E6061, E6109, E2149, E10096 (and the octet refusals) through _walk_stmts; E6064,
+             E6078 and E2149 through _vwalk_stmts. See those for which are fatal.
+
+    Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and CLEANUP — is
+    walked. The file is the offending class's own, not the merged program's (empty for a
+    multi-file build). No `language_version` gate is applied.
+    """
     program_source = getattr(program, "source_file", "")
     tables = getattr(program, "symbols", None)
     expr_types = resolved_table(program, index)
@@ -162,8 +173,7 @@ def diagnose_pipe_caller(program: "Program", index=None) -> None:
         "hier": build_type_hierarchy(tables) if tables is not None else None,
     }
     # Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and
-    # CLEANUP; operators were never walked (Phase 7 of 11, step 12). Bug #169's
-    # rule stands: the file is the offending class's own, not the merged
+    # CLEANUP — is walked. The file is the offending class's own, not the merged
     # program's (empty for a multi-file build).
     index = index_for(program, index, program_source)
     for _owner, c, body in executable_bodies(index):
@@ -173,36 +183,12 @@ def diagnose_pipe_caller(program: "Program", index=None) -> None:
         _vwalk_stmts(body, program, tables, expr_types, source_file)
 
 
-# DEAD-CANDIDATE 2026-10-08 — the class-by-class loop replaced above.
-#     for c in program.classes:
-#         # Bug #169: use the offending CLASS's own source_file, not the merged
-#         # program-level one (empty for kernel/multi-file builds → E6053/E6061/
-#         # E6064 showed `:391:0` with no filename, costing a multi-hour
-#         # wrong-file debug). Same fix as #193; mirrors the W10086 sibling.
-#         source_file = getattr(c, "source_file", "") or program_source
-#         all_inits = []
-#         if c.init is not None:
-#             all_inits.append(c.init)
-#         all_inits.extend(getattr(c, "extra_inits", []) or [])
-#         for ii in all_inits:
-#             _walk_stmts(ii.body, None, source_file, pctx)
-#             _vwalk_stmts(ii.body, program, tables, expr_types, source_file)
-#         for m in c.methods:
-#             _walk_stmts(m.body, None, source_file, pctx)
-#             _vwalk_stmts(m.body, program, tables, expr_types, source_file)
-#         cleanup = getattr(c, "cleanup", None)
-#         if cleanup is not None:
-#             body = cleanup if isinstance(cleanup, list) else getattr(cleanup, "body", None)
-#             _walk_stmts(body or [], None, source_file, pctx)
-#             _vwalk_stmts(body or [], program, tables, expr_types, source_file)
-
-
 class _PipeScope(set):
     """The set of success-slot indices already read in one qualifying block —
     plus the DECLARATION that opened it.
 
     The set alone is what E6061 (double-read) needs. `decl` is what makes the
-    success slot's TYPE knowable: `expr_typing.py:1246` types every `$=` as
+    success slot's TYPE knowable: `expr_typing._compute_type` types every `$=` as
     UNKNOWN and defers to "the analyzer pass where the call site is known",
     and this is that pass. Without the producer a `$=` is known to be legally
     placed but not what produced it.
@@ -222,21 +208,47 @@ class _PipeScope(set):
     def __init__(
         self, iterable=(), decl=None, tparams=frozenset(), arm="success", converts_to=None
     ):
+        """Does:    opens the read accounting of one qualifying block.
+        When:    _branch_tracker, for a body whose condition is a pipe producer; copy.
+        Expects: iterable: slot indices already read. decl: the producer's declaration, or None.
+                 tparams: the type parameters in scope for its slots. arm: "success" or "failure".
+                 converts_to: a fallible conversion's target TypeRef, or None.
+        Returns: nothing.
+        Mutates: self: the set's contents and the four slots.
+        Fails:   never.
+        Errors:  never.
+        """
         super().__init__(iterable)
         self.decl = decl
         self.tparams = tparams
         self.arm = arm
         # A fallible conversion opened the block (`IF (v AS int64)`): its one
-        # success slot is the conversion's target, not a method's (gh #550).
+        # success slot is the conversion's target, not a method's.
         self.converts_to = converts_to
 
     def copy(self):
+        """Does:    copies the scope, keeping its producer, type parameters, arm and target.
+        When:    _branch_tracker and _walk_stmt, so reads on one branch do not leak to its siblings.
+        Expects: nothing.
+        Returns: a new _PipeScope.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return _PipeScope(
             self, decl=self.decl, tparams=self.tparams, arm=self.arm, converts_to=self.converts_to
         )
 
     def success_slots(self) -> list:
-        """The producer's declared success slots, as TypeRefs."""
+        """Does:    lists the producer's declared success slots, as TypeRefs.
+        When:    _check_slot_binding, _vouch_slot_types and _vouch_slot_subscript.
+        Expects: nothing.
+        Returns: the declaration's pipe success slots; for a fallible conversion, its one target; []
+                 when neither is known.
+        Mutates: nothing.
+        Fails:   returns [] as above.
+        Errors:  never.
+        """
         if self.decl is not None:
             from compiler.common.pipe_shapes import pipe_success_slots
 
@@ -245,17 +257,23 @@ class _PipeScope(set):
 
 
 def _producer_decl(cond, pctx):
-    """`(MethodDecl, type_params)` for a qualifying condition's pipe call.
+    """Does:    finds the declaration a qualifying condition's pipe producer binds, with the type
+             parameters its slots may name.
+    When:    _branch_tracker and _vouch_pipe_condition.
+    Expects: cond: an IF / WHILE condition. pctx: the pass context, or None.
+    Returns: (decl, type_params): for a subscript leaf, the receiver's `subscript` method
+             (_subscript_producer); for a FOREIGN bind call, its ForeignDecl and no parameters; for
+             a method call, the overload the universal resolver binds, with the method's type
+             parameters unioned with its owner's. (None, frozenset()) when nothing resolves.
+    Mutates: nothing.
+    Fails:   returns (None, frozenset()) as above.
+    Errors:  never.
 
-    The type params are the METHOD's unioned with the OWNER's. Only the owner's
-    matter in practice: `ReferenceIterator OF T` declares `next()` returning
-    `REFERENCE T value`, so the slot's spelling is `T` — a parameter of the
-    INTERFACE, not of the method — and judging it against the concrete
-    `DataValue` it binds to would reject every correct generic iteration.
-
-    Uses the universal resolver, so an overloaded name that mixes a pipe-XOR
-    and a plain overload picks the one this call actually binds — the case a
-    name-only lookup cannot answer."""
+    The owner's parameters matter: `ReferenceIterator OF T` declares `next()` returning `REFERENCE T
+    value`, so the slot's spelling is a parameter of the INTERFACE, and judging it against the
+    concrete type it binds to would reject every correct generic iteration. The universal resolver
+    picks the overload this call actually binds when a name mixes a pipe-XOR and a plain overload.
+    """
     if pctx is None:
         return None, frozenset()
     index = pctx.get("index")
@@ -265,8 +283,8 @@ def _producer_decl(cond, pctx):
     if isinstance(subscripted, IndexExpr) and index is not None:
         # `IF xs[i] THEN { … $= … }`: the subscript lowers to the receiver's
         # `subscript(i)`, a pipe-XOR method on Array and its kin, so that method is
-        # the producer and its slot `$=`'s type. It had none, and the condition, the
-        # slot, its binding and the IF chain stayed unjudged (census, Phase 9 step 4).
+        # the producer and its slot `$=`'s type. Without one, the condition, the
+        # slot, its binding and the IF chain would stay unjudged.
         return _subscript_producer(subscripted, index, pctx)
     call = _cond_pipe_leaf(cond)
     if call is None:
@@ -275,6 +293,7 @@ def _producer_decl(cond, pctx):
         return None, frozenset()
     from compiler.analyze.support import (
         Resolution,
+        home_of,
         receiver_type_key,
         call_arg_types,
         resolve_callee,
@@ -283,7 +302,7 @@ def _producer_decl(cond, pctx):
 
     # A FOREIGN BIND producer (`IF FOREIGN::ev_fs_dir_open(path) THEN { .h = $= }`):
     # it has no receiver to resolve through, and its success slots went unjudged,
-    # so a handle took whatever the C function returned (gh #563). The call's
+    # so a handle took whatever the C function returned. The call's
     # recorded resolution names the bind.
     record = (getattr(pctx.get("program"), "call_resolutions", None) or {}).get(
         getattr(call, "nid", None)
@@ -291,7 +310,7 @@ def _producer_decl(cond, pctx):
     if type(getattr(record, "decl", None)).__name__ == "ForeignDecl":
         return record.decl, frozenset()
     et = pctx.get("expr_types") or {}
-    owner = receiver_type_key(call, et)
+    owner = receiver_type_key(call, et, home_of(pctx.get("program")))
     if owner is None or owner is ARRAY_RECEIVER:
         return None, frozenset()
     sig, why = resolve_callee(
@@ -313,10 +332,18 @@ def _producer_decl(cond, pctx):
 
 
 def _subscript_producer(node, index, pctx):
-    """`(MethodDecl, type_params)` of the `subscript` method a subscript condition
-    binds, or `(None, frozenset())` when its receiver declares none."""
+    """Does:    finds the `subscript` method a subscript condition (`IF xs[i] THEN`) binds.
+    When:    _producer_decl.
+    Expects: node: the IndexExpr. index: the callee index. pctx: the pass context.
+    Returns: (decl, type_params), as for _producer_decl; (None, frozenset()) for an array or FOREIGN
+             receiver, or when the receiver declares no `subscript` that resolves.
+    Mutates: nothing.
+    Fails:   returns (None, frozenset()) as above.
+    Errors:  never.
+    """
     from compiler.analyze.support import (
         Resolution,
+        home_of,
         receiver_type_key,
         resolve_callee,
         ARRAY_RECEIVER,
@@ -324,7 +351,7 @@ def _subscript_producer(node, index, pctx):
     )
 
     et = pctx.get("expr_types") or {}
-    owner = receiver_type_key(node, et)
+    owner = receiver_type_key(node, et, home_of(pctx.get("program")))
     if owner is None or owner is ARRAY_RECEIVER or owner == "FOREIGN":
         return None, frozenset()
     position = node.index
@@ -341,15 +368,17 @@ def _subscript_producer(node, index, pctx):
 
 
 def _cond_is_negated(cond) -> bool:
-    """Is the pipe leaf of `cond` wrapped in `NOT`?
+    """Does:    tests whether a condition's pipe leaf is wrapped in NOT.
+    When:    _branch_tracker, to flip the arm.
+    Expects: cond: an IF / WHILE condition.
+    Returns: pipe_shapes.pipe_cond_negated(cond).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Mirrors `analyzer_support.pipe_cond_leaf`'s walk — descend an AND-chain
-    rightward, then look for the NOT — but reports the WRAPPER rather than
-    unwrapping it, because the wrapper is what decides which branch is the
-    success side. `IF NOT queue->dequeue() THEN { … } ELSE { … }` runs the THEN
-    on FAILURE, so the THEN is the failure arm and the ELSE is the success arm.
-    Without this the arm check would be exactly inverted on every negated
-    condition, rejecting correct code and admitting the broken kind.
+    Mirrors `pipe_shapes.pipe_cond_leaf`'s walk but reports the WRAPPER, because the wrapper decides
+    which branch is the success side: `IF NOT queue->dequeue() THEN { … } ELSE { … }` runs the THEN
+    on FAILURE. Without this the arm check would be exactly inverted on every negated condition.
     """
     from compiler.common.pipe_shapes import pipe_cond_negated
 
@@ -357,15 +386,16 @@ def _cond_is_negated(cond) -> bool:
 
 
 def _branch_tracker(cond, tracker, pctx=None, arm=None):
-    """Tracker handed to a branch body: a fresh empty set when the branch's
-    own condition opens a new pipe block; otherwise a COPY of the inherited
-    tracker (so reads on this branch don't leak to siblings), or None when
-    not inside any qualifying block.
-
-    `arm` names the side this body sits on. Callers pass "success" or
-    "failure" for a body they are opening from a condition; a NOT on that
-    condition flips it here, so every caller states the arm the SYNTAX implies
-    and the semantics are corrected in one place."""
+    """Does:    picks the tracker a branch body is walked with.
+    When:    _walk_stmt, for each IF, ELSE-IF, ELSE and WHILE body.
+    Expects: cond: the branch's condition, or None. tracker: the inherited tracker, or None. pctx:
+             the pass context. arm: the side the SYNTAX implies, "success" or "failure".
+    Returns: a fresh _PipeScope when the condition is qualifying, its arm flipped under NOT; else a
+             copy of the inherited tracker; None when there is none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if _is_qualifying_condition(cond):
         _d, _tp = _producer_decl(cond, pctx)
         side = arm or "success"
@@ -383,9 +413,17 @@ def _branch_tracker(cond, tracker, pctx=None, arm=None):
 
 
 def _walk_stmts(stmts, tracker, source_file: str, pctx=None) -> None:
-    """Recurse through a list of statements. Sibling statements share the
-    same `tracker` object so straight-line success-slot reads accumulate
-    (and a repeat is caught)."""
+    """Does:    walks a statement list for the token checks.
+    When:    diagnose_pipe_caller, per body; _walk_stmt, per nested block.
+    Expects: stmts: a statement list, or None. tracker: the current _PipeScope, or None outside any
+             qualifying block. source_file: the class's file. pctx: the pass context (expr_types,
+             program, the callee index `index`, the type hierarchy `hier`, the current `class`), or
+             None.
+    Returns: nothing.
+    Mutates: tracker, shared by sibling statements so a straight-line second read is caught.
+    Fails:   does nothing for an empty list.
+    Errors:  none of its own; _walk_stmt's propagate.
+    """
     if not stmts:
         return
     for s in stmts:
@@ -393,26 +431,31 @@ def _walk_stmts(stmts, tracker, source_file: str, pctx=None) -> None:
 
 
 def _check_slot_binding(stmt, tracker, source_file, pctx) -> None:
-    """(e) for pipe-XOR: the success slot's declared type must fit the name it
-    is bound to.
+    """Does:    checks that a success slot bound by a declaration or assignment (`x := $=`, `x =
+             $=[1]`, `.f = $=`) fits the binding's declared type, and vouches the binding's
+             positive verdicts.
+    When:    _walk_stmt, for each VarDecl, AssignStmt and SelfAssignStmt.
+    Expects: stmt: the statement. tracker: the current _PipeScope, or None. source_file: the file.
+             pctx: the pass context, or None.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: ASSIGNMENT_VALUE_TYPED, ASSIGNMENT_TYPES_COMPATIBLE and
+             RECOVERY_NOT_PROVABLY_WRONG for a declaration or assignment, VALUE_CONVERTS for a field
+             write.
+    Fails:   does nothing outside a qualifying block, with no CES engine, when the value is not a
+             slot read, when the producer's slots are unknown, or when the target has no resolved
+             type.
+    Errors:  E10096, or an octet refusal (E2139, E2145, E2147, E2149), through
+             support.report_refused_conversion; fatal.
 
-    `Token got := $=` was unchecked in both directions — `expr_typing.py:1246`
-    types every `$=` as UNKNOWN, so the declaration arm saw no type and could
-    form no verdict, and a slot bound to the wrong type reached clang.
-
-    The type match belongs HERE, on the binding, and NOT on the `IF` condition:
-    the condition tests the STATUS slot and is always STATUS-to-bool, so there
-    is nothing there to match. And `$=` is null/empty unless that STATUS is
-    SUCCESS (Brian, 2026-08-31) — which is exactly why E6053 restricts the read
-    to the proven-SUCCESS branch, and why reading the value slot is meaningful
-    only where this check runs.
-
-    Admission is `analyzer_support.slot_fits`, the same rule the destructure
-    check uses; the two must not drift."""
+    The match belongs HERE, on the binding, not on the IF condition, which tests the STATUS slot.
+    `$=` is null/empty unless that STATUS is SUCCESS. Admission is
+    `support.slot_fits`, the rule the destructure check uses; the two must not drift. Unjudged,
+    `x = $RETURNED` with a String slot would reach clang as an int32 store.
+    """
     if tracker is None or pctx is None or not ces._ces:
         return
-    # A declaration's initializer, or an assignment's value (gh #550: `x = $RETURNED`
-    # was never judged, and a String slot reached clang as an int32 store).
+    # A declaration's initializer, or an assignment's value (`x = $RETURNED` with a
+    # String slot must not reach clang as an int32 store).
     init = stmt.init if isinstance(stmt, VarDecl) else stmt.expr
     slot_index = 0
     if (
@@ -429,7 +472,7 @@ def _check_slot_binding(stmt, tracker, source_file, pctx) -> None:
     if not slots or slot_index >= len(slots):
         return
     # The callee's declared success slot, resolved in the callee's scope, meets
-    # the local's declared type (Phase 8 of 11: the algebra reads resolved types).
+    # the local's declared type (the algebra reads resolved types).
     from compiler.analyze.resolve_names import resolve_operand
 
     tparams: frozenset = getattr(tracker, "tparams", frozenset())
@@ -437,7 +480,7 @@ def _check_slot_binding(stmt, tracker, source_file, pctx) -> None:
     want = _binding_type(pctx.get("program"), stmt, tparams, pctx.get("class"))
     if want is None:
         return  # an assignment target no table resolved
-    # The positive branches (Phase 9 of 11, step 4): the slot's declared type is the
+    # The positive branches: the slot's declared type is the
     # value's, and the admission rule ADMITS it into the declared local.
     from compiler.analyze.acceptance.obligations import (
         ASSIGNMENT_TYPES_COMPATIBLE,
@@ -448,7 +491,7 @@ def _check_slot_binding(stmt, tracker, source_file, pctx) -> None:
 
     if is_proven(got) and isinstance(stmt, SelfAssignStmt):
         # A field write owes VALUE_CONVERTS: the slot's declared type is admitted into
-        # the field's (gh #563: `.handle = $=` after a FOREIGN BIND).
+        # the field's (`.handle = $=` after a FOREIGN BIND).
         if (
             is_proven(want)
             and slot_verdict(got, want, pctx.get("hier"), tparams) is SlotVerdict.ADMITTED
@@ -473,17 +516,15 @@ def _check_slot_binding(stmt, tracker, source_file, pctx) -> None:
     )
 
 
-# DEAD-CANDIDATE 2026-11-24 — its one caller, the recovery proof on a `$=` binding,
-# now reads the ADMITTED verdict instead of comparing types; remove after a clean
-# full-suite run.
-# def _unref(resolved):
-#     from compiler.common.resolved_type import TypeKind
-#     if resolved is not None and resolved.kind is TypeKind.REFERENCE and resolved.args:
-#         return resolved.args[0]
-#     return resolved
-
-
 def _vouch_if_owed(program, node, claim_name: str) -> None:
+    """Does:    vouches one named obligation for a node when it is still outstanding.
+    When:    _check_slot_binding.
+    Expects: program: the analyzed Program. node: the AST node. claim_name: an obligation name.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open or the claim is not outstanding.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -498,9 +539,18 @@ def _vouch_if_owed(program, node, claim_name: str) -> None:
 
 
 def _binding_type(program, stmt, tparams, class_decl=None):
-    """The type a slot read is bound into: a declaration's written type, an
-    assignment target's — its declared binding, or a chain's last field — or a
-    SELF field's declared type (`class_decl`'s)."""
+    """Does:    resolves the type a slot read is bound into.
+    When:    _check_slot_binding; status_exhaustiveness_diagnostics; qualifier_licence.
+    Expects: program: the analyzed Program. stmt: a VarDecl, AssignStmt or SelfAssignStmt. tparams:
+             the type parameters in scope. class_decl: the enclosing class, for a SELF field, or
+             None.
+    Returns: a declaration's written type; a SELF field's declared type; an assignment target's
+             declared binding or a chain's last field, from the symbol tables. None when no table
+             holds it or it does not resolve.
+    Mutates: nothing.
+    Fails:   returns None, swallowing CompilerInvariantError from the resolution.
+    Errors:  never.
+    """
     from compiler.analyze.resolve_names import resolve_operand
     from compiler.common.ces import CompilerInvariantError
 
@@ -534,10 +584,19 @@ def _binding_type(program, stmt, tparams, class_decl=None):
 
 
 def _vouch_slot_types(node, tracker, pctx, only: "int | None" = None) -> None:
-    """The positive branch for a success-slot read (Phase 9 of 11, step 4): the
-    condition's callee declares its success slots, and they resolve — every one for
-    a bare `$=` (RESULT_TYPED), slot `only` for a `$=[i]` (SUBSCRIPT_TYPED). The
-    typer cannot type `$=` itself; the slot is the producer's, known only here."""
+    """Does:    vouches that a success-slot read is typed: every slot resolves, for a bare `$=`
+             (RESULT_TYPED), or slot `only` does, for a `$=[i]` (SUBSCRIPT_TYPED).
+    When:    _walk_expr, at each slot read.
+    Expects: node: the read. tracker: the current _PipeScope, or None. pctx: the pass context. only:
+             the slot index, or None for a bare `$=`.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing outside a block, without a program, with no known slots, or when a slot
+             does not resolve.
+    Errors:  never.
+
+    The typer cannot type `$=` itself; the slot is the producer's, known only here.
+    """
     program = (pctx or {}).get("program")
     if tracker is None or program is None:
         return
@@ -559,7 +618,17 @@ def _vouch_slot_types(node, tracker, pctx, only: "int | None" = None) -> None:
 
 
 def _vouch_slot_subscript(node, tracker, pctx, slot_index: int) -> None:
-    """SUBSCRIPT_TARGET_INDEXABLE for `$=[i]`: the producer declares a slot `i`."""
+    """Does:    vouches SUBSCRIPT_TARGET_INDEXABLE for `$=[i]` when the producer declares a slot
+             `i`.
+    When:    _walk_expr, for a `$=[i]` with a literal index.
+    Expects: node: the IndexExpr. tracker: the current _PipeScope, or None. pctx: the pass context.
+             slot_index: i.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing outside a block, with no ledger or entry, when i is out of range, or when
+             the obligation is not owed.
+    Errors:  never.
+    """
     program = (pctx or {}).get("program")
     ledger = getattr(program, "verdict_ledger", None)
     if tracker is None or ledger is None or not ledger.has_entry(node):
@@ -574,11 +643,18 @@ def _vouch_slot_subscript(node, tracker, pctx, slot_index: int) -> None:
 
 
 def _vouch_pipe_condition(clause, pctx) -> None:
-    """CONDITION_IS_BOOLEAN for a pipe condition (Phase 9 of 11, step 4): the clause
-    tests the STATUS of a call that is truly a pipe-XOR producer — a resolved callee
-    declared `(T | STATUS)`, or a fallible conversion — through NOT if any, after an
-    AND whose other side is itself a boolean. A boolean condition is
-    control_flow_proofs'; anything else stays owed."""
+    """Does:    vouches CONDITION_IS_BOOLEAN for a clause whose condition tests the STATUS of a real
+             pipe-XOR producer (a resolved `(T | STATUS)` callee or a fallible conversion),
+             through NOT and after an AND whose other side is boolean; and vouches that NOT and
+             AND, and CALL_PIPE_CONSUMED for the call.
+    When:    _walk_stmt, for each IF clause, ELSE-IF clause and WHILE.
+    Expects: clause: the clause or WhileStmt, with a `cond`. pctx: the pass context.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open, the clause does not owe the obligation, or the
+             leaf is not a pipe producer. A boolean condition is control_flow_proofs'.
+    Errors:  never.
+    """
     program = (pctx or {}).get("program")
     ledger = getattr(program, "verdict_ledger", None)
     cond = clause.cond
@@ -639,8 +715,22 @@ def _vouch_pipe_condition(clause, pctx) -> None:
 
 
 def _walk_stmt(stmt, tracker, source_file: str, pctx=None) -> None:
-    """Dispatch per statement kind; open a fresh pipe-block tracker for
-    IF/WHILE bodies whose condition is a qualifying method-call shape."""
+    """Does:    checks one statement for the token rules and walks into it, opening a fresh pipe
+             block for each IF / ELSE-IF / ELSE / WHILE body whose condition qualifies.
+    When:    _walk_stmts.
+    Expects: stmt: a statement. tracker: the current _PipeScope, or None. source_file: the class's
+             file. pctx: the pass context (expr_types, program, the callee index `index`, the type
+             hierarchy `hier`, the current `class`), or None.
+    Returns: nothing.
+    Mutates: tracker and the verdict ledger, through the checks.
+    Fails:   never.
+    Errors:  E10096 and the octet refusals through _check_slot_binding; E6109 through
+             _check_slot_is_bound, on the success arm; E6053 and E6061 through _walk_expr.
+
+    FOR-IN and MATCH bodies, and VALUE MATCH and WHEN arms, are walked with a copy of the tracker;
+    any other block shares it, so a read after it is still a second read. A MATCH subject is `expr`
+    (it read `scrutinee`, which no node has), and its NONE body is walked.
+    """
     if isinstance(stmt, (VarDecl, AssignStmt, SelfAssignStmt)):
         _check_slot_binding(stmt, tracker, source_file, pctx)
     if tracker is not None and getattr(tracker, "arm", None) == "success":
@@ -699,7 +789,7 @@ def _walk_stmt(stmt, tracker, source_file: str, pctx=None) -> None:
     if isinstance(stmt, MatchStmt):
         # The subject is `expr`; this read `scrutinee`, and an arm `cond`, which
         # no node has, so a MATCH subject was never checked and its NONE body
-        # never walked (Phase 7 of 11, step 12).
+        # never walked.
         _walk_expr(getattr(stmt, "expr", None), tracker, source_file, pctx)
         arms = [
             arm.body
@@ -714,10 +804,10 @@ def _walk_stmt(stmt, tracker, source_file: str, pctx=None) -> None:
     # Every other statement: its expressions and its blocks, derived from its
     # fields. The named lists this replaces skipped an UNTIL / DO-WHILE condition,
     # a REPEAT count, a SYNCHRONIZED mutex, VALUE MATCH, WHEN and RECOVER arms,
-    # and named `then_body`, `stmts` and `block`, which no node has (Phase 7 of
-    # 11, step 12). VALUE MATCH and WHEN arms are alternatives, so each starts
-    # from a copy of the reads so far; any other block shares them, so a second
-    # read after it is still a second read.
+    # and named `then_body`, `stmts` and `block`, which no node has. VALUE MATCH
+    # and WHEN arms are alternatives, so each starts from a copy of the reads so
+    # far; any other block shares them, so a second read after it is still a
+    # second read.
     for e in expression_children(stmt):
         _walk_expr(e, tracker, source_file, pctx)
     alternatives = isinstance(stmt, (ValueMatchStmt, WhenImplementsStmt))
@@ -728,34 +818,6 @@ def _walk_stmt(stmt, tracker, source_file: str, pctx=None) -> None:
             source_file,
             pctx,
         )
-    # DEAD-CANDIDATE 2026-10-08 — the MATCH branch and named-field tail replaced above.
-    # if isinstance(stmt, MatchStmt):
-    #     _walk_expr(getattr(stmt, "scrutinee", None), tracker, source_file, pctx)
-    #     for arm in (getattr(stmt, "when_clauses", None) or []):
-    #         cond = getattr(arm, "cond", None)
-    #         if cond is not None:
-    #             _walk_expr(cond, tracker, source_file, pctx)
-    #         body = getattr(arm, "body", None)
-    #         if isinstance(body, list):
-    #             _walk_stmts(body, tracker.copy() if tracker is not None else None, source_file, pctx)
-    #     return
-    # # Visit expression-bearing statement attributes.
-    # for attr in ("expr", "init", "rhs", "scrutinee", "message",
-    #              "from_expr", "to_expr", "step"):
-    #     e = getattr(stmt, attr, None)
-    #     if e is not None and not isinstance(e, list):
-    #         _walk_expr(e, tracker, source_file, pctx)
-    # for attr in ("args", "values", "exprs"):
-    #     items = getattr(stmt, attr, None)
-    #     if items:
-    #         for e in items:
-    #             _walk_expr(e, tracker, source_file, pctx)
-    # # Recurse into any block-bearing fallback.
-    # for attr in ("body", "then_body", "else_body", "stmts",
-    #              "block", "finally_body"):
-    #     items = getattr(stmt, attr, None)
-    #     if isinstance(items, list):
-    #         _walk_stmts(items, tracker, source_file, pctx)
 
 
 # ── E6109: `$=` is typeless until it is bound (I.M.i(c.iii)) ──────────────────
@@ -763,12 +825,19 @@ def _walk_stmt(stmt, tracker, source_file: str, pctx=None) -> None:
 # an existing local or a data field, or — when the slot is a REFERENCE — bind a
 # local REFERENCE to it. Anything else acts on a value whose type the reader has to
 # look up in another method's signature, and is E6109. A REFERENCE may never bind
-# an OWNED slot (Brian, 2026-10-27): the slot is an implicit local of the branch, so
+# an OWNED slot: the slot is an implicit local of the branch, so
 # such a borrow would outlive its owner whenever it escaped the branch.
 
 
 def _is_slot_read(e) -> bool:
-    """`$=` / `$RETURNED`, or `$=[i]` (an IndexExpr over one)."""
+    """Does:    tests whether an expression reads a success slot: `$=` / `$RETURNED`, or `$=[i]`.
+    When:    _bound_slot_reads and _unbound_reads.
+    Expects: e: an expression.
+    Returns: True for a slot PipeResultExpr or an IndexExpr over one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(e, PipeResultExpr):
         return e.kind == "slot"
     if not isinstance(e, IndexExpr):
@@ -778,6 +847,14 @@ def _is_slot_read(e) -> bool:
 
 
 def _slot_index_of(e) -> int:
+    """Does:    reads the slot index of a slot read.
+    When:    _bound_slot_reads and _fire_unbound.
+    Expects: e: a slot read.
+    Returns: the integer literal index of `$=[i]`; 0 for a bare `$=` or a non-literal index.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(e, IndexExpr):
         ixs = _index_children(e)
         return ixs[0].value if (ixs and isinstance(ixs[0], INTEGER_LITERALS)) else 0
@@ -785,8 +862,15 @@ def _slot_index_of(e) -> int:
 
 
 def _slot_is_reference(decl, i: int):
-    """True / False for a known producer's slot `i`; None when the producer is unknown
-    (a verdict is never invented — the arm check's rule)."""
+    """Does:    tests whether a producer's success slot `i` is a REFERENCE.
+    When:    _bound_slot_reads, for a `=@` binding.
+    Expects: decl: the producer's declaration, or None. i: the slot index.
+    Returns: True or False for a known slot; None when the producer or the slot is unknown (a
+             verdict is never invented).
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     if decl is None:
         return None
     if i == 0:
@@ -802,7 +886,14 @@ def _slot_is_reference(decl, i: int):
 
 
 def _slot_spelling(decl, i: int) -> str:
-    """The success slot's declared type, as the developer would write the binding."""
+    """Does:    spells a success slot's declared type as the developer would write the binding.
+    When:    _fire_unbound, for the remedy.
+    Expects: decl: the producer's declaration, or None. i: the slot index.
+    Returns: the type name, with `[]` for an array; "T" when unknown.
+    Mutates: nothing.
+    Fails:   returns "T" as above.
+    Errors:  never.
+    """
     from compiler.common.pipe_shapes import pipe_slots_of
 
     slots, _status = pipe_slots_of(decl)
@@ -814,10 +905,16 @@ def _slot_spelling(decl, i: int) -> str:
 
 
 def _bound_slot_reads(stmt, decl) -> tuple[set, list]:
-    """(nids of the slot reads this statement BINDS, [(read, situation)] it binds wrongly).
-
-    A wrong binding is a REFERENCE bind (`=@`) that the rule does not admit: of an
-    owned slot (`owned_borrow`), or into anything but a local (`other`)."""
+    """Does:    sorts a statement's slot read, if any, into a legal binding or a wrong one.
+    When:    _check_slot_is_bound.
+    Expects: stmt: a statement. decl: the producer's declaration, or None.
+    Returns: (ok, bad): the nids of slot reads this statement binds, and [(read, situation)] for a
+             REFERENCE bind (`=@`) the rule refuses — of an owned slot (`owned_borrow`) or into
+             anything but a local (`other`). Both empty when the statement binds no slot read.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     ok: set = set()
     bad: list = []
     if isinstance(stmt, VarDecl):
@@ -846,8 +943,15 @@ def _bound_slot_reads(stmt, decl) -> tuple[set, list]:
 
 
 def _own_expressions(stmt) -> list:
-    """The expressions a statement evaluates itself — its own fields and its clauses'
-    conditions — never the statements of its blocks, which are walked on their own."""
+    """Does:    lists the expressions a statement evaluates itself: its own fields and its clauses'
+             conditions, never the statements of its blocks.
+    When:    _check_slot_is_bound.
+    Expects: stmt: a statement.
+    Returns: the list of expressions.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out = list(expression_children(stmt))
     for v in child_values(stmt):
         for c in v if isinstance(v, list) else [v]:
@@ -857,8 +961,16 @@ def _own_expressions(stmt) -> list:
 
 
 def _unbound_reads(expr, parent, field: str, ok: set, out: list) -> None:
-    """Every slot read under `expr` that is not a binding, with the use it is put to.
-    `parent` is the node holding `expr` and `field` the name it holds it under."""
+    """Does:    collects every slot read under an expression that is not a binding, with the use it
+             is put to.
+    When:    _check_slot_is_bound; recursively.
+    Expects: expr: an expression, or None. parent: the node holding it. field: the name it is held
+             under. ok: nids to skip. out: the list to fill.
+    Returns: nothing.
+    Mutates: out: appends (read, situation).
+    Fails:   does nothing for None.
+    Errors:  never.
+    """
     if expr is None:
         return
     if _is_slot_read(expr):
@@ -878,7 +990,15 @@ def _unbound_reads(expr, parent, field: str, ok: set, out: list) -> None:
 
 
 def _use_of(parent, field: str) -> str:
-    """The situation key for a slot read held by `parent` under `field`."""
+    """Does:    names the situation of a slot read from where it is held.
+    When:    _unbound_reads.
+    Expects: parent: the holding node, or None. field: the field it is held under.
+    Returns: "return", "member" (receiver of a call, field read or index), "operand", "argument", or
+             "other".
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(parent, ReturnStmt):
         return "return"
     if field == "obj" and isinstance(parent, (MethodCallExpr, FieldAccess, IndexExpr)):
@@ -891,7 +1011,15 @@ def _use_of(parent, field: str) -> str:
 
 
 def _check_slot_is_bound(stmt, tracker, source_file: str) -> None:
-    """E6109 for every `$=` in `stmt` that is not a binding of it."""
+    """Does:    rejects every `$=` in a statement that is not a binding of it (I.M.i(c.iii)): `$=`
+             is typeless until it is bound.
+    When:    _walk_stmt, on the success arm.
+    Expects: stmt: a statement. tracker: the current _PipeScope. source_file: the file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E6109 through _fire_unbound, for the first such read.
+    """
     decl = getattr(tracker, "decl", None)
     ok, bad = _bound_slot_reads(stmt, decl)
     found: list = list(bad)
@@ -906,6 +1034,16 @@ def _check_slot_is_bound(stmt, tracker, source_file: str) -> None:
 
 
 def _fire_unbound(read, situation: str, decl, source_file: str) -> None:
+    """Does:    reports a slot read that is not a legal binding, with the binding to write.
+    When:    _check_slot_is_bound.
+    Expects: read: the slot read. situation: the use (`owned_borrow`, `return`, `member`, …). decl:
+             the producer's declaration, or None. source_file: the file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E6109 with its situation; the error stops the pass, so the build fails. With no CES
+             engine, a ValueError.
+    """
     line = getattr(read, "line", 0) or 0
     col = getattr(read, "col", 0) or 0
     token = read.obj if isinstance(read, IndexExpr) else read
@@ -930,12 +1068,16 @@ def _fire_unbound(read, situation: str, decl, source_file: str) -> None:
 
 
 def _fire_scope_error(kind, line, source_file, at=None) -> None:
-    """E6053 — a pipe-result token outside any qualifying block.
-
-    SPANS PROTOCOL: `at` is the offending token itself — the `$=` / `$!` / `$#`,
-    or the `$=[i]` IndexExpr wrapping one. It is the whole subject of the
-    diagnostic, and without it the report rendered as a bare point: no caret on
-    the token that is out of scope, in a method that may contain several."""
+    """Does:    reports a pipe-result token outside any qualifying block.
+    When:    _walk_expr.
+    Expects: kind: the token kind ("slot", "status", "errcode"). line: its line. source_file: the
+             file. at: the token, or the `$=[i]` wrapping it, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6053, spanning the token; fatal, so the build fails. With no CES engine, a ValueError
+             naming the token.
+    """
     if ces._ces:
         ces._ces.report_fatal(
             6053, source_file, line, (getattr(at, "col", 0) or 0) if at is not None else 0, at=at
@@ -960,12 +1102,20 @@ _ARM_SITUATION = {
 
 
 def _check_token_arm(expr, tracker, line, source_file) -> None:
-    """E6053 when a pipe token is read on the wrong side of the pipe-XOR.
+    """Does:    rejects a pipe token read on the wrong side of the pipe-XOR: `$=` on the failure
+             arm, `$!` / `$#` on the success arm.
+    When:    _walk_expr, for each PipeResultExpr.
+    Expects: expr: the token. tracker: the current _PipeScope, or None. line: its line. source_file:
+             the file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   silent when the arm is unknown: a missing arm must never invent a verdict. With no CES
+             engine it reports nothing.
+    Errors:  E6053 with situation `success_token_in_failure_arm` or `failure_token_in_success_arm`;
+             fatal.
 
-    Silent when the arm is unknown — `tracker` is None (already reported as the
-    out-of-scope case) or carries no `arm`. A missing arm must never invent a
-    verdict: this pass hands inherited trackers down through non-qualifying
-    control flow, and guessing "success" there would fire on correct code."""
+    The catalog example teaches the out-of-scope case, so the arm-specific remedy rides in `detail`.
+    """
     if tracker is None:
         return
     arm = getattr(tracker, "arm", None)
@@ -999,10 +1149,17 @@ def _check_token_arm(expr, tracker, line, source_file) -> None:
 
 
 def _index_children(expr) -> list:
-    """The subscript expressions of an index node, for BOTH shapes: a 1-D
-    `IndexExpr` carries `index` (singular), an N-D multi-index carries `indices`.
-    Every caller here previously read only `indices`, which silently returned
-    nothing for the 1-D form."""
+    """Does:    lists the subscript expressions of an index node, for both shapes: a 1-D IndexExpr's
+             `index`, an N-D node's `indices`.
+    When:    _walk_expr, _vwalk_expr, _slot_index_of and _unbound_reads.
+    Expects: expr: an index node.
+    Returns: the subscripts; [] when it has none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Every caller previously read only `indices`, which silently returned nothing for the 1-D form.
+    """
     ixs = getattr(expr, "indices", None)
     if ixs:
         return list(ixs)
@@ -1011,9 +1168,19 @@ def _index_children(expr) -> list:
 
 
 def _vouch_token(pctx, token, read: bool) -> None:
-    """The positive branch (Phase 9 of 11, step 4): the token sits inside an
-    IF-pipe and on its arm (E6053); a success-slot read is its slot's first (E6061).
-    A read the slot-binding rule refuses (E6109) stops the build at its own report."""
+    """Does:    vouches PIPE_RESULT_IN_IF_PIPE and PIPE_SUCCESS_READ_ONCE for a token that passed
+             the scope and arm checks.
+    When:    _walk_expr, after each token's checks.
+    Expects: pctx: the pass context. token: the PipeResultExpr. read: whether it is a success-slot
+             read; not consulted.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open.
+    Errors:  never.
+
+    A status token is re-readable, so READ_ONCE holds of it vacuously; a slot read here is its first
+    (E6061 refuses a second). A read E6109 refuses stops the build at its own report.
+    """
     program = (pctx or {}).get("program")
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
@@ -1032,9 +1199,15 @@ def _vouch_token(pctx, token, read: bool) -> None:
 
 
 def _note_success_read(tracker, slot_idx, line, source_file) -> None:
-    """Record a read of success slot `slot_idx` in the current pipe block;
-    fire E6061 if that slot was already read (it is move-consumed on the
-    first read)."""
+    """Does:    records a read of a success slot in the current block, refusing a second.
+    When:    _walk_expr, at each slot read.
+    Expects: tracker: the current _PipeScope. slot_idx: the slot. line, source_file: the location.
+    Returns: nothing.
+    Mutates: tracker: adds slot_idx.
+    Fails:   never.
+    Errors:  E6061 when the slot was already read: it is move-consumed on first read. Fatal; with no
+             CES engine, a ValueError.
+    """
     if slot_idx in tracker:
         if ces._ces:
             ces._ces.report_fatal(6061, source_file, line, 0)
@@ -1047,8 +1220,24 @@ def _note_success_read(tracker, slot_idx, line, source_file) -> None:
 
 
 def _walk_expr(expr, tracker, source_file: str, pctx=None) -> None:
-    """Recurse through `expr`. Fire E6053 for a pipe-result token outside a
-    qualifying scope, and E6061 for a second read of a success slot."""
+    """Does:    walks an expression for the token rules: a token must sit in a qualifying block and
+             on its arm, and a success slot is read once.
+    When:    _walk_stmt, for conditions and statement expressions; recursively.
+    Expects: expr: an expression, or None. tracker: the current _PipeScope, or None. source_file:
+             the class's file. pctx: the pass context (expr_types, program, the callee index
+             `index`, the type hierarchy `hier`, the current `class`), or None.
+    Returns: nothing.
+    Mutates: tracker and the verdict ledger.
+    Fails:   does nothing for None.
+    Errors:  E6053 through _fire_scope_error and _check_token_arm; E6061 through _note_success_read.
+
+    `IndexExpr` carries `index` (SINGULAR): reading `indices` made every `$=[i]` slot 0, so `$=[0]`
+    then `$=[1]` fired E6061 and `$=[1]` never worked — load-bearing since `Dictionary.remove()`
+    returns two success slots. THE ARM CHECK (I.M.i(c)): without it, `IF f() THEN
+    {…} ELSE { x := $RETURNED }` would compile and read `0` from a failed `find`, a valid index.
+    Expressions outside the named cases are walked through their children: the hand-picked list
+    missed them, so `FAILURE($!)` on the success arm escaped E6053.
+    """
     if expr is None:
         return
     # `$=[i]` parses as IndexExpr over a `kind="slot"` PipeResultExpr. Treat
@@ -1087,7 +1276,7 @@ def _walk_expr(expr, tracker, source_file: str, pctx=None) -> None:
         line = getattr(expr, "line", 0) or 0
         if tracker is None:
             _fire_scope_error(expr.kind, line, source_file, at=expr)
-        # THE ARM CHECK (I.M.i(c), 2026-09-02). Being inside a qualifying block
+        # THE ARM CHECK (I.M.i(c)). Being inside a qualifying block
         # is necessary but NOT sufficient: the call populated exactly one side,
         # so a token belonging to the other side reads a slot never written.
         # Until this landed, `IF f() THEN {…} ELSE { x := $RETURNED }` compiled
@@ -1136,7 +1325,7 @@ def _walk_expr(expr, tracker, source_file: str, pctx=None) -> None:
     # Every other expression — a STATUS literal's message and code, a conversion,
     # an N-D subscript, a DUPLICATE — through its children, read off its fields:
     # the hand-picked list above missed them, so `FAILURE($!)` on the success arm
-    # escaped E6053 (gh #555).
+    # escaped E6053.
     from compiler.analyze.control_flow_scope import expression_children
 
     for child in expression_children(expr):
@@ -1144,22 +1333,25 @@ def _walk_expr(expr, tracker, source_file: str, pctx=None) -> None:
 
 
 def _is_qualifying_condition(cond) -> bool:
-    """A qualifying condition is one of:
-      - a method-call expression,
-      - a `NOT <method-call>` unary,
-      - a left-associative `AND`-chain whose rightmost leaf is a
-        method-call (or NOT-wrapped method-call).
+    """Does:    tests whether a condition's shape lets its body read the pipe tokens.
+    When:    _branch_tracker.
+    Expects: cond: a condition, or None.
+    Returns: True for a method call, a conversion (whether it is fallible is decided
+             elsewhere), an IndexExpr (it lowers to a pipe-XOR `subscript`), a NOT over one
+             of the three, or an AND-chain whose rightmost leaf qualifies; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    OR-chains and method-calls embedded in the middle of an AND-chain
-    are intentionally NOT qualifying — short-circuit evaluation can
-    skip the call, leaving `$=` / `$!` reading an uninitialised temp.
-    Restricting to the rightmost-AND-leaf form guarantees the pipe-call
-    runs precisely on the path that takes the THEN branch."""
+    OR-chains and calls in the middle of an AND-chain do NOT qualify: short-circuit evaluation can
+    skip the call, leaving `$=` / `$!` reading an uninitialised temp. The rightmost-AND-leaf form
+    guarantees the call runs on exactly the path that takes the THEN.
+    """
     if cond is None:
         return False
     if isinstance(cond, MethodCallExpr):
         return True
-    # V1 Part F piece 4: a fallible conversion `x AS T` / `x INTO T` (RETURNS
+    # A fallible conversion `x AS T` / `x INTO T` (RETURNS
     # (T | STATUS)) is a pipe-XOR producer too, consumed via `$=` / `$RETURNED`
     # in the THEN/ELSE body — mirrors the emitter's _pipe_convert_leaf_or_none.
     # (Recognised structurally as any ConvertExpr; whether it is actually
@@ -1199,14 +1391,18 @@ def _is_qualifying_condition(cond) -> bool:
 
 
 def _is_pipe_xor_call(call, tables, expr_types) -> bool:
-    """True when `call` resolves to a method whose return is pipe-XOR.
+    """Does:    tests whether a call resolves to methods that are all pipe-XOR.
+    When:    _vwalk_stmt (E6078) and _vwalk_expr (E6064).
+    Expects: call: a MethodCallExpr. tables, expr_types: the symbol tables and resolved types.
+    Returns: True when every candidate _call_pipe_candidates finds has `return_is_pipe`; False when
+             any does not, or when the call does not resolve.
+    Mutates: nothing.
+    Fails:   returns False for an unresolved call.
+    Errors:  never.
 
-    THE POLARITY OF A FAILED RESOLUTION IS THIS FUNCTION'S WHOLE CONTRACT: it
-    answers False both for "resolved, not a pipe" and for "could not resolve",
-    because its caller (E6064) fires on True and must never fire on a call it
-    did not understand. A caller that fires on FALSE cannot use it — it would
-    report every unresolvable call. `_call_pipe_candidates` below is the
-    three-valued form for those callers; this stays exactly as it was.
+    THE POLARITY OF A FAILED RESOLUTION IS THIS FUNCTION'S WHOLE CONTRACT: its callers fire on True
+    and must never fire on a call they did not understand. A caller that fires on FALSE cannot use
+    it; `_call_pipe_candidates` is the three-valued form.
     """
     cands = _call_pipe_candidates(call, tables, expr_types)
     return cands is not None and all(bool(getattr(mm, "return_is_pipe", False)) for mm in cands)
@@ -1221,36 +1417,25 @@ _OPAQUE_STATIC_SHAPES = {
 
 
 def _call_pipe_candidates(call, tables, expr_types):
-    """The same resolution, three-valued: the surviving method candidates, or
-    None when the call could not be resolved at all (a FOREIGN bind, an
-    unresolved receiver, a name this pass cannot see). None means DON'T KNOW and
-    every caller must treat it as such.
+    """Does:    lists the method candidates a call may bind, by receiver type and name, climbing
+             EXTENDS, narrowed by arity.
+    When:    _is_pipe_xor_call; _cond_leaf_is_not_pipe; octet_diagnostics._returns_plain_value.
+    Expects: call: a MethodCallExpr. tables, expr_types: the symbol tables and resolved types.
+    Returns: the candidates (all same-named ones when none has the arity); fixed shapes for the
+             `opaque[T]` statics `wrap` and `unwrap` (I.D.v(b)); None — DON'T KNOW — without tables
+             or types, for an unresolved or array receiver, an unknown class, or a name found
+             nowhere.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
 
-    Extracted 2026-09-22 unchanged from `_is_pipe_xor_call`, whose docstring
-    follows and still describes the resolution exactly.
-
-    True when `call` (a MethodCallExpr) resolves to a method whose return
-    is pipe-XOR (`return_is_pipe`). Resolves the receiver type from the
-    Phase-1 `expr_types` side table, then looks the method up on the
-    receiver's class/interface declaration.
-
-    NOT the universal resolver's question, and deliberately so (measured
-    2026-08-31, P6 spike: 2,852 agreements, ZERO disagreements either way, 145
-    resolver declines). `resolve_callee` answers "which overload does this call
-    BIND" — it discriminates on argument types and declines when it cannot. This
-    asks "is EVERY candidate of this name pipe-shaped", an over-approximation
-    that exists so E6064 never fires on a call that might bind a plain overload.
-    Routing it through the resolver would trade 145 correct conservative answers
-    for declines and gain nothing: the resolver never finds a pipe-shaped callee
-    this one misses. The two live side by side on purpose.
-
-    Overload-aware and deliberately conservative: a name like `toInt64` can
-    mix a pipe-XOR overload (`toInt64(String) → (int64 | STATUS)`) with
-    plain ones (`toInt64(int32) → int64`). Without full argument-type
-    overload resolution, we narrow by arity (param count) and fire ONLY
-    when EVERY surviving candidate is pipe-XOR — so a call that could bind
-    a plain overload never false-fires. Any unresolved leg returns False
-    (no fire); the check trades some true positives for zero over-firing."""
+    The candidate search `_is_pipe_xor_call` uses. NOT the universal resolver's question,
+    deliberately (measured over the corpus: 2,852 agreements, ZERO disagreements, 145 resolver
+    declines): it asks "is EVERY candidate of this name pipe-shaped", so E6064 never fires on a
+    call that might bind a plain overload. INHERITED METHODS COUNT: a pipe-shaped `Array.remove`
+    reached through `Stack EXTENDS Array` was invisible, and the developer met clang's "no viable
+    overloaded '='" two files away.
+    """
     if tables is None or expr_types is None:
         return None
     obj = getattr(call, "obj", None)
@@ -1278,7 +1463,7 @@ def _call_pipe_candidates(call, tables, expr_types):
     by_name = [
         mm for mm in getattr(decl, "methods", []) if getattr(mm, "name", None) == call.method
     ]
-    # INHERITED METHODS COUNT (2026-09-16). This read `decl.methods` alone, so a
+    # INHERITED METHODS COUNT. This read `decl.methods` alone, so a
     # pipe-shaped method reached through EXTENDS was invisible and E6064 stayed
     # silent on exactly the shape it exists to catch:
     #
@@ -1304,7 +1489,7 @@ def _call_pipe_candidates(call, tables, expr_types):
             if _parent is None:
                 break
             # The parent's `(name, module)` key (M1: an instance stays whole),
-            # resolved by module (Phase 8 of 11, step 6b).
+            # resolved by module.
             _parent_key = edge_table_key(_cur, _parent, tables)
             if not _parent_key[0] or _parent_key in _seen:
                 break
@@ -1333,13 +1518,20 @@ def _call_pipe_candidates(call, tables, expr_types):
 
 
 def _fire_value_use(call, source_file, fallback_line: int = 0) -> None:
-    """E6064 — a pipe-shaped call's result used directly as a value. The
-    `print`/`printline` shorthand synthesises a line-0 MethodCallExpr, so
-    fall back to the enclosing statement's line for the report."""
+    """Does:    reports a pipe-shaped call's result used directly as a value.
+    When:    _vwalk_expr.
+    Expects: call: the MethodCallExpr. source_file: the file. fallback_line: the enclosing
+             statement's line, for a synthetic `printline` call with line 0.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6064, spanning the call and naming the method; fatal. With no CES engine, a
+             ValueError.
+    """
     line = (getattr(call, "line", 0) or 0) or fallback_line
     method = getattr(call, "method", "<call>")
     if ces._ces:
-        # SPANS (2026-09-16): reported at col 0 with no `at=`, so a developer got
+        # SPANS: reported at col 0 with no `at=`, so a developer got
         # `file:140:0` and no caret for a diagnostic whose remedy rewrites the
         # very expression it is pointing at. The detail names the METHOD because
         # the call may be one of several on the line.
@@ -1362,10 +1554,16 @@ def _fire_value_use(call, source_file, fallback_line: int = 0) -> None:
 
 
 def _cond_pipe_leaf(cond):
-    """The single MethodCallExpr that is the legitimate pipe-leaf of `cond`
-    (rightmost AND-leaf, NOT-unwrapped) — mirrors `_is_qualifying_condition`
-    / the emitter's `_pipe_call_method_or_none`. Returns None when the leaf
-    isn't a bare method call (e.g. an IndexExpr or a non-call expression)."""
+    """Does:    picks the method call that is a condition's pipe leaf (rightmost AND-leaf,
+             NOT-unwrapped).
+    When:    _producer_decl, which asks which overload binds — a question only a call answers.
+    Expects: cond: a condition.
+    Returns: the MethodCallExpr; None when the leaf is not a bare method call (an IndexExpr, a
+             conversion, anything else).
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     from compiler.common.pipe_shapes import pipe_cond_leaf
 
     target = pipe_cond_leaf(cond)
@@ -1373,16 +1571,17 @@ def _cond_pipe_leaf(cond):
 
 
 def _cond_consume_leaf(cond):
-    """The node that is the LEGAL pipe producer of `cond` — a bare method call
-    OR a fallible `AS`/`INTO` conversion (rightmost AND-leaf, NOT-unwrapped).
+    """Does:    picks the node that is a condition's LEGAL pipe producer: a method call or a
+             conversion, as the rightmost AND-leaf, NOT-unwrapped.
+    When:    _vwalk_cond, to exempt it from the value-position rule.
+    Expects: cond: a condition.
+    Returns: the MethodCallExpr or ConvertExpr; None for any other leaf.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
 
-    Distinct from `_cond_pipe_leaf`, which narrows to a MethodCallExpr because
-    its caller (`_cond_pipe_call_info`) asks a question only a CALL can answer —
-    which overload binds. The value-position walk asks a different question: is
-    this node the one place a pipe-XOR producer is allowed to stand. A fallible
-    conversion and a fallible call are the same SHAPE (I.D.viii(b) — the pipe-XOR
-    of I.M.i), so they get the same exemption, which is why the two helpers
-    accept different node sets over the one shared walk.
+    A fallible conversion and a fallible call are the same SHAPE (I.D.viii(b), the pipe-XOR of
+    I.M.i), so they get the same exemption; `_cond_pipe_leaf` narrows to calls for its own question.
     """
     from compiler.common.pipe_shapes import pipe_cond_leaf
 
@@ -1391,14 +1590,18 @@ def _cond_consume_leaf(cond):
 
 
 def _fire_convert_value_use(expr, source_file, fallback_line: int = 0) -> None:
-    """E6064 — a FALLIBLE conversion's result used directly as a value.
+    """Does:    reports a FALLIBLE conversion's result used directly as a value.
+    When:    _vwalk_expr.
+    Expects: expr: the ConvertExpr. source_file: the file. fallback_line: the enclosing statement's
+             line.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E6064, spanning the conversion; fatal. With no CES engine, a ValueError.
 
-    Same code, same rule, different producer: I.D.viii(d) makes the declared
-    RETURN SHAPE the fallibility marker, so `RETURNS (T | STATUS)` on an
-    `OPERATOR AS|INTO` yields the pipe-XOR pair of I.M.i and (e) requires it be
-    consumed as the condition of an `IF`/`WHILE`. Before this fired, a fallible
-    `INTO` in a value position was admitted by the analyzer and clang met it as
-    `no viable conversion from '_EvTuple<char32_t, _EvStatus>' to 'char32_t'`.
+    I.D.viii(d) makes the declared RETURN SHAPE the fallibility marker, and (e) requires the pair be
+    consumed as an IF / WHILE condition. Before this fired, clang met a fallible `INTO` in a value
+    position as `no viable conversion from '_EvTuple<char32_t, _EvStatus>' to 'char32_t'`.
     """
     line = (getattr(expr, "line", 0) or 0) or fallback_line
     kind = getattr(expr, "kind", "INTO")
@@ -1424,6 +1627,15 @@ def _fire_convert_value_use(expr, source_file, fallback_line: int = 0) -> None:
 
 
 def _vwalk_stmts(stmts, program, tables, expr_types, source_file: str) -> None:
+    """Does:    walks a statement list for the value-position rules.
+    When:    diagnose_pipe_caller, per body; _vwalk_stmt, per nested block.
+    Expects: stmts: a statement list, or None. program, tables, expr_types: the Program, its symbol
+             tables and resolved types. source_file: the file.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vwalk_expr.
+    Fails:   does nothing for an empty list.
+    Errors:  none of its own; _vwalk_stmt's propagate.
+    """
     if not stmts:
         return
     for s in stmts:
@@ -1431,11 +1643,22 @@ def _vwalk_stmts(stmts, program, tables, expr_types, source_file: str) -> None:
 
 
 def _vwalk_stmt(stmt, program, tables, expr_types, source_file: str) -> None:
-    """Dispatch per statement kind, classifying each expression slot as a
-    value position (E6064 fires on a pipe call there) or a legal
-    discard/consume position (exempt). The statement's own line is threaded
-    into the expr walk as the fallback report line (synthetic `printline`
-    calls carry line 0)."""
+    """Does:    classifies each expression slot of a statement as a value position or a legal
+             discard / consume position, and walks it.
+    When:    _vwalk_stmts.
+    Expects: stmt: a statement. program, tables, expr_types, source_file: as for _vwalk_stmts.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vwalk_expr.
+    Fails:   never.
+    Errors:  E6078 for a pipe-XOR call consumed by a multi-assign; fatal, and with no CES engine a
+             ValueError. E6064 and E2149 through _vwalk_cond and _vwalk_expr.
+
+    An IF / WHILE condition's rightmost pipe leaf is the legal consume site; a bare call statement
+    discards its result. Multi-assign is NOT a legal consume form: it binds every slot
+    unconditionally, so on the FAILURE path a REFERENCE slot is NULL and is dereferenced before the
+    STATUS is read (`dateTimeHashableSmoke` and `decimal128Smoke` SIGSEGV'd on a deliberate miss).
+    The statement's line is the fallback for synthetic `printline` calls.
+    """
     ln = getattr(stmt, "line", 0) or 0
     # IF / WHILE: the condition's rightmost pipe-leaf is the legal consume
     # site; everything else in the condition is a value position. Bodies
@@ -1513,7 +1736,7 @@ def _vwalk_stmt(stmt, program, tables, expr_types, source_file: str) -> None:
         _vwalk_stmts(getattr(stmt, "body", None) or [], program, tables, expr_types, source_file)
         return
     if isinstance(stmt, MatchStmt):
-        # `expr`, not `scrutinee`; and the NONE body (Phase 7 of 11, step 12).
+        # `expr`, not `scrutinee`; and the NONE body.
         _vwalk_expr(
             getattr(stmt, "expr", None), program, tables, expr_types, source_file, True, None, ln
         )
@@ -1527,47 +1750,24 @@ def _vwalk_stmt(stmt, program, tables, expr_types, source_file: str) -> None:
     # walked, both derived from its fields. Only IF and WHILE consume a pipe as a
     # condition (I.M.i); the named lists this replaces never looked at an UNTIL or
     # DO-WHILE condition, a REPEAT count or a SYNCHRONIZED mutex, and never entered
-    # VALUE MATCH, WHEN or RECOVER arms (Phase 7 of 11, step 12).
+    # VALUE MATCH, WHEN or RECOVER arms.
     for e in expression_children(stmt):
         _vwalk_expr(e, program, tables, expr_types, source_file, True, None, ln)
     for block in statement_blocks(stmt):
         _vwalk_stmts(block, program, tables, expr_types, source_file)
-    # DEAD-CANDIDATE 2026-10-08 — the MATCH branch and named-field tail replaced above.
-    # if isinstance(stmt, MatchStmt):
-    #     _vwalk_expr(getattr(stmt, "scrutinee", None),
-    #                 program, tables, expr_types, source_file, True, None, ln)
-    #     for arm in (getattr(stmt, "when_clauses", None) or []):
-    #         cond = getattr(arm, "cond", None)
-    #         if cond is not None:
-    #             _vwalk_expr(cond, program, tables, expr_types, source_file, True, None, ln)
-    #         body = getattr(arm, "body", None)
-    #         if isinstance(body, list):
-    #             _vwalk_stmts(body, program, tables, expr_types, source_file)
-    #     return
-    # # Generic value-bearing statement slots (VarDecl.init, AssignStmt.expr,
-    # # ReturnStmt.expr, THROW message, indexed-assign target/rhs, …) — all
-    # # value positions.
-    # for attr in ("expr", "init", "rhs", "scrutinee", "message",
-    #              "from_expr", "to_expr", "step", "target"):
-    #     e = getattr(stmt, attr, None)
-    #     if e is not None and not isinstance(e, list):
-    #         _vwalk_expr(e, program, tables, expr_types, source_file, True, None, ln)
-    # for attr in ("args", "values", "exprs"):
-    #     items = getattr(stmt, attr, None)
-    #     if items:
-    #         for e in items:
-    #             _vwalk_expr(e, program, tables, expr_types, source_file, True, None, ln)
-    # # Recurse into any block-bearing fallback.
-    # for attr in ("body", "then_body", "else_body", "stmts",
-    #              "block", "finally_body"):
-    #     items = getattr(stmt, attr, None)
-    #     if isinstance(items, list):
-    #         _vwalk_stmts(items, program, tables, expr_types, source_file)
 
 
 def _vwalk_cond(cond, program, tables, expr_types, source_file: str, line: int = 0) -> None:
-    """Walk an IF/WHILE condition as a value context, exempting the single
-    rightmost pipe-leaf call (the legal consume site)."""
+    """Does:    walks an IF / WHILE condition as a value context, exempting its one legal pipe
+             producer, after checking that a call or conversion condition is boolean.
+    When:    _vwalk_stmt.
+    Expects: cond: the condition, or None. program, tables, expr_types, source_file: as for
+             _vwalk_stmts. line: the statement's line.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vwalk_expr.
+    Fails:   does nothing for None.
+    Errors:  E2149 through _check_cond_is_boolean; E6064 through _vwalk_expr.
+    """
     if cond is None:
         return
     exempt = _cond_consume_leaf(cond)
@@ -1583,22 +1783,21 @@ _COND_OK: frozenset = frozenset({"boolean", "STATUS"})
 
 
 def _cond_leaf_is_not_pipe(leaf, program, tables, expr_types) -> bool:
-    """True only when `leaf` is POSITIVELY KNOWN not to be pipe-XOR-shaped.
+    """Does:    tests whether a condition leaf is POSITIVELY KNOWN not to be pipe-XOR-shaped.
+    When:    _check_cond_is_boolean.
+    Expects: leaf: the condition's consume leaf. program, tables, expr_types: as for _vwalk_stmts.
+    Returns: for a conversion, whether it is not fallible (`is_fallible`, stamped by
+             expr_diagnostics); for a FOREIGN call, whether its binding is not a declared pipe
+             (False when undeclared); for any other call, whether no candidate is a pipe (False when
+             unresolved); False otherwise.
+    Mutates: nothing.
+    Fails:   returns False for "don't know".
+    Errors:  never.
 
-    The name is the contract. This decides whether to REPORT, so "don't know"
-    has to answer False — the opposite of `_is_pipe_xor_call`, which reports on
-    True and folds "don't know" into False. Getting that backwards is not
-    theoretical: the first cut of this check called `_is_pipe_xor_call` and read
-    its False as "not a pipe", which made every call it could not resolve a
-    false refusal. `kernel/src/File.ev:124` — `IF FOREIGN::open(.path, flags,
-    mode) THEN { .fd = $RETURNED }` — was the one site in the whole kernel that
-    caught it, and it is not an int-as-truthy at all: a FOREIGN bind with an
-    error convention IS pipe-shaped, and `$RETURNED` is its success slot. The
-    resolver simply cannot see a FOREIGN declaration.
-
-    A conversion is different and needs no resolution: `is_fallible` is a stamp
-    `expr_diagnostics` already left after binding this very use site against the
-    registry, so its absence is an answer rather than a silence.
+    The name is the contract: this decides whether to REPORT, so "don't know" answers False — the
+    opposite of `_is_pipe_xor_call`. Reading that function's False as "not a pipe" would refuse
+    `IF FOREIGN::open(.path, flags, mode) THEN { .fd = $RETURNED }` in `kernel/src/File.ev`. A
+    binding's pipe-ness is SPELLED on its RETURNS list.
     """
     if isinstance(leaf, ConvertExpr):
         return not getattr(leaf, "is_fallible", False)
@@ -1608,7 +1807,7 @@ def _cond_leaf_is_not_pipe(leaf, program, tables, expr_types) -> bool:
         # has no receiver type, so the ordinary resolver declines it and the
         # blanket "unresolved -> silent" below would exempt every FOREIGN call in
         # a condition. That is the `if (fd)` C idiom this rule exists to kill, so
-        # it is answered here instead. Since 2026-09-22 a binding's pipe-ness is
+        # it is answered here instead. A binding's pipe-ness is
         # SPELLED on its RETURNS list, so this is the same `|` test as everywhere
         # else rather than special knowledge about SETS_ERRNO.
         obj = getattr(leaf, "obj", None)
@@ -1627,33 +1826,24 @@ def _cond_leaf_is_not_pipe(leaf, program, tables, expr_types) -> bool:
 def _check_cond_is_boolean(
     cond, leaf, program, tables, expr_types, source_file: str, line: int
 ) -> None:
-    """E2149 for a CALL or CONVERSION condition that produces neither a boolean
-    nor a pipe.
+    """Does:    rejects a CALL or CONVERSION condition that produces neither a boolean nor a pipe
+             (every IF, ELSE IF or WHILE is followed by a boolean; a pipe satisfies that
+             through STATUS -> TRUE/FALSE).
+    When:    _vwalk_cond.
+    Expects: cond: the condition. leaf: its consume leaf, or None. program, tables, expr_types,
+             source_file: as for _vwalk_stmts. line: the fallback line.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing without a leaf, when the leaf may be a pipe, when the condition's type is
+             unresolved, an array, boolean or STATUS, or with no CES engine. An IndexExpr or
+             MultiIndexExpr condition is NOT YET COVERED.
+    Errors:  E2149 naming the condition's type; the error stops the pass, so the build fails.
 
-    Brian's rule, 2026-09-22: "every IF, ELSE IF, or WHILE must be followed by an
-    expression that evaluates into a boolean" — with no exception for the pipe,
-    which SATISFIES the rule via STATUS -> TRUE/FALSE rather than escaping it.
-
-    `octet_diagnostics` owns that rule and already enforces it, but it returns
-    early on four node classes — ConvertExpr, MethodCallExpr, IndexExpr,
-    MultiIndexExpr — because a pipe is typed by its SUCCESS SLOT, so the type
-    alone cannot tell `IF list->at(0) THEN` (a pipe whose slot is int32) from
-    `IF obj->count() THEN` (a plain int32). That exemption asks the wrong
-    question: WHAT KIND OF NODE is this, when the question is DOES THIS PRODUCE
-    A PIPE. So a total conversion got a pipe's free pass and reached clang as a
-    `$=` destructure of a value with no halves (`no matching function for call
-    to '_EvGet'` — Phase 8 family #2, the eight `IF <int> AS decimal128 THEN`
-    rows), and `IF obj->count() THEN` was admitted outright.
-
-    The check lives HERE, not there, because this pass is the one that knows
-    which overload bound and whether a conversion resolved fallible, and that
-    knowledge arrives two passes after `octet_diagnostics` runs. It covers only
-    the node classes that pass waves through, so the two never double-report.
-
-    NOT YET COVERED: `IndexExpr`/`MultiIndexExpr`. Whether `IF xs[i] THEN` is a
-    pipe depends on whether the container declares a fallible `subscript` — a
-    resolution this function does not do, and guessing would turn every
-    plain-array test into a false refusal.
+    octet_diagnostics owns the boolean rule but waves four node classes through, because a pipe is
+    typed by its success slot. This pass knows which overload bound and whether a conversion
+    resolved fallible, so it covers exactly those classes and the two never double-report. Without
+    it a total conversion would reach clang as a `$=` destructure (`no matching function for call
+    to '_EvGet'`), and `IF obj->count() THEN` would be admitted outright.
     """
     if leaf is None:
         return
@@ -1675,6 +1865,15 @@ def _check_cond_is_boolean(
 
 
 def _vouch_consumed(program, call) -> None:
+    """Does:    vouches CALL_PIPE_CONSUMED for a pipe call that is discarded whole or is the leaf an
+             IF / WHILE consumes.
+    When:    _vwalk_expr.
+    Expects: program: the analyzed Program. call: the MethodCallExpr.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open or the call does not owe it.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance import obligations as owed
     from compiler.analyze.acceptance.proof import vouch
 
@@ -1686,18 +1885,27 @@ def _vouch_consumed(program, call) -> None:
 def _vwalk_expr(
     expr, program, tables, expr_types, source_file: str, value_ctx: bool, exempt=None, line: int = 0
 ) -> None:
-    """Recurse through `expr`. Fire E6064 on a pipe-shaped MethodCallExpr in
-    a value position (`value_ctx` True) unless it is the exempt consume-leaf.
-    A call's receiver and arguments are always value positions, so children
-    recurse with `value_ctx=True` regardless of this node's context. `line`
-    is the enclosing-statement fallback for the report."""
+    """Does:    walks an expression for the value-position rules: a pipe-XOR call or a fallible
+             conversion in a value position is refused unless it is the exempt consume leaf.
+    When:    _vwalk_stmt and _vwalk_cond; recursively.
+    Expects: expr: an expression, or None. program, tables, expr_types, source_file: as for
+             _vwalk_stmts. value_ctx: whether this position is a value. exempt: the consume leaf, or
+             None. line: the statement's line, the report's fallback.
+    Returns: nothing.
+    Mutates: the verdict ledger: CALL_PIPE_CONSUMED for a pipe call not in a value position.
+    Fails:   does nothing for None or an expression kind it does not list.
+    Errors:  E6064 through _fire_value_use and _fire_convert_value_use.
+
+    A call's receiver and arguments, and a conversion's source, are always value positions. A 1-D
+    IndexExpr's subscript is walked twice: once through _index_children and once through `index`.
+    """
     if expr is None:
         return
     if isinstance(expr, MethodCallExpr):
         if value_ctx and expr is not exempt and _is_pipe_xor_call(expr, tables, expr_types):
             _fire_value_use(expr, source_file, line)
         elif _is_pipe_xor_call(expr, tables, expr_types):
-            # The positive branch (Phase 9 of 11, step 4): a pipe call discarded
+            # The positive branch: a pipe call discarded
             # whole, or the one leaf an IF / WHILE consumes.
             _vouch_consumed(program, expr)
         _vwalk_expr(expr.obj, program, tables, expr_types, source_file, True, exempt, line)

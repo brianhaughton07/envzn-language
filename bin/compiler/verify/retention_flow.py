@@ -16,39 +16,38 @@
 #       h->total()                        // reads a cleared array
 #
 #   Three passes each correctly decide this is someone else's:
-#     • analyze/temporary_borrow_diagnostics.py:44 computes the retaining
+#     • analyze/temporary_borrow_diagnostics.py computes the retaining
 #       positions, fires E3021 on a TEMPORARY argument, and defers a NAMED one —
 #       "proving that a named place outlives the holder is the reference
 #       checker's job, not this pass's";
-#     • analyze/reference_checker.py:606 populates `ref_state` from three `=@`
-#       STATEMENT forms, so a call argument never becomes a loan at all;
-#     • verify/driver.py:107 classifies the field-store's source PARAM and
-#       declines — "inter-procedural → NOT rejected".
-#   The hand-off between the first two exists as a comment, not as code (gh #191).
+#     • analyze/reference_checker's `_step_rule2` populates `ref_state` from three
+#       `=@` STATEMENT forms, so a call argument never becomes a loan at all;
+#     • verify/driver.run_verify's escape check classifies the field-store's
+#       source PARAM and declines — "inter-procedural → NOT rejected".
+#   The hand-off between the first two exists as a comment, not as code.
 #
-# ── STATUS: PHASE 0 — INERT. RECORDS, NEVER FIRES. ───────────────────────────
-#   Deliberately the same discipline escape_flow took: compute and record the
-#   classification first, prove the shape over the whole corpus, and only then
-#   let a later phase consume it. escape_flow's Part A measured 0 METHOD_LOCAL
-#   corpus-wide BEFORE Part C started rejecting on it, which is why Part C could
-#   ship knowing it fired 0x on clean code. Same gate here — see
-#   `docs/specifications-drafted/whole-program-memory-safety-design.md` §G, whose
-#   scoping guardrail is explicit: measure the tripping set first, and never
-#   revoke what the structural path already accepts.
+# ── STATUS: THIS MODULE RECORDS; loan_flow FIRES. ────────────────────────────
+#   `module_retaining_summary` feeds loan_flow.diagnose_module_full, whose
+#   retained verdicts run_verify reports as E6087. Built with the same discipline
+#   escape_flow took: compute and record the classification first, prove the
+#   shape over the whole corpus, and only then let a later phase consume it.
+#   escape_flow measured 0 METHOD_LOCAL corpus-wide BEFORE rejecting on it, so
+#   its rejection fires 0x on clean code. Same gate here: measure the tripping
+#   set first, and never revoke what the structural path already accepts.
 #
 #   Nothing in this module reports a diagnostic. `EV_RETAIN_DUMP` prints the
-#   observations; with it unset the walk still runs (proving it survives the
-#   corpus) and says nothing. Golden stays byte-identical either way.
+#   observations; with it unset the walk still runs and says nothing. Golden
+#   stays byte-identical either way.
 #
 # ── FIRST-PARTY ONLY, and that is a MEASURED limitation ──────────────────────
 #   This walks `evir.root`, so it sees retaining positions declared in the module
 #   under compilation. Of the 16 retaining positions across the kernel and 15
 #   modules, 13 are KERNEL classes (ArrayIterator, the dict/list iterators,
 #   Subscription, ThreadCondition, WorkerBody) — cross-module from any consumer,
-#   and invisible here. Closing those is Part D.3's job: the dependency's `.evir`
-#   carries its `INIT`/`MODIFY` bodies, and `_load_dep_sidecar` already decodes
-#   and validates them before discarding (driver/sidecars.py). The summary
-#   below is written to run over a dep IrModule unchanged when that lands.
+#   and invisible here. Closing those reads the dependency's `.evir`, which
+#   carries its `INIT`/`MODIFY` bodies; `_load_dep_sidecar` (driver/sidecars.py)
+#   opens it on every build. The summary below is written to run over a dep
+#   IrModule unchanged; running it there is not built yet.
 #
 # ── ONE RULE, TWO READERS (and why that is not the blittability mistake) ─────
 #   The retaining rule is one sentence: *a parameter that is the SOURCE of a
@@ -57,15 +56,13 @@
 #   asks it of an IrInit/IrMethod. Only the node access differs — the rule does
 #   not, which is the `shape_peel` shape, not a second authority.
 #
-#   The distinction is load-bearing and was paid for. The Part-D.3 spike wrote a
-#   second BLITTABILITY walk over IR and it disagreed with the analyzer on 26 of
-#   98 types — calling `Lock` and all 13 `Atomic*` byte-copyable — because it
-#   re-derived the RULE rather than re-reading the DATA. Re-implementing a rule
+#   The distinction is load-bearing. A second BLITTABILITY walk over IR
+#   disagrees with the analyzer on 26 of 98 types — calling `Lock` and all 13
+#   `Atomic*` byte-copyable — because it re-derives the RULE rather than
+#   re-reading the DATA. Re-implementing a rule
 #   is the error; re-reading a node is not.
-#
-#   Design: docs/specifications-drafted/whole-program-memory-safety-design.md.
 # ─────────────────────────────────────────────────────────────────────────────
-"""OFA Layer 2 — retained-borrow provenance (gh #191). PHASE 0: inert, records."""
+"""OFA Layer 2 — retained-borrow provenance. Inert: it records, and fires nothing."""
 
 from __future__ import annotations
 
@@ -101,7 +98,7 @@ def _refbind_source_names(member):
     When:    retaining_indices.
     Expects: member: an IrInit / IrMethod, or anything with a `body`.
     Returns: a generator of names; a source that is not a plain variable (after
-             peeling #48 shape transitions) yields nothing.
+             peeling shape transitions) yields nothing.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -159,6 +156,27 @@ def _iter_stmts(body):
                     yield from _iter_stmts(v)
 
 
+class RetentionSummary(dict):
+    """The retention summary the loan pass reads: `{(class_name, member_name): frozenset of
+    parameter indices}`, plus `through_reference`, the `(callee, index)` positions (callee
+    spelled as RetainSite.callee) the reference walk proves are kept in a REFERENCE field.
+    A holder at one of those positions keeps the loan its argument has on a source, for as
+    long as it lives; a SHARED field co-owns its referent, so it keeps no such loan."""
+
+    def __init__(self, entries=(), through_reference=frozenset()):
+        """Does:    builds the summary.
+        When:    verify/driver.py run_verify, before the loan pass.
+        Expects: entries: the `{(class, member): indices}` items. through_reference: the
+                 `(callee, index)` pairs kept in a REFERENCE field.
+        Returns: nothing.
+        Mutates: self.
+        Fails:   never.
+        Errors:  never.
+        """
+        super().__init__(entries)
+        self.through_reference = frozenset(through_reference)
+
+
 def module_retaining_summary(module) -> dict:
     """Does:    summarizes which parameter positions of which class members are retained.
     When:    verify/driver.py run_verify, before the loan pass; observe_module_retention;
@@ -172,7 +190,7 @@ def module_retaining_summary(module) -> dict:
 
     `member_name` is `"INIT"` for the primary constructor, `"INIT#<n>"` for an
     extra one, else the method name. Runs over any IrModule — root today, a
-    dependency's decoded sidecar under Part D.3 — which is the whole point of
+    or a dependency's decoded sidecar — which is the whole point of
     keying it on IR rather than on the AST.
     """
     out: dict = {}
@@ -234,12 +252,11 @@ def _named_source_key(expr) -> str | None:
 
     This is `loan_flow._loan_source_key` verbatim, deliberately — the key strings
     ARE the loan model's vocabulary (`var:<n>` / `self.f.g` / `<base>[#<n>]`), and
-    Phase 2 registers these keys into the very lattice that pass owns. A private
-    key function here would be a second authority on source identity, and the
-    first draft of this module WAS one: it recognised only `IrVarRef` and so
-    scored every `CREATE ArrayIterator(.storage)` as a temporary — 23 sites in the
-    kernel, the iterator-invalidation case, silently missing from the Phase-0
-    count. A field read is a NAMED PLACE.
+    the retained verdicts register these keys into the very lattice that pass owns.
+    A private key function here would be a second authority on source identity: one
+    that recognised only `IrVarRef` would score every `CREATE ArrayIterator(.storage)`
+    as a temporary — 23 sites in the kernel, the iterator-invalidation case,
+    silently missing from the count. A field read is a NAMED PLACE.
 
     A temporary correctly keys to None: that case is E3021's, which fires on
     exactly it, and is why this pass has only the named half to do.
@@ -257,9 +274,9 @@ def collect_retain_sites(module, summary: dict | None = None) -> list:
     Fails:   never.
     Errors:  never.
 
-    NOT CFG-based, on purpose. Phase 0 answers "how many call sites hand a named
+    NOT CFG-based, on purpose. This answers "how many call sites hand a named
     place into a retained position?" — a question about the program's TEXT. The
-    follow-on question Phase 2 needs ("...and is that place then mutated while
+    follow-on question the retained verdicts need ("...and is that place then mutated while
     the holder is live?") is a dataflow one and belongs on loan_flow's existing
     release-aware lattice, not on a second walk grown here.
     """
@@ -281,8 +298,9 @@ def _collect(root, summary: dict) -> list:
              keyed `(class_name, member_name)`.
     Returns: a list of RetainSites, in walk order; empty when none is found.
     Mutates: nothing outside its own list.
-    Fails:   a CREATE matches only its class's primary INIT (`INIT`), never an extra
-             `INIT#<n>`; a node more than 60 levels deep is not visited.
+    Fails:   a CREATE matches its class's primary INIT (`INIT`) or the `INIT/<arity>` entry
+             of the reference walk's summary, never an extra `INIT#<n>`; a node more than 60
+             levels deep is not visited.
     Errors:  never.
 
     ONE body, two entry points — the holder-attribution rule below is the part that is
@@ -312,8 +330,10 @@ def _collect(root, summary: dict) -> list:
         args: tuple = ()
         if isinstance(node, ir.IrCreate):
             cname = getattr(getattr(node, "cls", None), "name", None)
-            idx = summary.get((cname, "INIT"))
-            callee, args = f"{cname}.INIT", getattr(node, "args", ()) or ()
+            args = getattr(node, "args", ()) or ()
+            # the primary INIT, or the INIT of this arity (the reference walk's key)
+            idx = summary.get((cname, "INIT")) or summary.get((cname, f"INIT/{len(args)}"))
+            callee = f"{cname}.INIT"
         elif isinstance(node, ir.IrCall):
             cid = getattr(node, "callee", None)
             owner = getattr(getattr(cid, "owner", None), "name", None) or getattr(
@@ -326,7 +346,7 @@ def _collect(root, summary: dict) -> list:
             # into `h`, whatever enclosing `IrLet` happens to be in scope. Taking
             # the enclosing binding here (as the IrCreate case correctly does)
             # attributes the loan to the wrong lifetime, which is the one thing
-            # Phase 2 must not get wrong: the loan is released at the HOLDER's drop.
+            # the retained verdicts must not get wrong: the loan is released at the HOLDER's drop.
             recv_key = _named_source_key(getattr(node, "recv", None))
             holder = (
                 recv_key.split(":", 1)[-1]
@@ -393,10 +413,10 @@ def collect_retain_sites_in(obj, summary: dict) -> list:
     return _collect(obj, summary)
 
 
-# ── the Phase-0 report ───────────────────────────────────────────────────────
+# ── the retain-site report ───────────────────────────────────────────────────
 def observe_module_retention(module) -> list:
     """Does:    runs the retain-site walk over a module and prints it under `EV_RETAIN_DUMP`.
-    When:    verify/driver.py run_verify, on every build (Phase 0, inert).
+    When:    verify/driver.py run_verify, on every build (inert).
     Expects: module: an IrModule (the root).
     Returns: the list of RetainSites; empty when nothing retains.
     Mutates: stdout, only under `EV_RETAIN_DUMP`: each retaining position, each site and a
@@ -405,7 +425,7 @@ def observe_module_retention(module) -> list:
     Errors:  never; it reports no diagnostic.
 
     Returns even when the dump is off so the walk itself is exercised on every
-    real build — the property escape_flow's inert Part A was built to establish,
+    real build — the property escape_flow's inert classification establishes,
     and one the pass-unit tests cannot: that the classifier survives the whole
     corpus (kernel + every module).
     """

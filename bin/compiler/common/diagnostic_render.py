@@ -1,24 +1,25 @@
-# compiler/common/diagnostic_render.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/diagnostic_render.py — source frame and caret for a diagnostic
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
-"""Source frame + caret for a diagnostic — #15 Phase 4 (S3).
+"""Source frame + caret for a diagnostic.
 
 Two pieces `ces.py` does not have: access to source text, and the arithmetic to
 put a caret under the right character.
 
-THREE DISTINCT COLUMN COORDINATES (spike 6 measured all three diverging on one
-real line, `\tString s = "😀漢"  int32 bad = noSuchName`):
+THREE DISTINCT COLUMN COORDINATES (all three diverge on one real line,
+`\tString s = "😀漢"  int32 bad = noSuchName`):
 
     code-point  30   what the lexer counts and a Span stores
     UTF-16      31   what LSP requires (`positionEncoding`, LSP 3.17)
     display     39   where the caret goes — tabs to the next multiple of 8,
                      East-Asian Wide / emoji glyphs two cells each
 
-Until Phase 2 these all read as 0 and the divergence was invisible. Now that
-columns are populated it is live: using the stored column directly as a caret
+Columns are populated, so the divergence is live: using the stored column directly as a caret
 offset misplaces the caret on any line containing a tab or a wide character.
 
 Nothing here decides legality or raises. A diagnostic must not fail while
@@ -97,7 +98,7 @@ def paint(part: str, text: str) -> str:
 class SourceProvider:
     """`path -> lines`, with an in-memory override for unsaved buffers.
 
-    The override is what lets the #30 LSP render a buffer the user is still
+    The override is what lets the LSP render a buffer the user is still
     typing into, which is the whole reason this is a class and not a function.
     """
 
@@ -319,7 +320,7 @@ def display_location(path: str, line: int, col: int, end_line: int, end_col: int
     Errors:  never.
 
     DELIBERATELY SEPARATE from `ces.Compiler`'s `location`, which is the KEY for
-    `--from-log` replay and `.evrc` pre-answers (spike 4). Widening that key would
+    `--from-log` replay and `.evrc` pre-answers. Widening that key would
     silently invalidate every stored answer, so the range is rendered beside it and
     never through it.
     """

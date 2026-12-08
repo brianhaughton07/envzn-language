@@ -14,7 +14,10 @@ while the method is lowered, so every later build_ir pass (shape transitions, ar
 ops, coercion, symbols, drops, site marks) treats it exactly as a body the developer
 wrote:
 
-    _ev_copy := CREATE Owner()                       // the zero-argument INIT
+    _ev_copy := CREATE Owner()                       // the zero-argument INIT, or, for a
+                                                     //   template with T fields, the INIT
+                                                     //   taking exactly them:
+                                                     //   CREATE Owner(DUPLICATE .held)
     _ev_copy.f = .f                                  // a value field
     IF .g IS VALID THEN { _ev_copy.g := DUPLICATE .g }   // an owning class field
     ELSE { _ev_copy.g = EMPTY }                      //   (the INIT may have set it)
@@ -26,7 +29,7 @@ non-owning and is not transferred. The ancestor walk stops at the first ancestor
 this module does not declare — a dependency's private layout is not ours to copy.
 
 `_ev_copy` is spelled with a leading underscore, which no source identifier may
-carry (E1-family naming), so it cannot collide with a field or parameter.
+carry, so it cannot collide with a field or parameter.
 """
 
 from __future__ import annotations
@@ -117,6 +120,37 @@ def _is_owning_class(t) -> bool:
     return t is not None and not t.is_wrapper and t.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
 
 
+def _field_loaded_init(b, owner) -> tuple:
+    """Does:    finds the INIT the copy is constructed through, and the fields it loads.
+    When:    synthesize_auto_clone_body.
+    Expects: b: the builder, inside the method. owner: the class being cloned: a template, an
+             instantiation of one (its `template_id` names the template among this module's
+             classes), or neither.
+    Returns: `(names, params)`: the type-parameter fields the template's argument-loaded INIT
+             takes (common.auto_clone_init), in declaration order, and that INIT's parameter
+             types resolved in the owner's scope; `((), ())`, the zero-argument INIT, when the
+             template has no such field or there is no template.
+    Mutates: nothing.
+    Fails:   returns `((), ())` when no single INIT loads the fields; the analyzer has
+             refused that class (E6056) before build_ir runs.
+    Errors:  none of its own; an error resolving a parameter type propagates.
+    """
+    from compiler.common.auto_clone_init import all_inits, field_loaded_init
+
+    generic = owner if getattr(owner, "type_params", None) else None
+    tid = getattr(owner, "template_id", None)
+    if generic is None and tid:
+        cand = (getattr(b, "_root_class_decls", {}) or {}).get(str(tid).rsplit(":", 1)[-1])
+        generic = cand if getattr(cand, "type_params", None) else None
+    fields, index = field_loaded_init(generic)
+    if not fields or index is None:
+        return (), ()
+    inits = all_inits(owner)
+    if index >= len(inits):
+        return (), ()
+    return tuple(f.name for f in fields), b._decl_param_types(inits[index])
+
+
 def synthesize_auto_clone_body(b, span: ir.Span) -> tuple:
     """Does:    builds the body of `AUTO METHOD clone() { }` as EvIR: create a copy, copy
              each field into it, return it.
@@ -125,7 +159,9 @@ def synthesize_auto_clone_body(b, span: ir.Span) -> tuple:
     Expects: b: the builder, inside the method (`_enter` has run: `_cur_class`,
              `_self_type`, `_scope` are set). span: the method's span, given to every
              node.
-    Returns: the statements as a tuple: an `_ev_copy` IrLet from the zero-argument INIT,
+    Returns: the statements as a tuple: an `_ev_copy` IrLet from the zero-argument INIT or,
+             for a template with type-parameter fields, from the INIT that takes exactly those
+             fields, given a DUPLICATE of each (_field_loaded_init); then, for every other field,
              a plain assignment per value field, `IF .g IS VALID THEN DUPLICATE ELSE EMPTY`
              per owning class field, and the RETURN. A REFERENCE field is non-owning and
              is not copied.
@@ -191,23 +227,32 @@ def synthesize_auto_clone_body(b, span: ir.Span) -> tuple:
             span=span,
         )
 
+    loaded, init_params = _field_loaded_init(b, owner)
+    all_fields = _clone_fields(b, owner)
+    by_name = {f.name: f for f in all_fields}
+    args = tuple(
+        _stamped(b, ir.IrDuplicate(value=self_field(by_name[n]), type=by_name[n].type, span=span))
+        for n in loaded
+    )
     create = _stamped(
         b,
         ir.IrCreate(
             cls=self_t.decl,
             type_args=tuple(self_t.args),
-            args=(),
+            args=args,
             type=self_t,
             span=span,
-            init_params=(),
+            init_params=init_params,
         ),
     )
     stmts: list = [
         ir.IrLet(name=COPY_LOCAL, type=self_t, init=create, kind=ir.AssignKind.DEEP, span=span)
     ]
-    for f in _clone_fields(b, owner):
+    for f in all_fields:
         if f.ref_shape is not RefShape.NONE:
             continue  # non-owning — not transferred
+        if f.name in loaded:
+            continue  # constructed with its clone by the INIT above
         if _is_owning_class(f.type):
             dup = _stamped(b, ir.IrDuplicate(value=self_field(f), type=f.type, span=span))
             cond = _stamped(b, ir.IrIsValid(subject=self_field(f), type=_BOOLEAN, span=span))

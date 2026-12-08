@@ -1,5 +1,6 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/lower_stmt.py — StmtLoweringMixin — statement lowering (assign family, the loop zoo, match, control flow, pipe desugars).
+# compiler/evir/build_ir/lower_stmt.py — StmtLoweringMixin: statement lowering
+# (assign family, the loop zoo, match, control flow, pipe desugars).
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -47,10 +48,18 @@ else:
 
 
 def _chain_root_binding(lvalue) -> "ir.Binding":
-    """The binding of the name an indexed-field LHS (`arr[i].f = v`) is rooted at,
-    read off the lvalue `lower_expr` already resolved rather than resolved again:
-    the root `IrVarRef` carries the answer `_resolve_varref` gave it, and a root of
-    `IrSelf` is a field of this object."""
+    """Does:    finds the binding of the name an indexed-field LHS (`arr[i].f = v`) is rooted at,
+             read off the lvalue lower_expr already resolved rather than resolved again.
+    When:    _lower_IndexedAssignStmt, stamping the IrAssign of a field store into an
+             indexed cell.
+    Expects: lvalue: the lowered target, a chain of nodes linked by `.obj`.
+    Returns: SELF_FIELD when the chain is rooted at `IrSelf` (a field of this object);
+             otherwise the root node's `binding`, the answer `_resolve_varref` gave the root
+             `IrVarRef`.
+    Mutates: nothing.
+    Fails:   answers LOCAL when the root carries no `binding`.
+    Errors:  never.
+    """
     node = lvalue
     while getattr(node, "obj", None) is not None:
         node = node.obj
@@ -60,8 +69,17 @@ def _chain_root_binding(lvalue) -> "ir.Binding":
 
 
 def _is_place(e) -> bool:
-    """A plain place — a local, a parameter, SELF or a field path over one — which
-    can be read again with no effect, so a loop over it need not bind it."""
+    """Does:    tests whether an expression is a plain place: a local, a parameter, SELF or a
+             field path over one.
+    When:    _lower_array_for_in, deciding whether the array a `FOR x IN arr` walks must be
+             bound to a temporary first.
+    Expects: e: a lowered expression.
+    Returns: True when `e`, after peeling IrFieldReads, is an IrVarRef or IrSelf: it can be
+             read again with no effect, so a loop over it need not bind it. False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while isinstance(e, ir.IrFieldRead):
         e = e.obj
     return isinstance(e, (ir.IrVarRef, ir.IrSelf))
@@ -69,9 +87,19 @@ def _is_place(e) -> bool:
 
 class StmtLoweringMixin(_MixinBase):
     def _lower_block(self, stmts) -> tuple:
-        """Lower a block, scoping its locals (VarDecls register into _scope; the
-        pre-block scope is restored afterward so branch/loop-local names don't
-        leak — Phase-1 parity)."""
+        """Does:    lowers a block of statements, scoping its locals to the block.
+        When:    every statement with a body (IF, the loops, MATCH, TRY, the scope blocks) and
+                 the builder's method, INIT, CLEANUP and conversion-operator bodies; tests call it
+                 directly.
+        Expects: stmts: the block's AST statements, or None for an empty block.
+        Returns: the lowered statements as a flat tuple (see _flat); empty for an empty block.
+        Mutates: pushes a lexical frame on self._scope_frames and pops it afterwards; restores
+                 self._scope, self._ref_locals and self._flipped_locals to their pre-block
+                 values, so a branch- or loop-local name does not leak. The
+                 restore is not in a `finally`: an exception leaves them as they were.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a statement propagates.
+        """
         saved = dict(self._scope)
         # `_ref_locals` / `_flipped_locals` are BLOCK-SCOPED too. They were not, and
         # a `=@` reference local leaked its BORROW stamp onto a later owning local
@@ -93,18 +121,38 @@ class StmtLoweringMixin(_MixinBase):
 
     @staticmethod
     def _flat(stmts) -> tuple:
-        """The statements in order, a statement that lowers to several (a fixed array
-        declared from a value: the cells, then the copy into them) spliced in place."""
+        """Does:    flattens lowered statements into one tuple, splicing in place a statement that
+                 lowers to several (a fixed array declared from a value: the cells, then the
+                 copy into them).
+        When:    _lower_block; lower_expr's _lower_LambdaExpr, for a block lambda's body.
+        Expects: stmts: an iterable of lowered statements, each a single node or a tuple.
+        Returns: the statements in order as a tuple.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         out: list = []
         for st in stmts:
             out.extend(st if isinstance(st, tuple) else (st,))
         return tuple(out)
 
     def _copy_into_fixed(self, value, dest, span):
-        """`value` copied into the fixed N-D array `dest` (an lvalue): the native array's
-        `copyInto` from the value — a runtime array, or a view of a fixed one — into a
-        view of `dest`'s cells (Brian, 2026-11-05). None when the value needs no copy or
-        this program carries no NativeNdArray instance for it."""
+        """Does:    builds the copy of `value` into the fixed N-D array `dest`: the native array's
+                 `copyInto` from the value (a runtime array, or a view of a fixed one) into a
+                 mutable view of `dest`'s cells.
+        When:    _lower_VarDecl, for a fixed `T[M,N]` declared from a value; _lower_AssignStmt,
+                 for a whole-array value assigned to a fixed `T[M,N]` local.
+        Expects: value: the lowered right-hand side. dest: an lvalue naming the fixed array.
+                 span: the statement's span.
+        Returns: an IrExprStmt holding the `copyInto` call. The source is the receiver's own view
+                 for `a->clone()`, a view of the value when it is itself a fixed array, else the
+                 value as it is.
+        Mutates: nothing.
+        Fails:   returns None when `dest` is not a FIXED_NDARRAY, when the value needs no copy
+                 (None, an IrNdAlloc or an IrEmpty), or when this program carries no
+                 NativeNdArray instance for the array's runtime form.
+        Errors:  none of its own; an error building the views or the method id propagates.
+        """
         from compiler.common.resolved_type import VOID
 
         ft = self._fixed_array_type(getattr(dest, "type", None))
@@ -141,13 +189,27 @@ class StmtLoweringMixin(_MixinBase):
 
     # assignment family ------------------------------------------------------
     def _lower_VarDecl(self, s) -> "ir.IrLet | tuple":
+        """Does:    lowers a local declaration (`T x := e`, `T x`) to an IrLet.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a VarDecl.
+        Expects: s: the VarDecl AST node.
+        Returns: an IrLet. Its init is the lowered initializer; with none, an implicit dense N-D
+                 construction for an N-D array type, else an IrEmpty (the implicit default
+                 init is the declaration). For a fixed `T[M,N]` declared from a value whose copy
+                 applies, a pair: the IrLet of zeroed cells, then the copy into them (C's array
+                 of cells has no copy-initialization). `recover` marks a recovery downcast.
+        Mutates: binds `s.name` in self._scope for the rest of the block and records it in the
+                 innermost frame of self._scope_frames (declaration order).
+        Fails:   never.
+        Errors:  none of its own; an error resolving the type or lowering the initializer
+                 propagates.
+        """
         t = resolve_typeref(
             s.type, self.u, type_params=self._type_params, const_owner=self._const_owner
         )
         if s.init is not None:
             init = self.lower_expr(s.init, t)
         elif t.kind in (TypeKind.NDARRAY, TypeKind.FIXED_NDARRAY):
-            init = self._nd_construct(s.type, t, _span(s))  # #31 implicit ND construction
+            init = self._nd_construct(s.type, t, _span(s))  # implicit ND construction
         else:
             init = ir.IrEmpty(type=t, span=_span(s))  # the implicit default init IS the declaration
         self._scope[s.name] = t  # bind for the rest of the block
@@ -185,17 +247,28 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _is_recovery_downcast(self, target, init_t) -> bool:
-        """True iff binding `init_t`-typed value into a `target`-class binding is
-        a concrete-type RECOVERY downcast — `target` is a proper subtype of
-        `init_t`. Covers BOTH the move recovery (`C z := a`, Phase 3a) and the
-        REFERENCE recovery (`REFERENCE C r =@ a`, Phase 3b): an IMMUT/MUTABLE
-        REFERENCE target is unwrapped to its referent, and a reference-typed
-        source likewise, so a borrow-downcast is detected the same way. By
-        build_ir time the recovery SHAPE is marked; the flow-sensitive verify pass
-        proves it legal (or fires E2126/E2127) — this is a pure lowering choice:
-        class-from-interface is unambiguous by kind; class-from-class needs the
-        EXTENDS chain. The emitter turns a True here into a `static_cast` (on the
-        released owning handle for a move, on the borrowed pointer for a ref)."""
+        """Does:    tests whether binding an `init_t`-typed value into a `target`-class binding is a
+                 concrete-type RECOVERY downcast: `target` is a proper subtype of `init_t`.
+        When:    _lower_VarDecl, for every IrLet; _lower_SelfAssignStmt, for a `:=` to an
+                 unchained SELF field.
+        Expects: target: the binding's ResolvedType, or None. init_t: the value's ResolvedType,
+                 or None.
+        Returns: True for a class from an interface (narrowing, unambiguous by kind), and for a
+                 class from a class it extends transitively; False otherwise. An IMMUT or MUTABLE
+                 REFERENCE on either side is unwrapped to its referent first.
+        Mutates: nothing.
+        Fails:   answers False when either type is None, the target is not a CLASS, either side
+                 has no declaration, or both name the same class.
+        Errors:  never.
+
+        Covers BOTH the move recovery (`C z := a`) and the REFERENCE recovery
+        (`REFERENCE C r =@ a`), so a borrow-downcast is detected the same way. By
+        build_ir time the recovery SHAPE is marked; the flow-sensitive verify pass proves it
+        legal (or fires E2126/E2127), so this is a pure lowering choice:
+        class-from-interface is unambiguous by kind; class-from-class needs the EXTENDS
+        chain. The emitter turns a True here into a `static_cast` (on the released owning
+        handle for a move, on the borrowed pointer for a ref).
+        """
         if (
             target is not None
             and target.kind is TypeKind.REFERENCE
@@ -224,8 +297,17 @@ class StmtLoweringMixin(_MixinBase):
         return False
 
     def _class_extends_to(self, sub_id, anc_id) -> bool:
-        """True iff class `sub_id` extends `anc_id` transitively (cycle-safe),
-        via the universe's ClassInfo.extends chain."""
+        """Does:    tests whether class `sub_id` extends `anc_id` transitively, via the universe's
+                 ClassInfo.extends chain.
+        When:    _is_recovery_downcast, for a class-from-class recovery.
+        Expects: sub_id: the subclass's TypeId. anc_id: the candidate ancestor's TypeId.
+        Returns: True when `anc_id` appears on the EXTENDS chain above `sub_id`; False otherwise.
+                 The walk is cycle-safe.
+        Mutates: nothing.
+        Fails:   answers False when a class on the chain has no ClassInfo, or the walk meets a
+                 cycle.
+        Errors:  never.
+        """
         seen: set = set()
         cur = sub_id
         while cur is not None and cur not in seen:
@@ -239,10 +321,19 @@ class StmtLoweringMixin(_MixinBase):
         return False
 
     def _nd_construct(self, tref, t, span):
-        """#31 implicit dense N-D construction for a `float64[m,n]` / `float64[3,4]`
-        declaration with no explicit init. Runtime extents come from the TypeRef's
-        nd_dim_exprs (lowered); the fixed form's extents are the literal dims on the
-        resolved type."""
+        """Does:    builds the implicit dense N-D construction for a `float64[m,n]` /
+                 `float64[3,4]` declaration with no explicit init.
+        When:    _lower_VarDecl, for an N-D array declared with no initializer, and for the cells
+                 of a fixed array declared from a value.
+        Expects: tref: the declaration's TypeRef. t: its ResolvedType. span: the statement's
+                 span.
+        Returns: an IrNdAlloc whose dims are the TypeRef's `nd_dim_exprs`, lowered (the runtime
+                 form), else the literal dims on the resolved type as int64 literals (the fixed
+                 form), else no dims (a spine `float64[,]` local, left empty).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering an extent expression propagates.
+        """
         exprs = getattr(tref, "nd_dim_exprs", None) or []
         if exprs:  # runtime `float64[m,n]`
             dims = tuple(self.lower_expr(d) for d in exprs)
@@ -263,7 +354,21 @@ class StmtLoweringMixin(_MixinBase):
         # L-8 OWNING→HANDLE mode flip: `x =@ source` where `x` is currently an
         # OWNING class local re-declares a fresh borrowed-handle local `x__h`
         # (raw T*); later reads are stamped `flipped_handle` via _flipped_locals. The owning
-        # unique_ptr drops at scope exit. emit/emitter.py:5497 (assign-handle-flip).
+        # unique_ptr drops at scope exit.
+        """Does:    lowers an assignment to a local, a parameter or a field path over one
+                 (`x = v`, `x := v`, `p.a.b = v`, `x =@ src`).
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an AssignStmt.
+        Expects: s: the AssignStmt AST node.
+        Returns: an IrLet with `flipped_handle` for the L-8 OWNING->HANDLE flip (`x =@ src` where
+                 `x` is an owning class local); an IrExprStmt copy when a whole-array value goes
+                 into a fixed `T[M,N]` local; otherwise an IrAssign carrying the destination's
+                 binding, the crystallized `lhs_chain` for a chained target, `target_type` and
+                 `init_in_place`.
+        Mutates: for the flip, adds `s.name` to self._flipped_locals and self._ref_locals (as
+                 a borrowed raw T*) and rebinds it in self._scope to the borrowed type.
+        Fails:   never.
+        Errors:  none of its own; an error lowering either side propagates.
+        """
         if s.op == "=@" and not (s.chain or []):
             cur_t = self._scope.get(s.name)
             if (
@@ -278,7 +383,7 @@ class StmtLoweringMixin(_MixinBase):
                     else cur_t
                 )
                 self._flipped_locals.add(s.name)
-                self._ref_locals.add(s.name)  # #48: borrowed raw T* (BORROW subject)
+                self._ref_locals.add(s.name)  # borrowed raw T* (BORROW subject)
                 self._scope[s.name] = ref_t  # now a borrowed handle
                 return ir.IrLet(
                     name=s.name,
@@ -340,6 +445,17 @@ class StmtLoweringMixin(_MixinBase):
     def _lower_SelfAssignStmt(self, s):
         # As _lower_AssignStmt, but the LHS is a SELF field (`.next = NONE` in an
         # INIT → NONE types as the field's declared class type).
+        """Does:    lowers an assignment to a SELF field (`.f = v`, `.f.g := v`).
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a SelfAssignStmt.
+        Expects: s: the SelfAssignStmt AST node.
+        Returns: an IrAssign rooted at SELF (`self_root`, binding SELF_FIELD), the value lowered
+                 against the field's declared type (so `.next = NONE` in an INIT types as the
+                 field's class), `recover` set for a `:=` recovery downcast into an unchained
+                 field, and `init_in_place` for a write to an owning UNION arm.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the value propagates.
+        """
         chain = tuple(s.chain or [])
         ctx = None if chain else self._fields.get(s.field)
         lhs_chain = (
@@ -379,9 +495,17 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _owning_union_arm_write(self, lhs_chain, s) -> bool:
-        """`init_in_place` for a write to an owning UNION arm (see IrAssign):
-        the chain's last link reads an owning arm of a union, the op writes a value
-        (`=` / `:=`), and the value is not `EMPTY` — a release drops the live arm."""
+        """Does:    decides `init_in_place` for a write to an owning UNION arm (see IrAssign).
+        When:    _lower_AssignStmt and _lower_SelfAssignStmt, building an IrAssign.
+        Expects: lhs_chain: the crystallized LHS chain, or None for an unchained target. s: the
+                 assignment AST node.
+        Returns: True when the chain's last link reads an owning arm of a union, the op writes a
+                 value (`=` / `:=`), and the value is not `EMPTY`: a release drops the live arm.
+                 False otherwise.
+        Mutates: nothing.
+        Fails:   answers False for an unchained target, or when the union's type is unknown.
+        Errors:  never.
+        """
         if (
             lhs_chain is None
             or not isinstance(lhs_chain, ir.IrFieldRead)
@@ -395,17 +519,34 @@ class StmtLoweringMixin(_MixinBase):
         return lhs_chain.field in self._union_owning_arms.get(ut.decl.name, ())
 
     def _arm_value_ctx(self, ctx, tgt_t, chain, s):
-        """The slot type the RHS lowers against. A chained `EMPTY` takes the
-        chain's tip — `.store.obj = EMPTY` is the owning arm's absence, not an
-        untyped `std::nullopt`."""
+        """Does:    chooses the slot type an assignment's right-hand side lowers against.
+        When:    _lower_AssignStmt and _lower_SelfAssignStmt, before lowering the value.
+        Expects: ctx: the unchained target's type, or None. tgt_t: the destination type (the
+                 chain's tip for a chained target). chain: the field chain. s: the assignment
+                 AST node.
+        Returns: `tgt_t` for a chained `EMPTY` (`.store.obj = EMPTY` is the owning arm's
+                 absence, not an untyped `std::nullopt`); `ctx` otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if chain and type(s.expr).__name__ == "NoneLit":
             return tgt_t
         return ctx
 
     def _build_lhs_chain(self, base, segments):
-        """Crystallize a chained-LHS path (`base.seg0.seg1…`) into a typed
-        IrFieldRead chain so the emitter derives each link's `.`/`->` from the
-        intermediate's type (mirrors bin reconstructing a FieldAccess chain)."""
+        """Does:    crystallizes a chained-LHS path (`base.seg0.seg1...`) into a typed IrFieldRead
+                 chain, so the emitter derives each link's `.` / `->` from the intermediate's
+                 type (it mirrors bin reconstructing a FieldAccess chain).
+        When:    _lower_AssignStmt and _lower_SelfAssignStmt, for a chained target.
+        Expects: base: the lowered root (an IrVarRef or a SELF IrFieldRead). segments: the field
+                 names after it.
+        Returns: the outermost IrFieldRead, each link typed by the field's type in the class
+                 before it; `base` itself for no segments.
+        Mutates: nothing.
+        Fails:   a link whose owner type or class is unknown is left untyped (type None).
+        Errors:  never.
+        """
         cur = base
         for seg in segments:
             head = cur.type.head if cur.type is not None else None
@@ -424,6 +565,19 @@ class StmtLoweringMixin(_MixinBase):
         # written field belongs to the element type, not to *this, so the
         # self-field-name carve-outs must not apply. A plain IndexExpr /
         # MultiIndexExpr target is the ordinary cell store below.
+        """Does:    lowers a store through a subscript: a cell store (`a[i] = v`, `m[i, j] = v`)
+                 or a field store into an indexed cell (`arr[i].f = v`).
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an IndexedAssignStmt.
+        Expects: s: the IndexedAssignStmt AST node.
+        Returns: for a field-access target, an IrAssign over the crystallized lvalue with
+                 `self_root` False and the root's binding; otherwise an IrIndexAssign whose value
+                 lowers against the element type. A C3-fill write proven by the analyzer becomes
+                 an IrProvenWriteAt at the fill index; a growing write checks its guard for
+                 NON_NEGATIVE only (LOCKED).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the target or value propagates.
+        """
         if type(s.target).__name__ == "FieldAccess":
             lvalue = self.lower_expr(s.target)  # crystallized IrField over IrIndex
             chain: list[str] = []
@@ -469,8 +623,8 @@ class StmtLoweringMixin(_MixinBase):
             and isinstance(target.index, ir.IrIndexGuard)
             and grows(target.obj.type)
         ):
-            # #19: the growing write `a[i] = v` may pass the length, so its coordinate
-            # is checked only for `i >= 0`; the node does the rest (§19.2, LOCKED).
+            # the growing write `a[i] = v` may pass the length, so its coordinate
+            # is checked only for `i >= 0`; the node does the rest (LOCKED).
             target = dataclasses.replace(
                 target, index=dataclasses.replace(target.index, check=ir.GuardCheck.NON_NEGATIVE)
             )
@@ -491,16 +645,38 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_MultiAssignStmt(self, s):
+        """Does:    lowers a multi-slot assignment from a multi-return call
+                 (`T1 a, T2 b := f()`, `a, b = f()`, `q, $? = f()`, `a, b =@ f()`).
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a MultiAssignStmt.
+        Expects: s: the MultiAssignStmt AST node.
+        Returns: an IrMultiAssign: the lowered call and one IrMultiSlot per name. A declared slot
+                 carries its written type; an existing one reads its type from scope; `$?` is a
+                 discard; every slot is a reference for `=@`.
+        Mutates: binds each newly declared slot in self._scope.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the call or resolving a type propagates.
+        """
         rhs = self.lower_expr(s.rhs)
-        # D1: `a, b =@ f()` binds each slot as a non-owning reference. Thread the
+        # `a, b =@ f()` binds each slot as a non-owning reference. Thread the
         # multi-assign operator so IrMultiSlot.is_reference survives lowering
         # (previously dropped → a multi-return `=@` looked like a value bind).
         is_ref = getattr(s, "op", ":=") == "=@"
 
         def _slot(name, type_, *, is_existing):
-            """`$?` is a DISCARD, not an `existing` local — it declares nothing and has
-            no type. Routing it through the existing-kind made `_scope.get("$?")` return
-            None silently, and left the emitter matching on the magic string."""
+            """Does:    builds one IrMultiSlot.
+            When:    _lower_MultiAssignStmt, for the first slot and each extra one.
+            Expects: name: the slot's name, or `$?`. type_: its ResolvedType, or None. is_existing:
+                     the name is a local already in scope.
+            Returns: a discard slot (no type, `is_discard`) for `$?`; otherwise a slot with the
+                     type, `is_existing`, and `is_reference` from the statement's `=@`.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+
+            `$?` is a DISCARD, not an `existing` local: it declares nothing and has no type.
+            Routing it through the existing-kind made `_scope.get("$?")` return None silently,
+            and left the emitter matching on the magic string.
+            """
             if name == "$?":  # the parser's DISCARD lexeme
                 return ir.IrMultiSlot(name=name, type=None, is_discard=True)
             return ir.IrMultiSlot(
@@ -528,7 +704,7 @@ class StmtLoweringMixin(_MixinBase):
         # to locals already in scope (their type comes from _scope), NOT dropped.
         # zip(names, types) silently dropped them when extra_types was empty
         # (Formatter `spec, nextPos = parseSpec(...)` lost the nextPos slot → stale
-        # cursor → format mis-parse). Mirrors bin's extra-existing path (emit:6954).
+        # cursor → format mis-parse).
         extra_types = s.extra_types or []
         for idx, nm in enumerate(s.extra_names or []):
             if idx < len(extra_types):
@@ -553,6 +729,15 @@ class StmtLoweringMixin(_MixinBase):
 
     # returns ----------------------------------------------------------------
     def _lower_ReturnStmt(self, s):
+        """Does:    lowers a RETURN.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ReturnStmt.
+        Expects: s: the ReturnStmt AST node.
+        Returns: an IrReturn whose value is lowered against the method's return type; None for a
+                 bare RETURN.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the value propagates.
+        """
         val = (
             self.lower_expr(s.expr, self._return_type)
             if getattr(s, "expr", None) is not None
@@ -561,26 +746,45 @@ class StmtLoweringMixin(_MixinBase):
         return ir.IrReturn(value=val, span=_span(s))
 
     def _lower_MultiReturnStmt(self, s):
+        """Does:    lowers a multi-value RETURN.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a MultiReturnStmt.
+        Expects: s: the MultiReturnStmt AST node.
+        Returns: an IrMultiReturn of the lowered values, in order.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a value propagates.
+        """
         return ir.IrMultiReturn(
             values=tuple(self.lower_expr(e) for e in (s.exprs or [])), span=_span(s)
         )
 
     # control flow -----------------------------------------------------------
     def _lower_IfStmt(self, s):
-        # STEP 48 DESUGAR: an IF whose condition is (or ends in) a pipe-returning
+        # PIPE DESUGAR: an IF whose condition is (or ends in) a pipe-returning
         # call → IrPipeIf — bind a deterministic `__pipe_N` temp = the call, and
-        # the body's $=/$!/$# (PipeResultExpr) read its slots (IR_DESIGN §2 / U8).
+        # the body's $=/$!/$# (PipeResultExpr) read its slots.
         # The pipe desugar handles a SINGLE condition, so an ELSE-IF chain is
         # first nested into the else branch — `IF c1 THEN b1 ELSE IF c2 THEN b2
         # ELSE e` becomes `IF c1 THEN b1 ELSE { IF c2 THEN b2 ELSE e }` — letting
         # each clause's condition (pipe or plain) desugar individually. Without
-        # this, the mere presence of an ELSE IF made the WHOLE chain skip the
-        # pipe desugar, emitting a raw pipe tuple as the C++ `if` condition (a
-        # `$=` in any branch of an ELSE-IF-pipe chain then failed — Bug #190).
+        # this, the mere presence of an ELSE IF would make the WHOLE chain skip the
+        # pipe desugar, emitting a raw pipe tuple as the C++ `if` condition (and a
+        # `$=` in any branch of an ELSE-IF-pipe chain would fail).
         # Restructure ONLY when a pipe condition actually appears in the chain —
         # a pure-boolean ELSE-IF chain keeps the flat multi-clause IrIf so its
         # emit is unchanged (no golden churn); only a pipe-in-the-chain triggers
         # the nesting that enables the per-clause desugar.
+        """Does:    lowers an IF, with its ELSE IF and ELSE clauses, desugaring a pipe condition.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an IfStmt.
+        Expects: s: the IfStmt AST node.
+        Returns: an IrPipeIf when the (single) condition is, or ends in, a pipe-returning call;
+                 otherwise an IrIf of clauses, each condition passed through _truth, and the
+                 lowered ELSE (None when absent). An ELSE-IF chain with a pipe condition in it is
+                 first nested into ELSE branches, so each clause desugars on its own.
+        Mutates: nothing directly; a pipe desugar advances self._pipe_temp_counter.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a condition or body propagates.
+        """
         if s.elif_clauses and (
             self._pipe_cond_info(s.if_clause.cond)[1] is not None
             or any(self._pipe_cond_info(ec.cond)[1] is not None for ec in s.elif_clauses)
@@ -617,11 +821,21 @@ class StmtLoweringMixin(_MixinBase):
         return ir.IrIf(clauses=tuple(clauses), else_body=else_body, span=_span(s))
 
     def _truth(self, e):
-        """A STATUS in a truth position is its SUCCESS test (gh #448). Brian's rule
-        (2026-09-22): SUCCESS and FAILURE ARE TRUE and FALSE, so the analyzer admits
-        a STATUS as a condition — and the lowering owed the test, or C++ was asked
-        to make `_EvStatus` a bool, which it cannot. AND / OR / NOT operands are
-        positions too: `IF ready AND save() THEN`."""
+        """Does:    turns a STATUS in a truth position into its SUCCESS test.
+        When:    _lower_IfStmt, _lower_WhileStmt, _lower_UntilStmt and _lower_DoWhileStmt, on each
+                 lowered condition; recursively on itself for AND / OR / NOT operands.
+        Expects: e: a lowered condition expression.
+        Returns: an IrIsStatus SUCCESS test for a STATUS-typed `e`; an AND / OR / NOT with its
+                 operands converted the same way (`IF ready AND save() THEN`); `e` unchanged
+                 otherwise.
+        Mutates: nothing; a changed node is a copy.
+        Fails:   never.
+        Errors:  never.
+
+        THE RULE: SUCCESS and FAILURE ARE TRUE and FALSE, so the analyzer
+        admits a STATUS as a condition, and the lowering owed the test, or C++ was asked to
+        make `_EvStatus` a bool, which it cannot.
+        """
         if isinstance(e, ir.IrBinary) and e.op in ("AND", "&&", "OR", "||"):
             return dataclasses.replace(e, left=self._truth(e.left), right=self._truth(e.right))
         if isinstance(e, ir.IrUnary) and e.op in ("NOT", "!"):
@@ -636,13 +850,30 @@ class StmtLoweringMixin(_MixinBase):
             )
         return e
 
-    # ── pipe-IF desugar helpers (step 48) ────────────────────────────────────
+    # ── pipe-IF desugar helpers ──────────────────────────────────────────────
     def _pipe_cond_info(self, cond):
-        """If `cond` is (or ends in, via an AND-chain / NOT) a call to a
-        pipe-returning method, return (the leaf call AST, its resolved pipe info
-        {slot_types, status_idx}); else (None, None). Mirrors the emitter's
-        _extract_pipe_compound_parts + _build_pipe_info (pipe.py)."""
-        # ONE walk, shared with the analyzer (`analyzer_support.pipe_cond_leaf`).
+        """Does:    finds the pipe producer a condition tests, if any.
+        When:    _lower_IfStmt, for each clause's condition; _lower_WhileStmt, for its condition.
+        Expects: cond: the condition's AST expression.
+        Returns: (the leaf AST, its pipe info {slot_types, status_idx}) when `cond` is, or ends in
+                 (via an AND-chain / NOT), a call to a pipe-returning method; a call returning a
+                 plain STATUS that is the whole condition (one STATUS slot, index 0); a
+                 fallible `x AS T` / `x INTO T` (slots T and STATUS); or a subscript of a
+                 collection whose `subscript()` returns `(element-ref, STATUS)`, its success slot
+                 a MUTABLE REFERENCE. (None, None) otherwise.
+        Mutates: nothing.
+        Fails:   answers (None, None) for a primitive value-array subscript (`T[]`, `T[N]`,
+                 `T[N+]`, also through a REFERENCE): a direct, bounds-checked access, never a pipe.
+        Errors:  none of its own; an error lowering the subscript propagates.
+
+        The leaf walk is ONE walk, shared with the analyzer
+        (common/pipe_shapes.pipe_cond_leaf). The emitter's `_extract_pipe_compound_parts` +
+        `_build_pipe_info` (pipe.py), which this once mirrored, no longer exist. The derived
+        ContainerKind is NOT a safe discriminator for the subscript case: `_container_kind`
+        collapses the `Array[T]` collection into VALUE_ARRAY, so the receiver's raw TypeKind
+        is what tells them apart.
+        """
+        # ONE walk, shared with the analyzer (`common/pipe_shapes.pipe_cond_leaf`).
         # What each phase does with the leaf differs and stays here; finding it
         # does not, and was carried in three places.
         cur = pipe_cond_leaf(cond)
@@ -651,7 +882,7 @@ class StmtLoweringMixin(_MixinBase):
             info = self._pipe_info_for_call(cur)
             if info is None and self._is_whole_condition(cond, cur):
                 # A call returning a plain STATUS, tested as the WHOLE condition
-                # (gh #470): bound to the pipe temp like a pipe's STATUS half, so
+                #: bound to the pipe temp like a pipe's STATUS half, so
                 # the ELSE's `$!` / `$#` read the failure. Its one slot is the
                 # STATUS (`status_idx` 0); the emitter wraps the bare `_EvStatus`
                 # in a one-element tuple so every `_EvGet` stays uniform.
@@ -690,16 +921,16 @@ class StmtLoweringMixin(_MixinBase):
             # A primitive value-array (`T[]` / `T[N]` / `T[N+]`) subscript is a
             # DIRECT, bounds-checked (ASSERT!) element access — it is NEVER a
             # fallible `(REF|STATUS)` producer, so a bare `IF valArr[i] THEN` is an
-            # ordinary boolean condition, not a pipe-XOR consume (Bug #316). Only
+            # ordinary boolean condition, not a pipe-XOR consume. Only
             # the collection `Array[T]` mirror `subscript()` and op-index classes
             # return the pipe. NOTE: the derived ContainerKind is NOT a safe
             # discriminator here — `_container_kind` collapses the `Array[T]`
             # collection into VALUE_ARRAY (default fallthrough), colliding with a
             # true `T[]`; the receiver's raw TypeKind is what distinguishes them.
             recv_t = getattr(idx_ir.obj, "type", None)
-            # A BORROWED value-array (`REFERENCE boolean[] keep`, param-modes
-            # Phase 1) is still a value-array: peel the reference, or `IF keep[i]`
-            # is mistaken for the `Array[T]` pipe and emits `_EvGet` on a bool.
+            # A BORROWED value-array (`REFERENCE boolean[] keep`) is still a value-array:
+            # peel the reference, or `IF keep[i]` is mistaken for the `Array[T]` pipe and emits
+            # `_EvGet` on a bool.
             if recv_t is not None and recv_t.kind is TypeKind.REFERENCE:
                 recv_t = recv_t.inner
             if recv_t is not None and recv_t.kind in (
@@ -732,7 +963,16 @@ class StmtLoweringMixin(_MixinBase):
 
     @staticmethod
     def _is_whole_condition(cond, leaf) -> bool:
-        """`cond` is `leaf` itself or `NOT leaf` — not one arm of an AND-chain."""
+        """Does:    tests whether a condition is its leaf itself or `NOT leaf`, rather than one arm
+                 of an AND-chain.
+        When:    _pipe_cond_info, before treating a plain STATUS call as a pipe.
+        Expects: cond: the condition's AST expression. leaf: the leaf pipe_cond_leaf found.
+        Returns: True when `cond` is `leaf` or a NOT / `!` UnaryExpr directly over it; False
+                 otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if cond is leaf:
             return True
         return (
@@ -742,10 +982,24 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _pipe_info_for_call(self, call):
-        """Resolve a call's pipe signature: find the called method on the
-        receiver's class (program or dep), and if return_is_pipe, return the
-        resolved {slot_types, status_idx}. Type-param substitution on parametric
-        receivers is best-effort (step-49 emit refines)."""
+        """Does:    resolves a call's pipe signature.
+        When:    _pipe_cond_info, for a MethodCallExpr leaf.
+        Expects: call: the MethodCallExpr AST node.
+        Returns: {slot_types, status_idx, slot_refs} for a pipe producer: a FOREIGN BIND with
+                 SETS_ERRNO (the declared return type, then the errno STATUS);
+                 `opaque[T]->unwrap(d)` (I.D.v(b): T, then STATUS); or a method, on the
+                 receiver's class (program or dependency) or a namespace's static owner,
+                 whose `return_is_pipe` is set. slot_refs marks the REFERENCE slots.
+        Mutates: nothing.
+        Fails:   returns None when the call is not a pipe producer or its receiver's class
+                 cannot be named.
+        Errors:  none of its own; an error resolving a type or lowering the receiver propagates.
+
+        Type-parameter substitution on a parametric receiver is best-effort (step-49 emit
+        refines). When the analyzer recorded no type for the receiver (a call inside a
+        PARALLEL body, say), it is resolved by lowering it. The slot layout and STATUS index
+        come from common/pipe_shapes.pipe_slots_of, ONE derivation shared with the analyzer.
+        """
         # `FOREIGN::name(...)` pipe-XOR producer: a FOREIGN BIND with SETS_ERRNO
         # is fallible — the success slot is the declared return type, the trailing
         # slot is the errno-derived STATUS. (`IF FOREIGN::open(...) THEN { .fd =
@@ -798,8 +1052,8 @@ class StmtLoweringMixin(_MixinBase):
         # on, but its methods live in _class_methods under the BARE name (the
         # namespace ClassDecl is indexed there). Resolve via _static_call_owner
         # so an `IF Json::Codec.parse(x) THEN { $= }` is recognized as a pipe and
-        # gets the __pipe_N temp + discriminant test (Bug #250 — was emitting
-        # `_ev_unique<T>(call)` + bare `std::get<0>()`).
+        # gets the __pipe_N temp + discriminant test rather than
+        # `_ev_unique<T>(call)` + a bare `std::get<0>()`.
         static_owner = self.recorded_static_owner(call)
         if static_owner is not None:
             recv_name = static_owner.name.rsplit("::", 1)[-1]
@@ -817,7 +1071,7 @@ class StmtLoweringMixin(_MixinBase):
         m = self._class_methods.get(recv_name, {}).get(call.method)
         if m is None or not getattr(m, "return_is_pipe", False):
             return None
-        # ONE derivation, shared with the analyzer (`analyzer_support`). What is
+        # ONE derivation, shared with the analyzer (`common/pipe_shapes`). What is
         # genuinely evir's is the resolution step below; the slot layout and
         # which index carries the STATUS are the same question both phases ask,
         # and answering it twice is how they come to disagree.
@@ -844,9 +1098,16 @@ class StmtLoweringMixin(_MixinBase):
 
     @staticmethod
     def _pipe_slot_facts(info, status_slot):
-        """`(slot_types, slot_owns)` for an IrPipeIf / IrPipeWhile: which slots the
-        success branch owns — a heap class or array by value, never a REFERENCE, a
-        value or the STATUS."""
+        """Does:    works out the slot types and which slots the success branch owns, for an
+                 IrPipeIf / IrPipeWhile.
+        When:    _lower_pipe_if and _lower_pipe_while.
+        Expects: info: the pipe info from _pipe_cond_info. status_slot: the STATUS slot's index.
+        Returns: `(slot_types, slot_owns)`, both tuples: a slot is owned when it is a heap class
+                 or array held by value, never a REFERENCE, a value or the STATUS.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         types = tuple(info["slot_types"])
         refs = list(info.get("slot_refs") or ())
         owns = tuple(
@@ -856,7 +1117,20 @@ class StmtLoweringMixin(_MixinBase):
         return types, owns
 
     def _lower_pipe_if(self, s, call, info):
-        # PRE-increment to match bin's emit counter (pipe.py:431 → first __pipe_1).
+        # PRE-increment, so the first temp is `__pipe_1`.
+        """Does:    desugars a pipe-condition IF into an IrPipeIf: a deterministic `__pipe_N` temp
+                 bound to the call, and a body whose `$=` / `$!` / `$#` read its slots.
+        When:    _lower_IfStmt, when its single condition is a pipe.
+        Expects: s: the IfStmt (no ELSE IF clauses). call: the leaf call AST. info: its pipe info.
+        Returns: an IrPipeIf with the lowered call (typed by the success slot), the STATUS slot
+                 (0 when the info names none), both bodies, `negated` for a `NOT` the leaf walk
+                 stripped, and the slot facts.
+        Mutates: pre-increments self._pipe_temp_counter (the first temp is `__pipe_1`, as bin's
+                 emit counter); sets self._pipe_temp_name, _pipe_slot_types and _pipe_status_idx
+                 while the bodies lower, then restores them.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the call or a body propagates.
+        """
         self._pipe_temp_counter += 1
         temp = f"__pipe_{self._pipe_temp_counter}"
         # the pipe call itself; thread the success-slot type so its IrCall is typed
@@ -875,7 +1149,7 @@ class StmtLoweringMixin(_MixinBase):
         self._pipe_temp_name, self._pipe_slot_types, self._pipe_status_idx = saved
         # Carry the NOT the leaf-walk unwrapped. `pipe_cond_leaf` strips it to
         # find the call, so without asking separately the negation is simply
-        # lost — which is exactly what happened until 2026-09-02.
+        # lost.
         slot_types, slot_owns = self._pipe_slot_facts(info, status_slot)
         return ir.IrPipeIf(
             temp_name=temp,
@@ -893,6 +1167,20 @@ class StmtLoweringMixin(_MixinBase):
     def _lower_WhileStmt(self, s):
         # pipe-WHILE desugar (mirror _lower_pipe_if): a WHILE whose condition is a
         # pipe-returning call → IrPipeWhile (binds __pipe_N; body's $=/$!/$# read it).
+        """Does:    lowers a WHILE.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a WhileStmt.
+        Expects: s: the WhileStmt AST node.
+        Returns: an IrPipeWhile when the condition is a pipe; otherwise an IrLoop of form WHILE
+                 with its condition through _truth, or, when the analyzer left hoist obligations
+                 (A2-read: a counted `WHILE i < n` whose subscripts were proven affine and not
+                 mutated) and a start, a pair: the hoisted guards, then the loop.
+        Mutates: nothing directly; a pipe desugar advances self._pipe_temp_counter.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the condition or body propagates.
+
+        The bound is the guard's right operand and the start is the loop variable; see
+        IrLoop.hoist_checks for why a WHILE needs a start expression where a FOR does not.
+        """
         leaf, info = self._pipe_cond_info(s.cond)
         if info is not None:
             return self._lower_pipe_while(s, leaf, info)
@@ -916,20 +1204,7 @@ class StmtLoweringMixin(_MixinBase):
         )
         return loop if pre is None else (pre, loop)
 
-    # DEAD-CANDIDATE 2026-11-05 — #19: a hoisted check is EvIR ahead of the loop
-    # (`_hoisted_guards`); IrLoop.nd_hoist_checks is gone. Remove after a clean full run:
-    # def _lower_nd_hoist(self, s, bound_ir, start_ir):
-    #     """A2-nd-range obligations → IrLoop.nd_hoist_checks entries
-    #     (obj, axis, coord, bound, start, point). The axis and the kind are literals
-    #     typed here — the analyzer authored them after expr_typing ran."""
-    #     return tuple(
-    #         (self.lower_expr(arr),
-    #          ir.IrIntLit(value=int(axis), type=self._lit("int32"), span=_span(coord)),
-    #          self.lower_expr(coord), bound_ir, start_ir,
-    #          ir.IrBoolLit(value=(kind == "point"), type=self._lit("boolean"), span=_span(coord)))
-    #         for (arr, axis, coord, kind) in (getattr(s, "nd_hoist_plan", None) or ()))
-
-    # ── a hoisted bounds check, as EvIR (#19, native-array-primitive-design §19.13) ──
+    # ── a hoisted bounds check, as EvIR ─────────────────────────────────────────
     # The loop touches `arr[off + i]` for i in [start, bound) — or, per N-D axis,
     # `coord + i` (RANGE) or the one `coord` (POINT) — so ahead of it build_ir writes
     #     IF start < bound THEN { guard(off + start); guard(off + bound - 1) }
@@ -937,6 +1212,15 @@ class StmtLoweringMixin(_MixinBase):
     # nothing (the `start < bound`). The sums are int64 and checked: an overflowing one
     # raises MathError before any proven access runs.
     def _i64(self, e):
+        """Does:    makes an expression int64, for the hoisted-check arithmetic.
+        When:    _sum, _extent_of and _hoisted_guards.
+        Expects: e: a lowered integer expression.
+        Returns: an integer literal retyped to int64; `e` itself when it is already int64; else
+                 an IrCoerce WIDEN of `e` to int64.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         i64 = self._lit("int64")
         if isinstance(e, ir.IrIntLit):
             return dataclasses.replace(e, type=i64)
@@ -955,14 +1239,33 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _sum(self, op, a, b, span):
+        """Does:    builds an int64 binary sum or difference for a hoisted check.
+        When:    _hoisted_guards' `covers`, for the low and high coordinates.
+        Expects: op: the operator (`+` or `-`). a, b: the operands. span: the statement's span.
+        Returns: an int64 IrBinary of the two operands, each widened by _i64. The sum is checked
+                 at run time: an overflow raises MathError before any proven access runs.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrBinary(
             op=op, left=self._i64(a), right=self._i64(b), type=self._lit("int64"), span=span
         )
 
     def _extent_of(self, arr, axis, span, node=None):
-        """The extent of `arr` on `axis`, as EvIR: a fixed array's constant, a runtime
-        `T[]`'s `length`, a runtime `T[,]`'s instance `dim(axis)` — the extents the
-        subscript reads (§19.2)."""
+        """Does:    builds the extent of `arr` on `axis` as EvIR, the extents the subscript reads.
+        When:    _hoisted_guards, for each guard; _lower_array_for_in and _lower_NdForEach, for the
+                 loop bound.
+        Expects: arr: the lowered array. axis: the axis number. span: the span to give the
+                 nodes. node: unused.
+        Returns: an int64 literal for a fixed array's literal extent, a read of the CONSTANT that
+                 names one, a runtime `T[,]`'s instance `dim(axis)` call, or a `T[]`'s `length`.
+        Mutates: nothing.
+        Fails:   never. An N-D array with no `NativeNdArray[elem]` instance (a generic body, or a
+                 program with no kernel) calls `dim` on its type's head, the owner a written
+                 `a->dim(k)` gets.
+        Errors:  never.
+        """
         from .index_guards import array_type
 
         i64 = self._lit("int64")
@@ -1006,14 +1309,34 @@ class StmtLoweringMixin(_MixinBase):
         return ir.IrFieldRead(obj=arr, field="length", type=i64, span=span)
 
     def _hoisted_guards(self, s, bound_ir, start_ir):
-        """The analyzer's hoist obligations (`hoist_plan`, `nd_hoist_plan`) as one
-        `IF start < bound THEN { … }` of standalone guards, or None when it has none."""
+        """Does:    builds the analyzer's hoist obligations (`hoist_plan`, `nd_hoist_plan`) as one
+                 `IF start < bound THEN { ... }` of standalone index guards.
+        When:    _lower_ForStmt and _lower_WhileStmt, ahead of the loop.
+        Expects: s: the loop statement. bound_ir: the lowered bound. start_ir: the lowered start.
+        Returns: an IrIf of guards: for a range `off + i`, the first and last touched index
+                 (`off + start`, `off + bound - 1`) against the extent; for an N-D POINT, its one
+                 coordinate. A zero-trip loop touches nothing, so the guards sit under
+                 `start < bound`.
+        Mutates: nothing.
+        Fails:   returns None when the statement carries no obligations.
+        Errors:  none of its own; an error lowering an obligation propagates.
+        """
         from .index_guards import guard
 
         sp = _span(s)
         stmts = []
 
         def covers(arr, axis, lo_base):
+            """Does:    adds the two guards for a range access on one axis: its first and last
+                     touched index.
+            When:    _hoisted_guards, for each 1-D obligation and each N-D RANGE obligation.
+            Expects: arr: the lowered array. axis: the axis number. lo_base: the lowered offset or
+                     coordinate the counter is added to.
+            Returns: nothing.
+            Mutates: appends two IrExprStmt guards to the enclosing `stmts` list.
+            Fails:   never.
+            Errors:  never.
+            """
             n = self._extent_of(arr, axis, sp, s)
             lo = self._sum("+", lo_base, start_ir, sp)
             hi = self._sum(
@@ -1054,6 +1377,17 @@ class StmtLoweringMixin(_MixinBase):
         return ir.IrIf(clauses=(ir.IrClause(cond=cond, body=tuple(stmts)),), span=sp)
 
     def _lower_pipe_while(self, s, call, info):
+        """Does:    desugars a pipe-condition WHILE into an IrPipeWhile, as _lower_pipe_if does
+                 for an IF.
+        When:    _lower_WhileStmt, when its condition is a pipe.
+        Expects: s: the WhileStmt. call: the leaf call AST. info: its pipe info.
+        Returns: an IrPipeWhile with the `__pipe_N` temp, the lowered call, the STATUS slot (0
+                 when the info names none), the body, `negated`, and the slot facts.
+        Mutates: pre-increments self._pipe_temp_counter; sets self._pipe_temp_name,
+                 _pipe_slot_types and _pipe_status_idx while the body lowers, then restores them.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the call or body propagates.
+        """
         self._pipe_temp_counter += 1
         temp = f"__pipe_{self._pipe_temp_counter}"
         success_t = info["slot_types"][0] if info["slot_types"] else None
@@ -1080,10 +1414,25 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_ForStmt(self, s):
+        """Does:    lowers a counted `FOR i = a TO b` loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ForStmt.
+        Expects: s: the ForStmt AST node.
+        Returns: an IrLoop of form FOR_RANGE with an int64 counter, its C3-fill entries, and
+                 `hot`; or, when the analyzer left hoist obligations, a pair: the hoisted guards,
+                 then the loop.
+        Mutates: binds the counter in self._scope while the loop lowers, then restores the scope.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a bound or the body propagates.
+
+        `from_expr` and `to_expr` are lowered ONCE and shared with the hoist entries:
+        lowering the same AST node twice mints two IrExprs from one nid, which the
+        nid-uniqueness walk counts as a duplicate. The hoist is NOT gated on `hot`: the
+        automatic A2-read rule produces the same plan for loops the developer never
+        annotated, and the gate is the obligations. The start is `from_expr`, which both
+        provers require to be literal 0.
+        """
         saved = dict(self._scope)
-        counter = self._lit(
-            "int64"
-        )  # loop var is int64 (2026-08-24; build_ir said int32 until Phase 4)
+        counter = self._lit("int64")  # loop var is int64
         self._scope[s.var] = counter
         to_ir = self.lower_expr(s.to_expr)
         # Lowered ONCE and shared with the hoist entries below, like `to_ir`:
@@ -1093,7 +1442,7 @@ class StmtLoweringMixin(_MixinBase):
         from_ir = self.lower_expr(s.from_expr)
         # The analyzer proved these accesses hoistable and left the (array, offset)
         # obligations in s.hoist_plan. Lower each into a hoist check, sharing the
-        # bound expr. NOT gated on `hot`: the same plan is now produced by the
+        # bound expr. NOT gated on `hot`: the same plan is produced by the
         # automatic A2-read rule for loops the developer never annotated, and the
         # gate is the OBLIGATIONS — an unproven loop has none either way.
         # The start is `from_expr`, which both provers require to be literal 0.
@@ -1116,19 +1465,55 @@ class StmtLoweringMixin(_MixinBase):
         return node if pre is None else (pre, node)
 
     def _lower_fill(self, s):
-        """C3-fill obligations → IrLoop.fill_after entries (array, count)."""
+        """Does:    lowers the analyzer's C3-fill obligations into IrLoop.fill_after entries.
+        When:    _lower_ForStmt and _lower_CStyleForStmt.
+        Expects: s: the loop statement, with its `fill_plan` (or none).
+        Returns: a tuple of (array, count) pairs, both lowered; empty when there is no plan.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering an entry propagates.
+        """
         return tuple(
             (self.lower_expr(d), self.lower_expr(c))
             for (d, c) in (getattr(s, "fill_plan", None) or ())
         )
 
     def _lower_ForInStmt(self, s):
+        """Does:    lowers a `FOR x IN iterable` loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ForInStmt.
+        Expects: s: the ForInStmt AST node.
+        Returns: what _lower_for_each_like returns for form FOR_IN.
+        Mutates: nothing directly.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the loop propagates.
+        """
         return self._lower_for_each_like(s, ir.LoopForm.FOR_IN)
 
     def _lower_ForEachStmt(self, s):
+        """Does:    lowers a `FOR EACH x IN iterable` loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ForEachStmt.
+        Expects: s: the ForEachStmt AST node.
+        Returns: what _lower_for_each_like returns for form FOR_EACH.
+        Mutates: nothing directly.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the loop propagates.
+        """
         return self._lower_for_each_like(s, ir.LoopForm.FOR_EACH)
 
     def _lower_for_each_like(self, s, form):
+        """Does:    lowers a FOR/IN or FOR/EACH loop over an iterable.
+        When:    _lower_ForInStmt and _lower_ForEachStmt.
+        Expects: s: the loop statement. form: LoopForm.FOR_IN or LoopForm.FOR_EACH.
+        Returns: for a FOR/IN over a 1-D native or fixed array, what _lower_array_for_in
+                 returns; otherwise an IrLoop of the given form with the iterable, its element
+                 type (None when unknown) and the `WITH INDEX` name.
+        Mutates: binds the loop variable (FOR/IN: an IMMUT REFERENCE to the element, the
+                 iterator's `next()` slot 0; FOR/EACH: the bare element) and the index (an
+                 int64, as the FOR counter) in self._scope while the body lowers, then restores
+                 the scope.
+        Fails:   the loop variable is left unbound when the element type is unknown.
+        Errors:  none of its own; an error lowering the iterable or body propagates.
+        """
         iterable = self.lower_expr(s.iterable)
         if form is ir.LoopForm.FOR_IN:
             from .index_guards import array_type
@@ -1151,9 +1536,9 @@ class StmtLoweringMixin(_MixinBase):
                 if form is ir.LoopForm.FOR_IN
                 else elem
             )
-        # #67: carry the LOOP index into the body scope as int64 BEFORE lowering
+        # carry the LOOP index into the body scope as int64 BEFORE lowering
         # the block, or every reference to it lowers as an unknown. int64 like
-        # the FOR counter (Phase 4, 2026-09-08); the emitter declares it so.
+        # the FOR counter; the emitter declares it so.
         idx = getattr(s, "index_var", None)
         if idx:
             self._scope[idx] = self._lit("int64")
@@ -1171,11 +1556,19 @@ class StmtLoweringMixin(_MixinBase):
         return node
 
     def _lower_array_for_in(self, s, iterable):
-        """`FOR x IN arr` over a 1-D array (#19; §19.2: desugared in build_ir to an index
-        loop). The array is bound once — by reference, unless it is already a plain
-        place — and walked by a counted loop over its own extent; each iteration binds
-        `x` to a REFERENCE to the proven cell (`IrProvenReadAt`: the counter is in
-        `[0, length)` by construction). `WITH INDEX i` reads the counter."""
+        """Does:    desugars `FOR x IN arr` over a 1-D array into a counted index loop,
+                 desugared in build_ir.
+        When:    _lower_for_each_like, for a FOR/IN whose iterable is a native or fixed 1-D array.
+        Expects: s: the ForInStmt. iterable: the lowered array.
+        Returns: an IrLoop of form FOR_RANGE over `[0, extent)` whose body first binds `x` to a
+                 REFERENCE to the proven cell (IrProvenReadAt: the counter is in `[0, length)` by
+                 construction) and `WITH INDEX i` to the counter. When the array is not a plain
+                 place, a pair: an `_ev_arr_N` reference binding, then the loop.
+        Mutates: increments self._forin_n (the N in `_ev_arr_N` / `_ev_i_N`); binds `x` and the
+                 index in self._scope while the body lowers, then restores the scope.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the body propagates.
+        """
         from .index_guards import array_type
 
         sp = _span(s)
@@ -1234,11 +1627,23 @@ class StmtLoweringMixin(_MixinBase):
         return (*pre, loop) if pre else loop
 
     def _lower_NdForEach(self, s):
-        # #31 FOR (i, j) IN grid → `rank` nested counted loops over the array's own
-        # extents (#19: build_ir's, not a backend's), axis 0 — the contiguous,
+        # FOR (i, j) IN grid → `rank` nested counted loops over the array's own
+        # extents (build_ir's, not a backend's), axis 0 — the contiguous,
         # column-major axis — innermost, so iteration is cache-optimal by
         # construction. Each coordinate is an int64 counter (the N-D extent family is
-        # int64, Phase 4 2026-09-08). The walk's own reads were proven by A2-nd-coord.
+        # int64). The walk's own reads were proven by A2-nd-coord.
+        """Does:    lowers `FOR (i, j) IN grid` to `rank` nested counted loops over the
+                 array's own extents (build_ir's, not a backend's).
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an NdForEachStmt.
+        Expects: s: the NdForEachStmt AST node.
+        Returns: the outermost IrLoop. Axis 0, the contiguous column-major axis, is innermost, so
+                 iteration is cache-optimal by construction; each coordinate is an int64 counter
+                 (the N-D extent family); the label goes on the outermost loop.
+        Mutates: binds each coordinate in self._scope while the body lowers, then restores the
+                 scope.
+        Fails:   returns None when the statement names no coordinate.
+        Errors:  none of its own; an error lowering the iterable or body propagates.
+        """
         iterable = self.lower_expr(s.iterable)
         saved = dict(self._scope)
         i64 = self._lit("int64")
@@ -1264,31 +1669,18 @@ class StmtLoweringMixin(_MixinBase):
             body = (node,)
         return node
 
-    # DEAD-CANDIDATE 2026-11-05 — #19: the walk is nested IrLoops (above); IrNdForEach has
-    # no producer. Remove after a clean full run:
-    # def _lower_NdForEach(self, s):
-    #     # #31 FOR (i,j) IN grid — bind each coordinate as int64 for the body (the
-    #     # N-D extent family is int64, Phase 4 2026-09-08), then carry the receiver
-    #     # + coord names into IrNdForEach (the emitter builds the column-major
-    #     # nested loops and declares the coordinates int64_t).
-    #     iterable = self.lower_expr(s.iterable)
-    #     saved = dict(self._scope)
-    #     for c in s.coords:
-    #         self._scope[c] = self._lit("int64")
-    #     node = ir.IrNdForEach(recv=iterable, coords=tuple(s.coords),
-    #                           rank=len(s.coords), body=self._lower_block(s.body),
-    #                           span=_span(s))
-    #     self._scope = saved
-    #     return node
-
-    # DEAD-CANDIDATE 2026-08-18 (#67) — the LOOP iterator-handle form is WITHDRAWN.
-    # `parse_loop_stmt` no longer constructs this node (it reports E1151 with the
-    # `iterator_handle` situation instead), so nothing downstream can receive one.
-    # NOT removed in this change: ~20 harmless `isinstance` tuples across cfg.py,
-    # facts.py, loop_elision.py, reference_init/fixed_array diagnostics still name
-    # it, and ripping them out is its own comment-out -> full-suite -> delete pass
-    # per the never-delete-in-one-step rule. Left constructible-by-nobody for now.
+    # The parser never builds a LoopIterStmt: the iterator-handle LOOP form is withdrawn and
+    # reports E1151. Kept in case the form returns.
     def _lower_LoopIterStmt(self, s):
+        """Does:    lowers the withdrawn LOOP iterator-handle form to an IrLoop of form LOOP_ITER.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a LoopIterStmt; the parser no
+                 longer builds one (it reports E1151), so nothing reaches it.
+        Expects: s: the LoopIterStmt AST node.
+        Returns: an IrLoop with the loop variable, the lowered iterator and the body.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the iterator or body propagates.
+        """
         return ir.IrLoop(
             form=ir.LoopForm.LOOP_ITER,
             var=s.var,
@@ -1298,6 +1690,16 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_CStyleForStmt(self, s):
+        """Does:    lowers a C-style `FOR (init; cond; step)` loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a CStyleForStmt.
+        Expects: s: the CStyleForStmt AST node.
+        Returns: an IrLoop of form C_STYLE with the lowered init and step statements and the
+                 condition (each None when absent), the body, and its C3-fill entries. The
+                 condition is not passed through _truth.
+        Mutates: restores self._scope after the loop, so a name the init declares stays inside it.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a part propagates.
+        """
         saved = dict(self._scope)
         init = self.lower_stmt(s.init) if getattr(s, "init", None) is not None else None
         cond = self.lower_expr(s.cond) if getattr(s, "cond", None) is not None else None
@@ -1316,6 +1718,14 @@ class StmtLoweringMixin(_MixinBase):
         return node
 
     def _lower_UntilStmt(self, s):
+        """Does:    lowers an UNTIL loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an UntilStmt.
+        Expects: s: the UntilStmt AST node.
+        Returns: an IrLoop of form UNTIL, its condition through _truth.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the condition or body propagates.
+        """
         return ir.IrLoop(
             form=ir.LoopForm.UNTIL,
             cond=self._truth(self.lower_expr(s.cond)),
@@ -1325,6 +1735,15 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_DoWhileStmt(self, s):
+        """Does:    lowers a DO ... WHILE loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a DoWhileStmt.
+        Expects: s: the DoWhileStmt AST node.
+        Returns: an IrLoop of form DO_WHILE, its condition through _truth and `negate` copied from
+                 the statement.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the condition or body propagates.
+        """
         return ir.IrLoop(
             form=ir.LoopForm.DO_WHILE,
             cond=self._truth(self.lower_expr(s.cond)),
@@ -1335,9 +1754,21 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_RepeatStmt(self, s):
-        # #69: `count is None` is the BARE infinite form `REPEAT { }`. Kept as
+        # `count is None` is the BARE infinite form `REPEAT { }`. Kept as
         # LoopForm.REPEAT with a null count rather than a new form, so every
         # consumer that already switches on REPEAT keeps working.
+        """Does:    lowers a REPEAT loop.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a RepeatStmt.
+        Expects: s: the RepeatStmt AST node.
+        Returns: an IrLoop of form REPEAT with the lowered count, or a None count for the bare
+                 infinite form `REPEAT { }`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the count or body propagates.
+
+        A null count, rather than a new form, keeps every consumer that already switches on
+        REPEAT working.
+        """
         return ir.IrLoop(
             form=ir.LoopForm.REPEAT,
             count=(self.lower_expr(s.count) if getattr(s, "count", None) is not None else None),
@@ -1348,6 +1779,17 @@ class StmtLoweringMixin(_MixinBase):
 
     # match (MatchStmt + ValueMatchStmt → one IrMatch) -----------------------
     def _lower_MatchStmt(self, s):
+        """Does:    lowers a type MATCH, whose arms bind the subject by type, to an IrMatch.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a MatchStmt.
+        Expects: s: the MatchStmt AST node.
+        Returns: an IrMatch with the subject, its discriminant (_match_subject_kind), one arm per
+                 WHEN with its bound type and name, and the `none_body` as the default (None when
+                 absent).
+        Mutates: binds each arm's name in self._scope while its body lowers, then restores the
+                 scope.
+        Fails:   never.
+        Errors:  none of its own; an error resolving a type or lowering a body propagates.
+        """
         subject = self.lower_expr(s.expr)
         arms = []
         for wc in s.when_clauses or []:
@@ -1379,13 +1821,30 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_ValueMatchStmt(self, s):
+        """Does:    lowers a value MATCH (a subject compared to WHEN patterns, or a subject-less
+                 MATCH of WHEN conditions) to an IrMatch.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ValueMatchStmt.
+        Expects: s: the ValueMatchStmt AST node.
+        Returns: an IrMatch. A STATUS subject whose every WHEN is a StatusLit takes the
+                 STATUS form: each arm's pattern is an IrStatusLit of its kind, and a FAILURE /
+                 PARTIAL_SUCCESS message names a String local for the arm. Otherwise the VALUE
+                 form (an enum case re-owned by the subject's enum) or, with no subject, the
+                 CONDITION form.
+        Mutates: binds a STATUS arm's message name in self._scope while its body lowers, then
+                 restores the scope.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a pattern or body propagates.
+
+        A STATUS arm's pattern is built directly, not lowered: its `msg` is a bind NAME, not
+        an in-scope value.
+        """
         subject = self.lower_expr(s.expr) if getattr(s, "expr", None) is not None else None
-        # STATUS-subject MATCH (Bug #34): subject is STATUS-typed and every WHEN
+        # STATUS-subject MATCH: subject is STATUS-typed and every WHEN
         # pattern is a StatusLit (SUCCESS / FAILURE(msg) / PARTIAL_SUCCESS(msg)).
         # Route to the kind-comparison form; FAILURE/PARTIAL_SUCCESS bind the
-        # message text as a String local for the arm body (emit/match.py:_emit_
-        # status_match). Build the arm's IrStatusLit kind directly — don't lower
-        # the pattern (its `msg` is a bind NAME, not an in-scope value).
+        # message text as a String local for the arm body. Build the arm's
+        # IrStatusLit kind directly — don't lower the pattern (its `msg` is a bind
+        # NAME, not an in-scope value).
         subj_t = getattr(subject, "type", None) if subject is not None else None
         wcs = s.when_clauses or []
         if (
@@ -1448,10 +1907,19 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _subject_enum_case(self, pat, subj_t):
-        """A bare case name in a MATCH over an enum names a case of THAT enum.
-        Resolved alone, `FLOAT` is the first enum's that has one — `NumberKind`
-        before `FormatKind` — so the arm is re-owned by the subject's enum when
-        it has the case."""
+        """Does:    re-owns a bare enum case in a MATCH arm by the subject's enum.
+        When:    _lower_ValueMatchStmt, for each VALUE-form pattern.
+        Expects: pat: the lowered pattern. subj_t: the subject's ResolvedType, or None.
+        Returns: the pattern with the subject's enum as owner and type when the subject is an enum
+                 that has the case; `pat` unchanged otherwise.
+        Mutates: nothing; the re-owned pattern is a copy.
+        Fails:   answers `pat` unchanged when it is not a bare ENUM_CASE IrVarRef, is qualified
+                 (`::`), already names the subject's enum, or the enum lacks the case.
+        Errors:  never.
+
+        Resolved alone, `FLOAT` is the first enum's that has one (`NumberKind` before
+        `FormatKind`), so the arm must be re-owned by the subject's enum.
+        """
         if (
             subj_t is None
             or subj_t.kind is not TypeKind.ENUM
@@ -1473,14 +1941,29 @@ class StmtLoweringMixin(_MixinBase):
         # on a `REFERENCE T value` resolves Cloneable.clone()). The `else` arm is
         # the NOT-implements branch — restore the un-narrowed map before lowering
         # it. IS-predicate / negated forms don't establish an interface narrowing.
+        """Does:    lowers `WHEN T IMPLEMENTS I` / `WHEN x IS C` (and their NOT forms) to an
+                 IrWhenImplements.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a WhenImplementsStmt.
+        Expects: s: the WhenImplementsStmt AST node.
+        Returns: an IrWhenImplements with the test type (a type-parameter target resolved as one,
+                 since a bare TypeId would carry no module, E9061), both bodies, the type
+                 arguments, and the facts the emitter reads: resolution, subject_shape,
+                 subject_const and class_lens.
+        Mutates: for the THEN arm only, narrows self._tp_implements (IMPLEMENTS: a receiver typed
+                 T resolves its methods against I) or self._tp_is_class (IS: the type parameter
+                 is a concrete class, read by _lower_ConvertExpr), then restores both before the
+                 ELSE arm.
+        Fails:   never.
+        Errors:  none of its own; an error resolving a type or lowering a body propagates.
+        """
         narrow = getattr(s, "predicate", "IMPLEMENTS") == "IMPLEMENTS" and not getattr(
             s, "negated", False
         )
         # `WHEN K IS <Class>` narrows the type-param to a concrete class for the
         # `then` arm — used by _lower_ConvertExpr to resolve a `key INTO T`
         # conversion source (SipHasher `WHEN K IS String { key INTO ByteBuffer }`).
-        # Mirrors bin's _when_implements_bounds, kept separate from _tp_implements
-        # (which is interface method-resolution only). emit/emitter.py:6060.
+        # Kept separate from _tp_implements (which is interface method-resolution
+        # only).
         is_class_narrow = getattr(s, "predicate", "IMPLEMENTS") == "IS" and not getattr(
             s, "negated", False
         )
@@ -1531,10 +2014,18 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _when_class_lens(self, s) -> bool:
-        """LENS_LOWERING_DESIGN §13 Phase 1: True iff the narrow subject's static
-        type is an object CLASS and the tested type is an object CLASS — the case
-        a root class's `_classname` answers. An interface on either side, a value
-        class, or a subject whose type is not known here → False."""
+        """Does:    tests whether a WHEN narrow is the class-to-class case a root class's
+                 `_classname` answers.
+        When:    _lower_WhenImplementsStmt, setting `class_lens`.
+        Expects: s: the WhenImplementsStmt AST node.
+        Returns: True when the predicate is IS, the subject's static type (through any
+                 REFERENCE) is an object CLASS and the tested type is an object CLASS; False
+                 otherwise.
+        Mutates: nothing.
+        Fails:   answers False for an interface on either side, a value class, or a subject
+                 whose type is not known here.
+        Errors:  never.
+        """
         if getattr(s, "predicate", "IMPLEMENTS") != "IS":
             return False
         name = s.type_param_name
@@ -1550,13 +2041,22 @@ class StmtLoweringMixin(_MixinBase):
         return self.u.is_class(tid) and not self.u.is_value_class(tid)
 
     def _when_subject_const(self, name: str) -> bool:
-        """Bug #314: True iff the narrow subject lowers to a `const T*` — a
-        read-only REFERENCE (IMMUT) local, or a borrowed param that is NOT a
-        MUTABLE REFERENCE (a plain borrowed class param / a `REFERENCE T` param
-        both lower to `const T*`). Drives when.py's `dynamic_cast<const Concrete*>`
-        so a const narrow subject does not cast away qualifiers. Only consulted
-        for a BORROW subject; a MUTABLE ref-local / OWNING→HANDLE flip is a
-        mutable raw `T*` → False (keeps every existing narrow byte-identical)."""
+        """Does:    tests whether the WHEN narrow subject lowers to a `const T*`.
+        When:    _lower_WhenImplementsStmt, setting `subject_const`, which drives when.py's
+                 `dynamic_cast<const Concrete*>` so a const subject does not cast away
+                 qualifiers.
+        Expects: name: the subject's name.
+        Returns: True for a read-only REFERENCE (IMMUT) local, or a borrowed param that is not a
+                 MUTABLE REFERENCE (a plain borrowed class param and a `REFERENCE T` param both
+                 lower to `const T*`); False for a MUTABLE ref-local, an OWNING->HANDLE flip (a
+                 mutable raw `T*`) and anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        Only consulted for a BORROW subject; answering False elsewhere keeps every existing
+        narrow byte-identical.
+        """
         p = self._param_by_name.get(name)
         if p is not None:
             return getattr(p, "ref_shape", RefShape.NONE) is not RefShape.MUTABLE
@@ -1568,12 +2068,18 @@ class StmtLoweringMixin(_MixinBase):
         return False
 
     def _when_subject_shape(self, name: str) -> ValueShape:
-        """#48 #1a / Bug #305: the representation shape of the WHEN narrow subject,
-        decided ONCE here so `when.py` reads it instead of assuming an owning
-        handle. A BORROW subject (borrowed param / `=@`-flipped handle / declared
-        REFERENCE local) is already a raw `T*` → the `IS`-downcast must NOT wrap it
-        in `_ev_ref_of`. Everything else is an owned handle (`_ev_ref_of`-able) →
-        OWNING, keeping every existing owned-subject narrow byte-identical."""
+        """Does:    decides, ONCE, the representation shape of the WHEN narrow subject, so when.py
+                 reads it instead of assuming an owning handle.
+        When:    _lower_WhenImplementsStmt, setting `subject_shape`.
+        Expects: name: the subject's name.
+        Returns: BORROW for a borrowed param, an `=@`-flipped handle or a declared REFERENCE
+                 local: already a raw `T*`, so the IS-downcast must NOT wrap it in `_ev_ref_of`.
+                 OWNING for everything else, an owned handle, keeping every existing owned-subject
+                 narrow byte-identical.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         p = self._param_by_name.get(name)
         if p is not None:
             sh = param_value_shape(p, self.u)
@@ -1590,13 +2096,21 @@ class StmtLoweringMixin(_MixinBase):
         return ValueShape.OWNING
 
     def _when_resolution(self, s) -> str:
-        """L1-C verdict: "runtime" iff this WHEN needs a runtime `dynamic_cast`,
-        else "static". MIRRORS the emitter's `_when_runtime_narrow`
-        (cxx_emit/emitter/when.py) exactly, from build_ir's own state — runtime
-        iff predicate is `IS`, the subject is a VALUE (not an enclosing-class
-        type-param), and the test type is a class (not `PRIMITIVE`/`Inoperative`,
-        not a primitive, not a GROUP). Recorded only; emit still recomputes, so
-        C++ is unchanged. `EV_WHEN_VERDICT_ASSERT` proves the two agree."""
+        """Does:    records the L1-C verdict: whether this WHEN needs a runtime `dynamic_cast`.
+        When:    _lower_WhenImplementsStmt, setting `resolution`.
+        Expects: s: the WhenImplementsStmt AST node.
+        Returns: "static" when the subject is a type parameter in scope, or the test
+                 type (as written) is `PRIMITIVE`, `ARRAY`, `FOREIGN_TYPE`, `VALUE CLASS`,
+                 `CLASS`, a primitive, a baked GROUP or a user GROUP; "runtime" otherwise. The
+                 predicate (IS or IMPLEMENTS) is not consulted.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        It mirrors the emitter's `_when_runtime_narrow` (cxx_emit/emitter/when.py) from
+        build_ir's own state. Recorded only; emit still recomputes, so C++ is unchanged.
+        `EV_WHEN_VERDICT_ASSERT` proves the two agree.
+        """
         if s.type_param_name in self._type_params:  # enclosing-class type-param subject
             return "static"
         iface = s.qualified_interface_name  # as written: a `mod::` type matches no bare table
@@ -1614,14 +2128,24 @@ class StmtLoweringMixin(_MixinBase):
 
     # exceptions / scopes ----------------------------------------------------
     def _lower_TryStmt(self, s):
+        """Does:    lowers a TRY with its RECOVER clauses and FINALLY.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a TryStmt.
+        Expects: s: the TryStmt AST node.
+        Returns: an IrTry: the body, one IrRecover per clause (its error TypeId carrying a
+                 `Module::Type` namespace; `bind_read` set when the body or a lambda in
+                 it names the bound error), and the FINALLY body (None when absent).
+        Mutates: binds each clause's error name in self._scope while its body lowers, then
+                 restores the scope.
+        Fails:   never.
+        Errors:  none of its own; an error resolving a type or lowering a body propagates.
+        """
         body = self._lower_block(s.body)
         catches = []
         for c in s.catch_clauses or []:
             saved = dict(self._scope)
-            # `Module::Type` (Bug #280) — the parser stores the qualifier apart
-            # (Phase 8 step 4) so the TypeId carries the namespace; the emitter
-            # then qualifies the catch clause. A bare (intra-module) name has no
-            # namespace → emits unchanged (golden-neutral).
+            # `Module::Type` — the parser stores the qualifier apart, so the TypeId
+            # carries the namespace; the emitter then qualifies the catch clause. A bare
+            # (intra-module) name has no namespace → emits unchanged (golden-neutral).
             et_name = getattr(c, "error_type", "Error")
             et_ns = getattr(c, "error_type_namespace", None)
             if getattr(c, "bind_name", None):
@@ -1656,10 +2180,20 @@ class StmtLoweringMixin(_MixinBase):
         return ir.IrTry(body=body, catches=tuple(catches), finally_body=finally_body, span=_span(s))
 
     def _lower_PanicStmt(self, s):
-        # #296: a cross-module `PANIC Module::Type(...)` carries the dep namespace
-        # in class_namespace (stored apart by the parser, Phase 8 step 4); it goes
+        # a cross-module `PANIC Module::Type(...)` carries the dep namespace
+        # in class_namespace (stored apart by the parser); it goes
         # onto the constructed error's TypeId so the emitter qualifies the
         # construction (mirror of the RECOVER catch).
+        """Does:    lowers a PANIC to an IrPanic.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a PanicStmt.
+        Expects: s: the PanicStmt AST node.
+        Returns: an IrPanic with the error class's TypeId (carrying a dependency namespace for a
+                 cross-module `PANIC Module::Type(...)`), the lowered arguments, and the
+                 analyzer's chosen INIT parameters.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering an argument propagates.
+        """
         return ir.IrPanic(
             cls=self.u.type_id(s.class_name, s.class_namespace),
             args=tuple(self.lower_expr(a) for a in (s.args or [])),
@@ -1668,11 +2202,29 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_ConcurrentStmt(self, s):
+        """Does:    lowers a CONCURRENT block.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ConcurrentStmt.
+        Expects: s: the ConcurrentStmt AST node.
+        Returns: an IrConcurrent of the lowered body.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the body propagates.
+        """
         return ir.IrConcurrent(body=self._lower_block(s.body), span=_span(s))
 
     def _lower_ParallelStmt(self, s):
         # The spawn stub binds a synthesized `currentTask` (an `ENVZN::Task&`) in
         # scope of the body — type it so `currentTask->sleep(…)` resolves.
+        """Does:    lowers a PARALLEL block.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ParallelStmt.
+        Expects: s: the ParallelStmt AST node.
+        Returns: an IrParallel of the lowered body.
+        Mutates: binds `currentTask` as a Task in self._scope while the body lowers (the spawn
+                 stub's synthesized `ENVZN::Task&`, so `currentTask->sleep(...)` resolves), then
+                 restores the scope.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the body propagates.
+        """
         saved = dict(self._scope)
         self._scope["currentTask"] = resolve_typeref(
             _AstTypeRef("Task"),
@@ -1685,20 +2237,53 @@ class StmtLoweringMixin(_MixinBase):
         return ir.IrParallel(body=body, span=_span(s))
 
     def _lower_SynchronizedStmt(self, s):
+        """Does:    lowers a SYNCHRONIZED block.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a SynchronizedStmt.
+        Expects: s: the SynchronizedStmt AST node.
+        Returns: an IrSynchronized of the lowered mutex expression and body.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the mutex or body propagates.
+        """
         return ir.IrSynchronized(
             mutex=self.lower_expr(s.mutex_expr), body=self._lower_block(s.body), span=_span(s)
         )
 
     def _lower_UnsafeStmt(self, s):
+        """Does:    lowers an UNSAFE block.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an UnsafeStmt.
+        Expects: s: the UnsafeStmt AST node.
+        Returns: an IrUnsafe of the lowered body.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the body propagates.
+        """
         return ir.IrUnsafe(body=self._lower_block(s.body), span=_span(s))
 
     def _lower_BlockStmt(self, s):
+        """Does:    lowers a bare (optionally labelled) block.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a BlockStmt.
+        Expects: s: the BlockStmt AST node.
+        Returns: an IrBlock of the lowered body, with its label (None when unlabelled).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the body propagates.
+        """
         return ir.IrBlock(
             body=self._lower_block(s.body), label=getattr(s, "label", None), span=_span(s)
         )
 
     # debug / contracts / misc ----------------------------------------------
     def _lower_AssertStmt(self, s):
+        """Does:    lowers an ASSERT / ASSERT!.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an AssertStmt.
+        Expects: s: the AssertStmt AST node.
+        Returns: an IrAssert with the lowered condition, the message (an empty string when none
+                 is written), `always_on`, the in-scope bindings, and the failure dump.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the condition or message propagates.
+        """
         msg = (
             self.lower_expr(s.message)
             if getattr(s, "message", None) is not None
@@ -1715,7 +2300,16 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_UnreachableStmt(self, s):
-        # #4: UNREACHABLE! — optional message; None ⇒ default site label at emit.
+        # UNREACHABLE! — optional message; None ⇒ default site label at emit.
+        """Does:    lowers an UNREACHABLE!.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an UnreachableStmt.
+        Expects: s: the UnreachableStmt AST node.
+        Returns: an IrUnreachable with the lowered message (None: the emitter uses the default
+                 site label), the in-scope bindings and the failure dump.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the message propagates.
+        """
         msg = self.lower_expr(s.message) if getattr(s, "message", None) is not None else None
         bindings = self._capture_scope(_span(s))
         return ir.IrUnreachable(
@@ -1723,20 +2317,39 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _capture_scope(self, span: ir.Span) -> "tuple[ir.IrBinding, ...]":
-        """Snapshot the lexical scope live at the current construction point into
-        an ordered tuple of IrBinding — the reusable in-scope-variable facility
-        (build_ir computes the program fact; EvIR consumers render/reason over
-        it). Order: method-body / block locals (declaration order) → params →
-        SELF.* fields. The named-return slot(s) and the implicit self-type are
-        excluded. Any node-lowering that needs "what is in scope here" calls
-        this; `IrSnapshot` (the §28.7 SNAPSHOT dump) is the first consumer.
-        Each binding carries `span`, the CAPTURE site: a binding is a fact about
-        what is live at that statement, so that is the position a reader opens."""
+        """Does:    snapshots the lexical scope live at the current construction point as an
+                 ordered tuple of IrBinding: the reusable in-scope-variable facility.
+        When:    _lower_AssertStmt, _lower_UnreachableStmt and _lower_SnapshotStmt; `IrSnapshot`
+                 (the SNAPSHOT dump) is the first consumer.
+        Expects: span: the CAPTURE site, given to every binding.
+        Returns: the bindings in order: method-body and block locals (innermost frame first,
+                 names in declaration order, then any local no frame recorded), params
+                 (declaration order), then SELF.* fields. The named-return slot(s) and the
+                 implicit self-type are excluded; a name with no type is skipped.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        build_ir computes the program fact; EvIR consumers render or reason over it. Any
+        node lowering that needs "what is in scope here" calls this. Each binding carries
+        `span`, the capture site: a binding is a fact about what is live at that statement,
+        so that is the position a reader opens.
+        """
         skip = set(self._params) | set(self._fields) | self._snap_return_names
         bindings: list[ir.IrBinding] = []
         emitted: set[str] = set()
 
         def _local(name):
+            """Does:    appends one local's binding, once.
+            When:    _capture_scope, for each name in the scope frames and then each name in scope.
+            Expects: name: a local's name.
+            Returns: nothing.
+            Mutates: appends an IrBinding of kind "local" to the enclosing `bindings` and records
+                     the name in `emitted`.
+            Fails:   does nothing for a name with no type in scope, a param, field or named-return
+                     slot, or a name already captured.
+            Errors:  never.
+            """
             t = self._scope.get(name)
             if t is None or name in skip or name in emitted:
                 return
@@ -1751,7 +2364,7 @@ class StmtLoweringMixin(_MixinBase):
                 )
             )
 
-        # §28.7 render order: innermost lexical block first, names in declaration
+        # Render order: innermost lexical block first, names in declaration
         # order. The frame stack is live during the body walk, so a SNAPSHOT sees
         # every enclosing frame.
         for frame in reversed(self._scope_frames):
@@ -1790,15 +2403,40 @@ class StmtLoweringMixin(_MixinBase):
         return tuple(bindings)
 
     def _lower_SnapshotStmt(self, s):
+        """Does:    lowers a SNAPSHOT.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a SnapshotStmt.
+        Expects: s: the SnapshotStmt AST node.
+        Returns: an IrSnapshot with the in-scope bindings and their dump.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         bindings = self._capture_scope(_span(s))
         return ir.IrSnapshot(
             bindings=bindings, dump=self._dump_snapshot(s, bindings), span=_span(s)
         )
 
     def _lower_StacktraceStmt(self, s):
+        """Does:    lowers a STACKTRACE.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a StacktraceStmt.
+        Expects: s: the StacktraceStmt AST node.
+        Returns: an IrStacktrace with its dump (the LABEL chain, then the shadow stack).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrStacktrace(dump=self._dump_stacktrace(s), span=_span(s))
 
     def _lower_SuperInitStmt(self, s):
+        """Does:    lowers a SUPER call to the parent INIT.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a SuperInitStmt.
+        Expects: s: the SuperInitStmt AST node.
+        Returns: an IrSuperInit with the lowered arguments and the parent INIT it calls (None
+                 when the analyzer decided none).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering an argument propagates.
+        """
         return ir.IrSuperInit(
             args=tuple(self.lower_expr(a) for a in (s.args or [])),
             target=self._super_target(getattr(s, "resolved_init_params", None)),
@@ -1806,9 +2444,16 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _super_target(self, declared):
-        """The parent INIT a SUPER calls, from the analyzer's overload decision
-        (`declared`, its parameter TypeRefs; `()` for the no-argument INIT). None
-        when the class extends nothing or the analyzer decided nothing."""
+        """Does:    names the parent INIT a SUPER calls, from the analyzer's overload decision.
+        When:    _lower_SuperInitStmt; builder.lower_init, for the implicit no-argument SUPER.
+        Expects: declared: the chosen INIT's parameter TypeRefs (`()` for the no-argument INIT),
+                 or None.
+        Returns: a MethodId for the parent's INIT: the owner is the parent's id from its edge
+                 ref (its name without arguments), the params resolved.
+        Mutates: nothing.
+        Fails:   returns None when the class extends nothing or the analyzer decided nothing.
+        Errors:  none of its own; an error resolving a parameter type propagates.
+        """
         cls = self._cur_class
         parent = class_parent_ref(cls) if cls is not None else None
         if parent is None or declared is None:
@@ -1823,13 +2468,45 @@ class StmtLoweringMixin(_MixinBase):
         )
 
     def _lower_ExprStmt(self, s):
+        """Does:    lowers an expression statement.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for an ExprStmt.
+        Expects: s: the ExprStmt AST node.
+        Returns: an IrExprStmt of the lowered expression.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the expression propagates.
+        """
         return ir.IrExprStmt(expr=self.lower_expr(s.expr), span=_span(s))
 
     def _lower_BreakStmt(self, s):
+        """Does:    lowers a BREAK.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a BreakStmt.
+        Expects: s: the BreakStmt AST node.
+        Returns: an IrBreak with the target label (None when unlabelled).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrBreak(span=_span(s), label=getattr(s, "label", None))
 
     def _lower_ContStmt(self, s):
+        """Does:    lowers a CONTINUE.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ContStmt.
+        Expects: s: the ContStmt AST node.
+        Returns: an IrContinue with the target label (None when unlabelled).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrContinue(span=_span(s), label=getattr(s, "label", None))
 
     def _lower_ForeignBlockStmt(self, s):
+        """Does:    lowers an inline FOREIGN block of C++ text.
+        When:    builder.lower_stmt, through _STMT_DISPATCH, for a ForeignBlockStmt.
+        Expects: s: the ForeignBlockStmt AST node.
+        Returns: an IrForeignStmt carrying the C++ text unchanged.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrForeignStmt(cpp_text=s.cpp_text, span=_span(s))

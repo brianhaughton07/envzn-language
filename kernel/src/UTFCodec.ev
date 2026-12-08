@@ -1,5 +1,5 @@
 /*
- UTFCodec.ev — Unicode Transformation Format codec + scalar validity.
+ UTFCodec.ev — the UTFCodec namespace, UTF-8/16/32 transcoding.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,91 +8,27 @@
 
 MODULE ENVZN
 
-// The kernel's own UTF-8 engine (kernel/native/EV_utf_simd.c) behind its window layer,
-// kernel/native/EV_utf_native.c, which applies
-// the window offset and returns the count produced, or -1 on invalid input.
+// The kernel's C UTF-8 engine. Each call works on the n elements of src from
+// off, and returns the count produced, or -1 on invalid input or window.
 FOREIGN BIND ev_utf8_to_utf32(binary[] src, C.size_t srclen, int64 off, int64 n, LOAD char32[] dst, C.size_t dstcap) RETURNS (C.ssize_t count)
 FOREIGN BIND ev_utf8_length_from_utf32(char32[] src, C.size_t srclen, int64 off, int64 n) RETURNS int64
 FOREIGN BIND ev_utf32_to_utf8(char32[] src, C.size_t srclen, int64 off, int64 n, LOAD binary[] dst, C.size_t dstcap) RETURNS (C.ssize_t count)
 
 
-/// Unicode Transformation Format codec + scalar validity.
+/// Transcoding among UTF-8, UTF-16 and UTF-32 code-unit arrays, and the two
+/// tests of a code point: isValid (a Unicode scalar) and isStringSafeCodePoint
+/// (a scalar that is also valid text). Choose it to work on raw code units;
+/// for a String or ByteBuffer, use `INTO` or TextEncoding.
 ///
-/// UTFCodec is a stateless NAMESPACE: never instantiated, reached via
-/// `UTFCodec.methodName(args)`. It hosts free functions plus the private
-/// CONSTANT lookup tables (and the CharClass / State enums + FirstUnitInfo
-/// struct they are built from) the transcoders walk.
-///
-/// PURPOSE
-/// -------
-/// The single home for transcoding between the three UTF encodings
-/// (UTF-8 / UTF-16 / UTF-32), plus the predicates that decide whether
-/// a code point is a legal Unicode scalar and whether it is admissible
-/// as text. The Converter and Codec classes and `DynamicString` (via
-/// `DynamicString.append`) are the user-facing bridges to the String / ByteBuffer types; they
-/// marshal char[] arrays in/out and call UTFCodec for the actual
-/// transcoding. UTFCodec itself has *no* dependency on `String`,
-/// `DynamicString`, `ByteBuffer`, or `DynamicByteBuffer` — it works
-/// purely in terms of `char8[]` / `char16[]` / `char32[]` and the two
-/// scalar-validity predicates over `char`. That keeps UTFCodec below
-/// every text/byte class in the kernel dependency order.
-///
-/// The class is named for the UTF *family* (UTF-8 / UTF-16 / UTF-32).
-/// Every transcoder is named `encodeTo<TARGET>(<SOURCE>[] source) ->
-/// (<TARGET>[] | STATUS)` — the destination encoding is in the method
-/// name; the source is in the argument width. The full 3×3 matrix
-/// minus the identity diagonal is implemented (6 methods).
-///
-/// CODE POINT vs CODE UNIT
-/// ------------------------
-/// `char32` is a Unicode code point (U+0000..U+10FFFF, lowering to
-/// char32_t). `char8` is a UTF-8 code unit (8-bit, char8_t). `char16`
-/// is a UTF-16 code unit (16-bit, char16_t). Code-unit arrays in
-/// char8[] / char16[] form may need multi-unit grouping to recover a
-/// code point — UTF-8 lead+continuation bytes for `encodeToUTF32(char8[])`,
-/// surrogate pairs for `encodeToUTF32(char16[])`.
-///
-/// LOOKUP TABLES (utf_utils-style DFA)
-/// -----------------------------------
-/// Four PRIVATE CONSTANT tables back a single-table DFA decoder
-/// (currently dormant — the linear `decode` below is what runs today).
-/// The DFA shape follows Bob Steagall's utf_utils paper:
-///
-///   firstUnitTable[256]   — for each possible first byte, the masked
-///                            code-point bits + the next DFA state.
-///   octetCategory[256]    — CharClass tag for every byte value, used
-///                            by continuation-byte transition lookup.
-///   transitions[108]      — 9 states × 12 CharClass categories →
-///                            next State. Index = (state + category).
-///   firstOctetMask[12]    — per-CharClass mask of the first byte's
-///                            code-point bits (e.g. 0x1F for the
-///                            5-bit lead in a 2-byte sequence).
-///
-/// VALIDITY — TWO PREDICATES
-/// -------------------------
-///   - `isValid(char)`            — is the code point a legal Unicode
-///                                  scalar value (<= U+10FFFF, not a
-///                                  UTF-16 surrogate).
-///   - `isStringSafeCodePoint(char)` — stricter: a scalar that is also
-///                                  admissible as text. Rejects the 66
-///                                  noncharacters and the non-whitespace
-///                                  C0/C1 control bytes. This is the
-///                                  invariant `DynamicString` enforces on
-///                                  every append, so a text value can
-///                                  never accumulate non-text content.
-///
-/// STATUS: first version, written 2026-05-18 as part of the four-form
-/// text/binary dig-out. Carries the UTF-8 encode/decode that previously
-/// lived on Convert (`encodeUtf8` / `decodeUtf8`), now with the scalar-
-/// validity checks (overlong / surrogate / out-of-range) folded into
-/// `decode`. The DFA lookup tables landed 2026-05-25 — they are dormant
-/// storage until a DFA-based decode rewrite replaces the current linear
-/// form.
+/// Each transcoder is named for its target, `encodeTo<Target>`, and overloaded
+/// on its source. UTFCodec names no text or byte class, so every one of them
+/// can depend on it. The UTF-8 decode of `char8[]` is a table-driven state
+/// machine after Bob Steagall's utf_utils.
 NAMESPACE UTFCodec {
 
-    /// LOOKUP-TABLE TYPE FAMILY
-    /// (Class-scoped PRIVATE — invisible outside this class.)
+    // The decoder's tables and their types.
 
+    /// The category of a UTF-8 byte, for the decoder's transition table.
     PRIVATE ENUM CharClass {
         ILLEGAL = 0,                // C0..C1, F5..FF — illegal octets
         ASCII,                      // 00..7F          — ASCII leading byte range
@@ -106,13 +42,11 @@ NAMESPACE UTFCodec {
         LEADING_4BYTES_RANGE_A,     // F0              — leading 4-byte range A
         LEADING_4BYTES_RANGE_B,     // F1..F3          — leading 4-byte range B
         LEADING_4BYTES_RANGE_C      // F4              — leading 4-byte range C
-        // ↑ Values are 0..11. The DFA index `transitions[state + cat]`
-        // requires this 0-based layout — `state` is a multiple of 12
-        // (BEGIN=0, ERROR=12, CONTINUE1=24, …), and `cat` indexes
-        // within the 12-cell block. With the default `start at 1` enum
-        // rule that would shift to 1..12 and corrupt every lookup.
+        // The values must run 0..11: a State is a multiple of 12, and
+        // transitions[state + category] indexes within its 12-cell row.
     }
 
+    /// A decoder state, pre-multiplied by 12 to index a transitions row.
     PRIVATE ENUM State {
         BEGIN = 0,                      // start
         ERROR = 12,                     // invalid sequence
@@ -126,15 +60,13 @@ NAMESPACE UTFCodec {
         END = 0                         // start and end share the value 0
     }
 
+    /// A lead byte's code-point bits and the state it starts.
     PRIVATE STRUCT FirstUnitInfo {
         uint8 firstOctet
         State nextState
     }
 
-    /// LOOKUP TABLES
-    /// (PRIVATE CONSTANT — emitted as static constexpr `_ValueArrayConst`
-    /// inside the C++ class, no runtime cost.)
-
+    // For each lead byte, its code-point bits and next state.
     PRIVATE CONSTANT FirstUnitInfo[256] firstUnitTable = [
         FirstUnitInfo(0x00, State.BEGIN),  // 0x00
         FirstUnitInfo(0x01, State.BEGIN),  // 0x01
@@ -409,6 +341,7 @@ NAMESPACE UTFCodec {
         FirstUnitInfo(0x07, State.ERROR)  // 0xFF
     ]
 
+    // The CharClass of every byte value.
     PRIVATE CONSTANT CharClass[256] octetCategory = [
         // 0x00..0x0F
         CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
@@ -447,6 +380,7 @@ NAMESPACE UTFCodec {
         CharClass.LEADING_4BYTES_RANGE_A, CharClass.LEADING_4BYTES_RANGE_B, CharClass.LEADING_4BYTES_RANGE_B, CharClass.LEADING_4BYTES_RANGE_B, CharClass.LEADING_4BYTES_RANGE_C, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL
     ]
 
+    // Nine rows of 12: the next state for each state and CharClass.
     PRIVATE CONSTANT State[108] transitions = [
         // BEGIN — applied to each of the 12 CharClass categories
         State.ERROR, State.END, State.ERROR, State.ERROR, State.ERROR, State.CONTINUE1, State.PARTIAL_3BYTE_SEQUENCE_A, State.CONTINUE2, State.PARTIAL_3BYTE_SEQUENCE_B, State.PARTIAL_4BYTE_SEQUENCE_A, State.CONTINUE3, State.PARTIAL_4BYTE_SEQUENCE_B,
@@ -468,60 +402,40 @@ NAMESPACE UTFCodec {
         State.ERROR, State.ERROR, State.CONTINUE2, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR
     ]
 
-    PRIVATE CONSTANT uint8[12] firstOctetMask = [
-        0xFF,    // ILLEGAL
-        0x7F,    // ASCII
-        0x3F,    // CONTINUE_RANGE_1
-        0x3F,    // CONTINUE_RANGE_2
-        0x3F,    // CONTINUE_RANGE_3
-        0x1F,    // LEADING_2BYTES_RANGE_A
-        0x0F,    // LEADING_3BYTES_RANGE_A
-        0x0F,    // LEADING_3BYTES_RANGE_B
-        0x0F,    // LEADING_3BYTES_RANGE_C
-        0x07,    // LEADING_4BYTES_RANGE_A
-        0x07,    // LEADING_4BYTES_RANGE_B
-        0x07    // LEADING_4BYTES_RANGE_C
-    ]
+    // DEAD-CANDIDATE 2026-12-07 — no body reads it; remove after a clean full run.
+    // // For each CharClass, the mask of a lead byte's code-point bits.
+    // PRIVATE CONSTANT uint8[12] firstOctetMask = [
+    //     0xFF,    // ILLEGAL
+    //     0x7F,    // ASCII
+    //     0x3F,    // CONTINUE_RANGE_1
+    //     0x3F,    // CONTINUE_RANGE_2
+    //     0x3F,    // CONTINUE_RANGE_3
+    //     0x1F,    // LEADING_2BYTES_RANGE_A
+    //     0x0F,    // LEADING_3BYTES_RANGE_A
+    //     0x0F,    // LEADING_3BYTES_RANGE_B
+    //     0x0F,    // LEADING_3BYTES_RANGE_C
+    //     0x07,    // LEADING_4BYTES_RANGE_A
+    //     0x07,    // LEADING_4BYTES_RANGE_B
+    //     0x07    // LEADING_4BYTES_RANGE_C
+    // ]
 
-    /// DFA-BASED BULK DECODE — UTF-8 code units -> UTF-32 code points
+    // UTF-8 decoding.
 
-    /// Decode a full UTF-8 buffer (char8[] code units) into a char32[]
-    /// of code points using the four LOOKUP TABLES above (utf_utils-
-    /// style single-DFA decoder). Pipe-XOR: SUCCESS yields the
-    /// codepoints buffer; FAILURE on the first malformed lead unit,
-    /// truncated sequence, bad continuation unit, or DFA-detected
-    /// illegal form (overlong, surrogate, beyond U+10FFFF — all baked
-    /// into the transitions[] mapping).
+    /// Decodes UTF-8 code units as code points, one per slot. Overlong forms,
+    /// surrogates and values above U+10FFFF are malformed.
     ///
-    /// Input / output are both bare value-array storage shorthand —
-    /// no String / ByteBuffer / DynamicString / Array[T] dependency.
-    /// UTFCodec sits below the String family in the kernel
-    /// dependency order.
-    ///
-    /// Algorithm:
-    ///   1. firstUnitTable[u] -> (firstOctet bits, nextState).
-    ///      ASCII units (0x00..0x7F) return nextState=BEGIN with
-    ///      cp == u, so the ASCII path is one table read + one write.
-    ///   2. For multi-unit leads, nextState moves into a CONTINUEn /
-    ///      PARTIAL_*_SEQUENCE_* state. The continuation loop reads
-    ///      successive code units, accumulates 6 bits per unit into
-    ///      cp, and advances state via
-    ///        transitions[currentState + octetCategory[contUnit]].
-    ///      Loop exits when state returns to BEGIN/END (= 0; code
-    ///      point complete) or ERROR (malformed).
-    ///   3. Result built via the value-array HWM-write proxy —
-    ///      `result[outCount] = cp` grows the buffer when outCount
-    ///      equals result.length.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on the first malformed or truncated sequence.
     METHOD encodeToUTF32(REFERENCE char8[] source) RETURNS (char32[] codepoints | STATUS status) {
         char32[] result := CREATE(source.length)
-        int32 outCount = 0
-        int32 i = 0
+        int64 outCount = 0
+        int64 i = 0
         int64 n = source.length
 
         WHILE i < n DO {
             char8 firstUnit = source[i]
 
-            // Lead-unit lookup: get masked code-point bits + initial DFA state.
+            // The lead byte gives the first code-point bits and the next state.
             FirstUnitInfo info = firstUnitTable[(firstUnit INTO int32)]
             State currentState = info.nextState
             char32 cp = info.firstOctet INTO char32
@@ -532,13 +446,14 @@ NAMESPACE UTFCodec {
             }
 
             IF currentState == State.BEGIN THEN {
-                // ASCII fast path — single code unit, code point complete.
+                // ASCII: one unit is the whole code point.
                 result[outCount] = cp
                 outCount = outCount + 1
                 i = i + 1
             }
             ELSE {
-                // Multi-unit sequence — consume continuation units via DFA.
+                // Each continuation byte adds 6 bits until the state returns
+                // to BEGIN or reaches ERROR.
                 int32 j = 1
                 WHILE (currentState != State.BEGIN) AND (currentState != State.ERROR) DO {
                     IF (i + j) >= n THEN {
@@ -551,11 +466,7 @@ NAMESPACE UTFCodec {
 
                     CharClass cat = octetCategory[(contUnit INTO int32)]
 
-                    // Index arithmetic for the DFA transition table: each
-                    // enum's integer is read with `.value` (I.K.viii(a)) and
-                    // widened into an int32, so the sum is plain integer
-                    // arithmetic. transitions[] returns State, assigned back
-                    // to State (same type, no conversion).
+                    // .value gives each enum's integer (I.K.viii(a)).
                     int32 stateVal = currentState.value
                     int32 catVal = cat.value
                     currentState = transitions[stateVal + catVal]
@@ -579,17 +490,15 @@ NAMESPACE UTFCodec {
     }
 
 
-    /// UTF-8 ENCODE — the one encoder. Every UTF-8 encoder in the kernel and its
-    /// modules ends here: `appendUTF8` for a window of code points, `appendScalarUTF8`
-    /// for one. String windows arrive through `TextEncoding` (this namespace orders
-    /// before String and cannot name it). Both append to a `binary[]`, the buffer every
-    /// caller writes into. PRECONDITION: every code point is a Unicode scalar, as a
-    /// String's are by construction; `encodeToUTF8` checks a raw array before calling.
-    /// The widths follow RFC 3629:
-    ///   < 0x80    → 1 byte    (0xxxxxxx)
-    ///   < 0x800   → 2 bytes   (110xxxxx 10xxxxxx)
-    ///   < 0x10000 → 3 bytes   (1110xxxx 10xxxxxx 10xxxxxx)
-    ///   else      → 4 bytes   (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
+    // UTF-8 encoding.
+
+    /// Appends the UTF-8 of the n code points of src starting at off to dst,
+    /// one to four bytes each (RFC 3629).
+    ///
+    /// Expects: every code point in the window is a Unicode scalar; nothing
+    ///          checks it.
+    /// Cost:    O(n) amortized.
+    /// Fails:   PANIC IndexOutOfBoundsError when the window runs past src.
     METHOD appendUTF8(MUTABLE REFERENCE binary[] dst, REFERENCE char32[] src, int64 off, int64 n) {
         // At least one byte per code point, so an ASCII window never regrows.
         dst->reserve(dst.length + n)
@@ -598,10 +507,12 @@ NAMESPACE UTFCodec {
         }
     }
 
-    /// The same UTF-8 as `appendUTF8`, through the C engine, for a caller that starts from
-    /// an EMPTY buffer — `dst` is filled from index 0, never appended to. The length is
-    /// measured first so `dst` is sized exactly. FAILURE on a non-empty `dst`, a window
-    /// out of range, or a code point that is not a Unicode scalar.
+    /// Fills an empty dst with the UTF-8 of the n code points of src starting
+    /// at off, sizing dst exactly. The same bytes as appendUTF8, faster.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when dst is not empty, the window runs past
+    ///          src, or a code point is not a Unicode scalar.
     METHOD fillUTF8(MUTABLE REFERENCE binary[] dst, REFERENCE char32[] src, int64 off, int64 n) RETURNS STATUS {
         IF dst.length != 0 THEN {
             RETURN (FAILURE("fillUTF8: the buffer is not empty"))
@@ -620,7 +531,10 @@ NAMESPACE UTFCodec {
         RETURN (SUCCESS)
     }
 
-    /// One code point's UTF-8 appended to `dst` (see appendUTF8).
+    /// Appends the UTF-8 of one code point to dst.
+    ///
+    /// Expects: c is a Unicode scalar; nothing checks it.
+    /// Fails:   never.
     METHOD appendScalarUTF8(MUTABLE REFERENCE binary[] dst, char32 c) {
         uint32 cp = c INTO uint32
         IF cp < 128 THEN {
@@ -643,18 +557,18 @@ NAMESPACE UTFCodec {
         }
     }
 
-    // The low 8 bits of `v` as an octet.
+    /// The low 8 bits of v as an octet.
     PRIVATE METHOD octet(uint32 v) RETURNS binary {
         RETURN (((v BAND 0xFF) INTO char8) INTO binary)
     }
 
 
-    /// BULK TRANSCODE — char32[] → char8[] (codepoints → UTF-8 bytes)
-
-    /// Encode an array of UTF-32 codepoints into a UTF-8 byte stream.
-    /// Pipe-XOR: SUCCESS yields the byte buffer; FAILURE on the first
-    /// codepoint that's beyond U+10FFFF or in the UTF-16 surrogate
-    /// block. The array is checked first, then encoded by `appendUTF8`.
+    /// Encodes code points as UTF-8 code units, checking each is a Unicode
+    /// scalar first.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when a code point is above U+10FFFF or a
+    ///          surrogate.
     METHOD encodeToUTF8(REFERENCE char32[] source) RETURNS (char8[] bytes | STATUS status) {
         int64 n = source.length
         FOR i = 0 UNTIL n {
@@ -679,10 +593,13 @@ NAMESPACE UTFCodec {
     }
 
 
-    /// UTF-8 DECODE — a window of bytes as code points, through the C engine. One call
-    /// decodes and validates (overlong, surrogate, out-of-range and truncated
-    /// sequences all fail); every code point is then held to the Tier-1 text rule,
-    /// so the result can be adopted as a String's storage. FAILURE on either.
+    /// Decodes the n UTF-8 bytes of src starting at off as code points, each of
+    /// which must also be valid text, so the result can become a String.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the bytes are not well-formed UTF-8, the
+    ///          window runs past src, or a code point fails
+    ///          isStringSafeCodePoint.
     METHOD decodeUTF8(REFERENCE binary[] src, int64 off, int64 n) RETURNS (char32[] codepoints | STATUS status) {
         char32[] cps := CREATE(n)
         int64 got = -1
@@ -701,17 +618,76 @@ NAMESPACE UTFCodec {
         RETURN (codepoints)
     }
 
-    /// BULK TRANSCODE — char32[] → char16[] (codepoints → UTF-16 units)
+    /// Decodes the n UTF-8 bytes of src starting at off as text, never
+    /// failing on content: each byte that does not begin a well-formed
+    /// sequence becomes U+FFFD, and so does each well-formed code point that
+    /// fails isStringSafeCodePoint. The result can become a String.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when the window runs past src.
+    METHOD decodeUTF8Lossy(REFERENCE binary[] src, int64 off, int64 n) RETURNS char32[] {
+        // Valid text, the common case, takes the C engine.
+        IF decodeUTF8(src, off, n) THEN {
+            char32[] valid := $RETURNED
+            RETURN (valid)
+        }
+        char32[] out := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            char32 cp, int64 len = scanUTF8(src, off + i, n - i)
+            IF len == 0 THEN {
+                out[out.length] = 0xFFFD
+                i = i + 1
+            }
+            ELSE {
+                IF isStringSafeCodePoint(cp) THEN {
+                    out[out.length] = cp
+                }
+                ELSE {
+                    out[out.length] = 0xFFFD
+                }
+                i = i + len
+            }
+        }
+        RETURN (out)
+    }
 
-    /// Encode an array of UTF-32 codepoints into a UTF-16 code unit
-    /// stream. BMP codepoints (< U+10000) emit one char16. Supplementary
-    /// plane codepoints (U+10000..U+10FFFF) emit a surrogate pair —
-    /// high in [0xD800, 0xDBFF], low in [0xDC00, 0xDFFF]. Pipe-XOR:
-    /// FAILURE on a codepoint that's beyond U+10FFFF or in the surrogate
-    /// block (raw surrogate codepoints are not legal scalar values).
+    /// The code point of the UTF-8 sequence at src[at], and its length in
+    /// bytes; len is 0 when the sequence is malformed or runs past left bytes.
+    PRIVATE METHOD scanUTF8(REFERENCE binary[] src, int64 at, int64 left) RETURNS (char32 cp, int64 len) {
+        FirstUnitInfo info = firstUnitTable[(src[at] INTO int32)]
+        State currentState = info.nextState
+        uint32 bits = info.firstOctet INTO uint32
+        int64 j = 1
+        WHILE (currentState != State.BEGIN) AND (currentState != State.ERROR) DO {
+            IF j >= left THEN {
+                RETURN (0x00, 0)
+            }
+            binary contUnit = src[at + j]
+            bits = (bits LSHIFT 6) BOR ((contUnit INTO uint32) BAND 0x3F)
+            CharClass cat = octetCategory[(contUnit INTO int32)]
+            int32 stateVal = currentState.value
+            int32 catVal = cat.value
+            currentState = transitions[stateVal + catVal]
+            j = j + 1
+        }
+        IF currentState == State.ERROR THEN {
+            RETURN (0x00, 0)
+        }
+        RETURN ((bits INTO char32), j)
+    }
+
+    // UTF-16.
+
+    /// Encodes code points as UTF-16 code units: one unit below U+10000, a
+    /// surrogate pair above.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when a code point is above U+10FFFF or a
+    ///          surrogate.
     METHOD encodeToUTF16(REFERENCE char32[] source) RETURNS (char16[] units | STATUS status) {
         char16[] result
-        int32 outCount = 0
+        int64 outCount = 0
         int64 n = source.length
 
         FOR i = 0 UNTIL n {
@@ -732,9 +708,7 @@ NAMESPACE UTFCodec {
             }
             ELSE {
                 int32 adj = cp - '\U00010000'
-                // Surrogates are 16-bit by construction (0xD800..0xDFFF), but the
-                // arithmetic is int32 — so the width is taken explicitly and the
-                // char conversion stated. A cross-kind store is never implicit.
+                // The arithmetic is int32; each half fits 16 bits.
                 uint16 high = (0xD800 BOR (adj RSHIFT 10)) BAND 0xFFFF
                 uint16 low = (0xDC00 BOR (adj BAND 0x3FF)) BAND 0xFFFF
                 result[outCount] = high INTO char16
@@ -749,34 +723,29 @@ NAMESPACE UTFCodec {
     }
 
 
-    /// BULK TRANSCODE — char16[] → char32[] (UTF-16 units → codepoints)
-
-    /// Decode a UTF-16 code unit stream into UTF-32 codepoints, pairing
-    /// surrogate halves into supplementary-plane codepoints. Pipe-XOR:
-    /// FAILURE on an unpaired surrogate (low surrogate without a
-    /// preceding high, or high surrogate without a following low).
+    /// Decodes UTF-16 code units as code points, joining each surrogate pair.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on an unpaired surrogate.
     METHOD encodeToUTF32(REFERENCE char16[] source) RETURNS (char32[] codepoints | STATUS status) {
         char32[] result := CREATE(source.length)
-        int32 outCount = 0
-        int32 i = 0
+        int64 outCount = 0
+        int64 i = 0
         int64 n = source.length
 
         WHILE i < n DO {
             char16 unit = source[i]
             IF (unit < 0xD800) OR (unit > 0xDFFF) THEN {
-                // BMP code unit — direct copy. The widening is stated: a cross-char
-                // conversion is never implicit, even when it is lossless.
                 result[outCount] = unit INTO char32
                 outCount = outCount + 1
                 i = i + 1
             }
             ELSE IF unit >= 0xDC00 THEN {
-                // Unpaired low surrogate
                 status = FAILURE("encodeToUTF32(char16[]): unpaired low surrogate")
                 RETURN (status)
             }
             ELSE {
-                // High surrogate — expect low surrogate as next unit
+                // A high surrogate must be followed by a low one.
                 IF (i + 1) >= n THEN {
                     status = FAILURE("encodeToUTF32(char16[]): truncated surrogate pair")
                     RETURN (status)
@@ -800,10 +769,10 @@ NAMESPACE UTFCodec {
     }
 
 
-    /// BULK TRANSCODE — char16[] → char8[] (UTF-16 → UTF-8)
+    /// Converts UTF-16 code units to UTF-8, through code points.
     ///
-    /// Composition: decode UTF-16 → codepoints → encode codepoints as
-    /// UTF-8. The chain propagates STATUS from either step.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on an unpaired surrogate.
     METHOD encodeToUTF8(REFERENCE char16[] source) RETURNS (char8[] bytes | STATUS status) {
         IF encodeToUTF32(source) THEN {
             char32[] cps = $RETURNED
@@ -823,10 +792,10 @@ NAMESPACE UTFCodec {
     }
 
 
-    /// BULK TRANSCODE — char8[] → char16[] (UTF-8 → UTF-16)
+    /// Converts UTF-8 code units to UTF-16, through code points.
     ///
-    /// Composition: decode UTF-8 → codepoints → encode codepoints as
-    /// UTF-16. The chain propagates STATUS from either step.
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on a malformed or truncated UTF-8 sequence.
     METHOD encodeToUTF16(REFERENCE char8[] source) RETURNS (char16[] units | STATUS status) {
         IF encodeToUTF32(source) THEN {
             char32[] cps = $RETURNED
@@ -846,10 +815,11 @@ NAMESPACE UTFCodec {
     }
 
 
-    /// VALIDITY PREDICATES
+    // Code-point tests.
 
-    /// TRUE when `c` is a legal Unicode scalar value: in range
-    /// U+0000..U+10FFFF and not a UTF-16 surrogate half.
+    /// Whether c is a Unicode scalar: at most U+10FFFF and not a surrogate.
+    ///
+    /// Fails:   never.
     METHOD isValid(char c) RETURNS boolean {
         IF c > 0x10FFFF THEN {
             RETURN (FALSE)
@@ -860,31 +830,25 @@ NAMESPACE UTFCodec {
         RETURN (TRUE)
     }
 
-    /// TRUE when `c` is admissible as text — a legal scalar value that
-    /// is also not a noncharacter and not a junk control byte. This is
-    /// the Tier-1 text rule: `DynamicString.append(char)` rejects
-    /// every code point that fails it, so no text value can carry
-    /// non-text content.
+    /// Whether c may appear in text: a Unicode scalar that is not one of the 66
+    /// noncharacters and not a control code point. The controls allowed are
+    /// tab, LF, VT, FF, CR and NEL, because they separate lines. DynamicString's
+    /// single-code-point edits and every UTF-8 decode to String apply this test.
     ///
-    /// Allowed control bytes are the text whitespace set only — tab
-    /// (U+0009), LF (U+000A), VT (U+000B), FF (U+000C), CR (U+000D),
-    /// and NEL (U+0085); every other C0/C1 control and U+007F (DEL)
-    /// is rejected. VT/FF/NEL are kept because they are line
-    /// separators (see splitLines).
+    /// Fails:   never.
     METHOD isStringSafeCodePoint(char c) RETURNS boolean {
         IF NOT isValid(c) THEN {
             RETURN (FALSE)
         }
-        // Noncharacters — U+FDD0..U+FDEF, and U+xFFFE / U+xFFFF in
-        // every plane (low 16 bits == 0xFFFE or 0xFFFF).
+        // Noncharacters: U+FDD0..U+FDEF, and the last two code points of
+        // every plane.
         IF (c >= 0xFDD0) AND (c <= 0xFDEF) THEN {
             RETURN (FALSE)
         }
         IF (c BAND 0xFFFE) == 0xFFFE THEN {
             RETURN (FALSE)
         }
-        // C0 controls — allow only the text whitespace set, which is
-        // the contiguous range U+0009..U+000D (tab, LF, VT, FF, CR).
+        // C0 controls: only U+0009..U+000D, the whitespace run.
         IF c < 0x20 THEN {
             IF (c >= 0x09) AND (c <= 0x0D) THEN {
                 RETURN (TRUE)
@@ -894,7 +858,7 @@ NAMESPACE UTFCodec {
         IF c == 0x7F THEN {
             RETURN (FALSE)
         }
-        // C1 controls — allow only NEL (next line).
+        // C1 controls: only NEL.
         IF (c >= 0x80) AND (c <= 0x9F) THEN {
             IF c == 0x85 THEN {
                 RETURN (TRUE)

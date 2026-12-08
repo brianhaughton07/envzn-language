@@ -1,6 +1,5 @@
 /*
- System.ev — abstract base class for executable-module entry
- points.
+ System.ev — the System singleton, the running program's own services.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,79 +8,43 @@
 
 MODULE ENVZN
 
-// V1 Part E — environment access via FOREIGN BIND. `getenv` returns the
-// variable's value as a String, or EMPTY when the variable is unset; the
-// result is environment-owned, so no `$*`. (stdlib.h is in the kernel
-// manifest's `foreign` block.) FOREIGN declarations sit after the MODULE
-// line, before any type declaration.
+// The C library's getenv; the value belongs to the environment, so nothing is freed.
 FOREIGN BIND getenv(String name) RETURNS String
 
-// Bug #293 — the presence bit, carried separately. A NULL `char*` now marshals to
-// the PRESENT empty string (a String is never EMPTY, I.D.vii.b), so `getenv`'s
-// return can no longer distinguish "unset" from "set to the empty value". This
-// does. See EV_fs_native.h.
+// Whether a variable is set at all: getenv's "" cannot tell unset from set to "".
 FOREIGN BIND ev_env_is_set(String name) RETURNS boolean
 
-// `exit` terminates the process with the given code — bound directly
-// from libc (stdlib.h, in the manifest's foreign block). It does not
-// return; no RETURNS clause.
+// The C library's exit, which never returns.
 FOREIGN BIND exit(int32 code)
 
-// The running program's own executable, as the OS reports it (EV_programpath_native.c):
-// absolute and free of symlinks, never argv[0]. NULL when the system cannot say, which
-// marshals to the empty String.
+// The program's executable as the system reports it, or "" when it cannot say.
 FOREIGN BIND ev_program_path() RETURNS String $(ev_free)
 
-// Deep-copy counter (container-move-out design, Finding 2 Layer 2) — backed by
-// EV_clonecount_native.c. These ALWAYS link; the counter only ever advances in a
-// module built with `-DEV_COUNT_CLONES`, so an ordinary build reads a constant 0
-// and pays nothing. See `cloneCount` below.
+// The deep-copy counter; it advances only in a build with clone counting on.
 FOREIGN BIND ev_clone_count() RETURNS int64
 FOREIGN BIND ev_clone_count_reset()
 
-/* TO-DO — FOREIGN BIND (V1 Part E): setenv / unsetenv land when System
-   gains setEnv / unsetEnv methods — not part of the getenv rollout.
+/* TO-DO: bind setenv / unsetenv when System gains setEnv / unsetEnv.
      FOREIGN BIND setenv(String name, String value, int32 overwrite) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
      FOREIGN BIND unsetenv(String name) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1) */
 
 
-/// The running program's own services: its environment, its exit, where its
-/// executable lives (`programPath`), and the process-level runtime around them.
+/// The running program's own services: its environment, its executable's path, exiting, a
+/// deep-copy counter for tests, and bulk byte operations. Reach it as `System->getenv(name)`.
 ///
-/// System is a singleton — code calls `System->getenv(name)`, `System->exit(code)`
-/// — and is not the entry point. A program's entry class implements one of two
-/// interfaces, and the manifest's `entrypoint` key names it (Constitution I.N):
-///
-///     CLASS Hello IMPLEMENTS TaskStarter {
-///         METHOD start() RETURNS STATUS {
-///             Stdio->printline("Hello, world!")
-///             RETURN (SUCCESS)
-///         }
-///     }
-///
-/// or, for a program that takes arguments, `TaskStarterWithOptions OF T`, whose
-/// `start(REFERENCE T options)` receives the command line already parsed into the
-/// fields of T, as the manifest's `entrypoint.options` block describes them. The
-/// entry class declares no INIT; the compiler generates the `main()` that creates
-/// it, fills the options, and maps the returned STATUS to the exit code.
+/// System is not the entry point. A program's entry class implements TaskStarter, or
+/// `TaskStarterWithOptions OF T` to receive its parsed command line, and the manifest's
+/// `entrypoint` key names it; the returned STATUS becomes the exit code.
 SINGLETON CLASS System {
 
-    // System is a kernel singleton (`class _System` + `inline _System
-    // System;` in the emitted hpp). User code calls runtime services
-    // via `System->log(msg)` etc. The previous `EXTENDS System`
-    // inheritance pattern (where Main inherited start/log/etc.) was
-    // retired — the runtime wrapper picks any class with a `start`
-    // method and instantiates it directly, no virtual dispatch.
+    // The environment.
 
-    // ── ENVIRONMENT ───────────────────────────────────────────────
-
-    /// Look up an environment variable. Pipe-XOR: SUCCESS populates
-    /// `value` with the variable's value (empty String if set to the
-    /// empty value); FAILURE if the variable is unset.
+    /// The value of the environment variable key.
+    ///
+    /// Returns: "" for a variable set to the empty value.
+    /// Fails:   STATUS FAILURE when the variable is not set.
     METHOD getenv(REFERENCE String key) RETURNS (String value | STATUS s) {
-        // Ask for PRESENCE first: a NULL `char*` marshals to the present empty
-        // string now, so the returned String alone cannot tell "unset" from
-        // "set to the empty value" — and telling them apart is this method's job.
+        // Ask for presence first: getenv's "" cannot tell unset from set to "".
         IF NOT FOREIGN::ev_env_is_set(key) THEN {
             s = FAILURE("environment variable not set")
             RETURN (s)
@@ -91,15 +54,15 @@ SINGLETON CLASS System {
     }
 
 
-    // ── THE PROGRAM ITSELF ────────────────────────────────────────
+    // The program itself.
 
-    /// The running program's own executable, as the absolute, symlink-free path
-    /// the operating system reports. Not argv[0]: a shell passes whatever the user
-    /// typed, often a bare name found on PATH. FAILURE when the system cannot say.
+    /// The absolute path of the running program's executable, with symbolic links resolved.
+    /// Unlike argv[0], which holds whatever the user typed, it names the actual file.
+    ///
+    /// Fails:   STATUS FAILURE when the system cannot report it.
     METHOD programPath() RETURNS (String path | STATUS s) {
         path := FOREIGN::ev_program_path()
-        // A NULL `char*` marshals to the present empty string (Bug #293), and a
-        // real executable path is never empty, so empty IS the failure.
+        // A real path is never empty, so "" is the failure.
         IF path->isEmpty() THEN {
             s = FAILURE("System.programPath: the operating system did not report the executable's path")
             RETURN (s)
@@ -108,72 +71,48 @@ SINGLETON CLASS System {
     }
 
 
-    // ── PROGRAM CONTROL ───────────────────────────────────────────
+    // Ending the program.
 
-    /// Exit the process immediately with the given code. Does NOT
-    /// return. CLEANUP on stack frames is skipped — call only when
-    /// the program genuinely cannot continue. For normal termination,
-    /// RETURN from `start()` instead and let the entry-point shim
-    /// propagate the exit code.
+    /// Ends the process at once with code, and never returns. No CLEANUP runs, so use it only
+    /// when the program cannot go on; otherwise return from start().
+    ///
+    /// Fails:   never.
     METHOD exit(int32 code) {
         FOREIGN::exit(code)
     }
 
 
-    // ── DEEP-COPY CENSUS (measurement instrument) ─────────────────
-    //
-    // How many heap objects has this process deep-copied? A test brackets a
-    // sequence and asserts an EXACT count — usually zero:
-    //
-    //     System->resetCloneCount()
-    //     ... push N onto a Stack, then pop all N ...
-    //     ASSERT(System->cloneCount() == 0) => "pop must not deep-copy"
-    //
-    // That is the literal encoding of "if we can move an object in without a
-    // copy, we must be able to move it out without a copy" — machine-independent
-    // and far stronger than any timing bound. It exists because nothing else can
-    // see an accidental deep copy: golden pins emitted text, smokes pin
-    // behaviour, the battery pins diagnostics, and `Array.popLast` cloned every
-    // element it returned for as long as it existed (gh #148).
-    //
-    // Counting is OFF unless the calling module builds with `-DEV_COUNT_CLONES`
-    // (its manifest's `build_flags.compiler`). With it off these still link and
-    // the count stays 0 — so a test that forgets the flag reads a flat zero and
-    // PASSES vacuously. Assert a non-zero control alongside the zero claim.
-    //
-    // Counts real DEEP copies only — the owning-handle branch of `_ev_duplicate`
-    // that calls `clone()`. A primitive or value-class copy is not counted.
+    // The deep-copy counter. A test brackets a sequence and asserts an exact count, usually
+    // zero, which no other check can see. It counts only in a build with clone counting on;
+    // elsewhere it reads 0, so assert a nonzero control alongside.
 
-    /// Deep copies performed so far. See the note above on enabling.
+    /// The number of deep copies (clone calls on owned objects) made so far.
+    ///
+    /// Returns: 0 always, unless the build has clone counting on.
+    /// Fails:   never.
     METHOD cloneCount() RETURNS int64 {
         int64 n = FOREIGN::ev_clone_count()
         RETURN (n)
     }
 
-    /// Zero the counter, so a test can bracket one sequence.
+    /// Sets the deep-copy counter to zero.
+    ///
+    /// Fails:   never.
     METHOD resetCloneCount() {
         FOREIGN::ev_clone_count_reset()
     }
 
 
-    // ── BULK MEMORY (compiler intrinsics) ─────────────────────────
-    //
-    // memoryCompare / memoryCopy are the pure-Envzn surface for the two
-    // libc-class bulk operations. The compiler recognises each call site
-    // and substitutes a SINGLE bounds-checked `std::memcmp` / `std::memcpy`
-    // inline — no FOREIGN BIND, no per-element loop. The method bodies below
-    // are the readable SEMANTIC SPEC (and the fallback lowering): the emitted
-    // intrinsic is proven equivalent to them, hoisting the N per-element
-    // bounds checks into one range check against each array's length. This is
-    // "relocate the cost inward" — the developer surface stays a plain, safe
-    // method call; the wide operation lives in the compiler.
+    // Bulk bytes. Each call checks every run once, before the loop: a run is refused when its
+    // count or offset is negative, or when it would pass its array's end, even when n is 0.
 
-    /// Lexicographic byte comparison of the `n`-byte run `a[aOff .. aOff+n)`
-    /// against `b[bOff .. bOff+n)`. Returns a negative int32 when the first
-    /// differing byte is smaller in `a`, positive when larger, and 0 when the
-    /// two runs are byte-equal — the `std::memcmp` result contract, so one
-    /// primitive serves both equality (`== 0`) and ordering. Each offset+run
-    /// is bounds-checked once against its array's length.
+    /// Compares the n bytes a[aOff ..< aOff + n] with b[bOff ..< bOff + n], byte by byte.
+    ///
+    /// Returns: negative when the first differing byte is smaller in a, positive when larger,
+    ///          and 0 when the runs are equal.
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when n, aOff or bOff is negative, or either run
+    ///          passes its array's end.
     METHOD memoryCompare(REFERENCE binary[] a, int64 aOff,
                          REFERENCE binary[] b, int64 bOff, int64 n) RETURNS int32 {
         FOR i = 0 UNTIL n {
@@ -189,13 +128,13 @@ SINGLETON CLASS System {
         RETURN (0)
     }
 
-    /// Copy the `n`-byte run `src[srcOff .. srcOff+n)` into `dst[dstOff ..
-    /// dstOff+n)` in place. PRECONDITION: both ranges are live — `dstOff+n`
-    /// must not exceed `dst.length` (this is an in-place copy into existing
-    /// slots, never a growing append) and `srcOff+n` must not exceed
-    /// `src.length`; the compiler enforces both with one bounds check per run
-    /// (IndexOutOfBoundsError on violation). The source and destination runs
-    /// must not overlap. The compiler lowers each call site to one `std::memcpy`.
+    /// Copies the n bytes src[srcOff ..< srcOff + n] into dst[dstOff ..< dstOff + n]. dst does
+    /// not grow: the destination run must already lie inside it.
+    ///
+    /// Expects: the runs do not overlap.
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when n, srcOff or dstOff is negative, or either run
+    ///          passes its array's end.
     METHOD memoryCopy(MUTABLE REFERENCE binary[] dst, int64 dstOff,
                       REFERENCE binary[] src, int64 srcOff, int64 n) {
         FOR i = 0 UNTIL n {
@@ -203,15 +142,11 @@ SINGLETON CLASS System {
         }
     }
 
-    /// Read the 8 consecutive bytes `a[off .. off+8)` as one `uint64` — a WIDE
-    /// load, for word-wise hashing/scanning that processes eight bytes per
-    /// operation instead of one. PRECONDITION: `off+8` must not exceed
-    /// `a.length` (the compiler checks it once and raises IndexOutOfBoundsError
-    /// otherwise). The compiler lowers each call site to a single native-endian
-    /// 8-byte load; this body is the readable little-endian spec, which
-    /// coincides with the load on the little-endian V1 targets. Byte order is an
-    /// internal detail — a word-wise hash only needs the same bytes to map to
-    /// the same word, which both forms guarantee.
+    /// The 8 bytes a[off ..< off + 8] as one uint64, for hashing or scanning eight bytes at a time.
+    ///
+    /// Returns: the bytes in the machine's order, which is low byte first on every supported
+    ///          target; the same bytes always give the same word.
+    /// Fails:   PANIC IndexOutOfBoundsError when off is negative or off + 8 passes the array's end.
     METHOD memoryWord(REFERENCE binary[] a, int64 off) RETURNS uint64 {
         uint64 w = 0
         FOR i = 0 UNTIL 8 {

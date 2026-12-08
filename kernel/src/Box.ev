@@ -1,5 +1,5 @@
 /*
- Box.ev — defines the Box[T] class per ENVZN_CONSTITUTION §Box.
+ Box.ev — the Box[T] class, a transparent heap wrapper for one value.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,90 +9,44 @@
 MODULE ENVZN
 
 
-/// Defines the Box[T] class per ENVZN_CONSTITUTION §Box.
-///
-/// Box[T] is a heap-allocating transparent wrapper around a single
-/// T. Its primary purpose is to break the type cycle that would
-/// otherwise make a self-recursive GROUP infinite-sized:
-///
-///     GROUP Expr {
-///         Number n
-///         BinaryExpr        // contains Box[Expr] — the recursion
-///                            // through Box's heap pointer breaks
-///                            // the cycle for std::variant
-///     }
+/// A heap-allocated wrapper around one T, transparent to the reader. Use it
+/// to break a recursive type, such as a GROUP whose variant holds itself:
 ///
 ///     CLASS BinaryExpr {
 ///         Box[Expr] left
 ///         Box[Expr] right
-///         String op
 ///     }
 ///
-/// Compiler features (transparency sugar — *not* in this class):
-///   - **Auto-wrap on assignment.** A class field declared
-///     `Box[T] foo` accepts a T-typed RHS; the compiler emits the
-///     equivalent of `.foo = CREATE Box[T](rhs)` for fresh INITs and
-///     `.foo->set(rhs)` for reassignments.
-///   - **Auto-unwrap on read.** Reading `instance.foo` where
-///     `.foo` is a `Box[T]` field yields T (specifically a REFERENCE
-///     T handle via the equivalent of `.foo->value()`); the user
-///     never sees the Box wrapper.
-///   - **MATCH transparency.** When a GROUP variant arm contains a
-///     boxed type, MATCH dispatches on the inner T, not on Box[T].
-///
-/// None of those three features live inside this file — they're
-/// compiler-side rewrites. They reduce *every* user-facing
-/// interaction with Box to an Envzn-side method call on the
-/// surface declared below.
+/// Assigning a T to a Box[T] field wraps it, reading the field yields the T,
+/// and MATCH looks through the box. A box is never empty.
 TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
 FINAL CLASS Box[T] IMPLEMENTS Cloneable {
 
-    // The single owned T. Non-Optional — Box is always populated
-    // after construction (no "empty box" state in the user-facing
-    // model). Set in INIT and only reassignable via `set()` below;
-    // no extraction method exists, so the contents are guaranteed
-    // present for the Box's lifetime. Stored as `inner` to leave
-    // the bare name `value` free for the public accessor method.
+    // The wrapped value. Always present: INIT sets it and nothing clears it.
     INTERNAL T inner
 
 
-    // ── INIT — wrap a T ───────────────────────────────────────────
-    /// The only constructor. `value` is consumed (a plain parameter owns). The
-    /// compiler's auto-wrap rewrite produces `CREATE Box[T](rhs)`
-    /// when initialising a Box[T] field from a T-typed expression.
-    // Owning: a Box OWNS its content, so the ctor TAKES the value rather than
-    // borrowing it. A bare `T value` would be a borrow (gh #151) and the owning
-    // field could not be initialized from it without a hidden deep copy — which
-    // is the opposite of what a Box means.
+    /// Creates a box holding value, taking ownership of it. Assigning a T to a
+    /// Box[T] field calls this.
     INIT(T value) {
         .inner := value
     }
 
 
-    // ── clone — explicit deep-copy ────────────────────────────────
-    /// Hand-written rather than AUTO: Box has no zero-arg INIT (the
-    /// user-facing model has no "empty box" state), so the cascade
-    /// synthesis path doesn't apply. T must implement Cloneable when
-    /// T is a class type; the explicit `->clone()` call below
-    /// surfaces the requirement as a compile error on the Box[T]
-    /// instantiation that triggers it.
+    /// Returns a deep copy of the box and its value.
+    ///
+    /// Cost:    O(1), plus the copy.
+    /// Fails:   never.
     METHOD clone() RETURNS Box[T] {
         WHEN T IS Inoperative {
-            // Inoperative T (`opaque`): the payload is opaque, but
-            // `opaque` defines `clone()` (one of its two instance methods,
-            // with `loaded()`; I.D.v (b)).
-            // `opaque` is move-only, so this named deep copy is the only way
-            // to duplicate one: the cloner function pointer in `_Opaque`
-            // reconstructs the payload without needing visibility here.
+            // An opaque payload is move-only; its own clone() is the one
+            // way to copy it.
             T copied := .inner->clone()
             Box[T] result := CREATE Box[T](copied)
             RETURN (result)
-        } ELSE {
-            // DUPLICATE dispatches on storage shape: an owning-handle T clones
-            // its pointee; a value-class/primitive T is value-copied (already
-            // deep). This replaces the old `WHEN T IMPLEMENTS Cloneable { .inner
-            // ->clone() } ELSE { .inner }` ladder, which emitted `->clone()` on a
-            // by-value-class field (DynamicString) — a `->` on a non-pointer.
+        }
+        ELSE {
+            // A class T is cloned; a value or primitive T is copied.
             T copied := DUPLICATE .inner
             Box[T] result := CREATE Box[T](copied)
             RETURN (result)
@@ -101,45 +55,34 @@ FINAL CLASS Box[T] IMPLEMENTS Cloneable {
 
 
     CLEANUP {
-        // No-op. `inner` is an owning class field; its destructor
-        // runs automatically when the Box is dropped, releasing
-        // the heap allocation that backs it.
+        // Nothing to do: .inner drops with the box.
     }
 
 
-    /// ── value — return a non-owning handle ────────────────────────
-    /// The auto-unwrap rewrite for reads of a Box[T] field. Returns
-    /// a non-optional `REFERENCE T` into SELF's owned `.inner`.
-    /// `.inner` is always populated (set by INIT and never cleared),
-    /// so the reference is always valid; the reference checker proves
-    /// it without runtime infrastructure.
+    /// The wrapped value. Reading a Box[T] field calls this, so the reader
+    /// sees a T.
+    ///
+    /// Returns: a reference to the value, always present.
+    /// Fails:   never.
     METHOD value() RETURNS REFERENCE T {
         RETURN (.inner)
     }
 
 
-    /// ── valueClone — return an owned copy ─────────────────────────
-    /// The path callers take when they need an owning T (e.g. to
-    /// store elsewhere, to mutate independently). T must be Cloneable;
-    /// the cascade-failure rule fires at instantiation otherwise.
+    /// Returns a copy of the wrapped value: a clone for a class, a copy for a value.
+    ///
+    /// Fails:   never.
     METHOD valueClone() RETURNS T {
-        // DUPLICATE: owning-handle T → clone the pointee; value-class T → value-
-        // copy. (Replaces the `WHEN T IMPLEMENTS Cloneable { .inner->clone() }`
-        // ladder that broke for a by-value-class field — see clone() above.)
         T copied := DUPLICATE .inner
         RETURN (copied)
     }
 
 
-    /// ── set — replace the wrapped value ───────────────────────────
-    /// Drops the previous `inner` and installs `value` (owned).
-    /// Bug #32: `:=` to a populated non-Optional owning field
-    /// drops the previous owner via its destructor, then installs
-    /// the new owner from the RHS. Box never enters a "moved-out"
-    /// state observable to the user — the drop and the install
-    /// happen as a single operator step.
+    /// Replaces the wrapped value with value, taking ownership of it and
+    /// dropping the old one in the same step.
+    ///
+    /// Fails:   never.
     MODIFY METHOD set(T value) {
-        // Same ownership story as INIT: the Box takes the value.
         .inner := value
     }
 }

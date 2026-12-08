@@ -1,5 +1,5 @@
 /*
- BinaryWord.ev — a borrowed, value-copied window onto a run of bytes.
+ BinaryWord.ev — the BinaryWord value class, a borrowed window onto a run of bytes.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,55 +9,51 @@
 MODULE ENVZN
 
 
-/// A BORROWED window onto a run of bytes: the array, where the run starts, and
-/// how long it is. Value-copied and inline — copying a `BinaryWord` copies three
-/// machine words, never the bytes.
+/// A borrowed window onto a run of bytes: the array, where the run starts, and
+/// how long it is. Choose it to hand back one key from a byte pool without copying.
 ///
-/// WHY IT EXISTS. A byte-keyed dictionary stores every key end-to-end in one
-/// pool and remembers each key as an (offset, length) pair, because that is what
-/// makes it fast: one allocation for all the keys instead of one per key. But a
-/// key so stored is not a value the language can hand back — `binary` is a
-/// single byte, and an iterator yielding bytes cannot say where one key ends and
-/// the next begins. `BinaryWord` is that missing value: the pair the dictionary
-/// already holds, given a type.
-///
-/// It BORROWS. The bytes belong to whatever pool the window was opened on, and
-/// a `BinaryWord` is valid exactly as long as that pool is. It is the byte-axis
-/// sibling of `StringView`/`ByteBufferView`, and differs from them in being a
-/// VALUE class: a view is an object reached through a handle, while a word is
-/// copied inline, which is what lets an iterator yield one per step without
-/// allocating.
+/// A byte-keyed dictionary keeps every key end to end in one pool; a BinaryWord is
+/// one key's (offset, length) pair given a type. It is valid only while the pool is.
+/// Unlike ByteBufferView it is a value class, so an iterator yields one per step
+/// without allocating.
 VALUE CLASS BinaryWord IMPLEMENTS Cloneable,
                                   Hashable,
                                   Equatable OF BinaryWord,
                                   Comparable OF BinaryWord {
 
-    /// FNV-1a over the window's bytes. Named constants live in HashConstants —
-    /// this is the ordinary 64-bit FNV-1a, not a keyed hash: a dictionary that
-    /// needs DoS resistance supplies its own `Hasher` and does not call this.
+    // The pool the window borrows from.
     PRIVATE REFERENCE binary[] source
     PRIVATE int64 start
     PRIVATE int64 span
 
+    /// Creates a window over len bytes of src, starting at off.
+    ///
+    /// Expects: 0 <= off and off + len <= src.length; the window does not check.
     INIT(REFERENCE binary[] src, int64 off, int64 len) {
         .source =@ src
         .start = off
         .span = len
     }
 
-    /// Bytes in the window.
+    /// The number of bytes in the window.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64 {
         RETURN (.span)
     }
 
-    /// Where the window opens in the underlying pool. A caller holding the pool
-    /// can use this with `length()` to reach the bytes directly — which is how
-    /// the slice fast paths avoid going through the window at all.
+    /// Where the window starts in its pool.
+    ///
+    /// Returns: an index into the pool; with length(), it lets a caller that holds
+    ///          the pool read the bytes directly.
+    /// Fails:   never.
     METHOD offset() RETURNS int64 {
         RETURN (.start)
     }
 
-    /// The byte at `i` within the window, or FAILURE when `i` is outside it.
+    /// The byte at position i within the window.
+    ///
+    /// Fails:   STATUS FAILURE when i is outside 0 ..< length().
     METHOD at(int64 i) RETURNS (binary value | STATUS status) {
         IF (i < 0) OR (i >= .span) THEN {
             status = FAILURE("BinaryWord.at: index out of range")
@@ -67,11 +63,20 @@ VALUE CLASS BinaryWord IMPLEMENTS Cloneable,
         RETURN (value)
     }
 
+    /// Returns a second window over the same bytes; the bytes are not copied.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS BinaryWord {
         BinaryWord result := CREATE BinaryWord(.source, .start, .span)
         RETURN (result)
     }
 
+    /// Returns the 64-bit FNV-1a hash of the window's bytes.
+    ///
+    /// Returns: an unkeyed hash; a dictionary that needs resistance to crafted keys
+    ///          supplies its own Hasher.
+    /// Cost:    O(length()).
+    /// Fails:   never.
     METHOD hash() RETURNS uint64 {
         uint64 h = HashConstants.FNV_OFFSET_BASIS_64
         int64 i = 0
@@ -82,8 +87,10 @@ VALUE CLASS BinaryWord IMPLEMENTS Cloneable,
         RETURN (h)
     }
 
-    /// Equal when the windows hold the same bytes — not when they name the same
-    /// place. Two words over different pools are equal if their bytes match.
+    /// Whether the two windows hold the same bytes, wherever they point.
+    ///
+    /// Cost:    O(length()).
+    /// Fails:   never.
     METHOD equals(REFERENCE BinaryWord other) RETURNS boolean {
         boolean result = FALSE
         IF .span == other->length() THEN {
@@ -94,8 +101,11 @@ VALUE CLASS BinaryWord IMPLEMENTS Cloneable,
         RETURN (result)
     }
 
-    /// Lexicographic by bytes, shorter-is-less on a shared prefix — the order a
-    /// byte-keyed tree needs to stay total.
+    /// Whether this window sorts before other: byte by byte, and the shorter
+    /// first when one is a prefix of the other.
+    ///
+    /// Cost:    O(min of the two lengths).
+    /// Fails:   never.
     METHOD isLessThan(REFERENCE BinaryWord other) RETURNS boolean {
         int64 n = .span
         IF other->length() < n THEN {
@@ -113,8 +123,7 @@ VALUE CLASS BinaryWord IMPLEMENTS Cloneable,
         RETURN (result)
     }
 
-    /// The pool the window borrows from. INTERNAL: it exists so a sibling word
-    /// can be compared without copying, not as a public handle to the bytes.
+    /// The pool the window borrows from, so another word can compare against it without copying.
     INTERNAL METHOD pool() RETURNS REFERENCE binary[] {
         RETURN (.source)
     }

@@ -28,21 +28,40 @@ _VALUE_CLASS_IFACE_IMPLEMENTERS = primitives.VALUE_CLASS_IFACE_IMPLEMENTERS
 
 
 def _bound_id(test_type) -> "TypeId | None":
-    """The TypeId a WHEN arm narrows to (`IrWhenImplements.test_type` is a TypeId
-    or a ResolvedType)."""
+    """Does:    names the type a WHEN arm narrows to, by identity.
+    When:    _s_IrWhenImplements and _emit_when_runtime, recording the narrowed bound.
+    Expects: test_type: an IrWhenImplements.test_type, a TypeId or a ResolvedType.
+    Returns: the TypeId itself, or the ResolvedType's `decl`; None when it has none.
+    Mutates: nothing.
+    Fails:   None for a type with no declaration.
+    Errors:  never.
+    """
     return test_type if isinstance(test_type, TypeId) else getattr(test_type, "decl", None)
 
 
 class WhenMixin(_MixinBase):
     def _s_IrWhenImplements(self, s, indent):
-        """`WHEN <subj> IMPLEMENTS|IS <Type> {…} ELSE {…}` → C++17
-        `if constexpr (PRED) {…} else {…}`. Faithful port of
-        emit/emitter.py:_emit_stmt_WhenImplementsStmt (5931-6093). One arm is
-        dead per instantiation (constexpr-discarded). While emitting the truthy
-        IMPLEMENTS/IS-class arm, push the (subj → named) bound so callee-shape
-        emit (parametric clone-wrap) resolves T's methods against the interface."""
+        """Does:    emits `WHEN <subj> IMPLEMENTS|IS <Type> {...} ELSE {...}`: a value subject
+                 tested at run time goes to _emit_when_runtime; everything else becomes C++17
+                 `if constexpr (PRED) {...} else {...}`, one arm discarded per instantiation.
+        When:    statement emit, through node_lowering's IrWhenImplements entry.
+        Expects: s: an IrWhenImplements. indent: the statement's column.
+        Returns: the statement's C++ text, with empty lines dropped.
+        Mutates: while the truthy arm of a narrowing match emits, binds the subject in
+                 `_when_bounds` and `_when_bound_ids` to the tested type, so callee-shape emit
+                 (parametric clone-wrap) resolves T's methods against it; the prior binding is
+                 restored afterwards, also on an exception. With EV_WHEN_VERDICT_ASSERT set,
+                 writes an EV_WHEN_VERDICT_MISMATCH line to stderr when build_ir's recorded
+                 `resolution` disagrees with this emitter's runtime-or-static decision.
+        Fails:   never; the verdict cross-check only measures and never changes the emit.
+        Errors:  none of its own; an exception from a nested lowering propagates.
+
+        A value subject's dynamic type is known only at run time, so a compile-time
+        `is_base_of_v` test over its static (interface) type discards the true arm, yet C++ still
+        type-checks that arm against the interface and rejects every class-specific member.
+        """
         pad = " " * indent
-        # Bug #181: a value-subject `WHEN <value> IS <Class>` is RUNTIME
+        # A value-subject `WHEN <value> IS <Class>` is RUNTIME
         # narrowing — its dynamic type is only known at runtime. A compile-time
         # `if constexpr (is_base_of_v<Class, decltype(value)>)` is wrong here:
         # when `value`'s static type is genuinely the interface, the predicate
@@ -75,7 +94,7 @@ class WhenMixin(_MixinBase):
         prior_id = self._when_bound_ids.get(s.type_param)
         if narrow:
             self._when_bounds[s.type_param] = s.test_type.name
-            # The bound by identity, for every lookup (qualified lookups, 2026-11-11).
+            # The bound by identity, for every lookup (qualified lookups).
             self._when_bound_ids[s.type_param] = _bound_id(s.test_type)
         try:
             out.append(self._emit_body(s.then_body, indent + 4))
@@ -95,12 +114,18 @@ class WhenMixin(_MixinBase):
         return "\n".join(x for x in out if x != "")
 
     def _when_runtime_narrow(self, s):
-        """The class name when `WHEN <value> IS <Class>` needs a RUNTIME
-        `dynamic_cast` (Bug #181), else None. Runtime iff: predicate is `IS`,
-        the subject is a VALUE (not an enclosing class type-param), and the test
-        type is a class — NOT a primitive / GROUP / `PRIMITIVE` / `Inoperative`
-        (those stay compile-time `is_same_v` / `is_base_of_v`), and not the
-        `IMPLEMENTS` form. A type-param subject is always compile-time."""
+        """Does:    decides whether a WHEN needs a run-time narrowing test rather than
+                 a compile-time one.
+        When:    _s_IrWhenImplements, before choosing the form.
+        Expects: s: an IrWhenImplements.
+        Returns: the tested type's name when the subject is a VALUE (not a type parameter of the
+                 enclosing class) and the test type is not `PRIMITIVE`, a primitive or a GROUP,
+                 under either `IS` or `IMPLEMENTS` (both lower to the same run-time test,
+                 I.K.iii(b)); None otherwise: those stay compile-time tests.
+        Mutates: nothing.
+        Fails:   None, as above.
+        Errors:  never.
+        """
         # A VALUE subject is tested at run time under either keyword: `IS` names a
         # class, `IMPLEMENTS` an interface, and both lower to the same
         # `dynamic_cast` (I.K.iii(b)). A type-parameter subject is compile time.
@@ -117,14 +142,29 @@ class WhenMixin(_MixinBase):
         return iface
 
     def _emit_when_runtime(self, s, indent, cls):
-        """Bug #181 runtime value-subject downcast. `WHEN <subj> IS <Class>`
-        over a value of interface static type →
-        `if (Class* _ev_narrow_subj = dynamic_cast<Class*>(_ev_ref_of(subj)))
-        {…} else {…}`. In the true arm the subject is rebound to the narrowed
-        raw pointer so a `subj->classMethod()` resolves against <Class> (the
-        rename is honoured by `_e_IrVarRef`'s LOCAL/PARAM path, like the
-        FINAL-inline splice rename). `_ev_ref_of` yields the raw `T*` for any
-        owning handle (`_ev_unique` / `_ev_shared`)."""
+        """Does:    emits the run-time downcast of a value subject:
+                 `if (Class* _ev_narrow_<subj> = <cast>) {...} else {...}`, where the cast asks
+                 the object's tag (`::ev_is`) and yields the narrowed pointer or nullptr.
+        When:    _s_IrWhenImplements, when _when_runtime_narrow named a class.
+        Expects: s: an IrWhenImplements. indent: the statement's column. cls: the tested type's
+                 bare Envzn name.
+        Returns: the statement's C++ text. A negated WHEN tests `(<cast>) == nullptr` and binds
+                 nothing.
+        Mutates: while the true arm emits, renames the subject to the narrowed pointer in
+                 `_inline_renames` (honoured by `_e_IrVarRef`'s LOCAL/PARAM path, like the
+                 FINAL-inline splice rename) and records the bound in `_when_bounds`,
+                 `_when_bound_ids` and `_lens_narrowed`; each is restored afterwards, also on an
+                 exception.
+        Fails:   never.
+        Errors:  none of its own; an exception from a nested lowering propagates.
+
+        A class from a dependency is spelled with its namespace (`mda::TextColumn`), as CREATE
+        spells it. An OWNING subject is unwrapped with `_ev_ref_of`; a BORROW
+        subject is already a raw `T*` and is used as it is; a const borrow casts to
+        `const Concrete*`. A CLASS-to-CLASS narrowing (`class_lens`)
+        reads the root's `_classname`; otherwise the tag is read with `::ev_tag_of`, never a
+        `dynamic_cast`.
+        """
         pad = " " * indent
         subj = self._inline_renames.get(s.type_param, s.type_param)
         # A class from a dependency is spelled with its namespace (`mda::TextColumn`),
@@ -142,20 +182,19 @@ class WhenMixin(_MixinBase):
             )
         else:
             cls_named = cls_q
-        # #48 #1a / Bug #305: read the subject's representation shape decided by
+        # Read the subject's representation shape decided by
         # build_ir. An OWNING handle is unwrapped to its raw pointer via
         # `_ev_ref_of`; a BORROW subject (a borrowed interface param, an `=@`
         # ref-local) is ALREADY a raw `T*`, so `_ev_ref_of` — which wants an owning
         # handle — must be skipped or clang rejects `'IThing *' is not a class type`.
         is_borrow = getattr(s, "subject_shape", ValueShape.OWNING) is ValueShape.BORROW
         subj_expr = subj if is_borrow else f"_ev_ref_of({subj})"
-        # Bug #314: a const borrow subject (`const T*`) needs a `const Concrete*`
+        # A const borrow subject (`const T*`) needs a `const Concrete*`
         # cast target + narrowed binding — else `dynamic_cast<Concrete*>(const T*)`
         # casts away qualifiers and clang rejects it.
         cq = "const " if (is_borrow and getattr(s, "subject_const", False)) else ""
-        # LENS_LOWERING_DESIGN §13 Phase 1: a CLASS subject narrowed to a CLASS
-        # (build_ir's `class_lens`) asks the root's `_classname` descriptor; an
-        # interface on either side stays `dynamic_cast` until Phase 2.
+        # A CLASS subject narrowed to a CLASS
+        # (build_ir's `class_lens`) asks the root's `_classname` descriptor.
         class_lens = getattr(s, "class_lens", False)
         if class_lens:
             cast = (
@@ -163,7 +202,7 @@ class WhenMixin(_MixinBase):
                 f" ? static_cast<{cq}{cls_named}*>(static_cast<{cq}void*>({subj_expr})) : nullptr)"
             )
         else:
-            # Phase 2: an interface is an empty base at offset 0, so every lens is
+            # An interface is an empty base at offset 0, so every lens is
             # the object's own address and its first word is the tag. The cast goes
             # through `void*` because an interface-to-interface narrowing is a cross
             # cast `static_cast` cannot state; the address is the same either way.
@@ -172,9 +211,6 @@ class WhenMixin(_MixinBase):
                 f" ? static_cast<{cq}{cls_named}*>(static_cast<{cq}void*>({subj_expr}))"
                 f" : nullptr)"
             )
-            # DEAD-CANDIDATE 2026-11-09 — the RTTI cast, replaced by the tag (Phase 2).
-            # Remove after a clean full-suite run:
-            #     cast = f"dynamic_cast<{cq}{cls_named}*>({subj_expr})"
         out = []
         if s.negated:
             # true arm = "subject is NOT a <Class>" — no narrowing binding.
@@ -219,9 +255,16 @@ class WhenMixin(_MixinBase):
         return "\n".join(x for x in out if x != "")
 
     def _when_named_arg(self, t, tp: str) -> str:
-        """A type-arg inside `Iface<...>`: the tested type-param itself is
-        unwrapped to its underlying class (`_ev_underlying_t<T>`) — Bug #71 —
-        else emitted as-is. Mirrors `_named_arg` in the first-gen."""
+        """Does:    emits one type argument inside `Iface<...>`, unwrapping the tested type
+                 parameter itself to its underlying class (`_ev_underlying_t<T>`).
+        When:    _emit_when_runtime and _when_cond, for a tested type with type arguments.
+        Expects: t: the type argument. tp: the WHEN's subject name.
+        Returns: `_ev_underlying_t<...>` around the lowered type when `t` is the bare type
+                 parameter `tp`; the lowered type otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from type lowering propagates.
+        """
         emitted = self._ty(t)
         head = t.head
         if (
@@ -235,23 +278,51 @@ class WhenMixin(_MixinBase):
         return emitted
 
     def _group_member_names(self, name: str) -> list | None:
-        """Member-name list for a GROUP, mirroring bin's `_group_members`
-        (BAKED_GROUP_MEMBERS ∪ top-level program groups). None if not a group."""
+        """Does:    lists a GROUP's member names: a baked group's first, else a group the
+                 program declares.
+        When:    _when_runtime_narrow and _when_cond.
+        Expects: name: a type name.
+        Returns: the member names; None when `name` is not a group.
+        Mutates: nothing.
+        Fails:   None for a non-group.
+        Errors:  never.
+        """
         if name in primitives.BAKED_GROUP_MEMBERS:
             return list(primitives.BAKED_GROUP_MEMBERS[name])
         gi = self.u.group_of(name)
         return [m.name for m in gi.members] if gi is not None else None
 
     def _when_member_cpp(self, m: str) -> str:
-        """Lower a GROUP member name to its C++ type (bin's emit_type(TypeRef(m))).
-        Primitive members lower (`int32`→`int32_t`); others pass through."""
+        """Does:    lowers a GROUP member name to its C++ type.
+        When:    _when_cond, building a GROUP membership test.
+        Expects: m: a member name.
+        Returns: the primitive's C++ type for a primitive (`int32` -> `int32_t`), falling back to
+                 `m` when it has none; any other name unchanged.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if primitives.is_primitive(m):
             return primitives.lower(m) or m
         return m
 
     def _when_cond(self, s) -> tuple[str, bool]:
-        """Returns (cond, narrow) for the `if constexpr`. `narrow` = push the
-        subject→named bound for the true arm (only an IMPLEMENTS / IS-class match)."""
+        """Does:    builds the `if constexpr` predicate for a compile-time WHEN and says whether
+                 its true arm narrows the subject.
+        When:    _s_IrWhenImplements, for every WHEN _when_runtime_narrow left compile-time.
+        Expects: s: an IrWhenImplements.
+        Returns: (cond, narrow). The subject's static type is `_ev_underlying_t<T>` for a class
+                 type parameter, else its `decltype`, cv/ref-stripped and unwrapped. `IS
+                 PRIMITIVE` ORs `is_same_v` over the primitive candidates; `IS` a GROUP ORs
+                 `is_same_v` over its members; `IS` a primitive is one `is_same_v`; `IS` any
+                 other type, and `IMPLEMENTS`, use `ENVZN::_ev_implements_v`, the IMPLEMENTS form
+                 also ORing in the value-class-backed primitives that implement the interface.
+                 An empty OR is `false`; a negated `IS` wraps the predicate in `!(...)`. `narrow`
+                 is True for IMPLEMENTS and for an un-negated `IS` of a class or interface.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from type lowering propagates.
+        """
         tp = s.type_param
         is_type_param = tp in self._cur_class_tparams
         if is_type_param:
@@ -259,12 +330,11 @@ class WhenMixin(_MixinBase):
         else:
             # Value subject (a local/param named `tp`): its static type is
             # resolved at instantiation via `decltype`, then cv/ref-stripped and
-            # underlying-unwrapped — faithful port of emit/emitter.py:5992-5993.
+            # underlying-unwrapped.
             # The subject's C++ name honours an active FINAL-inline splice rename,
-            # matching `_e_IrVarRef`'s LOCAL/PARAM path. (W10093 — the polymorphic
-            # value-subject advisory first-gen raises here — is NOT emitted: the
-            # evir emitter is diagnostic-free by design; relocate it to an
-            # analyzer pass if it is wanted for both backends.)
+            # matching `_e_IrVarRef`'s LOCAL/PARAM path. (W10093, the polymorphic
+            # value-subject advisory, is NOT emitted here: the emitter is
+            # diagnostic-free by design.)
             subj = self._inline_renames.get(tp, tp)
             static_t = f"_ev_underlying_t<std::remove_cvref_t<decltype({subj})>>"
         iface = s.test_type.name
@@ -286,8 +356,7 @@ class WhenMixin(_MixinBase):
             elif (gmembers := self._group_member_names(iface)) is not None:
                 # GROUP membership — exact-match the subject against each declared
                 # member, both sides via `_ev_underlying_t`. Members are lowered
-                # (`int32`→`int32_t`, `float32`→`float`) like bin's emit_type.
-                # emit/emitter.py:6037 (when-implements-cond-group).
+                # (`int32`→`int32_t`, `float32`→`float`).
                 terms = " || ".join(
                     f"std::is_same_v<{static_t}, _ev_underlying_t<{self._when_member_cpp(m)}>>"
                     for m in gmembers
@@ -297,7 +366,7 @@ class WhenMixin(_MixinBase):
                 low = primitives.lower(iface) or iface
                 cond = f"std::is_same_v<{static_t}, _ev_underlying_t<{low}>>"
             else:
-                # Flat lenses (Phase 2): an interface inherits nothing in C++, so a
+                # Flat lenses: an interface inherits nothing in C++, so a
                 # subject that is itself an interface answers from its lens set
                 # (EV_handles.hpp `_ev_implements_v`), never a silent `false`.
                 cond = f"ENVZN::_ev_implements_v<{named}, {static_t}>"

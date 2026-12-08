@@ -1,6 +1,5 @@
 /*
- Hasher.ev — pluggable hashing strategy for Dictionary keys and Set
- elements (renamed from the former KeyHasher interface).
+ Hasher.ev — the Hasher OF K interface, pluggable hashing for dictionary keys.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,46 +8,22 @@
 
 MODULE ENVZN
 
-/// Hasher
-/// Distinct in shape from `Hashable`: `Hashable` is "this type knows how
-/// to hash itself" (`hash()` on SELF); `Hasher OF K` is "this object
-/// knows how to hash values of type K" (`hash(K key)` on a separate
-/// hasher instance). The latter is the contract for pluggable hashing —
-/// a Dictionary / Set may be constructed with a custom Hasher, and when
-/// none is supplied the impl constructs a kernel default that delegates
-/// to the key's own `Hashable.hash()`.
+/// Hashes keys of type K for a Dictionary or Set. Supply one at construction
+/// to replace the default, which calls the key's own hash().
 ///
-/// Implementations should be:
-///   - **Deterministic**: equal K values per `Equatable[K]` produce
-///     equal hashes. Calling `hash()` twice with the same key yields
-///     the same result. The reference checker relies on this: it accepts
-///     a `remove(k)` as releasing what `insert(k, …)` stored (I.I.v(e)),
-///     which holds only if the same key finds the same entry.
-///   - **Pure**: no observable side effects, no I/O, no mutation of
-///     SELF or any reachable state.
-///   - **Well-distributed** for the K-set actually used as keys.
-///
-/// See: interfaces.ev → Hashable; HashConstants.ev → FNV-1a constants.
-///
-
-
-/// Hasher OF K — pluggable hash-function interface for Dictionary
-/// keys and Set elements. Supply a custom implementation at
-/// construction to override the default (which hashes via the key's
-/// own `Hashable.hash()`).
-///
-/// EXTENDS Cloneable — a dictionary's copy must hash with the same hasher,
-/// so every clone DUPLICATEs it (a keyed SipHasher re-seeded in the copy
-/// would lose the caller's DoS protection; gh #505). Implementations name
-/// only `Hasher OF K`: a redundant explicit `Cloneable` would be a second
-/// C++ base.
+/// Unlike Hashable, which a type implements to hash itself, a Hasher hashes
+/// values of another type. An implementation must be deterministic (equal keys
+/// hash alike, every time), pure, and well spread over the keys in use. Clones
+/// keep the same hasher, so a keyed hasher's protection survives a copy.
 TEMPLATE: GIVEN TYPE K IS (CLASS AND Hashable), HashKey:
 INTERFACE Hasher OF K EXTENDS Cloneable {
+    /// Returns a copy of this hasher; a cloned dictionary hashes with it.
+    ///
+    /// Fails:   never.
     METHOD clone() RETURNS Hasher OF K
 
-    /// The key is BORROWED, not taken. A bare `K key` parameter is a
-    /// type-parameter param, which emits by value — so every call site
-    /// materialises an owned K (`_ev_duplicate`) just to compute a hash.
-    /// Hashing only reads, so it borrows.
+    /// Returns the hash of key, which it only reads.
+    ///
+    /// Fails:   never.
     METHOD hash(REFERENCE K key) RETURNS uint64
 }

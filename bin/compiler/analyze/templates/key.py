@@ -15,7 +15,7 @@
 # `IntDim.value` rather than the object, since two equal dims must not key apart
 # on identity.
 #
-# WHY BOTH ROUTES LIVE HERE. §6.1 validated the key the way `translate/` validated
+# WHY BOTH ROUTES LIVE HERE. The key was validated the way `translate/` validated
 # its own (E0.1): compute it from the AST and from the EvIR by INDEPENDENT routes
 # and require the sets to agree — a key computed one way cannot be checked against
 # itself. That property is only worth having if the thing under test is the key
@@ -30,7 +30,7 @@
 # Under-collection is the dangerous direction: a missed instantiation is one the
 # monomorphizer never produces, and the program contains it anyway.
 #
-# NOT `analyze/facts.py:_instantiation_catalog`. Measured and rejected by §6.1:
+# NOT `analyze/facts.py:_instantiation_catalog`. Measured and rejected:
 # it keys on strings via `_type_sig` (reads only `.name`/`.params`, dropping
 # `is_array`/`fixed_dims`), carries no module, and shows a 3x dead-instantiation
 # margin. Useful only as an upper-bound cross-check, never as the key.
@@ -67,23 +67,34 @@ _STRUCTURAL = (
 
 # ── ROUTE A — the AST key ────────────────────────────────────────────────────
 def ast_key(t: "TypeRef", declared_in: dict) -> str:
-    """Encode a `TypeRef` the way `evir_key` encodes a `ResolvedType`.
+    """Does:    encodes a TypeRef as its instantiation key, the way evir_key encodes a
+             ResolvedType (ROUTE A).
+    When:    templates/collect (each template use it collects), retarget, shadow and
+             substitute, keying a use by its arguments; itself, for each argument.
+    Expects: t: a TypeRef. declared_in: `program.symbols.declared_in`, bare name -> module.
+    Returns: the key: `PRIM(name)`, or `NOM(name@module)` (`NOM(name)` when no module is
+             known), then `[...]` over the argument keys; wrapped as `ARR<...>`,
+             `FIXED<...>dims=[...]`, `SSO<...>dims=[...]` or `NDn<...>dims=[...]` for an
+             array shape, and `ARR<element key>` for an array of arrays. A RETARGETed
+             use keys as the template use it replaced, so every table keyed by it
+             finds it under the same key before and after.
+    Mutates: nothing; a retargeted TypeRef is replaced by a copy.
+    Fails:   never.
+    Errors:  never.
 
-    `declared_in` is `program.symbols.declared_in` — the module a bare name was
-    declared in. Without it two same-named templates from different modules key
+    Without `declared_in`, two same-named templates from different modules key
     identically, which is the collision `TypeId.module` exists to prevent.
 
-    THE NORMALIZATION THAT MAKES PARITY POSSIBLE, and it is not cosmetic: on the
-    AST the reference flags live on the SAME `TypeRef` as the array and parameter
-    information — one node can be both `is_array` and `is_reference` — while EvIR
-    splits them into `REFERENCE(ARRAY(...))`. The key therefore DROPS
-    `is_reference` / `is_mutable_reference`: `&` is a property of the binding, not
-    of the instantiated type, and `REFERENCE Widget` has no template to
-    instantiate at all.
+    THE NORMALIZATION THAT MAKES PARITY POSSIBLE, and it is not cosmetic: on the AST the
+    reference flags live on the SAME `TypeRef` as the array and parameter information —
+    one node can be both `is_array` and `is_reference` — while EvIR splits them into
+    `REFERENCE(ARRAY(...))`. The key therefore DROPS `is_reference` /
+    `is_mutable_reference`: `&` is a property of the binding, not of the instantiated
+    type, and `REFERENCE Widget` has no template to instantiate at all.
     """
     origin = getattr(t, "origin", None)
     if origin is not None:
-        # A RETARGETed use (§6.0.5) keys as the template use it replaced, so every
+        # A RETARGETed use keys as the template use it replaced, so every
         # table keyed by `ast_key` finds it under the same key before and after.
         template, args = origin[0], origin[1]  # a TypeRef's carries a third (namespace)
         t = _dc.replace(t, name=template, params=list(args), namespace=None, origin=None)
@@ -109,7 +120,7 @@ def ast_key(t: "TypeRef", declared_in: dict) -> str:
         parts.insert(0, f"{kind}<")
         parts.append(f">dims={[getattr(d, 'value', d) for d in t.fixed_dims]}")
     elif (element := getattr(t, "element", None)) is not None:
-        # An array of arrays (#435): the element is a whole type of its own.
+        # An array of arrays: the element is a whole type of its own.
         return f"ARR<{ast_key(element, declared_in)}>"
     elif getattr(t, "is_array", False):
         parts.insert(0, "ARR<")
@@ -118,12 +129,20 @@ def ast_key(t: "TypeRef", declared_in: dict) -> str:
 
 
 def walk_typerefs(node, out: list, depth: int = 0, seen: set | None = None) -> None:
-    """Every `TypeRef` reachable from `node`, including nested ones.
+    """Does:    collects every TypeRef reachable from `node`, nested ones included.
+    When:    templates/collect._keys_in; the key-parity probe (probes/mono/eK_key_parity.py).
+    Expects: node: any AST value. out: the list to fill. depth, seen: recursion state;
+             callers leave both at their defaults.
+    Returns: nothing; TypeRefs are appended to `out`, outer before inner.
+    Mutates: out; seen, the identity set shared by one walk.
+    Fails:   stops quietly below depth 70 and at a node already seen; scalars, strings,
+             None and classes add nothing.
+    Errors:  never.
 
-    Reflective over `dataclasses.fields` rather than a per-node visitor, for the
-    same reason the site stamper is: a node type added later is walked without
-    anyone editing this file. The depth cap and identity set guard the cyclic
-    references the analyzed AST genuinely contains.
+    Reflective over `dataclasses.fields` rather than a per-node visitor, for the same
+    reason the site stamper is: a node type added later is walked without anyone editing
+    this file. The depth cap and identity set guard the cyclic references the analyzed
+    AST genuinely contains.
     """
     if seen is None:
         seen = set()
@@ -149,7 +168,26 @@ def walk_typerefs(node, out: list, depth: int = 0, seen: set | None = None) -> N
 
 # ── ROUTE B — the EvIR key (the oracle) ──────────────────────────────────────
 def evir_key(t: "ResolvedType") -> str:
-    """Encode a `ResolvedType`. The route the AST key is checked against."""
+    """Does:    encodes a ResolvedType as its instantiation key (ROUTE B, the oracle the
+             AST key is checked against).
+    When:    itself and ground_instantiations; the key-parity probe; tests. No other caller
+             in the compiler.
+    Expects: t: a ResolvedType.
+    Returns: `PRIM(name)`, `TP(name)`, or `NOM(name@module)` with `[...]` over the argument
+             keys; `ARR<...>`, `FIXED<...>dims=[...]`, `SSO<...>dims=[...]` or
+             `NDn<...>dims=[...]` for an array shape. A REFERENCE keys as its referent. Only
+             a module some Envzn source declares is part of the key: a marker module
+             (`<language>`, `<template>`, FOREIGN) keys as the bare name, the key every
+             catalog already holds.
+    Mutates: nothing.
+    Fails:   never raises on a malformed type: a missing decl or argument is keyed as `?`
+             (`PRIM(?)`, `TP(?)`, `NOM(?)`), so the shape is recorded and the anomaly stays
+             visible.
+    Errors:  never.
+
+    The key must be TOTAL: an exception here would break off a collection walk over an
+    artifact the compiler already accepted.
+    """
     # `decl` is `TypeId | None`. A PRIMITIVE or TYPE_PARAM without one is
     # malformed rather than merely unnamed, but the key must still be TOTAL — an
     # exception here would abort a collection walk over an artifact the compiler
@@ -185,23 +223,36 @@ def evir_key(t: "ResolvedType") -> str:
 
 
 def contains_type_param(t: "ResolvedType") -> bool:
-    """Does `t` mention an unbound type parameter?
+    """Does:    tests whether a ResolvedType mentions an unbound type parameter.
+    When:    ground_instantiations; the key-parity probe; tests. No other caller in the
+             compiler.
+    Expects: t: a ResolvedType.
+    Returns: True when `t` or any argument, at any depth, is a TYPE_PARAM.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A type that does is NOT a ground instantiation — `Array[T]` inside the
-    declaration of `Array` is the template, not a use of it. Collecting it would
-    hand the monomorphizer its own declaration as work.
+    A type that does is NOT a ground instantiation — `Array[T]` inside the declaration of
+    `Array` is the template, not a use of it. Collecting it would hand the monomorphizer
+    its own declaration as work.
     """
     return t.kind is TypeKind.TYPE_PARAM or any(contains_type_param(a) for a in t.args)
 
 
 def is_instantiation(t: "ResolvedType") -> bool:
-    """Is `t` a template USE (as opposed to a plain type or a binding)?
+    """Does:    tests whether a ResolvedType is a template USE rather than a plain type or a
+             binding.
+    When:    ground_instantiations; tests. No other caller in the compiler.
+    Expects: t: a ResolvedType.
+    Returns: True for a structural array shape, or a nominal type with a decl carrying type
+             arguments; False for a REFERENCE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A structural array shape, or a nominal type carrying type arguments. A
-    REFERENCE is explicitly NOT one: it carries its referent in `args`, so the
-    naive "has non-empty args ⇒ parametric" test OVER-COLLECTS — a normalization
-    §6.1 found by diffing the two routes rather than by reasoning, which is the
-    argument for keeping the parity check alive.
+    A REFERENCE carries its referent in `args`, so the naive "has non-empty args =>
+    parametric" test OVER-COLLECTS — a normalization found by diffing the two routes
+    rather than by reasoning, which is the argument for keeping the parity check alive.
     """
     return t.kind in _STRUCTURAL or (
         t.decl is not None and bool(t.args) and t.kind is not TypeKind.REFERENCE
@@ -209,7 +260,19 @@ def is_instantiation(t: "ResolvedType") -> bool:
 
 
 def ground_instantiations(node, out: set | None = None, depth: int = 0) -> set:
-    """Every GROUND (type-param-free) instantiation key reachable from `node`."""
+    """Does:    collects the key of every GROUND (type-param-free) instantiation that
+             `node` reaches.
+    When:    the key-parity probe (probes/mono/eK_key_parity.py), collecting ROUTE B's
+             keys; no caller in the compiler or its tests.
+    Expects: node: a ResolvedType, a collection, a dataclass, or anything else (ignored).
+             out: the set to add to, or None for a new one. depth: passed down, never read.
+    Returns: `out`, with evir_key of each instantiation that contains no type parameter,
+             including those nested in another's arguments.
+    Mutates: out.
+    Fails:   never quietly; it has no depth cap and no seen set, so it relies on the input
+             being acyclic.
+    Errors:  RecursionError on a cyclic or very deep input.
+    """
     out = out if out is not None else set()
     if node is None or isinstance(node, (str, bytes, int, float, bool)):
         return out

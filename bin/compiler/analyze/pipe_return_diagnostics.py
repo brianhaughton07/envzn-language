@@ -8,13 +8,13 @@
 # Module:   compiler.analyze.pipe_return_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Phase 4b of the language_version 2.0 reference-checker. Enforces the
+#   Part of the reference checker. Enforces the
 #   three pipe-shaped-return rules from CONSTITUTION §Result-style Returns:
 #   STATUS must be the final slot, every RETURN in a pipe-shaped method
 #   populates exactly one side of the pipe-XOR, and every named slot must
 #   be a declared return slot. The C++ lowering for pipe and comma multi-
 #   returns is identical — the pipe form differs only at the Envzn source
-#   level, so caller-side machinery (Phase 4c/4d) relies on this mutual
+#   level, so caller-side machinery relies on this mutual
 #   exclusion holding.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
@@ -32,25 +32,24 @@
 #   Any other slot name fires E6052. Non-bare-VarRef expressions in the
 #   RETURN tuple also fire E6051.
 #
-#   Multi-value pipe-XOR (`RETURNS (A a, B b | STATUS s)`, 2026-05-18):
+#   Multi-value pipe-XOR (`RETURNS (A a, B b | STATUS s)`):
 #   the success side may carry more than one slot — the parser guarantees
 #   the final slot is STATUS and every earlier slot is a success slot.
 #
-#   Gated to `program.language_version == "2.0"`.
+#   Runs on every module; no `language_version` gate applies.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   diagnose_pipe_returns(program)                       — public entry
+#   diagnose_pipe_returns(program, index)                — public entry
+#   _check_return(entry, success_slots, status_slot, …)  — one RETURN off the index
 #   _check_signature(method_or_sig, source_file)         — E6050 sig check
 #   _ordered_slot_names(method)                          — slot names in order
-#   _walk_method_returns(stmts, ...)                     — body walker
-#   _step_return_check(stmt, ...)                        — per-stmt dispatch
+#   _vouch_pipe_return(stmt)                             — positive verdict
 #   _validate_pipe_return(stmt, returned, ...)           — E6051 / E6052 core
 # ─────────────────────────────────────────────────────────────────────────────
 """Pipe-return signature + RETURN-clause validation (E6050-E6052).
 
-Phase 4b of the reference-checker REFERENCE redesign. Enforces the
-three pipe-shaped-return rules from CONSTITUTION §Result-style Returns
-(2026-05-13):
+Part of the reference checker. Enforces the
+three pipe-shaped-return rules from CONSTITUTION §Result-style Returns:
 
   E6050 — STATUS must be the final slot in a pipe-shaped RETURNS.
   E6051 — a `RETURN (…)` in a pipe-shaped method must populate exactly
@@ -59,7 +58,7 @@ three pipe-shaped-return rules from CONSTITUTION §Result-style Returns
           alone. Mixed, partial, or duplicated slot sets are rejected.
   E6052 — every named slot must be a declared return slot.
 
-Multi-value pipe-XOR (`RETURNS (A a, B b | STATUS s)`, 2026-05-18):
+Multi-value pipe-XOR (`RETURNS (A a, B b | STATUS s)`):
 the success side may carry more than one slot. The parser guarantees
 the final slot of a pipe-shaped RETURNS is STATUS and every earlier
 slot is a success slot, so the success path is `RETURN (a, b)` (all
@@ -69,9 +68,9 @@ pipe-XOR is the one-success-slot special case.
 The C++ lowering for pipe and comma multi-returns is identical (the
 existing tuple/struct shape). The pipe form differs only at the
 Envzn source level — side mutual-exclusion is enforced here so the
-caller's IF/WHILE machinery (Phase 4c/4d) can rely on it.
+caller's IF/WHILE machinery can rely on it.
 
-Gated to `program.language_version == "2.0"` so 1.x is unaffected.
+Runs on every module; no `language_version` gate applies.
 """
 
 from __future__ import annotations
@@ -82,31 +81,41 @@ from compiler.analyze.control_flow_scope import index_for, owned
 from compiler.common import ces
 from compiler.common.ast_node_index import group_by_node
 from compiler.common.ast_nodes import VarRef
-# DEAD-CANDIDATE 2026-10-08 — used only by the retired walk(s) below: ReturnStmt, MultiReturnStmt, IfStmt, MatchStmt, WhileStmt, ForInStmt
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 
 
 def diagnose_pipe_returns(program: "Program", index=None) -> None:
-    """Every pipe-shaped signature — METHOD, CONVERSIONS operator, interface
-    signature — and every RETURN in a pipe-shaped body. Fire E6050 on
-    STATUS-not-final signatures and E6051/E6052 on bad RETURN clauses.
+    """Does:    checks every pipe-shaped signature (E6050) and every RETURN in a pipe-shaped
+             body (E6051 / E6052), and vouches the proofs each one that passes owes.
+    When:    the analyzer pipeline's `pipe_returns` pass (pipeline_definition);
+             tests/test_reference_parsing.py, tests/test_return_proofs.py,
+             tests/test_obligation_applicability.py.
+    Expects: program: the analyzed Program. index: the pipeline's node index, or None to
+             build one.
+    Returns: nothing.
+    Mutates: the module's `_program`, which _vouch_pipe_return reads; the verdict ledger
+             (RETURN_SLOTS_ORDERED for each METHOD, and each passing RETURN's proofs).
+    Fails:   does nothing for a signature or body that is not pipe-shaped.
+    Errors:  none of its own; the first E6050, E6051 or E6052 propagates, fatal, so the build
+             fails.
 
-    Read off the node index (Phase 7 of 11, step 12). The walk this replaces
-    started from `program.classes` METHODs, so a fallible `OPERATOR AS` — a
-    pipe-XOR producer — was never checked, and its statement walk descended
-    through `then_body`, `stmts` and `block` (no node has them), missing a
-    MATCH's NONE body, VALUE MATCH and WHEN arms, RECOVER arms and every loop
-    but WHILE and FOR-IN. A RETURN inside a LAMBDA answers to the lambda and is
-    not checked against the enclosing body's slots."""
+    Signatures are every METHOD, CONVERSIONS operator and interface signature, read off the
+    node index. The walk this replaced started from
+    `program.classes` METHODs, so a fallible `OPERATOR AS` — a pipe-XOR producer — was never
+    checked, and its statement walk descended through `then_body`, `stmts` and `block` (no
+    node has them), missing a MATCH's NONE body, VALUE MATCH and WHEN arms, RECOVER arms and
+    every loop but WHILE and FOR-IN. A RETURN inside a LAMBDA answers to the lambda and is not
+    checked against the enclosing body's slots.
+    """
     global _program
     _program = program
     source_file = getattr(program, "source_file", "")
     index = index_for(program, index, source_file)
     for entry in index.nodes_of_kind(("MethodDecl", "ConversionOp", "MethodSig")):
         _check_signature(entry.node, entry.source_file or source_file)
-        if entry.kind == "MethodDecl":  # the positive branch (Phase 9, step 4)
+        if entry.kind == "MethodDecl":  # the positive branch
             node = entry.node
             _ledger = getattr(program, "verdict_ledger", None)
             if _ledger is not None and _ledger.has_entry(node):
@@ -130,7 +139,17 @@ def diagnose_pipe_returns(program: "Program", index=None) -> None:
 
 
 def _check_return(entry, success_slots: set, status_slot: str, source_file: str) -> None:
-    """E6051 / E6052 on one RETURN of a pipe-shaped body."""
+    """Does:    checks one RETURN of a pipe-shaped body against its slots.
+    When:    diagnose_pipe_returns, for each RETURN it collected.
+    Expects: entry: the RETURN's indexed node (a ReturnStmt or MultiReturnStmt).
+             success_slots: the success slot names. status_slot: the STATUS slot's name.
+             source_file: the fallback file.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _validate_pipe_return.
+    Fails:   does nothing for a bare `RETURN`: E7025 already rejects it for a named-return
+             method.
+    Errors:  none of its own; E6051 / E6052 propagate from _validate_pipe_return.
+    """
     stmt = entry.node
     if entry.kind == "MultiReturnStmt":
         returned = list(getattr(stmt, "exprs", None) or [])
@@ -146,55 +165,23 @@ def _check_return(entry, success_slots: set, status_slot: str, source_file: str)
     )
 
 
-# DEAD-CANDIDATE 2026-10-08 — the class-by-class walk replaced above (Phase 7 of 11,
-# step 12). Remove after a clean full-suite run.
-#     """Walk every pipe-shaped method / INIT / interface-sig in the
-#     program. Fire E6050 on STATUS-not-final signatures and E6051/E6052
-#     on bad RETURN clauses inside pipe-shaped method bodies."""
-#     source_file = getattr(program, "source_file", "")
-#     for c in program.classes:
-#         for m in c.methods:
-#             _check_signature(m, source_file)
-#             if getattr(m, "return_is_pipe", False):
-#                 ordered = _ordered_slot_names(m)
-#                 # The parser guarantees the final slot of a pipe-shaped
-#                 # RETURNS is the STATUS failure slot; every earlier slot
-#                 # is a success slot.
-#                 status_slot = ordered[-1] if ordered else ""
-#                 success_slots = set(ordered[:-1])
-#                 _walk_method_returns(m.body, success_slots, status_slot,
-#                                      source_file)
-#     for iface in program.interfaces:
-#         for sig in iface.methods:
-#             _check_signature(sig, source_file)
-
-
 def _check_signature(method_or_sig, source_file: str) -> None:
-    """Fire E6050 if the pipe-shaped signature has STATUS in any
-    non-final slot position. The final slot may be STATUS (typical) or
-    any other type (less common; still allowed)."""
+    """Does:    reports E6050 when a pipe-shaped signature has STATUS in any slot but the last.
+    When:    diagnose_pipe_returns, for each METHOD, CONVERSIONS operator and interface
+             signature.
+    Expects: method_or_sig: a MethodDecl, ConversionOp or MethodSig. source_file: the file to
+             report in.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a signature that is not pipe-shaped; the last slot may be
+             STATUS (typical) or any other type.
+    Errors:  E6050, fatal, so the build fails; with no CES engine, a ValueError naming E6050.
+
+    A comma return carrying a STATUS is LEGAL (I.M.i (b)); the check that fired on one under
+    E6079 is retired.
+    """
     return_type = getattr(method_or_sig, "return_type", None)
     if not getattr(method_or_sig, "return_is_pipe", False):
-        # DEAD-CANDIDATE 2026-11-30 — a comma return carrying a STATUS is LEGAL
-        # (Brian's ruling: the Constitution is right, I.M.i (b)); the parser's E1140
-        # twin is commented out beside it in decl_toplevel._parse_returns. This fired
-        # under E6079, whose catalog entry is the CREATE-shortcut rule, so its
-        # headline never matched it. Remove after a clean full run.
-        # _extras = getattr(method_or_sig, "extra_returns", None) or []
-        # _names = ([getattr(return_type, "name", "")] if return_type is not None else [])
-        # _names += [getattr(getattr(er, "type", None), "name", "") for er in _extras]
-        # if len(_names) > 1 and "STATUS" in _names:
-        #     line = getattr(method_or_sig, "line", 0) or 0
-        #     nm = getattr(method_or_sig, "name", "<unknown>")
-        #     if ces._ces:
-        #         ces._ces.report_fatal(
-        #             6079, source_file, line, 0,
-        #             detail=(f"method `{nm}` declares a COMMA multi-return with a "
-        #                     f"STATUS member; a value+status return must be "
-        #                     f"pipe-XOR (`|`), not comma"))
-        #     raise ValueError(
-        #         f"line {line}: method '{nm}' has STATUS as a comma member. "
-        #         f"See E6079.")
         return
     extras = getattr(method_or_sig, "extra_returns", None) or []
     # Build the per-slot type-name list in declaration order. First slot
@@ -221,10 +208,16 @@ def _check_signature(method_or_sig, source_file: str) -> None:
 
 
 def _ordered_slot_names(method) -> list[str]:
-    """Return the method's return-slot names in declaration order: slot
-    0 from `return_name`, then each `extra_returns` Param. For a
-    pipe-shaped method the final name is the STATUS failure slot and
-    every earlier name is a success slot."""
+    """Does:    lists a method's return-slot names in declaration order.
+    When:    diagnose_pipe_returns, for each pipe-shaped body.
+    Expects: method: a method-like declaration.
+    Returns: `return_name`, then each named `extra_returns` slot; an unnamed slot is left out,
+             and the list is empty when none is named. For a pipe-shaped method the final name
+             is the STATUS failure slot and every earlier one a success slot.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     names: list[str] = []
     rn = getattr(method, "return_name", "")
     if rn:
@@ -236,80 +229,21 @@ def _ordered_slot_names(method) -> list[str]:
     return names
 
 
-# DEAD-CANDIDATE 2026-10-08 — the hand-listed RETURN walk the index replaced (Phase 7
-# of 11, step 12). Remove after a clean full-suite run.
-# def _walk_method_returns(stmts, success_slots: set[str], status_slot: str,
-#                          source_file: str) -> None:
-#     """Recurse through `stmts` validating every RETURN site against the
-#     method's declared pipe slots."""
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         _step_return_check(s, success_slots, status_slot, source_file)
-#
-#
-# def _step_return_check(stmt, success_slots: set[str], status_slot: str,
-#                        source_file: str) -> None:
-#     """Per-statement dispatch: route RETURN / MULTI-RETURN through
-#     `_validate_pipe_return`; recurse into nested statement blocks."""
-#     # A RETURN — single-slot `ReturnStmt` or multi-slot `MultiReturnStmt`.
-#     # Both forms route through one validator.
-#     if isinstance(stmt, MultiReturnStmt):
-#         _validate_pipe_return(stmt, list(getattr(stmt, "exprs", None) or []),
-#                               success_slots, status_slot, source_file)
-#         return
-#     if isinstance(stmt, ReturnStmt):
-#         expr = getattr(stmt, "expr", None)
-#         if expr is None:
-#             # `RETURN` with no parens — already rejected by E7025 for
-#             # named-return methods; nothing more to add.
-#             return
-#         _validate_pipe_return(stmt, [expr], success_slots, status_slot,
-#                               source_file)
-#         return
-#     # Recurse into nested blocks.
-#     if isinstance(stmt, IfStmt):
-#         ic = getattr(stmt, "if_clause", None)
-#         if ic is not None:
-#             _walk_method_returns(ic.body, success_slots, status_slot,
-#                                  source_file)
-#         for ec in (getattr(stmt, "elif_clauses", None) or []):
-#             _walk_method_returns(ec.body, success_slots, status_slot,
-#                                  source_file)
-#         if getattr(stmt, "else_body", None):
-#             _walk_method_returns(stmt.else_body, success_slots, status_slot,
-#                                  source_file)
-#         return
-#     if isinstance(stmt, MatchStmt):
-#         for arm in (getattr(stmt, "when_clauses", None) or []):
-#             body = getattr(arm, "body", None)
-#             if isinstance(body, list):
-#                 _walk_method_returns(body, success_slots, status_slot,
-#                                      source_file)
-#         return
-#     if isinstance(stmt, (WhileStmt, ForInStmt)):
-#         body = getattr(stmt, "body", None)
-#         if isinstance(body, list):
-#             _walk_method_returns(body, success_slots, status_slot,
-#                                  source_file)
-#         return
-#     for attr in ("body", "then_body", "else_body", "stmts",
-#                  "block", "finally_body"):
-#         items = getattr(stmt, attr, None)
-#         if isinstance(items, list):
-#             _walk_method_returns(items, success_slots, status_slot,
-#                                  source_file)
-
-
-# The program under analysis, for the proofs a RETURN vouches (Phase 9 of 11, step 4).
+# The program under analysis, for the proofs a RETURN vouches.
 _program = None
 
 
 def _vouch_pipe_return(stmt) -> None:
-    """The positive branch: the RETURN names exactly one side of the pipe, by its
-    slots — well-formed, the right count, and each value its own slot's type. A
-    form owes only some of these (a MultiReturnStmt owes the count), so each is
-    vouched only where it is owed."""
+    """Does:    vouches the proofs a well-formed pipe RETURN owes: PIPE_RETURN_WELLFORMED,
+             RETURN_SHAPE_MATCHES and RETURN_VALUE_CONVERTS.
+    When:    _validate_pipe_return, when the RETURN names exactly one side of the pipe.
+    Expects: stmt: the RETURN statement.
+    Returns: nothing.
+    Mutates: the ledger of the program diagnose_pipe_returns set in `_program`.
+    Fails:   does nothing when no ledger is open; a claim the statement does not owe is
+             skipped (a MultiReturnStmt owes only the count).
+    Errors:  never.
+    """
     from compiler.analyze.acceptance import obligations as owed
     from compiler.analyze.acceptance.proof import vouch
 
@@ -329,12 +263,25 @@ def _vouch_pipe_return(stmt) -> None:
 def _validate_pipe_return(
     stmt, returned: list, success_slots: set[str], status_slot: str, source_file: str
 ) -> None:
-    """Validate one RETURN in a pipe-shaped method. `returned` is the
-    list of returned expressions (one for `ReturnStmt`, more for
-    `MultiReturnStmt`). A valid pipe RETURN populates exactly one side
-    of the pipe-XOR: the full success tuple, or the STATUS slot alone."""
+    """Does:    checks that one RETURN in a pipe-shaped method populates exactly one side of
+             the pipe-XOR: the full success tuple, or the STATUS slot alone.
+    When:    _check_return.
+    Expects: stmt: the RETURN statement. returned: its expressions (one for a ReturnStmt,
+             more for a MultiReturnStmt). success_slots: the success slot names. status_slot:
+             the STATUS slot's name. source_file: the fallback file.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_pipe_return, when the RETURN is valid.
+    Fails:   never.
+    Errors:  E6051 for an expression that is not a bare slot name, or a mixed, partial or
+             repeated slot set; E6052 for a name that is not a declared slot. Each is fatal,
+             so the build fails; with no CES engine, a ValueError naming the code.
+
+    The report's file is read off the node: the program-level `source_file` is
+    empty on a multi-file module build, so these reports once rendered as `at :144:0`, with no
+    path, column or caret.
+    """
     line = getattr(stmt, "line", 0) or 0
-    # SPANS + THE FILE NAME (2026-09-16). These three reports passed the
+    # SPANS + THE FILE NAME. These three reports passed the
     # PROGRAM-level `source_file`, which is empty on a multi-file module build —
     # every CLASS carries its own file — so the diagnostic rendered as
     # `at :144:0`: no path, no column, no caret, for an error whose entire remedy

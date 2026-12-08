@@ -6,8 +6,6 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Design: docs/specifications-drafted/snapshot-stacktrace-c-design.md §3, §4.2.
-#
 # The debug output is a statement list carried on the node (`dump`), built here
 # UNCONDITIONALLY: the EvIR is target-independent (evir/module.py), so build_ir
 # cannot know whether `-debug` is on. Each backend decides whether to emit it.
@@ -28,9 +26,8 @@
 # arity — `DebugDump`'s methods do not overload, and `size()` / `toString()`
 # take no arguments.
 #
-# The per-type rendering is a port of the C++ emitter's `_snapshot_emit_value`
-# (cxx_emit/emitter/snapshot.py, now DEAD-CANDIDATE): the same categories, in the
-# same order, with the same text.
+# The per-type rendering is a port of the C++ emitter's retired SNAPSHOT renderer:
+# the same categories, in the same order, with the same text.
 from __future__ import annotations
 
 import dataclasses as _dc
@@ -76,27 +73,50 @@ _PAD = "  "
 
 
 def _head_name(t) -> str:
-    """The nominal/primitive head name of a ResolvedType (wrappers peeled) — the
-    emitter's `_snapshot_type_name`, unchanged. A template instance's is its MANGLED
-    name (`_EV_IM5ENVZN10LinkedListA5int32E`, #76): the key its declaration is found by,
-    never what a reader is shown — `_source_name` / `_written_name` are that."""
+    """Does:    names the head of a type, wrappers peeled: the emitter's `_snapshot_type_name`,
+             unchanged.
+    When:    _source_name, _written_name, _dump_value (to find a root class) and _dd_pin.
+    Expects: t: a ResolvedType.
+    Returns: the head declaration's name; "?" when the head has no declaration. A template
+             instance's is its MANGLED name (`_EV_IM5ENVZN10LinkedListA5int32E`): the
+             key its declaration is found by, never what a reader is shown (_source_name
+             and _written_name are that).
+    Mutates: nothing.
+    Fails:   answers "?" for a head with no declaration.
+    Errors:  never.
+    """
     h = t.head if t.is_wrapper else t
     return h.decl.name if h.decl is not None else "?"
 
 
 def _source_name(t) -> str:
-    """The name the SOURCE writes for `t`'s head: a template instance's template
-    (`LinkedList`), else the head name. What a SNAPSHOT line shows and what decides
-    whether `t` is a collection."""
+    """Does:    names `t`'s head as the SOURCE writes it: a template instance's template
+             (`LinkedList`), else the head name.
+    When:    _written_name, and _dump_value, which shows it on a SNAPSHOT line and uses it to
+             decide whether `t` is text or a collection.
+    Expects: t: a ResolvedType.
+    Returns: the template name for an instance; otherwise _head_name's answer, "?" included.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = _head_name(t)
     it = instance_template(name)
     return it[1] if it is not None else name
 
 
 def _written_name(t) -> str:
-    """`t` as the source writes it, arguments included: `LinkedList[int32]`. An
-    instance reads its arguments from its type symbol (`ENVZN:LinkedList[int32]`); a
-    type that is not one shows its head and any `args`, as before."""
+    """Does:    spells `t` as the source writes it, arguments included: `LinkedList[int32]`.
+    When:    _dump_value, for the type shown after `@` on a SNAPSHOT line.
+    Expects: t: a ResolvedType.
+    Returns: for a template instance with a type symbol (`ENVZN:LinkedList[int32]`), the
+             unqualified written type read from that symbol; otherwise the source head name
+             followed by `[a,b]` over `t.args` when it has any, as before.
+    Mutates: nothing.
+    Fails:   falls back to the head-and-args spelling when the symbol cannot be read
+             (written_type raises ValueError).
+    Errors:  never.
+    """
     h = t.head if t.is_wrapper else t
     if instance_template(_head_name(t)) is not None and getattr(h, "symbol", None):
         try:
@@ -110,7 +130,19 @@ def _written_name(t) -> str:
 class DebugDumpMixin(_MixinBase):
     # ── entry points (called from lower_stmt) ──────────────────────────────
     def _dump_snapshot(self, s, bindings) -> "tuple[ir.IrStmt, ...]":
-        """IrSnapshot.dump: the header line, then every binding."""
+        """Does:    builds IrSnapshot.dump: the header line, then a line per binding.
+        When:    lower_stmt's _lower_SnapshotStmt.
+        Expects: s: the SnapshotStmt AST node. bindings: the in-scope IrBindings, from
+                 _capture_scope.
+        Returns: the DebugDump call statements as a tuple: `DebugDump.header("<file>:<line>")`,
+                 with ` in LABEL <chain>` added inside a labelled loop or block, then each
+                 binding's lines; () when _dump_enabled is False.
+        Mutates: nothing.
+        Fails:   returns () when the dump is disabled.
+        Errors:  none of its own; an error lowering a synthesized read propagates, and
+                 AssertionError when DebugDump lacks a method it calls: a compiler bug, never a
+                 user error.
+        """
         if not self._dump_enabled():
             return ()
         sp = _span(s)
@@ -121,9 +153,17 @@ class DebugDumpMixin(_MixinBase):
         return tuple(out)
 
     def _dump_file(self, path: str) -> str:
-        """The header's file, relative to the module's source base: never an absolute
-        path, which would bake the machine into the `.evir` as a literal (Brian,
-        2026-11-12). With no base, the file's own name."""
+        """Does:    names the header's file relative to the module's source base, never as an
+                 absolute path, which would bake the machine into the `.evir` as a literal.
+        When:    _dump_snapshot, building the header line.
+        Expects: path: the statement span's file, absolute, relative or "".
+        Returns: "<source>" for an empty path; the path relative to self._dump_src_base when the
+                 base is set and the path is absolute; otherwise an absolute path's own file name,
+                 or a relative path unchanged.
+        Mutates: nothing.
+        Fails:   falls back to the file name when relpath raises ValueError (no common root).
+        Errors:  never.
+        """
         import os
 
         base = getattr(self, "_dump_src_base", "")
@@ -137,7 +177,18 @@ class DebugDumpMixin(_MixinBase):
         return os.path.basename(path) if os.path.isabs(path) else path
 
     def _dump_failure(self, s, bindings) -> "tuple[ir.IrStmt, ...]":
-        """IrAssert.dump / IrUnreachable.dump: the scope, then the shadow stack."""
+        """Does:    builds IrAssert.dump / IrUnreachable.dump: the scope, then the shadow stack.
+        When:    lower_stmt's _lower_AssertStmt and _lower_UnreachableStmt.
+        Expects: s: the AssertStmt or UnreachableStmt AST node. bindings: the in-scope
+                 IrBindings, from _capture_scope.
+        Returns: the statements as a tuple: a `  --- scope at failure ---` line, each binding's
+                 lines, then `DebugDump.stack()`; () when _dump_enabled is False.
+        Mutates: nothing.
+        Fails:   returns () when the dump is disabled.
+        Errors:  none of its own; an error lowering a synthesized read propagates, and
+                 AssertionError when DebugDump lacks a method it calls: a compiler bug, never a
+                 user error.
+        """
         if not self._dump_enabled():
             return ()
         out = [self._dd_line(s, "  --- scope at failure ---")]
@@ -146,9 +197,21 @@ class DebugDumpMixin(_MixinBase):
         return tuple(out)
 
     def _dump_stacktrace(self, s) -> "tuple[ir.IrStmt, ...]":
-        """IrStacktrace.dump: the lexical LABEL chain (when inside one), then the
-        shadow stack. The chain is LEXICAL (where in the method this statement
-        sits) and the stack DYNAMIC (who called whom), so both are printed."""
+        """Does:    builds IrStacktrace.dump: the lexical LABEL chain (when inside one), then the
+                 shadow stack.
+        When:    lower_stmt's _lower_StacktraceStmt.
+        Expects: s: the StacktraceStmt AST node.
+        Returns: the statements as a tuple: a `LABEL <chain>` line when the statement sits inside
+                 a labelled loop or block, then `DebugDump.stack()`; () when _dump_enabled is
+                 False.
+        Mutates: nothing.
+        Fails:   returns () when the dump is disabled.
+        Errors:  none of its own; AssertionError when DebugDump lacks a method it calls: a
+                 compiler bug, never a user error.
+
+        The chain is LEXICAL (where in the method this statement sits) and the stack DYNAMIC
+        (who called whom), so both are printed.
+        """
         if not self._dump_enabled():
             return ()
         chain = self._label_chain_text()
@@ -158,23 +221,46 @@ class DebugDumpMixin(_MixinBase):
 
     # ── the lexical LABEL chain (pushed by builder.lower_stmt) ─────────────
     def _label_chain_text(self) -> str:
-        """`outer > inner`, or "" outside every labelled loop / block."""
+        """Does:    renders the lexical LABEL chain as `outer > inner`.
+        When:    _dump_snapshot and _dump_stacktrace; builder.lower_stmt pushes and pops the chain.
+        Expects: nothing; it reads self._label_chain.
+        Returns: the labels joined by ` > `, outermost first; "" outside every labelled loop or
+                 block.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return " > ".join(getattr(self, "_label_chain", ()) or ())
 
     # ── gating ─────────────────────────────────────────────────────────────
     def _dump_namespace_id(self):
-        """The universe's own TypeId for `DebugDump` (never hand-built — a hand-built
-        id misses the universe key), or None when this build's world has no such
-        namespace."""
+        """Does:    finds the universe's own TypeId for the kernel's `DebugDump` namespace, never
+                 a hand-built one (a hand-built id misses the universe key).
+        When:    _dump_enabled, and _dd_call for the owner of every generated call.
+        Expects: nothing; it reads self.u.
+        Returns: the TypeId; None when this build's world has no such namespace in module ENVZN.
+        Mutates: nothing.
+        Fails:   returns None when the kernel's DebugDump is not in the universe.
+        Errors:  never.
+        """
         tid = self.u.type_id(_DUMP_NAMESPACE)
         if tid.module != _DUMP_MODULE or not self.u.is_namespace(tid):
             return None
         return tid
 
     def _dump_enabled(self) -> bool:
-        """False inside DebugDump itself (its own lines must not dump), and when the
-        world has no kernel DebugDump to call (a bare unit-test snippet built
-        without the kernel): there is then nothing for a backend to emit."""
+        """Does:    decides whether a debug dump is built at all.
+        When:    _dump_snapshot, _dump_failure and _dump_stacktrace, first.
+        Expects: nothing; it reads self.u and self._cur_class.
+        Returns: False when the world has no kernel DebugDump to call (a bare unit-test snippet
+                 built without the kernel: there is then nothing for a backend to emit), and False
+                 inside the kernel's DebugDump itself (its own lines must not dump); True
+                 otherwise, including inside a class of another module that is also named
+                 DebugDump.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if self._dump_namespace_id() is None:
             return False
         cur = getattr(self, "_cur_class", None)
@@ -184,29 +270,74 @@ class DebugDumpMixin(_MixinBase):
 
     # ── node construction ──────────────────────────────────────────────────
     def _dd_stamp(self, node):
-        """The value shape `lower_expr` stamps on every expression it builds."""
+        """Does:    stamps a synthesized node with the value shape `lower_expr` stamps on every
+                 expression it builds.
+        When:    _dd_declared_call and _dd_pin, on the nodes they build directly.
+        Expects: node: a newly built IR expression.
+        Returns: the node itself when its shape is VALUE, otherwise a copy carrying
+                 `value_shape`.
+        Mutates: nothing; the input node is never changed.
+        Fails:   never.
+        Errors:  never.
+        """
         shape = classify_value_shape(node, self.u, ctx=self)
         if shape is not ValueShape.VALUE:
             node = _dc.replace(node, value_shape=shape)
         return node
 
     def _dd_ast(self, node, s):
-        """A synthesized AST node, positioned at the statement it serves. Every node
-        is stamped where it is CREATED — `stamp_like` positions one node, not its
-        children — so a read nested in a field access or a call still names a line."""
+        """Does:    positions a synthesized AST node at the statement it serves.
+        When:    _dd_lower, and _dump_bindings / _dump_value, on each read node they build.
+        Expects: node: a synthesized AST node. s: the debug statement's AST node.
+        Returns: `node` itself, stamped.
+        Mutates: node: its source file and line/column fields, set from `s` (stamp_like).
+        Fails:   leaves `node` unpositioned when `s` has no line.
+        Errors:  never.
+
+        Every node is stamped where it is CREATED (stamp_like positions one node, not its
+        children), so a read nested in a field access or a call still names a line.
+        """
         return stamp_like(node, s)
 
     def _dd_lower(self, ast_node, s):
-        """Lower a synthesized SOURCE expression through the ordinary path."""
+        """Does:    lowers a synthesized SOURCE expression through the ordinary path.
+        When:    every debug_dump site that needs a value: text, binding reads, IS VALID tests,
+                 `.re` / `.imag` reads, `INTO String`, and a method call's receiver.
+        Expects: ast_node: a synthesized AST expression. s: the debug statement's AST node.
+        Returns: the IR expression lower_expr builds for it.
+        Mutates: ast_node: positioned at `s` (see _dd_ast).
+        Fails:   never.
+        Errors:  none of its own; an error in lower_expr (IrBuildError for an untyped node)
+                 propagates.
+        """
         return self.lower_expr(self._dd_ast(ast_node, s))
 
     def _dd_text(self, s, text: str):
-        """A String literal, built as a source String literal is."""
+        """Does:    builds a String literal, the way a source String literal is built.
+        When:    _dump_snapshot (the header), _dd_line, _dump_value (a count's header and unit)
+                 and _dd_labels.
+        Expects: s: the debug statement's AST node. text: the literal's value.
+        Returns: the lowered String literal expression.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error in lower_expr propagates.
+        """
         return self._dd_lower(_AstStringLit(value=text), s)
 
     def _dd_call(self, s, name: str, args) -> "ir.IrExprStmt":
-        """`DebugDump.<name>(args)` as a statement — built as `_lower_MethodCallExpr`
-        builds a source call on a NAMESPACE receiver."""
+        """Does:    builds `DebugDump.<name>(args)` as a statement, as `_lower_MethodCallExpr`
+                 builds a source call on a NAMESPACE receiver.
+        When:    every generated dump line: _dump_snapshot (header), _dump_failure and
+                 _dump_stacktrace (stack), _dd_line, _dump_value (text, count) and
+                 _dump_primitive.
+        Expects: s: the debug statement's AST node. name: a DebugDump method. args: its lowered
+                 argument expressions, as many as that method declares.
+        Returns: an IrExprStmt around a NAMESPACE IrCall with no receiver.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  AssertionError when DebugDump declares no `name` taking len(args) arguments: a
+                 compiler bug, never a user error.
+        """
         sp = _span(s)
         args = tuple(args)
         call = self._dd_declared_call(
@@ -215,12 +346,21 @@ class DebugDumpMixin(_MixinBase):
         return ir.IrExprStmt(expr=call, span=sp)
 
     def _dd_declared(self, owner, name: str, arity: int):
-        """The declaration of `owner`'s method `name` taking `arity` arguments. The
-        overload index lists a name's declarations own first, up the EXTENDS chain,
-        so the first is the most-derived: an override shadows what it overrides.
-        Nothing is matched: these callees do not overload by type (`DebugDump`'s
-        names are unique; `size()` / `toString()` take nothing), and a callee with
-        no declaration is a compiler bug that fails here rather than guessing."""
+        """Does:    finds the declaration of `owner`'s method `name` taking `arity` arguments.
+        When:    _dd_declared_call, for every call this mixin writes.
+        Expects: owner: the declaring type, whose `name` keys self._method_overloads.
+                 name: the method name. arity: the number of arguments.
+        Returns: the first MethodDecl of that name with that many parameters. The overload index
+                 lists a name's declarations own first, up the EXTENDS chain, so the first is the
+                 most-derived: an override shadows what it overrides.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  AssertionError when no declaration matches: a compiler bug, never a user error.
+
+        Nothing is matched by type: these callees do not overload (`DebugDump`'s names are
+        unique; `size()` / `toString()` take nothing), and a callee with no declaration fails
+        here rather than guessing.
+        """
         cands = [
             m
             for m in (
@@ -235,8 +375,20 @@ class DebugDumpMixin(_MixinBase):
         return cands[0]
 
     def _dd_declared_call(self, recv, owner, name: str, args, kind, s):
-        """`recv.name(args)` (or `owner.name(args)` with no receiver), its callee and
-        its type taken from the declaration `_dd_declared` names."""
+        """Does:    builds `recv.name(args)` (or `owner.name(args)` with no receiver), its callee
+                 and its type taken from the declaration _dd_declared names.
+        When:    _dd_call (NAMESPACE calls on DebugDump) and _dd_method (instance calls).
+        Expects: recv: the lowered receiver, or None for a namespace call. owner: the declaring
+                 type. name: the method. args: the lowered arguments. kind: the ir.CallKind.
+                 s: the debug statement's AST node, for the span.
+        Returns: a stamped IrCall whose MethodId carries the declaration's parameter and return
+                 types (`params_declared=True`); its type is the declared return type, or void
+                 when there is none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  AssertionError from _dd_declared when no declaration matches: a compiler bug,
+                 never a user error.
+        """
         decl = self._dd_declared(owner, name, len(args))
         callee = MethodId(
             owner=owner,
@@ -259,20 +411,49 @@ class DebugDumpMixin(_MixinBase):
         return self._dd_stamp(call)
 
     def _dd_method(self, read, name: str, s):
-        """`read.name()` — a no-argument method of the value `read` reads, called on
-        the class that declares it (the owner `_lower_MethodCallExpr` takes for an
-        instance receiver)."""
+        """Does:    builds `read.name()`: a no-argument method of the value `read` reads, called on
+                 the class that declares it (the owner `_lower_MethodCallExpr` takes for an
+                 instance receiver).
+        When:    _dump_value: `size()` on a collection, `toString()` on a DynamicString.
+        Expects: read: the AST expression that reads the receiver. name: the method.
+                 s: the debug statement's AST node.
+        Returns: a stamped INSTANCE IrCall; the owner is the receiver head's backing class, else
+                 its declaration.
+        Mutates: read: positioned at `s` (see _dd_ast).
+        Fails:   never.
+        Errors:  none of its own; AssertionError from _dd_declared when the owner declares no
+                 such method: a compiler bug, never a user error.
+        """
         recv = self._dd_lower(read, s)
         head = recv.type.head if recv.type is not None else None
         owner = (head.backing or head.decl) if head is not None else None
         return self._dd_declared_call(recv, owner, name, (), ir.CallKind.INSTANCE, s)
 
     def _dd_line(self, s, text: str) -> "ir.IrExprStmt":
+        """Does:    builds `DebugDump.line("<text>")`, a line printed as written.
+        When:    _dump_failure, _dump_stacktrace and _dump_value (the @-forms, braces and
+                 `(empty)` lines).
+        Expects: s: the debug statement's AST node. text: the line's text.
+        Returns: the IrExprStmt _dd_call builds.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; AssertionError from _dd_call when DebugDump has no `line`: a
+                 compiler bug, never a user error.
+        """
         return self._dd_call(s, "line", (self._dd_text(s, text),))
 
     def _dd_pin(self, value, type_name: str, s):
-        """`value` as exactly `type_name` — an IrPrimCast when its type differs, the
-        node build_ir writes to pin an expression to a scalar type."""
+        """Does:    pins `value` to exactly the scalar `type_name`.
+        When:    _dump_value (a collection's size as int64) and _dump_primitive (each writer's
+                 argument type).
+        Expects: value: a lowered expression. type_name: a primitive type name. s: the debug
+                 statement's AST node, for the span.
+        Returns: `value` unchanged when it is already that PRIMITIVE type; otherwise a stamped
+                 IrPrimCast to it, the node build_ir writes to pin an expression to a scalar type.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if (
             value.type is not None
             and _head_name(value.type) == type_name
@@ -283,6 +464,17 @@ class DebugDumpMixin(_MixinBase):
 
     # ── the bindings ───────────────────────────────────────────────────────
     def _dump_bindings(self, s, bindings) -> list:
+        """Does:    builds the lines for every in-scope binding.
+        When:    _dump_snapshot and _dump_failure.
+        Expects: s: the debug statement's AST node. bindings: IrBindings from _capture_scope; a
+                 binding of kind "self" is a field of the receiver.
+        Returns: a list of statements: each binding's _dump_value lines, in binding order, at
+                 the first indent. A field is shown as `SELF.<name>` and read as `.name`; any
+                 other binding by its name, read as a variable.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a read propagates.
+        """
         out: list = []
         for b in bindings:
             if b.kind == "self":
@@ -297,10 +489,26 @@ class DebugDumpMixin(_MixinBase):
         return out
 
     def _dump_value(self, s, name, t, read, pad, depth, path) -> list:
-        """One value's lines (A.2, recursive). `read` is the SOURCE expression that
-        reads it (an AST node, lowered at each use); `pad` the text printed before
-        `name`; `path` the class names already open on this branch (cycle guard).
-        Same categories, order and text as the emitter's `_snapshot_emit_value`."""
+        """Does:    builds one value's lines (A.2, recursive): same categories, order and text as
+                 the emitter's `_snapshot_emit_value`.
+        When:    _dump_bindings, and itself for each field of a class value.
+        Expects: s: the debug statement's AST node. name: the label shown. t: the value's
+                 ResolvedType, or None. read: the SOURCE expression that reads it (an AST node,
+                 lowered at each use). pad: the text printed before `name`. depth: the nesting
+                 level. path: the class names already open on this branch (cycle guard).
+        Returns: a list of statements, by category: `name@?` with no type; `name@T[]` for a raw
+                 value array (elements never touched); a primitive's writer (_dump_primitive);
+                 `DebugDump.text` for String / DynamicString (a DynamicString through its
+                 `toString()`); for a sequence or map collection, IF IS VALID its `count` (size
+                 as int64, "items" or "pairs") ELSE a `(empty)` line; for a class this module
+                 declares, under depth 4 and not on `path`, IF IS VALID a `{`, each field's lines,
+                 `}` ELSE `(empty)`, skipping untyped, `__foreign__` and REFERENCE fields;
+                 otherwise the handle form `name@Type`.
+        Mutates: nothing.
+        Fails:   falls back to the handle form for a dependency's class, at the depth limit, on a
+                 cycle, and for a primitive with no DebugDump writer.
+        Errors:  none of its own; an error lowering a read propagates.
+        """
         if t is None:
             return [self._dd_line(s, f"{pad}{name}@?")]
         if t.kind in (TypeKind.ARRAY, TypeKind.FIXED_ARRAY, TypeKind.SSO_ARRAY):
@@ -371,11 +579,27 @@ class DebugDumpMixin(_MixinBase):
         return [self._dd_line(s, f"{pad}{name}@{_written_name(t)}")]
 
     def _dd_labels(self, s, pad, tname, name):
-        """The (pad, type, name) String arguments every value line takes."""
+        """Does:    builds the (pad, type, name) String arguments every value line takes.
+        When:    _dump_value (text values) and _dump_primitive.
+        Expects: s: the debug statement's AST node. pad: the indent text. tname: the type's
+                 source name. name: the label shown.
+        Returns: a 3-tuple of lowered String literals.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error in lower_expr propagates.
+        """
         return (self._dd_text(s, pad), self._dd_text(s, tname), self._dd_text(s, name))
 
     def _dd_guard(self, s, read, then_body, else_body) -> "ir.IrIf":
-        """`IF <read> IS VALID THEN <then_body> ELSE <else_body>`."""
+        """Does:    builds `IF <read> IS VALID THEN <then_body> ELSE <else_body>`.
+        When:    _dump_value, around a collection's count and a class value's fields.
+        Expects: s: the debug statement's AST node. read: the AST expression read and tested.
+                 then_body / else_body: the statements of each branch.
+        Returns: an IrIf with one clause and an ELSE body.
+        Mutates: read: positioned at `s` when the IS VALID test is lowered.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the test propagates.
+        """
         cond = self._dd_lower(_AstIsValidExpr(expr=read, negated=False), s)
         return ir.IrIf(
             clauses=(ir.IrClause(cond=cond, body=tuple(then_body)),),
@@ -384,9 +608,21 @@ class DebugDumpMixin(_MixinBase):
         )
 
     def _dump_primitive(self, s, name, tname, read, pad):
-        """A primitive value's line, by the primitive's kind; None for a kind with
-        no DebugDump writer (the C ABI boundary types), which then falls through to
-        the handle form as the emitter's ladder would have shown `<unprintable>`."""
+        """Does:    builds a primitive value's line, by the primitive's kind.
+        When:    _dump_value, for a PRIMITIVE type other than `opaque`.
+        Expects: s: the debug statement's AST node. name: the label shown. tname: the primitive's
+                 name. read: the AST expression that reads the value. pad: the indent text.
+        Returns: a one-statement list: `integer` (int64) or `wideInteger` (int128, over 64 bits)
+                 for a signed int; `unsignedInteger` (uint64) or `wideUnsigned` (uint128) for an
+                 unsigned int or binary; `real` (float64); `flag` (boolean); `codePoint` (uint32)
+                 for a char; `number`; `complex` with its `re` and `imag`; `bare` with the value
+                 `INTO String` for a decimal. None for a kind with no DebugDump writer.
+        Mutates: nothing.
+        Fails:   returns None for a kind with no writer (the C ABI boundary types), which then
+                 falls through to the handle form as the emitter's ladder would have shown
+                 `<unprintable>`.
+        Errors:  none of its own; an error lowering the read propagates.
+        """
         p = primitives.get(tname)
         kind = p.kind if p is not None else None
         width = p.bit_width if p is not None else None
@@ -453,9 +689,15 @@ class DebugDumpMixin(_MixinBase):
         return None
 
     def _dump_root_class(self, tname: str):
-        """The ROOT module's declaration of class `tname` (the module being lowered —
-        the emitter's `_root_class_index`), or None: a dependency's class, a
-        namespace, or no class at all."""
+        """Does:    finds the ROOT module's declaration of class `tname`: the module being lowered
+                 (the emitter's `_root_class_index`).
+        When:    _dump_value, deciding whether a class value's fields can be shown.
+        Expects: tname: the type's head name (a template instance's mangled name).
+        Returns: the ClassDecl; None for a dependency's class, a namespace, or no class at all.
+        Mutates: nothing.
+        Fails:   returns None when the root module declares no such class.
+        Errors:  never.
+        """
         cd = (getattr(self, "_root_class_decls", None) or {}).get(tname)
         if cd is None or getattr(cd, "is_namespace", False):
             return None

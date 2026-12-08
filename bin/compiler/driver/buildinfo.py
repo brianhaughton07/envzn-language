@@ -12,8 +12,7 @@ On a successful build the driver writes provenance into the *emitted output*
 
 The version is the component manifest's ``version``, EXACTLY as written —
 ``MAJOR.MINOR.PATCH+BUILD``, SemVer 2.0 with build metadata, every part written by
-the commit that changed the component (Brian, 2026-11-13; the scheme is in
-HANDOFF_component_versioning.md §1). A build computes no version of its own, so two
+the commit that changed the component. A build computes no version of its own, so two
 clones at one commit stamp the same version line. ``semver`` is that string parsed.
 
 What a build DOES compute stays, as facts beside the version and never in it:
@@ -23,10 +22,6 @@ What a build DOES compute stays, as facts beside the version and never in it:
   * ``subgroups`` — each subgroup's and file's commit activity since the tag
                  (``patch`` = commits that touched it, ``lastCommit``). Activity data;
                  a subgroup has no version.
-
-Until 2026-11-13 the version line was computed here instead — the manifest's
-MAJOR.MINOR, a git-counted PATCH and a zero-padded hex counter (``8.1.4+000264``)
-— so it disagreed with the manifest, and with itself across machines.
 
 Everything here is best-effort: a non-git / detached / CI environment degrades
 to a ``"local"`` / ``0`` provenance and never raises.
@@ -45,8 +40,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import ModuleManifest
 
-# Width of the build counter's hex spelling (`build.hex`). It was appended to every
-# version line until 2026-11-13; the counter is now a fact beside the version.
+# Width of the build counter's hex spelling (`build.hex`). The counter is a fact
+# beside the version, never part of it.
 COUNTER_HEX_WIDTH = 6
 
 
@@ -54,6 +49,15 @@ COUNTER_HEX_WIDTH = 6
 
 
 def _git(args, cwd):
+    """Does:    runs one git command and returns its trimmed output.
+    When:    every git query in this file: _last_version_tag, _comp_rel_prefix, _walk_commits
+             and compute_provenance's status, describe and rev-parse reads.
+    Expects: args: the git arguments, without `git`. cwd: the directory to run in.
+    Returns: stdout stripped of surrounding whitespace when git exits 0; None otherwise.
+    Mutates: nothing.
+    Fails:   returns None on a non-zero exit or any exception (no git, a bad cwd).
+    Errors:  never.
+    """
     try:
         r = subprocess.run(["git", *args], capture_output=True, text=True, cwd=str(cwd))
         return r.stdout.strip() if r.returncode == 0 else None
@@ -62,13 +66,28 @@ def _git(args, cwd):
 
 
 def _last_version_tag(cwd):
-    """Nearest reachable ``vMAJOR.MINOR`` tag, or None before any is created."""
+    """Does:    finds the nearest reachable `v<digit>...` tag.
+    When:    _walk_commits, to bound the commit range.
+    Expects: cwd: a directory inside the repository.
+    Returns: the tag name; None before any such tag exists or when git fails.
+    Mutates: nothing.
+    Fails:   returns None when there is no tag or no git.
+    Errors:  never.
+    """
     return _git(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"], cwd)
 
 
 def _comp_rel_prefix(folder):
-    """``folder`` relative to the repo root, e.g. ``kernel`` or
-    ``Networking`` — the prefix to strip from git-log paths. ``""`` if unknown."""
+    """Does:    computes `folder` relative to the repository root, e.g. `kernel` or
+             `Networking`: the prefix to strip from git-log paths.
+    When:    _walk_commits.
+    Expects: folder: the component's directory.
+    Returns: the relative path with `/` separators; "" when `folder` is the root or the
+             root is unknown.
+    Mutates: nothing.
+    Fails:   returns "" when git fails or the path cannot be made relative.
+    Errors:  never.
+    """
     root = _git(["rev-parse", "--show-toplevel"], folder)
     if not root:
         return ""
@@ -80,12 +99,18 @@ def _comp_rel_prefix(folder):
 
 
 def _walk_commits(folder, source_globs):
-    """One batched ``git log`` over the range, restricted to ``folder`` and to
-    the component's *source* files (``source_globs``, so generated headers,
-    ``.deferred`` snapshots, manifests, etc. never pollute the counts).
-
-    Returns ``(tag, [(short_sha, [component-relative source paths]), ...])``
-    newest-first. Range is ``<tag>..HEAD`` when a ``v*`` tag exists, else HEAD.
+    """Does:    runs one batched `git log` over the range, restricted to `folder` and to the
+             component's source files.
+    When:    compute_provenance.
+    Expects: folder: the component's directory. source_globs: basename patterns for its
+             source files, so generated headers, `.deferred` snapshots and manifests never
+             pollute the counts.
+    Returns: `(tag, [(short_sha, [component-relative source paths]), ...])`, newest first.
+             The range is `<tag>..HEAD` when a `v*` tag exists, else HEAD. Merges and
+             commits that touched no source file are left out.
+    Mutates: nothing.
+    Fails:   returns `(tag, [])` when git log fails.
+    Errors:  never.
     """
     tag = _last_version_tag(folder)
     rng = [f"{tag}..HEAD"] if tag else []
@@ -118,7 +143,16 @@ def _walk_commits(folder, source_globs):
 
 
 def _resolve_counter(out_dir):
-    """(counter, source). Env wins; else a local persisted ``<outdir>/.buildno``."""
+    """Does:    resolves the per-build counter: EV_BUILD_NUMBER, then GITHUB_RUN_NUMBER, then
+             a local persisted `<out_dir>/.buildno`.
+    When:    compute_provenance, once per component per process.
+    Expects: out_dir: the output directory, or None.
+    Returns: `(counter, source)`: the variable's value and its name when one holds digits;
+             else the incremented local count and "local"; `(0, "local")` with no out_dir.
+    Mutates: increments `<out_dir>/.buildno`, creating it and its directory as needed.
+    Fails:   an unreadable `.buildno` counts from 0; a failed write is ignored.
+    Errors:  never.
+    """
     for var in ("EV_BUILD_NUMBER", "GITHUB_RUN_NUMBER"):
         v = os.environ.get(var)
         if v and v.strip().isdigit():
@@ -144,14 +178,28 @@ def _resolve_counter(out_dir):
 
 
 def parse_semver(version):
-    """``{major, minor, patch}`` of a SemVer string, plus ``prerelease`` (after ``-``)
-    and ``build`` (after ``+``) when present. A part that is not a number reads as 0:
-    provenance is best-effort and never refuses a build."""
+    """Does:    splits a SemVer string into its numeric parts and its prerelease and build tails.
+    When:    compute_provenance, for the `semver` entry; tests/test_buildinfo_version.py.
+    Expects: version: the version string, possibly with a leading `v`/`V`, or None.
+    Returns: `{major, minor, patch}`, plus `prerelease` (after `-`) and `build` (after
+             `+`) when present. A part that is missing or not a number reads as 0.
+    Mutates: nothing.
+    Fails:   never refuses: provenance is best-effort and never refuses a build.
+    Errors:  never.
+    """
     core, _, build = (version or "").lstrip("vV").partition("+")
     core, _, prerelease = core.partition("-")
     parts = core.split(".")
 
     def _int(i):
+        """Does:    reads one dotted part of the version core as an int.
+        When:    parse_semver, for major, minor and patch.
+        Expects: i: the part's index.
+        Returns: the part's value; 0 when the part is missing or not a number.
+        Mutates: nothing.
+        Fails:   returns 0 instead of raising.
+        Errors:  never.
+        """
         try:
             return int(parts[i])
         except (IndexError, ValueError):
@@ -165,27 +213,18 @@ def parse_semver(version):
     return out
 
 
-# DEAD-CANDIDATE 2026-11-13 — the computed version line (manifest MAJOR.MINOR, a
-# git-counted PATCH, a zero-padded hex counter). The version is now the manifest's,
-# exactly as written. Remove after a clean full-suite run.
-# def _parse_major_minor(version):
-#     parts = (version or "").lstrip("vV").split(".")
-#     def _int(i):
-#         try:
-#             return int(parts[i])
-#         except Exception:
-#             return 0
-#     return _int(0), _int(1)
-
-
 def _matches(path, patterns):
+    """Does:    tests whether a changed file belongs to a subgroup.
+    When:    compute_provenance, for each file of each commit against each subgroup.
+    Expects: path: a component-relative path with `/` separators. patterns: the subgroup's
+             fnmatch patterns.
+    Returns: True when any pattern matches the whole path or its basename.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = path.rsplit("/", 1)[-1]
     return any(fnmatch.fnmatch(path, pat) or fnmatch.fnmatch(name, pat) for pat in patterns)
-
-
-# DEAD-CANDIDATE 2026-11-13 — assembled the computed version line; see parse_semver.
-# def _ver(major, minor, patch, counter):
-#     return f"{major}.{minor}.{patch}+{counter:0{COUNTER_HEX_WIDTH}x}"
 
 
 # ── the engine ──────────────────────────────────────────────────────────────
@@ -200,15 +239,24 @@ _PROVENANCE_CACHE: dict[tuple[str, str], dict] = {}
 def compute_provenance(
     component, folder, groups, manifest_version, *, out_dir=None, source_globs=("*.ev",)
 ):
-    """Assemble the full provenance dict for one component build.
-
-    ``groups`` maps a subgroup name to a list of fnmatch patterns (matched
-    against each changed file's component-relative path *and* basename).
-    ``source_globs`` limits accounting to the component's source files
-    (``*.ev`` for the kernel/modules, ``*.py`` for the compiler).
-
-    Cached per (component, folder) within the process so the counter is
-    resolved (and `.buildno` incremented) exactly once per build.
+    """Does:    assembles the full provenance dict for one component build: the manifest's
+             version, the build counter, git facts and per-subgroup commit activity.
+    When:    _write_kernel_buildinfo and _write_module_buildinfo, after a build;
+             compiler/version.py, for component "evc"; tests/test_buildinfo_version.py.
+    Expects: component: the component name. folder: its directory; the git walk is scoped
+             to it. groups: subgroup name -> fnmatch patterns, matched against each changed
+             file's component-relative path and basename. manifest_version: the version
+             exactly as written. out_dir: where `.buildno` lives, or None. source_globs:
+             the source files counted (`*.ev` for the kernel and modules, `*.py` for the
+             compiler).
+    Returns: the dict: component, version, semver, build {counter, hex, source}, git
+             {describe, commit, shortCommit, branch, tag, commitsSinceTag, dirty},
+             builtAt, languageVersion, subgroups. The cached dict on a repeat call.
+    Mutates: _PROVENANCE_CACHE, keyed on (component, resolved folder); `.buildno` through
+             _resolve_counter, so it is incremented exactly once per build.
+    Fails:   outside git: tag None, no commits, describe "unknown", empty commit and
+             branch, dirty False.
+    Errors:  never.
     """
     folder = Path(folder)
     key = (component, str(folder.resolve()))
@@ -287,6 +335,14 @@ def compute_provenance(
 
 
 def write_buildinfo_json(out_dir, data):
+    """Does:    writes `<out_dir>/buildinfo.json`.
+    When:    _write_module_buildinfo.
+    Expects: out_dir: the output directory. data: the provenance dict.
+    Returns: True when written; False on any failure.
+    Mutates: creates out_dir as needed and writes the file.
+    Fails:   returns False instead of raising.
+    Errors:  never.
+    """
     try:
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -297,14 +353,21 @@ def write_buildinfo_json(out_dir, data):
 
 
 def write_buildinfo_header(out_dir, component, data, *, file_stem=None, accessors=False):
-    """Write build provenance as a DECLARATION header plus a DEFINITION ``.c``
-    (``<stem>.hpp`` and ``<stem>.c``; the stem defaults to ``<component>_buildinfo``).
+    """Does:    writes build provenance as a DECLARATION header plus a DEFINITION `.c`:
+             `<stem>.hpp` and `<stem>.c`.
+    When:    _write_kernel_buildinfo, with stem `EV_buildinfo_data` and accessors on.
+    Expects: out_dir: the output directory. component: the component name. data: the
+             provenance dict. file_stem: the stem, default `<component>_buildinfo`.
+             accessors: whether to emit the `extern "C"` accessors.
+    Returns: the `.c` path when `accessors` is set (the caller appends it to the compile
+             list), else True; False on any failure.
+    Mutates: creates out_dir as needed and writes both files.
+    Fails:   returns False instead of raising: provenance never fails a build.
+    Errors:  never.
+
     The text comes from cxx_emit/buildinfo_header.render_buildinfo_header_pair,
     which explains why it is a pair.
-
-    Returns the path of the generated ``.c`` when ``accessors`` is set (the caller
-    appends it to the compile list), else True; False on any failure, since
-    provenance is best-effort and never fails a build."""
+    """
     from compiler.cxx_emit.buildinfo_header import render_buildinfo_header_pair
 
     try:
@@ -322,27 +385,38 @@ def write_buildinfo_header(out_dir, component, data, *, file_stem=None, accessor
         return False
 
 
-# ── Writing a build's provenance (moved out of module_driver.py, Phase 3 of 11) ──
+# ── Writing a build's provenance ─────────────────────────────────────────────
 
 
 def _write_kernel_buildinfo(out_dir: Path, kernel_root: Path) -> None:
-    """Write `EV_buildinfo_data.hpp` — the kernel's build-provenance constants and
-    their `extern "C"` accessors, which BuildInfo.ev's FOREIGN BIND reaches.
+    """Does:    writes `EV_buildinfo_data.hpp` and its `.c`: the kernel's build-provenance
+             constants and their `extern "C"` accessors, which BuildInfo.ev's FOREIGN BIND
+             reaches.
+    When:    driver/pipeline.py, after the kernel's emitted units are written.
+    Expects: out_dir: where artifacts land. kernel_root: the kernel's module ROOT, holding
+             `ENVZN.json`; the same directory for a flat kernel.
+    Returns: nothing.
+    Mutates: the provenance cache and `.buildno` (compute_provenance); the two files in
+             out_dir.
+    Fails:   does nothing on any failure (a missing git, an unreadable manifest, a full
+             disk), leaving the previous header in place. Without a manifest the version
+             is "1.0.0" and there are no subgroups.
+    Errors:  never.
+
     ENVZN.hpp #includes it before `namespace ENVZN`. The content changes every
     build (counter, timestamp); tests/golden_normalize.py blanks it so
-    run_golden stays byte-identical. Best-effort: never raises.
+    run_golden stays byte-identical.
 
     This is provenance, not emission, which is why the driver writes it after
     the kernel's emitted units rather than the emitter writing it among them.
 
-    `kernel_root` is the module ROOT and `out_dir` is where artifacts land; for
-    a flat kernel they are the same directory. The split matters twice: the
-    manifest lives at the root, and `compute_provenance`'s git walk is scoped to
-    `folder=` — pointing it at `build/` would silently report a component with
-    zero sources. `folder=` must ALSO stay identical to what
-    `_write_module_buildinfo` passes for component "ENVZN", because the
-    provenance cache is keyed on `(component, folder)` and a divergence
-    double-increments the build counter."""
+    The root/out_dir split matters twice: the manifest lives at the root, and
+    `compute_provenance`'s git walk is scoped to `folder=` — pointing it at `build/`
+    would silently report a component with zero sources. `folder=` must ALSO stay
+    identical to what `_write_module_buildinfo` passes for component "ENVZN",
+    because the provenance cache is keyed on `(component, folder)` and a divergence
+    double-increments the build counter.
+    """
     try:
         manifest_version: str = "1.0.0"
         source_groups: dict[str, list[str]] = {}
@@ -370,12 +444,21 @@ def _write_kernel_buildinfo(out_dir: Path, kernel_root: Path) -> None:
 
 
 def _write_module_buildinfo(out_dir: Path, folder: Path, manifest: ModuleManifest) -> None:
-    """Write `<out_dir>/buildinfo.json` after a successful build — build
-    provenance (git describe + counter) to the *output* side, never back into
-    the tracked source manifest (the lesson of the retired GIT/BUILD stamp-back).
-    `buildinfo.json` + the local `.buildno` counter are gitignored, so this is
-    safe even for flat modules whose out_dir is the tracked source folder.
-    Best-effort: a non-git environment degrades gracefully and never raises."""
+    """Does:    writes `<out_dir>/buildinfo.json` after a successful build: provenance (git
+             describe, counter) plus the compiler's version.
+    When:    driver/module_build.py, at the end of a module build.
+    Expects: out_dir: the output directory. folder: the module folder. manifest: the
+             module's manifest, for its name, version and groups.
+    Returns: nothing.
+    Mutates: the provenance cache and `.buildno` (compute_provenance); writes the file.
+    Fails:   does nothing on any failure; a non-git environment degrades gracefully.
+    Errors:  never.
+
+    Provenance goes to the *output* side, never back into the tracked source manifest
+    (a stamp written back there would dirty the tree on every build). `buildinfo.json` + the local
+    `.buildno` counter are gitignored, so this is safe even for flat modules whose
+    out_dir is the tracked source folder.
+    """
     try:
         from compiler.common import ces
 

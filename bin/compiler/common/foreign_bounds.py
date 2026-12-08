@@ -8,17 +8,18 @@
 # Module:   compiler.common.foreign_bounds
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   gh #412. A native array crosses a FOREIGN BIND as a bare element pointer,
+#   A native array crosses a FOREIGN BIND as a bare element pointer,
 #   and a pointer carries no length. This module is the ONE statement of the
 #   rule that decides, from the binding alone, how the C side knows where each
 #   1-D array argument ends — and therefore what the caller's side checks
-#   before the call (ENVZN_CONSTITUTION.md §I.N.ii, bind-spec.md §4.2).
+#   before the call (ENVZN_CONSTITUTION.md §I.N.ii).
 #
 #   Pure: it reads a list of `BindParam` descriptors and returns one
 #   `ArrayBound` per classified array. Both consumers adapt their own
 #   representation to `BindParam` — the analyzer (an AST `TypeRef`, which
-#   reports UNBOUNDED as E2154) and the C++ emitter (an EvIR `ResolvedType`,
-#   which lowers the checks). Neither re-derives any part of the rule.
+#   reports UNBOUNDED as E2154) and build_ir
+#   (`normalize_foreign_ops.foreign_bind_facts`, an EvIR `ResolvedType`, which
+#   records the bounds the backend lowers). Neither re-derives any part of it.
 #
 # ── The rule ─────────────────────────────────────────────────────────────────
 #   1. A LENGTH is an integer-typed scalar parameter whose name says so
@@ -34,7 +35,7 @@
 #      integer scalar or integer-element array) · UNBOUNDED.
 #   N-D arrays and `String[]` are never classified.
 # ─────────────────────────────────────────────────────────────────────────────
-"""The FOREIGN BIND array-bounds rule (gh #412), stated once."""
+"""The FOREIGN BIND array-bounds rule, stated once."""
 
 from __future__ import annotations
 

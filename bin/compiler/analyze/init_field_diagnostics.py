@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/init_field_diagnostics.py — Phase 1 null-safety (E2079)
+# compiler/analyze/init_field_diagnostics.py — INIT field null-safety (E2079)
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.init_field_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Phase 1 of the null-safety analyzer (2026-05-14 plan). Fire E2079
+#   The INIT half of the null-safety analyzer. Fire E2079
 #   when a class-typed instance field on `C` is never assigned in some
 #   INIT body of `C`. The first method call on an unassigned field
 #   crashes at runtime; catching the missing assignment at compile
@@ -23,11 +23,11 @@
 #   instance), FOREIGN_TYPE (opaque payload), String (kernel auto-
 #   inits `""` before INIT per §Class Field Initialization).
 #
-#   `is_optional` is no longer a skip (Phase 1, 2026-05-14): under the
-#   new "EMPTY allowed on class fields without ?" model, `T` and `T?`
+#   `is_optional` is not a skip: under the
+#   "EMPTY allowed on class fields without ?" model, `T` and `T?`
 #   carry the same set of states for class T — the dev must make the
 #   intent explicit in INIT, even when "leave it EMPTY" is the
-#   intention (`.field = EMPTY`). The explicit assignment feeds Phase 2
+#   intention (`.field = EMPTY`). The explicit assignment feeds the
 #   (E2080) flow-sensitive read-enforcement.
 #
 #   The check is not flow-sensitive: any `.f` assignment anywhere in
@@ -47,11 +47,6 @@
 #   ─ Tracked-field selection
 #       _fields_requiring_init(c, class_names)
 #       _type_name(t)                       — display helper
-#
-#   ─ Assignment-collection walkers
-#       _collect_assigned_fields(stmts)     — public to the entry
-#       _collect_from_stmt(stmt, out)       — single-stmt dispatch
-#       _collect_from_stmts(stmts, out)     — list dispatch
 # ─────────────────────────────────────────────────────────────────────────────
 """INIT field-initialization diagnostic (E2079).
 
@@ -86,11 +81,6 @@ from typing import TYPE_CHECKING
 from compiler.common import ces
 from compiler.common import primitives
 from compiler.analyze.control_flow_scope import index_for, owned
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired INIT walk below.
-# from compiler.common.ast_nodes import (
-#     SelfAssignStmt, IfStmt, WhileStmt, ForInStmt,
-#     MatchStmt, BlockStmt, TryStmt,
-# )
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
@@ -99,18 +89,32 @@ if TYPE_CHECKING:
 def diagnose_init_field_assignment(
     program: "Program", dep_programs: "dict[str, object] | None" = None, index=None
 ) -> None:
-    """Walk every class's INITs; fire E2079 on class-typed non-REFERENCE
-    non-storage instance fields that have no assignment in the INIT
-    body.
+    """Does:    rejects an INIT that never assigns a field which must be initialized: a
+             class-typed (or interface-typed), non-REFERENCE, non-storage instance field.
+    When:    the analyzer pipeline's init-field pass (pipeline_definition, given the
+             dependencies' Programs from compile_module's wiring); also test_oop_family_reach.
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs by name,
+             or None; their classes join the tracked handle and VALUE CLASS names. index: the
+             node index, or None to build one.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_initialized, for a class with no field to
+             track, and for one whose every INIT assigns every tracked field. Prints a
+             `[E2079]` context line naming class, field and type to stderr before reporting.
+    Fails:   skips a class that tracks fields but declares no INIT at all (an auto-default
+             constructor is synthesized), and does not vouch it.
+    Errors:  E2079 for the first tracked field an INIT never assigns, anchored at the field's
+             declaration; fatal, so the build fails. With no CES engine, a ValueError.
 
-    Phase 6 (null-safety, 2026-05-14): `class_names` now includes
-    classes defined in dep modules in addition to local-program
-    classes. Without this, fields like `String name` in non-ENVZN
-    modules were silently skipped (String lives in ENVZN as a dep
-    when the current program isn't ENVZN itself). Pass `dep_programs`
-    from `compile_module`'s analyzer-phase wiring.
+    Not flow-sensitive: any `.f` assignment anywhere in the INIT body counts, inside an IF
+    branch included; a write inside a LAMBDA does not, because a lambda declared in an INIT
+    does not run there. The writes are read off the shared node index, so
+    every statement form is covered (VALUE MATCH, REPEAT, UNTIL, DO, the C-style FOR,
+    SYNCHRONIZED); a form left out would report a field assigned in the INIT as never
+    assigned. The tracked names include the dependency
+    modules' classes; without them, fields like `String name` outside ENVZN were silently
+    skipped. The tracked set is every nullable handle type: a non-VALUE class or an interface.
     """
-    # Every nullable handle type: a non-VALUE class or an interface (gh #558).
+    # Every nullable handle type: a non-VALUE class or an interface.
     from compiler.analyze.field_validity_diagnostics import handle_type_names
 
     class_names = handle_type_names(program, dep_programs)
@@ -121,14 +125,21 @@ def diagnose_init_field_assignment(
         if getattr(c, "is_value_class", False)
     }
     program_src = getattr(program, "source_file", "")
-    # Every `.field = …` in an executable body, off the shared node index
-    # (Phase 7 step 5); a write inside a LAMBDA is left out, because a lambda
-    # declared in an INIT does not run there. The walk this replaces read
-    # `elseif_clauses` (the field is `elif_clauses`) and `BlockStmt.stmts` (it
-    # is `body`), and had no arm for VALUE MATCH, REPEAT, UNTIL, DO, the C-style
-    # FOR or SYNCHRONIZED — every one a field assigned in the INIT reported as
-    # never assigned.
+    # Every `.field = …` in an executable body, off the shared node index, so
+    # every statement form is covered; a write inside a LAMBDA is left out,
+    # because a lambda declared in an INIT does not run there.
     self_assigns = owned(index_for(program, index, program_src), "SelfAssignStmt", lambdas=False)
+    # DEAD-CANDIDATE 2026-12-08 the AUTO-clone template exemption below let a
+    # zero-argument INIT leave a type-parameter field EMPTY, but a plain T field reads
+    # as always present, so nothing asks for IS VALID and `e.held->bump()` on such an
+    # instance faults at a null address. Remove after a clean full run:
+    # templates = {
+    #     t.name: t
+    #     for p in [program, *(dep_programs or {}).values()]
+    #     for t in list(getattr(p, "classes", []) or [])
+    #     + list(getattr(p, "published_templates", []) or [])
+    #     if getattr(t, "type_params", None)
+    # }
     for c in program.classes:
         target_fields = _fields_requiring_init(c, class_names, value_class_names)
         if not target_fields:
@@ -177,9 +188,62 @@ def diagnose_init_field_assignment(
         _vouch_initialized(program, c)  # every INIT assigned every one
 
 
+# DEAD-CANDIDATE 2026-12-08 the exemption let a zero-argument INIT of an AUTO-clone
+# template leave a type-parameter field EMPTY; a plain T field reads as always present,
+# so a later `e.held->bump()` faults at a null address. Remove after a clean full run:
+# def _auto_clone_template_slot(cls, init, field, templates=None) -> bool:
+#     """Does:    tells whether a field may stay EMPTY after one INIT because the class's
+#              generated clone() fills it: a type-parameter field of a template with an
+#              `AUTO METHOD clone()`, left by its zero-argument INIT.
+#     When:    diagnose_init_field_assignment, for each tracked field an INIT does not assign.
+#     Expects: cls: the ClassDecl, a template or an instantiation of one. init: one of its
+#              INITs. field: the unassigned field. templates: the generic declarations by bare
+#              name, which an instantiation's `template_id` is looked up in, or None.
+#     Returns: True only when all hold: the class is a template, or an instantiation of one;
+#              the field is declared, in the template, with one of its type parameters as its
+#              type; the INIT takes no parameter; and the class declares
+#              `AUTO METHOD clone()`. False otherwise.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  never.
+#
+#     That INIT is the one the generated clone() constructs through before it overwrites
+#     every field with a clone of the source's, so the EMPTY it leaves is never observed
+#     through a clone. Every other INIT, field and class keeps E2079.
+#     """
+#     generic = cls
+#     tid = getattr(cls, "template_id", None)
+#     if tid and not getattr(cls, "type_params", None):
+#         bare = str(tid).rsplit(":", 1)[-1]
+#         generic = (templates or {}).get(bare)
+#         if generic is None:
+#             return False
+#     tparams = set(getattr(generic, "type_params", None) or [])
+#     declared = next(
+#         (g for g in getattr(generic, "fields", None) or [] if g.name == field.name), None
+#     )
+#     ftype = getattr(declared, "type", None)
+#     if not tparams or getattr(ftype, "name", None) not in tparams:
+#         return False
+#     if getattr(ftype, "is_array", False) or getattr(init, "params", None):
+#         return False
+#     return any(
+#         getattr(m, "is_auto", False) and getattr(m, "name", None) == "clone"
+#         for m in getattr(cls, "methods", None) or []
+#     )
+
+
 def _vouch_initialized(program, cls) -> None:
-    """CLASS_FIELDS_INITIALIZED: E2079 found every class-typed field assigned in
-    every INIT, or the class has none (Phase 9 of 11, step 4)."""
+    """Does:    vouches CLASS_FIELDS_INITIALIZED on a class: E2079 found every tracked field
+             assigned in every INIT, or the class has none.
+    When:    diagnose_init_field_assignment, on both positive branches.
+    Expects: program: the Program, possibly carrying a verdict_ledger. cls: the ClassDecl.
+    Returns: nothing.
+    Mutates: the verdict ledger, recording the claim with source "init_field_assignment".
+    Fails:   does nothing when there is no ledger, the class has no entry, or the entry does
+             not owe the claim.
+    Errors:  none of its own; an error from vouch propagates.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -196,18 +260,26 @@ def _vouch_initialized(program, cls) -> None:
 def _fields_requiring_init(
     c, class_names: set[str], value_class_names: "frozenset[str] | set[str]" = frozenset()
 ) -> list:
-    """Return the subset of `c.fields` that must be assigned in every
-    INIT — class-typed, non-REFERENCE, non-storage.
+    """Does:    picks the fields of a class that every INIT must assign.
+    When:    diagnose_init_field_assignment, once per class.
+    Expects: c: a ClassDecl. class_names: the nullable handle type names (non-VALUE classes and
+             interfaces). value_class_names: the VALUE CLASS names.
+    Returns: the fields whose type names a member of class_names, in declaration order;
+             CONSTANT, REFERENCE, FOREIGN_TYPE, untyped and array fields are left out, as are
+             the always-present containers (I.D.vii.b, auto-initialized before INIT runs,
+             I.E.e.i) and VALUE CLASS fields (they auto-default-construct). Empty when none
+             qualify.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Phase 1 of the null-safety analyzer (2026-05-14): the `is_optional`
-    skip was removed. Under the new "EMPTY allowed on class fields
-    without ?" model, `T` and `T?` carry the same set of states for
-    class T — both can hold EMPTY at runtime. The dev must therefore
-    make initial state explicit in INIT, even when the intent is
-    "leave it EMPTY" — write `.field = EMPTY` rather than relying on
-    the implicit default. This forces the intent into the source and
-    feeds the per-INIT initial-state computation that Phase 2's
-    flow-sensitive read-enforcement pass (E2080) consumes.
+    There is no `is_optional` skip: under
+    the "EMPTY allowed on class fields without ?" model, `T` and `T?` carry the same states
+    for class T, so the developer writes `.field = EMPTY` rather than relying on the
+    implicit default. That puts the intent in the source and feeds the per-INIT initial
+    state that the flow-sensitive read-enforcement pass (E2080) consumes. The
+    always-present test reads the shared set: it was a bare `t.name == "String"`, and the
+    missing ByteBuffer half made I.E(e.i)'s own example uncompilable.
     """
     out = []
     for f in getattr(c, "fields", []) or []:
@@ -222,18 +294,15 @@ def _fields_requiring_init(
             continue
         if getattr(t, "is_array", False):
             continue
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set (the `{T}` shorthand left in #16):
-        # if getattr(t, "is_brace", False):
-        #     continue
         # The ALWAYS-PRESENT containers (I.D.vii.b) are auto-initialized to
         # their default before INIT runs (I.E.e.i), so requiring an INIT
         # assignment would contradict the auto-init guarantee. Read the shared
         # set: this was a bare `t.name == "String"`, and the missing ByteBuffer
-        # half made I.E(e.i)'s own example uncompilable (gh #209).
+        # half made I.E(e.i)'s own example uncompilable.
         if t.name in primitives.always_present_type_names():
             continue
         # Class-typed test: the type's name is in the class catalog
-        # (local + dep modules via Phase 6 dep_programs extension).
+        # (local + dep modules, via dep_programs).
         if t.name not in class_names:
             continue
         # A VALUE CLASS field auto-default-constructs (it is value-semantics, never
@@ -246,73 +315,14 @@ def _fields_requiring_init(
 
 
 def _type_name(t) -> str:
-    """Display-only TypeRef name extractor — `?` when absent or unnamed."""
+    """Does:    reads a TypeRef's name for display.
+    When:    diagnose_init_field_assignment, in the E2079 context line and message.
+    Expects: t: a TypeRef, or None.
+    Returns: its name; "?" for None or a TypeRef with no name attribute.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return "?"
     return getattr(t, "name", "?")
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the hand-rolled INIT walk E2079 used before the node index
-# (Phase 7 step 5). Replaced by `control_flow_scope.owned`; remove after a clean full-suite run.
-# def _collect_assigned_fields(stmts) -> set[str]:
-#     """Walk an INIT body and collect the names of all fields assigned
-#     via `.f = ...` / `.f := ...` / `.f =@ ...`. Recursively descends
-#     into nested blocks (IF/ELSE bodies, WHILE bodies, MATCH arms,
-#     TRY/CATCH bodies, etc.) so a conditional assignment counts.
-#     """
-#     out: set[str] = set()
-#     if not stmts:
-#         return out
-#     for s in stmts:
-#         _collect_from_stmt(s, out)
-#     return out
-#
-# def _collect_from_stmt(stmt, out: set[str]) -> None:
-#     """Add the outer SELF-field name to `out` when `stmt` is a
-#     SelfAssignStmt; otherwise recurse into nested blocks."""
-#     if stmt is None:
-#         return
-#     if isinstance(stmt, SelfAssignStmt):
-#         # `.field <op> rhs`. Even chained-LHS forms record the OUTER
-#         # field as touched — `.head.next = x` initializes `.head` in
-#         # the sense that the field was reached. (Chained writes after
-#         # an empty .head would segfault, but that's a separate concern.)
-#         out.add(stmt.field)
-#         return
-#     if isinstance(stmt, IfStmt):
-#         # Walk if + elseifs + else for any branch-assignment.
-#         if getattr(stmt, "if_clause", None) is not None:
-#             _collect_from_stmts(getattr(stmt.if_clause, "body", []) or [], out)
-#         for ec in (getattr(stmt, "elseif_clauses", None) or []):
-#             _collect_from_stmts(getattr(ec, "body", []) or [], out)
-#         _collect_from_stmts(getattr(stmt, "else_body", None) or [], out)
-#         return
-#     if isinstance(stmt, WhileStmt):
-#         _collect_from_stmts(getattr(stmt, "body", None) or [], out)
-#         return
-#     if isinstance(stmt, ForInStmt):
-#         _collect_from_stmts(getattr(stmt, "body", None) or [], out)
-#         return
-#     if isinstance(stmt, MatchStmt):
-#         for arm in (getattr(stmt, "when_clauses", None) or []):
-#             _collect_from_stmts(getattr(arm, "body", None) or [], out)
-#         return
-#     if isinstance(stmt, BlockStmt):
-#         _collect_from_stmts(getattr(stmt, "stmts", None) or [], out)
-#         return
-#     if isinstance(stmt, TryStmt):
-#         _collect_from_stmts(getattr(stmt, "body", None) or [], out)
-#         for cc in (getattr(stmt, "catch_clauses", None) or []):
-#             _collect_from_stmts(getattr(cc, "body", None) or [], out)
-#         _collect_from_stmts(getattr(stmt, "finally_body", None) or [], out)
-#         return
-#     # Other statement shapes (ReturnStmt, VarDecl, AssignStmt
-#     # on a local, etc.) don't touch SELF fields directly, so they don't
-#     # contribute to the assigned-fields set.
-#
-# def _collect_from_stmts(stmts, out: set[str]) -> None:
-#     """Dispatch each statement in `stmts` to `_collect_from_stmt`."""
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         _collect_from_stmt(s, out)

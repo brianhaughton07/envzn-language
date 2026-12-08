@@ -1,12 +1,14 @@
-# compiler/common/template_names.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/template_names.py — the type symbol of a template instance
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
-"""The §9 type symbol of a template instantiation, and the questions asked of it.
+"""The type symbol of a template instantiation, and the questions asked of it.
 
-An instantiation's name is its TYPE SYMBOL (template-monomorphization design §9):
+An instantiation's name is its TYPE SYMBOL:
 
     module:Type[typeargs]          ENVZN:Array[ENVZN:String]
                                    lib:Pair[int32,ENVZN:String]
@@ -19,11 +21,11 @@ An instantiation's name is its TYPE SYMBOL (template-monomorphization design §9
 No lexer reads this string and no authored name can equal it (`:` and `[` cannot
 appear in an identifier), so it can be the in-memory name of the instance itself.
 Every other rendering — the C++ identifier, the file name, the include guard — is
-derived from it in `cxx_emit/names.py`, never from the instance's `TypeId.module`,
-which is the CONSUMING module (design §9: "the mangler must read template_id").
+derived from it (`instance_names`, `cxx_emit/names`), never from the instance's `TypeId.module`,
+which is the CONSUMING module: the mangler must read template_id.
 
-A module is never blank: every type the compiler holds carries one (17473c20e),
-so a name with no module is a bug upstream, and `symbol` refuses it.
+A module is never blank: every type the compiler holds carries one,
+so a name with no module is a bug upstream, and `mangled_name` refuses it.
 """
 
 from __future__ import annotations
@@ -58,9 +60,8 @@ class InstanceNameError(ValueError):
 
 
 def mangled_name(module: str | None, template: str, args, declared_in: dict) -> str:
-    """Does:    builds the §9 type symbol `module:template[args]` for one instantiation: the
-             producer of the name (design §6.3.1 item 1: "`mangled_name` (moved to the `:`
-             form)").
+    """Does:    builds the type symbol `module:template[args]` for one instantiation: the
+             producer of the name.
     When:    templates/substitute.instantiate, templates/methods._request_class_member and
              type_hierarchy._edge_names_instance, naming an instance.
     Expects: module: the template's HOME module, never blank. template: its bare name.
@@ -81,13 +82,13 @@ def mangled_name(module: str | None, template: str, args, declared_in: dict) -> 
 # A native array argument is named by the SELECTOR the backends share — the C++
 # emitter writes every `T[]` as `ENVZN::EvArray<elem>` (`cxx_emit/type_lowering`),
 # and clang picks `_ValueArray`/`_ObjectArray` from the element; LLVM has one
-# `%EvArr`. The symbol is the array's identity, never its backing (#435):
+# `%EvArr`. The symbol is the array's identity, never its backing:
 # `Queue[int32[]]` is `ENVZN:Queue[ENVZN:EvArray[int32]]`.
 _ARRAY_SELECTOR = ("ENVZN", "EvArray")
 ARRAY_SELECTOR = _ARRAY_SELECTOR  # read by the checks that resolve instance names
 
 # A runtime-shape N-D argument (`float64[,]`) is named by a selector that carries
-# its RANK in the name — `ENVZN:NdArray2[float64]` — because the §9 grammar has a
+# its RANK in the name — `ENVZN:NdArray2[float64]` — because the symbol grammar has a
 # slot for types, not values, and the rank is all that distinguishes two
 # runtime-shape arrays of one element (the extents are runtime data). A pre-sized
 # `T[N+]` is the heap `EvArray` a `T[]` is, the N only its starting capacity, so it
@@ -132,12 +133,12 @@ def is_native_selector(module, name) -> bool:
 
 class FixedArrayArgumentError(InstanceNameError):
     """A fixed-size array (`T[N]`, `T[3,4]`) as a type argument. Its extents are
-    part of its type and inline in its storage, and no symbol slot holds them; the
-    use site reports E2163 (`templates.diagnostics`)."""
+    part of its type and inline in its storage, and no symbol slot holds them;
+    analyze/templates/substitute skips such an instance and records it as undecided."""
 
 
 def _arg(t, declared_in: dict) -> Sym:
-    """Does:    names one type argument as its §9 Sym: a primitive bare, a declared type by its
+    """Does:    names one type argument as its Sym: a primitive bare, a declared type by its
              own module, `T[]` and `T[N+]` as `ENVZN:NativeArray[elem]`, a runtime-extent `T[,]`
              as `ENVZN:NdArray<rank>[elem]`, `UNSAFE.HANDLE` whole.
     When:    mangled_name, for each argument; templates/methods (instantiate_method,
@@ -147,8 +148,8 @@ def _arg(t, declared_in: dict) -> Sym:
     Returns: the Sym, its arguments named the same way at every depth.
     Mutates: nothing; an array is unwrapped through dataclasses.replace copies.
     Fails:   never quietly; every refusal is raised.
-    Errors:  FixedArrayArgumentError for `T[N]` or `T[3,4]`, whose extents the §9 grammar has no
-             slot for (#435); InstanceNameError for an argument with no name, or a declared
+    Errors:  FixedArrayArgumentError for `T[N]` or `T[3,4]`, whose extents the instance-name
+             grammar has no slot for; InstanceNameError for an argument with no name, or a declared
              type whose module is neither written nor in `declared_in`.
     """
     name = getattr(t, "name", None)
@@ -157,8 +158,8 @@ def _arg(t, declared_in: dict) -> Sym:
     if getattr(t, "fixed_dims", None) or (
         getattr(t, "is_ndarray", False) and getattr(t, "nd_dims", None)
     ):
-        # `T[N]` and `T[3,4]`: the extents are values the §9 grammar has no slot
-        # for — refused, never named after their element (#435).
+        # `T[N]` and `T[3,4]`: the extents are values the instance-name grammar has
+        # no slot for — refused, never named after their element.
         raise FixedArrayArgumentError(
             f"type argument {name!r}: a fixed-size array cannot be a template argument"
         )
@@ -166,8 +167,8 @@ def _arg(t, declared_in: dict) -> Sym:
         # A runtime-extent `T[,]` is NAMED by its rank, `NdArray2[elem]`, because the
         # rank is part of its type: `Cell[float64[,]]` and `Cell[float64[,,]]` are two
         # instances, as the developer wrote them, and `display` / IDENTITY show the
-        # spine back (Brian, 2026-11-04). Its STORAGE is `NativeNdArray[elem]` whatever
-        # the rank (§19.2) — that instance is named by `collect._native_backing`, not here.
+        # spine back. Its STORAGE is `NativeNdArray[elem]` whatever the rank — that
+        # instance is named by `substitute._native_backing`, not here.
         elem = dataclasses.replace(t, is_ndarray=False, nd_dims=[], nd_rank=0, nd_dim_exprs=[])
         nd_module, nd_name = nd_selector(getattr(t, "nd_rank", 0))
         return Sym(nd_module, nd_name, (_arg(elem, declared_in),))
@@ -179,10 +180,8 @@ def _arg(t, declared_in: dict) -> Sym:
             if getattr(t, "element", None) is not None
             else dataclasses.replace(t, is_array=False, element=None)
         )
-        # A 1-D array IS `NativeArray[elem]` (§19.2).
+        # A 1-D array IS `NativeArray[elem]`.
         return Sym("ENVZN", "NativeArray", (_arg(elem, declared_in),))
-        # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-        # return Sym(*_ARRAY_SELECTOR, (_arg(elem, declared_in),))
     if (
         "UNSAFE" in (getattr(t, "runtime_adjectives", None) or ())
         and name in primitives.UNSAFE_PRIMITIVE_TYPES
@@ -201,7 +200,7 @@ def _arg(t, declared_in: dict) -> Sym:
 
 
 def render(s: Sym) -> str:
-    """Does:    renders a Sym as its §9 text: `module:name[arg,arg]`, a primitive bare, no
+    """Does:    renders a Sym as its symbol text: `module:name[arg,arg]`, a primitive bare, no
              spaces.
     When:    mangled_name; templates/methods (instantiate_method, _request_class_member),
              naming a generic method's arguments; origin, for each argument; itself.
@@ -217,7 +216,7 @@ def render(s: Sym) -> str:
 
 # ── reading ──────────────────────────────────────────────────────────────────
 def parse(text: str) -> Sym:
-    """Does:    reads a §9 instantiation symbol back into a Sym: the inverse of `render`.
+    """Does:    reads an instantiation symbol back into a Sym: the inverse of `render`.
     When:    is_instance_name and origin; the retired show nested in display.
     Expects: text: the candidate symbol.
     Returns: the Sym.
@@ -278,9 +277,9 @@ def _parse(text: str, i: int):
     return Sym(module, name, tuple(args)), j
 
 
-# ── the questions asked of a name (design §6.3.1, item 1 — the locked surface) ─
+# ── the questions asked of a name (a locked surface) ──────────────────────────
 def is_instance_name(text: str) -> bool:
-    """Does:    tests whether a name is an instantiation's §9 symbol, as opposed to an authored
+    """Does:    tests whether a name is an instantiation's type symbol, as opposed to an authored
              name.
     When:    on hot paths, every name a normalizer cuts (declaration_key, shown); also
              cross_module_diagnostics, templates/uses, type_hierarchy, support, oop_diagnostics,
@@ -321,8 +320,8 @@ def origin(text: str) -> tuple:
 
 
 def declaration_key(text: str) -> str:
-    """Does:    maps a name to its declaration key: "A generated name unchanged, any other
-             stripped exactly as today" (§6.3.1).
+    """Does:    maps a name to its declaration key: a generated name unchanged, any other
+             name stripped.
     When:    template_qualifier_diagnostics (_alt_atom_names, _check_forwarded_slots).
     Expects: text: a name, as a string.
     Returns: an instance symbol whole; any other name cut at the first ` OF `, `<`, `[` or
@@ -358,38 +357,37 @@ def display(text: str) -> str:
              malformed symbol.
 
     The one renderer IDENTITY's `fullname` also uses (`common/instance_names.written_type`),
-    so a diagnostic and IDENTITY never name a type two ways. The nested `show` below the
-    return is a DEAD-CANDIDATE and never runs.
+    so a diagnostic and IDENTITY never name a type two ways.
     """
     from compiler.common.instance_names import written_type
 
     return written_type(text, qualified=False)
 
-    # DEAD-CANDIDATE 2026-11-04 — the renderer moved to common/instance_names so
-    # IDENTITY shares it. Remove after a clean full run:
-    def show(s: Sym) -> str:
-        """Does:    rendered a parsed symbol as written: a native array as `int32[]`, an N-D
-                 selector as `float64[,]`, any other symbol by name with `, ` between arguments.
-        When:    never: it is defined after display's return (DEAD-CANDIDATE 2026-11-04; the
-                 renderer moved to common/instance_names so IDENTITY shares it).
-        Expects: s: a Sym.
-        Returns: the written spelling, modules dropped.
-        Mutates: nothing.
-        Fails:   never.
-        Errors:  never.
-        """
-        if (s.module, s.name) in (_ARRAY_SELECTOR, ("ENVZN", "NativeArray")) and len(s.args) == 1:
-            return show(s.args[0]) + "[]"  # as written: `int32[]`
-        if is_native_selector(s.module, s.name) and len(s.args) == 1:
-            rank = int(s.name[len(_ND_SELECTOR_PREFIX) :])
-            return show(s.args[0]) + "[" + "," * (rank - 1) + "]"  # `float64[,]`
-        return s.name + (f"[{', '.join(show(a) for a in s.args)}]" if s.args else "")
-
-    return show(parse(text))
+    # DEAD-CANDIDATE 2026-12-03 — unreachable: defined after display's return, and nothing calls
+    # it; common/instance_names.written_type is the renderer. Remove after a clean full run:
+    # def show(s: Sym) -> str:
+    #     """Does:    rendered a parsed symbol as written: a native array as `int32[]`, an N-D
+    #              selector as `float64[,]`, any other symbol by name with `, ` between arguments.
+    #     When:    never: it is defined after display's return (the renderer is
+    #              common/instance_names, which IDENTITY shares).
+    #     Expects: s: a Sym.
+    #     Returns: the written spelling, modules dropped.
+    #     Mutates: nothing.
+    #     Fails:   never.
+    #     Errors:  never.
+    #     """
+    #     if (s.module, s.name) in (_ARRAY_SELECTOR, ("ENVZN", "NativeArray")) and len(s.args) == 1:
+    #         return show(s.args[0]) + "[]"  # as written: `int32[]`
+    #     if is_native_selector(s.module, s.name) and len(s.args) == 1:
+    #         rank = int(s.name[len(_ND_SELECTOR_PREFIX) :])
+    #         return show(s.args[0]) + "[" + "," * (rank - 1) + "]"  # `float64[,]`
+    #     return s.name + (f"[{', '.join(show(a) for a in s.args)}]" if s.args else "")
+    #
+    # return show(parse(text))
 
 
 def is_member_instance(name) -> bool:
-    """Does:    tests whether a name is a generic-method instance's member name (§11), or the
+    """Does:    tests whether a name is a generic-method instance's member name, or the
              namespace a consumer declares to host a dependency's (`_EV_NS…`,
              `methods.host_name`).
     When:    no caller in the compiler today; common/instance_names lists it among the users of
@@ -441,8 +439,8 @@ def authored_name(name: str) -> str:
 
 def shown(name: str) -> str:
     """Does:    spells a name as a developer reads it in a diagnostic: a generic-method
-             instance (§11) through member_display, an instance symbol through `display`,
-             anything else unchanged (design §8: no message carries a §9 symbol).
+             instance through member_display, an instance symbol through `display`,
+             anything else unchanged (no message carries a type symbol).
     When:    building diagnostic text: cross_module_diagnostics (E1104),
              internal_type_visibility_diagnostics, receiver_diagnostics._check_internal and
              return_slot_diagnostics.
@@ -456,5 +454,5 @@ def shown(name: str) -> str:
     from compiler.common.instance_names import is_member_identifier, member_display
 
     if is_member_identifier(name):
-        return member_display(name)  # a generic-method instance (§11)
+        return member_display(name)  # a generic-method instance
     return display(name) if name and is_instance_name(name) else name

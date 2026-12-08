@@ -9,12 +9,10 @@ analyze → finish the build request → reject a program with errors → lower 
 verify, certify → render and write the artifact units (the kernel's per-class
 headers, or a module's `.cpp` and `.hpp`).
 
-Phase 4 of 11 of the compiler stage restructure built it for the module path
-(prototype: experiment E22); Phase 5 of 11 brought the kernel through the same
-call (E23). Parsing and the build-request work that runs BEFORE analysis
-(manifests, dependencies, sidecars) happen in `driver/module_build.compile_module`.
-Every stage runs in the order it always has, so every diagnostic still appears in
-the order it always did.
+The module path and the kernel go through the same call. Parsing and the
+build-request work that runs BEFORE analysis (manifests, dependencies, sidecars)
+happen in `driver/module_build.compile_module`. Every stage runs in the order it
+always has, so every diagnostic still appears in the order it always did.
 
 A single file (`--single`, `--emit-cpp`) does not come through `run_stages`: it
 is analyzed differently (`analyze_single_file`), then lowered and rendered by
@@ -57,7 +55,7 @@ class BuildOutcome:
     lint_exit_code: "int | None" = None  # set for "lint_finished"
     error_count: int = 0  # set for "rejected"
     program: "Program | None" = None  # the program analyzed (and lowered)
-    instance_sources: list = field(default_factory=list)  # #76 Phase 6: instance `.cpp` units
+    instance_sources: list = field(default_factory=list)  # template instance `.cpp` units
     # …and the directory every instance unit was written to, header-only ones
     # included: a module whose instances are all INTERFACES compiles no instance
     # `.cpp`, yet its own `.cpp` includes their headers (objectIteratorSmoke).
@@ -65,11 +63,30 @@ class BuildOutcome:
 
 
 def run_stages(program, build_request: BuildRequest, analysis_arguments: dict) -> BuildOutcome:
-    """Run a module build's stages over its merged, parsed `program`."""
+    """Does:    runs a module or kernel build's stages over its merged, parsed program:
+             analyze, finish the build request, stop on errors, then lower, verify,
+             certify and write the artifact units.
+    When:    driver/module_build.compile_module, once parsing and the pre-analysis
+             build-request work are done.
+    Expects: program: the merged, parsed Program. build_request: the BuildRequest.
+             analysis_arguments: the keyword arguments for analyze_program, including
+             `dependency_sidecars`.
+    Returns: a BuildOutcome: "lint_finished" with the lint exit code when lint mode
+             stops after analysis; "rejected" with the error count when the program has
+             errors; otherwise "emitted", with the program lowered (the one carrying
+             its template instances under `EV_MONO_EMIT`) and the
+             instance sources and directory.
+    Mutates: the file system, through the stages that write the units.
+    Fails:   returns a "rejected" outcome, emitting nothing, when the CES engine has
+             counted any error (the stop-before-emit guard).
+    Errors:  none of its own; diagnostics from analysis, from
+             finish_build_request_after_analysis (E9052) and from lowering (E9039)
+             propagate.
+    """
     # Analyze: symbol tables, run 1 (the rule passes), run 2 (the template shadow).
     analysis_result = analyze_program(program, **analysis_arguments)
     # Under `EV_MONO_EMIT` the analysis hands back the program WITH its template
-    # instances; that is the one lowered and emitted (#76 Phase 6).
+    # instances; that is the one lowered and emitted.
     if analysis_result.program is not None:
         program = analysis_result.program
     # Lint mode stops after analysis by design; the caller owns the exit.
@@ -81,7 +98,7 @@ def run_stages(program, build_request: BuildRequest, analysis_arguments: dict) -
     finished_build_request = finish_build_request_after_analysis(build_request)
 
     # A program with errors never reaches lowering; the developer already has the
-    # located diagnostics (Bug #98 stop-before-emit guard).
+    # located diagnostics (the stop-before-emit guard).
     if ces._ces and ces._ces.error_count > 0:
         return BuildOutcome(
             "rejected",
@@ -115,8 +132,24 @@ def run_stages(program, build_request: BuildRequest, analysis_arguments: dict) -
 def _lower_and_emit_kernel(
     program, build_request: BuildRequest, finished_build_request: FinishedBuildRequest
 ) -> "tuple[list, Path | None]":
-    """Lower the bootstrap kernel once, verify, certify, then render and write its
-    per-class headers in include order."""
+    """Does:    lowers the bootstrap kernel once, verifies and certifies it, then renders
+             and writes its per-class headers in include order, checks the CONVERSIONS
+             header order, and writes the kernel's buildinfo.
+    When:    run_stages, when the build request is the bootstrap kernel.
+    Expects: program: the analyzed kernel Program. build_request: its BuildRequest.
+             finished_build_request: the request finished after analysis, giving the
+             output directory and kernel paths.
+    Returns: (the compiled instance and raw-thread entry `.cpp` paths, the directory
+             of the last instance unit written, or None when there is none).
+    Mutates: the file system: the headers and instance units under the output
+             directory, the `.evir` sidecar when the target names one, and the kernel
+             buildinfo.
+    Fails:   never.
+    Errors:  none of its own; E9039 from lower_and_verify, fatal, so the build fails;
+             _check_emitted_conversion_order reports E9039 (and continues) for a
+             CONVERSIONS host emitted before one whose operator it calls. Rendering
+             runs outside the E9039 guard, as it always has.
+    """
     output_directory = finished_build_request.output_directory
 
     # When compiling the bootstrap kernel, emit one `EV_<name>.hpp`
@@ -135,7 +168,7 @@ def _lower_and_emit_kernel(
 
     # `output_directory` (NOT kernel_dir) is where the emitted headers go — for a
     # split kernel that is `build/`. `kernel_root` stays the module root, because
-    # the manifest and the provenance git-walk are anchored there.
+    # the manifest and the provenance commit walk are anchored there.
     kernel_target = kernel_build_target(
         output_directory,
         prod_build=build_request.prod_build,
@@ -149,13 +182,13 @@ def _lower_and_emit_kernel(
         kernel_evir, program, output_directory, foreign_meta=build_request.manifest.foreign
     ):
         write_artifact_unit(unit, unit.render_text())
-        if unit.kind in ("instance_cpp", "instance_hpp"):  # #76 Phase 6
+        if unit.kind in ("instance_cpp", "instance_hpp"):  # template instances
             instance_directory = (unit.output_root / unit.relative_path).parent
-        # The raw thread's C entry (§12.3) compiles beside the instance units.
+        # The raw thread's C entry compiles beside the instance units.
         if unit.compiles and unit.kind in ("instance_cpp", "entry_cpp"):
             instance_sources.append(unit.output_root / unit.relative_path)
     # Reads the CONVERSIONS headers just written, so it runs after the units. The
-    # order is the kernel's own classes' (no instance, no generic: #76 Phase 6).
+    # order is the kernel's own classes' (no instance, no generic).
     from compiler.cxx_emit.instances import kernel_view
 
     _check_emitted_conversion_order(
@@ -176,7 +209,25 @@ def _lower_and_emit_module(
     lowering_dep_programs: "dict | None" = None,
     dependency_sidecars: "dict | None" = None,
 ) -> "tuple[list, Path | None]":
-    """Lower the module once, verify, certify, then render and write its units."""
+    """Does:    lowers the module once, verifies and certifies it, then renders and writes
+             its `.cpp`, `.hpp` and template instance units.
+    When:    run_stages, for every build that is not the bootstrap kernel.
+    Expects: program: the analyzed Program. build_request: its BuildRequest.
+             finished_build_request: the request finished after analysis.
+             lowering_dep_programs: dependency signatures re-pointed at this module's
+             instances (`flip.instantiate`), or None to use the
+             request's dep_programs. dependency_sidecars: dependency name ->
+             SidecarIndex, read for an executable's dispatch plan, or None.
+    Returns: (the compiled instance `.cpp` paths, the directory of the last instance
+             unit written, or None when there is none).
+    Mutates: the file system: the `.cpp` (written before the `.hpp` renders, so a header
+             that fails still leaves the source on disk), the `.hpp`, the `.evir`
+             sidecar when one is wanted, and the instance units.
+    Fails:   never.
+    Errors:  none of its own; E9039, fatal, so the build fails, when lowering, the
+             dispatch plan or a render raises; each render runs under the guard and
+             each write outside it.
+    """
     # Read often enough below that a local name is clearer than the chain.
     manifest = build_request.manifest
     output_directory = finished_build_request.output_directory
@@ -219,12 +270,6 @@ def _lower_and_emit_module(
         thread_stack_bytes=manifest.thread_stack_bytes,
         manifest_target=manifest.target,
     )
-    # DEAD-CANDIDATE 2026-10-05 — the kernel-probe branch (#374): a folder whose
-    # manifest names ENVZN is always the bootstrap kernel, so `is_kernel_module`
-    # is never true here (experiment E23; unreachable before Phase 5 too). Remove
-    # after a clean full-suite run.
-    #     # Only the kernel-probe branch (unreachable today, #374) wants no header.
-    #     header_target = None if is_kernel_module else module_header_target(
     header_target = module_header_target(
         program,
         manifest.name,
@@ -235,20 +280,19 @@ def _lower_and_emit_module(
         foreign_headers=module_foreign_headers,
         debug_build=build_request.debug_build,
     )
-    # #76 Phase 6: lower against the dependency signatures re-pointed at this
+    # Lower against the dependency signatures re-pointed at this
     # module's instances, when the flag built them (`flip.instantiate`).
     lowering_deps = lowering_dep_programs or build_request.dep_programs
     module_evir = lower_and_verify(program, lowering_deps, source_target)
     target_by_unit_kind = {"cpp": source_target, "hpp": header_target}
     # The paths are the ones compile_module has always written: for every
-    # reachable build they equal the unit's output_root / relative_path (they
-    # differed only on the #374 branch).
+    # reachable build they equal the unit's output_root / relative_path.
     path_by_unit_kind = {"cpp": finished_build_request.source_path, "hpp": header_path}
     instance_sources: list = []
     instance_directory = None
     # An executable DEFINES every lens dispatcher over its closed world: its own
-    # module and each module in its transitive sidecar closure (LENS_LOWERING_DESIGN
-    # §6.2, Option A). A library only declares them.
+    # module and each module in its transitive sidecar closure. A library only
+    # declares them.
     dispatch_plan = None
     if manifest.target == "executable":
         from compiler.verify.dispatch_plan import plan_for_executable
@@ -269,7 +313,7 @@ def _lower_and_emit_module(
     ):
         with lowering_guard(program, target_by_unit_kind.get(unit.kind, source_target)):
             unit_text = unit.render_text()
-        # A template instance's unit (#76 Phase 6) is written where it says.
+        # A template instance's unit is written where it says.
         write_artifact_unit(unit, unit_text, path_by_unit_kind.get(unit.kind))
         if unit.kind in ("instance_cpp", "instance_hpp"):
             instance_directory = (unit.output_root / unit.relative_path).parent
@@ -278,7 +322,6 @@ def _lower_and_emit_module(
     return instance_sources, instance_directory
 
 
-# Moved from `module_driver.emit` in Phase 5 of 11.
 def lower_and_render_source(
     program,
     dep_programs=None,
@@ -290,27 +333,40 @@ def lower_and_render_source(
     dependency_sidecars: "dict | None" = None,
     entry_class: "str | None" = None,
 ):
-    """Single-file (`--single` / `--emit-cpp`) emit dispatcher: lower once,
-    verify, then render the `.cpp` — the same sequence a module build runs.
+    """Does:    lowers a single file once, verifies it, then renders its `.cpp` and writes
+             its template instance units: the same sequence a module build runs.
+    When:    driver/single_file.compile_file (`--single` / `--emit-cpp`); also
+             tests/test_passes.py and tests/test_debug_dump_lowering.py.
+    Expects: program: the analyzed Program. dep_programs: dependency Programs by name,
+             or None. prod_build, no_inline, debug_build: build flags. source_label: the
+             module name when the program carries none ("main" when both are empty).
+             output_directory: where instance units go, or None for ".".
+             dependency_sidecars: the executable's world, or None to read the staged
+             kernel sidecars. entry_class: the `--entry` class, or None.
+    Returns: (the `.cpp` text, the compiled instance `.cpp` paths, the directory of the
+             last instance unit written, or None). The caller writes the `.cpp`.
+    Mutates: the file system: the instance units under the output directory.
+    Fails:   never.
+    Errors:  none of its own; E9039, fatal, so the build fails, when lowering, the
+             dispatch plan or a render raises.
 
-    Returns `(cpp text, instance sources, instance directory)`. A single file that
-    uses a kernel template (`Array[int32]`) has that template's instances, and each
-    is a unit of its own, written under `output_directory` as a module build writes
-    them (#76 Phase 6): their `.cpp`s are compiled beside the file's, and the
-    directory holding their headers is an include path."""
+    A single file is an executable exactly when `entry_class` names its entry class
+    (the entry is named, never inferred from a `start` method) and the
+    program is not marked `no_start`; otherwise it is class definitions only. A single
+    file that uses a kernel template (`Array[int32]`) has that template's instances,
+    and each is a unit of its own, written under `output_directory` as a module build
+    writes them: their `.cpp`s are compiled beside the file's, and the
+    directory holding their headers is an include path.
+    """
     from compiler.driver.lowering_sequence import lower_and_verify
     from compiler.driver.stage_guard import lowering_guard
     from compiler.cxx_emit.driver import emit_module, write_artifact_unit
     from compiler.evir.module import BuildTarget
 
     # A single file is an executable exactly when `--entry` names its entry class
-    # (gh #386, Brian: the entry is named, never inferred from a `start` method);
+    # (the entry is named, never inferred from a `start` method);
     # otherwise it is class definitions only, compiled to an object, not linked.
     is_executable = entry_class is not None and not getattr(program, "no_start", False)
-    # DEAD-CANDIDATE 2026-11-19 — the `start`-method inference (gh #386):
-    #     is_executable = not getattr(program, "no_start", False) and any(
-    #         any(method.name == "start" for method in class_declaration.methods)
-    #         for class_declaration in program.classes)
     module_name = getattr(program, "module_name", None) or source_label or "main"
     single_file_target = BuildTarget(
         module_name,
@@ -333,7 +389,7 @@ def lower_and_render_source(
     instance_directory = None
     # A single file's world is itself and the kernel, the one module it can
     # depend on. The executable defines the kernel's dispatchers, so its world reads
-    # the staged kernel sidecar even when the caller passed none (Brian, 2026-11-10).
+    # the staged kernel sidecar even when the caller passed none.
     dispatch_plan = None
     if is_executable:
         from compiler.driver.kernel_paths import kernel_sidecars_for_single_file

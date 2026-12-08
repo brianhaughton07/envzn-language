@@ -4,8 +4,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""Ownership claims a primitive makes vacuous (Phase 9 of 11, step 4,
-references-ownership).
+"""Ownership claims a primitive makes vacuous.
 
 A primitive is a value: never moved, never borrowed, never EMPTY, and `=` always
 copies it. So a claim about a primitive place holds by its type, and a class whose
@@ -24,8 +23,16 @@ _RULE = "ownership_proofs"
 
 
 def _primitive(resolved) -> bool:
-    """A copyable value: a primitive, a STATUS or an enum — never moved, never
-    borrowed (`=@` refuses one, E2075), never EMPTY."""
+    """Does:    tests whether a resolved type is a copyable value: a primitive, a STATUS or an enum,
+             never moved, never borrowed (`=@` refuses one, E2075), never EMPTY.
+    When:    the vacuous-ownership proofs here: prove_vacuous_ownership, _subscripts_lent,
+             _argument_fits_mode and prove_call_and_target_ownership.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: True for a proven PRIMITIVE, STATUS or ENUM; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return is_proven(resolved) and resolved.kind in (
         TypeKind.PRIMITIVE,
         TypeKind.STATUS,
@@ -34,14 +41,47 @@ def _primitive(resolved) -> bool:
 
 
 def prove_vacuous_ownership(program, context) -> None:
-    """Vouch for every ownership claim a primitive place, or SELF, makes true."""
+    """Does:    vouches every ownership claim a primitive place, or SELF, makes true: a class whose
+             data fields are all primitive has nothing to initialize, bind or leave moved out; a
+             primitive name is never moved or borrowed; a receiver that cannot be EMPTY.
+    When:    the analyzer pipeline's ownership_proofs pass (pipeline_definition);
+             tests/test_ownership_proofs.py.
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index. The program also carries
+             resolved_declared_types.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: REFERENCE_FIELDS_BOUND, CLASS_FIELDS_INITIALIZED,
+             FIELDS_INITIALIZED and FIELDS_RESTORED_AT_EXIT for an all-primitive class;
+             NAME_NOT_MOVED, VIEW_SOURCE_LIVE and REFERENCE_BOUND_BEFORE_READ for a primitive name;
+             RECEIVER_NOT_EMPTY for a field read whose receiver cannot be EMPTY; FIELD_NOT_MOVED_OUT
+             for a primitive field read; LOCAL_HANDLE_MODE_STABLE for a primitive local.
+    Fails:   does nothing when no ledger is open (every vouch is then a no-op); a claim it cannot
+             prove stays owed for the flow rules.
+    Errors:  never.
+    """
     node_index = context.node_index
     declared = getattr(program, "resolved_declared_types", None) or {}
 
     def written(type_ref):
+        """Does:    looks up a written TypeRef's resolved type.
+        When:    prove_vacuous_ownership and all_fields_primitive.
+        Expects: type_ref: a TypeRef, or None.
+        Returns: its entry in resolved_declared_types, or None.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return declared.get(getattr(type_ref, "nid", None))
 
     def all_fields_primitive(cls) -> bool:
+        """Does:    tests whether every data field of a class is CONSTANT or primitive.
+        When:    prove_vacuous_ownership, for each ClassDecl.
+        Expects: cls: a ClassDecl.
+        Returns: True when so, including for a class with no fields.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return all(f.is_constant or _primitive(written(f.type)) for f in cls.fields)
 
     for entry in node_index.nodes_of_kind("ClassDecl"):
@@ -84,24 +124,20 @@ def prove_vacuous_ownership(program, context) -> None:
         if not _primitive(written(declaration.type)):
             continue
         vouch(program, declaration, owed.LOCAL_HANDLE_MODE_STABLE, _RULE)
-        # DEAD-CANDIDATE 2026-11-19 — INIT_OPERATOR_FITS split per rule (option A).
-        # if (declaration.init is not None and declaration.op == "="
-        #         and _primitive(proven_type(program, declaration.init))):
-        #     vouch(program, declaration, owed.INIT_OPERATOR_FITS, _RULE)
-    # DEAD-CANDIDATE 2026-11-19 — ASSIGN_OPERATOR_FITS split per rule (option A).
-    # bound = getattr(getattr(program, "symbols", None), "bound_assign_targets", None) or {}
-    # for entry in node_index.nodes_of_kind("AssignStmt"):
-    #     assignment = entry.node
-    #     binding = bound.get(assignment.nid)
-    #     target = written(binding)         # the binding's written TypeRef
-    #     if (not assignment.chain and assignment.op == "=" and _primitive(target)
-    #             and _primitive(proven_type(program, assignment.expr))):
-    #         vouch(program, assignment, owed.ASSIGN_OPERATOR_FITS, _RULE)
 
 
 def _never_empty(resolved) -> bool:
-    """A REFERENCE (never EMPTY), a STRUCT or a VALUE CLASS (stored inline), or a
-    native array (EMPTY is the absence of a bare class handle, I.D.iv)."""
+    """Does:    tests whether a type can never be EMPTY: a REFERENCE, a STRUCT or VALUE CLASS
+             (stored inline), or a native array (EMPTY is the absence of a bare class handle,
+             I.D.iv).
+    When:    the receiver, argument and return proofs here;
+             path_validity_proofs.ProgramFacts.present.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: True for those kinds; False otherwise, including for an unproven type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not is_proven(resolved):
         return False
     return resolved.kind in (
@@ -117,8 +153,18 @@ def _never_empty(resolved) -> bool:
 
 
 def _always_present(resolved) -> bool:
-    """A primitive, a value that is never EMPTY (String, ByteBuffer, …), or a native
-    value-array, which EMPTY initialises to zero length (I.J.i(j))."""
+    """Does:    tests whether a value is always present: a primitive, an enum (always one of its
+             cases, I.D.iv(c)), a value that is never EMPTY (String, ByteBuffer, ...), or a native
+             value-array, which EMPTY initialises to zero length (I.J.i(j)). One REFERENCE is seen
+             through.
+    When:    the receiver, argument and return proofs here;
+             path_validity_proofs.ProgramFacts.present; element_receiver_diagnostics.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: True in those cases; False otherwise, including for an unproven type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common import primitives
 
     if not is_proven(resolved):
@@ -143,8 +189,16 @@ _PLACES = frozenset({"VarRef", "FieldAccess", "IndexExpr", "SelfRef"})
 
 
 def _slots_for(params, args):
-    """The parameter each argument lands in — a variadic last parameter takes every
-    argument past the others — or None when the counts cannot line up."""
+    """Does:    pairs each argument of a call with the parameter it lands in; a variadic last
+             parameter takes every argument past the others.
+    When:    prove_call_and_target_ownership, for CALL_ARGUMENT_MODES.
+    Expects: params: the callee's parameters, or None. args: the call's arguments.
+    Returns: the parameter per argument; None when there are no parameters to read or the counts
+             cannot line up.
+    Mutates: nothing.
+    Fails:   returns None for a count mismatch.
+    Errors:  never.
+    """
     if params is None:
         return None
     if params and getattr(params[-1], "variadic", False):
@@ -155,7 +209,15 @@ def _slots_for(params, args):
 
 
 def _mutable_param(param) -> bool:
-    """A parameter the callee writes: MUTABLE REFERENCE, or a FOREIGN LOAD."""
+    """Does:    tests whether a parameter is one the callee writes: MUTABLE REFERENCE, or a FOREIGN
+             LOAD.
+    When:    prove_call_and_target_ownership, counting a call's written slots (E6055).
+    Expects: param: a Param or lambda slot.
+    Returns: True when it is; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(
         getattr(param, "is_mutable_reference", False)
         or getattr(param, "is_load", False)
@@ -164,7 +226,7 @@ def _mutable_param(param) -> bool:
 
 
 class _LambdaSlot:
-    """A lambda parameter's mode: REFERENCE (Brian, 2026-11-21, gh #568). The lambda
+    """A lambda parameter's mode: REFERENCE. The lambda
     is lent the caller's value, as its `auto&&` lowering already passes it."""
 
     is_reference = True
@@ -175,9 +237,18 @@ class _LambdaSlot:
 
 
 def _collection_element(program, node_index, entry, receiver) -> bool:
-    """`s` in `FOR s IN xs { … s->m() … }` over a kernel collection (`Array[T]`, …),
-    whose store refuses EMPTY (I.L(f)): every element it yields is present, unless
-    the body rebinds the name."""
+    """Does:    tests whether a receiver is `s` in `FOR s IN xs { ... }` over a kernel collection
+             (`Array[T]`, ...), whose store refuses EMPTY (I.L(f)): every element it yields is
+             present, unless the body rebinds the name.
+    When:    prove_vacuous_ownership, prove_call_and_target_ownership and _argument_present.
+    Expects: program: the analyzed Program. node_index: its node index. entry: the node's node-index
+             entry. receiver: the receiver expression.
+    Returns: True when the nearest FOR-IN binding the name iterates a kernel collection class and
+             its body never assigns or redeclares the name.
+    Mutates: nothing.
+    Fails:   answers False for anything but a bare name, or when no enclosing FOR-IN binds it.
+    Errors:  never.
+    """
     if type(receiver).__name__ != "VarRef":
         return False
     for ancestor in node_index.ancestors(entry):
@@ -213,8 +284,17 @@ _INVARIANT_FIELDS: "weakref.WeakKeyDictionary" = (
 
 
 def _invariant_field(program, node_index, receiver) -> bool:
-    """`x.f` where `f` is always present: every INIT of x's class sets it, and
-    nothing in the program writes it EMPTY or moves it out (I.I(e))."""
+    """Does:    tests whether `x.f` reads a field that is always present: every INIT of x's class
+             sets it, and nothing in the program writes it EMPTY or moves it out (I.I(e)).
+    When:    prove_vacuous_ownership, prove_call_and_target_ownership and _argument_present.
+    Expects: program: the analyzed Program, with symbols. node_index: its node index. receiver: the
+             receiver expression.
+    Returns: True when the field is among the class's always-set fields.
+    Mutates: the module-level `_INVARIANT_FIELDS` cache: the always-set fields per class, per node
+             index (weakly held; an index that cannot be weakly held gets a throwaway cache).
+    Fails:   answers False for anything but a field read, or an owner class it cannot resolve.
+    Errors:  never.
+    """
     if type(receiver).__name__ != "FieldAccess":
         return False
     owner = proven_type(program, receiver.obj)
@@ -238,6 +318,19 @@ def _invariant_field(program, node_index, receiver) -> bool:
 
 
 def _always_set_fields(program, node_index, cls) -> frozenset:
+    """Does:    computes the fields of a class that every INIT sets and that nothing in the program
+             writes EMPTY or moves out.
+    When:    _invariant_field, once per class per node index.
+    Expects: program: the analyzed Program. node_index: its node index. cls: the ClassDecl.
+    Returns: the field names; empty for a class with no data fields or no INIT.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; field_validity_diagnostics._compute_initial_state's propagate.
+
+    A `.f = EMPTY` counts only in a body of the class itself; a chained write ends in some
+    other object's field and is judged by name. A `:=` from a field read that may be the
+    class's own (_may_be_field_of) removes it: moved out somewhere.
+    """
     from compiler.analyze.field_validity_diagnostics import POPULATED, _compute_initial_state
 
     # Every data field: whether its type can be EMPTY is the reader's question, and
@@ -275,7 +368,14 @@ def _always_set_fields(program, node_index, cls) -> frozenset:
 
 
 def _in_class(entry, cls) -> bool:
-    """`entry` sits in a body of `cls` (or of an instance of it)."""
+    """Does:    tests whether an entry sits in a body of a class, or of an instance of it.
+    When:    _always_set_fields and _may_be_field_of.
+    Expects: entry: the node's node-index entry. cls: the ClassDecl.
+    Returns: True when the innermost enclosing class is `cls` or has its name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     host = next(
         (d for d in reversed(entry.declaration_chain) if type(d).__name__ == "ClassDecl"), None
     )
@@ -283,9 +383,17 @@ def _in_class(entry, cls) -> bool:
 
 
 def _may_be_field_of(program, entry, access, cls) -> bool:
-    """The field `access` reads may be `cls`'s own: SELF's in a body of `cls`, or a
-    receiver whose resolved class is `cls` — or one whose class is not resolved,
-    which is judged as if it were. A same-named field of another class is not."""
+    """Does:    tests whether a field read may be a class's own field: SELF's in a body of the
+             class, or a receiver whose resolved class is it, or one whose class is not resolved,
+             which is judged as if it were.
+    When:    _always_set_fields, for each `:=` from a field read.
+    Expects: program: the analyzed Program. entry: the node's node-index entry. access: the
+             FieldAccess. cls: the ClassDecl.
+    Returns: True in those cases; False for a same-named field of another class.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if type(access.obj).__name__ == "SelfRef":
         return _in_class(entry, cls)
     receiver = proven_type(program, access.obj)
@@ -297,13 +405,21 @@ def _may_be_field_of(program, entry, access, cls) -> bool:
 
 
 def _argument_present(program, node_index, call_entry, argument) -> bool:
-    """The argument of a REFERENCE or MUTABLE REFERENCE slot is never EMPTY where the
-    call reads it, by a rule the analyzer already holds (Phase 9 of 11, step 4):
-    a REFERENCE value (never EMPTY, I.I.iv); SELF or a REFERENCE parameter; an
-    element a kernel collection yields or stores (its store refuses EMPTY, I.L(f));
-    a field every INIT sets and nothing empties (I.I(e)); a local whose every
-    binding in its method is a present value or a call's result and which nothing
-    moves out; or a field path an IS VALID test still covers (path_validity)."""
+    """Does:    decides whether the argument of a REFERENCE or MUTABLE REFERENCE slot is never EMPTY
+             where the call reads it, by a rule the analyzer already holds.
+    When:    prove_call_and_target_ownership, for every non-plain slot and every RETURN;
+             _prove_lambda_call.
+    Expects: program: the analyzed Program. node_index: its node index. call_entry: the call's (or
+             RETURN's) entry. argument: the argument expression.
+    Returns: True for a REFERENCE value (never EMPTY, I.I.iv); SELF or a REFERENCE parameter; an
+             element a kernel collection yields or stores (its store refuses EMPTY, I.L(f)); a field
+             every INIT sets and nothing empties (I.I(e)); a local whose single binding in its
+             method is a present value and which nothing moves out; or a field path an IS VALID test
+             still covers (path_validity). False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     resolved = proven_type(program, argument)
     if is_proven(resolved) and resolved.kind is TypeKind.REFERENCE:
         return True
@@ -335,9 +451,17 @@ _STORE_HOLDERS = frozenset({"Array", "OrderedArray"})  # `.data` is their `T[]` 
 
 
 def _store_element(program, entry, element) -> bool:
-    """`.data[i]` inside `Array` (or `OrderedArray`, which extends it), read from its
-    own `T[]` store: Array never stores EMPTY — append, insertAt and the other
-    writes refuse an EMPTY value with FAILURE before any change (Array.ev)."""
+    """Does:    tests whether an element is `.data[i]` inside `Array` (or `OrderedArray`, which
+             extends it), read from its own `T[]` store, which never holds EMPTY: append, insertAt
+             and the other writes refuse an EMPTY value with FAILURE before any change (Array.ev).
+    When:    prove_call_and_target_ownership and _argument_present.
+    Expects: program: the analyzed Program. entry: the node's node-index entry. element: an
+             IndexExpr.
+    Returns: True when it is; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if type(element.obj).__name__ != "FieldAccess" or type(element.obj.obj).__name__ != "SelfRef":
         return False
     host = next(
@@ -366,11 +490,20 @@ _PRESENT_VALUES = frozenset(
 
 
 def _bound_present(program, entry, local) -> bool:
-    """`local` is a local of the enclosing method each of whose bindings is a present
-    value — a CREATE, a literal, a DUPLICATE of a present value, a call's result
-    (trusted as present, as a local bound from a call is: Brian, 2026-11-24) — and
-    which no statement of the method moves out (`x := local`) or hands to an
-    owning parameter. A bare declaration (`T x`) binds EMPTY and proves nothing."""
+    """Does:    tests whether a local of the enclosing method is bound exactly once, to a present
+             value, and never moved out or handed to an owning parameter.
+    When:    _argument_present, for a bare-name argument.
+    Expects: program: the analyzed Program, with call_resolutions. entry: the node's node-index
+             entry. local: the VarRef.
+    Returns: True when its one declaration and every reassignment bind a present value (a CREATE, a
+             literal, a DUPLICATE of one, a call's result, trusted as present as a local bound from
+             a call is) and no `x := local` or plain-parameter argument takes it.
+    Mutates: nothing.
+    Fails:   answers False for a parameter, a name inside a LAMBDA, a bare declaration (`T x` binds
+             EMPTY and proves nothing), a `=@` binding, a destructuring write, or more than one
+             declaration.
+    Errors:  never.
+    """
     from compiler.analyze.path_validity_proofs import ProgramFacts, _subtree
 
     method = next(
@@ -392,6 +525,16 @@ def _bound_present(program, entry, local) -> bool:
     records = getattr(program, "call_resolutions", None) or {}
 
     def present(value) -> bool:
+        """Does:    tests whether a value is present: a CREATE, a literal, a call's result, an
+                 element of a pipe result, a DUPLICATE of a present value, or one ProgramFacts
+                 proves never EMPTY.
+        When:    _bound_present, for each binding.
+        Expects: value: the bound expression.
+        Returns: True when present; False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         kind = type(value).__name__
         if kind == "DuplicateExpr":
             return present(value.value)
@@ -436,8 +579,17 @@ def _bound_present(program, entry, local) -> bool:
 
 
 def _recovered_error(node_index, entry, receiver) -> bool:
-    """`e` in `RECOVER (SomeError e) { … e->message() … }`: a PANIC always carries
-    its error object, so the binding is never EMPTY unless the clause rebinds it."""
+    """Does:    tests whether a receiver is `e` in `RECOVER (SomeError e) { ... }`: a PANIC always
+             carries its error object, so the binding is never EMPTY unless the clause rebinds it.
+    When:    prove_call_and_target_ownership, for CALL_RECEIVER_NOT_EMPTY.
+    Expects: node_index: the node index. entry: the node's node-index entry. receiver: the receiver
+             expression.
+    Returns: True when the nearest RECOVER clause binding the name never assigns, redeclares or
+             destructures it.
+    Mutates: nothing.
+    Fails:   answers False for anything but a bare name, or when no RECOVER clause binds it.
+    Errors:  never.
+    """
     if type(receiver).__name__ != "VarRef":
         return False
     for ancestor in node_index.ancestors(entry):
@@ -459,9 +611,18 @@ def _recovered_error(node_index, entry, receiver) -> bool:
 
 
 def _subscripts_lent(program, call, decl) -> bool:
-    """Every subscript argument of `call` is copied (a primitive element) or lent
-    (a LAMBDA's argument, or a REFERENCE / MUTABLE REFERENCE parameter), so none
-    removes its element (E3043's positive branch)."""
+    """Does:    tests whether every subscript argument of a call is copied (a primitive element) or
+             lent (a LAMBDA's argument, or a REFERENCE / MUTABLE REFERENCE parameter), so none
+             removes its element (E3043's positive branch).
+    When:    prove_call_and_target_ownership, for SUBSCRIPT_NOT_REMOVAL.
+    Expects: program: the analyzed Program. call: the MethodCallExpr. decl: its resolved callee, or
+             None.
+    Returns: True when so; False for a subscript landing in a plain parameter or past the parameter
+             list.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     lambda_call = type(decl).__name__ == "Param" and getattr(decl.type, "name", None) == "LAMBDA"
     params = list(getattr(decl, "params", None) or []) if decl is not None else []
     for i, arg in enumerate(call.args or []):
@@ -483,10 +644,19 @@ def _subscripts_lent(program, call, decl) -> bool:
 
 
 def _prove_lambda_call(program, call, decl, node_index=None, entry=None) -> None:
-    """A call of a LAMBDA parameter (`func(.data[i])`): each argument is lent, so it
-    fits a REFERENCE slot exactly as an ordinary call's would (CALL_ARGUMENT_MODES);
-    the lambda's parameters are untyped and take each argument's own type, so every
-    proven argument lands (CALL_ARGUMENTS_CONVERT)."""
+    """Does:    vouches the argument claims of a call of a LAMBDA parameter (`func(.data[i])`): each
+             argument is lent, so it fits a REFERENCE slot exactly as an ordinary call's would
+             (CALL_ARGUMENT_MODES); the lambda's parameters are untyped and take each argument's own
+             type, so every proven argument lands (CALL_ARGUMENTS_CONVERT).
+    When:    prove_call_and_target_ownership, for a callee that is a LAMBDA parameter.
+    Expects: program: the analyzed Program, whose verdict ledger is open. call: the call. decl: the
+             LAMBDA Param. node_index, entry: the node index and the call's entry, or None.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: each claim the call still owes and meets.
+    Fails:   leaves a claim owed when an argument does not fit or is unproven.
+    Errors:  AttributeError when no ledger is open (it reads `program.verdict_ledger` directly): the
+             pipeline always opens one first.
+    """
     ledger = program.verdict_ledger
     arguments = list(call.args or [])
     admitted = getattr(program, "reference_arguments_admitted", None) or set()
@@ -526,13 +696,29 @@ def _argument_fits_mode(
     program=None,
     bind: bool = False,
 ) -> bool:
-    """A plain (owning) parameter takes a value that is not a borrow — a variadic
-    one any value (the ownership rule passes over it, E3038); a read REFERENCE
-    takes a place whose type cannot be EMPTY. A MUTABLE REFERENCE or a LOAD is not
-    proven here (its rules read the whole call)."""
+    """Does:    decides whether an argument fits its parameter's mode.
+    When:    prove_call_and_target_ownership, per argument; _prove_lambda_call, with a REFERENCE
+             lambda slot.
+    Expects: param: the Param or lambda slot. argument: the argument expression. argument_type: its
+             proven type, or None. admitted: whether the null-safety rule admitted it
+             (`reference_arguments_admitted`) or it is proven present. sole_mutable: whether this is
+             the call's only written slot. program: the analyzed Program. bind: True for a FOREIGN
+             BIND's call.
+    Returns: True when: a LOAD gets a named variable (E2102) that is not a read-only borrow
+             (E6067) in the call's only written slot (E6055); a MUTABLE REFERENCE gets a writable
+             place, in the only written slot, that is admitted or cannot be EMPTY; a plain variadic
+             slot gets any value but EMPTY; a REFERENCE gets an admitted argument, a literal (never
+             EMPTY, and alive for the call, E3021 being about STORING a temporary), or a place whose
+             type cannot be EMPTY; a plain slot gets a proven non-borrow, a borrow when the callee
+             is a BIND (C reads it, I.N h), or a borrow into a primitive slot (read by copy; E3038
+             refuses one only for an owning class or type-parameter slot). False otherwise.
+    Mutates: nothing.
+    Fails:   answers False for an unproven argument to a plain slot.
+    Errors:  never.
+    """
     if getattr(param, "is_load", False):
         # The C function writes it: a named variable (E2102), never a read-only
-        # borrow (E6067, gh #556), and the call's only written slot (E6055).
+        # borrow (E6067), and the call's only written slot (E6055).
         from compiler.analyze.arg_ownership_diagnostics import _arg_is_readonly_borrow
         from compiler.analyze.resolve_names import resolved_table
 
@@ -595,6 +781,15 @@ def _argument_fits_mode(
 
 
 def _plain_param(param) -> bool:
+    """Does:    tests whether a parameter is plain (owning): not REFERENCE, MUTABLE REFERENCE or
+             LOAD.
+    When:    prove_call_and_target_ownership (arguments and PARAM_MODE_LEGAL) and _bound_present.
+    Expects: param: a Param.
+    Returns: True when plain; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return not (
         getattr(param, "is_reference", False)
         or getattr(param, "is_mutable_reference", False)
@@ -605,12 +800,27 @@ def _plain_param(param) -> bool:
 
 
 def prove_call_and_target_ownership(program, context) -> None:
-    """The call, parameter, return and write-target claims that hold by what the
-    node is: a SELF or never-EMPTY receiver, a returned handle (trusted as present,
-    as a local bound from a call is — Brian, 2026-11-24), a callee that is not MODIFY, no
-    subscript among the arguments, a plain parameter, a slot that is never a
-    handle, and a primitive write target (no REFERENCE can borrow a primitive:
-    `=@` refuses one, E2075). A REFERENCE read owes its binding only when it is one."""
+    """Does:    vouches the call, parameter, return and write-target claims that hold by what the
+             node is.
+    When:    the analyzer pipeline's call_ownership_proofs pass (pipeline_definition);
+             tests/test_ownership_proofs.py and the floor-rule and census tests.
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index. The program also carries
+             resolved_declared_types, call_resolutions, foreigns and symbols.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: CALL_RECEIVER_NOT_EMPTY for a SELF or never-EMPTY
+             receiver or a returned handle (trusted as present, as a local bound from a call
+             is); the four receiver claims for a callee that is not MODIFY, and
+             SELF_MODIFY_IN_MODIFY in a NAMESPACE (stateless, I.O(d)); SUBSCRIPT_NOT_REMOVAL;
+             CALL_ARGUMENT_MODES; PARAM_MODE_LEGAL; RETURN_NOT_EMPTY_HANDLE; TARGETS_NOT_LOCKED;
+             TARGET_NOT_LOCKED and TARGET_NOT_BORROWED_SOURCE for a primitive write target (no
+             REFERENCE can borrow a primitive: `=@` refuses one, E2075), an unborrowed name, a `=@`
+             rebind or a SYNCHRONIZED `m.data` write; and REFERENCE_BOUND_BEFORE_READ for a name
+             that is not a REFERENCE (a REFERENCE read owes its binding only when it is one).
+    Fails:   does nothing when no ledger is open (every vouch is then a no-op); a claim it cannot
+             prove stays owed for the flow rules.
+    Errors:  none of its own; _prove_lambda_call's AttributeError with no ledger open propagates.
+    """
     node_index = context.node_index
     declared = getattr(program, "resolved_declared_types", None) or {}
     records = getattr(program, "call_resolutions", None) or {}
@@ -645,7 +855,7 @@ def prove_call_and_target_ownership(program, context) -> None:
             # A lambda value's call, or a plain method's or interface signature's
             # (an implementation keeps its signature's MODIFY), modifies no receiver: the
             # four receiver rules have nothing to judge. A MODIFY call is each rule's
-            # own to vouch (CALL_RECEIVER_MUTABLE split per rule, 2026-11-18).
+            # own to vouch (CALL_RECEIVER_MUTABLE is split per rule).
             for claim in (
                 owed.RECEIVER_NOT_READ_ONLY,
                 owed.RECEIVER_NOT_BORROWED,
@@ -827,58 +1037,17 @@ def prove_call_and_target_ownership(program, context) -> None:
             vouch(program, name, owed.REFERENCE_BOUND_BEFORE_READ, _RULE)
 
 
-# DEAD-CANDIDATE 2026-11-18 — CALL_RECEIVER_MUTABLE was split per rule (Brian, option A);
-# each receiver rule now vouches its own claim, so this whole-method approximation of
-# four rules has no caller. Remove after a clean full-suite run.
-# def _owned_unborrowed_receiver(program, entry) -> bool:
-#     """A MODIFY call's receiver the caller owns outright and nothing borrows: a plain
-#     local or plain parameter, or — from an INIT or a MODIFY method — a field of
-#     SELF, of no REFERENCE type (E6071), never the source of a `=@`, a FOR-IN or a
-#     SYNCHRONIZED in the method (E6048/E5003/E6047), outside any LAMBDA (a capture)."""
-#     receiver = entry.node.obj
-#     if any(type(d).__name__ == "LambdaExpr" for d in entry.declaration_chain):
-#         return False
-#     method = next((d for d in reversed(entry.declaration_chain)
-#                    if type(d).__name__ in ("MethodDecl", "InitDecl")), None)
-#     if method is None:
-#         return False
-#     if receiver is None or type(receiver).__name__ == "SelfRef":
-#         # An implicit-SELF call: from an INIT or a MODIFY method (E1098), with no
-#         # field of SELF under a borrow in the method.
-#         modifies = type(method).__name__ == "InitDecl" or getattr(method, "is_modify", False)
-#         return modifies and not any(k.startswith(".") for k in _borrowed_in(method))
-#     resolved = proven_type(program, receiver)
-#     if type(receiver).__name__ == "VarRef" and not receiver.qualifier:
-#         param = next((p for p in getattr(method, "params", None) or () if p.name == receiver.name), None)
-#         mutable = param is not None and (getattr(param, "is_mutable_reference", False) or getattr(
-#             getattr(param, "type", None), "is_mutable_reference", False))
-#         if mutable and not any(d.name == receiver.name for d in _declarations_in(method)):
-#             # A MUTABLE REFERENCE parameter: writable through (E6071 is a read-only one).
-#             return receiver.name not in _borrowed_in(method)
-#     if not is_proven(resolved) or resolved.kind is TypeKind.REFERENCE:
-#         return False
-#     if type(receiver).__name__ == "VarRef" and not receiver.qualifier:
-#         key = receiver.name
-#         param = next((p for p in getattr(method, "params", None) or () if p.name == key), None)
-#         local = [d for d in _declarations_in(method) if d.name == key]
-#         if param is not None:
-#             if local or not _plain_param(param):
-#                 return False
-#         elif len(local) != 1 or local[0].op == "=@" or getattr(local[0].type, "is_reference", False) \
-#                 or getattr(local[0].type, "is_mutable_reference", False):
-#             return False
-#     elif (type(receiver).__name__ == "FieldAccess" and type(receiver.obj).__name__ == "SelfRef"):
-#         if not (type(method).__name__ == "InitDecl" or getattr(method, "is_modify", False)):
-#             return False
-#         key = "." + receiver.field
-#     else:
-#         return False
-#     return key not in _borrowed_in(method)
-
-
 def _locked_in(method) -> set:
-    """Every name a FOR-IN / FOR-EACH, a SYNCHRONIZED or an `->iterator()` /
-    `->view()` in the method holds — the locks, as against the `=@` borrows."""
+    """Does:    collects every name a FOR-IN / FOR-EACH, a SYNCHRONIZED or an `->iterator()` /
+             `->view()` in a method holds: the locks, as against the `=@` borrows.
+    When:    prove_call_and_target_ownership, judging a `=@` rebind.
+    Expects: method: a method-like declaration with a body.
+    Returns: the root names locked; `*` added as soon as a LAMBDA is met, since a LAMBDA may hold
+             anything and nothing is judged.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     names: set = set()
@@ -912,14 +1081,22 @@ def _locked_in(method) -> set:
 
 
 def _borrowed_in(method, within=None) -> set:
-    """Every name (`x`) or SELF field (`.f`) a `=@`, a FOR-IN / FOR-EACH, a
-    SYNCHRONIZED, an `->iterator()` / `->view()` or a LAMBDA in the method reads —
-    every place a live borrow can hold.
+    """Does:    collects every name (`x`) or SELF field (`.f`) a `=@`, a FOR-IN / FOR-EACH, a
+             SYNCHRONIZED, an `->iterator()` / `->view()` or a LAMBDA in a method reads: every place
+             a live borrow can hold.
+    When:    prove_call_and_target_ownership, for TARGETS_NOT_LOCKED and TARGET_NOT_LOCKED.
+    Expects: method: a method-like declaration with a body. within: the statements (the nodes
+             themselves) enclosing the write being judged, or None.
+    Returns: the names and `.field` spellings. `cursor =@ cursor.next` walks the borrow forward and
+             is no borrow of `cursor`; a LAMBDA counts as a capture of everything it names.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    `within`, when given, is the statements (the nodes themselves) enclosing the
-    write being judged. A FOR-IN, FOR-EACH or SYNCHRONIZED borrow is lexical — it is
-    live only inside that statement — so it counts only when the write sits inside
-    it. The other borrows outlive their statement and always count."""
+    A FOR-IN, FOR-EACH or SYNCHRONIZED borrow is lexical — live only inside that
+    statement — so with `within` given it counts only when the write sits inside it. The
+    other borrows outlive their statement and always count.
+    """
     import dataclasses
 
     sources: list = []
@@ -987,8 +1164,17 @@ _LITERAL_RECEIVERS = frozenset(
 
 
 def _reference_parameter(entry, receiver) -> bool:
-    """`receiver` names a REFERENCE or MUTABLE REFERENCE parameter of its method that
-    no local shadows: a REFERENCE is never EMPTY (E2169 refuses one at every call)."""
+    """Does:    tests whether a receiver names a REFERENCE or MUTABLE REFERENCE parameter of its
+             method that no local shadows: a REFERENCE is never EMPTY (E2169 refuses one at every
+             call).
+    When:    prove_vacuous_ownership, prove_call_and_target_ownership and _argument_present.
+    Expects: entry: the node's node-index entry. receiver: the receiver expression.
+    Returns: True when it does; False for a qualified name, a lambda's bare-name parameter (no
+             Param, so no mode), or a parameter a local shadows.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if type(receiver).__name__ != "VarRef" or receiver.qualifier:
         return False
     method = next(
@@ -1020,7 +1206,16 @@ def _reference_parameter(entry, receiver) -> bool:
 
 
 def _a_parameter(entry) -> bool:
-    """The name is a parameter of its method and no local in that method shares it."""
+    """Does:    tests whether a VarRef's name is a parameter of its method that no local in the
+             method shares.
+    When:    prove_call_and_target_ownership, for REFERENCE_BOUND_BEFORE_READ (a parameter is bound
+             by the call).
+    Expects: entry: the node's node-index entry.
+    Returns: True when so; False outside a method, INIT or LAMBDA.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     method = next(
         (
             d
@@ -1038,7 +1233,16 @@ def _a_parameter(entry) -> bool:
 
 
 def _declarations_in(method):
-    """Every VarDecl in a method's body (any depth)."""
+    """Does:    yields every VarDecl in a method's body, at any depth, not descending into a LAMBDA
+             or a nested class.
+    When:    _reference_parameter, _a_parameter and prove_stable_handle_modes; access_proofs and
+             conversion_proofs.
+    Expects: method: anything with a `body` (a method, or a stand-in holding one block).
+    Returns: a generator of VarDecls; nothing for no body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     stack = [getattr(method, "body", None)]
@@ -1055,6 +1259,14 @@ def _declarations_in(method):
 
 
 def _shared_mutable_reference(field) -> bool:
+    """Does:    tests whether a field is a SHARED MUTABLE REFERENCE.
+    When:    prove_field_ownership.
+    Expects: field: a FieldDecl.
+    Returns: True when it carries SHARED and is a MUTABLE REFERENCE.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return "SHARED" in (field.modifiers or []) and bool(field.is_mutable_reference)
 
 
@@ -1062,9 +1274,18 @@ _BODIES = frozenset({"MethodDecl", "InitDecl", "LambdaExpr", "ConversionOp"})
 
 
 def prove_unmovable_names(program, context) -> None:
-    """NAME_NOT_MOVED and VIEW_SOURCE_LIVE where the move checker has nothing to
-    walk: a type name (no value to move), and a name outside every executable body
-    — a CONSTANT or field initializer, where no local exists to be moved."""
+    """Does:    vouches NAME_NOT_MOVED and VIEW_SOURCE_LIVE where the move checker has nothing to
+             walk: a type name (no value to move), and a name outside every executable body (a
+             CONSTANT or field initializer, where no local exists to be moved).
+    When:    the analyzer pipeline's unmovable_name_proofs pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: the two claims on each such VarRef.
+    Fails:   does nothing when no ledger is open (every vouch is then a no-op); a claim it cannot
+             prove stays owed for the flow rules.
+    Errors:  never.
+    """
     for entry in context.node_index.nodes_of_kind("VarRef"):
         from compiler.analyze.control_flow_scope import body_owner
 
@@ -1080,10 +1301,19 @@ def prove_unmovable_names(program, context) -> None:
 
 
 def prove_field_ownership(program, context) -> None:
-    """The SHARED MUTABLE REFERENCE claims are vacuous on any other field, and a
-    primitive field written with `=` from a primitive value fits its operator."""
+    """Does:    vouches the SHARED MUTABLE REFERENCE claims that are vacuous:
+             SHARED_REFERENCE_TARGET on any other field, and SMR_REFERENT_NOT_SELF on a SELF write
+             (chained ones included) whose field is not one.
+    When:    the analyzer pipeline's field_ownership_proofs pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: those two claims.
+    Fails:   skips a SELF write whose field it cannot find. does nothing when no ledger is open
+             (every vouch is then a no-op); a claim it cannot prove stays owed for the flow rules.
+    Errors:  never.
+    """
     node_index = context.node_index
-    # declared = getattr(program, "resolved_declared_types", None) or {}   # DEAD-CANDIDATE 2026-11-19: read only by the retired ASSIGN_OPERATOR_FITS vouch
     for entry in node_index.nodes_of_kind("FieldDecl"):
         if not _shared_mutable_reference(entry.node):
             vouch(program, entry.node, owed.SHARED_REFERENCE_TARGET, _RULE)
@@ -1096,91 +1326,27 @@ def prove_field_ownership(program, context) -> None:
         )
         field = next((f for f in (owner.fields if owner else ()) if f.name == write.field), None)
         if write.chain:
-            # The field the chain ends at (gh: chained SELF writes were never judged).
+            # The field the chain ends at, so a chained SELF write is judged.
             field = chained_self_field(program, owner, write)
         if field is None:
             continue
         if not _shared_mutable_reference(field):
             vouch(program, write, owed.SMR_REFERENT_NOT_SELF, _RULE)
-        # DEAD-CANDIDATE 2026-11-19 — ASSIGN_OPERATOR_FITS split per rule (option A).
-        # if (write.op == "=" and _primitive(declared.get(getattr(field.type, "nid", None)))
-        #         and _primitive(proven_type(program, write.expr))):
-        #     vouch(program, write, owed.ASSIGN_OPERATOR_FITS, _RULE)
-
-
-# DEAD-CANDIDATE 2026-11-19 — INIT_OPERATOR_FITS / ASSIGN_OPERATOR_FITS were split per
-# rule (Brian, option A); each rule now vouches its own claim, so this one-function
-# approximation of five rules has no claim left to prove. Remove after a clean
-# full-suite run.
-# _FRESH_VALUES = frozenset({"CreateExpr", "EmptyLit", "NoneLit"})
-#
-#
-# def _operator_fits(op: str, target, value, value_type) -> bool:
-#     """The operator fits the target and the value (E1111/E1120/E6038 a REFERENCE
-#     needs `=@` and only it; E2020 a text `=` needs a literal; E3023/E5025 an object
-#     or object array takes `:=`; E6040/E3025 `:=` moves nothing out of a REFERENCE).
-#     Anything this does not recognise is not proven."""
-#     if not is_proven(target):
-#         return False
-#     from compiler.common import primitives
-#     if target.kind is TypeKind.REFERENCE:
-#         return op == "=@"
-#     if op == "=@":
-#         return False
-#     if _primitive(target):
-#         return op == "=" and _primitive(value_type)
-#     text = getattr(target.decl, "name", "") in primitives.always_present_type_names()
-#     if op == "=":
-#         return text and type(value).__name__ == "StringLit"
-#     if op != ":=":
-#         return False
-#     if type(value).__name__ in _FRESH_VALUES or (text and type(value).__name__ == "StringLit"):
-#         return True
-#     return is_proven(value_type) and value_type.kind is not TypeKind.REFERENCE
-#
-#
-# def prove_operator_fit(program, context) -> None:
-#     """INIT_OPERATOR_FITS and ASSIGN_OPERATOR_FITS wherever `_operator_fits` holds."""
-#     node_index = context.node_index
-#     declared = getattr(program, "resolved_declared_types", None) or {}
-#     bound = getattr(getattr(program, "symbols", None), "bound_assign_targets", None) or {}
-#     for entry in node_index.nodes_of_kind("VarDecl"):
-#         declaration = entry.node
-#         if declaration.init is None:
-#             continue
-#         target = declared.get(getattr(declaration.type, "nid", None))
-#         if _operator_fits(declaration.op, target, declaration.init,
-#                           proven_type(program, declaration.init)):
-#             vouch(program, declaration, owed.INIT_OPERATOR_FITS, _RULE)
-#     for entry in node_index.nodes_of_kind("AssignStmt"):
-#         assignment = entry.node
-#         if assignment.chain:
-#             continue
-#         target = declared.get(getattr(bound.get(assignment.nid), "nid", None))
-#         if _operator_fits(assignment.op, target, assignment.expr, proven_type(program, assignment.expr)):
-#             vouch(program, assignment, owed.ASSIGN_OPERATOR_FITS, _RULE)
-#     for entry in node_index.nodes_of_kind("SelfAssignStmt"):
-#         write = entry.node
-#         if write.chain:
-#             continue
-#         owner = next((d for d in reversed(entry.declaration_chain)
-#                       if type(d).__name__ == "ClassDecl"), None)
-#         field = next((f for f in (owner.fields if owner else ()) if f.name == write.field), None)
-#         if field is None:
-#             continue
-#         target = declared.get(getattr(field.type, "nid", None))
-#         if field.is_reference or field.is_mutable_reference:
-#             # A REFERENCE field: the declared TypeRef carries no mode of its own.
-#             if write.op == "=@":
-#                 vouch(program, write, owed.ASSIGN_OPERATOR_FITS, _RULE)
-#             continue
-#         if _operator_fits(write.op, target, write.expr, proven_type(program, write.expr)):
-#             vouch(program, write, owed.ASSIGN_OPERATOR_FITS, _RULE)
 
 
 def prove_operator_fit(program, context) -> None:
-    """DECLARED_BINDING_FORM, read from the parser's stamp: it checked that a
-    REFERENCE declaration took `=@` (E1111) and an owned one did not (E6038)."""
+    """Does:    vouches DECLARED_BINDING_FORM, read from the parser's stamp: it checked that a
+             REFERENCE declaration took `=@` (E1111) and an owned one did not (E6038).
+    When:    the analyzer pipeline's operator_fit_proofs pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: DECLARED_BINDING_FORM on each initialized VarDecl stamped
+             `binding_form_checked`.
+    Fails:   does nothing when no ledger is open (every vouch is then a no-op); a claim it cannot
+             prove stays owed for the flow rules.
+    Errors:  never.
+    """
     for entry in context.node_index.nodes_of_kind("VarDecl"):
         declaration = entry.node
         if declaration.init is not None and getattr(declaration, "binding_form_checked", False):
@@ -1188,9 +1354,23 @@ def prove_operator_fit(program, context) -> None:
 
 
 def prove_stable_handle_modes(program, context) -> None:
-    """LOCAL_HANDLE_MODE_STABLE (E3039): the local is never re-bound in another mode —
-    a `=@` local is never reassigned with `=` or `:=`, and any other local is never
-    re-bound with `=@`. A name declared twice in its method is left owed."""
+    """Does:    vouches LOCAL_HANDLE_MODE_STABLE (E3039): the local is never re-bound in another
+             mode — a `=@` local is never reassigned with `=` or `:=`, and any other local is never
+             re-bound with `=@`.
+    When:    the analyzer pipeline's handle_mode_proofs pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: LOCAL_HANDLE_MODE_STABLE where it holds.
+    Fails:   leaves owed a name declared twice in its method unless its own block holds exactly one
+             declaration of it (one per WHEN arm; E3012 refuses a shadow), then judges only that
+             block's writes. does nothing when no ledger is open (every vouch is then a no-op); a
+             claim it cannot prove stays owed for the flow rules.
+    Errors:  never.
+
+    A `MUTABLE REFERENCE <primitive>` local's `=` writes through to the referent rather
+    than rebinding it, so it does not count against a `=@` declaration.
+    """
     for entry in context.node_index.nodes_of_kind("VarDecl"):
         declaration = entry.node
         method = next(
@@ -1225,14 +1405,21 @@ def prove_stable_handle_modes(program, context) -> None:
             operators = {a.op for a in _assignments_in(scope) if a.name == name and not a.chain}
         handle = declaration.op == "=@"
         if handle and _writes_through(declaration):
-            operators = operators - {"="}  # `m = v` writes the referent (Bug #178)
+            operators = operators - {"="}  # `m = v` writes the referent
         if (handle and not operators & {"=", ":="}) or (not handle and "=@" not in operators):
             vouch(program, declaration, owed.LOCAL_HANDLE_MODE_STABLE, _RULE)
 
 
 def _writes_through(declaration) -> bool:
-    """A `MUTABLE REFERENCE <primitive>` local, whose `=` writes through it to the
-    referent rather than rebinding it (reference_field_diagnostics, Bug #178)."""
+    """Does:    tests whether a local is a `MUTABLE REFERENCE <primitive>`, whose `=` writes through
+             it to the referent rather than rebinding it (reference_field_diagnostics).
+    When:    prove_stable_handle_modes.
+    Expects: declaration: a VarDecl.
+    Returns: True when so; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common import primitives
 
     declared = declaration.type
@@ -1243,7 +1430,15 @@ def _writes_through(declaration) -> bool:
 
 
 def _assignments_in(method):
-    """Every AssignStmt in a method's body (any depth, lambdas excluded)."""
+    """Does:    yields every AssignStmt in a method's body, at any depth, not descending into a
+             LAMBDA or a nested class.
+    When:    prove_stable_handle_modes.
+    Expects: method: anything with a `body`.
+    Returns: a generator of AssignStmts; nothing for no body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     stack = [getattr(method, "body", None)]
@@ -1260,10 +1455,20 @@ def _assignments_in(method):
 
 
 def prove_fields_initialized(program, context) -> None:
-    """FIELDS_INITIALIZED, derived per INIT: its class assigns every class-typed
-    field (CLASS_FIELDS_INITIALIZED, E2079) and binds every REFERENCE field
-    (REFERENCE_FIELDS_BOUND, E1121) in every INIT, and the move analysis — fatal
-    on an owned field left moved out (E3026) — has run (Phase 9 of 11, step 4)."""
+    """Does:    vouches FIELDS_INITIALIZED, derived per INIT: its class assigns every class-typed
+             field (CLASS_FIELDS_INITIALIZED, E2079) and binds every REFERENCE field
+             (REFERENCE_FIELDS_BOUND, E1121) in every INIT, and the move analysis, fatal on an owned
+             field left moved out (E3026), has run.
+    When:    the analyzer pipeline's fields_initialized_proofs pass (pipeline_definition), after the
+             moves are computed.
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, with node_index.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: FIELDS_INITIALIZED on each INIT that owes it.
+    Fails:   does nothing when no ledger is open; skips an INIT with no class, an unledgered class,
+             or one still owing either field claim.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
         return
@@ -1291,9 +1496,19 @@ def prove_fields_initialized(program, context) -> None:
 
 
 def _bind_reference_param_legal(program, entry, param) -> bool:
-    """A FOREIGN BIND's `REFERENCE` / `MUTABLE REFERENCE` parameter the E1143 rule
-    admits: the bind's own `T`, or a STRUCT — the module's or the kernel's (§19.6
-    item 3) — never an array of either."""
+    """Does:    tests whether a FOREIGN BIND's `REFERENCE` / `MUTABLE REFERENCE` parameter is one
+             the E1143 rule admits: the bind's own `T`, or a STRUCT or UNION (the module's or the
+             kernel's), never an array of either.
+    When:    prove_call_and_target_ownership, for PARAM_MODE_LEGAL inside a BIND.
+    Expects: program: the analyzed Program, with symbols and unions. entry: the node's node-index
+             entry. param: the Param.
+    Returns: True when admitted; False for a plain parameter, no type, or an array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A UNION crosses as a STRUCT does: `REFERENCE NumStore store` is a `const NumStore *`.
+    """
     t = param.type
     if (
         not (param.is_reference or param.is_mutable_reference)
@@ -1316,8 +1531,15 @@ def _bind_reference_param_legal(program, entry, param) -> bool:
 
 
 def _self_reference_field(entry, receiver) -> bool:
-    """`receiver` is `.f` where the enclosing class declares `f` a (MUTABLE)
-    REFERENCE — never EMPTY (I.I.iv); the typer reads it as its referent's class."""
+    """Does:    tests whether a receiver is `.f` where the enclosing class declares `f` a (MUTABLE)
+             REFERENCE: never EMPTY (I.I.iv); the typer reads it as its referent's class.
+    When:    prove_vacuous_ownership, for RECEIVER_NOT_EMPTY.
+    Expects: entry: the node's node-index entry. receiver: the receiver expression.
+    Returns: True when so; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if type(receiver).__name__ != "FieldAccess" or type(receiver.obj).__name__ != "SelfRef":
         return False
     cls = next(

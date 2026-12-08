@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/common/spans.py — uniform source-span access (IR transition U9/step 34)
+# compiler/common/spans.py — uniform source-span access
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,31 +8,22 @@
 # Module:   compiler.common.spans
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   U9 — uniform spans. Today source location on AST nodes is RAGGED: of the 24
-#   expression node types, only 4 (VarRef, ConvertExpr, PipeResultExpr,
-#   ForeignBlockExpr) carry a `line`, none carry `col`, and emit defends against
-#   the gap with ~16 scattered `getattr(node, "line", …)` calls. The tokenizer
-#   has both line AND col (tokens.py Token.col) — the information exists, it just
-#   isn't propagated onto expression nodes.
+#   Uniform source-span access for AST nodes. `Parser.spanned()` stamps
+#   `line` / `col` / `end_line` / `end_col` on the nodes it builds from the
+#   token stream; this module reads them back in one shape and gives nodes
+#   written after parsing the position of the source they stand for. A reader
+#   calls `span_of(node)` instead of a scattered `getattr(node, "line", …)`.
 #
-#   `EvIR` requires a span on every node so Step-2 diagnostics can point at
-#   source precisely (IR construction cannot complete with an unresolved span).
-#   This module gives the IR a UNIFORM ACCESSOR — `span_of(node)` — so Step-2
-#   construction reads one shape regardless of which nodes currently carry a
-#   line. The accessor is the stable surface; the underlying coverage improves
-#   as backfill lands.
-#
-# ── Scope of step 34 (named, per the no-silent-reduction rule) ────────────────
-#   DELIVERED: the audit (tests/test_spans.py pins exactly which node types carry
-#   a span today and guards the set from shrinking) + this uniform accessor.
-#   DEFERRED to Step 2: adding `line`/`col` FIELDS to the 20 span-less expr nodes
-#   and POPULATING them from the token stream. Population is a scattered
-#   parser-construction change (most expr constructions omit `line` today) whose
-#   value is only realized once IR construction consumes spans — so it belongs
-#   with the IR-construction work, not as unpopulated slots now. The exit gate's
-#   "spans 100%" (step 44) is met when that lands.
+# ── Table of contents ────────────────────────────────────────────────────────
+#   class Span            — a 1-based source range (line / col / known / is_point)
+#   span_of(node)         — a node's Span; tests only (diagnostics use ces.span_of)
+#   has_span(node)        — does a node carry a line; tests only
+#   stamp_like(node, src) — copy src's position onto a synthesized node;
+#                           analyze and build_ir call it
+#   module_location(m, f) — `ENVZN:Array.ev`, a file named by its module
+#   is_module_location(p) — is a span file such a name
 # ─────────────────────────────────────────────────────────────────────────────
-"""Uniform source-span access for AST nodes (U9 / step 34)."""
+"""Uniform source-span access for AST nodes."""
 
 from __future__ import annotations
 
@@ -40,13 +31,12 @@ from typing import NamedTuple
 
 
 class Span(NamedTuple):
-    """A 1-based source RANGE (#15 Phase 1).
+    """A 1-based source RANGE.
 
-    ONE CANONICAL RANGE SPAN is the goal (span-design.md §4 Phase 1), and
-    `evir.nodes.Span` is it. This stays a distinct NamedTuple only because it is
-    the *analyze-side* view and carries no `file` — merging the two is Phase 3
-    work, once the reporter takes a span at all. The FIELD NAMES are deliberately
-    the same so the merge is a deletion, not a translation.
+    ONE CANONICAL RANGE SPAN is the goal, and `evir.nodes.Span` is it. This stays
+    a distinct NamedTuple only because it is the *analyze-side* view and carries
+    no `file`; the two can merge once the reporter takes a span at all. The FIELD
+    NAMES are deliberately the same so the merge is a deletion, not a translation.
 
     `line`/`col` are read-only aliases for `start_line`/`start_col`, matching
     `evir.nodes.Span`; `known` keeps its meaning (a start line was found).
@@ -181,3 +171,33 @@ def stamp_like(node, src):
             if v:
                 setattr(node, f, v)
     return node
+
+
+def module_location(module: str, relative: str) -> str:
+    """Does:    names a source file by its module and its path within that module.
+    When:    driver/kernel_paths._published_source_path, for a template whose source is not
+             on this machine (the kernel's, read from the staged lib/).
+    Expects: module: the module's name. relative: the file's path relative to the module's
+             source base.
+    Returns: `<module>:<relative>`, e.g. `ENVZN:Array.ev`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    return f"{module}:{relative}"
+
+
+def is_module_location(path: str) -> bool:
+    """Does:    tells whether a span's file is a module-qualified name, not a filesystem path.
+    When:    every consumer that would resolve a span file against the filesystem:
+             cxx_emit's PANIC site path; tests.
+    Expects: path: a span file, or "".
+    Returns: True for `<identifier>:<relative path>` with a module identifier of two or more
+             characters (so a drive letter is never one); False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    import re
+
+    return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]+:(?![/\\])", path or ""))

@@ -8,8 +8,7 @@
 #
 # Module:   compiler.verify.residence
 #
-# THE RULE (Brian, 2026-11-16; docs/specifications-drafted/
-# marked-holder-reference-walk-plan.md §1). Three parties: the REFERENT (storage that
+# THE RULE. Three parties: the REFERENT (storage that
 # is borrowed — `p.bytes`), the REFERER (a value that carries the borrow — a BinaryWord
 # over `p.bytes`, and every copy of it), and the HOLDER (anything a referer is stored
 # into — a Dictionary, an Array, a field). The holder may outlive the referent. What
@@ -41,7 +40,7 @@
 # ONE ASSUMPTION is trusted rather than proven, stated once: a Hasher is deterministic
 # (`kernel/src/Hasher.ev`), so a remove with the add's key finds the add's entry.
 #
-# NOT YET (deferred in the plan): a borrow of SELF that leaves a call (`keys()`,
+# NOT YET BUILT: a borrow of SELF that leaves a call (`keys()`,
 # `view()`), BY_DESIGN sites per instance, and a holder whose storage hides behind a raw
 # handle. A field assigned a referer directly (`.f := w`) stays with the holder walk
 # (`ref_lifecycle`), which already owns the field shapes.
@@ -898,8 +897,10 @@ class Summaries:
         When:    Summaries.origin, on a CREATE of a class.
         Expects: cname: the class name. arity: the CREATE's argument count.
         Returns: a set of argument indices (`GroupBy.INIT` takes four REFERENCE parameters and keeps
-                 one, `.cols =@`); None, meaning every one, when the class is unknown, its INIT has
-                 no readable body, or not exactly one INIT has that arity.
+                 one, `.cols =@`), with each parameter handed through `SUPER(...)` to an argument
+                 the parent INIT keeps (every argument, when the parent's cannot be read); None,
+                 meaning every one, when the class is unknown, its INIT has no readable body, or
+                 not exactly one INIT has that arity.
         Mutates: nothing.
         Fails:   returns None, the pessimistic answer, when the INIT cannot be read.
         Errors:  none of its own; an error from holder_flow.field_borrow_origin_sets or
@@ -930,6 +931,16 @@ class Summaries:
         sm = self.of(cname, "INIT", arity, getattr(init, "symbol", None))
         if sm is not None:
             kept |= set(sm.retains)  # a borrow-carrying value stored
+        # `SUPER(a, b)`: an argument the parent INIT keeps is kept by this object too
+        for st in body:
+            if not isinstance(st, ir.IrSuperInit) or st.implicit or not st.args:
+                continue
+            parent = getattr(getattr(st.target, "owner", None), "name", None)
+            up = self._init_keeps(parent, len(st.args)) if parent else None
+            for i in range(len(st.args)) if up is None else up:
+                a = _peel(st.args[i]) if i < len(st.args) else None
+                if isinstance(a, ir.IrVarRef) and a.binding is ir.Binding.PARAM and a.name in names:
+                    kept.add(names.index(a.name))
         return kept
 
     def _init_params(self, cname, arity) -> tuple:
@@ -1328,7 +1339,7 @@ class _Method:
         self.holder_class: dict = {}
         self.holders: set = set()
         self.released_by: set = set()
-        # THE UNWIND PATH (Brian, 2026-11-16: safe on every path). Each statement that
+        # THE UNWIND PATH (safe on every path). Each statement that
         # can throw carries `pad_id`; the method's `cleanup_pads` list what an
         # exception passing it drops, innermost first. The CFG re-wraps conditions in
         # new statements without the stamp, so map every NODE to its statement's pad.
@@ -1396,7 +1407,7 @@ class _Method:
         Errors:  never.
 
         Run to a fixed point over the holders' MARKS, what each holder was given, so a copy handed
-        back by one holder and stored in another is followed to the original referent (Phase 5).
+        back by one holder and stored in another is followed to the original referent.
         """
         out: list = []
         for _round in range(8):
@@ -1524,7 +1535,7 @@ class _Method:
         return out
 
     def outliving_referers(self):
-        """Does:    finds a referer LOCAL used or dropped after its referent dies (Phase 6): the
+        """Does:    finds a referer LOCAL used or dropped after its referent dies: the
                  result of `d->keys()`, `v->view()`, `w->clone()`, or any copy, kept in a
                  variable that outlives what it borrows.
         When:    Walk.judge_class, after the obligations are judged.
@@ -1587,8 +1598,8 @@ class _Method:
 
         A death is a drop or a reassignment of the owner. A rebind of r whose value reads r counts
         as a use. The exit drops precede the RETURN in the IR, but the value is evaluated first
-        (EVIR_LLVM_LOWERING §A.xiv), so a read in a RETURN after a scope-end drop is not a use after
-        the death.
+        (as the LLVM lowering orders them), so a read in a RETURN after a scope-end drop is not a
+        use after the death.
         """
 
         def reads(stmt):
@@ -1652,7 +1663,7 @@ class _Method:
                             break
                         if reads(st2):
                             # The exit drops precede the RETURN in the IR, but the value
-                            # is evaluated first (EVIR_LLVM_LOWERING §A.xiv): a read in a
+                            # is evaluated first: a read in a
                             # RETURN after a scope-end drop is not after the death.
                             if isinstance(death, ir.IrDrop) and (
                                 isinstance(st2, ir.IrReturn)
@@ -2135,7 +2146,8 @@ class _Method:
             # exit, and following it would make every field holder look unreleased —
             # the unwind leaves the method before the release statement runs. That
             # path is real (an unwind drops a local referent while a field still holds
-            # its referer) and is NOT judged here yet: see the plan's deferred list.
+            # its referer); the `unwind` walk judges it through each statement's pad
+            # (_unwind_frees_first), not by following the exceptional edge.
             succ = [e for e in self.cfg.successors(cur) if e.kind != _EXCEPTIONAL]
             if not succ:
                 if field_holder:

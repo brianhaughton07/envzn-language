@@ -1,6 +1,5 @@
 /*
- DecimalConversions.ev — the AS/INTO conversion host for `decimal128`
- (DESIGN_QUEUE #40, Phase 5). Mirrors NumberConversions / ComplexConversions.
+ DecimalConversions.ev — the conversions out of `decimal128`.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,24 +9,16 @@
 MODULE ENVZN
 
 
-/// The AS/INTO conversion host for `decimal128` (DESIGN_QUEUE #40, Phase 5). Mirrors NumberConversions / ComplexConversions.
+/// The conversions out of `decimal128`: exact text, the 16-byte wire form, and fallible
+/// AS conversions to the integer, float, number and complex types.
 ///
-/// Surface (decimal128-design.md §Conversions):
-///   - decimal128 INTO String  — EXACT decimal text (total). The headline display
-///     feature: a decimal128 renders the precise value it holds, no float artifacts.
-///   - decimal128 AS int8…int64 / uint8…uint64 — fallible (non-integral or
-///     out-of-range → FAILURE).
-///   - decimal128 AS float32 / float64 — lossy, fallible.
-/// String → decimal128 (parse) and number ↔ decimal128 land alongside.
-///
-/// Widening INTO decimal128 (int* → decimal128) is implicit (no operator) — the
-/// compiler lowers it at the widen-in site (build_ir).
+/// An integer widens into decimal128 implicitly, with no conversion here.
 CONVERSIONS DecimalConversions {
 
-    /// decimal128 → String — EXACT plain decimal text (total). value =
-    /// coefficient × 10^exponent, rendered without float rounding: e ≥ 0 appends
-    /// trailing zeros; e < 0 places the point with zero-padding so the fraction
-    /// keeps exactly (−e) digits. `19.99`→"19.99", `0.1`→"0.1", `1.00`→"1.00".
+    /// Renders v as its exact decimal text, with no float rounding: 19.99 is "19.99" and 1.00 is "1.00".
+    ///
+    /// Returns: plain digits, never an exponent; a negative exponent keeps exactly that many fraction digits.
+    /// Fails:   never.
     OPERATOR INTO (FROM decimal128 v) RETURNS String {
         int128 c = v.coefficient
         int32 e = v.exponent
@@ -53,6 +44,20 @@ CONVERSIONS DecimalConversions {
                 i = i + NumericLimits.INT32_ONE
             }
         }
+        ELSE IF (e < -38) {
+            // 10^-e passes int128 and mag is below it, so the integer part is 0 and the
+            // fraction is mag's digits, zero-padded on the left to -e digits.
+            String ds := mag INTO String
+            $? := out->append(NumericLimits.DIGIT_ZERO)
+            $? := out->append(NumericLimits.DECIMAL_POINT)
+            int64 pad = (NumericLimits.INT64_ZERO - (e INTO int64)) - ds->length()
+            int64 z = NumericLimits.INT64_ZERO
+            WHILE (z < pad) DO {
+                $? := out->append(NumericLimits.DIGIT_ZERO)
+                z = z + 1
+            }
+            $? := out->append(ds)
+        }
         ELSE {
             int32 f = NumericLimits.INT32_ZERO - e
             int128 p = NumericLimits.INT128_ONE
@@ -66,7 +71,7 @@ CONVERSIONS DecimalConversions {
             String intStr := intPart INTO String
             $? := out->append(intStr)
             $? := out->append(NumericLimits.DECIMAL_POINT)
-            // zero-pad the fraction to exactly f digits
+            // Zero-pad the fraction to exactly f digits.
             int32 fdigits = NumericLimits.INT32_ONE
             int128 tmp = fracPart
             WHILE (tmp >= NumericLimits.INT128_TEN) DO {
@@ -85,15 +90,10 @@ CONVERSIONS DecimalConversions {
         RETURN (out->toString())
     }
 
-    /// decimal128 → ByteBuffer — the IEEE 754-2008 BID (Binary Integer Decimal)
-    /// 128-bit wire encoding, 16 bytes big-endian, TOTAL (every decimal128
-    /// encodes). Simple form only: the 34-digit coefficient (< 10^34 < 2^113)
-    /// always fits the 113-bit field, so the "11" combination branch (large
-    /// coefficient / Inf / NaN) is never produced. Layout: bit 127 = sign,
-    /// bits 126..113 = biased exponent (exponent + 6176), bits 112..0 = the
-    /// unsigned coefficient. The inverse is `ByteBuffer INTO decimal128`
-    /// (compiler-assembled via DecimalCodec.bidToParts). decimal128-design.md
-    /// §"IEEE BID wire codec".
+    /// Encodes v as 16 big-endian bytes in IEEE 754 BID form; DecimalCodec.bidToParts reads it back.
+    ///
+    /// Returns: bit 127 the sign, bits 126..113 the exponent plus 6176, bits 112..0 the coefficient.
+    /// Fails:   never.
     OPERATOR INTO (FROM decimal128 v) RETURNS ByteBuffer {
         int128 c = v.coefficient
         boolean neg = FALSE
@@ -102,9 +102,7 @@ CONVERSIONS DecimalConversions {
             neg = TRUE
             mag = NumericLimits.INT128_ZERO - c
         }
-        // split the (positive) 113-bit magnitude into 64-bit halves, the same
-        // shape Decimal128.hash() uses (no uint128 needed). magHi holds bits
-        // 112..64 (≤ 49 bits), magLo the low 64.
+        // Split the 113-bit magnitude into 64-bit halves: magHi holds bits 112..64, magLo the rest.
         uint64 magLo = NumericUtilities.truncateToUint64(mag)
         uint64 magHi = NumericUtilities.truncateToUint64(mag RSHIFT NumericLimits.HALF_WIDTH_BITS)
         uint64 biased = NumericUtilities.toUint64(v.exponent + NumericLimits.DECIMAL128_EXPONENT_BIAS)
@@ -124,69 +122,60 @@ CONVERSIONS DecimalConversions {
         RETURN (acc->toByteBuffer())
     }
 
-    /// decimal128 → float64 — lossy, fallible. value = coefficient × 10^exponent
-    /// computed in float64 (binary can't hold most decimals exactly). Fails only
-    /// when the magnitude overflows float64 range (→ a non-finite result).
+    /// Converts v to the float64 nearest its exact value, by reading v's exact text with the
+    /// kernel's float parser.
+    ///
+    /// Cost:    O(digits of v's text).
+    /// Fails:   STATUS FAILURE when the magnitude rounds past float64's range.
     OPERATOR AS (FROM decimal128 v) RETURNS (float64 value | STATUS status) {
-        float64 result = v.coefficient INTO float64
-        int32 e = v.exponent
-        IF (e >= NumericLimits.INT64_ZERO) {
-            int32 k = NumericLimits.INT32_ZERO
-            WHILE (k < e) DO {
-                result = result * NumericLimits.FLOAT64_TEN
-                k = k + NumericLimits.INT32_ONE
+        // The text is exact, and the parser rounds correctly, so the result is the nearest float64.
+        String text := v INTO String
+        IF (text INTO float64) THEN {
+            float64 result = $RETURNED
+            // inf - inf is NaN, never 0: the value rounded past float64's range.
+            float64 probe = result - result
+            IF (probe != NumericLimits.FLOAT64_ZERO) {
+                status = FAILURE("AS float64 from decimal128: value out of float64 range")
+                RETURN (status)
             }
-        }
-        ELSE {
-            int32 f = NumericLimits.INT32_ZERO - e
-            int32 k = NumericLimits.INT32_ZERO
-            WHILE (k < f) DO {
-                result = result / NumericLimits.FLOAT64_TEN
-                k = k + NumericLimits.INT32_ONE
-            }
-        }
-        float64 probe = result - result
-        IF (probe != NumericLimits.FLOAT64_ZERO) {
-            status = FAILURE("AS float64 from decimal128: value out of float64 range")
-            RETURN (status)
-        }
-        value = result
-        RETURN (value)
-    }
-
-    /// decimal128 → float32 — lossy, fallible. value = coefficient × 10^exponent
-    /// computed in float64, then narrowed into the float32 value slot. Overflow of
-    /// float32 yields ±inf, detected via the finiteness identity `(f − f) == 0`
-    /// (true for any finite f, false for ±inf / NaN) — no float32-max literal needed.
-    OPERATOR AS (FROM decimal128 v) RETURNS (float32 value | STATUS status) {
-        float64 result = v.coefficient INTO float64
-        int32 e = v.exponent
-        IF (e >= NumericLimits.INT64_ZERO) {
-            int32 k = NumericLimits.INT32_ZERO
-            WHILE (k < e) DO {
-                result = result * NumericLimits.FLOAT64_TEN
-                k = k + NumericLimits.INT32_ONE
-            }
-        }
-        ELSE {
-            int32 f = NumericLimits.INT32_ZERO - e
-            int32 k = NumericLimits.INT32_ZERO
-            WHILE (k < f) DO {
-                result = result / NumericLimits.FLOAT64_TEN
-                k = k + NumericLimits.INT32_ONE
-            }
-        }
-        // narrow into the value slot (the sanctioned narrowing site); overflow → ±inf
-        value = result
-        float32 probe = value - value
-        IF (probe == NumericLimits.FLOAT64_ZERO) {
+            value = result
             RETURN (value)
         }
-        status = FAILURE("AS float32 from decimal128: value out of float32 range")
-        RETURN (status)
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
     }
 
-    /// decimal128 → int8 — fallible. Exact integer in [-128, 127], else FAILURE.
+    /// Converts v to the float32 nearest its exact value, by reading v's exact text with the
+    /// kernel's float parser.
+    ///
+    /// Cost:    O(digits of v's text).
+    /// Fails:   STATUS FAILURE when the magnitude rounds past float32's range.
+    OPERATOR AS (FROM decimal128 v) RETURNS (float32 value | STATUS status) {
+        // The text is exact, and the parser rounds correctly, so the result is the nearest float32.
+        String text := v INTO String
+        IF (text INTO float32) THEN {
+            float32 result = $RETURNED
+            // inf - inf is NaN, never 0: the value rounded past float32's range.
+            float32 zero = 0.0
+            float32 probe = result - result
+            IF (probe != zero) {
+                status = FAILURE("AS float32 from decimal128: value out of float32 range")
+                RETURN (status)
+            }
+            value = result
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// Converts v to int8 when it is a whole number in range.
+    ///
+    /// Fails:   STATUS FAILURE when v has a fractional part or lies outside -128 to 127.
     OPERATOR AS (FROM decimal128 v) RETURNS (int8 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -204,7 +193,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → int16 — fallible. Exact integer in [-32768, 32767].
+    /// As the int8 conversion, for int16.
     OPERATOR AS (FROM decimal128 v) RETURNS (int16 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -222,7 +211,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → int32 — fallible. Exact integer in [-2147483648, 2147483647].
+    /// As the int8 conversion, for int32.
     OPERATOR AS (FROM decimal128 v) RETURNS (int32 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -240,9 +229,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → int64 — fallible. Exact integer in int64 range; a fractional
-    /// part or out-of-range → FAILURE. (int64-MIN literal is exact since the
-    /// unsigned-negate emit fix.)
+    /// As the int8 conversion, for int64.
     OPERATOR AS (FROM decimal128 v) RETURNS (int64 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -260,7 +247,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → uint8 — fallible. Exact integer in [0, 255].
+    /// As the int8 conversion, for uint8.
     OPERATOR AS (FROM decimal128 v) RETURNS (uint8 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -278,7 +265,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → uint16 — fallible. Exact integer in [0, 65535].
+    /// As the int8 conversion, for uint16.
     OPERATOR AS (FROM decimal128 v) RETURNS (uint16 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -296,7 +283,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → uint32 — fallible. Exact integer in [0, 4294967295].
+    /// As the int8 conversion, for uint32.
     OPERATOR AS (FROM decimal128 v) RETURNS (uint32 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -314,7 +301,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → uint64 — fallible. Exact non-negative integer ≤ 2^64−1.
+    /// As the int8 conversion, for uint64.
     OPERATOR AS (FROM decimal128 v) RETURNS (uint64 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -332,9 +319,7 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → int128 — fallible (lossy: a fractional part is rejected).
-    /// exactScaledInt128 yields the exact integer or FAILS (non-integral /
-    /// beyond int128); no further range check — the result is already int128.
+    /// As the int8 conversion, for int128.
     OPERATOR AS (FROM decimal128 v) RETURNS (int128 value | STATUS status) {
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
             value = $RETURNED
@@ -346,9 +331,7 @@ CONVERSIONS DecimalConversions {
         }
     }
 
-    /// decimal128 → uint128 — fallible. Exact non-negative integer. The int128
-    /// (≥ 0, ≤ int128 max < uint128 max) is rebuilt into uint128 from its 64-bit
-    /// halves via the registered uint64→uint128 widen (no int128→uint128 operator).
+    /// As the int8 conversion, for uint128.
     OPERATOR AS (FROM decimal128 v) RETURNS (uint128 value | STATUS status) {
         int128 iv = NumericLimits.INT128_ZERO
         IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
@@ -368,12 +351,9 @@ CONVERSIONS DecimalConversions {
         RETURN (value)
     }
 
-    /// decimal128 → number — lossy, fallible (Bug #268; completes the
-    /// number ↔ decimal128 interop). An integral value in int64 range becomes an
-    /// exact integer `number`; otherwise it projects onto the float64 arm (lossy —
-    /// `number` cannot hold most decimals exactly), failing only when the magnitude
-    /// overflows float64. Routes through the existing decimal128 AS int64 / AS
-    /// float64 operators; the bare int64/float64 result widens into `number`.
+    /// Converts v to a number: an exact integer when v is whole and fits int64, else the nearest float.
+    ///
+    /// Fails:   STATUS FAILURE when the magnitude is beyond float64's range.
     OPERATOR AS (FROM decimal128 v) RETURNS (number value | STATUS status) {
         IF (v AS int64) THEN {
             int64 iv = $RETURNED
@@ -391,16 +371,7 @@ CONVERSIONS DecimalConversions {
         }
     }
 
-    /// decimal128 → complex — lossy, fallible; the longest rung in the ring, and
-    /// the whole of it is a delegation. A decimal is a complex on the real axis
-    /// with a zero imaginary part, so this is `decimal128 AS number` followed by
-    /// the number→complex widen: the first step carries every bit of the loss
-    /// (`number` cannot hold most decimals exactly) and the second carries none,
-    /// which is why the composite keeps `AS` and fails exactly where the number
-    /// step fails — when the magnitude overflows float64. `value = re` IS the
-    /// widen (`primitives.widens_to`: any int*/float*/number source lands on the
-    /// real axis with a synthesized zero imaginary part), so no arithmetic is
-    /// written here and none can drift from the direct `complex c = n` form.
+    /// As the number conversion, giving a complex with a zero imaginary part.
     OPERATOR AS (FROM decimal128 v) RETURNS (complex value | STATUS status) {
         IF (v AS number) THEN {
             number re = $RETURNED

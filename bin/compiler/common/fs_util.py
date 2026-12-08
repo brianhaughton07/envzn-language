@@ -1,12 +1,12 @@
-# compiler/common/fs_util.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/fs_util.py — write a file only when its bytes differ
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
-"""`write_if_changed` — write a file only when its bytes differ. Split out of
-`compiler/kernel_glue.py` in Phase 6 of 11 of the compiler stage restructure
-(experiment E26); unchanged."""
+"""`write_if_changed` — write a file only when its bytes differ."""
 
 from __future__ import annotations
 
@@ -25,8 +25,8 @@ def write_if_changed(path, contents: str) -> bool:
 
     An emitted file rewritten with IDENTICAL bytes still gets a new mtime, and
     `build_staleness.kernel_artifacts()` globs `EV_*.hpp` as an input to EVERY
-    module in the repo — so an unconditional write marked the whole workspace
-    stale on every kernel emit. (2026-09-03.)
+    module in the repo — so an unconditional write would mark the whole
+    workspace stale on every kernel emit.
     """
     from pathlib import Path
 

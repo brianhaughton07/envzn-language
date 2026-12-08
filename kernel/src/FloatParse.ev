@@ -1,18 +1,25 @@
-// FloatParse.ev — L6 public surface. The callable the kernel
-// integration (L7) will graft onto NumberConverter in place of the strtod shim.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// parseF64: decimal String → correctly-rounded float64, fallible (pipe-XOR).
-// Valid finite text (with optional leading/trailing whitespace) and the infinity
-// spellings succeed; "nan", garbage, and non-consumed input fail.
+/*
+ FloatParse.ev — the FloatParse namespace, decimal text to a float.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+/// Reads decimal text as the correctly rounded float. Choose it to parse a
+/// float with an error message that quotes the text; `INTO float64` does the
+/// same parse.
+///
+/// Leading and trailing whitespace and the infinity spellings are accepted;
+/// "nan" is not.
 NAMESPACE FloatParse {
 
+    /// Reads s as the float64 nearest its decimal value.
+    ///
+    /// Fails:   STATUS FAILURE when s is not a decimal or infinity, or has
+    ///          text left over.
     METHOD parseF64(REFERENCE String s) RETURNS (float64 value | STATUS status) {
         FloatParseResult r := CREATE FloatParseResult()
         r->parse(s)
@@ -28,6 +35,7 @@ NAMESPACE FloatParse {
         RETURN (status)
     }
 
+    /// As parseF64, for float32.
     METHOD parseF32(REFERENCE String s) RETURNS (float32 value | STATUS status) {
         FloatParseResult r := CREATE FloatParseResult()
         r->parse(s)

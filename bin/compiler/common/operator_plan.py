@@ -5,18 +5,16 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Phase 9 of 11, step 1 (1A). An operator in Envzn is not always the C++
+# An operator in Envzn is not always the C++
 # operator it is spelled as. `a + b` on two `number`s is `Number.__op_plus__`,
 # `a > b` on a `decimal128` is `b.isLessThan(a)`, `a <= b` on a handle class is
 # `NOT (b < a)` when only `<` is declared, and a mixed `3 + n` first widens the
-# 3 into a `number`. Until this step build_ir made every one of those decisions
-# while it lowered the expression (`_lower_BinaryExpr`, ~250 lines), and the
-# analyzer kept a copy of the tables only to type the result.
+# 3 into a `number`.
 #
-# The analyzer now makes the decision once, from the operand types it resolved,
+# The analyzer makes the decision once, from the operand types it resolved,
 # and publishes it per operator node (`program.operator_plans`, nid ->
 # OperatorPlan, written by `analyze/operator_plans.record_operator_plans`).
-# build_ir follows the plan and builds the nodes it names; it no longer reads an
+# build_ir follows the plan and builds the nodes it names; it does not read an
 # operand's type to choose. When the plan calls a method, the overload the
 # analyzer chose is recorded with the calls (`program.call_resolutions`, under
 # the operator's nid), so build_ir resolves nothing a second time either.
@@ -25,7 +23,7 @@
 # which reads the IR result type, and the `≈` tolerances, which are constants.
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.common.operator_plan — the per-operator record the analyzer publishes,
-and the type questions both the analyzer and build_ir ask of an operand."""
+and the type questions the analyzer asks of an operand to choose it."""
 
 from __future__ import annotations
 
@@ -88,7 +86,8 @@ class OperatorPlan:
 # The value-class-backed primitives answer to two spellings: the PRIMITIVE
 # surface (`number n`) and the backing VALUE_CLASS (what a literal, a CREATE or
 # an arithmetic result carries). Both must count, or a chained `(a + b) * c`
-# would not route. These were build_ir's `_is_*_t` methods; both stages ask them.
+# would not route. analyze/operator_plans (plan_binary, plan_unary) asks them;
+# build_ir reads only the plan and the WIDEN_* constants.
 
 
 def is_number(t: "ResolvedType | None") -> bool:

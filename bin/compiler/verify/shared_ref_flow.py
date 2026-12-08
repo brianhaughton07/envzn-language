@@ -10,7 +10,7 @@
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   A `SHARED MUTABLE REFERENCE` field is a raw `T*`, like any reference
-#   (Constitution I.I.vi(c), Brian 2026-09-26). It is sound only if its referent
+#   (Constitution I.I.vi(c)). It is sound only if its referent
 #   outlives the object holding it. There is NO fallback: the retired design
 #   promoted an unprovable one to a refcounted `_ev_shared<T>` owner; now the
 #   build fails and the developer redesigns — declares the owner first, keeps
@@ -38,7 +38,7 @@
 #   Anything the walk cannot prove is UNSAFE. That is the ruling for this
 #   hazard: a gap is a refusal, never a pass.
 #
-#   The walk itself is `ref_lifecycle` (2026-09-29): SHARED keeps this dedicated
+#   The walk itself is `ref_lifecycle`: SHARED keeps this dedicated
 #   entry point — its own field predicate and its own code — and shares the
 #   machinery every other reference will use.
 # ─────────────────────────────────────────────────────────────────────────────

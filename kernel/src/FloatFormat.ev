@@ -1,5 +1,5 @@
 /*
- FloatFormat.ev — shortest-round-trippable float -> decimal string.
+ FloatFormat.ev — the FloatFormat namespace, shortest round-trip float-to-text.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,199 +8,62 @@
 
 MODULE ENVZN
 
-// Same-width integer reinterprets, bound STRAIGHT to the floor rather than
-// routed through `NumericUtilities`. Two reasons: this is the Ryu hot path and a
-// cross-host call has no business in it, and a dependency from here into another
-// host feeds the kernel's class topological sort, which is exactly how the emit
-// order came apart on 2026-08-25. A FOREIGN BIND adds no class edge at all.
+// Same-width bit reinterprets, bound directly: this is the hot path, and a
+// FOREIGN BIND adds no dependency on another kernel class.
 FOREIGN BIND ev_convert_u32_to_i32(uint32 v) RETURNS int32
 FOREIGN BIND ev_convert_f64_to_bits(float64 v) RETURNS uint64
 FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
 FOREIGN BIND ev_convert_i64_to_u64(int64 v) RETURNS uint64
 
-/// Shortest-round-trippable float -> decimal string.
+/// Converts a float to the shortest decimal text that reads back as the same
+/// float, by the Ryu algorithm. FloatConverter's float-to-String operators and
+/// the byte serializers call it.
 ///
 /// Portions derive from Ryu (Copyright 2018 Ulf Adams), used under the
-/// Boost Software License 1.0 — see LICENSE.md, Third-Party Notices.
+/// Boost Software License 1.0; see LICENSE.md, Third-Party Notices.
 ///
-/// Kernel-internal numeric formatter. Users never touch it directly;
-/// `FloatConverter`'s float→String operators delegate
-/// here. Modelled on UTFCodec.ev — a self-contained numeric algorithm
-/// in its own file behind a clean interface.
-///
-/// ALGORITHM
-/// ---------
-/// Implements the Ryu algorithm (Ulf Adams, "Ryū: fast float-to-string
-/// conversion", PLDI 2018) — the shortest decimal string that round-
-/// trips back to the exact input float. Pure Envzn: no FOREIGN, no
-/// native shim. This replaces an earlier lossy `std::to_string` shim
-/// (which gave a fixed 6 decimal places).
-///
-/// Re-implemented from the published algorithm rather than transcribed
-/// from the reference C — with one exception: the precomputed constant
-/// tables are copied verbatim, and carry per-table provenance notes in
-/// the body. The portable `RYU_OPTIMIZE_SIZE` variant is the
-/// model: it computes the pow5 / inverse-pow5 magic values at runtime
-/// from a tiny base table rather than carrying ~1300 uint64 table
-/// constants, and uses a hand-rolled 64x64->128 multiply (no uint128).
-/// Upstream: github.com/ulfjack/ryu, offered under Apache-2.0 or Boost-1.0.
-/// Envzn elects Boost-1.0 — see LICENSE.md, Third-Party Notices.
-///
-/// INTERFACE — bits in, String out
-/// -------------------------------
-/// `formatF64(uint64 bits)` / `formatF32(uint32 bits)` take the *raw
-/// IEEE-754 bits* of the float, never a `float` value. The float<->bits
-/// reinterpret is the caller's job. Consequence: FloatFormat
-/// is pure integer code with zero dependency on a float type or any
-/// bitcast primitive.
+/// The core takes the raw IEEE-754 bits, never a float value, so it is pure
+/// integer arithmetic. The power-of-five constants are Ryu's full tables.
 NAMESPACE FloatFormat {
 
-    /// Two decimal digits — the pair the digit loop peels at a time.
-    PRIVATE CONSTANT uint64 DIGIT_PAIR_BASE = 100
-    /// Word boundaries of the three-word (192-bit) shift below: one word is 64
-    /// bits, so these are the two- and three-word marks.
+    // Two and three 64-bit words: the boundaries of mulShift's 192-bit product.
     PRIVATE CONSTANT int64 TWO_WORD_BITS = 128
     PRIVATE CONSTANT int64 THREE_WORD_BITS = 192
 
-    // log₂(5) ≈ 1217359 / 2^19;  exact for 0 ≤ e ≤ 3528.
+    // log2(5) ≈ 1217359 / 2^19, exact for 0 <= e <= 3528.
     CONSTANT uint32 LOG2_OF_5_MULT  = 1217359
     CONSTANT uint32 LOG2_OF_5_SHIFT = 19
     CONSTANT int32  LOG2_POW5_MAX_E = 3528
 
-    // log₁₀(2) ≈ 78913 / 2^18;    exact for 0 ≤ e ≤ 1650.
+    // log10(2) ≈ 78913 / 2^18, exact for 0 <= e <= 1650.
     CONSTANT uint32 LOG10_OF_2_MULT  = 78913
     CONSTANT uint32 LOG10_OF_2_SHIFT = 18
     CONSTANT int32  LOG10_POW2_MAX_E = 1650
 
-      // log₁₀(5) ≈ 732923 / 2^20;   exact for 0 ≤ e ≤ 2620.
+    // log10(5) ≈ 732923 / 2^20, exact for 0 <= e <= 2620.
     CONSTANT uint32 LOG10_OF_5_MULT  = 732923
     CONSTANT uint32 LOG10_OF_5_SHIFT = 20
     CONSTANT int32  LOG10_POW5_MAX_E = 2620
 
-    // needed for conversion methods
+    // IEEE-754 field widths and exponent biases.
     CONSTANT int32 DOUBLE_MANTISSA_BITS = 52
-    CONSTANT int32 DOUBLE_EXPONENT_BITS = 11
     CONSTANT int32 DOUBLE_BIAS = 1023
     CONSTANT int32 FLOAT_MANTISSA_BITS = 23
-    CONSTANT int32 FLOAT_EXPONENT_BITS = 8
     CONSTANT int32 FLOAT_BIAS = 127
 
-    // Ryu small-table bit-count constants — magic-number widths for the
-    // 128-bit fixed-point pow5 approximations consumed by mulShiftAll64.
-    // Sourced from d2s_small_table.h:26-27 in the Ryu reference; both
-    // are 125 for binary64.
+    // Bit widths of the binary64 power-of-five constants mulShiftAll64 uses.
     CONSTANT int32 DOUBLE_POW5_INV_BITCOUNT = 125
     CONSTANT int32 DOUBLE_POW5_BITCOUNT     = 125
 
-    // ── float32 (binary32) magic-constant bit-widths ────────────────
-    //
-    // Sourced from Ryu's f2s_full_table.h:21-22. Narrower than the
-    // binary64 constants because f32's 23-bit mantissa × 64-bit factor
-    // fits comfortably in 96 bits, so the post-shift truncation lands
-    // at 59 / 61 bits (vs 125 / 125 for d2d's 64×128-bit schoolbook).
+    // Bit widths of the binary32 power-of-five constants: narrower, because a
+    // 23-bit mantissa times a 64-bit factor fits in 96 bits.
     CONSTANT int32 FLOAT_POW5_INV_BITCOUNT  = 59
     CONSTANT int32 FLOAT_POW5_BITCOUNT      = 61
 
-    // POW5_TABLE_SIZE — the chunk size for the small-table walks in
-    // double_computePow5 / double_computeInvPow5. Ryu's d2s_small_table.h:75
-    // pins it at 26.
-    CONSTANT int32 POW5_TABLE_SIZE = 26
-
-    // DEAD-CANDIDATE 2026-10-22 the RYU_OPTIMIZE_SIZE path, replaced by the full tables (Brian: speed
-    // over size). Value-identical: the computed (lo, hi) equals the full-table entry at all 342 + 326
-    // indices (checked against ryu/d2s_full_table.h). Delete once the suites run green on the swap.
-    // // ── Ryu RYU_OPTIMIZE_SIZE small base tables ─────────────────────
-    // //
-    // // The four arrays below replace the ~1300-entry full-fat tables
-    // // (DOUBLE_POW5_SPLIT / DOUBLE_POW5_INV_SPLIT). At lookup time, the
-    // // small base tables are walked once and `double_computePow5` /
-    // // `double_computeInvPow5` produce the 128-bit (lo, hi) magic
-    // // constant on demand. Net size cost ~2 KB vs ~21 KB for the full
-    // // tables.
-    // //
-    // // Sourced from ryu/d2s_small_table.h (github.com/ulfjack/ryu)
-    // // lines 29-73. Order is `Pow5Entry(lo, hi)` matching Ryu's
-    // // `uint64_t mul[2]` convention (slot 0 = low half, slot 1 = high).
-
-    // // 5^-i base entries (1/5^(26*base)). 15 entries cover binary64's
-    // // full negative-exponent range.
-    // PRIVATE CONSTANT Pow5Entry[] DOUBLE_POW5_INV_SPLIT2 = [
-    //     Pow5Entry(                   1, 2305843009213693952),
-    //     Pow5Entry( 5955668970331000884, 1784059615882449851),
-    //     Pow5Entry( 8982663654677661702, 1380349269358112757),
-    //     Pow5Entry( 7286864317269821294, 2135987035920910082),
-    //     Pow5Entry( 7005857020398200553, 1652639921975621497),
-    //     Pow5Entry(17965325103354776697, 1278668206209430417),
-    //     Pow5Entry( 8928596168509315048, 1978643211784836272),
-    //     Pow5Entry(10075671573058298858, 1530901034580419511),
-    //     Pow5Entry(  597001226353042382, 1184477304306571148),
-    //     Pow5Entry( 1527430471115325346, 1832889850782397517),
-    //     Pow5Entry(12533209867169019542, 1418129833677084982),
-    //     Pow5Entry( 5577825024675947042, 2194449627517475473),
-    //     Pow5Entry(11006974540203867551, 1697873161311732311),
-    //     Pow5Entry(10313493231639821582, 1313665730009899186),
-    //     Pow5Entry(12701016819766672773, 2032799256770390445)
-    // ]
-
-    // // 5^i base entries (5^(26*base)). 13 entries cover binary64's
-    // // full positive-exponent range.
-    // PRIVATE CONSTANT Pow5Entry[] DOUBLE_POW5_SPLIT2 = [
-    //     Pow5Entry(                   0, 1152921504606846976),
-    //     Pow5Entry(                   0, 1490116119384765625),
-    //     Pow5Entry( 1032610780636961552, 1925929944387235853),
-    //     Pow5Entry( 7910200175544436838, 1244603055572228341),
-    //     Pow5Entry(16941905809032713930, 1608611746708759036),
-    //     Pow5Entry(13024893955298202172, 2079081953128979843),
-    //     Pow5Entry( 6607496772837067824, 1343575221513417750),
-    //     Pow5Entry(17332926989895652603, 1736530273035216783),
-    //     Pow5Entry(13037379183483547984, 2244412773384604712),
-    //     Pow5Entry( 1605989338741628675, 1450417759929778918),
-    //     Pow5Entry( 9630225068416591280, 1874621017369538693),
-    //     Pow5Entry(  665883850346957067, 1211445438634777304),
-    //     Pow5Entry(14931890668723713708, 1565756531257009982)
-    // ]
-
-    // // 2-bit correction-offset arrays — packed 4 bits-pairs per uint32
-    // // (16 entries per slot). `(POW5_INV_OFFSETS[i / 16] >> ((i % 16) << 1)) & 3`
-    // // yields the correction for index `i`. 22 / 21 entries match Ryu's
-    // // POW5_INV_OFFSETS / POW5_OFFSETS sizes.
-    // PRIVATE CONSTANT uint32[] POW5_INV_OFFSETS = [
-    //     0x54544554, 0x04055545, 0x10041000, 0x00400414, 0x40010000, 0x41155555,
-    //     0x00000454, 0x00010044, 0x40000000, 0x44000041, 0x50454450, 0x55550054,
-    //     0x51655554, 0x40004000, 0x01000001, 0x00010500, 0x51515411, 0x05555554,
-    //     0x50411500, 0x40040000, 0x05040110, 0x00000000
-    // ]
-
-    // PRIVATE CONSTANT uint32[] POW5_OFFSETS = [
-    //     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x40000000, 0x59695995,
-    //     0x55545555, 0x56555515, 0x41150504, 0x40555410, 0x44555145, 0x44504540,
-    //     0x45555550, 0x40004000, 0x96440440, 0x55565565, 0x54454045, 0x40154151,
-    //     0x55559155, 0x51405555, 0x00000105
-    // ]
-
-    // // 5^i for 0 <= i <= 25 — the per-offset multiplier the
-    // // small-table compute uses against the base entry.
-    // PRIVATE CONSTANT uint64[] DOUBLE_POW5_TABLE = [
-    //     1, 5, 25, 125, 625, 3125, 15625, 78125, 390625,
-    //     1953125, 9765625, 48828125, 244140625, 1220703125, 6103515625,
-    //     30517578125, 152587890625, 762939453125, 3814697265625,
-    //     19073486328125, 95367431640625, 476837158203125,
-    //     2384185791015625, 11920928955078125, 59604644775390625,
-    //     298023223876953125
-    // ]
-
-    // ── Ryu full tables (binary64) ──────────────────────────────────
-    //
-    // The 128-bit (lo, hi) pow5 magic constants, looked up rather than computed:
-    // DOUBLE_POW5_INV_SPLIT[q] is 5^-q for the e2 >= 0 path, DOUBLE_POW5_SPLIT[i]
-    // is 5^i for the e2 < 0 path. 668 entries, ~10.7 KB, in exchange for the two
-    // 128-bit multiplies, shifts and correction lookups the small-table path spent
-    // on every call (2026-10-22, Brian: speed over size).
-    //
-    // Sourced verbatim from ryu/d2s_full_table.h (github.com/ulfjack/ryu), Boost-1.0
-    // (see LICENSE.md, Third-Party Notices). Order is `Pow5Entry(lo, hi)`, Ryu's
-    // `uint64_t [2]` convention (slot 0 = low half, slot 1 = high).
-
+    // Ryu's full tables (binary64): the 128-bit (lo, hi) powers of five, looked up rather
+    // than computed. DOUBLE_POW5_INV_SPLIT[q] is 5^-q for e2 >= 0; DOUBLE_POW5_SPLIT[i] is
+    // 5^i for e2 < 0. Copied from Ryu's d2s_full_table.h, Boost Software License 1.0 (see
+    // LICENSE.md, Third-Party Notices). Each entry is Pow5Entry(lo, hi).
     PRIVATE CONSTANT Pow5Entry[] DOUBLE_POW5_INV_SPLIT = [
         Pow5Entry(                   1,  2305843009213693952),
         Pow5Entry(11068046444225730970,  1844674407370955161),
@@ -876,15 +739,8 @@ NAMESPACE FloatFormat {
     ]
 
 
-    // ── float32 full lookup tables ──────────────────────────────────
-    //
-    // 55 + 47 = 102 uint64 entries (~816 bytes) — small enough that
-    // the d2s small-table compression isn't worth it here. We use the
-    // RYU_FLOAT_FULL_TABLE direct-lookup path.
-    //
-    // Sourced verbatim from Ryu f2s_full_table.h:24-53. Indexed by
-    // `q = log10POW2(e2)` (inverse path, e2 >= 0) and
-    // `i = -e2 - log10POW5(-e2)` (forward path, e2 < 0).
+    // Ryu's binary32 tables, copied from f2s_full_table.h. Indexed by
+    // q = log10POW2(e2) when e2 >= 0, and by i = -e2 - log10POW5(-e2) when e2 < 0.
 
     PRIVATE CONSTANT uint64[] FLOAT_POW5_INV_SPLIT = [
         576460752303423489, 461168601842738791, 368934881474191033, 295147905179352826,
@@ -919,34 +775,22 @@ NAMESPACE FloatFormat {
     ]
 
 
-      /// Render the IEEE-754 *double* whose raw bits are `bits` as its
-      /// shortest round-trippable decimal String.
+      /// Decomposes the float64 whose raw bits are bits into its shortest
+      /// round-trip decimal, mantissa * 10^exponent, without the sign.
+      ///
+      /// Returns: NaN, the infinities and -0 carry sentinel exponents:
+      ///          0x7FFFFFFF NaN, 0x7FFFFFFE +inf, 0x7FFFFFFD -inf,
+      ///          0x7FFFFFFC -0. +0 is mantissa 0, exponent 0.
+      /// Fails:   never.
       METHOD float64toDecimal(uint64 bits) RETURNS FloatingDecimal64 {
       
-          // ── Decode the IEEE-754 binary64 bit pattern ─────────────────
-          // Layout: bit 63 sign, bits 62..52 stored exponent (11 bits),
-          // bits 51..0 stored mantissa (52 bits).
+          // Bit 63 is the sign, bits 62..52 the exponent, bits 51..0 the mantissa.
           uint64 signBit  = (bits RSHIFT 63) BAND 0x1
           uint64 expRaw   = (bits RSHIFT 52) BAND 0x7FF
           uint64 mantissa = bits BAND 0xFFFFFFFFFFFFF
   
-          // ── Special cases: inf / nan / signed zero ───────────────────
-          //
-          // Ryu's d2s_to_chars handles these cases via early-return in
-          // the formatting layer. Here we encode them into the
-          // FloatingDecimal64 carrier via reserved exponent sentinels
-          // so the downstream string-formatting phase (Phase 4) can
-          // detect and route them without recomputing the IEEE bits:
-          //
-          //     exponent == 0x7FFFFFFF                 → nan
-          //     exponent == 0x7FFFFFFE                 → +inf
-          //     exponent == 0x7FFFFFFD                 → -inf
-          //     exponent == 0x7FFFFFFC, mantissa == 0  → -0
-          //     mantissa == 0 and exponent == 0        → +0
-          //
-          // (The 0x7FFFxxxx range sits well above any real e10 from
-          // the Ryu algorithm, which is bounded by log10 of binary64's
-          // range — about ±324.)
+          // Specials take sentinel exponents, far above any real decimal
+          // exponent (|e10| <= 324).
           IF expRaw == 0x7FF THEN {
               FloatingDecimal64 fdSpec = CREATE FloatingDecimal64()
               fdSpec.mantissa = 0
@@ -972,17 +816,8 @@ NAMESPACE FloatFormat {
               RETURN (fdZero)
           }
   
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 1 — Decode stored fields into the true (m2, e2).
-          //
-          // The float's exact value is m2 * 2^e2, where m2 is the
-          // "real" mantissa (implicit leading 1 reattached for normals;
-          // subnormals have none) and e2 is the true binary exponent
-          // (the 1023 bias subtracted off). The extra "-2" subtracts
-          // two bits of slack: Step 2 scales m2 by 4 so that the float's
-          // two neighbours (at distance ±ulp/2) land on integers. That
-          // "*4" is paid back here in e2.
-          // ═══════════════════════════════════════════════════════════════
+          // The value is m2 * 2^(e2 + 2). The extra 2 pays for scaling the
+          // interval below by 4, which puts the half-ulp neighbors on integers.
           int32  e2 = 0
           uint64 m2 = 0
           IF expRaw == 0 THEN {
@@ -991,105 +826,64 @@ NAMESPACE FloatFormat {
               m2 = mantissa
           }
           ELSE {
-              // Normal: reattach the implicit leading 1 bit (bit 52).
-              // Convert expRaw to signed BEFORE the subtraction — the
-              // smallest normal (expRaw == 1) yields e2 == -1076, which
-              // requires signed arithmetic. (Without this, uint64 wraps.)
-              // The raw exponent field is 8 or 11 bits, so it always fits int32.
-              // `expRaw` is uint64 here (the f64 path), so the mask picks the
-              // 32-bit window and the floor reinterprets that window as signed.
+              // Normal: restore the implicit leading 1 (bit 52). The 11-bit
+              // exponent is made signed before subtracting, since the smallest
+              // normal gives e2 = -1076.
               int32 expSigned = FOREIGN::ev_convert_u32_to_i32(expRaw BAND 0xFFFFFFFF)
               e2 = expSigned - DOUBLE_BIAS - DOUBLE_MANTISSA_BITS - 2
-              // (1 LSHIFT 52) needs uint64 width — write it as a hex
-              // literal to avoid any int-promotion ambiguity on the shift.
               uint64 OneLshift52 = 0x10000000000000
               m2 = OneLshift52 BOR mantissa
           }
   
-          // m2's parity drives "is the boundary inclusive?". Round-half-
-          // to-even: when the original mantissa is even, the exact
-          // halfway point rounds back to it, so we accept boundary
-          // values as in-interval. When odd, strict inequality.
+          // Round half to even: an even mantissa owns the interval's bounds,
+          // an odd one excludes them.
           boolean even         = ((m2 BAND 1) == 0)
           boolean acceptBounds = even
   
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 2 — Build the interval of valid preimages.
-          //
-          // The midpoints to f's two neighbours sit at offsets -1/2 and
-          // +1/2 in ulps. Scaling everything by 4 makes all three of
-          // (lower, value, upper) integers:
-          //     lowerBinary = midScaled - 1 - mmShift
-          //     midBinary   = midScaled
-          //     upperBinary = midScaled + 2
-          // ... all at base 2^(e2-2). (That "-2" was put into e2 above.)
-          //
-          // mmShift = 1 for the normal case. mmShift = 0 only at the
-          // special boundary where f sits exactly on a power of 2 and
-          // the lower neighbour is closer than ulp/2.
-          // ═══════════════════════════════════════════════════════════════
+          // The interval of values that round to this float, scaled by 4 so
+          // its points are integers at base 2^e2:
+          //     lower = midScaled - 1 - mmShift,  mid = midScaled,  upper = midScaled + 2
+          // mmShift is 0 only when the float sits on a power of two, where the
+          // lower neighbor is closer than half an ulp.
           uint64 midScaled = m2 * 4
   
-          // Envzn has no implicit boolean -> int coercion; spell out
-          // "if either condition, mmShift = 1" rather than relying on it.
           uint32 mmShift = 0
           IF (mantissa != 0) OR (expRaw <= 1) THEN {
               mmShift = 1
           }
   
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 3 — Re-base the interval from binary to decimal.
-          //
-          // The triple (lowerBinary, midScaled, upperBinary) currently
-          // sits at base 2^(e2-2). We want it at base 10^e10 instead.
-          // Since 10 = 2*5, the change-of-base is a single multiplication
-          // by a power of 5 (the powers of 2 cancel). The magic constants
-          // (`DOUBLE_POW5_INV_SPLIT` for e2 >= 0, `DOUBLE_POW5_SPLIT` for
-          // e2 < 0) are 128-bit fixed-point approximations of 5^q chosen
-          // so that `mulShift(value, magic, shift)` produces an exact
-          // decimal digit for every legal input (Adams's precision
-          // theorem). `mulShiftAll64` performs the same mulShift on all
-          // three of (lo, mid, hi) at once.
-          //
-          // Trailing-zeros tracking: in the rare case (~0.7%) the exact
-          // midpoint is itself a clean multiple of a power of 10, we
-          // need to know it for the round-half-to-even tie-break.
-          // ═══════════════════════════════════════════════════════════════
+          // Re-base the interval from 2^e2 to 10^e10. Since 10 = 2 * 5 this is a
+          // multiply by a power of five; Ryu's table precision makes each
+          // mulShift the exact floor. The trailing-zero flags record whether lo
+          // or mid lost only zeros in the division, for the tie-break below.
           int32   e10                  = 0
-          uint64  lo                   = 0       // was `vm` — lower bound at decimal scale
-          uint64  mid                  = 0       // was `vr` — midpoint at decimal scale (the candidate)
-          uint64  hi                   = 0       // was `vp` — upper bound at decimal scale
-          boolean loHasTrailingZeros   = FALSE   // was `vmHasTrailingZeros`/`vmIsTrailingZeros` mix
-          boolean midHasTrailingZeros  = FALSE   // was `vrHasTrainingZeros`/`vrIsTrailingZeros`/`vrHasTrailingZeros` mix
+          uint64  lo                   = 0       // lower bound
+          uint64  mid                  = 0       // midpoint, the candidate
+          uint64  hi                   = 0       // upper bound
+          boolean loHasTrailingZeros   = FALSE
+          boolean midHasTrailingZeros  = FALSE
   
           IF e2 >= 0 THEN {
-              // Positive e2: divide by 10^q via the INVERSE powers of 5.
-              // The `- (e2 > 3)` correction: at e2 >= 4 the naive
-              // log10POW2 returns one more than floor(log10(2^e2)).
+              // e2 >= 0: divide by 10^q through the inverse powers of five.
+              // For e2 > 3, q is one below floor(log10(2^e2)), keeping a
+              // spare digit for rounding.
               int32 e2Slop = 0
               IF e2 > 3 THEN {
 		e2Slop = 1
 	      }
-              // int32 -> uint32 across this file: every one of these values is
-              // non-negative by Ryu's own invariants (exponent ranges, digit
-              // counts, bit counts), so a full-width mask is exact and states the
-              // reinterpretation the algorithm always relied on silently.
+              // Every int32 masked to uint32 in this file is non-negative by
+              // Ryu's invariants, so the mask is exact.
               uint32 q = (log10POW2(e2) - e2Slop) BAND 0xFFFFFFFF
               e10 = FOREIGN::ev_convert_u32_to_i32(q)
               int32 k = DOUBLE_POW5_INV_BITCOUNT + pow5bits(FOREIGN::ev_convert_u32_to_i32(q)) - 1
               int32 i = (-e2) &+ q &+ k
   
-              // Look up the 128-bit (lo, hi) pow5-inverse magic constant
-              // for q, then drive mulShiftAll64 to populate the boundary
-              // triple at decimal scale. The Envzn multi-return
-              // (RETURNS (uint64 vr, uint64 vp, uint64 vm)) replaces
-              // Ryu's pointer-out-param convention directly.
+              // Scale the interval by the 128-bit inverse power of five for q.
               Pow5Entry inv = DOUBLE_POW5_INV_SPLIT[q]
               mid, hi, lo = mulShiftAll64(m2, inv.hi, inv.lo, i BAND 0xFFFFFFFF, mmShift)
   
-              // Only one of {mp, mv, mm} can be divisible by 5, and only
-              // when q <= 21 — beyond that 5^22 exceeds 52 bits and
-              // can't fit the mantissa anyway.
+              // At most one of the three points is divisible by 5; as in Ryu,
+              // only q <= 21 needs the check.
               IF q <= 21 THEN {
                   uint64 midScaledMod5 = 0
                   midScaledMod5 = midScaled - 5 * div5(midScaled)
@@ -1097,12 +891,12 @@ NAMESPACE FloatFormat {
                       midHasTrailingZeros = multipleOfPowerOf5(midScaled, q)
                   }
                   ELSE IF acceptBounds THEN {
-                      // Same as min(e2 + (~mm & 1), pow5Factor(mm)) >= q,
-                      // which (given e2 >= q) reduces to pow5Factor(mm) >= q.
+                      // The lower bound's power-of-five factor alone decides,
+                      // since e2 >= q.
                       loHasTrailingZeros = multipleOfPowerOf5(midScaled - 1 - mmShift, q)
                   }
                   ELSE {
-                      // Same as min(e2 + 1, pow5Factor(mp)) >= q.
+                      // An exact upper bound is excluded.
                       IF multipleOfPowerOf5(midScaled + 2, q) THEN {
                           hi = hi - 1
                       }
@@ -1110,7 +904,8 @@ NAMESPACE FloatFormat {
               }
           }
           ELSE {
-              // Negative e2: multiply by 10^|q| via the FORWARD powers of 5.
+              // e2 < 0: multiply by the forward power of five 5^i. q again
+              // keeps a spare digit when -e2 > 1.
               int32 negE2Slop = 0
               IF (-e2) > 1 THEN {
 		        negE2Slop = 1
@@ -1121,9 +916,7 @@ NAMESPACE FloatFormat {
               int32 k = pow5bits(i) - DOUBLE_POW5_BITCOUNT
               int32 j = FOREIGN::ev_convert_u32_to_i32(q) &- k
   
-              // Look up the 128-bit (lo, hi) pow5 magic constant for i,
-              // then drive mulShiftAll64 with shift = j. Same
-              // multi-return shape as the e2>=0 branch.
+              // Scale the interval by the 128-bit power of five for i.
               Pow5Entry fwd = DOUBLE_POW5_SPLIT[i]
               mid, hi, lo = mulShiftAll64(m2, fwd.hi, fwd.lo, j BAND 0xFFFFFFFF, mmShift)
   
@@ -1131,36 +924,29 @@ NAMESPACE FloatFormat {
                   // midScaled = 4 * m2, so it has at least 2 trailing zero bits.
                   midHasTrailingZeros = TRUE
                   IF acceptBounds THEN {
-                      // mm = midScaled - 1 - mmShift has 1 trailing zero
-                      // bit iff mmShift == 1.
+                      // The lower bound has a trailing zero bit only when
+                      // mmShift == 1.
                       loHasTrailingZeros = (mmShift == 1)
                   }
                   ELSE {
-                      // mp = midScaled + 2 has >= 1 trailing zero bit.
+                      // The upper bound is even, so it is exact: exclude it.
                       hi = hi - 1
                   }
               }
               ELSE IF q < 63 THEN {
-                  // We want at least q trailing zeros in the full product.
-                  // p2(mv) >= q is sufficient because -e2 >= q here.
+                  // q trailing zero bits in mid suffice, since -e2 >= q.
                   midHasTrailingZeros = multipleOfPowerOf2(midScaled, q)
               }
           }
   
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 4 — Drop trailing digits until the interval collapses.
-          //
-          // While floor(hi/10) > floor(lo/10), there's still a
-          // representable decimal in the shrunk interval, so we can
-          // drop that digit. Track `lastRemoved` to make the right
-          // round-half-up call when we stop.
-          // ═══════════════════════════════════════════════════════════════
+          // Drop trailing digits while the interval still holds a shorter
+          // decimal (hi / 10 > lo / 10). lastRemoved decides the final rounding.
           int32  removed     = 0
           uint32 lastRemoved = 0
-          uint64 digits      = 0       // was `output` — the shortest decimal mantissa
+          uint64 digits      = 0       // the shortest decimal mantissa
   
           IF (loHasTrailingZeros OR midHasTrailingZeros) THEN {
-              // ── Rare path (~0.7%): trailing-zero exactness matters ──
+              // Rare path (about 0.7%): a bound or the midpoint is exact.
 	    REPEAT (18) {
                   uint64 hiDiv10  = div10(hi)
                   uint64 loDiv10  = div10(lo)
@@ -1170,7 +956,6 @@ NAMESPACE FloatFormat {
                   uint32 loMod10  = NumericUtilities.truncateToUint32(lo - 10 * loDiv10)
                   uint64 midDiv10 = div10(mid)
                   uint32 midMod10 = NumericUtilities.truncateToUint32(mid - 10 * midDiv10)
-                  // booleans use AND, not BAND (BAND is bitwise).
                   loHasTrailingZeros  = loHasTrailingZeros  AND (loMod10 == 0)
                   midHasTrailingZeros = midHasTrailingZeros AND (lastRemoved == 0)
                   lastRemoved = midMod10
@@ -1182,7 +967,7 @@ NAMESPACE FloatFormat {
   
               IF loHasTrailingZeros THEN {
 		REPEAT (18) {
-                      uint64 loDiv10 = div10(lo)        // was `dev10` — typo
+                      uint64 loDiv10 = div10(lo)
                       uint32 loMod10 = NumericUtilities.truncateToUint32(lo - 10 * loDiv10)
                       IF loMod10 != 0 THEN {
 			BREAK
@@ -1199,15 +984,13 @@ NAMESPACE FloatFormat {
                   }
               }
   
-              // Round-half-to-even when the exact value ends in ...50...0.
-              // `mid` even iff its low bit is zero — bitwise check, no
-              // `%` operator needed.
+              // Round half to even when the exact value ends in 5 then zeros.
               IF midHasTrailingZeros AND (lastRemoved == 5) AND ((mid BAND 1) == 0) THEN {
                   lastRemoved = 4
               }
   
-              // Final candidate: mid, +1 if at the boundary (and we
-              // don't accept it) or we need to round up.
+              // Round up when mid is an excluded bound or the removed digits
+              // were at least half.
               uint32 bump = 0
               IF (mid == lo) AND ((NOT acceptBounds) OR (NOT loHasTrailingZeros)) THEN {
                   bump = 1
@@ -1216,11 +999,11 @@ NAMESPACE FloatFormat {
               digits = mid + bump
           }
           ELSE {
-              // ── Common path (~99.3%): no trailing-zero subtleties ──
+              // Common path: nothing exact, so no tie-break.
               boolean roundUp = FALSE
               uint64 hiDiv100 = div100(hi)
               uint64 loDiv100 = div100(lo)
-              // Drop two digits at a time when possible (~86.2% of this path).
+              // Drop two digits at once when possible.
               IF hiDiv100 > loDiv100 THEN {
                   uint64 midDiv100 = div100(mid)
                   uint64 midMod100 = 0
@@ -1251,10 +1034,7 @@ NAMESPACE FloatFormat {
               digits = mid + bump
           }
   
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 5 — (digits, e10 + removed) is the shortest decimal.
-          // Phase 4 turns it into the actual String (sign, point, etc.).
-          // ═══════════════════════════════════════════════════════════════
+          // The shortest decimal is digits * 10^(e10 + removed).
           int32 finalExponent = e10 + removed
           FloatingDecimal64 fd = CREATE FloatingDecimal64()
           fd.mantissa = digits
@@ -1262,22 +1042,26 @@ NAMESPACE FloatFormat {
 	      RETURN (fd)
       }
 
-      /// Turn a FloatingDecimal64 carrier into its final String, per
-      /// the Phase 4 format-policy (floatformat-ryu-plan.md):
-      /// Python-style threshold (sciExp < -4 OR >= 16), compact
-      /// exponent (no '+', no leading zero), no trailing '.0', sign of
-      /// zero dropped, special-case spellings "NaN"/"infinity"/"-infinity".
-      /// MIRRORED by floatingDecimalToBytes — the two MUST stay byte-identical.
+      /// Formats a decimal from float64toDecimal as text: plain notation for
+      /// a scientific exponent of -4 through 15, else scientific ("1.5e-7",
+      /// with no '+' or leading zero in the exponent). There is no trailing
+      /// ".0", zero prints "0" whatever its sign, and the specials print "NaN",
+      /// "infinity" and "-infinity".
+      ///
+      /// floatingDecimalToBytes writes the same text; a change to one is a
+      /// change to both.
+      ///
+      /// Fails:   never.
       METHOD floatingDecimalToString(FloatingDecimal64 fd, boolean isNegative) RETURNS String {
 
-          // ── Special-case dispatch via sentinel exponents ─────────────
+          // Specials, by sentinel exponent.
           IF fd.exponent == 0x7FFFFFFF THEN { RETURN ("NaN") }
           IF fd.exponent == 0x7FFFFFFE THEN { RETURN ("infinity") }
           IF fd.exponent == 0x7FFFFFFD THEN { RETURN ("-infinity") }
-          IF fd.exponent == 0x7FFFFFFC THEN { RETURN ("0") }            // -0 — sign dropped
+          IF fd.exponent == 0x7FFFFFFC THEN { RETURN ("0") }            // -0: the sign is dropped
           IF (fd.mantissa == 0) AND (fd.exponent == 0) THEN { RETURN ("0") }   // +0
 
-          // ── Finite, non-zero ────────────────────────────────────────
+          // Finite and nonzero.
           uint32 olen   = decimalLength17(fd.mantissa)
           int32  sciExp = fd.exponent &+ olen &- 1
           DynamicString out := CREATE DynamicString()
@@ -1307,8 +1091,7 @@ NAMESPACE FloatFormat {
               IF sciExp >= 0 THEN {
                   uint32 digitsBeforePoint = (sciExp + 1) BAND 0xFFFFFFFF
                   IF digitsBeforePoint >= olen THEN {
-                      // Mantissa entirely before decimal point;
-                      // pad with trailing zeros; no '.0' per S2.
+                      // All digits precede the point: pad with zeros, no ".0".
                       appendDigits(out, fd.mantissa)
                       appendChars(out, '0', FOREIGN::ev_convert_u32_to_i32(digitsBeforePoint - olen))
                   }
@@ -1328,34 +1111,26 @@ NAMESPACE FloatFormat {
           RETURN (out->toString())
       }
 
-      /// One-shot: bits → FloatingDecimal64 → String. Convenience
-      /// wrapper that chains float64toDecimal + floatingDecimalToString,
-      /// extracting the sign bit from the raw bits.
+      /// Formats the float64 whose raw bits are bits as its shortest
+      /// round-trip text.
+      ///
+      /// Fails:   never.
       METHOD formatF64(uint64 bits) RETURNS String {
           FloatingDecimal64 fd = float64toDecimal(bits)
           boolean isNegative = ((bits RSHIFT 63) BAND 0x1) == 1
           RETURN (floatingDecimalToString(fd, isNegative))
       }
 
-// ── binary[] MIRRORS ─────────────────────────────────────────────────────────
-// The byte twins of floatingDecimalToString / formatF64: the same text, written
-// as ASCII octets straight into a caller's binary[] — no DynamicString, no
-// String, no ByteBuffer, no allocation. For serializers (JSON, CSV) whose
-// output is bytes.
-//
-// MIRROR CONTRACT — these MUST produce exactly the bytes of their DynamicString
-// twins for every input: same threshold, same spellings, same digits. A policy
-// change to one side is a change to both, in the same commit. smokes/
-// floatFormatSmoke checks every f64 case through both paths.
-//
-// binary[], not DynamicByteBuffer: naming the byte builder from here would add
-// a class edge into the kernel's emit order — the hazard the FOREIGN BIND note
-// at the top of this file records.
+// Byte versions of floatingDecimalToString and formatF64, for serializers whose
+// output is bytes: the same text, appended as ASCII octets to the caller's
+// binary[] with no intermediate String. They must match their String twins
+// byte for byte. They take binary[] rather than DynamicByteBuffer so
+// FloatFormat depends on no builder class.
 
-      /// MIRROR of floatingDecimalToString — appends the bytes to `out`.
+      /// As floatingDecimalToString, appending the bytes to out.
       METHOD floatingDecimalToBytes(MUTABLE REFERENCE binary[] out, FloatingDecimal64 fd, boolean isNegative) {
 
-          // ── Special-case dispatch via sentinel exponents ─────────────
+          // Specials, by sentinel exponent.
           IF fd.exponent == 0x7FFFFFFF THEN {
               FOR (int64 i = 0; i < 3; i++) { out[out.length] = NAN_BYTES[i] }
               RETURN
@@ -1369,7 +1144,7 @@ NAMESPACE FloatFormat {
               FOR (int64 i = 0; i < 8; i++) { out[out.length] = INFINITY_BYTES[i] }
               RETURN
           }
-          IF fd.exponent == 0x7FFFFFFC THEN {                         // -0 — sign dropped
+          IF fd.exponent == 0x7FFFFFFC THEN {                         // -0: the sign is dropped
               out[out.length] = 0x30
               RETURN
           }
@@ -1378,7 +1153,7 @@ NAMESPACE FloatFormat {
               RETURN
           }
 
-          // ── Finite, non-zero ────────────────────────────────────────
+          // Finite and nonzero.
           uint32 olen   = decimalLength17(fd.mantissa)
           int32  sciExp = fd.exponent &+ olen &- 1
           IF isNegative THEN { out[out.length] = 0x2D }                // '-'
@@ -1418,23 +1193,25 @@ NAMESPACE FloatFormat {
           }
       }
 
-      /// MIRROR of formatF64 — appends the bytes for the float whose raw
-      /// bits are `bits`.
+      /// As formatF64, appending the bytes to out.
       METHOD appendF64Bits(MUTABLE REFERENCE binary[] out, uint64 bits) {
           FloatingDecimal64 fd = float64toDecimal(bits)
           boolean isNegative = ((bits RSHIFT 63) BAND 0x1) == 1
           floatingDecimalToBytes(out, fd, isNegative)
       }
 
-      /// appendF64Bits from a float64 value — the serializer's entry point.
+      /// Appends the shortest round-trip text of v to out.
+      ///
+      /// Fails:   never.
       METHOD appendF64(MUTABLE REFERENCE binary[] out, float64 v) {
           appendF64Bits(out, FOREIGN::ev_convert_f64_to_bits(v))
       }
 
-      /// The Ryu decomposition of a float64 value, without formatting:
-      /// v == (isNegative ? -1 : 1) * mantissa * 10^exponent, the mantissa
-      /// the shortest that round-trips. Specials keep float64toDecimal's
-      /// sentinel exponents (0x7FFFFFFC..0x7FFFFFFF).
+      /// The shortest round-trip decomposition of v, unformatted:
+      /// v = mantissa * 10^exponent, negated when isNegative is TRUE.
+      ///
+      /// Returns: specials carry float64toDecimal's sentinel exponents.
+      /// Fails:   never.
       METHOD decimalF64(float64 v) RETURNS (uint64 mantissa, int32 exponent, boolean isNegative) {
           uint64 bits = FOREIGN::ev_convert_f64_to_bits(v)
           FloatingDecimal64 fd = float64toDecimal(bits)
@@ -1444,36 +1221,18 @@ NAMESPACE FloatFormat {
           RETURN (mantissa, exponent, isNegative)
       }
 
-// ==================================================================================
+// float32.
 
-      /// Render the IEEE-754 *float* whose raw bits are `bits` as its
-      /// shortest round-trippable decimal. Same structural shape as
-      /// `float64toDecimal` above — re-read its STEP 1..5 comments
-      /// for the algorithm narrative; this body only flags the f32
-      /// specifics (narrower mantissa, narrower magic constants,
-      /// 32-bit arithmetic throughout).
+      /// As float64toDecimal, for the float32 whose raw bits are bits; the
+      /// sentinel exponents are the same.
       METHOD float32toDecimal(uint32 bits) RETURNS FloatingDecimal32 {
 
-          // ── Decode the IEEE-754 binary32 bit pattern ─────────────────
-          // Layout: bit 31 sign, bits 30..23 stored exponent (8 bits),
-          // bits 22..0 stored mantissa (23 bits).
+          // Bit 31 is the sign, bits 30..23 the exponent, bits 22..0 the mantissa.
           uint32 signBit  = (bits RSHIFT 31) BAND 0x1
           uint32 expRaw   = (bits RSHIFT 23) BAND 0xFF
           uint32 mantissa = bits BAND 0x7FFFFF
 
-          // ── Special cases: inf / nan / signed zero ───────────────────
-          //
-          // Same FloatingDecimal sentinel-exponent scheme as
-          // `float64toDecimal`. The int32 exponent slot is wide enough
-          // for the 0x7FFFxxxx range in both carriers, so f32 reuses
-          // the f64 sentinel values verbatim — keeping the
-          // string-formatting layer's branch logic uniform.
-          //
-          //     exponent == 0x7FFFFFFF                 → nan
-          //     exponent == 0x7FFFFFFE                 → +inf
-          //     exponent == 0x7FFFFFFD                 → -inf
-          //     exponent == 0x7FFFFFFC, mantissa == 0  → -0
-          //     mantissa == 0 and exponent == 0        → +0
+          // Specials take float64toDecimal's sentinel exponents.
           IF expRaw == 0xFF THEN {
               FloatingDecimal32 fdSpec = CREATE FloatingDecimal32()
               fdSpec.mantissa = 0
@@ -1499,12 +1258,7 @@ NAMESPACE FloatFormat {
               RETURN (fdZero)
           }
 
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 1 — Decode stored fields into the true (m2, e2).
-          // Same logic as `float64toDecimal`, only the bit widths shrink
-          // (8-bit exponent, 23-bit mantissa, 127 bias). The "-2" is
-          // again the slack Step 2 spends scaling by 4.
-          // ═══════════════════════════════════════════════════════════════
+          // As float64toDecimal: the value is m2 * 2^(e2 + 2).
           int32  e2 = 0
           uint32 m2 = 0
           IF expRaw == 0 THEN {
@@ -1513,27 +1267,18 @@ NAMESPACE FloatFormat {
               m2 = mantissa
           }
           ELSE {
-              // Normal: reattach the implicit leading 1 bit (bit 23).
-              // Convert expRaw to signed BEFORE the subtraction so the
-              // smallest normal (expRaw == 1) doesn't wrap.
-              // The raw exponent field is 8 or 11 bits, so it always fits int32 —
-              // `truncateToInt32` is the total, wrapping reinterpretation and needs
-              // no failure branch for a value that cannot reach the wrap.
+              // Normal: restore the implicit leading 1 (bit 23); the exponent
+              // is made signed before subtracting.
               int32 expSigned = FOREIGN::ev_convert_u32_to_i32(expRaw)
               e2 = expSigned - FLOAT_BIAS - FLOAT_MANTISSA_BITS - 2
               m2 = ((1 LSHIFT FLOAT_MANTISSA_BITS) BOR mantissa) BAND 0xFFFFFFFF
           }
 
-          // Round-half-to-even — boundary inclusivity driven by m2's
-          // low bit, same as `float64toDecimal`.
+          // Round half to even, as in float64toDecimal.
           boolean even         = ((m2 BAND 1) == 0)
           boolean acceptBounds = even
 
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 2 — Build the interval of valid preimages.
-          // Triple (lo=midScaled-1-mmShift, mid=midScaled, hi=midScaled+2)
-          // at base 2^(e2-2). mmShift = 1 except on a power-of-2 boundary.
-          // ═══════════════════════════════════════════════════════════════
+          // The interval, scaled by 4 as in float64toDecimal.
           uint32 midScaled = 4 * m2
 
           uint32 mmShift = 0
@@ -1541,24 +1286,18 @@ NAMESPACE FloatFormat {
               mmShift = 1
           }
 
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 3 — Re-base the interval from binary to decimal.
-          // Identical scheme to `float64toDecimal` but with the f32
-          // tables (FLOAT_POW5_INV_SPLIT / FLOAT_POW5_SPLIT) consumed
-          // by mulPow5InvDivPow2 / mulPow5divPow2. Both helpers fold
-          // through mulShift32 — a single uint64 multiply plus a
-          // post-shift, no schoolbook 128-bit composition needed.
-          // ═══════════════════════════════════════════════════════════════
+          // Re-base to decimal through the binary32 tables, with 64-bit
+          // multiplies only.
           int32   e10                  = 0
-          uint32  lo                   = 0       // was `vm` — lower bound at decimal scale
-          uint32  mid                  = 0       // was `vr` — midpoint at decimal scale (the candidate)
-          uint32  hi                   = 0       // was `vp` — upper bound at decimal scale
+          uint32  lo                   = 0       // lower bound
+          uint32  mid                  = 0       // midpoint, the candidate
+          uint32  hi                   = 0       // upper bound
           boolean loHasTrailingZeros   = FALSE
           boolean midHasTrailingZeros  = FALSE
           uint32  lastRemoved          = 0
 
           IF e2 >= 0 THEN {
-              // Positive e2: divide by 10^q via the INVERSE powers of 5.
+              // e2 >= 0: divide by 10^q through the inverse powers of five.
               uint32 q  = log10POW2(e2) BAND 0xFFFFFFFF
               e10       = FOREIGN::ev_convert_u32_to_i32(q)
               int32  k  = FLOAT_POW5_INV_BITCOUNT + pow5bits(FOREIGN::ev_convert_u32_to_i32(q)) - 1
@@ -1567,22 +1306,19 @@ NAMESPACE FloatFormat {
               hi        = mulPow5InvDivPow2(midScaled + 2,       q, i BAND 0xFFFFFFFF)
               lo        = mulPow5InvDivPow2(midScaled - 1 - mmShift, q, i BAND 0xFFFFFFFF)
 
-              // If hi/10 collapsed onto lo/10 already, we need one
-              // pre-loop digit to drive the round-half decision below.
-              // Recompute mid * 5^-(q-1) at one-coarser scale; its
-              // mod-10 digit is the "last removed".
+              // When the interval holds no shorter decimal the loop below
+              // removes nothing, so compute the last removed digit here, one
+              // power of ten coarser.
               IF (q != 0) AND ((hi - 1) / 10 <= lo / 10) THEN {
                   int32  l   = FLOAT_POW5_INV_BITCOUNT + pow5bits(FOREIGN::ev_convert_u32_to_i32(q - 1)) - 1
-                  // Ryu's signed `-e2 + (int32_t)q - 1 + l` (f2s.c): a valid shift
-                  // count computed modularly here (q is uint32) — `&+ &-` keeps it
-                  // bit-identical to Ryu's signed form without a spurious PANIC.
+                  // The shift count is computed modularly because q is uint32;
+                  // the result is a valid, non-negative count.
                   uint32 mod = mulPow5InvDivPow2(midScaled, q - 1, ((-e2) &+ q &- 1 &+ l) BAND 0xFFFFFFFF) % 10
                   lastRemoved = mod
               }
 
-              // Only one of {midScaled, midScaled+2, midScaled-1-mmShift}
-              // can be a multiple of 5. q <= 9 keeps 5^q inside 24 bits,
-              // which covers the f32 mantissa width.
+              // At most one of the three points is a multiple of 5, and the
+              // check matters only for q <= 9.
               IF q <= 9 THEN {
                   IF (midScaled % 5) == 0 THEN {
                       midHasTrailingZeros = multipleOfPowerOf5_32(midScaled, q)
@@ -1591,9 +1327,7 @@ NAMESPACE FloatFormat {
                       loHasTrailingZeros = multipleOfPowerOf5_32(midScaled - 1 - mmShift, q)
                   }
                   ELSE {
-                      // `hi -= multipleOfPowerOf5_32(midScaled+2, q)` in Ryu —
-                      // the boolean coerces to 0/1 in C. Envzn has no
-                      // implicit bool->int, so spell it out.
+                      // An exact upper bound is excluded.
                       IF multipleOfPowerOf5_32(midScaled + 2, q) THEN {
                           hi = hi - 1
                       }
@@ -1601,15 +1335,13 @@ NAMESPACE FloatFormat {
               }
           }
           ELSE {
-              // Negative e2: multiply by 10^|q| via the FORWARD powers of 5.
+              // e2 < 0: multiply by the forward power of five 5^i.
               uint32 q  = log10POW5(-e2) BAND 0xFFFFFFFF
               e10       = FOREIGN::ev_convert_u32_to_i32(q) &+ e2
               int32  i  = (-e2) - q
               int32  k  = pow5bits(i) - FLOAT_POW5_BITCOUNT
-              // `q - k` is Ryu's signed `(int32_t)q - k` (f2s.c): k < 0 here, so
-              // the true result is q + |k| (small, fits int32). The port carries q
-              // as uint32, so this is realized modularly (two's-complement) — hence
-              // `&-`, bit-identical to Ryu's signed form.
+              // k < 0, so j = q + |k|, small and positive; &- keeps the
+              // subtraction modular since q is uint32.
               int32  j  = FOREIGN::ev_convert_u32_to_i32(q) &- k
               mid       = mulPow5divPow2(midScaled,               i BAND 0xFFFFFFFF, j BAND 0xFFFFFFFF)
               hi        = mulPow5divPow2(midScaled + 2,           i BAND 0xFFFFFFFF, j BAND 0xFFFFFFFF)
@@ -1625,39 +1357,34 @@ NAMESPACE FloatFormat {
                   // midScaled = 4 * m2, so it has at least 2 trailing zero bits.
                   midHasTrailingZeros = TRUE
                   IF acceptBounds THEN {
-                      // lo has one trailing zero bit iff mmShift == 1.
+                      // The lower bound has a trailing zero bit only when
+                      // mmShift == 1.
                       loHasTrailingZeros = (mmShift == 1)
                   }
                   ELSE {
-                      // hi (midScaled + 2) has >= 1 trailing zero bit.
+                      // The upper bound is even, so it is exact: exclude it.
                       hi = hi - 1
                   }
               }
               ELSE IF q < 31 THEN {
-                  // q < 31 (not 63 like float64toDecimal) — uint32 width.
+                  // q < 31 keeps the mask within uint32.
                   midHasTrailingZeros = multipleOfPowerOf2_32(midScaled, q - 1)
               }
           }
 
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 4 — Drop trailing digits until the interval collapses.
-          // Same two-arm shape as `float64toDecimal`: rare path tracks
-          // trailing-zero exactness (~4.0% for f32), common path doesn't.
-          // ═══════════════════════════════════════════════════════════════
+          // Drop trailing digits, as in float64toDecimal.
           int32  removed = 0
           uint32 digits  = 0
 
           IF (loHasTrailingZeros OR midHasTrailingZeros) THEN {
-              // ── Rare path (~4.0%): trailing-zero exactness matters ──
+              // Rare path (about 4%): a bound or the midpoint is exact.
               REPEAT (10) {
                   uint32 hiDiv10 = hi / 10
                   uint32 loDiv10 = lo / 10
                   IF hiDiv10 <= loDiv10 THEN {
                       BREAK
                   }
-                  // The "vm - (vm/10)*10" form mirrors a clang codegen
-                  // workaround in Ryu (LLVM bug 23106); same effect as
-                  // `lo % 10 == 0` but lets the optimizer reuse loDiv10.
+                  // lo % 10, reusing loDiv10.
                   loHasTrailingZeros  = loHasTrailingZeros  AND ((lo - 10 * loDiv10) == 0)
                   midHasTrailingZeros = midHasTrailingZeros AND (lastRemoved == 0)
                   lastRemoved = mid % 10
@@ -1679,13 +1406,13 @@ NAMESPACE FloatFormat {
                   }
               }
 
-              // Round-half-to-even when the exact value ends in ...50...0.
+              // Round half to even when the exact value ends in 5 then zeros.
               IF midHasTrailingZeros AND (lastRemoved == 5) AND ((mid BAND 1) == 0) THEN {
                   lastRemoved = 4
               }
 
-              // Final candidate: mid, +1 if at the boundary (and we
-              // don't accept it) or we need to round up.
+              // Round up when mid is an excluded bound or the removed digits
+              // were at least half.
               uint32 bump = 0
               IF (mid == lo) AND ((NOT acceptBounds) OR (NOT loHasTrailingZeros)) THEN {
                   bump = 1
@@ -1694,9 +1421,7 @@ NAMESPACE FloatFormat {
               digits = mid + bump
           }
           ELSE {
-              // ── Common path (~96.0%): no trailing-zero subtleties ──
-              // Loop iteration distribution (Ryu measurement):
-              //   0: 13.6%  1: 70.7%  2: 14.1%  3: 1.39%  4: 0.14%  5+: 0.01%
+              // Common path: nothing exact, so no tie-break.
               REPEAT (10) {
                   uint32 hiDiv10 = hi / 10
                   uint32 loDiv10 = lo / 10
@@ -1715,10 +1440,7 @@ NAMESPACE FloatFormat {
               digits = mid + bump
           }
 
-          // ═══════════════════════════════════════════════════════════════
-          // STEP 5 — (digits, e10 + removed) is the shortest decimal.
-          // Phase 4 (string formatting) handles sign + decimal point.
-          // ═══════════════════════════════════════════════════════════════
+          // The shortest decimal is digits * 10^(e10 + removed).
           int32 finalExponent = e10 + removed
 
           FloatingDecimal32 fd = CREATE FloatingDecimal32()
@@ -1727,11 +1449,7 @@ NAMESPACE FloatFormat {
           RETURN (fd)
       }
 
-      /// f32 sibling of floatingDecimalToString — identical logic; only
-      /// the carrier type differs (FloatingDecimal32 vs FloatingDecimal64,
-      /// uint32 vs uint64 mantissa). The shared digit-walking helpers
-      /// (appendDigits, appendMantissaWithPoint, appendChars) take
-      /// uint64 — uint32 mantissas widen at the call site.
+      /// As floatingDecimalToString, for a decimal from float32toDecimal.
       METHOD floatingDecimal32ToString(FloatingDecimal32 fd, boolean isNegative) RETURNS String {
 
           IF fd.exponent == 0x7FFFFFFF THEN { RETURN ("NaN") }
@@ -1783,16 +1501,16 @@ NAMESPACE FloatFormat {
           RETURN (out->toString())
       }
 
-      /// One-shot: bits → FloatingDecimal32 → String.
+      /// As formatF64, for the float32 whose raw bits are bits.
       METHOD formatF32(uint32 bits) RETURNS String {
           FloatingDecimal32 fd = float32toDecimal(bits)
           boolean isNegative = ((bits RSHIFT 31) BAND 0x1) == 1
           RETURN (floatingDecimal32ToString(fd, isNegative))
       }
 
-// ==================================================================================
+// Text output helpers.
 
-    // decimal-digit count (1..18) — threshold table, no branch cascade.
+    // 10^1 through 10^17, the thresholds decimalLength17 counts digits by.
     PRIVATE CONSTANT uint64[] POW10 = [
       10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000,
       1000000000, 10000000000, 100000000000, 1000000000000,
@@ -1800,6 +1518,7 @@ NAMESPACE FloatFormat {
       10000000000000000, 100000000000000000
     ]
     
+    /// The number of decimal digits in value, 1 to 18.
     PRIVATE METHOD decimalLength17(uint64 value) RETURNS uint32 {
       int32 i = 16
       WHILE i >= 0 DO {
@@ -1809,24 +1528,8 @@ NAMESPACE FloatFormat {
       RETURN (1)
     }
 
-    // ════════════════════════════════════════════════════════════════
-    // Phase 4 — output formatting helpers
-    // ════════════════════════════════════════════════════════════════
-    //
-    // Build the final String from a FloatingDecimal{32,64} carrier and
-    // a sign. Per the format-policy locked in floatformat-ryu-plan.md
-    // Phase 4 section.
-
-    /// Append the base-10 digits of `value` to `out` in MSB-first
-    /// order. Zero appends a single '0'. Used for the mantissa-without-
-    /// point case and the scientific exponent's absolute value.
-    ///
-    /// Walks LSB-first via `tmp->prepend(...)` to flip ordering, then
-    /// bulk-moves `tmp` into `out` via the owning
-    /// DynamicString.append (single memcpy). `tmp` is unavoidable for
-    /// the ordering flip; the win over the previous `RETURNS String`
-    /// shape is dropping the toString() conversion + the byte-by-byte
-    /// String→DynamicString append at the call site.
+    /// Appends the decimal digits of value to out, most significant first;
+    /// zero appends "0".
     PRIVATE METHOD appendDigits(MUTABLE REFERENCE DynamicString out, uint64 value) {
         IF value == 0 THEN {
             out->append('0')
@@ -1842,15 +1545,8 @@ NAMESPACE FloatFormat {
         out->append(tmp)
     }
 
-    /// Append `olen` digits of `mantissa` to `out`, with a '.' inserted
-    /// after the `pointAfter`-th digit (1-based: pointAfter == 1
-    /// yields "D.DDD…"). Caller MUST supply 1 <= pointAfter < olen so
-    /// the decimal point falls strictly inside the digit sequence —
-    /// the trailing-".0" case is handled by the caller per S2.
-    ///
-    /// Walks mantissa LSB-first via prepend, with the '.' prepended at
-    /// the point in the walk that lands it in the right MSB-first slot.
-    /// Same `tmp` → bulk-move-into-`out` pattern as appendDigits.
+    /// Appends the olen digits of mantissa to out with a '.' after the first
+    /// pointAfter of them. Expects 1 <= pointAfter < olen.
     PRIVATE METHOD appendMantissaWithPoint(MUTABLE REFERENCE DynamicString out, uint64 mantissa, uint32 olen, uint32 pointAfter) {
         DynamicString tmp := CREATE DynamicString()
         uint64  m       = mantissa
@@ -1867,12 +1563,7 @@ NAMESPACE FloatFormat {
         out->append(tmp)
     }
 
-    /// Append `c` to `out` `count` times. Direct mutation — no
-    /// intermediate DynamicString needed. Used for leading zeros
-    /// (`0.00001` needs 4 zeros between '.' and digits) and trailing
-    /// zeros for plain-notation integer-shaped values past olen
-    /// (`1e15` → "1000000000000000" needs 14 zeros after the leading
-    /// '1').
+    /// Appends c to out count times.
     PRIVATE METHOD appendChars(MUTABLE REFERENCE DynamicString out, char c, int32 count) {
         int32 i = 0
         WHILE i < count DO {
@@ -1881,19 +1572,16 @@ NAMESPACE FloatFormat {
         }
     }
 
-    // ── binary[] MIRRORS of the three helpers above — MUST emit the same
-    //    text as their DynamicString twins (see the MIRROR CONTRACT at
-    //    floatingDecimalToBytes). The digit flip uses a fixed inline
-    //    binary[24] (17 digits + '.' fit) instead of a prepend builder.
+    // Byte versions of the three helpers above; they must write the same text.
+    // Digits are built in a fixed binary[24], which holds 17 digits and a point.
 
-    /// MIRROR of appendDigits, two digits per step (Ryu's DIGIT_TABLE idiom,
-    /// 2026-10-22): the digits fill `tmp` from its end, so they land in reading
-    /// order and are copied out forward, with half the divisions of one-at-a-time.
+    /// As appendDigits, two digits per division: the digits fill tmp from its
+    /// end, so they copy out in reading order.
     PRIVATE METHOD appendDigitsBytes(MUTABLE REFERENCE binary[] out, uint64 value) {
         binary[24] tmp
         int32 pos = 24
-        // At most 17 digits (< 10^17), so the value fits int64 and the loop
-        // indexes the tables with no conversion per step.
+        // At most 17 digits, so the value fits int64 and indexes the tables
+        // directly.
         int64 m = FOREIGN::ev_convert_u64_to_i64(value)
         WHILE m >= 100 DO {
             int64 c = (m % 100) * 2
@@ -1917,14 +1605,12 @@ NAMESPACE FloatFormat {
         }
     }
 
-    /// MIRROR of appendMantissaWithPoint (same 1 <= pointAfter < olen
-    /// precondition): the digits as appendDigitsBytes builds them, copied out
-    /// with '.' after the first `pointAfter`.
+    /// As appendMantissaWithPoint, building the digits as appendDigitsBytes does.
     PRIVATE METHOD appendMantissaWithPointBytes(MUTABLE REFERENCE binary[] out, uint64 mantissa, uint32 olen, uint32 pointAfter) {
         binary[24] tmp
         int32 pos = 24
-        // At most 17 digits (< 10^17), so the value fits int64 and the loop
-        // indexes the tables with no conversion per step.
+        // At most 17 digits, so the value fits int64 and indexes the tables
+        // directly.
         int64 m = FOREIGN::ev_convert_u64_to_i64(mantissa)
         WHILE m >= 100 DO {
             int64 c = (m % 100) * 2
@@ -1953,7 +1639,7 @@ NAMESPACE FloatFormat {
         }
     }
 
-    /// MIRROR of appendChars.
+    /// As appendChars.
     PRIVATE METHOD appendCharsBytes(MUTABLE REFERENCE binary[] out, binary c, int32 count) {
         int32 i = 0
         WHILE i < count DO {
@@ -1962,11 +1648,9 @@ NAMESPACE FloatFormat {
         }
     }
 
-    // ASCII tables for the byte mirrors. A table lookup and the floor binds,
-    // never an AS/INTO: a conversion is a call into a CONVERSIONS host, and
-    // that edge reorders the kernel's emit sort (see the FOREIGN BIND note).
-    // "00".."99" as byte pairs — DIGIT_PAIRS[2n], DIGIT_PAIRS[2n + 1] are n's two
-    // digits. Ryu's digit_table.h DIGIT_TABLE, as octets.
+    // ASCII tables for the byte versions, read by index so no conversion is
+    // needed. DIGIT_PAIRS[2n] and DIGIT_PAIRS[2n + 1] are the two digits of n,
+    // for n in 0 ..< 100.
     PRIVATE CONSTANT binary[] DIGIT_PAIRS = [
         0x30, 0x30, 0x30, 0x31, 0x30, 0x32, 0x30, 0x33, 0x30, 0x34, 0x30, 0x35, 0x30, 0x36, 0x30, 0x37, 0x30, 0x38, 0x30, 0x39,
         0x31, 0x30, 0x31, 0x31, 0x31, 0x32, 0x31, 0x33, 0x31, 0x34, 0x31, 0x35, 0x31, 0x36, 0x31, 0x37, 0x31, 0x38, 0x31, 0x39,
@@ -1983,28 +1667,47 @@ NAMESPACE FloatFormat {
     PRIVATE CONSTANT binary[] NAN_BYTES = [0x4E, 0x61, 0x4E]                                   // "NaN"
     PRIVATE CONSTANT binary[] INFINITY_BYTES = [0x69, 0x6E, 0x66, 0x69, 0x6E, 0x69, 0x74, 0x79]  // "infinity"
 
-    /**********************************************************************
-    HELPER FUNCTIONS to support the above
-    ***********************************************************************/
+    // Integer helpers.
     
-    // Returns e == 0 ? 1 : [log_2(5^e)]; requires 0 <= e <= 3528.
-    PRIVATE METHOD log2pow5(int32 e) RETURNS int32 {
-      // This approximation works up to the point that the multiplication overflows at e = 3529.
-      // If the multiplication were done in 64 bits, it would fail at 5^4004 which is just greater
-      // than 2^9297.
-      IF (e >= 0) AND (e <= LOG2_POW5_MAX_E) {
-	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here; unsigned, as Ryu computes it
-	uint64 r = ((ue * LOG2_OF_5_MULT) RSHIFT LOG2_OF_5_SHIFT)
-	int32 signedValue = FOREIGN::ev_convert_u32_to_i32(r BAND 0xFFFFFFFF)
-	RETURN (signedValue)
-      }
-      RETURN (1)
-    }
+    // DEAD-CANDIDATE 2026-12-04 — no caller. Remove after a clean full run.
+    // // 100: two decimal digits.
+    // PRIVATE CONSTANT uint64 DIGIT_PAIR_BASE = 100
+    // CONSTANT int32 DOUBLE_EXPONENT_BITS = 11
+    // CONSTANT int32 FLOAT_EXPONENT_BITS = 8
+    // // The chunk size of Ryu's small power-of-five tables.
+    // CONSTANT int32 POW5_TABLE_SIZE = 26
+    //
+    // /// floor(log2(5^e)) for 0 <= e <= 3528; 1 outside that range.
+    // PRIVATE METHOD log2pow5(int32 e) RETURNS int32 {
+    //   IF (e >= 0) AND (e <= LOG2_POW5_MAX_E) {
+    //     uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here
+    //     uint64 r = ((ue * LOG2_OF_5_MULT) RSHIFT LOG2_OF_5_SHIFT)
+    //     int32 signedValue = FOREIGN::ev_convert_u32_to_i32(r BAND 0xFFFFFFFF)
+    //     RETURN (signedValue)
+    //   }
+    //   RETURN (1)
+    // }
+    //
+    // /// The high word of a * b.
+    // PRIVATE METHOD umulh(uint64 a, uint64 b) RETURNS (uint64 prodHi) {
+    //   prodHi, $? = umul128(a,b)
+    //   RETURN (prodHi)
+    // }
+    //
+    // /// x / 10^8.
+    // PRIVATE METHOD div1e8(uint64 x) RETURNS uint64 {
+    //   RETURN (x/100000000)
+    // }
+    //
+    // /// x / 10^9.
+    // PRIVATE METHOD div1e9(uint64 x) RETURNS uint64 {
+    //   RETURN (x/1000000000)
+    // }
 
-    // Returns e == 0 ? 1 : ceil(log_2(5^e)); requires 0 <= e <= 3528.
+    /// ceil(log2(5^e)) for 1 <= e <= 3528, and 1 for e == 0; 1 outside that range.
     PRIVATE METHOD pow5bits(int32 e) RETURNS int32 {
       IF (e >= 0) AND (e <= LOG2_POW5_MAX_E) {
-	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here; unsigned, as Ryu computes it
+	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here
 	uint64 r = ((ue * LOG2_OF_5_MULT) RSHIFT LOG2_OF_5_SHIFT) + 1
 	int32 signedValue = FOREIGN::ev_convert_u32_to_i32(r BAND 0xFFFFFFFF)
 	RETURN (signedValue)
@@ -2012,10 +1715,10 @@ NAMESPACE FloatFormat {
       RETURN (1)
     }
 
-    // Returns floor(log_10(2^e)); requires 0 <= e <= 1650.
+    /// floor(log10(2^e)) for 0 <= e <= 1650; 1 outside that range.
     PRIVATE METHOD log10POW2(int32 e) RETURNS int32 {
       IF (e >= 0) AND (e <= LOG10_POW2_MAX_E) {
-	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here; unsigned, as Ryu computes it
+	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here
 	uint64 r = ((ue * LOG10_OF_2_MULT) RSHIFT LOG10_OF_2_SHIFT)
 	int32 signedValue = FOREIGN::ev_convert_u32_to_i32(r BAND 0xFFFFFFFF)
 	RETURN (signedValue)
@@ -2023,10 +1726,10 @@ NAMESPACE FloatFormat {
       RETURN (1)
     }
 
-    // Returns floor(log_10(5^e)); requires 0 <= e <= 2620.
+    /// floor(log10(5^e)) for 0 <= e <= 2620; 1 outside that range.
     PRIVATE METHOD log10POW5(int32 e) RETURNS int32 {
       IF (e >= 0) AND (e <= LOG10_POW5_MAX_E) {
-	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here; unsigned, as Ryu computes it
+	uint64 ue = FOREIGN::ev_convert_i64_to_u64(e)      // e >= 0 here
 	uint64 r = ((ue * LOG10_OF_5_MULT) RSHIFT LOG10_OF_5_SHIFT)
 	int32 signedValue = FOREIGN::ev_convert_u32_to_i32(r BAND 0xFFFFFFFF)
 	RETURN (signedValue)
@@ -2034,40 +1737,34 @@ NAMESPACE FloatFormat {
       RETURN (1)
     }
 
+    /// The exponent of the largest power of five dividing value; 0 for zero.
     PRIVATE METHOD pow5Factor(uint64 value) RETURNS (uint32 count) {
 
-      // Bug #97 demo — method-scope CONSTANT keeps the magic-number
-      // names at the call site (where they're meaningful) without
-      // hoisting to the class surface.
-      CONSTANT uint64 m_inv_5 = 14757395258967641293 // 0xCCCCCCCCCCCCCCCD aka 5 * m_inv_5 = 1 (mod 2^64)
-      CONSTANT uint64 n_div_5 = 3689348814741910323  // 0x3333333333333333 aka #{ n | n = 0 (mod 2^64) } = 2^64 / 5
+      // value * m_inv_5 is at most n_div_5 exactly when 5 divides value.
+      CONSTANT uint64 m_inv_5 = 14757395258967641293 // 0xCCCCCCCCCCCCCCCD: 5 * m_inv_5 = 1 (mod 2^64)
+      CONSTANT uint64 n_div_5 = 3689348814741910323  // 0x3333333333333333: floor((2^64 - 1) / 5)
 
-      REPEAT (18) {
-	IF (value != 0) {
-	  value = value &* m_inv_5
-	  IF (value > n_div_5) {
-	   BREAK
-	  }
-	  ++count
-	}
-	ELSE {
-	  BREAK
+      // A nonzero uint64 has at most 27 factors of five, so the loop ends; zero would not.
+      IF (value == 0) {
+        RETURN (count)
+      }
+      REPEAT {
+        value = value &* m_inv_5
+        IF (value > n_div_5) {
+          BREAK
         }
+        ++count
       }
       RETURN (count)
     }
 
+    /// Whether 5^p divides value.
     PRIVATE METHOD multipleOfPowerOf5(uint64 value, uint32 p) RETURNS boolean {
       RETURN (pow5Factor(value) >= p)
     }
 
-    /// Bug #288 (found by the new checked-shift lowering, 2026-07-13). The guard says
-    /// `p < 64`, so the author plainly intended a 64-BIT shift — but a bare integer
-    /// literal types as `int32`, which made `1 LSHIFT p` a 32-bit shift. For the `p` in
-    /// [32, 63] this method is actually called with (q reaches 62), that is UNDEFINED
-    /// BEHAVIOUR. It silently "worked" only because the old emit handed the raw `<<` to
-    /// C++ and the hardware masked the count. Widening the literal to `uint64` makes the
-    /// shift the 64-bit one it was always meant to be.
+    /// Whether 2^p divides value; FALSE for zero or p >= 64. The shift is
+    /// uint64 because p reaches 62.
     PRIVATE METHOD multipleOfPowerOf2(uint64 value, uint32 p) RETURNS boolean {
       IF (value != 0) AND (p < 64) {
         uint64 one = 1
@@ -2077,88 +1774,41 @@ NAMESPACE FloatFormat {
     }
     
 
-    // 128bit multiplication
-    //
-    // 64x64 → 128 multiply, through the native `uint128` (2026-10-22). It lowers
-    // to `unsigned __int128`, which GCC and Clang provide on every 64-bit target,
-    // so this is one hardware multiply (MUL+UMULH on arm64, MUL on x86-64) where
-    // the schoolbook form it replaced spent four 32x32 partials and the carries.
-    // `&*` because the product of two 64-bit values cannot leave 128 bits, so the
-    // overflow check `*` would add can never fire.
-    PRIVATE METHOD umul128(uint64 a, uint64 b) RETURNS (uint64 prodHi, uint64 prodLo) {
-      uint128 wa = a
-      uint128 wb = b
-      uint128 p = wa &* wb
-      prodHi = (p RSHIFT 64) BAND 0xFFFFFFFFFFFFFFFF
-      prodLo = p BAND 0xFFFFFFFFFFFFFFFF
-      RETURN (prodHi, prodLo)
-    }
+    // DEAD-CANDIDATE 2026-12-04 — no caller once umulh was commented out. Remove after a clean
+    // full run.
+    // /// The 128-bit product of a and b, as high and low words.
+    // PRIVATE METHOD umul128(uint64 a, uint64 b) RETURNS (uint64 prodHi, uint64 prodLo) {
+    //   uint128 wa = a
+    //   uint128 wb = b
+    //   uint128 p = wa &* wb
+    //   prodHi = (p RSHIFT 64) BAND 0xFFFFFFFFFFFFFFFF
+    //   prodLo = p BAND 0xFFFFFFFFFFFFFFFF
+    //   RETURN (prodHi, prodLo)
+    // }
 
-    PRIVATE METHOD umulh(uint64 a, uint64 b) RETURNS (uint64 prodHi) {
-      prodHi, $? = umul128(a,b)
-      RETURN (prodHi)
-    }
-
-    // For 64-bit platforms
+    /// x / 5.
     PRIVATE METHOD div5(uint64 x) RETURNS uint64 {
       RETURN (x/5)
     }
 
+    /// x / 10.
     PRIVATE METHOD div10(uint64 x) RETURNS uint64 {
       RETURN (x/10)
     }
 
+    /// x / 100.
     PRIVATE METHOD div100(uint64 x) RETURNS uint64 {
       RETURN (x/100)
     }
     
-    PRIVATE METHOD div1e8(uint64 x) RETURNS uint64 {
-      RETURN (x/100000000)
-    }
 
-    PRIVATE METHOD div1e9(uint64 x) RETURNS uint64 {
-      RETURN (x/1000000000)
-    }
-
-    /*
-    // On 32-bit platforms, compilers typically generate calls to library
-    // functions for 64-bit divisions, even if the divisor is a constant.
-    //
-    // The functions here perform division-by-constant using multiplications
-    // in the same way as 64-bit compilers would do.
-    //
-    // The multipliers and shift values are the ones generated by clang x64
-    // for expressions like x/5, x/10, etc.
-
-    PRIVATE METHOD div5(uint64 x) RETURNS uint64 {
-      RETURN (umulh(x, 0xCCCCCCCCCCCCCCCDu) RSHIFT 2)
-    }
-
-    PRIVATE METHOD div10(uint64 x) RETURNS uint64 {
-      RETURN (umulh(x, 0xCCCCCCCCCCCCCCCDu) RSHIFT 3)
-    }
-
-    PRIVATE METHOD div100(uint64 x) RETURNS uint64 {
-      RETURN (umulh((x RSHIFT 2), 0x28F5C28F5C28F5C3u) RSHIFT 2)
-    }
-    
-    PRIVATE METHOD div1e8(uint64 x) RETURNS uint64 {
-      RETURN (umulh(x, 0xABCC77118461CEFDu) RSHIFT 26)
-    }
-
-    PRIVATE METHOD div1e9(uint64 x) RETURNS uint64 {
-      RETURN (umulh((x RSHIFT 9), 0x44B82FA09B5A53u) RSHIFT 11)
-    }
-    */
 
   
-      /// (m * factor) >> shift, low 64 bits — `factor` is the 128-bit
-      /// value factorHi:factorLo. Full product is 192 bits (p2:p1:p0).
-      /// `shift` may be 0..191. Float path passes factorHi = 0.
+      /// The low 64 bits of (m * factor) >> shift, where factor is the 128-bit
+      /// factorHi:factorLo. Expects shift < 192.
       PRIVATE METHOD mulShift(uint64 m, uint64 factorHi, uint64 factorLo, uint32 shift) RETURNS uint64 {
-          // The 192-bit product as two native 128-bit partials: m*factorLo gives
-          // p0 and a carry-in, m*factorHi the upper two words. Their sum cannot
-          // leave 128 bits — (2^64-1)^2 + (2^64-1) < 2^128 — so `&+` is exact.
+          // The 192-bit product p2:p1:p0 from two 128-bit partials. Their sum
+          // fits 128 bits, since (2^64-1)^2 + (2^64-1) < 2^128, so &+ is exact.
           uint128 wm = m
           uint128 wlo = factorLo
           uint128 whi = factorHi
@@ -2189,90 +1839,7 @@ NAMESPACE FloatFormat {
           RETURN (0)
       }
 
-    // DEAD-CANDIDATE 2026-10-22 the RYU_OPTIMIZE_SIZE path, replaced by the full tables (Brian: speed
-    // over size). Value-identical: the computed (lo, hi) equals the full-table entry at all 342 + 326
-    // indices (checked against ryu/d2s_full_table.h). Delete once the suites run green on the swap.
-    // // ─────────────────────────────────────────────────────────────────────
-    // // Ryu RYU_OPTIMIZE_SIZE helpers — runtime computation of the pow5
-    // // magic constant for arbitrary indices, walking the small base
-    // // tables (DOUBLE_POW5_SPLIT2 / DOUBLE_POW5_INV_SPLIT2) plus the
-    // // POW5_OFFSETS / POW5_INV_OFFSETS 2-bit correction tables.
-    // //
-    // // Sourced from ryu/d2s_small_table.h (github.com/ulfjack/ryu)
-    // // lines 132-182 (the portable / no-uint128 path).
-    // // ─────────────────────────────────────────────────────────────────────
-
-    // /// `(hi:lo) >> dist` for 0 < dist < 64. Returns the low 64 bits of
-    // /// the shifted 128-bit value. Caller asserts 1 ≤ dist ≤ 63.
-    // PRIVATE METHOD shiftright128(uint64 lo, uint64 hi, uint32 dist) RETURNS uint64 {
-    //     RETURN ((hi LSHIFT (64 - dist)) BOR (lo RSHIFT dist))
-    // }
-
-    // /// Compute 5^i in the (lo, hi) 128-bit fixed-point form Ryu's
-    // /// mulShiftAll64 consumes. Walks DOUBLE_POW5_SPLIT2 + DOUBLE_POW5_TABLE
-    // /// + POW5_OFFSETS at runtime.
-    // PRIVATE METHOD double_computePow5(uint32 i) RETURNS (uint64 lo, uint64 hi) {
-    //     uint32 base   = i / 26
-    //     uint32 base2  = base * 26
-    //     uint32 offset = i - base2
-    //     Pow5Entry mul = DOUBLE_POW5_SPLIT2[base]
-    //     IF offset == 0 THEN {
-    //         lo = mul.lo
-    //         hi = mul.hi
-    //         RETURN (lo, hi)
-    //     }
-    //     uint64 m       = DOUBLE_POW5_TABLE[offset]
-    //     uint64 high1, uint64 low1 = umul128(m, mul.hi)
-    //     uint64 high0, uint64 low0 = umul128(m, mul.lo)
-    //     uint64 sum = high0 &+ low1                       // MODULAR on purpose: the IF below detects
-    //     IF sum < high0 THEN {                            // the carry by the wrap (Ryu d2s_intrinsics.h mulShift64)
-    //         high1 = high1 + 1                            // carry into high1
-    //     }
-    //     // delta = pow5bits(i) - pow5bits(base2)
-    //     uint32 delta = (pow5bits(FOREIGN::ev_convert_u32_to_i32(i)) - pow5bits(FOREIGN::ev_convert_u32_to_i32(base2))) BAND 0xFFFFFFFF
-    //     // correction = (POW5_OFFSETS[i / 16] >> ((i % 16) << 1)) & 3
-    //     uint32 corrShift = (i BAND 15) * 2
-    //     uint32 corrWord  = POW5_OFFSETS[i / 16]
-    //     uint64 corr      = (corrWord RSHIFT corrShift) BAND 3
-    //     lo = shiftright128(low0, sum, delta) + corr
-    //     hi = shiftright128(sum, high1, delta)
-    //     RETURN (lo, hi)
-    // }
-
-    // /// Compute 5^-i in the (lo, hi) 128-bit fixed-point form Ryu's
-    // /// mulShiftAll64 consumes. Walks DOUBLE_POW5_INV_SPLIT2 +
-    // /// DOUBLE_POW5_TABLE + POW5_INV_OFFSETS at runtime.
-    // PRIVATE METHOD double_computeInvPow5(uint32 i) RETURNS (uint64 lo, uint64 hi) {
-    //     uint32 base   = (i + 25) / 26                    // ceil-div by 26
-    //     uint32 base2  = base * 26
-    //     uint32 offset = base2 - i
-    //     Pow5Entry mul = DOUBLE_POW5_INV_SPLIT2[base]
-    //     IF offset == 0 THEN {
-    //         lo = mul.lo
-    //         hi = mul.hi
-    //         RETURN (lo, hi)
-    //     }
-    //     uint64 m       = DOUBLE_POW5_TABLE[offset]
-    //     uint64 high1, uint64 low1 = umul128(m, mul.hi)
-    //     uint64 high0, uint64 low0 = umul128(m, mul.lo - 1)
-    //     uint64 sum = high0 &+ low1                       // MODULAR on purpose: the IF below detects
-    //     IF sum < high0 THEN {                            // the carry by the wrap (Ryu d2s_intrinsics.h mulShift64)
-    //         high1 = high1 + 1
-    //     }
-    //     uint32 delta = (pow5bits(FOREIGN::ev_convert_u32_to_i32(base2)) - pow5bits(FOREIGN::ev_convert_u32_to_i32(i))) BAND 0xFFFFFFFF
-    //     uint32 corrShift = (i BAND 15) * 2
-    //     uint32 corrWord  = POW5_INV_OFFSETS[i / 16]
-    //     uint64 corr      = (corrWord RSHIFT corrShift) BAND 3
-    //     lo = shiftright128(low0, sum, delta) + 1 + corr  // +1 — the InvPow5 correction bias
-    //     hi = shiftright128(sum, high1, delta)
-    //     RETURN (lo, hi)
-    // }
-
-    /// Three-shot mulShift — computes (vr, vp, vm) at the candidate /
-    /// upper-bound / lower-bound positions of the boundary triple at
-    /// decimal scale. Ryu's d2s.c calls this once per d2d invocation;
-    /// the multi-return shape replaces Ryu's pointer-out-param pair
-    /// `(uint64* vp, uint64* vm)` directly.
+    /// The three mulShift results (vr, vp, vm): the candidate and its upper and lower bounds.
     PRIVATE METHOD mulShiftAll64(uint64 m, uint64 mulHi, uint64 mulLo,
                                   uint32 j, uint32 mmShift)
                                   RETURNS (uint64 vr, uint64 vp, uint64 vm) {
@@ -2282,22 +1849,15 @@ NAMESPACE FloatFormat {
         RETURN (vr, vp, vm)
     }
 
-    // ════════════════════════════════════════════════════════════════
-    // float32 helpers (Ryu f2s_intrinsics.h)
-    // ════════════════════════════════════════════════════════════════
-    //
-    // Same shape as the binary64 helpers above but narrower: a 23-bit
-    // mantissa × 64-bit factor product fits in ~96 bits and clean
-    // 32-bit arithmetic suffices. No schoolbook 128-bit multiply
-    // needed; mulShift32 is a single uint64 multiply with a post-shift.
+    // binary32 helpers: a 23-bit mantissa times a 64-bit factor fits in 96
+    // bits, so 64-bit multiplies suffice.
 
-    /// Highest power of 5 that divides `value`. Counts at most 18
-    /// iterations — 5^14 already exceeds uint32 range.
+    /// The exponent of the largest power of five dividing value; 0 for zero.
     PRIVATE METHOD pow5factor_32(uint32 value) RETURNS (uint32 count) {
         REPEAT (18) {
             IF value == 0 THEN { BREAK }
             uint32 q = value / 5
-            uint32 r = value - 5 * q                  // value % 5 without the operator
+            uint32 r = value - 5 * q                  // value % 5
             IF r != 0 THEN { BREAK }
             value = q
             count = count + 1
@@ -2305,15 +1865,12 @@ NAMESPACE FloatFormat {
         RETURN (count)
     }
 
+    /// As multipleOfPowerOf5, for uint32.
     PRIVATE METHOD multipleOfPowerOf5_32(uint32 value, uint32 p) RETURNS boolean {
         RETURN (pow5factor_32(value) >= p)
     }
 
-    /// E2131. The 32-bit sibling of `multipleOfPowerOf2`. The guard keeps the count under
-    /// 32, so this one never shifted OUT of range — but the literal `1` is a SIGNED int32
-    /// while the mask is for a `uint32`, so `(1 LSHIFT 31) - 1` only lands on the right
-    /// value by way of signed wraparound. Give the literal the type it is actually meant
-    /// to have, exactly as `multipleOfPowerOf2` now does.
+    /// As multipleOfPowerOf2, for uint32 and p < 32.
     PRIVATE METHOD multipleOfPowerOf2_32(uint32 value, uint32 p) RETURNS boolean {
         IF (value != 0) AND (p < 32) THEN {
             uint32 one = 1
@@ -2322,33 +1879,26 @@ NAMESPACE FloatFormat {
         RETURN (FALSE)
     }
 
-    /// 32-bit mulShift: computes (m * factor) >> shift, where `factor`
-    /// is one entry from FLOAT_POW5_INV_SPLIT / FLOAT_POW5_SPLIT and
-    /// `shift > 32` (the assertion in Ryu's reference). The split into
-    /// (factorHi, factorLo) keeps the partial-product arithmetic in
-    /// uint64 and dodges any uint128 lowering — same intent as the
-    /// d2d schoolbook but one rung simpler since the inputs are 32 bit.
+    /// (m * factor) >> shift, where factor is a binary32 table entry, using
+    /// 64-bit partial products. Expects shift > 32.
     PRIVATE METHOD mulShift32(uint32 m, uint64 factor, uint32 shift) RETURNS uint32 {
         uint64 factorLo   = factor BAND 0xFFFFFFFF
         uint64 factorHi   = factor RSHIFT 32
-        uint64 mWide      = m                          // implicit uint32 -> uint64
+        uint64 mWide      = m
         uint64 bits0      = mWide * factorLo
         uint64 bits1      = mWide * factorHi
         uint64 sum        = (bits0 RSHIFT 32) + bits1
         uint64 shiftedSum = sum RSHIFT (shift - 32)
-        uint32 result     = shiftedSum BAND 0xFFFFFFFF  // narrows uint64 -> uint32
+        uint32 result     = shiftedSum BAND 0xFFFFFFFF
         RETURN (result)
     }
 
-    /// (m * 1/5^q) >> j — the f32 e2 >= 0 path. Indexed directly
-    /// into FLOAT_POW5_INV_SPLIT (no small-table compose; f32 tables
-    /// are small enough to keep verbatim).
+    /// (m * 5^-q) >> j from FLOAT_POW5_INV_SPLIT, for e2 >= 0.
     PRIVATE METHOD mulPow5InvDivPow2(uint32 m, uint32 q, uint32 j) RETURNS uint32 {
         RETURN (mulShift32(m, FLOAT_POW5_INV_SPLIT[q], j))
     }
 
-    /// (m * 5^i) >> j — the f32 e2 < 0 path. Indexed directly into
-    /// FLOAT_POW5_SPLIT.
+    /// (m * 5^i) >> j from FLOAT_POW5_SPLIT, for e2 < 0.
     PRIVATE METHOD mulPow5divPow2(uint32 m, uint32 i, uint32 j) RETURNS uint32 {
         RETURN (mulShift32(m, FLOAT_POW5_SPLIT[i], j))
     }

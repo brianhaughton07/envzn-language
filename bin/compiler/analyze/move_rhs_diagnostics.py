@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.move_rhs_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Phase 2b of the language_version 2.0 reference-checker. Rejects move-
+#   Part of the reference checker. Rejects move-
 #   assignment (`:=`) whose RHS is a REFERENCE or MUTABLE REFERENCE. References
 #   don't own — there is no ownership to transfer — and the compiler will not
 #   insert an auto-clone here. The dev must call `->clone()` explicitly to
@@ -22,24 +22,23 @@
 #   Fires E6040 when the source is a reference: its resolved type carries
 #   `is_reference` / `is_mutable_reference`, or it is a subscript read of an
 #   OWNING element — `arr[i]` is a reference to a slot the array keeps owning
-#   (2026-09-23; see the element-read rule below). Every site is reported.
+#   (see the element-read rule below). Every site is reported.
 #
 #   When the source's type is missing from the side-table the pass is silent —
 #   including everything inside a WHEN arm, which expr_typing does not type by
 #   design until monomorphization analyzes the concrete body.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   diagnose_move_rhs(program)              — public entry (gated to 2.0)
+#   diagnose_move_rhs(program)              — public entry
 #   _walk_stmts(stmts, ...)                  — recursive statement walker
 #   _walk_stmt(stmt, ...)                    — per-statement dispatch
 #   _check_move_rhs(rhs, expr_types, ...)    — fires E6040 on reference RHS
 # ─────────────────────────────────────────────────────────────────────────────
 """`:=` move RHS-shape diagnostic (E6040).
 
-Phase 2b of the reference-checker REFERENCE redesign (CONSTITUTION
-§Assignment Operators, 2026-05-13).
+The rule is CONSTITUTION §Assignment Operators.
 
-Under language_version 2.0, the `:=` move operator cannot transfer
+The `:=` move operator cannot transfer
 ownership from a REFERENCE / MUTABLE REFERENCE RHS — references do
 not own, so there is no ownership to transfer. Auto-clone is never
 inserted; the dev must call `->clone()` explicitly to take a copy.
@@ -49,7 +48,7 @@ AssignStmt(op=":=") nodes, and resolves the RHS type via
 `program.expr_types`. Fires E6040 when the RHS's type carries
 `is_reference` or `is_mutable_reference`.
 
-Gated to `program.language_version == "2.0"`; 1.x stays permissive.
+Runs on every module; no `language_version` gate applies.
 """
 
 from __future__ import annotations
@@ -81,25 +80,39 @@ from compiler.common.ast_nodes import (
     VarRef,
 )
 from compiler.common.supertype_edges import parent_key
-# DEAD-CANDIDATE 2026-10-08 — used only by the retired walk(s) below: IfStmt, MatchStmt, WhenImplementsStmt
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program
 
 
 def diagnose_move_rhs(program: "Program", index=None) -> None:
-    """Walk every `:=` site; fire E6040 when the RHS resolves to a
-    REFERENCE or MUTABLE REFERENCE typed expression — which includes an
-    element read `arr[i]`, since a subscript yields a reference to a slot the
-    array keeps owning (I.G(d))."""
+    """Does:    reports E6040 at every `:=` whose source is a REFERENCE or MUTABLE REFERENCE,
+             an element read `arr[i]` included (a subscript yields a reference to a slot the
+             array keeps owning, I.G(d)), and at an owned-value RETURN of either.
+    When:    the analyzer pipeline's `move_rhs` pass (pipeline_definition); tests
+             (test_reference_parsing, test_return_reference, test_obligation_applicability,
+             test_ownership_proofs).
+    Expects: program: the analyzed Program. index: the pipeline's node index, or None to
+             build one.
+    Returns: nothing.
+    Mutates: the module's `_program`, which _vouch_not_from_reference reads; the verdict
+             ledger (MOVE_NOT_FROM_REFERENCE).
+    Fails:   a source whose type is missing from the side table is skipped silently,
+             everything inside a WHEN arm included.
+    Errors:  none of its own; E6040 per site through _report, which continues.
+
+    Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and CLEANUP — comes
+    off the node index. The class's type
+    parameters and qualifier are in scope in all of them, a generic METHOD's on top, and a
+    body that returns an owned value (a METHOD or operator) carries that into the RETURN rule.
+    """
     global _program
     _program = program
     expr_types = resolved_table(program, index) or {}
     source_file = getattr(program, "source_file", "")
     tables = getattr(program, "symbols", None)
     # Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and
-    # CLEANUP — off the node index (Phase 7 of 11, step 11: operators were never
-    # walked). The class's type parameters and qualifier are in scope in all of
+    # CLEANUP — off the node index. The class's type parameters and qualifier are in scope in all of
     # them, a generic METHOD's on top, and a body that returns an owned value
     # (a METHOD or operator) carries that into the RETURN rule.
     index = index_for(program, index, source_file)
@@ -119,29 +132,6 @@ def diagnose_move_rhs(program: "Program", index=None) -> None:
         _walk_stmts(body, ctx)
 
 
-# DEAD-CANDIDATE 2026-10-08 — the class-by-class loop `executable_bodies` replaced
-# (Phase 7 of 11, step 11). Remove after a clean full-suite run.
-#     for c in program.classes:
-#         class_tps = frozenset(getattr(c, "type_params", None) or ())
-#         ctx = _Ctx(expr_types, source_file, tables, class_tps,
-#                    quals=(getattr(c, "qualifier", None),))
-#         all_inits = []
-#         if c.init is not None:
-#             all_inits.append(c.init)
-#         all_inits.extend(getattr(c, "extra_inits", []) or [])
-#         for ii in all_inits:
-#             _walk_stmts(ii.body, ctx)
-#         for m in c.methods:
-#             mtps = getattr(m, "type_params", None) or ()
-#             mctx = (ctx.with_type_params(mtps, (getattr(m, "qualifier", None),))
-#                     if mtps else ctx)
-#             _walk_stmts(m.body, mctx.with_owned_return(_returns_owned(m)))
-#         cleanup = getattr(c, "cleanup", None)
-#         if cleanup is not None:
-#             body = cleanup if isinstance(cleanup, list) else getattr(cleanup, "body", None)
-#             _walk_stmts(body or [], ctx)
-
-
 class _Ctx:
     """What one class body's walk needs: the typing side-table, the symbol
     tables (to classify an element type), and the type parameters in scope —
@@ -158,6 +148,20 @@ class _Ctx:
         owned_return: bool = False,
         quals: tuple = (),
     ):
+        """Does:    holds what one body's walk needs.
+        When:    diagnose_move_rhs, per body; with_type_params and with_owned_return.
+        Expects: expr_types: the resolved-type table. source_file: the fallback file. tables:
+                 the symbol tables, or None. type_params: the type parameter names in scope.
+                 owned_return: whether the body returns an owned value. quals: the TEMPLATE
+                 qualifiers in scope (class, then method).
+        Returns: nothing.
+        Mutates: the new instance's slots.
+        Fails:   never.
+        Errors:  never.
+
+        The qualifiers decide whether a type parameter can bind an object at all (`HASH IS int32,
+        int64` never does), which the return-of-a-reference rule needs.
+        """
         self.expr_types = expr_types
         self.source_file = source_file
         self.tables = tables
@@ -169,6 +173,14 @@ class _Ctx:
         self.quals = quals
 
     def with_type_params(self, extra, quals: tuple = ()) -> "_Ctx":
+        """Does:    widens the context with a generic method's type parameters and qualifier.
+        When:    diagnose_move_rhs, for a body whose owner declares its own type parameters.
+        Expects: extra: the method's type parameter names. quals: its qualifiers.
+        Returns: a new _Ctx with both added.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return _Ctx(
             self.expr_types,
             self.source_file,
@@ -179,16 +191,31 @@ class _Ctx:
         )
 
     def with_owned_return(self, owned: bool) -> "_Ctx":
+        """Does:    copies the context with a new owned-return flag.
+        When:    diagnose_move_rhs, for a METHOD or CONVERSIONS operator body.
+        Expects: owned: whether the body returns an owned value.
+        Returns: a new _Ctx.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return _Ctx(
             self.expr_types, self.source_file, self.tables, self.type_params, owned, self.quals
         )
 
 
 def _returns_owned(m) -> bool:
-    """A method whose single result is an owned value — not a REFERENCE /
-    MUTABLE REFERENCE return (`Array.operator []` returns the slot itself, which
-    is exactly right), and not a pipe or comma return (their slots are named
-    locals, checked where they are bound)."""
+    """Does:    tests whether a method's single result is an owned value.
+    When:    diagnose_move_rhs, for each METHOD or CONVERSIONS operator.
+    Expects: m: a MethodDecl or ConversionOp.
+    Returns: True for one non-void, non-reference return; False for a REFERENCE / MUTABLE
+             REFERENCE return (`Array.operator []` returns the slot itself, which is exactly
+             right), a pipe or comma return (their slots are named locals, checked where they
+             are bound), and no return.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if getattr(m, "extra_returns", None):
         return False
     if getattr(m, "returns_is_reference", False) or getattr(
@@ -202,7 +229,14 @@ def _returns_owned(m) -> bool:
 
 
 def _walk_stmts(stmts, ctx) -> None:
-    """Recurse through a list of statements, checking every `:=` site."""
+    """Does:    checks every `:=` site in a statement list.
+    When:    diagnose_move_rhs, per body; _walk_stmt, for each nested block.
+    Expects: stmts: a statement list, or None. ctx: the body's _Ctx.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _walk_stmt.
+    Fails:   does nothing for an empty or missing list.
+    Errors:  none of its own; E6040 is reported through _report.
+    """
     if not stmts:
         return
     for s in stmts:
@@ -210,7 +244,26 @@ def _walk_stmts(stmts, ctx) -> None:
 
 
 def _walk_stmt(stmt, ctx) -> None:
-    """Check `:=` shape on `stmt` and recurse into nested statement blocks."""
+    """Does:    checks one statement's `:=` shape and walks its nested blocks.
+    When:    _walk_stmts; itself, for a C-style FOR's counter declaration and step.
+    Expects: stmt: a statement. ctx: the body's _Ctx.
+    Returns: nothing.
+    Mutates: the verdict ledger: MOVE_NOT_FROM_REFERENCE for a `:=` binding whose source is
+             judged safe, and for every `=` / `=@` binding (nothing moved).
+    Fails:   never.
+    Errors:  none of its own; E6040 through _report for a `:=` VarDecl, AssignStmt,
+             SelfAssignStmt or IndexedAssignStmt (`arr[k] := arr[j]`) from a reference, and
+             for a RETURN of an owning element or of a named owning reference from
+             a method that returns an owned value.
+
+    Nested blocks are derived from the node's fields (statement_blocks): IF / ELSE IF / ELSE,
+    WHEN IMPLEMENTS, MATCH and its NONE body, VALUE MATCH and its DEFAULT, RECOVER and
+    FINALLY, loops. The hand-listed fields this replaced missed VALUE MATCH arms, NONE, and
+    RECOVER arms, and named `then_body` / `stmts` / `block`, which no node has. For a RETURN
+    only a NAME is checked: a computed value over references (`RETURN (a + b)`) is a fresh
+    result; a blittable reference is not checked, since returning one into a plain result is
+    the implicit copy I.I.vi(a.ii) allows.
+    """
     line = getattr(stmt, "line", 0) or 0
     if isinstance(stmt, VarDecl) and getattr(stmt, "op", None) == ":=":
         if _check_move_rhs(stmt.init, ctx, line):
@@ -222,7 +275,7 @@ def _walk_stmt(stmt, ctx) -> None:
         isinstance(stmt, (VarDecl, AssignStmt, SelfAssignStmt))
         and getattr(stmt, "op", None) != ":="
     ):
-        # The positive branch (Phase 9 of 11, step 4): no `:=`, nothing moved.
+        # The positive branch: no `:=`, nothing moved.
         _vouch_not_from_reference(stmt)
     if isinstance(stmt, IndexedAssignStmt) and getattr(stmt, "op", None) == ":=":
         # `arr[k] := arr[j]` — the slot-to-slot move. It moves out of a slot the
@@ -246,7 +299,7 @@ def _walk_stmt(stmt, ctx) -> None:
                 situation="return_element",
             )
         elif t is not None and isinstance(rhs, VarRef) and _is_owning_reference(t, ctx):
-            # gh #336. `RETURN (r)` where `r` is a REFERENCE / MUTABLE REFERENCE
+            # `RETURN (r)` where `r` is a REFERENCE / MUTABLE REFERENCE
             # (a borrowed parameter, or a `=@` local) and the method returns an
             # owned value: the same move out of a reference as `x := r`, and it
             # reached clang. Only a NAME is checked: a computed value over
@@ -264,13 +317,12 @@ def _walk_stmt(stmt, ctx) -> None:
                 situation="return_reference",
             )
     # Recurse into every nested statement block, derived from the node's fields:
-    # IF / ELSE IF / ELSE, WHEN IMPLEMENTS (gh #299), MATCH and its NONE body,
+    # IF / ELSE IF / ELSE, WHEN IMPLEMENTS, MATCH and its NONE body,
     # VALUE MATCH and its DEFAULT, RECOVER and FINALLY, loops. The hand-listed
     # fields this replaces missed VALUE MATCH arms, NONE, and RECOVER arms, and
-    # named `then_body` / `stmts` / `block`, which no node has (Phase 7 of 11,
-    # step 11).
+    # named `then_body` / `stmts` / `block`, which no node has.
     if type(stmt).__name__ == "CStyleForStmt":
-        # The counter's declaration and the step are statements too (gh #562).
+        # The counter's declaration and the step are statements too.
         for part in (stmt.init, stmt.step):
             if part is not None:
                 _walk_stmt(part, ctx)
@@ -278,40 +330,20 @@ def _walk_stmt(stmt, ctx) -> None:
         _walk_stmts(block, ctx)
 
 
-# DEAD-CANDIDATE 2026-10-08 — the hand-listed descent `statement_blocks` replaced.
-#     # Recurse into nested statement blocks.
-#     if isinstance(stmt, IfStmt):
-#         ic = getattr(stmt, "if_clause", None)
-#         if ic is not None:
-#             _walk_stmts(ic.body, ctx)
-#         for ec in (getattr(stmt, "elif_clauses", None) or []):
-#             _walk_stmts(ec.body, ctx)
-#         if getattr(stmt, "else_body", None):
-#             _walk_stmts(stmt.else_body, ctx)
-#         return
-#     if isinstance(stmt, WhenImplementsStmt):
-#         # BOTH arms (gh #299). The generic walk below reads `else_body` but the
-#         # true arm is `if_body`, so E6040 never checked the true arm of a WHEN.
-#         _walk_stmts(getattr(stmt, "if_body", None) or [], ctx)
-#         _walk_stmts(getattr(stmt, "else_body", None) or [], ctx)
-#         return
-#     if isinstance(stmt, MatchStmt):
-#         for arm in (getattr(stmt, "when_clauses", None) or []):
-#             body = getattr(arm, "body", None)
-#             if isinstance(body, list):
-#                 _walk_stmts(body, ctx)
-#         return
-#     for attr in ("body", "then_body", "else_body", "stmts",
-#                  "block", "finally_body"):
-#         items = getattr(stmt, attr, None)
-#         if isinstance(items, list):
-#             _walk_stmts(items, ctx)
-
-
 def _is_owning_reference(t, ctx) -> bool:
-    """A REFERENCE / MUTABLE REFERENCE typed value of a NON-BLITTABLE type —
-    classified by the one classifier the parameter modes use, so this rule and
-    theirs cannot disagree about what owns."""
+    """Does:    tests whether a value is a REFERENCE / MUTABLE REFERENCE of a non-blittable
+             type.
+    When:    _walk_stmt, for a RETURN of a name from an owned-value method.
+    Expects: t: the value's resolved type. ctx: the body's _Ctx.
+    Returns: True when param_modes.param_kind puts the type in OWNING_KINDS; False for a
+             non-reference, or when there are no symbol tables.
+    Mutates: nothing.
+    Fails:   returns False when the symbol tables are missing.
+    Errors:  never.
+
+    It uses the one classifier the parameter modes use, so this rule and theirs cannot
+    disagree about what owns.
+    """
     if not (is_reference(t) or is_mutable_reference(t)):
         return False
     if ctx.tables is None:
@@ -322,9 +354,17 @@ def _is_owning_reference(t, ctx) -> bool:
 
 
 def _check_move_rhs(rhs, ctx, line) -> bool:
-    """Fire E6040 when `rhs` is a reference: a REFERENCE / MUTABLE REFERENCE
-    typed expression, or a subscript read of an owning element. True when it
-    judged the source (its type resolved) and found it owning."""
+    """Does:    reports E6040 when a `:=` source is a reference: a REFERENCE / MUTABLE
+             REFERENCE typed expression, or a subscript read of an owning element.
+    When:    _walk_stmt, for each `:=` site.
+    Expects: rhs: the source expression, or None. ctx: the body's _Ctx. line: the
+             statement's line.
+    Returns: True when it judged the source (its type resolved) and found it is not a
+             reference; False when it reported, or could not judge.
+    Mutates: nothing.
+    Fails:   returns False, reporting nothing, for None or an untyped source.
+    Errors:  none of its own; E6040 through _report.
+    """
     if rhs is None:
         return False
     t = resolved_of(ctx.expr_types, rhs)
@@ -348,11 +388,21 @@ def _check_move_rhs(rhs, ctx, line) -> bool:
     return True
 
 
-# The program under analysis, for the proof a binding vouches (Phase 9 of 11, step 4).
+# The program under analysis, for the proof a binding vouches.
 _program = None
 
 
 def _vouch_not_from_reference(stmt) -> None:
+    """Does:    vouches MOVE_NOT_FROM_REFERENCE for a binding that moves nothing out of a
+             reference.
+    When:    _walk_stmt.
+    Expects: stmt: a VarDecl, AssignStmt or SelfAssignStmt.
+    Returns: nothing.
+    Mutates: the ledger of the program diagnose_move_rhs set in `_program`.
+    Fails:   does nothing when no ledger is open, the node has no entry, or it does not owe
+             the obligation.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(stmt):
         return
@@ -364,6 +414,17 @@ def _vouch_not_from_reference(stmt) -> None:
 
 
 def _report(rhs, ctx, line, detail, situation=None) -> None:
+    """Does:    reports E6040 at one reference-shaped `:=` or RETURN source.
+    When:    _check_move_rhs and _walk_stmt.
+    Expects: rhs: the source expression. ctx: the body's _Ctx. line: the statement's line.
+             detail: the per-site line, or None. situation: the catalog situation key, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E6040; the RecoverableError is caught so every site is reported, and SystemExit
+             at the --max-errors cap propagates. With no CES engine (a bare unit-test run), a
+             ValueError naming E6040.
+    """
     if not ces._ces:
         # No CES (a bare unit-test run of this pass): the only channel left is
         # the exception, as before the per-site reporting below existed.
@@ -410,12 +471,30 @@ def _report(rhs, ctx, line, detail, situation=None) -> None:
 
 
 def _is_owning_element_read(rhs, t, ctx) -> bool:
+    """Does:    tests whether an expression reads an owning element out of a subscript.
+    When:    _check_move_rhs and _walk_stmt.
+    Expects: rhs: the expression. t: its resolved type. ctx: the body's _Ctx.
+    Returns: True when the subscript yields a reference and the element type owns.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not _subscript_yields_reference(rhs, ctx):
         return False
     return _is_owning_element(t, ctx)
 
 
 def _subscript_yields_reference(rhs, ctx) -> bool:
+    """Does:    tests whether a subscript yields a reference to a slot the container keeps.
+    When:    _is_owning_element_read.
+    Expects: rhs: an expression. ctx: the body's _Ctx.
+    Returns: True for an N-D cell, and for a subscript of a native array (borrowed or not) or
+             an N-D array, or of a class whose `operator []` returns a reference; False for
+             any other expression or an untyped object.
+    Mutates: nothing.
+    Fails:   returns False when the object's type is unknown.
+    Errors:  never.
+    """
     if isinstance(rhs, MultiIndexExpr):
         return True  # a dense N-D cell is always a place
     if not isinstance(rhs, IndexExpr):
@@ -431,10 +510,17 @@ def _subscript_yields_reference(rhs, ctx) -> bool:
 
 
 def _class_index_returns_reference(name, ctx, _depth: int = 0) -> bool:
-    """A class subscript is a reference when its `operator []` is declared to
-    return one — `Array[T]` and everything that EXTENDS it. A dictionary's
-    `operator []` returns `V` by value (it duplicates internally), so `x :=
-    d[key]` is an owned result and stays legal."""
+    """Does:    tests whether a class's `operator []` is declared to return a reference,
+             searching up its EXTENDS chain.
+    When:    _subscript_yields_reference; itself, for the parent class.
+    Expects: name: a class name. ctx: the body's _Ctx. _depth: the recursion depth.
+    Returns: True for `Array[T]` and everything that EXTENDS it. False when the class or its
+             operator is not found, and for a dictionary, whose `operator []` returns `V` by
+             value (it duplicates internally), so `x := d[key]` stays legal.
+    Mutates: nothing.
+    Fails:   returns False with no symbol tables, past depth 16, or for an unknown class.
+    Errors:  never.
+    """
     tables = ctx.tables
     if not name or tables is None or _depth > 16:
         return False
@@ -456,8 +542,20 @@ def _class_index_returns_reference(name, ctx, _depth: int = 0) -> bool:
 
 
 def _head(name: str) -> str:
-    # An EXTENDS edge may still carry type arguments (`Array<T>` — gh #220's
+    # An EXTENDS edge may still carry type arguments (`Array<T>` — the
     # C++ spelling — or `Array[T]`); the operator lives on the head.
+    """Does:    strips the type arguments from an EXTENDS edge: `Array<T>` / `Array[T]` ->
+             `Array`.
+    When:    no caller in this module or elsewhere; other modules keep their own `_head`.
+    Expects: name: a type name.
+    Returns: the head name, trimmed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    An edge may still carry type arguments, in the C++ spelling or Envzn's; the
+    operator lives on the head.
+    """
     for mark in ("<", "["):
         cut = name.find(mark)
         if cut != -1:
@@ -466,6 +564,22 @@ def _head(name: str) -> str:
 
 
 def _is_owning_element(t, ctx) -> bool:
+    """Does:    tests whether an element type owns, so reading it out of a slot is a move.
+    When:    _is_owning_element_read.
+    Expects: t: the element's resolved type. ctx: the body's _Ctx.
+    Returns: True for a type parameter in scope, a class, an interface, or a VALUE CLASS
+             that is not byte-copyable. False for an array, a primitive, a value-class-backed
+             primitive, an enum, a STRUCT, a byte-copyable VALUE CLASS, or an unknown name.
+    Mutates: nothing.
+    Fails:   returns False with no symbol tables.
+    Errors:  never.
+
+    A VALUE CLASS holding owning fields (`CollisionNode[K, V, HASH]`) is moved field by
+    field, and the moved-from slot keeps empty handles a later read dereferences. Unknown
+    copyability (a generic over its parameters) counts as owning, unless the TEMPLATE
+    qualifier forces every parameter BLITTABLE (`Pair[T]` with `T IS BLITTABLE`, enforced by
+    E2110-E2114): then `back := pairs[1]` is a copy.
+    """
     if is_dynamic_array(t) or is_fixed_array(t) or is_ndarray(t):
         return False  # an array-of-arrays cell: not in scope here
     name = head_name(t)

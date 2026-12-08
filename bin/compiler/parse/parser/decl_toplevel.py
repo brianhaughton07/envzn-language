@@ -1,147 +1,35 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/decl_toplevel.py — recursive-descent parser
+# compiler/parse/parser/decl_toplevel.py — the program walker and top-level declarations
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   DeclToplevelMixin: the program walker and the declarations that sit at
+#   file level, plus the REFERENCE prefix and RETURNS clause they share with
+#   methods.
+#   One of the seven mixins that `shell.Parser` composes. It reads and writes the shared
+#   parser state through `self` (typed for mypy by `_surface.ParserSurface`).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   _SUPPORTING_TYPE_CODES               — misplaced-type code per keyword
+#   class DeclToplevelMixin
+#     parse_program() / _check_regular_file_layout() / _declared_name_after()
+#     parse_version()                    — `.headers` MODULE + VERSION lines
+#     parse_enum() / parse_interface() / parse_group()
+#     parse_conversions_decl() / parse_namespace_decl() / parse_conversion_op()
+#     _consume_reference_prefix() / _check_reference_optionality()
+#     _parse_returns()
+#     parse_method_sig()
+#     parse_foreign_decl() / _refuse_foreign_after_alias()
+#     _template_heads_foreign() / _parse_foreign_sentinel()
+#     parse_foreign_constant_decl() / parse_alias_decl()
+#     parse_foreign_type_bind_decl()
+#     parse_struct() / parse_union()
+#     _parse_deprecated_msg()            — `DEPRECATED("...")` tail
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.decl_toplevel — the program walker and top-level declarations."""
 
 from __future__ import annotations
 import os
@@ -203,9 +91,9 @@ class DeclToplevelMixin(_MixinBase):
         structs: list[StructDecl] = []
         unions: list[UnionDecl] = []  # Stage 0: kernel-internal UNION storage decls
         groups: list[GroupDecl] = []
-        # V1 Part G: PRIMITIVE-block declarations (opaque.ev today).
+        # PRIMITIVE-block declarations (opaque.ev today).
         primitives: list[PrimitiveDecl] = []
-        # Optional `MODULE <name>` declaration at the top of a .ev file (§17).
+        # Optional `MODULE <name>` declaration at the top of a .ev file (I.N.b).
         # Required on every .ev in a shared_library module; optional for
         # single-folder executables. Enforcement across files happens in
         # `compile_module`; the parser just records presence/name here.
@@ -217,9 +105,9 @@ class DeclToplevelMixin(_MixinBase):
         elif self.peek().kind == TK.KEYWORD and self.peek().value == "MODULE":
             self.advance()
             module_name = self._parse_qualified_name()
-        # Kernel-only `_`-leading type names (quad-array de-templatization, plan
-        # §3). `_expect_type_name` fires 1020 on any declared type name starting
-        # with `_` — the `_` namespace is reserved for compiler-internal types.
+        # Kernel-only `_`-leading type names. `_expect_type_name` fires 1020 on any
+        # declared type name starting with `_` — the `_` namespace is reserved for
+        # compiler-internal types.
         # The kernel module OWNS that namespace, so `CLASS _ValueArray` must be
         # declarable there once the quad becomes `.ev`. `_pending_module_name` is
         # consumed + cleared above and the local dies with this frame, so stash
@@ -229,18 +117,18 @@ class DeclToplevelMixin(_MixinBase):
         # so the rule still fires there — the carve-out is opt-IN, never a hole.
         self._module_name: "str | None" = module_name
         foreigns: list[ForeignDecl] = []
-        # V1 Part E: FOREIGN BIND CONSTANT and FOREIGN_TYPE BIND declarations,
+        # FOREIGN BIND CONSTANT and FOREIGN_TYPE BIND declarations,
         # also at file top — same placement rule as `foreigns`.
         foreign_constants: list = []
         foreign_type_binds: list = []
-        # #48 ALIAS — file-scoped dep imports, at file top (before any type decl).
+        # ALIAS — file-scoped dep imports, at file top (before any type decl).
         aliases: list = []
-        # §17 FOREIGN — declarations must appear after MODULE and before any
+        # FOREIGN (I.N.h) — declarations must appear after MODULE and before any
         # type declaration (CLASS / STRUCT / ENUM / INTERFACE / GROUP).
         # `past_types` flips True as soon as we parse the first type decl and
         # makes any later FOREIGN a placement error.
         past_types = False
-        # Subgroup 5 (9003-9008): file-content placement rules. The file's
+        # File-content placement rules (9003-9008). The file's
         # role ('interfaces'/'structs'/'regular'/None) is stashed on the
         # parser so `_check_decl_placement` can read it without threading.
         # `regular_decls` records each top-level declaration of a regular file
@@ -253,7 +141,7 @@ class DeclToplevelMixin(_MixinBase):
         while self.peek().kind != TK.EOF:
             t = self.peek()
             if t.kind == TK.KEYWORD and t.value == "ALIAS":
-                # #48 — `ALIAS Mod::Type` / `ALIAS Ns.func`, file top only (after
+                # `ALIAS Mod::Type` / `ALIAS Ns.func`, file top only (after
                 # MODULE, before any CLASS/INTERFACE/NAMESPACE/type decl).
                 if past_types:
                     if ces._ces:
@@ -269,11 +157,11 @@ class DeclToplevelMixin(_MixinBase):
                         f"Line {t.line}: ALIAS declarations must appear at the top "
                         f"of the .ev file, after `MODULE` and before any "
                         f"CLASS/INTERFACE/NAMESPACE/type declaration. "
-                        f"See ENVZN_CONSTITUTION.md §17 — ALIAS placement."
+                        f"See ENVZN_CONSTITUTION.md §I.N.d.iv."
                     )
                 aliases.append(self.parse_alias_decl())
                 continue
-            # A generic FOREIGN BIND (native-array-primitive-design §16): its
+            # A generic FOREIGN BIND: its
             # TEMPLATE line sits in the FOREIGN preamble, above the binding. Read
             # the qualifier only when a FOREIGN follows it; anything else rewinds
             # and takes the type-declaration TEMPLATE path below.
@@ -305,9 +193,9 @@ class DeclToplevelMixin(_MixinBase):
                         f"Line {t.line}: FOREIGN declarations must appear at the "
                         f"top of the .ev file, after `MODULE` and before any "
                         f"CLASS/STRUCT/ENUM/INTERFACE/GROUP. "
-                        f"See ENVZN_CONSTITUTION.md §17 FOREIGN — placement."
+                        f"See ENVZN_CONSTITUTION.md §I.N.h."
                     )
-                # V1 Part E: `FOREIGN BIND CONSTANT` → a constant declaration;
+                # `FOREIGN BIND CONSTANT` → a constant declaration;
                 # `FOREIGN BIND <name>` / legacy `FOREIGN <name>` → a function.
                 if (
                     self.peek_ahead(1).kind == TK.KEYWORD
@@ -320,7 +208,7 @@ class DeclToplevelMixin(_MixinBase):
                     foreigns.append(self.parse_foreign_decl())
                 continue
             if t.kind == TK.KEYWORD and t.value == "FOREIGN_TYPE":
-                # V1 Part E: top-of-file `FOREIGN_TYPE BIND opaque <Name>` /
+                # Top-of-file `FOREIGN_TYPE BIND opaque <Name>` /
                 # `FOREIGN_TYPE BIND (<cpp>) <Name>`. (The inline
                 # `FOREIGN_TYPE (<cpp>) <field>` form lives in class bodies and
                 # is parsed by parse_field_decl.)
@@ -339,13 +227,13 @@ class DeclToplevelMixin(_MixinBase):
                         f"Line {t.line}: FOREIGN_TYPE BIND declarations must "
                         f"appear at the top of the .ev file, after `MODULE` and "
                         f"before any CLASS/STRUCT/ENUM/INTERFACE/GROUP. "
-                        f"See ENVZN_CONSTITUTION.md §17 FOREIGN — placement."
+                        f"See ENVZN_CONSTITUTION.md §I.N.h."
                     )
                 foreign_type_binds.append(self.parse_foreign_type_bind_decl())
                 continue
             if t.kind == TK.KEYWORD and t.value == "INTERNAL":
                 # INTERNAL is a prefix modifier for concrete CLASS / NAMESPACE /
-                # ENUM / STRUCT only (§17). Peek ahead to decide which decl parser to invoke
+                # ENUM / STRUCT only (I.N.f). Peek ahead to decide which decl parser to invoke
                 # and reject application to INTERFACE / GROUP.
                 nxt = self.peek_ahead(1)
                 if nxt.kind == TK.KEYWORD and nxt.value in (
@@ -372,7 +260,7 @@ class DeclToplevelMixin(_MixinBase):
                     raise SyntaxError(
                         f"Line {t.line}: INTERNAL may not be combined with ABSTRACT "
                         f"— INTERNAL applies only to concrete classes, enums, and structs. "
-                        f"See ENVZN_CONSTITUTION.md §17 Visibility."
+                        f"See ENVZN_CONSTITUTION.md §I.N.f."
                     )
                 elif nxt.kind == TK.KEYWORD and nxt.value == "ENUM":
                     self._check_decl_placement("ENUM", t)
@@ -385,10 +273,10 @@ class DeclToplevelMixin(_MixinBase):
                         regular_decls.append(("STRUCT", t))
                     structs.append(self.parse_struct())
                 elif nxt.kind == TK.KEYWORD and nxt.value == "NAMESPACE":
-                    # INTERNAL NAMESPACE (I.E, 2026-10-14): free functions visible
+                    # INTERNAL NAMESPACE (I.E): free functions visible
                     # inside this module only — the home of a kernel template's C
                     # calls, which an instance emitted in another module could not
-                    # bind itself (template-monomorphization R18, Phase 1d).
+                    # bind itself.
                     self._check_decl_placement("CLASS", t)
                     if self._file_placement_rule == "regular":
                         regular_decls.append(("NAMESPACE", t))
@@ -409,7 +297,7 @@ class DeclToplevelMixin(_MixinBase):
                     raise SyntaxError(
                         f"Line {t.line}: INTERNAL may not be applied to INTERFACE "
                         f"— only concrete classes, enums, and structs. "
-                        f"See ENVZN_CONSTITUTION.md §17 Visibility."
+                        f"See ENVZN_CONSTITUTION.md §I.N.f."
                     )
                 elif nxt.kind == TK.KEYWORD and nxt.value == "GROUP":
                     if ces._ces:
@@ -483,8 +371,8 @@ class DeclToplevelMixin(_MixinBase):
                     f"Line {t.line}: expected CLASS, NAMESPACE, ENUM, INTERFACE, STRUCT, UNION, GROUP, PRIMITIVE, CONVERSIONS, or TEMPLATE, got {t.value!r}"
                 )
             elif t.kind == TK.KEYWORD and t.value == "TEMPLATE":
-                # V1 Part I (language_version 2.0): TEMPLATE qualifier preamble
-                # immediately above a templated CLASS or (V1 #16) a parametric
+                # TEMPLATE qualifier preamble
+                # immediately above a templated CLASS or a parametric
                 # INTERFACE. Parse the qualifier, forward the TEMPLATE token's
                 # doc-comment to the declaration-starting token (the decl owns
                 # the doc, not the qualifier), then invoke the right parser and
@@ -509,7 +397,7 @@ class DeclToplevelMixin(_MixinBase):
                 if is_primitive_start:
                     # One qualifier above a PRIMITIVE qualifies every generic METHOD
                     # in it that carries none of its own, as one above a CLASS does
-                    # (`Array.ev:69`; Brian, 2026-11-02 — `PRIMITIVE NativeArray`'s
+                    # (`Array.ev`: `PRIMITIVE NativeArray`'s
                     # ~20 methods share `T IS CLASS, PRIMITIVE`). A method's own
                     # qualifier still wins. Placement as the bare PRIMITIVE branch.
                     if template_doc and not getattr(nxt, "doc_comment", ""):
@@ -635,17 +523,17 @@ class DeclToplevelMixin(_MixinBase):
                 groups.append(g)
                 self._user_group_names.add(g.name)
             elif t.kind == TK.KEYWORD and t.value == "PRIMITIVE":
-                # V1 Part G + Approach (a2): a PRIMITIVE block parses to a
+                # A PRIMITIVE block parses to a
                 # ClassDecl(is_primitive=True) when body-bearing (pure-Envzn
                 # value-class — number/complex/decimal128) so it flows through
                 # the full class pipeline; or a PrimitiveDecl when signature-
                 # only (opaque — hand-written C++ shim, doc-only, emit-skipped).
                 #
-                # Counted as a CLASS for placement (#57): a PRIMITIVE is
+                # Counted as a CLASS for placement: a PRIMITIVE is
                 # class-like, so it is barred from interfaces.ev / structs.ev /
                 # enums.ev and occupies the one top-level decl a regular file
-                # gets. This branch used to do NEITHER, so two PRIMITIVEs in one
-                # file slipped past E9005 and hit an uncoded raise in
+                # gets. Without this, two PRIMITIVEs in one file would slip past
+                # E9005 and hit an uncoded raise in
                 # analyze/module_structure_diagnostics._validate_file_org with a raw traceback.
                 self._check_decl_placement("CLASS", t)
                 if self._file_placement_rule == "regular":
@@ -656,7 +544,7 @@ class DeclToplevelMixin(_MixinBase):
                 else:
                     primitives.append(_pdecl)
             elif t.kind == TK.KEYWORD and t.value == "CONVERSIONS":
-                # V1 Part F piece 4: CONVERSIONS block — a typeless registry
+                # CONVERSIONS block — a typeless registry
                 # of OPERATOR AS/INTO conversion operators, lowering to a C++
                 # namespace. Reached at a use site via `x AS T` / `x INTO T`.
                 # Registered in BOTH indexes — one OBJECT, two views, not two
@@ -804,7 +692,7 @@ class DeclToplevelMixin(_MixinBase):
                  tests/test_headers_version_semver.py.
         Expects: nothing; the cursor is at the start of the file.
         Returns: the version as "major.minor.patch" plus any pre-release tail; build metadata after
-                 `+` is dropped (SemVer §10: it is ignored when versions are compared).
+                 `+` is dropped (SemVer ignores it when versions are compared).
         Mutates: self: consumes the lines; stashes a MODULE name on `_pending_module_name` for
                  parse_program to pick up.
         Fails:   never quietly.
@@ -820,8 +708,8 @@ class DeclToplevelMixin(_MixinBase):
         self.expect(TK.DOT)
         patch = self.expect(TK.INT_LIT).value
         # A SemVer tail: the pre-release is part of the version; the build
-        # metadata after `+` is not — SemVer §10 says it is ignored when versions
-        # are compared, so it is dropped here, where the version is read.
+        # metadata after `+` is not — SemVer ignores it when versions are
+        # compared, so it is dropped here, where the version is read.
         pre_release = ""
         if self.peek().kind == TK.VERSION_TAIL:
             pre_release = self.advance().value.split("+", 1)[0]
@@ -844,9 +732,8 @@ class DeclToplevelMixin(_MixinBase):
                  Each is fatal, so the build fails. W10026 when the name is not PascalCase (not in
                  headers mode). SyntaxError from expect on a malformed body.
         """
-        # #15 Phase 6 — the declaration's first token, so the whole ENUM gets a
-        # span. Found by test_span_population; the declaration nodes were never
-        # stamped because Phase 2's exit test only checked DECLARED fields.
+        # The declaration's first token, so the whole ENUM gets a span
+        # (test_span_population checks it).
         _decl_tok = self.peek()
         _enum_doc = getattr(self.peek(), "doc_comment", "")
         is_internal = False
@@ -854,20 +741,21 @@ class DeclToplevelMixin(_MixinBase):
             self.advance()
             is_internal = True
         self.expect(TK.KEYWORD, "ENUM")
+        _name_tok = self.peek()
         name = self._expect_type_name()
         # 6019: an ENUM may use NEITHER EXTENDS NOR IMPLEMENTS.
         #
         # An enum is a named, ordered list of cases with numbers attached to
         # them. It has no methods, so it has no contract to adopt and nothing
-        # to inherit (Brian, 2026-09-15). `EnumDecl` has always agreed — it
+        # to inherit. `EnumDecl` agrees — it
         # carries `cases` and nothing else, no `implements`, no `methods`.
         #
-        # THE FIX-IT IS GONE, and its removal is the point. It offered to swap
-        # `EXTENDS` for `IMPLEMENTS`, on the reasoning that an enum "cannot
-        # EXTENDS but CAN IMPLEMENTS". It cannot do either. Swapping the name of
-        # one relationship for another was never a repair — the two words mean
-        # different things, and an editor applying the swap unattended would
-        # have rewritten one illegal construct into a second illegal construct.
+        # THERE IS NO FIX-IT, deliberately. Swapping `EXTENDS` for `IMPLEMENTS`
+        # would assume an enum "cannot EXTENDS but CAN IMPLEMENTS". It cannot do
+        # either. Swapping the name of one relationship for another is not a
+        # repair — the two words mean different things, and an editor applying
+        # the swap unattended would rewrite one illegal construct into a second
+        # illegal construct.
         if (
             ces._ces
             and self.peek().kind == TK.KEYWORD
@@ -947,17 +835,22 @@ class DeclToplevelMixin(_MixinBase):
                 self.advance()
         self.expect(TK.RBRACE)
         if ces._ces and not self.headers_mode:
-            ln = self.tokens[self.pos - 1].line
             # 10026: type name not PascalCase.
             if not (name and name[0].isupper() and "_" not in name):
-                ces._ces.report_warning(10026, self.source_file, ln, 0)
+                ces._ces.report_warning(
+                    10026,
+                    self.source_file,
+                    _name_tok.line,
+                    getattr(_name_tok, "col", 0),
+                    at=_name_tok,
+                )
         e = EnumDecl(name, cases, is_internal=is_internal, doc_comment=_enum_doc)
         e.raw_values = raw_values  # type: ignore[attr-defined]  # attach dynamically — always populated under new rules
         return self.spanned(e, _decl_tok)
 
     def parse_interface(self):
         """Does:    parses an INTERFACE through _parse_interface_unspanned and spans the result from
-                 its first token: the span-stamping wrapper (#15 Phase 2).
+                 its first token: the span-stamping wrapper.
         When:    parse_program, for a top-level INTERFACE, also below a TEMPLATE line.
         Expects: nothing; the cursor is at INTERFACE.
         Returns: the InterfaceDecl, spanned; or the GroupDecl _parse_interface_unspanned returns for
@@ -976,12 +869,12 @@ class DeclToplevelMixin(_MixinBase):
         Expects: nothing; the cursor is at INTERFACE.
         Returns: the InterfaceDecl with its type parameters, parent names (templated C++-shape
                  strings when a parent has arguments), parent TypeRefs carrying the base name and
-                 the arguments in `params` (gh #220), and method signatures. A GroupDecl with no
+                 the arguments in `params`, and method signatures. A GroupDecl with no
                  members when the interface has no methods and E6001 is answered B.
         Mutates: self: consumes the declaration.
         Fails:   never quietly.
         Errors:  E6090 for IMPLEMENTS on an interface, fatal, so the build fails; it carries no
-                 fix-it, deliberately (Brian, 2026-09-15). E6001 for an interface with no methods,
+                 fix-it, deliberately. E6001 for an interface with no methods,
                  reported with stop_compilation set, so fatal; when an answer is replayed or
                  prompted, B yields the empty GroupDecl and any other answer exits with status 1; a
                  SyntaxError with no CES engine. W10038 for a single-method interface and W10026 for
@@ -989,8 +882,9 @@ class DeclToplevelMixin(_MixinBase):
         """
         _iface_doc = getattr(self.peek(), "doc_comment", "")
         iface_tok = self.expect(TK.KEYWORD, "INTERFACE")
+        _name_tok = self.peek()
         name = self._expect_type_name()
-        # DEMAGIC C1: capture this interface's own type parameters
+        # Capture this interface's own type parameters
         # (e.g. `INTERFACE Iterator[T]` → ["T"]).
         type_params = self._consume_optional_generic_tail()
         # Optional parent interface: `INTERFACE X EXTENDS Y { ... }` (or `Y[T]`).
@@ -1018,7 +912,7 @@ class DeclToplevelMixin(_MixinBase):
                 # same rule as `parse_class`: a TypeRef named `Equatable<T>` is
                 # not a type this compiler can resolve, and these refs are
                 # reachable from the program-wide TypeRef validator. The
-                # arguments ride in `params` (gh #220). A `mod::` qualifier is
+                # arguments ride in `params`. A `mod::` qualifier is
                 # split onto `namespace` by the same helper `parse_class` uses,
                 # so a class's and an interface's parent refs have one shape.
                 extends_refs.append(self.spanned(_supertype_ref(_base, _arg_refs), _sup_tok))
@@ -1029,17 +923,10 @@ class DeclToplevelMixin(_MixinBase):
         # contract, so it has nothing to implement. E6090.
         if ces._ces and self.peek().kind == TK.KEYWORD and self.peek().value == "IMPLEMENTS":
             _impl_tok = self.peek()
-            # NO FIX-IT, deliberately (Brian, 2026-09-15).
+            # NO FIX-IT, deliberately.
             #
-            # An earlier revision offered `replace_token(IMPLEMENTS → EXTENDS)`,
-            # copying the E6019 pattern above (an ENUM cannot EXTENDS but can
-            # IMPLEMENTS, so that site swaps the keyword the other way). The
-            # precedent does not transfer, and the reason is worth keeping:
-            #
-            # E6019's own comment justifies its swap by arguing that a wrong
-            # guess "surfaces THAT as its own diagnostic" — swap the keyword on
-            # an ENUM and, if the developer meant something else, the resulting
-            # program fails somewhere else. That safety net does not exist here.
+            # A keyword swap `IMPLEMENTS → EXTENDS` would be unsafe, and the
+            # reason is worth keeping (E6019 above has no swap either):
             # `INTERFACE Readable IMPLEMENTS Tallyable` rewritten to
             # `INTERFACE Readable EXTENDS Tallyable` COMPILES CLEAN (measured).
             # So if the developer actually meant `CLASS Readable IMPLEMENTS
@@ -1077,9 +964,14 @@ class DeclToplevelMixin(_MixinBase):
             methods.append(self.parse_method_sig())
         self.expect(TK.RBRACE)
         if not methods:
-            ln = self.tokens[self.pos - 1].line
             if ces._ces:
-                resp = ces._ces.report_error(6001, self.source_file, ln, 0)
+                resp = ces._ces.report_error(
+                    6001,
+                    self.source_file,
+                    _name_tok.line,
+                    getattr(_name_tok, "col", 0),
+                    at=_name_tok,
+                )
                 if resp == "B":
                     return GroupDecl(name, [], doc_comment=_iface_doc)  # type: ignore[return-value]  # treat as empty GROUP; parser continues
                 # A or X: stop
@@ -1122,7 +1014,7 @@ class DeclToplevelMixin(_MixinBase):
 
     def parse_group(self) -> GroupDecl:
         """Does:    parses `GROUP Name { Member, mod::Member, ... }`, keeping each member's bare
-                 name, its `mod::` qualifier and where its name sits (#14).
+                 name, its `mod::` qualifier and where its name sits.
         When:    parse_program, for a top-level GROUP; parse_struct, for a nested GROUP.
         Expects: nothing; the cursor is at GROUP.
         Returns: the GroupDecl with members, member_namespaces (None for an unqualified member) and
@@ -1139,13 +1031,13 @@ class DeclToplevelMixin(_MixinBase):
         name = self._expect_type_name()
         self.expect(TK.LBRACE)
         members: list[str] = []
-        # #14 — record where each member NAME sits, so a membership diagnostic
+        # Record where each member NAME sits, so a membership diagnostic
         # can point at the offending member rather than at the group. Captured
         # before `_parse_member_name` advances past it; a qualified `mod::Type`
         # anchors on its first token, which is where the reader looks.
         member_spans: list[tuple[int, int]] = []
         # Each member's `mod::` qualifier, parallel to `members`, which hold the
-        # bare names (Phase 8 step 4: the qualifier is stored apart).
+        # bare names (the qualifier is stored apart).
         member_namespaces: list[str | None] = []
         while self.peek().kind != TK.RBRACE:
             m_tok = self.peek()
@@ -1200,9 +1092,9 @@ class DeclToplevelMixin(_MixinBase):
         )
 
     def parse_conversions_decl(self) -> "ClassDecl":
-        """Does:    parses `CONVERSIONS Name { ... }` (V1 Part F piece 4), a typeless registry of
-                 `OPERATOR AS/INTO` conversion operators whose body also admits PRIVATE or plain
-                 METHOD helpers and CONSTANT fields (admitted 2026-09-08, Brian).
+        """Does:    parses `CONVERSIONS Name { ... }`, a typeless registry of `OPERATOR AS/INTO`
+                 conversion operators whose body also admits PRIVATE or plain METHOD helpers and
+                 CONSTANT fields.
         When:    parse_program, for a top-level CONVERSIONS block.
         Expects: nothing; the cursor is at CONVERSIONS.
         Returns: a ClassDecl of class_kind NAMESPACE, the same shape parse_namespace_decl returns,
@@ -1231,8 +1123,8 @@ class DeclToplevelMixin(_MixinBase):
                 # a NAMESPACE admits (I.K.ii.d), and for the same reason: the
                 # host is a stateless free-function namespace, and a named,
                 # typed constant lets an operator body read `INT8_MIN` rather
-                # than `-128`. Admitted 2026-09-08 (Brian) so the conversion
-                # hosts carry no bare literals in their bodies.
+                # than `-128`, so the conversion hosts carry no bare literals in
+                # their bodies.
                 constants.append(self.parse_field_decl())
             elif token.kind == TK.KEYWORD and token.value in ("PRIVATE", "METHOD"):
                 # Shared helper used by the operators (e.g. a digit-building
@@ -1359,7 +1251,7 @@ class DeclToplevelMixin(_MixinBase):
                 # rejects it as E1108 (a NAMESPACE has no instance state).
                 methods.append(self.parse_method())
             elif t.kind == TK.KEYWORD and t.value == "TEMPLATE":
-                # 3C.0 (#84): a generic METHOD — `TEMPLATE: GIVEN ...:` above it.
+                # A generic METHOD — `TEMPLATE: GIVEN ...:` above it.
                 # This is the `Codec.parse[T]` facade's declaration form.
                 methods.append(self._parse_generic_method(t))
             elif t.kind == TK.KEYWORD and t.value in ("INIT", "CLEANUP"):
@@ -1462,7 +1354,7 @@ class DeclToplevelMixin(_MixinBase):
         ):
             ces._ces.report_warning(10026, self.source_file, ns_tok.line, 0, at=ns_tok)
         # Spanned, as `parse_class` is: the END line is what publishing a namespace
-        # whole reads (§11: a generic method's body travels to its consumers).
+        # whole reads (a generic method's body travels to its consumers).
         return self.spanned(
             ClassDecl(
                 name=name,
@@ -1638,9 +1530,9 @@ class DeclToplevelMixin(_MixinBase):
         be marked optional in source — the reference checker proves every reference valid at
         every read. This guard remains as defense-in-depth.
 
-        The former 1.x rule "every REFERENCE must be `REFERENCE T?`" (E1110) was retired
-        2026-05-15 with the `?` suffix — a rule that *required* `?` became unsatisfiable once
-        `?` was banned, and references are no longer version-gated for optionality.
+        The rule "every REFERENCE must be `REFERENCE T?`" (E1110) is retired with the `?`
+        suffix — a rule that *required* `?` is unsatisfiable once `?` is banned, and references
+        are not version-gated for optionality.
         """
         if not (is_reference or is_mutable_reference):
             return
@@ -1660,7 +1552,7 @@ class DeclToplevelMixin(_MixinBase):
     def _parse_returns(
         self, allow_reference: bool = True
     ) -> tuple["TypeRef", str, list["Param"], bool, bool, bool]:
-        """Does:    parses a RETURNS clause (Bug #8), after the keyword has been consumed.
+        """Does:    parses a RETURNS clause, after the keyword has been consumed.
         When:    _parse_method_unspanned, _parse_method_sig_unspanned, parse_conversion_op and
                  _parse_foreign_decl_unspanned (allow_reference only for a generic FOREIGN BIND).
         Expects: allow_reference: False for FOREIGN declarations, whose C boundary cannot validate a
@@ -1683,16 +1575,16 @@ class DeclToplevelMixin(_MixinBase):
         Accepted shapes:
           RETURNS VOID                                       → void
           RETURNS <typeref>                                  → bare
-          RETURNS REFERENCE <typeref>                        → bare reference (Bug #33)
+          RETURNS REFERENCE <typeref>                        → bare reference
           RETURNS MUTABLE REFERENCE <typeref>                → bare mutable reference (V2)
           RETURNS (<typeref> <ident>)                        → single labeled
           RETURNS (<typeref> <ident>, <typeref> <ident>, …)  → multi labeled
           RETURNS (<typeref> <ident>, … | STATUS <ident>)    → pipe: success tuple or STATUS
 
-        Phase 1e: the parenthesised form accepts `,` or `|` as the per-slot separator. The `|`
+        The parenthesised form accepts `,` or `|` as the per-slot separator. The `|`
         appears at most once, is the last separator, and is followed by the STATUS slot. A
-        comma tuple carrying a STATUS, `RETURNS (int32 pos, STATUS s)`, is legal (Brian's
-        ruling, I.M.i (b)): its E1140 check is commented out as a DEAD-CANDIDATE.
+        comma tuple carrying a STATUS, `RETURNS (int32 pos, STATUS s)`, is legal
+        (I.M.i (b)).
         """
         is_reference = False
         is_mutable_reference = False
@@ -1753,8 +1645,7 @@ class DeclToplevelMixin(_MixinBase):
                     f"Line {comma_tok.line}: multi-value RETURNS must be parenthesized "
                     f"and every type needs a label — `RETURNS (T1 a, T2 b)`."
                 )
-            # Phase 1f: version-gated REFERENCE optionality. 1.x requires
-            # `?` (E1110); 2.0 rejects `?` and steers to pipe-return (E1114).
+            # A REFERENCE return must not be optional (E1114).
             self._check_reference_optionality(
                 is_reference, is_mutable_reference, return_type, ret_tok
             )
@@ -1766,7 +1657,7 @@ class DeclToplevelMixin(_MixinBase):
             if is_mutable_reference:
                 return_type.is_mutable_reference = True
             return return_type, "", [], is_reference, is_mutable_reference, False
-        # Parenthesized form. Bug #33 extension: each position may carry
+        # Parenthesized form. Each position may carry
         # an optional REFERENCE prefix. The first position's flags go back
         # as `is_reference` / `is_mutable_reference`; each extra position's
         # flags are recorded on its Param wrapper.
@@ -1794,7 +1685,7 @@ class DeclToplevelMixin(_MixinBase):
         if first_pos_is_mutable:
             return_type.is_mutable_reference = True
         if self.peek().kind != TK.IDENT:
-            # Bug #8: RETURNS (<typeref>) without a label is rejected.
+            # RETURNS (<typeref>) without a label is rejected.
             tok = self.peek()
             if ces._ces:
                 ces._ces.report_fatal(
@@ -1881,7 +1772,7 @@ class DeclToplevelMixin(_MixinBase):
                 raise SyntaxError(
                     f"Line {tok.line}: every type in multi-value RETURNS needs a label."
                 )
-            _en_tok = self.peek()  # #15 Phase 2 — the slot's name token
+            _en_tok = self.peek()  # the slot's name token
             extra_name = self.advance().value
             extra_returns.append(
                 self.spanned(
@@ -1929,22 +1820,6 @@ class DeclToplevelMixin(_MixinBase):
                         f"Line {ret_tok.line}: STATUS may only appear as the "
                         f"slot after `|` — not as a success-tuple member."
                     )
-        # DEAD-CANDIDATE 2026-11-30 — a comma return carrying a STATUS,
-        # `RETURNS (int32 pos, STATUS s)`, is LEGAL (Brian's ruling: the Constitution
-        # is right, I.M.i (b)): every comma slot is always populated, the STATUS
-        # included, so a parser can return the position it reached together with
-        # how it ended. E1140 refused that shape; remove after a clean full run.
-        # elif len(_all_slots) > 1:
-        #     for _slot in _all_slots:
-        #         if _slot.name == "STATUS":
-        #             if ces._ces:
-        #                 ces._ces.report_fatal(1140, self.source_file,
-        #                                       ret_tok.line, 0, at=ret_tok)
-        #             raise SyntaxError(
-        #                 f"Line {ret_tok.line}: STATUS may not be a comma-member "
-        #                 f"of a RETURNS tuple — separate it with `|` "
-        #                 f"(`RETURNS (a, b | STATUS s)`)."
-        #             )
         return (
             return_type,
             return_name,
@@ -1956,7 +1831,7 @@ class DeclToplevelMixin(_MixinBase):
 
     def parse_method_sig(self):
         """Does:    parses an interface method signature through _parse_method_sig_unspanned and
-                 spans the result from its first token: the span-stamping wrapper (#15 Phase 2).
+                 spans the result from its first token: the span-stamping wrapper.
         When:    _parse_interface_unspanned, once per signature in the body.
         Expects: nothing; the cursor is at MODIFY or METHOD.
         Returns: the MethodSig, spanned.
@@ -2055,7 +1930,7 @@ class DeclToplevelMixin(_MixinBase):
 
     def parse_foreign_decl(self):
         """Does:    parses a FOREIGN declaration through _parse_foreign_decl_unspanned and spans the
-                 result from its first token: the span-stamping wrapper (#15 Phase 2).
+                 result from its first token: the span-stamping wrapper.
         When:    parse_program, for a top-level FOREIGN and for one below a TEMPLATE line.
         Expects: nothing; the cursor is at FOREIGN.
         Returns: the ForeignDecl, spanned.
@@ -2101,7 +1976,7 @@ class DeclToplevelMixin(_MixinBase):
         """Does:    tells whether the `TEMPLATE: ... :` line at the cursor is followed by FOREIGN,
                  without consuming anything.
         When:    parse_program, deciding whether a TEMPLATE line qualifies a generic FOREIGN BIND
-                 (native-array-primitive-design §16) or a type declaration.
+                 or a type declaration.
         Expects: nothing; the cursor is at TEMPLATE.
         Returns: True when the first token on a later line (or EOF) is the FOREIGN keyword; else
                  False.
@@ -2121,10 +1996,10 @@ class DeclToplevelMixin(_MixinBase):
             i += 1
 
     def _parse_foreign_decl_unspanned(self) -> ForeignDecl:
-        """Does:    parses a §17 FOREIGN declaration: legacy `FOREIGN funcname(...) [RETURNS ...]`
-                 or V1 Part E `FOREIGN BIND name[T...](...) RETURNS T [SETS_ERRNO(<lit>)]
-                 [CALLED_BY_EMITTER] [$* | $(<freer>)]`, the trailing markers in any order, each
-                 once.
+        """Does:    parses a FOREIGN declaration (I.N.h): legacy
+                 `FOREIGN funcname(...) [RETURNS ...]` or `FOREIGN BIND name[T...](...) RETURNS T
+                 [SETS_ERRNO(<lit>)] [CALLED_BY_EMITTER] [$* | $(<freer>)]`, the trailing markers in
+                 any order, each once.
         When:    parse_foreign_decl.
         Expects: nothing; the cursor is at FOREIGN.
         Returns: the ForeignDecl: params; for a generic bind its type parameters and its
@@ -2151,7 +2026,7 @@ class DeclToplevelMixin(_MixinBase):
             self.advance()
             is_bind = True
         name = self.expect(TK.IDENT).value
-        # `FOREIGN BIND name[T](...)` — a generic binding (§16); legacy FOREIGN has none.
+        # `FOREIGN BIND name[T](...)` — a generic binding; legacy FOREIGN has none.
         type_params = self._consume_optional_generic_tail() if is_bind else []
         self.expect(TK.LPAREN)
         params: list[Param] = []
@@ -2202,7 +2077,7 @@ class DeclToplevelMixin(_MixinBase):
         if self.peek().kind == TK.KEYWORD and self.peek().value == "RETURNS":
             self.advance()
             # A FOREIGN return is a value, except a generic bind's `[MUTABLE] REFERENCE
-            # T`: the address of a T that C owns (§2.1); the analyzer judges its type.
+            # T`: the address of a T that C owns; the analyzer judges its type.
             (
                 return_type,
                 return_name,
@@ -2217,7 +2092,7 @@ class DeclToplevelMixin(_MixinBase):
             return_name = ""
             extra_returns = []
             return_is_pipe = False
-        # V1 Part E: trailing markers on a FOREIGN BIND function — SETS_ERRNO
+        # Trailing markers on a FOREIGN BIND function — SETS_ERRNO
         # and the `$*` / `$(freer)` owned-return marker. Any order, each once.
         sets_errno_sentinel = None
         owned_return = None
@@ -2351,9 +2226,9 @@ class DeclToplevelMixin(_MixinBase):
         )
 
     def _parse_foreign_sentinel(self) -> "int | str":
-        """Does:    parses the sentinel inside `SETS_ERRNO(...)` (V1 Part E): an integer literal,
+        """Does:    parses the sentinel inside `SETS_ERRNO(...)`: an integer literal,
                  optionally negated (`-1`, `0`), or `EMPTY` — the NULL a C function returning a
-                 pointer gives on failure (`fopen`, `dlopen`; Brian, 2026-11-02).
+                 pointer gives on failure (`fopen`, `dlopen`).
         When:    _parse_foreign_decl_unspanned, after SETS_ERRNO and its `(`.
         Expects: nothing; the cursor is at the sentinel.
         Returns: the integer, or the string "EMPTY".
@@ -2374,7 +2249,7 @@ class DeclToplevelMixin(_MixinBase):
 
     def parse_foreign_constant_decl(self) -> ForeignConstantDecl:
         """Does:    parses `FOREIGN BIND CONSTANT` through _parse_foreign_constant_decl_unspanned
-                 and spans the result from its first token: the span-stamping wrapper (#15 Phase 2).
+                 and spans the result from its first token: the span-stamping wrapper.
         When:    parse_program, for a top-level `FOREIGN BIND CONSTANT`; parse_namespace_decl, for
                  one inside a NAMESPACE.
         Expects: nothing; the cursor is at FOREIGN.
@@ -2383,18 +2258,18 @@ class DeclToplevelMixin(_MixinBase):
         Fails:   never quietly.
         Errors:  none of its own; expect's SyntaxError and parse_typeref's diagnostics propagate.
 
-        Its sibling `parse_foreign_decl` has been wrapped since Phase 2 and this one never
-        was, so a `ForeignConstantDecl` reached the analyzer with no span: E2095 reported
-        `file:LINE:0` with no gutter and no caret while every other FOREIGN code rendered a
-        range. The omission was invisible because a diagnostic that still names the right
-        LINE looks fine until you read one. (2026-09-23.)
+        Like its sibling `parse_foreign_decl`, it must be wrapped: without a span a
+        `ForeignConstantDecl` reaches the analyzer bare, and E2095 reports `file:LINE:0` with
+        no gutter and no caret while every other FOREIGN code renders a range. The omission
+        would be invisible, because a diagnostic that still names the right LINE looks fine
+        until you read one.
         """
         _start = self.peek()
         _node = self._parse_foreign_constant_decl_unspanned()
         return self.spanned(_node, _start) if _node is not None else _node
 
     def _parse_foreign_constant_decl_unspanned(self) -> ForeignConstantDecl:
-        """Does:    parses `FOREIGN BIND CONSTANT <type> <NAME>` (V1 Part E).
+        """Does:    parses `FOREIGN BIND CONSTANT <type> <NAME>`.
         When:    parse_foreign_constant_decl.
         Expects: nothing; the cursor is at FOREIGN.
         Returns: the ForeignConstantDecl with its type, name, line and doc comment.
@@ -2413,7 +2288,7 @@ class DeclToplevelMixin(_MixinBase):
         return ForeignConstantDecl(type_ref, name, line=line, doc_comment=_doc)
 
     def parse_alias_decl(self) -> "AliasDecl":
-        """Does:    parses an ALIAS (#48): `ALIAS Mod::Type` (a dependency's type), `ALIAS Ns.func`
+        """Does:    parses an ALIAS: `ALIAS Mod::Type` (a dependency's type), `ALIAS Ns.func`
                  (a NAMESPACE free function) or bare `ALIAS Ns` (every function of the namespace,
                  bare-callable).
         When:    parse_program, for each ALIAS at the top of a file.
@@ -2460,7 +2335,7 @@ class DeclToplevelMixin(_MixinBase):
 
     def parse_foreign_type_bind_decl(self) -> ForeignTypeBindDecl:
         """Does:    parses a top-of-file `FOREIGN_TYPE BIND opaque <Name>` or `FOREIGN_TYPE BIND
-                 (<c++ type>) <Name> [{ fields }]` (V1 Part E).
+                 (<c++ type>) <Name> [{ fields }]`.
         When:    parse_program, for a top-level FOREIGN_TYPE.
         Expects: nothing; the cursor is at FOREIGN_TYPE.
         Returns: the ForeignTypeBindDecl: kind "opaque" with no C++ text, or "concrete" with the C++
@@ -2501,14 +2376,14 @@ class DeclToplevelMixin(_MixinBase):
                     f"Line {p.line}: FOREIGN_TYPE BIND requires a C++ type name "
                     f"between the parens — `FOREIGN_TYPE BIND (std::mutex) Name`."
                 )
-            # bind-spec §4.1 / §16 (option 2): the trailing `*` in the bound C
-            # type is the value-vs-pointer signal. `(struct stat)` is a VALUE
+            # The trailing `*` in the bound C type is the value-vs-pointer
+            # signal. `(struct stat)` is a VALUE
             # handle (caller-owned; `LOAD` passes `&value` = `T*`, fields via `.`);
             # `(struct addrinfo *)` is a POINTER handle (callee-allocated/opaque;
             # `LOAD` passes `&pointer` = `T**`, fields via `->`). The cpp text is
             # carried verbatim — the emitter no longer auto-appends `*`.
             name = self._expect_type_name()
-            # V1 Part E typed handle: an optional `{ field-list }` body
+            # Typed handle: an optional `{ field-list }` body
             # declares readable members of the bound C struct. Each field is
             # a plain `<Type> <name>` (no modifiers / INIT / methods); the
             # Envzn field name IS the C member name. A field read lowers to
@@ -2543,12 +2418,12 @@ class DeclToplevelMixin(_MixinBase):
                  for a PRIVATE nested STRUCT; _parse_class_body, for a STRUCT in a class body.
         Expects: nothing; the cursor is at INTERNAL or STRUCT.
         Returns: the StructDecl, spanned from its first token, with fields, nested_decls and
-                 type_params (Bug #47: the `[T]` form only).
+                 type_params (the `[T]` form only).
         Mutates: self: consumes the declaration.
         Fails:   never quietly.
         Errors:  E6005 for EXTENDS or IMPLEMENTS; E6031 for INIT; E6004 for METHOD, OVERRIDE, FINAL,
                  DEPRECATED or CLEANUP; E6030 for PRIVATE, PROTECTED or SHARED on a field (no
-                 fix-it, Brian, 2026-09-15); E1143 for REFERENCE on a field (Bug #29); E6016 for a
+                 fix-it); E1143 for REFERENCE on a field; E6016 for a
                  struct with no field or nested declaration (not in headers mode). Each is fatal, so
                  the build fails. W10026 for a non-PascalCase name, not in headers mode.
         """
@@ -2560,7 +2435,7 @@ class DeclToplevelMixin(_MixinBase):
             is_internal = True
         self.expect(TK.KEYWORD, "STRUCT")
         name = self._expect_type_name()
-        # Bug #47: parametric STRUCT declaration. `STRUCT Foo[T]` /
+        # Parametric STRUCT declaration. `STRUCT Foo[T]` /
         # `STRUCT Foo[K, V]`. Spec recommends the `[T]` bracket form for
         # consistency with CLASS; `OF T` (the INTERFACE form) is not
         # accepted on STRUCT to avoid ambiguity.
@@ -2612,10 +2487,10 @@ class DeclToplevelMixin(_MixinBase):
                     and t.kind == TK.KEYWORD
                     and t.value in ("PRIVATE", "PROTECTED", "SHARED")
                 ):
-                    # NO FIX-IT (Brian, 2026-09-15). This site used to offer
-                    # `delete(t, "<modifier> modifier")`, on the reasoning that
-                    # "STRUCT fields are all public, so the modifier is simply
-                    # surplus — deletion, no judgement required."
+                    # NO FIX-IT. A `delete(t, "<modifier> modifier")` fix-it would
+                    # rest on the reasoning that "STRUCT fields are all public, so
+                    # the modifier is simply surplus — deletion, no judgement
+                    # required."
                     #
                     # Judgement IS required. `STRUCT Point { PRIVATE int32 x }`
                     # has two readings: drop the modifier, or make it a CLASS —
@@ -2632,9 +2507,8 @@ class DeclToplevelMixin(_MixinBase):
                     # detail below names the other reading. The developer picks.
                     #
                     # `at=t` stays — the caret on the whole keyword is the spans
-                    # protocol and is unaffected: a Token has carried
-                    # line/col/end_line/end_col since #15 Phase 1, exactly the
-                    # shape `span_of` reads.
+                    # protocol and is unaffected: a Token carries
+                    # line/col/end_line/end_col, exactly the shape `span_of` reads.
                     ces._ces.report_fatal(
                         6030,
                         self.source_file,
@@ -2645,7 +2519,7 @@ class DeclToplevelMixin(_MixinBase):
                         f"is public. Drop `{t.value}`, or declare a CLASS "
                         f"if the field is meant to be hidden.",
                     )
-                # Bug #29: REFERENCE on STRUCT fields is rejected — REFERENCE
+                # REFERENCE on STRUCT fields is rejected — REFERENCE
                 # applies only to class instance fields.
                 if t.kind == TK.KEYWORD and t.value == "REFERENCE":
                     if ces._ces:
@@ -2664,9 +2538,9 @@ class DeclToplevelMixin(_MixinBase):
                         f"fields. See ENVZN_CONSTITUTION.md §Memory Model > REFERENCE."
                     )
                 _f = self.parse_field_decl()
-                # 6017 (VOLATILE on STRUCT field requires primitive type) —
-                # retired 2026-05-13. VOLATILE no longer accepted as a
-                # field modifier; the keyword is reserved for future use
+                # 6017 (VOLATILE on STRUCT field requires primitive type) is
+                # retired. VOLATILE is not accepted as a field modifier; the
+                # keyword is reserved for future use
                 # per CONSTITUTION §Memory Model > Reference Checker > Reserved.
                 fields.append(_f)
         self.expect(TK.RBRACE)
@@ -2707,15 +2581,19 @@ class DeclToplevelMixin(_MixinBase):
     def parse_union(self) -> UnionDecl:
         """Does:    parses `UNION Name { <typed arms> }` (Stage 0, the number/complex substrate): a
                  kernel-internal storage construct holding one arm at a time with no discriminant of
-                 its own, lowered to a C++ `union`.
+                 its own, lowered to a C++ `union`. Each arm may end in `WHEN <Enum>.<CASE>`, the
+                 tag value that names it live.
         When:    parse_program, for a top-level UNION.
         Expects: nothing; the cursor is at UNION.
-        Returns: the UnionDecl with its arms as fields.
+        Returns: the UnionDecl with its arms as fields; an arm's WHEN value is on its union_tag as
+                 "Enum.CASE", None when it has none.
         Mutates: self: consumes the declaration.
-        Fails:   never quietly.
+        Fails:   never quietly. A missing WHEN is not a parse error: the grammar makes it optional
+                 and analyze/union_diagnostics requires it (E6119).
         Errors:  E6004 for METHOD, INIT, OVERRIDE, FINAL, DEPRECATED or CLEANUP in the body; E6016
                  for a union with no arm (not in headers mode). Each is fatal, so the build fails.
-                 The kernel-only legality check is analyze/union_diagnostics (E6061).
+                 SyntaxError from expect when a WHEN is not followed by `<Enum>.<CASE>`. The
+                 kernel-only legality check is analyze/union_diagnostics (E6061).
         """
         # Stage 0 (number/complex substrate): `UNION Name { <typed arms> }`.
         # A kernel-internal storage construct — holds exactly one arm at a
@@ -2737,7 +2615,18 @@ class DeclToplevelMixin(_MixinBase):
                 and t.value in ("METHOD", "INIT", "OVERRIDE", "FINAL", "DEPRECATED", "CLEANUP")
             ):
                 ces._ces.report_fatal(6004, self.source_file, t.line, getattr(t, "col", 0), at=t)
-            fields.append(self.parse_field_decl())
+            arm = self.parse_field_decl()
+            # `WHEN <Enum>.<CASE>`: the tag value that says this arm is live (E6119).
+            if self.peek().kind == TK.KEYWORD and self.peek().value == "WHEN":
+                self.advance()
+                enum_name = self.expect(TK.IDENT).value
+                self.expect(TK.DOT)
+                case_tok = self.peek()
+                if case_tok.kind not in (TK.IDENT, TK.KEYWORD):
+                    self.expect(TK.IDENT)
+                self.advance()
+                arm.union_tag = f"{enum_name}.{case_tok.value}"
+            fields.append(arm)
         self.expect(TK.RBRACE)
         # 6016: UNION must declare at least one arm.
         if ces._ces and not self.headers_mode and not fields:

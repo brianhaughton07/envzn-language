@@ -12,9 +12,9 @@
 #   (`IndexExpr.unchecked` on each hoistable subscript + `ForStmt.hoist_plan`)
 #   for build_ir. If it cannot prove soundness, nothing is hoisted: the loop
 #   compiles with every check, marked `hotloop_unproven` so the automatic rules
-#   (loop_elision) treat it as unannotated. HOTLOOP IS A SUGGESTION (Brian,
-#   2026-10-09): an unprovable one is SILENT, not an error — the reason is for the
-#   future `evc --explain` (the EXPLAIN-SITE markers). Until then it was E5027.
+#   (loop_elision) treat it as unannotated. HOTLOOP IS A SUGGESTION: an
+#   unprovable one is SILENT, not an error — the reason is for the future
+#   `evc --explain` (the EXPLAIN-SITE markers).
 #   The memory-safety floor is never traded either way: an unproven loop keeps
 #   its checks, and a proof stamps NOTHING unless every read in the loop passes.
 #
@@ -31,10 +31,10 @@
 #   Everything else is unproven. Non-unit stride and WHILE / C-style HOTLOOP are
 #   deferred (unproven) in V1.
 #
-#   N-D (2026-09-24, proven-at-elision-design D5) was the first suggestion:
-#   `HOTLOOP FOR (i, j) IN g` and N-D reads in a hot counted FOR are proven by
-#   loop_elision's A2-nd rules, and what they cannot prove KEEPS ITS CHECK — no
-#   E5027. HOTLOOP there is a suggestion; memory safety is never what gives.
+#   N-D works the same way: `HOTLOOP FOR (i, j) IN g` and N-D reads in a hot
+#   counted FOR are proven by loop_elision's A2-nd rules, and what they cannot
+#   prove KEEPS ITS CHECK — no E5027. HOTLOOP there is a suggestion; memory
+#   safety is never what gives.
 #   Each such decision carries an `EXPLAIN-SITE` marker for a future --explain.
 # ─────────────────────────────────────────────────────────────────────────────
 """HOTLOOP hoist proof, I.H — a suggestion: what it cannot prove keeps its checks."""
@@ -46,7 +46,6 @@ import dataclasses
 
 from compiler.analyze.control_flow_scope import executable_bodies, index_for
 
-# DEAD-CANDIDATE 2026-10-09 — `ces` reported E5027, retired: from compiler.common import ces
 from compiler.analyze.resolve_names import resolved_of, resolved_table
 from compiler.common.type_reading import head_name, is_dynamic_array
 from compiler.common.spans import stamp_like
@@ -71,14 +70,18 @@ from compiler.common.ast_nodes import (
 
 
 def _array_key(obj):
-    """A canonical identity for the ARRAY an IndexExpr subscripts, or None when
-    the shape is one this pass will not reason about.
+    """Does:    names the array an IndexExpr subscripts, as a canonical key.
+    When:    _collect and _prove_for in this pass; loop_elision's proofs, which share it.
+    Expects: obj: the subscripted object expression.
+    Returns: a bare `VarRef`'s name; a field path as a dotted key, rooted at SELF
+             (`.data`, `.a.b`) or at a local (`v.data`); None for any other shape.
+    Mutates: nothing.
+    Fails:   returns None for a shape this pass will not reason about.
+    Errors:  never.
 
-    A bare `VarRef` gives its name. A FIELD PATH — `.data`, `.a.b` — gives a
-    dotted key rooted at SELF. Field-backed arrays are 137 of the kernel's 266
-    HOTLOOP subscripts (VarRef is the other 129), and every text/binary class
-    keeps its payload in `.data`, so refusing them left the majority of hot
-    loops silently unoptimised: `subs` came back empty, which is neither a
+    Field-backed arrays are 137 of the kernel's 266 HOTLOOP subscripts (VarRef is the other
+    129), and every text/binary class keeps its payload in `.data`, so refusing them left the
+    majority of hot loops silently unoptimised: `subs` came back empty, which is neither a
     rejection nor a proof — the loop was invisible to the pass.
     """
     if isinstance(obj, VarRef):
@@ -98,21 +101,33 @@ def _array_key(obj):
 
 
 def _self_field_key(field: str, chain) -> str:
-    """The `_array_key` spelling of a `SelfAssignStmt` target — `.field.chain…`."""
+    """Does:    spells a `SelfAssignStmt` target the way _array_key spells a field path:
+             `.field.chain…`.
+    When:    _collect, marking a written self field unsafe; loop_elision.
+    Expects: field: the first field name. chain: the further names, or None.
+    Returns: the dotted key.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return "." + ".".join([field] + [c for c in (chain or [])])
 
 
 def _calls_on_self(node) -> bool:
-    """Does this subtree call a method on SELF (explicitly or implicitly)?
+    """Does:    tests whether a subtree calls a method on SELF, explicitly or implicitly.
+    When:    _prove_for, for a field-backed array; loop_elision; itself, recursively.
+    Expects: node: an AST node, a list, or None.
+    Returns: True when any MethodCallExpr has no receiver or a SelfRef receiver.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    THE EXTRA CONDITION FIELD-BACKED ARRAYS NEED. The existing proof leans on
-    "scalars cannot alias in Envzn, so a `written` check is sound" — true for a
-    LOCAL array, because any mutation must NAME it. It is NOT true for a self
-    field: `->append(x)` can grow `.data` without ever mentioning it, so a range
-    hoisted before the loop would go stale and the unchecked reads would run off
-    the end. Per this pass's governing rule an analysis that licenses REMOVING a
-    check must fail CLOSED, so any call reachable from SELF disqualifies the
-    loop rather than being modelled.
+    THE EXTRA CONDITION FIELD-BACKED ARRAYS NEED. The proof leans on "scalars cannot alias in
+    Envzn, so a `written` check is sound" — true for a LOCAL array, because any mutation must
+    NAME it. It is NOT true for a self field: `->append(x)` can grow `.data` without ever
+    mentioning it, so a range hoisted before the loop would go stale and the unchecked reads
+    would run off the end. An analysis that licenses REMOVING a check must fail CLOSED, so any
+    call reachable from SELF disqualifies the loop rather than being modelled.
     """
     if node is None:
         return False
@@ -133,14 +148,25 @@ _NOT_AFFINE = object()
 
 
 def diagnose_hotloops(program, src: str | None = None, index=None) -> None:
-    """Walk every executable body and prove each HOTLOOP; an unprovable one keeps
-    its checks (HOTLOOP is a suggestion — no error since 2026-10-09).
+    """Does:    proves every HOTLOOP in every executable body; an unprovable one keeps its
+             checks.
+    When:    the analyzer pipeline's `hotloop` pass (pipeline_definition); tests
+             (test_performance_family_reach, test_proven_at_elision, test_proven_fill,
+             test_a4_dominated_writes).
+    Expects: program: the analyzed Program. src: unused; each class's own file is passed on.
+             index: the pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the loops and subscripts it proves or gives up on, through _walk_stmts.
+    Fails:   an unprovable HOTLOOP is silent: it is marked `hotloop_unproven` and keeps every
+             check (HOTLOOP is a suggestion, never an error).
+    Errors:  never.
 
-    Scope is `control_flow_scope.executable_bodies` — METHOD, INIT, extra INIT,
-    CONVERSIONS operator and CLEANUP (Phase 7 of 11, step 15). Operators and
-    CLEANUP were never walked, so a HOTLOOP there was never proven: it failed
-    SAFE — elision is gated on the obligations a proof writes, so the loop kept
-    every check — but the annotation, and the automatic rules, never reached it."""
+    Scope is `control_flow_scope.executable_bodies` — METHOD, INIT, extra INIT, CONVERSIONS
+    operator and CLEANUP. A HOTLOOP in a body this skipped would fail SAFE — elision is gated
+    on the obligations a proof writes, so the loop would keep every check — but the annotation,
+    and the automatic rules, would never reach it. The resolved type table feeds only the N-D
+    rules; without it they prove nothing and keep every check.
+    """
     # The nid-keyed resolved type table. The 1-D proof never needed it; the N-D
     # rules do (is this receiver an N-D array, what is its fixed shape). Absent →
     # the N-D rules prove nothing and keep every check.
@@ -148,16 +174,21 @@ def diagnose_hotloops(program, src: str | None = None, index=None) -> None:
     types = resolved_table(program, index) or {}
     for _owner, c, body in executable_bodies(index):
         _walk_stmts(body, getattr(c, "source_file", "") or "", types)
-    # DEAD-CANDIDATE 2026-10-09 — the METHOD-and-INIT loop replaced above.
-    # for c in getattr(program, "classes", []):
-    #     source_file = getattr(c, "source_file", "") or ""
-    #     inits = ([c.init] if getattr(c, "init", None) else [])
-    #     inits += list(getattr(c, "extra_inits", []) or [])
-    #     for m in inits + list(getattr(c, "methods", []) or []):
-    #         _walk_stmts(getattr(m, "body", None) or [], source_file, types)
 
 
 def _walk_stmts(stmts, src: str, types=None) -> None:
+    """Does:    proves each HOTLOOP in a statement list and its nested blocks.
+    When:    diagnose_hotloops, for each body; itself, for each nested block.
+    Expects: stmts: a statement list. src: the class's file. types: the resolved type table,
+             or None.
+    Returns: nothing.
+    Mutates: a hot counted FOR, through _prove_for, or its `hotloop_unproven` when the proof
+             fails; a WHILE / C-style HOTLOOP's `hotloop_unproven` (not provable in V1); an
+             N-D coordinate walk, through loop_elision's _rule_a2_nd_coord.
+    Fails:   a failed proof is caught and leaves the loop with every check, handed to the
+             automatic rules (loop_elision) as if it were not annotated.
+    Errors:  never.
+    """
     for k, s in enumerate(stmts):
         # A hot FOR is proven here; anything hot that is not a counted FOR range
         # is out of scope in V1 and rejected.
@@ -166,7 +197,7 @@ def _walk_stmts(stmts, src: str, types=None) -> None:
                 try:
                     _prove_for(s, src, types or {}, stmts[:k])
                 except _Unproven:
-                    # HOTLOOP IS A SUGGESTION (Brian, 2026-10-09): a loop the proof
+                    # HOTLOOP IS A SUGGESTION: a loop the proof
                     # cannot establish compiles, keeps every check, and is handed
                     # back to the automatic rules as if it were not annotated
                     # (`loop_elision` reads this mark). Why it was not proven is
@@ -174,7 +205,7 @@ def _walk_stmts(stmts, src: str, types=None) -> None:
                     # EXPLAIN-SITE bounds-elision hotloop KEPT-CHECKS
                     s.hotloop_unproven = True
             elif isinstance(s, NdForEachStmt):
-                # HOTLOOP over the coordinate walk (D5, 2026-09-24). A SUGGESTION:
+                # HOTLOOP over the coordinate walk. A SUGGESTION:
                 # what the proof cannot establish keeps its check — no E5027.
                 # EXPLAIN-SITE bounds-elision hotloop-nd-coord ELIDED|KEPT-CHECKS —
                 # the developer asked; `_rule_a2_nd_coord` decides and says which.
@@ -183,7 +214,7 @@ def _walk_stmts(stmts, src: str, types=None) -> None:
                 _rule_a2_nd_coord(s, types or {}, hot=True)
             else:
                 # A WHILE / C-style HOTLOOP is not provable in V1 — the same
-                # suggestion, kept checks, no error (it was E5027 until 2026-10-09).
+                # suggestion, kept checks, no error.
                 # EXPLAIN-SITE bounds-elision hotloop KEPT-CHECKS — not a counted FOR
                 s.hotloop_unproven = True
         # Recurse into every nested statement block so a HOTLOOP inside an IF /
@@ -193,6 +224,29 @@ def _walk_stmts(stmts, src: str, types=None) -> None:
 
 
 def _prove_for(s: ForStmt, src: str, types=None, prev=()) -> None:
+    """Does:    proves a hot counted FOR's 1-D reads can run behind one up-front range check
+             per array, and stamps them; then tries its N-D reads.
+    When:    _walk_stmts, for each FOR marked hot.
+    Expects: s: the ForStmt. src: its file. types: the resolved type table, or None. prev:
+             the statements before it in its block.
+    Returns: nothing.
+    Mutates: on success, each read IndexExpr's `unchecked` (and its `c + i` sum's, through
+             _prove_offset_add) and `s.hoist_plan`, a list of independent (array, offset)
+             copies with fresh nids; `s.nd_hoist_plan` when the bound is pure and the body
+             cannot exit early. With EV_HOT2 set, prints its reasoning to stderr.
+    Fails:   raises _Unproven, through _reject, before stamping anything, when: the range is
+             not `0 UNTIL n` with no STEP; the loop variable, the bound or an offset is
+             written in the body; an index is not affine with unit stride; an array is used
+             other than as a read subscript; or an array is a field and the body calls a
+             method on SELF.
+    Errors:  _Unproven, which _walk_stmts catches.
+
+    All or nothing: every read must pass before any is stamped, since a failed proof no longer
+    stops the build, and a read stamped `unchecked` before a later one failed would run with
+    no range check behind it. A range check loop_elision proves can never fire
+    (d2-static) is left out of the plan. The N-D part is a suggestion too: an N-D read it
+    cannot prove keeps its check.
+    """
     var = s.var
     if not (
         _is_zero(s.from_expr)
@@ -235,9 +289,9 @@ def _prove_for(s: ForStmt, src: str, types=None, prev=()) -> None:
             f"unsafe={sorted(unsafe)[:5]}",
             file=__import__("sys").stderr,
         )
-    # PHASE 1 — every read must pass before ANY is stamped. A failed proof is no
-    # longer an error that stops the build (HOTLOOP is a suggestion, 2026-10-09),
-    # so a read stamped `unchecked` before a later one failed would be left
+    # PHASE 1 — every read must pass before ANY is stamped. A failed proof is not
+    # an error that stops the build (HOTLOOP is a suggestion), so a read stamped
+    # `unchecked` before a later one failed would be left
     # unchecked with no hoisted range check behind it: an out-of-bounds read.
     # All or nothing.
     for ix, arr_ref, off in subs:
@@ -336,10 +390,20 @@ def _prove_for(s: ForStmt, src: str, types=None, prev=()) -> None:
 
 # ── the body walk ────────────────────────────────────────────────────────────
 def _collect(node, var, subs, unsafe, written) -> None:
-    """Classify every VarRef by context. `unsafe` = ARRAY names in any non-read-
-    subscript position (possibly length-mutated / aliased). `written` = SCALAR
-    names actually assigned or ++/-- in the body (for loop-var / bound / offset
-    invariance). The ONE safe position is the `obj` of a read `IndexExpr`."""
+    """Does:    classifies every name in a loop body by how it is used.
+    When:    _prove_for, over the body; loop_elision; itself, recursively.
+    Expects: node: an AST node, a list, or None. var: the loop variable. subs, unsafe,
+             written: the collections to fill.
+    Returns: nothing.
+    Mutates: subs, one (IndexExpr, array object, offset) per read subscript over a bare name
+             or field path; unsafe, every array name or field path in any other position
+             (written, reassigned, a receiver, an argument), since its length may change;
+             written, every scalar assigned or `++` / `--`.
+    Fails:   never.
+    Errors:  never.
+
+    The one safe position is the `obj` of a read IndexExpr.
+    """
     if node is None:
         return
     if isinstance(node, list):
@@ -415,11 +479,26 @@ def _collect(node, var, subs, unsafe, written) -> None:
 
 
 def _var_names(node) -> set:
-    """The set of VarRef names appearing in `node` (used for bound / offset
-    loop-invariance against the `written` set)."""
+    """Does:    collects the VarRef names in a subtree.
+    When:    _prove_for, testing the bound and each offset for loop invariance against the
+             `written` set; loop_elision.
+    Expects: node: an AST node, a list, or None.
+    Returns: the set of names; empty when there are none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: set = set()
 
     def _w(n):
+        """Does:    adds the VarRef names under one node to the enclosing `out`.
+        When:    _var_names; itself, recursively.
+        Expects: n: an AST node, a list, or any other value.
+        Returns: nothing.
+        Mutates: _var_names' `out` set.
+        Fails:   never.
+        Errors:  never.
+        """
         if isinstance(n, VarRef):
             out.add(n.name)
         elif isinstance(n, list):
@@ -434,6 +513,15 @@ def _var_names(node) -> set:
 
 
 def _dataclass_children(node):
+    """Does:    yields a node's child nodes and lists, field by field.
+    When:    _calls_on_self and _collect, for kinds with no branch of their own; loop_elision.
+    Expects: node: any value.
+    Returns: a generator of the dataclass-valued and list-valued fields; nothing for a value
+             that is not a dataclass.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not dataclasses.is_dataclass(node):
         return
     for f in dataclasses.fields(node):
@@ -443,8 +531,17 @@ def _dataclass_children(node):
 
 
 def _stmt_child_blocks(s):
-    """Yield the nested statement lists of a statement (bodies of IF / loops /
-    blocks / TRY / MATCH arms / …) so the HOTLOOP walk reaches nested loops."""
+    """Does:    yields a statement's nested statement lists (the bodies of IF, loops, blocks,
+             TRY, MATCH arms, …) so the HOTLOOP walk reaches nested loops.
+    When:    _walk_stmts; _prove_for, for loop_elision's early-exit test; loop_elision;
+             tests/test_stmt_walk_reach.py, tests/test_stmt_walk_attrs.py.
+    Expects: s: a statement.
+    Returns: a generator of lists: each non-empty list field whose items all look like
+             statements, and each dataclass field with a `body`, wrapped in a list.
+    Mutates: nothing.
+    Fails:   yields nothing for a value that is not a dataclass.
+    Errors:  never.
+    """
     if not dataclasses.is_dataclass(s):
         return
     for f in dataclasses.fields(s):
@@ -464,29 +561,54 @@ def _looks_like_stmt(x) -> bool:
     # nid but no body. Good enough to steer the nested-block recursion (a false
     # positive only means we scan an extra list harmlessly).
     #
-    # `Decl` IS statement position (gh #155 follow-on, 2026-08-03). `VarDecl` is
+    # `Decl` IS statement position. `VarDecl` is
     # a statement here but its name ends in `Decl`, and the caller gates on
-    # `all(_looks_like_stmt(x) for x in v)` — so ONE declaration made the whole
+    # `all(_looks_like_stmt(x) for x in v)` — so ONE declaration would make the whole
     # block invisible. That is not cosmetic: loop_elision imports this walk, and
     # two of its consumers prove a NEGATIVE, so
     #     IF sum > 100 THEN { int32 tmp = 5   i = i - 100 }
-    # hid the disqualifying write and re-licensed the elided `a[i]` that gh #155
-    # was opened to close — the same out-of-bounds read, reopened by adding a
-    # local. Widening is safe by this function's own contract: a false positive
-    # only costs an extra scanned list.
+    # would hide the disqualifying write and re-license the elided `a[i]` — an
+    # out-of-bounds read, opened by adding a local. Widening is safe by this
+    # function's own contract: a false positive only costs an extra scanned list.
+    """Does:    guesses whether a node is in statement position.
+    When:    _stmt_child_blocks, gating a list on every item.
+    Expects: x: a dataclass node.
+    Returns: True when it has a `body` or its kind ends in `Stmt` or `Decl`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A cheap heuristic: a false positive only means an extra list is scanned harmlessly.
+    `Decl` IS statement position: `VarDecl` is a statement, and were it not counted, ONE
+    declaration would make a whole block invisible. That is not cosmetic: loop_elision imports
+    this walk, and two of its consumers prove a NEGATIVE, so
+    `IF sum > 100 THEN { int32 tmp = 5   i = i - 100 }` would hide the disqualifying write
+    and re-license the elided `a[i]`, an out-of-bounds read.
+    """
     n = type(x).__name__
     return hasattr(x, "body") or n.endswith("Stmt") or n.endswith("Decl")
 
 
 # ── affine index classification ──────────────────────────────────────────────
 def _affine_offset(idx, var):
-    """Offset `c` such that the index equals `c + i` (unit stride), as an AST
-    expr; `IntLit(0)` for a bare `i`; `_NOT_AFFINE` otherwise."""
+    """Does:    reads an index as `c + i` with unit stride and returns `c`.
+    When:    _collect, for each read subscript; loop_elision; _prove_offset_add.
+    Expects: idx: the index expression. var: the loop variable.
+    Returns: `c` for `c + i` or `i + c` where `c` does not mention `i`; a new `IntLit(0)`,
+             spanned like idx, for a bare `i`; _NOT_AFFINE for anything else.
+    Mutates: nothing outside the new literal.
+    Fails:   returns _NOT_AFFINE for a shape it does not accept.
+    Errors:  never.
+
+    The zero is written after expr_typing ran, so no type stamp can exist for it; it is
+    marked `authored_after_typing` so the literal-fallback census counts it as AUTHORED
+    (this pass decided: an offset of 0), not as a hole.
+    """
     if isinstance(idx, VarRef) and idx.name == var:
         zero = stamp_like(IntLit(0), idx)
         # Written AFTER expr_typing ran, so no stamp can exist for it; the
         # literal-fallback census counts it as AUTHORED (this pass decided:
-        # an offset of 0), not as a hole (Phase 6, 2026-09-10).
+        # an offset of 0), not as a hole.
         zero.authored_after_typing = True
         return zero
     if isinstance(idx, BinaryExpr) and idx.op == "+":
@@ -499,17 +621,25 @@ def _affine_offset(idx, var):
 
 
 def _prove_offset_add(ix, var, types) -> None:
-    """Stamp the `c + i` inside an elided read `arr[c + i]` overflow-proven.
+    """Does:    stamps the `c + i` inside an elided read `arr[c + i]` overflow-proven.
+    When:    _prove_for and loop_elision, on a read they have already stamped `unchecked`,
+             so the range check exists.
+    Expects: ix: the IndexExpr. var: the loop variable. types: the resolved type table, or
+             None.
+    Returns: nothing.
+    Mutates: the sum's `unchecked`, set True.
+    Fails:   does nothing unless the index is an affine `+`, not already stamped, and typed
+             int64.
+    Errors:  never.
 
-    The loop's hoisted range check (`_emit_hoist_checks`) has proven
-    `0 <= c + start` and `c + bound <= arr.length()`, each sum computed without
-    overflow; and `i` runs in `[start, bound)`. So `c + i` lies between two
-    representable int64 values and cannot overflow either. The proof is in int64,
-    so only an int64 sum qualifies: an int32 `c + i` could still pass INT32_MAX
-    below a length that is itself above it. A discharged check (`d2-static`) was
-    proven at compile time to hold, which is the same fact. Called only on a
-    read the caller has already stamped `unchecked`, so the range check exists.
-    Under -DEV_VERIFY_ELISION the sum is re-checked and counted (`_ev_proven_add`)."""
+    The loop's hoisted range check has proven `0 <= c + start` and `c + bound <= arr.length()`,
+    each sum computed without overflow; and `i` runs in `[start, bound)`. So `c + i` lies
+    between two representable int64 values and cannot overflow either. The proof is in int64,
+    so only an int64 sum qualifies: an int32 `c + i` could still pass INT32_MAX below a length
+    that is itself above it. A discharged check (`d2-static`) was proven at compile time to
+    hold, which is the same fact. Under -DEV_VERIFY_ELISION the sum is re-checked and counted
+    (`_ev_proven_add`).
+    """
     idx = getattr(ix, "index", None)
     if not (isinstance(idx, BinaryExpr) and idx.op == "+"):
         return
@@ -523,6 +653,15 @@ def _prove_offset_add(ix, var, types) -> None:
 
 
 def _mentions(node, var) -> bool:
+    """Does:    tests whether a subtree reads a given name.
+    When:    _affine_offset, checking that `c` does not mention the loop variable;
+             loop_elision.
+    Expects: node: an AST node, a list, or any other value. var: the name.
+    Returns: True when some VarRef under it has that name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(node, VarRef):
         return node.name == var
     if isinstance(node, list):
@@ -533,10 +672,27 @@ def _mentions(node, var) -> bool:
 
 
 def _is_zero(e) -> bool:
+    """Does:    tests whether an expression is the integer literal 0.
+    When:    _prove_for, checking the range starts at 0.
+    Expects: e: an expression.
+    Returns: True for an integer literal of value 0.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return isinstance(e, INTEGER_LITERALS) and e.value == 0
 
 
 def _offset_key(off):
+    """Does:    builds the dedup key for one offset in the hoist plan.
+    When:    _prove_for, so each (array, offset) pair is checked once; loop_elision.
+    Expects: off: the offset expression.
+    Returns: ("int", value) for an integer literal, ("var", name) for a VarRef, and
+             ("node", id) for anything else, so two such offsets never merge.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(off, INTEGER_LITERALS):
         return ("int", off.value)
     if isinstance(off, VarRef):
@@ -552,11 +708,15 @@ class _Unproven(Exception):
 
 def _reject(s, src: str, detail: str) -> None:
     # EXPLAIN-SITE bounds-elision hotloop KEPT-CHECKS — `detail` is what the
-    # explanation will say. Not an error: HOTLOOP is a suggestion (2026-10-09).
+    # explanation will say. Not an error: HOTLOOP is a suggestion.
+    """Does:    gives up on a HOTLOOP proof with a reason.
+    When:    _prove_for, at each failed condition.
+    Expects: s: the ForStmt. src: its file. detail: the reason, kept for the future
+             `evc --explain`.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  _Unproven carrying detail, which _walk_stmts catches. Not an error: HOTLOOP is a
+             suggestion; E5027 was retired with that ruling.
+    """
     raise _Unproven(detail)
-    # DEAD-CANDIDATE 2026-10-09 — E5027 retired with the rule that a HOTLOOP the
-    # compiler cannot prove is a compile error (Brian: silent, for `--explain`).
-    # line = getattr(s, "line", 0) or 0
-    # if ces._ces:
-    #     ces._ces.report_fatal(5027, src or "", line, 0, detail=detail)
-    # raise ValueError(f"{src}:{line}: HOTLOOP not provable — {detail}")

@@ -5,14 +5,16 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# LENS_LOWERING_DESIGN.md §6.2 (Option A), Q22, Phase 2 step 6. Every module
+# Module:   compiler.verify.dispatch_plan
+#
+# Every module
 # DECLARES the dispatchers it calls; the EXECUTABLE defines them, once, over its
 # closed world — its own module and every module in its transitive sidecar
 # closure. This decides what each one covers, so the backend only renders it:
 #
 #   * one dispatcher per interface (instance) method and per dispatched class
 #     method (`evir/lens.is_dispatched`), each with one case per concrete class
-#     the lens can hold — a value class included (§2.1, amended 2026-11-10) —
+#     the lens can hold — a value class included —
 #     naming the class whose body that case calls (the nearest declarer in its
 #     EXTENDS chain);
 #   * a drop dispatcher with a case for every concrete object class (a value class
@@ -22,13 +24,15 @@
 #
 #   * E2177 — two classes in the world whose descriptor hashes collide. Their
 #     `case` labels would be equal; the developer renames one.
-#   * E9072 — completeness (Q22 part 2). Derived INDEPENDENTLY of the case sets,
+#   * E9072 — completeness. Derived INDEPENDENTLY of the case sets,
 #     from each class's own lens list and parent chain (what `ev_is` reads): a class
 #     a lens can hold that some dispatcher of that lens does not cover, or a lens
 #     whose dispatchers no module declares. Unreachable unless the catalog is wrong
 #     — an internal error, so a `default` arm's `ev_panic_dispatch_miss` can only
 #     fire if this check is itself wrong.
 # ─────────────────────────────────────────────────────────────────────────────
+"""An executable's lens dispatchers, decided over its closed world (E2177, E9072)."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

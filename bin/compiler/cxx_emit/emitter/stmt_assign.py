@@ -33,6 +33,34 @@ class StmtAssignMixin(_MixinBase):
     # statement text (the `#line` directive is prepended by emit_stmt).
     # ═════════════════════════════════════════════════════════════════════════
     def _s_IrLet(self, s, indent):
+        """Does:    emits a local declaration (`T x = v`, `T x := v`, `REFERENCE T x =@ v`, a
+                 method-body CONSTANT) as one C++ declaration, choosing the initializer's
+                 ownership spelling: a move, a clone, a dereference, or a plain copy.
+        When:    the statement dispatch, through node_lowering's IrLet entry; and itself once,
+                 to emit a checked recovery's declaration after its check.
+        Expects: s: an IrLet with its type resolved. indent: the statement's column.
+        Returns: the declaration's C++ text; for a checked recovery, the _lens_check line, a
+                 newline, then the declaration. In order of precedence: a move out of a
+                 narrowed `WHEN` subject (_narrowed_move); a recovery downcast (`recover`), a
+                 lens cast for `=@`, else a released-handle cast; a `=@` raw-pointer bind,
+                 wrapped in `_ev_as_lens` when it widens; a CONSTANT as a block-scope `static`;
+                 a bare declaration with no initializer; a fixed N-D allocation,
+                 value-initialized; an argful CREATE of a value array, through its own
+                 constructor; a parametric clone adopted by `_ev_adopt_clone`; an
+                 interface-typed call result, re-adopted; then the general case: a clone of an
+                 array cell or of an owning SELF field, a `std::move` of a move-only lvalue or
+                 of an array `:=` stamped as a move, a dereference of a REFERENCE-returning
+                 call, and the octet and HANDLE fallbacks.
+        Mutates: adds a `=@` local whose referent is a primitive or value class to
+                 `_cur_ref_locals` (a later write to it dereferences), and a CONSTANT array's
+                 name to `_cur_const_tables`.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the initializer propagates.
+
+        A FINAL-inline body renames a declared local with the splice prefix (`_inl_N_<local>`);
+        otherwise the declared name is the local's own spelling (an L-8 flipped handle
+        declares `x__h`).
+        """
         pad = " " * indent
         # The declared C++ name. A FINAL-inline body renames a declared local with
         # the splice prefix (`_inl_N_<local>`); otherwise it is the local's own
@@ -44,18 +72,7 @@ class StmtAssignMixin(_MixinBase):
             _narrow = self._narrowed_move(s.init, s.type)
             if _narrow is not None:
                 return f"{pad}{self._ty(s.type)} {decl} = {_narrow};"
-        # DEAD-CANDIDATE 2026-10-29 — analyze/opaque_calls rewrites a typed handle stored into an
-        # `opaque` inside UNSAFE into `opaque[H]->wrap(h)` before run 2, so this branch
-        # no longer sees one, and `_opq_wrap` is gone. Remove after a clean full run.
-        # # `opaque o = f` / `opaque o := f` inside UNSAFE: the declaration wraps the
-        # # typed C handle exactly as the assignment `o = f` does (I.I.viii (c.i);
-        # # translate/REQUEST_opaque_move.md, item 2).
-        # if self._in_unsafe and s.init is not None:
-        #     _wrap = self._handle_pointee(s.type, s.init)
-        #     if _wrap is not None:
-        #         return (f"{pad}{self._ty(s.type)} {decl} = "
-        #                 f"ENVZN::_opq_wrap<{_wrap}>({self.emit_expr(s.init)});")
-        # Slice B (DESIGN_QUEUE #12): concrete-type RECOVERY downcast. The
+        # Concrete-type RECOVERY downcast. The
         # analyzer proved `Concrete z := <interface/super handle>` legal; realize
         # it as a `static_cast` on the released owning handle (no RTTI — the type
         # is statically proven). `unique` only; the raw class is the handle's
@@ -66,7 +83,7 @@ class StmtAssignMixin(_MixinBase):
             if check:
                 return check + "\n" + self._s_IrLet(dataclasses.replace(s, checked=False), indent)
             if s.kind is ir.AssignKind.REFBIND:
-                # Phase 3b: REFERENCE recovery (`REFERENCE C r =@ a`) — a
+                # REFERENCE recovery (`REFERENCE C r =@ a`) — a
                 # provenance-proven downcast on a BORROWED pointer, no ownership
                 # transfer. `_ty` gives the referent pointer type (`const C*` /
                 # `C*`); static_cast the source pointer (base*) to it. Explicit
@@ -90,7 +107,7 @@ class StmtAssignMixin(_MixinBase):
                 )
         if s.kind is ir.AssignKind.REFBIND:
             # `REFERENCE T x =@ source` — raw-pointer LHS (const T* / T*), source
-            # lowered to a pointer. emit/emitter.py:4925. Record the name: a later
+            # lowered to a pointer. Record the name: a later
             # value-write to a primitive/value reference local must deref `(*x)`.
             if s.type is not None and s.type.kind is TypeKind.REFERENCE:
                 inner = s.type.inner
@@ -106,7 +123,7 @@ class StmtAssignMixin(_MixinBase):
                 _rhs = f"ENVZN::_ev_as_lens({_rhs})"
             return f"{pad}{_decl_ty} {decl} = {_rhs};"
         if s.is_constant:
-            # Method-body `CONSTANT <type> <name> = <literal>` (Bug #97) — same
+            # Method-body `CONSTANT <type> <name> = <literal>` — same
             # three shapes as _emit_constant_field, but with the body indent and
             # block-scope `static` (no `inline` — illegal at block scope).
             t = s.type
@@ -122,9 +139,6 @@ class StmtAssignMixin(_MixinBase):
                 elems = ", ".join(self._emit_constant_value(e, elem) for e in s.init.elements)
                 self._cur_const_tables.add(name)
                 return f"{pad}static constexpr {elem_cpp} {name}[{n}] = {{ {elems} }};"
-                # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-                # return (f"{pad}static constexpr ENVZN::_ValueArrayConst<"
-                #         f"{elem_cpp}, {n}> {name} = {{{{ {elems} }}}};")
             if (
                 t is not None
                 and not t.is_wrapper
@@ -143,14 +157,10 @@ class StmtAssignMixin(_MixinBase):
                     table="{" + rhs + "}",
                 )
                 return f"{pad}static const String {name}{{{lit}, {len(cells)}}};"
-                # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-                # return (f"{pad}static const String {name}"
-                #         f"{{ENVZN::_ValueArray<char32_t>{{{rhs}}}}};")
             rhs = self._emit_constant_value(s.init, t)
             return f"{pad}static constexpr {self._ty(t)} {name} = {rhs};"
         # truly-bare decl (no initializer, VALUE kind) → default-constructed, no
-        # `= {}` (bin's vardecl-default / vardecl-value-class-default,
-        # emit/emitter.py:5135/5122): an array relies on the EvArray default ctor,
+        # `= {}`: an array relies on the EvArray default ctor,
         # a class/interface handle default-constructs `_ev_unique<T>` to nullptr,
         # a value-class stack-default-constructs. A bare decl lowers VALUE+IrEmpty;
         # an explicit `:= EMPTY`/`:= []` is DEEP (keeps `= {}`), so gate on VALUE.
@@ -181,25 +191,18 @@ class StmtAssignMixin(_MixinBase):
                 # constructor: `{}` zeroes every cell, as the old template's did.
                 return f"{pad}{self._ty(s.type)} {local}{{}};"
             return f"{pad}{self._ty(s.type)} {local};"
-        # A fixed `T[M,N]` is C's array of its cells (§6). Its implicit allocation
+        # A fixed `T[M,N]` is C's array of its cells. Its implicit allocation
         # declares them value-initialized, `Tc name[n]{}`: every cell is zero at the
-        # allocation (EMPTY, §7), as a fixed `T[N]`'s are above.
+        # allocation (EMPTY), as a fixed `T[N]`'s are above.
         if (
             isinstance(s.init, ir.IrNdAlloc)
             and s.type is not None
             and s.type.kind is TypeKind.FIXED_NDARRAY
         ):
             return f"{pad}{self._ty(s.type)} {decl}{{}};"
-        # DEAD-CANDIDATE 2026-11-05 — the view switch: build_ir copies a value into a fixed array with copyInto. Remove after a clean full run:
-        # # Any other value — a copy, a clone, a cell-wise `p * q` — is the zeroed cells
-        # # filled from it, one owning copy per cell (C's array has no copy-init).
-        # if (s.init is not None and s.type is not None
-        #         and s.type.kind is TypeKind.FIXED_NDARRAY):
-        #     return (f"{pad}{self._ty(s.type)} {decl}{{}};\n"
-        #             + self._fixed_nd_store(pad, decl, s.init, s.type))
         # storage-shorthand capacity init: `char32[] b := CREATE(16)` → the value-
         # array's own ctor with the capacity hint (`EvArray<char32_t>(16)`), NOT the
-        # element type's. emit/emitter.py:5005 (vardecl-storage-capacity, Bug #108).
+        # element type's.
         # Gated on a value-array (ARRAY/SSO) LHS + an argful CREATE; a zero-arg
         # CREATE() / `[]` took the bare-decl path above.
         if (
@@ -220,7 +223,7 @@ class StmtAssignMixin(_MixinBase):
             return f"{pad}{lhs_t} {decl} = {lhs_t}({self._array_alloc_args(s.init.args)});"
         # `:=` parametric clone: `T copied := this->inner->clone()` on a type-param
         # receiver narrowed by `WHEN T IMPLEMENTS Cloneable` — adopt the raw `T*`
-        # into T's storage shape via `_ev_adopt_clone<T>`. emit/emitter.py:5027.
+        # into T's storage shape via `_ev_adopt_clone<T>`.
         if s.kind is ir.AssignKind.DEEP:
             adopt = self._parametric_adopt_tparam(s.init)
             if adopt is not None:
@@ -234,7 +237,7 @@ class StmtAssignMixin(_MixinBase):
         # owning temp and re-adopt into the interface handle (raw-pointer upcast) —
         # or adopt a bare covariant pointer straight (no .release()). Keys on the
         # LHS being an interface, NOT on a name mismatch (the call is often typed as
-        # the interface itself). emit/emitter.py:5280 (vardecl-interface-upcast-call).
+        # the interface itself).
         if (
             isinstance(s.init, ir.IrCall)
             and s.type is not None
@@ -248,14 +251,14 @@ class StmtAssignMixin(_MixinBase):
             return f"{pad}{lhs_t} {decl} = {lhs_t}({inner});"
         rhs = self._coerce_class_upcast(s.type, s.init, self.emit_expr(s.init))
         # `:=` from an array subscript → DEEP-COPY (clone) the array-owned element,
-        # never a move-out (Brian, 2026-06-18; epm `String fn := pkg.fieldNames[f]`).
+        # never a move-out (epm `String fn := pkg.fieldNames[f]`).
         # IrMultiIndex is here for the N-D clone read `String c := a[i,j]`
         # (I.J.i(q): "Reading an object cell binds a reference or takes a CLONE").
         # A cell read is an accessor, never a move-out — same rule as 1-D — and
         # without this the emit is a bare copy-init from a move-only `_ev_unique`,
         # which clang rejects (deleted copy ctor).
         # An `Array[T]` subscript is a pipe-XOR producer whatever binds it, so a
-        # primitive's plain `=` also has to take the success slot (gh #356).
+        # primitive's plain `=` also has to take the success slot.
         sd = (
             self._subscript_deep_copy(s.init)
             if (
@@ -267,7 +270,7 @@ class StmtAssignMixin(_MixinBase):
         )
         if sd is None and s.kind is ir.AssignKind.DEEP and self._is_owning_self_field_ref(s.init):
             # `String x := compilerSetting` — `:=` declaring a local from an owning
-            # field read clones (read-and-keep; Brian Option 1).
+            # field read clones (read-and-keep).
             sd = f"ENVZN::_ev_duplicate({self.emit_expr(s.init)})"
         if sd is not None:
             return f"{pad}{self._ty(s.type)} {decl} = {sd};"
@@ -309,15 +312,15 @@ class StmtAssignMixin(_MixinBase):
             and s.type is not None
             and s.type.kind in (TypeKind.ARRAY, TypeKind.SSO_ARRAY, TypeKind.NDARRAY)
         ):
-            # `Widget[] b := a` MOVES the array (Brian, 2026-09-23) — the
+            # `Widget[] b := a` MOVES the array — the
             # analyzer stamped the verdict and poisoned `a`. It used to copy.
             rhs = f"std::move({rhs})"
         # A REFERENCE-returning init (`b->value()` → `const T*`) bound to a VALUE
         # LHS derefs the raw pointer: `int32 v := b->value()` → `*(b->value())`.
         elif self._returns_ref_value(s.init) and not self._ref_shaped(s.type):
             rhs = f"*({rhs})"
-        # 2026-09-09 — `_maybe_cast_octet` restored LIVE (Phase 4d.2):
-        # `IrCoerce` (ENUM_TO_INT / the octet kinds, Phase 4d.1/4d.2) carries
+        # `_maybe_cast_octet` is LIVE:
+        # `IrCoerce` (ENUM_TO_INT / the octet kinds) carries
         # every crossing `coercion.coercion_kind` can name, and the `kind` on
         # the node is what `_e_IrCoerce`/`_coerce_cast_text` lowers — but
         # `coerce_pass` deliberately leaves a conversion-operator body's
@@ -330,9 +333,19 @@ class StmtAssignMixin(_MixinBase):
         return f"{pad}{self._ty(s.type)} {decl} = {rhs};"
 
     def _handle_takes_owned(self, target_t, value, rhs: str) -> str:
-        """An `UNSAFE.HANDLE` (a `void *`) given a fresh owned object — `.b =
-        c->clone()` — takes its pointer out of the `_ev_unique`: the handle holds
-        it from now on and never destroys it (I.I.viii(b), gh #563)."""
+        """Does:    hands an `UNSAFE.HANDLE` (a `void *`) a fresh owned object's pointer, taken out
+                 of its `_ev_unique`: `.b = c->clone()`.
+        When:    _s_IrLet and _s_IrAssign, as the last rewrite of the value.
+        Expects: target_t: the destination's type, or None. value: the value IR expression.
+                 rhs: the value's C++ text.
+        Returns: `(rhs).release()` when the destination is the HANDLE primitive and the value
+                 is a class or interface; else `rhs` unchanged.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        The handle holds the pointer from now on and never destroys it (I.I.viii(b)).
+        """
         from compiler.common.resolved_type import TypeKind as _K
 
         vt = getattr(value, "type", None)
@@ -347,55 +360,33 @@ class StmtAssignMixin(_MixinBase):
             return f"({rhs}).release()"
         return rhs
 
-    # DEAD-CANDIDATE 2026-10-29 — used only by the two UNSAFE auto-wrap branches above, both
-    # commented out. Remove with them.
-    # def _opaque_wrap_cpp(self, s):
-    #     """The `cpp_pointee` (e.g. `SSL_CTX *`) when assignment `s` stores a typed
-    #     FOREIGN_TYPE handle into an `opaque` — a self-field or a local — else
-    #     None. Drives the `_opq_wrap` at the UNSAFE boundary (caller gates on
-    #     `_in_unsafe` + `op == "="`). The handle may be any typed expression: a
-    #     FOREIGN call result (TLSSocket's `.ssl = FOREIGN::SSL_new(...)`) or a
-    #     typed local filled through an out-param (`.db = handle`, sqlite3_open_v2)
-    #     — I.I.viii (c.i)/(d). Until 2026-10-19 only the call form wrapped, and a
-    #     local reached clang as a plain `=` (E9028)."""
-    #     ft = getattr(s, "target_type", None)
-    #     if ft is None and getattr(s, "self_root", False):
-    #         owner = getattr(self, "_cur_owner", None)
-    #         if owner is not None:
-    #             for f in owner.fields:
-    #                 if f.name == s.name:
-    #                     ft = f.type
-    #                     break
-    #     return self._handle_pointee(ft, s.value)
-    # def _handle_pointee(self, target_t, value):
-    #     """The `cpp_pointee` of `value` when it is a typed FOREIGN_TYPE handle
-    #     stored into an `opaque` target — else None. Shared by the assignment
-    #     (`o = f`) and the declaration (`opaque o = f`)."""
-    #     if target_t is None or not (self._type_name(target_t) == "opaque"
-    #                                 or target_t.kind is TypeKind.FOREIGN_OPAQUE):
-    #         return None
-    #     vt = getattr(value, "type", None)
-    #     if vt is not None and vt.kind is TypeKind.FOREIGN_CONCRETE:
-    #         info = self.u.foreign_types.get(vt.decl)
-    #         return info.cpp_pointee if info is not None else None
-    #     return None
     def _subscript_deep_copy(self, e):
-        """The deep-copy of an array subscript element, or None when a plain copy
-        suffices. `:=`/`=` from `arr[i]` establishes ownership by CLONING the
-        array-OWNED element — the subscript is a read accessor, never a move-out
-        (Brian, 2026-06-18). The collection's TEMPLATE qualifier constrains the
-        element to Cloneable-or-primitive, so `_ev_duplicate` (owning handle →
-        clone the pointee; primitive/value-class → copy) always resolves. Only an
-        OWNING (class/interface/type-param) element needs it; a primitive/value-
-        class cell plain-copies (→ None). value-array → `_ev_duplicate(recv.data()
-        [i])` (the const accessor, available on a borrowed/const array too, where
-        `mutable_data()` is not — epm); Array[T] wrapper → clone the pipe-XOR
-        success-slot referent."""
+        """Does:    builds the deep copy of an array cell a `:=` or `=` reads, or says a plain copy
+                 suffices.
+        When:    _s_IrLet and _s_IrAssign, for a value that is an array subscript.
+        Expects: e: an IrProvenReadAt, IrMultiIndex or IrIndex, or an `Array[T]` subscript
+                 call.
+        Returns: `ENVZN::_ev_duplicate(<cell>)` when the element is a class, interface or type
+                 parameter: a proven cell read in place, an N-D cell through its fused
+                 subscript, or a 1-D cell through the checked read. None for a
+                 primitive or value-class element. For an `Array[T]` subscript, the success
+                 slot's referent: duplicated for an owning element, dereferenced for any other.
+                 None for anything else.
+        Mutates: nothing.
+        Fails:   returns None as above.
+        Errors:  none of its own; an error emitting the cell propagates.
+
+        `:=` / `=` from `arr[i]` establishes ownership by CLONING the array-OWNED element: the
+        subscript is a read accessor, never a move-out. The collection's
+        TEMPLATE qualifier constrains the element to Cloneable-or-primitive, so
+        `_ev_duplicate` (an owning handle clones the pointee; a primitive or value class
+        copies) always resolves.
+        """
         ot = getattr(e.obj, "type", None)
         if ot is not None and ot.kind is TypeKind.REFERENCE:
             ot = ot.inner
         if isinstance(e, ir.IrProvenReadAt):
-            # a proven cell (#19) is read in place, so an owning element clones as
+            # a proven cell is read in place, so an owning element clones as
             # the checked one does
             el = ot.inner if ot is not None else None
             if el is None or el.kind not in (
@@ -405,7 +396,7 @@ class StmtAssignMixin(_MixinBase):
             ):
                 return None
             return f"ENVZN::_ev_duplicate({self._e_IrProvenReadAt(e)})"
-        # #31 N-D object cell — `String c := a[i,j]`. The cell is reached through
+        # N-D object cell — `String c := a[i,j]`. The cell is reached through
         # `recv(i, j)` (the fused subscript), not `.data()[i]`, so it needs its own
         # arm; everything else about the rule is identical to 1-D above.
         if (
@@ -430,7 +421,7 @@ class StmtAssignMixin(_MixinBase):
             ):
                 return None
             # Nothing proved this index (a proven one is IrProvenReadAt): the checked
-            # read, its guard build_ir's (#19) — a native cell or C's cells alike.
+            # read, its guard build_ir's — a native cell or C's cells alike.
             return f"ENVZN::_ev_duplicate({self._e_IrIndex(e)})"
         if sq.is_array_subscript(e):
             et = getattr(e, "type", None)
@@ -443,17 +434,24 @@ class StmtAssignMixin(_MixinBase):
                 # is of the success slot's REFERENT, not of the pipe-XOR tuple
                 # `subscript()` returns. Returning None here let the caller copy
                 # the whole `_EvTuple<const T*, _EvStatus>` into `int32 g`, which
-                # clang rejects (gh #356: `int64 v = s[i]` on Array/Stack).
+                # clang rejects (`int64 v = s[i]` on Array/Stack).
                 return f"(*{self._slot_ptr(e)})"
             return f"ENVZN::_ev_duplicate(*{self._slot_ptr(e)})"
         return None
 
     def _is_owning_self_field_ref(self, e) -> bool:
-        """A bare implicit-self OWNING field read (`compilerSetting`, lowered to an
-        IrVarRef binding=SELF_FIELD over an `_ev_unique<T>`-stored field). `:=` from
-        it into a local clones (the instance keeps the field). A REFERENCE field
-        reads as a raw pointer (REFERENCE kind) — excluded by the non-wrapper
-        class/interface/type-param gate."""
+        """Does:    tests whether `e` is a bare implicit-self OWNING field read (`compilerSetting`,
+                 an IrVarRef with binding SELF_FIELD over an `_ev_unique<T>`-stored field).
+        When:    _s_IrLet and _s_IrAssign: a `:=` from it into a local clones, since the
+                 instance keeps the field.
+        Expects: e: an IR expression.
+        Returns: True for such a read of a non-wrapper class, interface or type-parameter
+                 field; False otherwise. A REFERENCE field reads as a raw pointer (REFERENCE
+                 kind), so it is excluded.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if not (isinstance(e, ir.IrVarRef) and e.binding is ir.Binding.SELF_FIELD):
             return False
         t = getattr(e, "type", None)
@@ -464,6 +462,26 @@ class StmtAssignMixin(_MixinBase):
         )
 
     def _s_IrAssign(self, s, indent):
+        """Does:    emits an assignment (`x = v`, `x := v`, `x =@ v`) to a local, a SELF field or a
+                 field chain, choosing the value's ownership spelling.
+        When:    the statement dispatch, through node_lowering's IrAssign entry.
+        Expects: s: an IrAssign; `target_type` is set where the target's type matters. indent:
+                 the statement's column.
+        Returns: the statement's C++ text. The target is a chained field path (build_ir's
+                 typed IrFieldRead chain), a SELF member (renamed when the field is), or a
+                 local, dereferenced when it is a value reference local. The value is, in
+                 order: a checked recovery store (Q15) after its _lens_check; a move out of a
+                 narrowed `WHEN` subject; a `=@` rebind, a SHARED field's new count, or a lens
+                 widening; `nullptr` for `.f = ""` on an owning String field; a move
+                 out of an adopted value-class call result; a native array moved from a
+                 local; a parametric clone adopted; a clone of an array cell or of an owning
+                 SELF field into a local; a dereference, a move, or a clone of a borrowed
+                 parameter by the source's shape. A write to an owning UNION arm
+                 (`init_in_place`) constructs the handle in the slot with placement new.
+        Mutates: nothing of its own; the expression emitter may.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the target or value propagates.
+        """
         pad = " " * indent
         # Chained LHS (`.f.g = v` / `m.data := …`) — build_ir crystallized the path
         # into a typed IrFieldRead chain, so emit_expr derives each link's `.`/`->`
@@ -477,7 +495,7 @@ class StmtAssignMixin(_MixinBase):
             lhs = self._inline_renames.get(s.name, s.name)
             # A value-write to a primitive/value reference LOCAL (`MUTABLE
             # REFERENCE int32 m =@ …; m = 99`) writes through the raw pointer:
-            # `(*m) = 99` (bin), not `m = 99` (int → pointer). Not for a `=@`
+            # `(*m) = 99`, not `m = 99` (int → pointer). Not for a `=@`
             # rebind (handled below — that retargets the pointer itself).
             if s.kind is not ir.AssignKind.REFBIND and lhs in self._cur_ref_locals:
                 lhs = f"(*{lhs})"
@@ -503,12 +521,12 @@ class StmtAssignMixin(_MixinBase):
             if s.self_root and self._self_field_is_shared(s.name):
                 return f"{pad}{lhs} = {self.emit_expr(s.value)};"
             # `=@` raw-pointer rebind — RHS lowered to a pointer (reuses the
-            # reference-source lowering). emit/emitter.py:5516.
+            # reference-source lowering).
             _rhs = self.emit_expr(s.value)
             if self._lens_widens(getattr(s, "target_type", None), getattr(s.value, "type", None)):
                 _rhs = f"ENVZN::_ev_as_lens({_rhs})"
             return f"{pad}{lhs} = {_rhs};"
-        # `.f = ""` on an owning String FIELD resets the handle (gh #367). A String
+        # `.f = ""` on an owning String FIELD resets the handle. A String
         # field starts empty and every read goes through `_ev_lazy`, which yields
         # `""` for an empty handle, so the empty literal needs no allocation: release
         # the old value and leave the handle empty. Fields only — a local is not
@@ -527,7 +545,7 @@ class StmtAssignMixin(_MixinBase):
         # handle the slot cannot take (`=` is ambiguous between T's own copy/move
         # and the handle's conversions). Move the object out. The generic hid it:
         # a `RETURNS K` callee returns by value; `RedBlackTreeDictionary[VPt, …]`
-        # .remove's `removedKey := cloneKeyAt(idx)` does not (#76, flag-on).
+        # .remove's `removedKey := cloneKeyAt(idx)` does not (flag-on).
         _vt = getattr(s.value, "type", None)
         if (
             isinstance(s.value, ir.IrCall)
@@ -537,7 +555,7 @@ class StmtAssignMixin(_MixinBase):
             and self._call_result_is_adopted(s.value)
         ):
             rhs = f"std::move(*{rhs})"
-        # 2026-09-09 — restored LIVE (Phase 4d.2, see the Let arm above): a
+        # LIVE (see the Let arm above): a
         # `value = v` write inside a conversion-operator body — the pipe-XOR
         # AS-into-`binary` operators — is `IrAssign` too, and `coerce_pass`
         # leaves it UNSTATED (see `_maybe_cast_octet`'s docstring), so this
@@ -552,36 +570,23 @@ class StmtAssignMixin(_MixinBase):
             and self._native_elem(getattr(s.value, "type", None)) is not None
         ):
             # `.field := local` of a native array (census kind B): a MOVE, as `:=`
-            # from a local is — the array is move-only (§19.2) and its copy may be
+            # from a local is — the array is move-only and its copy may be
             # deleted outright (an element with no `clone()`).
             return f"{pad}{lhs} = std::move({rhs});"
-        # DEAD-CANDIDATE 2026-10-29 — analyze/opaque_calls rewrites a typed handle stored into an
-        # `opaque` inside UNSAFE into `opaque[H]->wrap(h)` before run 2, so this branch
-        # no longer sees one, and `_opq_wrap` is gone. Remove after a clean full run.
-        # # V1 Part E: inside UNSAFE, assigning a typed FOREIGN-handle return into an
-        # # `opaque` self-field auto-wraps it (`_opq_wrap<SSL_CTX *>(...)`) — the
-        # # symmetric counterpart to the auto-peek on a FOREIGN arg. The opaque field
-        # # is the confinement-legal carrier of the C pointer across calls (first-gen
-        # # emitter.py:5758).
-        # if self._in_unsafe and s.op in ("=", ":="):
-        #     _wrap = self._opaque_wrap_cpp(s)
-        #     if _wrap is not None:
-        #         return f"{pad}{lhs} = ENVZN::_opq_wrap<{_wrap}>({rhs});"
         # `ci := ri->clone()` — a `:=` from a parametric Self-returning clone (raw
         # `T*`) on a type-param receiver narrowed by `WHEN T IMPLEMENTS Cloneable`.
         # Adopt the raw clone into T's storage shape via `_ev_adopt_clone<T>` (no
         # viable `=` between raw `Path*` and `_ev_unique<Path>` otherwise). Mirrors
-        # the IrLet vardecl-adopt; port of bin's assign-parametric-adopt-clone
-        # (emit/emitter.py:5547).
+        # the IrLet vardecl-adopt.
         adopt = self._parametric_adopt_tparam(s.value) if s.kind is ir.AssignKind.DEEP else None
         if adopt is not None:
             return f"{pad}{lhs} {s.op} _ev_adopt_clone<{adopt}>({rhs});"
         # `value := .data[i]` — a `:=` from an array subscript. The subscript is a
         # READ accessor that yields a REFERENCE to the array-OWNED element; `:=`
         # establishes ownership = a DEEP-COPY (clone), NEVER a move-out (the
-        # subscript is not a remove — Brian, 2026-06-18). This clones a borrowed/
-        # const cell too (epm `String fn := pkg.fieldNames[f]`), where the old
-        # `mutable_data()` move-out wasn't even available.
+        # subscript is not a remove). This clones a borrowed/
+        # const cell too (epm `String fn := pkg.fieldNames[f]`), where a
+        # `mutable_data()` move-out is not even available.
         sd = (
             self._subscript_deep_copy(s.value)
             if (
@@ -595,7 +600,7 @@ class StmtAssignMixin(_MixinBase):
             return f"{pad}{lhs} {s.op} {sd};"
         # `cmd := compilerSetting` — `:=` from an OWNING field READ into a LOCAL
         # DEEP-COPIES (clones): the instance owns the field, so you take an owned
-        # copy, never move it out (Brian Option 1, 2026-06-18; epm Builder). A
+        # copy, never move it out (epm Builder). A
         # field-to-field restructure (LHS is a field/cell — self_root/chain) keeps
         # the owning-field move-out below, and a chained `.head.next` read stays an
         # IrFieldRead move (genuine node-splice consume). Only the bare implicit-self
@@ -619,7 +624,7 @@ class StmtAssignMixin(_MixinBase):
             and (vt := getattr(s.value, "type", None)) is not None
             and vt.kind in (TypeKind.ARRAY, TypeKind.SSO_ARRAY, TypeKind.NDARRAY)
         ):
-            # `q := p` on arrays MOVES p (Brian, 2026-09-23); the analyzer stamped
+            # `q := p` on arrays MOVES p; the analyzer stamped
             # the verdict and poisoned `p`. It used to copy.
             rhs = f"std::move({rhs})"
         elif (
@@ -632,8 +637,8 @@ class StmtAssignMixin(_MixinBase):
             and not st.is_wrapper
             and st.kind is TypeKind.TYPE_PARAM
         ):
-            # `.key := k` where `k` is a BARE type-param param — i.e. a BORROW
-            # (gh #151). The caller keeps its value, so this cannot move; it is a
+            # `.key := k` where `k` is a BARE type-param param — i.e. a BORROW.
+            # The caller keeps its value, so this cannot move; it is a
             # deep copy into the field's owning storage, exactly like the
             # CLASS/INTERFACE arm below does for a borrowed concrete param
             # (`_ev_unique<String>(s->clone())`).
@@ -681,11 +686,11 @@ class StmtAssignMixin(_MixinBase):
                 or s.kind is ir.AssignKind.DEEP
                 or local_value_assign
             ):
-                # Bug #119(a): a owning param lowered `const T&` (the INIT heap-class
+                # An owning param lowered `const T&` (the INIT heap-class
                 # convention) can't be std::move'd directly — `std::move` on a const
                 # ref yields a const rvalue that binds to the deleted copy-assign. The
                 # ownership contract says the caller surrendered ownership, so const_cast to
-                # a mutable rvalue and move the pointer out. emit/emitter.py:5918.
+                # a mutable rvalue and move the pointer out.
                 if (
                     isinstance(s.value, ir.IrVarRef)
                     and s.value.name in self._cur_const_ref_params
@@ -710,7 +715,7 @@ class StmtAssignMixin(_MixinBase):
             # (const-ref, non-move) owning-class param can't move (the caller keeps
             # its handle), so deep-copy into the field's owning handle. General
             # over heap classes incl. parametric collections (`Array[Widget]`),
-            # not String-specific. emit/emitter.py:5900 (self-assign-constref-clone).
+            # not String-specific.
             rhs = f"{tl.lower_storage(st, self.u)}(ev_clone(_ev_self({rhs})))"
         elif self._is_string_constref_clone(s):
             rhs = f"_ev_unique<String>(ev_clone(_ev_self({rhs})))"  # borrowed String param → deep copy
@@ -722,11 +727,21 @@ class StmtAssignMixin(_MixinBase):
         return f"{pad}{lhs} {s.op} {rhs};"
 
     def _c_abi_cell_value(self, s) -> str | None:
-        """A write into a `C.*` array cell (`sizes[i] = n`): the Envzn integer is
-        converted into the C width with the same range check a `C.*` FOREIGN
-        argument gets (I.D.x), never C++'s silent truncation — a `C.mode_t` cell is
-        narrower than the `uint64` an element read yields (2026-11-02). None for any
-        other cell."""
+        """Does:    converts the value written into a `C.*` array cell (`sizes[i] = n`) into the C
+                 width, with the range check a `C.*` FOREIGN argument gets (I.D.x), never
+                 C++'s silent truncation.
+        When:    _s_IrIndexAssign_body.
+        Expects: s: an IrIndexAssign.
+        Returns: call_core._c_abi_checked's checked conversion of the value; None when the
+                 array's element is not a `C.*` primitive.
+        Mutates: nothing.
+        Fails:   returns None for any other cell.
+        Errors:  none of its own; an error emitting the value propagates.
+
+        The ARRAY's element is read, not the cell's type: an element READ is typed as the
+        fixed-width integer it enters Envzn as, so a `C.mode_t` cell is narrower than the
+        `uint64` an element read yields.
+        """
         # the ARRAY's element, not the cell type: an element READ is typed as the
         # fixed-width integer it enters Envzn as, so the cell's own type says uint64
         arr = getattr(getattr(s.target, "obj", None), "type", None)
@@ -743,21 +758,39 @@ class StmtAssignMixin(_MixinBase):
         return _c_abi_checked(self.emit_expr(s.value), self._ty(cell), "C-ABI array element")
 
     def _s_IrIndexAssign(self, s, indent):
-        """`recv[idx] = rhs`. On a native array behind the switch gate the target is
-        the GROWING write, and the store is built here from the value the branches
-        below produce as two statements in one block: the INDEX into a temp, then
-        the write `recv[temp] := value` — the value read (or moved) into a local,
-        then the growth, then the store. The value is taken before the
-        block can grow: as an lvalue it was read after (C++17 sequences `=`'s right
-        operand first, but an lvalue is converted at the store), so
-        `.data[i + n] = .data[i]` read the block the growth had freed. And the index
-        is computed before the value is taken: this write used to be an
-        immediately-invoked C++ lambda whose by-value ARGUMENT was the value, so
-        `got[o->at()] := o` moved `o` before the body read `o->at()` — a null read
-        (epm `build --jobs`, 2026-11-17)."""
+        """Does:    emits `recv[idx] = rhs`; on a native array whose index build_ir guarded
+                 NON_NEGATIVE it builds the GROWING write itself.
+        When:    the statement dispatch, through node_lowering's IrIndexAssign entry.
+        Expects: s: an IrIndexAssign. indent: the statement's column.
+        Returns: _s_IrIndexAssign_body's text for every other target. For the growing write,
+                 one C++ block: the index into a temp, the value into a local, then the
+                 growth, the construction or assignment of the slot (and of each slot of any
+                 gap it opens), and the new length.
+        Mutates: sets `_native_grow_marker` while the body is emitted, so _e_IrIndex hands back
+                 a marker in place of the target, and clears it after, even when emitting
+                 raises.
+        Fails:   never.
+        Errors:  AssertionError when the body's text is not `<marker> = <value>;`: a compiler
+                 bug, never a user error. An error emitting a part propagates.
+
+        The store is built here from the value the body produces, as two statements in one
+        block: the INDEX into a temp, then the write `recv[temp] := value` — the value read (or
+        moved) into a local, then the growth, then the store. The value is taken before the
+        block can grow: as an lvalue it was read after (C++17 sequences `=`'s right operand
+        first, but an lvalue is converted at the store), so `.data[i + n] = .data[i]` read the
+        block the growth had freed. And the index is computed before the value is taken: this
+        write used to be an immediately-invoked C++ lambda whose by-value ARGUMENT was the
+        value, so `got[o->at()] := o` moved `o` before the body read `o->at()` — a null read
+        (epm `build --jobs`).
+
+        A C++ class with a vtable or a value class held by value is CONSTRUCTED into a slot at
+        or past the old length (its zero bytes are not a value of it;
+        I.J.vi), and so is each slot of a gap the write opens, by its default; every
+        other element is assigned.
+        """
         tgt = s.target
-        # The growing write is the one whose coordinate build_ir guarded NON_NEGATIVE
-        # (#19); a proven target is its own node (IrProvenReadAt / IrProvenWriteAt).
+        # The growing write is the one whose coordinate build_ir guarded NON_NEGATIVE;
+        # a proven target is its own node (IrProvenReadAt / IrProvenWriteAt).
         elem = (
             self._native_elem(getattr(tgt.obj, "type", None))
             if isinstance(tgt, ir.IrIndex)
@@ -787,8 +820,8 @@ class StmtAssignMixin(_MixinBase):
         tc = tl._array_elem(elem, self.u)
         # The growing write, whole: grow past `growAt`, then the slot. A C++ class
         # with a vtable or a value class held by value is CONSTRUCTED into a slot at
-        # or past the old length (its zero bytes are not a value of it; §5
-        # zero_is_empty, §14.2c, I.J.vi), and so is each slot of a gap the write
+        # or past the old length (its zero bytes are not a value of it;
+        # I.J.vi), and so is each slot of a gap the write
         # opens, by its default; every other element is assigned.
         # Two statements in one block, no lambda: the index into a temp first, then
         # the write `recv[temp] := value`. The value is taken into `_ev_v` before the
@@ -812,25 +845,40 @@ class StmtAssignMixin(_MixinBase):
         )
 
     def _s_IrIndexAssign_body(self, s, indent):
+        """Does:    emits `recv[idx] = rhs` as a plain subscript assignment, with the `:=` cases
+                 that move or clone.
+        When:    _s_IrIndexAssign, for every indexed assignment; for a native growing write
+                 its text is taken apart and rebuilt there.
+        Expects: s: an IrIndexAssign. indent: the statement's column.
+        Returns: `<target> = <value>;`. A proven C3-fill write (IrProvenWriteAt) stores in
+                 place. A `:=` between N-D object cells moves (I.J.i(d) / E5025); a `:=` from
+                 a named variable moves into the cell, except that a BORROWED class
+                 parameter is cloned into a module-class cell. A value into a `C.*` cell is
+                 range-checked (_c_abi_cell_value).
+        Mutates: sets `_native_write_target` while the target is emitted, so a native array's
+                 subscript is emitted as the growing write rather than a checked read, and
+                 clears it after, even when emitting raises.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the target or value propagates.
+        """
         # `recv[idx] = rhs` — the LHS subscript is the assignable lvalue / HWM
         # write-proxy (same _e_IrIndex form); the RHS goes through emit_expr (so a
         # value-array operand picks up its static_cast via _emit_value_operand).
-        # emit/emitter.py:_emit_stmt_IndexedAssignStmt.
         #
         # `:=` (DEEP) carve-outs, keyed on the cell element type (target.type) and
-        # the RHS shape — mirror bin's op==":=" branches:
+        # the RHS shape:
         #   - class cell + VarRef → `lhs = std::move(rhs);` — a cell `:=` MOVES the
-        #     source in (gh #467). Only a BORROWED source would need a deep copy, and
+        #     source in. Only a BORROWED source would need a deep copy, and
         #     E6040 refuses `:=` out of a REFERENCE before it gets here.
         #   - non-class cell (parametric T[] / dep class) + VarRef →
-        #     `lhs = std::move(rhs);`  (kernel clone-into-local-then-`:=` idiom, Bug #72).
+        #     `lhs = std::move(rhs);`  (kernel clone-into-local-then-`:=` idiom).
         # All other shapes (CREATE / literal / slot-to-slot IndexExpr, and every
         # VALUE `=`) fall through to the default `lhs = rhs;` — the literal/CREATE
         # wrapping happens inside emit_expr, and `_ObjectArray::_Ref` carries the
         # slot-relocate move overload so `arr[0] := arr[2]` lowers straight.
         pad = " " * indent
         c_abi_value = self._c_abi_cell_value(s)
-        # C3-fill (#19, IrProvenWriteAt): a proven write into storage `CREATE(n)`
+        # C3-fill (IrProvenWriteAt): a proven write into storage `CREATE(n)`
         # reserved — no grow; the enclosing loop sets the length once.
         if isinstance(s.target, ir.IrProvenWriteAt):
             value = c_abi_value if c_abi_value is not None else self.emit_expr(s.value)
@@ -842,14 +890,14 @@ class StmtAssignMixin(_MixinBase):
         # proxy for exactly this reason -- routing the write through a `set(i, v)`
         # method instead cannot express the move-only case, because `set` takes
         # its value by value and `_ev_unique<T>` has no copy ctor. Retiring the
-        # proxy in favour of emitter-owned subscript lowering is plan item E8, a
-        # separate change.
-        # A native array's subscript TARGET is the growing write (§19.2); every
+        # proxy in favour of emitter-owned subscript lowering is a separate
+        # change.
+        # A native array's subscript TARGET is the growing write; every
         # other subscript of it reads, checked.
         self._native_write_target = True
         try:
             lhs = (
-                self._e_IrMultiIndex(s.target)  # #31 ND `a[i,j] := v`
+                self._e_IrMultiIndex(s.target)  # ND `a[i,j] := v`
                 if isinstance(s.target, ir.IrMultiIndex)
                 else self._e_IrProvenReadAt(s.target)  # a proven in-range overwrite
                 if isinstance(s.target, ir.IrProvenReadAt)
@@ -881,16 +929,15 @@ class StmtAssignMixin(_MixinBase):
             # A VALUE CLASS cell is value-typed — stored inline, not as an
             # `_ev_unique<T>` handle. Move the value into the slot; do NOT clone into
             # an owning handle (which would also drop the element's template args,
-            # e.g. `_ev_unique<CollisionNode>` instead of `CollisionNode<K,V>`). 2026-06-24.
+            # e.g. `_ev_unique<CollisionNode>` instead of `CollisionNode<K,V>`).
             is_value_cell = tgt is not None and tgt.kind is TypeKind.VALUE_CLASS
             elem_class = nm if (nm in self._module_class_names() and not is_value_cell) else None
             # `:=` into an object cell RELOCATES (E5025, I.J.i(d)): the source is owned
             # and moves. Only a BORROWED source (a const-ref or borrowed class param,
             # not a move param) cannot be moved from, so only it is deep-copied.
-            # Before gh #467 this arm cloned every source whose element was a class of
-            # the current module. That was invisible inside `Array.append` while its
-            # element was a template parameter; once #76 made every instance concrete,
-            # every `Array[Class].append` deep-copied the value it owned.
+            # Cloning every source whose element is a class of the current module
+            # would make every concrete `Array[Class].append` deep-copy the value it
+            # owns.
             borrowed = (
                 s.value.name in self._cur_const_ref_params
                 or s.value.name in self._cur_borrowed_class_params
@@ -898,7 +945,9 @@ class StmtAssignMixin(_MixinBase):
             if elem_class is not None and borrowed and s.value.name not in self._cur_move_params:
                 from .call_args import _spelled
 
-                elem_class = _spelled(tgt.head.decl) if tgt.head.decl is not None else elem_class
+                elem_class = (
+                    _spelled(tgt.head.decl, self.u) if tgt.head.decl is not None else elem_class
+                )
                 return f"{pad}{lhs} = _ev_unique<{elem_class}>(ev_clone(_ev_self({self.emit_expr(s.value)})));"
             return f"{pad}{lhs} = std::move({self.emit_expr(s.value)});"
         if c_abi_value is not None:
@@ -906,12 +955,22 @@ class StmtAssignMixin(_MixinBase):
         return f"{pad}{lhs} = {self.emit_expr(s.value)};"
 
     def _lens_check(self, s, pad) -> str:
-        """The run-time check of an unproven narrowing (`checked`, stamped by
-        verify/recovery_flow; LENS_LOWERING_DESIGN.md Q15–Q19), or "". It runs
-        before the move, so on a mismatch the source still owns the object; an
-        EMPTY source skips it and narrows to EMPTY. A class-held source asks its
-        tag; an interface-held one cannot reach the tag until Phase 2, so it asks
-        `dynamic_cast` (Brian, 2026-11-09)."""
+        """Does:    emits the run-time check of an unproven narrowing (`checked`, stamped by
+                 verify/recovery_flow).
+        When:    _s_IrLet and _s_IrAssign, for a recovery.
+        Expects: s: an IrLet or IrAssign with a target type. pad: the statement's indentation.
+        Returns: one `if` line that calls `ENVZN::_ev_lens_mismatch` when the object's tag is
+                 not the target class; "" when `s` is not `checked`. An EMPTY source skips the
+                 check (and narrows to EMPTY).
+        Mutates: nothing.
+        Fails:   returns "" for an unchecked narrowing.
+        Errors:  AssertionError when a checked narrowing has no target type: a compiler bug,
+                 never a user error.
+
+        The check runs before the move, so on a mismatch the source still owns the object. A
+        class-held source asks its `_classname` tag; an interface-held object is at its own
+        address with its tag first, so it asks `ev_tag_of`, never RTTI.
+        """
         if not getattr(s, "checked", False):
             return ""
         src = s.init if isinstance(s, ir.IrLet) else s.value
@@ -935,13 +994,9 @@ class StmtAssignMixin(_MixinBase):
             p if (is_borrow or getattr(s, "kind", None) is ir.AssignKind.REFBIND) else f"{p}.get()"
         )
         if src_t is not None and src_t.kind is TypeKind.INTERFACE:
-            # Phase 2: an interface-held object is at its own address, tag first.
+            # An interface-held object is at its own address, tag first.
             cond = f"!::ev_is(::ev_tag_of({ptr}), &{raw}::_ev_type)"
             have = f"::ev_tag_of({ptr})"
-            # DEAD-CANDIDATE 2026-11-09 — the RTTI check (Phase 1's interface case).
-            # Remove after a clean full-suite run:
-            #     cond = f"dynamic_cast<const {raw}*>({ptr}) == nullptr"
-            #     have = "nullptr"
         else:
             cond = f"!::ev_is(({ptr})->_classname, &{raw}::_ev_type)"
             have = f"({ptr})->_classname"
@@ -951,12 +1006,23 @@ class StmtAssignMixin(_MixinBase):
         )
 
     def _narrowed_move(self, value, target_t):
-        """The move of a narrowed runtime-`WHEN` subject into an owning slot, or
-        None. Inside `WHEN held IS C` the subject reads as the narrowed RAW
-        pointer `_ev_narrow_held`, which owns nothing — `std::move` of it was a
-        pointer clang could not assign to `_ev_unique<C>`. The ownership moved is
-        the ORIGINAL handle's: release it and adopt the pointer as the slot's
-        class, which the `dynamic_cast` that opened the arm proved."""
+        """Does:    moves a narrowed runtime-`WHEN` subject into an owning slot.
+        When:    _s_IrLet and _s_IrAssign, before any other value handling.
+        Expects: value: the value IR expression. target_t: the slot's type, or None.
+        Returns: `_ev_unique<C>(static_cast<C*>(static_cast<void*>(x.release())))` when `value`
+                 is a local renamed `_ev_narrow_<name>` and the slot is an `_ev_unique`; None
+                 otherwise.
+        Mutates: nothing.
+        Fails:   returns None as above.
+        Errors:  never.
+
+        Inside `WHEN held IS C` the subject reads as the narrowed RAW pointer
+        `_ev_narrow_held`, which owns nothing — `std::move` of it was a pointer clang could not
+        assign to `_ev_unique<C>`. The ownership moved is the ORIGINAL handle's: release it and
+        adopt the pointer as the slot's class, which the `ev_is` test that opened the arm
+        proved. Every lens is the object's own address, so the class-lens case and
+        the cross cast between unrelated interfaces are spelled the same way.
+        """
         if not isinstance(value, ir.IrVarRef):
             return None
         if self._inline_renames.get(value.name) != f"_ev_narrow_{value.name}":
@@ -967,24 +1033,35 @@ class StmtAssignMixin(_MixinBase):
         raw = m.group(1)
         # A CLASS-lens arm (`class_lens`: class subject, class target) moving into a
         # CLASS slot: every class on the path is related by EXTENDS, which the arm's
-        # `ev_is` proved — `static_cast` (LENS_LOWERING_DESIGN §13 Phase 1).
+        # `ev_is` proved — `static_cast`.
         if self._lens_narrowed.get(value.name) and target_t.kind is TypeKind.CLASS:
             return f"_ev_unique<{raw}>(static_cast<{raw}*>(static_cast<void*>({value.name}.release())))"
         # `dynamic_cast`, not `static_cast`: the slot may be an INTERFACE the
         # subject's static interface is not related to by inheritance (a
         # cross-cast, `Cloneable` → `Named`), which only the RTTI cast can state.
         # The arm's own cast already proved it; this one cannot fail.
-        # Phase 2: every lens is the object's own address, so a cross cast (an
+        # Every lens is the object's own address, so a cross cast (an
         # interface to an unrelated interface) goes through `void*`; the arm's own
         # `ev_is` proved it.
         return f"_ev_unique<{raw}>(static_cast<{raw}*>(static_cast<void*>({value.name}.release())))"
-        # DEAD-CANDIDATE 2026-11-09 — the RTTI cross cast (Phase 2). Remove after a
-        # clean full-suite run:
-        #     return f"_ev_unique<{raw}>(dynamic_cast<{raw}*>({value.name}.release()))"
 
     def _s_IrMultiAssign(self, s, indent):
+        """Does:    emits `a, b := f()`: the call's tuple into a temp, then one declaration or
+                 assignment per slot.
+        When:    the statement dispatch, through node_lowering's IrMultiAssign entry.
+        Expects: s: an IrMultiAssign whose rhs returns a multi or pipe result. indent: the
+                 statements' column.
+        Returns: the lines: `auto _ret_N = <call>;` (a call emitted raw, without the class-return
+                 wrap), then per slot: `$?` declares nothing; an existing slot is assigned; a
+                 reference slot is `auto`; any other slot is declared with its type. A class,
+                 value-class, type-parameter or interface slot moves out of the tuple; a
+                 REFERENCE tuple slot bound to a value local is dereferenced.
+        Mutates: increments `_ret_n`, naming the temp.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the call propagates.
+        """
         # `a, b := f()` → `auto _ret_N = f(); T a = _EvGet<0>(_ret_N); …`.
-        # emit/emitter.py:6553. Per-slot: a move-only (heap/value-class) slot
+        # Per-slot: a move-only (heap/value-class) slot
         # moves the get; an existing slot is a bare assign; a reference slot uses
         # `auto` (picks up the tuple's `T*`/`const T*`); `$?` discards.
         # (the ref-flag→handle-local registration is deferred.)
@@ -993,8 +1070,8 @@ class StmtAssignMixin(_MixinBase):
         self._ret_n += 1
         # The rhs is a multi/pipe-returning call → its result is the _EvTuple, NOT
         # a class-shaped value. Emit it RAW (bypass the _ev_unique<T> class-return
-        # wrap _e_IrCall would add from the primary return type) — bin emits
-        # `auto _ret_N = recv->m(args)` bare. emit/emitter.py:6553.
+        # wrap _e_IrCall would add from the primary return type) —
+        # `auto _ret_N = recv->m(args)` bare.
         rhs = self._emit_call_raw(s.rhs) if isinstance(s.rhs, ir.IrCall) else self.emit_expr(s.rhs)
         lines = [f"{pad}auto {tmp} = {rhs};"]
         for i, slot in enumerate(s.slots):

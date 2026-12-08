@@ -14,9 +14,8 @@ checks that keep every one of them inside the project — and returns the result
 a `FinishedBuildRequest`. It runs after analysis because E9052 is fatal: run first,
 it would stop the build before any analysis diagnostic is shown (experiment E22).
 
-Cut out of `module_driver.compile_module` verbatim in Phase 4 of 11 of the compiler
-stage restructure. A value object replaces the 11 shared locals the code used to
-leave behind for the rest of the build."""
+The result is a value object, so the rest of the build reads one record rather than
+11 shared locals."""
 
 from __future__ import annotations
 
@@ -63,7 +62,27 @@ class FinishedBuildRequest:
 
 
 def finish_build_request_after_analysis(build_request: BuildRequest) -> FinishedBuildRequest:
-    """The build-request work that runs between analysis and lowering."""
+    """Does:    does the build-request work that runs between analysis and lowering: finds the
+             kernel, makes the output directory, collects the module's native sources and
+             headers, and keeps every one of them inside the module folder.
+    When:    driver/pipeline.py, once per module build, after analysis.
+    Expects: build_request: the module's BuildRequest, built before analysis.
+    Returns: a FinishedBuildRequest: the kernel's paths, the output directory, where the
+             module's `.cpp` goes (the hand-written `native/ENVZN.cpp` for a split kernel
+             building itself), the native `.cpp`/`.c` files (globbed from the folder and an
+             existing `native/`, plus the manifest's nativeSources, the generated `.cpp`
+             left out), the native `.hpp` names (the generated header left out), and
+             whether this is the kernel and the bootstrap kernel.
+    Mutates: creates the output directory on disk.
+    Fails:   never quietly.
+    Errors:  E9052, fatal, so the build fails, when a native directory, source file,
+             nativeSources entry or header resolves outside the module folder. A
+             FileNotFoundError for a nativeSources entry that does not exist. E9024 from
+             find_kernel_dir or kernel_paths when no usable kernel is found.
+
+    It runs after analysis because E9052 is fatal: run first, it would stop the build
+    before any analysis diagnostic is shown (experiment E22).
+    """
     # Read often enough below that a local name is clearer than the chain.
     folder = build_request.folder
     manifest = build_request.manifest
@@ -81,13 +100,12 @@ def finish_build_request_after_analysis(build_request: BuildRequest) -> Finished
     # linked into this module. Any *.hpp other than the auto-generated
     # {module}.hpp is auto-#included by the generated .cpp and .hpp (so
     # FOREIGN declarations and any other native C/C++ surface are visible
-    # at call sites). §17 FOREIGN — C++ Interoperability. No required
+    # at call sites). Constitution I.N.h covers FOREIGN. No required
     # filename convention; the historical "{module}_native.hpp" name is
     # no longer special-cased. .c files are compiled AS C (clang -std=c11) and
-    # .cpp as C++ (clang++ -std=c++20) — see _compile_one / _BASE_CFLAGS. Until
-    # 2026-08-10 both went to clang++; that made the shims' "C-subset" claim
-    # unverifiable and is why EV_buf.h's missing `extern "C"` stayed latent for
-    # as long as it did (both sides mangled alike, so nothing could catch it).
+    # .cpp as C++ (clang++ -std=c++20) — see _compile_one / _BASE_CFLAGS. Compiling
+    # both as C++ would leave the shims' "C-subset" claim unverifiable: a missing
+    # `extern "C"` stays latent, because both sides mangle alike.
     kernel_paths_for_build = kernel_paths(kernel_directory)
     # HOISTED above the native glob and the kernel emit (both below) because both
     # now need it. It used to be computed after them, which was harmless only
@@ -119,7 +137,7 @@ def finish_build_request_after_analysis(build_request: BuildRequest) -> Finished
     # Only a src/-layout module has a native/ directory to scan.
     if native_subdirectory.is_dir():
         native_directories.append(native_subdirectory)
-    # #36a: same directory-AND-file treatment as the .ev glob. `native/` is
+    # same directory-AND-file treatment as the .ev glob. `native/` is
     # `is_dir()`-gated, so it is symlink-traversable exactly like `src/`.
     for native_directory in native_directories:
         _reject_escaping_read(
@@ -150,7 +168,7 @@ def finish_build_request_after_analysis(build_request: BuildRequest) -> Finished
             native_source_file.name,
             str(native_source_file),
         )
-    # Bug #7: append explicitly-declared `nativeSources` from dependencies.json.
+    # append explicitly-declared `nativeSources` from the module manifest.
     # Used by modules that vendor a native dependency tree two or more levels
     # deep (e.g. SQLite/SQLiteCpp/src/Database.cpp) — the top-level glob above
     # only sees the module folder's direct children. Paths are resolved
@@ -182,7 +200,7 @@ def finish_build_request_after_analysis(build_request: BuildRequest) -> Finished
             raise FileNotFoundError(
                 f"nativeSources entry not found: {relative_native_source} "
                 f"(resolved to {native_source_path}). "
-                f"Listed in {folder / 'dependencies.json'}."
+                f"Listed in {folder / f'{manifest.name}.json'}."
             )
         # Already found by the glob above: listing it again would compile it twice.
         if native_source_path not in native_source_files:
@@ -203,7 +221,7 @@ def finish_build_request_after_analysis(build_request: BuildRequest) -> Finished
                     native_header, folder, "a native header", native_header.name, str(native_header)
                 )
 
-    # Bug #34: kernel emit-path cleanup. When the module name is `ENVZN`,
+    # kernel emit-path cleanup. When the module name is `ENVZN`,
     # the bootstrap kernel's hand-written `ENVZN.hpp` (in `kernel_directory`) is
     # authoritative and stays the single source of header truth for the
     # kernel. We skip emitting a competing `ENVZN.hpp` from any folder so
@@ -215,11 +233,14 @@ def finish_build_request_after_analysis(build_request: BuildRequest) -> Finished
     # When compiling the bootstrap kernel from its own folder
     # (`folder == kernel_directory`), the hand-written `ENVZN.cpp` /
     # `ENVZN.headers` are also authoritative — skip those writes too so
-    # we don't overwrite. For kernel probes (module_name == "ENVZN" but
-    # folder != kernel_directory), the `.cpp` and `.headers` are emitted as
-    # normal so the probe's own `.ev`-derived classes compile.
+    # we don't overwrite. Any folder whose manifest is named ENVZN takes itself as
+    # the kernel directory (above), so every ENVZN build is the bootstrap kernel.
     is_kernel_module = manifest.name == "ENVZN"
-    is_bootstrap_kernel = is_kernel_module and folder.resolve() == kernel_directory.resolve()
+    # DEAD-CANDIDATE 2026-12-08 the folder test is always true for an ENVZN manifest,
+    # because kernel_directory is set to `folder` above, so a "kernel probe" (an ENVZN
+    # module outside the kernel's folder) cannot arise; remove after a clean full-suite run.
+    #     is_bootstrap_kernel = is_kernel_module and folder.resolve() == kernel_directory.resolve()
+    is_bootstrap_kernel = is_kernel_module
 
     return FinishedBuildRequest(
         kernel_paths=kernel_paths_for_build,

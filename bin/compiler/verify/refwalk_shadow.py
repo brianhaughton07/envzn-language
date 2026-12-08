@@ -7,31 +7,31 @@
 #
 # Module:   compiler.verify.refwalk_shadow
 #
-# IT FIRES (gh #445, 2026-10-24). Brian's ruling: "turn on the reference walk — if
-# it cannot be proven to be safe, reject and fail the build." So the walk runs on
+# IT FIRES. THE RULE: "if it cannot be proven to be safe, reject and fail the
+# build." So the reference walk runs on
 # EVERY build (no env gate), and `fire_refusals` turns each refusal into a located
-# diagnostic with §10's codes:
+# diagnostic with these codes:
 #
 #     PROVEN UNSAFE                     -> E3040
 #     CANNOT_DECIDE, rests on a callee  -> E3045
 #     CANNOT_DECIDE, owner not named    -> E3046
 #     lost mid-walk (an exception)      -> E3046, the detail naming the failure
 #     a site left with no verdict       -> E3046, same reason
-#     BY_DESIGN (N1) / CONDITIONAL      -> nothing: N1 is not a refusal, and a PARAM
+#     BY_DESIGN / CONDITIONAL           -> nothing: BY_DESIGN is not a refusal, and a PARAM
 #                                          obligation ships for the consumer
 #
 # The code is chosen where the verdict is reached (`Disposition.code`), never
 # re-read from the reason's wording.
 #
-# THE HISTORY THIS REVERSES. Until gh #445 this file was MEASURE-ONLY and env-gated,
-# and it NEVER raised: a defect in a walk with no verdict to fire must not fail a
-# build by crashing. That rule was right for an instrument and is wrong for a gate —
+# A GATE, NOT AN INSTRUMENT. A measure-only instrument must never raise: a defect in
+# a walk with no verdict to fire must not fail a build by crashing. That rule is
+# right for an instrument and wrong for a gate —
 # under THE RULING a walk that falls over has not proven anything safe, so the crash
 # BECOMES the refusal (located, with the defect named) instead of being swallowed.
 # `EV_REFWALK_DEBUG` still re-raises the raw exception for whoever is debugging it.
 #
 # THE INSTRUMENTS STAY. `EV_REFWALK` still prints the per-module verdict split (the
-# census tooling reads it), and still runs the three Phase-5 cross-module checks,
+# census tooling reads it), and still runs the three cross-module checks,
 # which remain measure-only and never raise. `EV_REFWALK_REPORT_ONLY=1` is the
 # census's escape hatch, and the census's ONLY: it prints each would-be diagnostic as
 # one `REFWALK_WOULD_FIRE` line on stderr instead of stopping the build, so a whole
@@ -60,8 +60,8 @@ def run_walk(evir, cfgs, graph):
     Returns: the walk's `Report`, or None when the EvIR has no root module (nothing to
              walk, which is not "nothing found").
     Mutates: stdout, only under `EV_REFWALK`: the per-module verdict split (not when it is
-             `quiet`) and the Phase-5 instruments' lines.
-    Fails:   a Phase-5 instrument that raises is printed as `phase-5 checks SKIPPED` and
+             `quiet`) and the cross-module instruments' lines.
+    Fails:   a cross-module instrument that raises is printed as `phase-5 checks SKIPPED` and
              swallowed (instruments never stop a build).
     Errors:  WalkLost when the walk itself fails, before or at a site; run_verify turns
              that into E3046 through fire_refusals. Under `EV_REFWALK_DEBUG` the ORIGINAL
@@ -93,14 +93,14 @@ def run_walk(evir, cfgs, graph):
             raise lost.cause from None
         raise
     except Exception as exc:
-        # Lost BEFORE any site — building the summaries or the body map. Still R2,
-        # still a refusal; there is just no site to locate it at.
+        # Lost BEFORE any site — building the summaries or the body map. Still lost
+        # mid-walk, still a refusal; there is just no site to locate it at.
         if os.environ.get("EV_REFWALK_DEBUG"):
             raise
         raise WalkLost(None, exc) from exc
 
     if os.environ.get("EV_REFWALK"):
-        # PHASE 5's two cross-module checks plus the closed-world certificate —
+        # The two cross-module checks plus the closed-world certificate —
         # measure-only, so they keep the old never-raise rule: they are instruments,
         # not the verdict.
         try:
@@ -334,55 +334,10 @@ def fire_refusals(root, rep, fire, lost=None, already=frozenset()) -> None:
         fire(code, sp, detail=detail)
 
 
-# DEAD-CANDIDATE 2026-10-24 gh #445 — the env-gated, never-raising hook, replaced by
-# `run_walk` (always runs, a failure is a refusal) + `fire_refusals`. The driver was
-# its only caller. Commented out rather than deleted, per the two-commit rule:
-#
-# def maybe_walk(evir, cfgs, graph):
-#     """Walk the live program when `EV_REFWALK` is set. Returns the report, or None.
-#
-#     `None` means "did not run" — not "nothing found". The two are different facts and
-#     the caller must not read one as the other.
-#     """
-#     if not os.environ.get("EV_REFWALK"):
-#         return None
-#     try:
-#         from .refwalk import method_summaries, walk
-#
-#         root = getattr(evir, "root", None)
-#         if root is None:
-#             return None
-#         name = getattr(root, "name", None) or "?"
-#
-#         # Dependency tiers, from whatever the overlay has ALREADY made visible. No
-#         # materialization is forced here: a dep the build never touched stays
-#         # undecoded, and its sites simply are not in this module's population.
-#         deps = {getattr(d, "name", f"dep{i}"): d
-#                 for i, d in enumerate(getattr(evir, "deps", ()) or ())}
-#         rep = walk(root, name, cfgs, graph,
-#                    dep_summaries={n: method_summaries(m) for n, m in deps.items()},
-#                    dep_modules=deps)
-#         # PHASE 5's two cross-module checks, both measure-only, both here because
-#         # this is where the whole-program view already exists.
-#         _cross_module_retention(root, evir)
-#         _contract_cache(root, evir, graph)
-#         _certify_closed_world(root, evir)
-#
-#         if os.environ.get("EV_REFWALK") != "quiet":
-#             parts = " ".join(f"{k}={v}" for k, v in sorted(rep.counts.items()))
-#             print(f"refwalk: {name} {rep.total} site(s) {parts}", flush=True)
-#         return rep
-#     except Exception as exc:                      # never stop a build — see banner
-#         if os.environ.get("EV_REFWALK_DEBUG"):
-#             raise
-#         print(f"refwalk: SKIPPED ({type(exc).__name__}: {exc})", flush=True)
-#         return None
-
-
 def _cross_module_retention(root, evir) -> None:
     """Does:    asks, where a dependency retains a borrow of something the CALLER owns,
              whether the caller's place outlives the holder; prints the verdict counts.
-    When:    run_walk, under `EV_REFWALK` (a measure-only Phase-5 instrument).
+    When:    run_walk, under `EV_REFWALK` (a measure-only cross-module instrument).
     Expects: root: the root IrModule. evir: the EvIR, whose `sidecars` maps a dependency
              name to its SidecarIndex.
     Returns: nothing.
@@ -397,10 +352,9 @@ def _cross_module_retention(root, evir) -> None:
     consumer had no way to know a dep method retained anything at all.
 
     IT READS CONTRACTS, NOT BODIES, and that is not an optimization — it is what keeps
-    3B's laziness intact. Materializing dep bodies to answer this costs 4.6 s on every
-    module build; `SidecarIndex.contract(mid)` is tier 1, O(1), no body decode. This
-    is `facts.contracts` being the CACHE it was specified as, and it is why the two
-    remaining Phase-5 items belong in one phase: the cache is what makes the
+    the overlay's laziness intact. Materializing dep bodies to answer this costs seconds on
+    every module build; `SidecarIndex.contract(mid)` is tier 1, O(1), no body decode. This
+    is `facts.contracts` being the CACHE it was specified as: the cache is what makes the
     cross-module check affordable. Its correctness is not assumed either — the
     cross-check below compares it against the bodies it came from.
 
@@ -485,7 +439,7 @@ def _cross_module_retention(root, evir) -> None:
 
 def _contract_cache(root, evir, graph) -> None:
     """Does:    checks the `facts.contracts` cache AGAINST the bodies it was derived from.
-    When:    run_walk, under `EV_REFWALK` (a measure-only Phase-5 instrument).
+    When:    run_walk, under `EV_REFWALK` (a measure-only cross-module instrument).
     Expects: root: the root IrModule (unused). evir: the EvIR, with `facts`. graph: the
              whole-program call graph, or None.
     Returns: nothing.
@@ -496,7 +450,8 @@ def _contract_cache(root, evir, graph) -> None:
              it).
 
     The cache is the suspect; the body is the truth. A miss costs time, a wrong hit
-    costs correctness — so only a present-and-wrong entry is reported.
+    costs correctness — so only a present-and-wrong entry is reported, and only on
+    `return_escapes`, the one field the bodies are summarised for.
     """
     from .escape_summary import compute_summaries, cross_check_contracts
 
@@ -504,7 +459,8 @@ def _contract_cache(root, evir, graph) -> None:
     cached = getattr(facts, "contracts", None) if facts is not None else None
     if not cached or graph is None:
         return
-    bad, missing = cross_check_contracts(compute_summaries(graph), cached)
+    # compute_summaries derives `return_escapes` only, so that is all it can judge.
+    bad, missing = cross_check_contracts(compute_summaries(graph), cached, compare_params=False)
     if os.environ.get("EV_REFWALK") != "quiet":
         print(f"refwalk: contract cache {len(bad)} disagree, {missing} not cached", flush=True)
     for k, d, c in bad[:5]:
@@ -514,7 +470,7 @@ def _contract_cache(root, evir, graph) -> None:
 def _certify_closed_world(root, evir) -> None:
     """Does:    certifies, for an EXECUTABLE build, that the symbol world is now closed,
              and prints the result.
-    When:    run_walk, under `EV_REFWALK` (a measure-only Phase-5 instrument).
+    When:    run_walk, under `EV_REFWALK` (a measure-only cross-module instrument).
     Expects: root: the root IrModule. evir: the EvIR, with `target` and `deps`.
     Returns: nothing.
     Mutates: stdout: WORLD NOT CLOSED (always), or the CLOSED / NOT CLOSED verdict (not

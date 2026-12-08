@@ -57,12 +57,18 @@ _KERNEL_MODULE = "ENVZN"
 
 
 def _owner(type_ref, symbols, module_name: str) -> "str | None":
-    """The module that owns/defines `type_ref` (its base type, ignoring
-    array-ness). Primitives are owned by the kernel (ENVZN). Class / struct /
-    interface / enum types are resolved through `symbols.declared_in`, which
-    records each type's defining module (the current module for local decls,
-    the dependency namespace for imported ones). Returns None for an unknown
-    type."""
+    """Does:    names the module that owns, that is defines, a type, ignoring array-ness.
+    When:    run, applying the orphan rule (E2089) to each operator's source and target type.
+    Expects: type_ref: the operator's source or return TypeRef. symbols: the program's symbol
+             tables, or None; their `declared_in` records each type's defining module (the current
+             module for a local declaration, the dependency namespace for an imported one).
+             module_name: unused.
+    Returns: "ENVZN", the kernel, for a primitive; otherwise the module `symbols.declared_in`
+             records.
+    Mutates: nothing.
+    Fails:   returns None for a TypeRef with no name, or a type `declared_in` does not know.
+    Errors:  never.
+    """
     base = getattr(type_ref, "name", None)
     if base is None:
         return None
@@ -73,10 +79,19 @@ def _owner(type_ref, symbols, module_name: str) -> "str | None":
 
 
 def _build_use_site_registry(program, dep_programs) -> None:
-    """Populate `program.conversion_registry`: (src-token, tgt-token) →
-    `ConversionKind` over this module's CONVERSIONS + its dependencies'. The
-    use-site E2086/E2087 check (expr_diagnostics) resolves a `value AS/INTO T`
-    against it. Mirrors the emitter's `_build_conversion_registry`.
+    """Does:    builds `program.conversion_registry`: (source token, target token) ->
+             ConversionKind, over this module's CONVERSIONS and its dependencies'.
+    When:    run, first and unconditionally: a use site may name a dependency's conversion even when
+             this module declares none. The use-site E2086/E2087 check in expr_diagnostics resolves
+             a `value AS/INTO T` against it. Mirrors build_ir's _build_conv_registry
+             (evir/build_ir/indexers.py).
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs by name, or
+             None.
+    Returns: nothing.
+    Mutates: sets program.conversion_registry, replacing any earlier one. A later operator for the
+             same pair replaces an earlier one; dependencies are read after the program.
+    Fails:   leaves out an operator whose source or target type has no conversion token.
+    Errors:  never.
 
     THE VALUE CARRIES THE RETURN SHAPE, not just the keyword. I.D.viii(d) splits
     the two axes — the keyword is LOSS, the return shape is FALLIBILITY — so the
@@ -106,10 +121,24 @@ def _build_use_site_registry(program, dep_programs) -> None:
 
 
 def run(program, dep_programs=None, module_name: str = "") -> None:
-    """Enforce conversion coherence (E2088) and the orphan rule (E2089) over
-    `program.conversions`. `dep_programs` is the `dict[modname, Program]` of
-    dependencies (their conversions seed the duplicate set); `module_name` is
-    the module being compiled (for ownership)."""
+    """Does:    enforces conversion coherence (one declaration per source/target pair, E2088) and
+             the orphan rule (a module may declare a conversion only for a type it owns, E2089) over
+             `program.conversions`.
+    When:    the analyzer pipeline's `conversion_coherence` pass (pipeline_definition);
+             tests/test_conversion_coherence.py.
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs by name, or
+             None; their conversions seed the set of pairs already declared. module_name: the module
+             being compiled, for ownership.
+    Returns: nothing.
+    Mutates: sets program.conversion_registry (_build_use_site_registry). Records a
+             CONVERSION_DECLARABLE proof per accepted operator, and a CONVERSIONS_COHERENT proof on
+             the program when it declares no conversion or every pair was judged.
+    Fails:   skips an operator whose source or target has no conversion token, and then withholds
+             the program's CONVERSIONS_COHERENT proof.
+    Errors:  E2088 for a pair declared twice, here or in a dependency; E2089 for a pair whose source
+             and target are both owned by other modules. Each is fatal, so the build fails. With no
+             CES engine (the pass-test harness), a ValueError carrying the code.
+    """
     # Build the merged use-site registry first (deps + local), stashed on the
     # program for the use-site E2086/E2087 check in expr_diagnostics (which runs
     # after expr_typing, where ConvertExpr source types are available). Keyed by

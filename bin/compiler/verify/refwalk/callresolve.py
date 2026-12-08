@@ -126,6 +126,35 @@ def resolve_call(call, callee_borrow, caller_params=()) -> Origin:
     return _UNKNOWN
 
 
+def follow_calls(origin, resolve, reroot, max_hops=None) -> Origin:
+    """Does:    follows a rooted CALL through its callee's summary, and keeps following while
+             the answer roots, through this body's locals, to another CALL: `st =@
+             c->storeRef()` then `offs =@ st->offsets()` is two calls deep, and the
+             first answer (`st`) is an alias whose own definition is the second call.
+    When:    return_borrow, rooting a RETURN value; refwalk._origin_for, rooting a site.
+    Expects: origin: an Origin, followed only when its kind is CALL. resolve: a function
+             taking an IrCall to its Origin in the caller's frame (resolve_call over the
+             callee's summary). reroot: a function taking a local's name to its Origin
+             rooted through the body's locals. max_hops: the call budget, or None for
+             _MAX_HOPS.
+    Returns: the first Origin that is not a CALL; a LOCAL with a name that `resolve` hands
+             back is rooted through `reroot` before it is judged.
+    Mutates: nothing.
+    Fails:   returns the last CALL when the budget runs out (a cycle of aliases does):
+             return_borrow counts it UNKNOWN, and disposition.decide refuses it as
+             unrooted (CANNOT_DECIDE, E3046), never a guess.
+    Errors:  none of its own; an error from `resolve` or `reroot` propagates.
+    """
+    budget = _MAX_HOPS if max_hops is None else max_hops
+    o = origin
+    while o.kind == "CALL" and budget > 0:
+        budget -= 1
+        o = resolve(o.call)
+        if o.kind == "LOCAL" and o.name:
+            o = reroot(o.name)
+    return o
+
+
 def _rank(kind) -> int:
     """Does:    ranks an origin kind by severity: lower is worse.
     When:    resolve_call, choosing the worst root among a RECV_OR_ARGS call's receiver and
@@ -177,12 +206,13 @@ def return_borrow(
              pipes: the body's pipe_producers map, or None. resolve: a function taking a
              rooted CALL to its translated Origin, or None.
     Returns: NONE when the signature returns no reference or no value-carrying non-STATUS
-             RETURN exists; otherwise the worst Origin over every such RETURN, in `_SEVERITY`
-             order (LOCAL, UNKNOWN, PARAM, SELF, NONE). A CALL answer is handed to `resolve`,
-             and a LOCAL it hands back is rooted again through this body's locals.
+             RETURN exists; otherwise the worst Origin over every such RETURN, in the
+             order DANGLING, LOCAL, UNKNOWN, PARAM, SELF, TYPE_PARAM, NONE. A CALL answer is
+             handed to `resolve` through follow_calls: a LOCAL it hands back is rooted
+             again through this body's locals, and a CALL that lands on is asked in turn.
     Mutates: nothing.
-    Fails:   returns UNKNOWN when the worst answer is a kind `_SEVERITY` does not list: an
-             unresolved CALL, and also DANGLING or TYPE_PARAM coming back from `resolve`.
+    Fails:   a CALL still unrooted after follow_calls, or any kind that order does not
+             name, counts as UNKNOWN on its path, never as absent.
     Errors:  none of its own; an error from `resolve` propagates.
 
     `ref_return` comes from the SIGNATURE, and asking there rather than at the
@@ -239,28 +269,37 @@ def return_borrow(
             # UNKNOWN — 12 sites (`Deque.peekFront`, `ChainedHashDictionary.lookup`,
             # every `peek`) whose answers were already sitting in the summaries.
             if o.kind == "CALL" and resolve is not None:
-                o = resolve(o.call)
                 # RE-ROOT WHAT THE CALLEE HANDED BACK. `resolve_call` translates the
                 # callee's SELF into the RECEIVER EXPRESSION — for
                 # `ChainedHashDictionary.lookup` that is `b`, and `b =@ .buckets[idx]`
                 # is the dictionary's own storage. Left as `LOCAL b` the summary says
                 # "borrows a frame local", which reads as a dangling return; rooted,
                 # it says SELF, which is the truth.
-                if o.kind == "LOCAL" and o.name:
-                    o = _root_local(
-                        ir.IrVarRef(name=o.name, binding=ir.Binding.LOCAL),
+                o = follow_calls(
+                    o,
+                    resolve,
+                    lambda name: _root_local(
+                        ir.IrVarRef(name=name, binding=ir.Binding.LOCAL),
                         param_names,
                         lets,
                         writes,
                         frozenset(),
                         pipes,
-                    )
+                    ),
+                )
             seen.append(o)
 
     if not seen:
         return Origin("NONE")
-    for k in _SEVERITY:
-        for o in seen:
+    # EVERY RETURN PATH COUNTS. A CALL still standing after follow_calls is unrooted,
+    # so it reads UNKNOWN, and so does any kind no list names. Every kind that carries
+    # a refusal (DANGLING, LOCAL, UNKNOWN) or an obligation on the caller (PARAM, SELF)
+    # ranks above TYPE_PARAM, which the disposition accepts as BY_DESIGN; none of them
+    # may be passed over for an accepted kind on another path.
+    order = ("DANGLING", "LOCAL", "UNKNOWN", "PARAM", "SELF", "TYPE_PARAM", "NONE")
+    ranked = [o if o.kind in order else _UNKNOWN for o in seen]
+    for k in order:
+        for o in ranked:
             if o.kind == k:
                 return o
     return _UNKNOWN
@@ -268,7 +307,7 @@ def return_borrow(
 
 #: How far the walk will follow a delegation chain before giving up.
 #:
-#: FIFTEEN, NOT ONE (Brian, 2026-09-14). A single hop is a trap set for whoever adds
+#: FIFTEEN, NOT ONE. A single hop is a trap set for whoever adds
 #: the next layer of indirection: it works until it silently does not. The real chain
 #: in this kernel is already three deep —
 #:
@@ -397,7 +436,7 @@ def concrete_receiver(
              there is no CFG, or when the binding names no class: a refusal.
     Errors:  none of its own; an error from `lookup` or `fields` propagates.
 
-    RESOLVE, DO NOT INFER (Brian, 2026-09-14). An interface method is a body-less
+    RESOLVE, DO NOT INFER. An interface method is a body-less
     declaration — `ReferenceIterator.next()` — so asking the interface yields nothing
     and 24 of the corpus's sites ended UNKNOWN there.
 

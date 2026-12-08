@@ -7,7 +7,7 @@
 """Which emitter renders the EvIR, and the emit options the driver resolves for it.
 
 `cxx` is the only emit target that exists (named for compiler/cxx_emit/; it was
-`cpp` until 2026-11-12, epm publish design §23.7 E2, and `cpp` is now refused, not
+formerly `cpp`, and `cpp` is now refused, not
 aliased). `llvm` is reserved: selecting it stops
 the build with E9054 until compiler/llvm_emit/ exists, because the LLVM policy is
 strict — a target the compiler cannot honour is an error, never a silent fallback
@@ -18,9 +18,7 @@ Method-body placement (`--emit-bodies` / `EV_EMIT_BODIES`) is resolved here too,
 and reaches the emitter as `BuildTarget.emit_bodies` rather than as an environment
 read inside the emitter.
 
-Replaces compiler/backend.py (Phase 3 of 11 of the compiler stage restructure),
-whose `--emit-backend evir` switch named the IR rather than a target, and was read
-by nothing."""
+There is no `--emit-backend` switch: it would name the IR rather than a target."""
 
 import os
 
@@ -31,24 +29,46 @@ _ENV_EMIT_TARGET = "EV_EMIT"
 
 
 def emit_target() -> str:
-    """The selected emit target (default `cxx`). A build calls
-    `require_available_emit_target` first, so by the time anything reads this,
-    the value is one of EMIT_TARGETS."""
+    """Does:    reads the selected emit target from EV_EMIT, `cxx` when it is unset.
+    When:    require_available_emit_target; tests/test_emit_target.py.
+    Expects: nothing.
+    Returns: the target's name. A build calls require_available_emit_target first, so by
+             the time anything else reads this, the value is one of EMIT_TARGETS.
+    Mutates: nothing.
+    Fails:   never; any string EV_EMIT holds is returned unchecked.
+    Errors:  never.
+    """
     return os.environ.get(_ENV_EMIT_TARGET, _DEFAULT_EMIT_TARGET)
 
 
 def set_emit_target(name: str) -> None:
-    """Install the emit target (the `--emit` CLI flag calls this). Whether the
-    target exists is checked by `require_available_emit_target`, after the CES
-    engine is up, so the refusal is a diagnostic rather than a traceback."""
+    """Does:    installs the emit target by setting EV_EMIT.
+    When:    the evc CLI, when `--emit` is given.
+    Expects: name: the target's name; it is not checked here.
+    Returns: nothing.
+    Mutates: os.environ["EV_EMIT"].
+    Fails:   never.
+    Errors:  never. Whether the target exists is checked by require_available_emit_target,
+             after the CES engine is up, so the refusal is a diagnostic rather than a
+             traceback.
+    """
     os.environ[_ENV_EMIT_TARGET] = name
 
 
 def require_available_emit_target() -> None:
-    """Stop the build with E9054 unless the selected emit target exists.
+    """Does:    stops the build unless the selected emit target exists.
+    When:    the evc CLI, first thing inside its safety net, before any work starts.
+    Expects: nothing; it reads emit_target().
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a target in EMIT_TARGETS (`cxx`).
+    Errors:  E9054, location-less, fatal, so the build fails: for the reserved `llvm`, whose
+             emitter does not exist yet, and for any unknown name. With no CES engine (a
+             test, a tool), a RuntimeError carrying the same detail.
 
     The CLI flag can only name `cxx` or `llvm`, but `EV_EMIT` can name anything,
-    so an unknown value is refused the same way as the reserved one."""
+    so an unknown value is refused the same way as the reserved one.
+    """
     selected_target = emit_target()
     # The one target that exists: nothing to say.
     if selected_target in EMIT_TARGETS:
@@ -81,7 +101,7 @@ def require_available_emit_target() -> None:
 # (EXTENDS + by-value field) and lets a by-value cycle be a real diagnostic
 # (E4028). Selected by `EV_EMIT_BODIES` (the `--emit-bodies` CLI flag sets it).
 EMIT_BODIES_MODES = ("inline", "outofline")
-# Cutover flipped 2026-07-16: method bodies are emitted OUT-OF-LINE by default.
+# Method bodies are emitted OUT-OF-LINE by default.
 # `inline` stays selectable as the reversible fallback (`--emit-bodies inline` /
 # `EV_EMIT_BODIES=inline`).
 _DEFAULT_BODIES = "outofline"
@@ -89,8 +109,16 @@ _ENV_BODIES = "EV_EMIT_BODIES"
 
 
 def emit_bodies() -> str:
-    """Return the method-body placement mode (default `outofline`).
-    Raises on an unknown value so a typo fails loudly."""
+    """Does:    reads the method-body placement mode from EV_EMIT_BODIES, `outofline` when it
+             is unset.
+    When:    driver/build_targets (imported as resolved_emit_bodies), building every
+             BuildTarget, and driver/pipeline.lower_and_render_source.
+    Expects: nothing.
+    Returns: `inline` or `outofline`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  ValueError on any other value, so a typo fails loudly.
+    """
     m = os.environ.get(_ENV_BODIES, _DEFAULT_BODIES)
     if m not in EMIT_BODIES_MODES:
         raise ValueError(f"unknown {_ENV_BODIES}={m!r}; valid: {', '.join(EMIT_BODIES_MODES)}")
@@ -98,7 +126,14 @@ def emit_bodies() -> str:
 
 
 def set_emit_bodies(name: str) -> None:
-    """Install the body-placement mode (the `--emit-bodies` CLI flag calls this)."""
+    """Does:    installs the method-body placement mode by setting EV_EMIT_BODIES.
+    When:    the evc CLI, from its `--emit-bodies` flag, on every run.
+    Expects: name: `inline` or `outofline`.
+    Returns: nothing.
+    Mutates: os.environ["EV_EMIT_BODIES"].
+    Fails:   never.
+    Errors:  ValueError on any other name, before the environment is touched.
+    """
     if name not in EMIT_BODIES_MODES:
         raise ValueError(
             f"unknown emit-bodies mode {name!r}; valid: {', '.join(EMIT_BODIES_MODES)}"

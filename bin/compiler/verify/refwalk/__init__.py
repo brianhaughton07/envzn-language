@@ -7,18 +7,19 @@
 #
 # Module:   compiler.verify.refwalk
 #
-# EVERY REFERENCE IS SUSPICIOUS UNTIL RULED SAFE (Brian, 2026-09-14). The walk starts
+# EVERY REFERENCE IS SUSPICIOUS UNTIL RULED SAFE. The walk starts
 # WIDE — all 654 sites across the staged modules — and exceptions are carved with
 # evidence, one at a time. The opposite order, starting narrow and widening on
 # discovery, is how the escape walk came to enumerate "four shapes" and then find a
 # fifth in the field and a sixth by accident.
 #
-# THE FIVE STEPS: collect (sites) -> order (worklist) -> walk origin to end ->
-# disposition -> remainder. Steps 1-2 live here; 3-5 follow.
+# THE FIVE STEPS: collect (sites) -> order (worklist) -> walk origin to end
+# (origin, callresolve) -> disposition -> remainder (report). `walk` here drives
+# all five.
 #
-# A SUBPACKAGE, because `verify/` is already 15 files and this is one concern with
-# several parts. It CONSUMES `ir_cfg`, `callgraph`, `escape_summary`, `holder_flow`
-# and `lifetime`; it reimplements none of them. One authority per question.
+# A SUBPACKAGE, because `verify/` already holds many files and this is one concern
+# with several parts. It CONSUMES `ir_cfg`, `lifetime` and `escape_flow`'s peel;
+# it reimplements none of them. One authority per question.
 # ─────────────────────────────────────────────────────────────────────────────
 """The suspicious-REFERENCE walk: collect, order, root, decide, account."""
 
@@ -151,7 +152,7 @@ def cached_method_summaries(module) -> dict:
     Fails:   never.
     Errors:  none of its own; an error from method_summaries propagates.
 
-    TWO consumers per build since gh #445 Stage 3 — the reference walk and the
+    TWO consumers per build — the reference walk and the
     loan analysis (`verify/loan_flow.py`) both ask what each callee's return
     borrows — and the dependency tables are the expensive ones (the kernel alone
     is ~1,000 bodies). Sharing the table is also what keeps ONE resolver: both
@@ -190,15 +191,13 @@ def walk(
     Mutates: `_SUMMARY_CACHE`, through cached_method_summaries.
     Fails:   never; a site it cannot decide is a CANNOT_DECIDE disposition in the Report.
     Errors:  WalkLost, carrying the site and the original exception, when deciding a site
-             raises (R2, a refusal); an error collecting sites or building the summaries or
+             raises (a refusal); an error collecting sites or building the summaries or
              body maps propagates unwrapped. Fires no diagnostic itself.
 
-    Firing is the caller's — since gh #445 that is `verify/driver.py`, through
-    `refwalk_shadow.fire_refusals` — so the walk stays a pure function of the program
-    that tests and the census can call without a reporter. The order is the one the plan
-    insisted on — `escape_flow` Part A proved 0 METHOD_LOCAL across the corpus BEFORE
-    E3040 was ever wired — and the census in the gh #445 report is this walk's version of
-    that evidence.
+    Firing is the caller's — `verify/driver.py`, through `refwalk_shadow.fire_refusals` —
+    so the walk stays a pure function of the program that tests and the census can call
+    without a reporter. The census is this walk's evidence, as `escape_flow`'s proof of
+    0 METHOD_LOCAL across the corpus is that walk's.
     """
     from .report import account
 
@@ -269,7 +268,7 @@ def walk(
             ex = getattr(cl, "extends", None)
             if ex is not None:
                 # `Queue EXTENDS Stack[T]` arrives as `TypeId(name='Stack<T>')` — the
-                # C++ SPELLING, same #220 disease as the IMPLEMENTS edges, because
+                # C++ SPELLING, the same disease as the IMPLEMENTS edges, because
                 # TypeId has nowhere to put the arguments.
                 #
                 # Taking the text before `<` is acceptable HERE and is not acceptable
@@ -388,7 +387,7 @@ def walk(
                 _decide_one(s, bodies, summaries, deps, module_name, parents, _lookup, _fields)
             )
         except Exception as exc:
-            # LOST MID-WALK (R2) — and it has to be LOCATED. A defect in the walk
+            # LOST MID-WALK — and it has to be LOCATED. A defect in the walk
             # refuses the build now that the walk fires, so the refusal must point at
             # the reference it was holding when it fell over; a bare traceback names
             # the walk's line, never the developer's.
@@ -397,7 +396,7 @@ def walk(
 
 
 class WalkLost(Exception):
-    """The walk raised while deciding `site` — R2, "gets lost mid-walk".
+    """The walk raised while deciding `site` — it "gets lost mid-walk".
 
     Carries the site so the refusal is located, and the original exception as its
     `__cause__` so the defect itself is not lost behind the refusal it became.
@@ -639,8 +638,9 @@ def _origin_for(
              body's pipe_producers map, or None. bodies_lookup, fields_lookup, owner_class,
              parents: passed on to _callee_borrow.
     Returns: the Origin of the first `=@` binding of the site's name, rooted through local
-             aliases; a CALL is translated through the callee's summary, and a LOCAL that
-             comes back is rooted through this body's locals again.
+             aliases; a CALL is translated through the callee's summary, a LOCAL that
+             comes back is rooted through this body's locals again, and a CALL that
+             rooting lands on is asked in turn (callresolve.follow_calls).
     Mutates: nothing.
     Fails:   returns UNKNOWN, a refusal, when there is no CFG or no `=@` binding of the name,
              never an assumption of safety.
@@ -672,37 +672,52 @@ def _origin_for(
                 # The callee's own summary is resolved by the caller of `walk`, which
                 # holds the cross-module registry. Unresolved here means UNKNOWN —
                 # a refusal — never an assumption of safety.
-                callee = _callee_borrow(
-                    o.call,
-                    summaries,
-                    deps,
-                    module_name,
-                    cfg,
-                    bodies_lookup,
-                    fields_lookup,
-                    owner_class,
-                    parents,
-                )
-                got = resolve_call(o.call, callee, params)
+                #
                 # RE-ROOT WHAT THE CALLEE HANDED BACK — the step `return_borrow`
-                # already takes, missing here (gh #445). `resolve_call` translates a
-                # callee's SELF into the RECEIVER expression and roots it one hop, so
-                # `value =@ $RETURNED` after `b->lookupRef(...)` came back `LOCAL b`.
-                # `b` is a REFERENCE local — an ALIAS of `.buckets[idx]`, i.e. SELF —
-                # and its drop frees nothing. The block-keyed lifetime check happened
-                # to call that SAFE; the statement-ordered one, correctly, sees `b`
-                # dropped before `RETURN (value)`, and without this hop it reported
-                # `ChainedHashDictionary.lookup` as a dangle.
-                if got.kind == "LOCAL" and got.name:
-                    got = root_through_locals(
-                        ir.IrVarRef(name=got.name, binding=ir.Binding.LOCAL),
+                # also takes. `resolve_call` translates a callee's SELF into the
+                # RECEIVER expression and roots it one hop, so `value =@ $RETURNED`
+                # after `b->lookupRef(...)` comes back `LOCAL b`. `b` is a REFERENCE
+                # local — an ALIAS of `.buckets[idx]`, i.e. SELF — and its drop frees
+                # nothing. When that alias was itself bound from a call, the
+                # re-rooting lands on another CALL, and follow_calls asks that
+                # callee too.
+                from .callresolve import follow_calls
+
+                def _ask(call):
+                    """Does:    translates one call's result into this frame through its
+                             callee's summary.
+                    When:    follow_calls, for each CALL rooting lands on.
+                    Expects: call: the IrCall.
+                    Returns: resolve_call's Origin over _callee_borrow's summary.
+                    Mutates: nothing.
+                    Fails:   an unread callee comes back UNKNOWN, a refusal.
+                    Errors:  none of its own; an error from _callee_borrow propagates.
+                    """
+                    callee = _callee_borrow(
+                        call,
+                        summaries,
+                        deps,
+                        module_name,
+                        cfg,
+                        bodies_lookup,
+                        fields_lookup,
+                        owner_class,
+                        parents,
+                    )
+                    return resolve_call(call, callee, params)
+
+                return follow_calls(
+                    o,
+                    _ask,
+                    lambda name, lets=lets, writes=writes: root_through_locals(
+                        ir.IrVarRef(name=name, binding=ir.Binding.LOCAL),
                         params,
                         lets,
                         writes,
                         frozenset(),
                         pipes,
-                    )
-                return got
+                    ),
+                )
             return o
     return Origin("UNKNOWN")
 

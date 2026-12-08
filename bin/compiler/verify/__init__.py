@@ -11,15 +11,13 @@
 # cannot decide. It LAYERS on the structural passes (which stay in analyze/,
 # pre-build_ir, and guard build_ir's precondition) — it does not replace them.
 #
-# Design: docs/specifications-drafted/whole-program-memory-safety-design.md
-# (AMENDMENT 2026-07-07); companion substrate:
-# docs/c-backend-sketch/EVIR_SIDECAR_DESIGN.md (Part C).
-#
 # Import direction: verify -> evir, one-way (reads Ir* nodes), the same shape
 # cxx_emit already uses. evir imports nothing back; there is no cycle.
 #
 # Layers:
 #   ir_cfg         — Layer 1: the IR-keyed control-flow graph (walk substrate).
-#   ownership_flow — Layer 2: the move/consume lattice + (later) loans/escape.
-#   strong_dag     — Layer 3: the leak proof (later; Step 2+).
+#   ownership_flow — Layer 2: the move/consume lattice; loan_flow, escape_flow,
+#                    recovery_flow, retention_flow and the rest are its siblings.
+#   strong_dag     — Layer 3: the leak proof; not built yet.
+#   driver         — run_verify, the entry point that runs every layer.
 # ─────────────────────────────────────────────────────────────────────────────

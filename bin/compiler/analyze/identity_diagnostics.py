@@ -6,8 +6,7 @@
 
 """identity_diagnostics — enforce that `Identity` is compiler-only-constructible.
 
-`Identity` (the kernel reflection STRUCT, docs/specifications-drafted/
-identity-reflection-design.md) is produced *only* by the `IDENTITY(subject)`
+`Identity` (the kernel reflection STRUCT) is produced *only* by the `IDENTITY(subject)`
 keyword intrinsic. A developer may name the type (a variable, a return type,
 `Identity[]`) but may NOT construct one directly — a direct `CREATE Identity(...)`
 is E2140. Mirrors the Task/Future not-user-constructible rule (E4103/E4104).
@@ -19,29 +18,44 @@ intrinsic, and the kernel (which declares but never constructs Identity) is clea
 
 from __future__ import annotations
 
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired walk(s) below: dataclasses
 
 from compiler.common import ces
 from compiler.analyze.control_flow_scope import index_for
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired walk(s) below: CreateExpr
 
 _IDENTITY = "Identity"
 
 
 def _fire(code: int, src: str, line: int, at=None) -> None:
-    """Route through CES when live (real compile → raises), and always raise so
-    the pass-unit harness (ces._ces = None) can capture the code. Mirrors the
-    concurrent_scope_diagnostics `_fire` idiom."""
+    """Does:    reports a fatal diagnostic, then raises so a caller with no CES engine still sees
+             the code.
+    When:    run, on a direct `CREATE Identity(...)`; mirrors the concurrent_scope_diagnostics
+             `_fire` idiom.
+    Expects: code: the diagnostic number. src, line: its location. at: the node to span, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through the CES engine, fatal, so the build fails. With no engine (the
+             pass-unit harness sets ces._ces = None), a ValueError naming the line and the code.
+    """
     if ces._ces:
         ces._ces.report_fatal(code, src, line, at=at)
     raise ValueError(f"line {line}: E{code}")
 
 
 def record_class_identities(program) -> None:
-    """Every object class's own Identity facts, as `IDENTITY(<Class>)` reports them
-    (identity_facts.CLASS_IDENTITY): what its EvType descriptor points at, so a
-    runtime `IDENTITY(x)` through a lens returns the object's class (Q20). A
-    template's uninstantiated declaration has none; its instances do."""
+    """Does:    records every object class's own Identity facts, as `IDENTITY(<Class>)` reports
+             them: what its EvType descriptor points at, so a runtime `IDENTITY(x)` through a lens
+             returns the object's class (Q20).
+    When:    the analyzer pipeline's `class_identities` pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying its symbol tables.
+    Returns: nothing.
+    Mutates: identity_facts.CLASS_IDENTITY, the process-wide table: one entry per object class,
+             keyed by identity_facts.class_key.
+    Fails:   does nothing when the program has no symbol tables. Skips a template's uninstantiated
+             declaration (its instances are recorded instead), a class with no home module, and a
+             class whose kind is not an object-class kind.
+    Errors:  none of its own; an error computing a class's facts propagates.
+    """
     from compiler.common import identity_facts as _idf
     from compiler.common.ast_nodes import TypeRef
     from compiler.analyze.templates import uses as template_uses
@@ -63,11 +77,25 @@ def record_class_identities(program) -> None:
 
 
 def run(program, index=None) -> None:
+    """Does:    rejects a direct `CREATE Identity(...)`, since only the `IDENTITY(subject)`
+             intrinsic may build one, and reports every IDENTITY subject the expression typer could
+             not resolve.
+    When:    the analyzer pipeline's `identity_diagnostics` pass (pipeline_definition), after
+             expression typing.
+    Expects: program: the analyzed Program. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: records an IDENTITY_SUBJECT_LEGAL proof (acceptance.proof.vouch) for each IdentityExpr
+             whose subject the typer accepted.
+    Fails:   does nothing for E2141 when no CES engine is active.
+    Errors:  E2140 at the first `CREATE Identity(...)`, fatal, so the build fails. E2141 for each
+             subject in the symbol tables' `identity_bad_subjects` (a bare name that is neither a
+             value nor a known type), fatal, so the build fails; each RecoverableError is caught so
+             every bad subject is reported.
+    """
     default_src = getattr(program, "source_file", "") or ""
     # (a) forbid direct construction — E2140 (AST walk; report_fatal is a hard stop).
-    # Every CREATE in the program, off the shared node index (Phase 7 step 8 of
-    # the family sweep — step 9); the module-local reflective `_walk` it replaces
-    # reached the same set, through the classes only.
+    # Every CREATE in the program, off the shared node index; the module-local
+    # reflective `_walk` it replaces reached the same set, through the classes only.
     for entry in index_for(program, index, default_src).nodes_of_kind("CreateExpr"):
         node = entry.node
         cn = getattr(node, "class_name", "") or ""
@@ -77,7 +105,7 @@ def run(program, index=None) -> None:
     # recorded any bare subject that named neither a value nor a known type/
     # type-param; drain and fire here (this pass runs after expr typing).
     tables = getattr(program, "symbols", None)
-    # The positive branch (Phase 9 of 11, step 4): a subject the typer accepted.
+    # The positive branch: a subject the typer accepted.
     good = getattr(tables, "identity_good_subjects", None) if tables else None
     if good:
         from compiler.analyze.acceptance.obligations import IDENTITY_SUBJECT_LEGAL
@@ -95,29 +123,3 @@ def run(program, index=None) -> None:
                 ces._ces.report_fatal(2141, src or "", line or 0, 0)
             except RecoverableError:
                 pass
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the reflective walk E2140 used before the node index
-# (Phase 7 step 9); remove after a clean full-suite run.
-# for c in (getattr(program, "classes", None) or []):
-#     _walk(c, getattr(c, "source_file", "") or default_src)
-#
-# def _walk(node, src: str) -> None:
-#     """Recursive descent over the AST looking for `CREATE Identity(...)`. Recurses
-#     only into lists/tuples and dataclass nodes — strings/ints/dicts terminate."""
-#     if isinstance(node, CreateExpr):
-#         cn = getattr(node, "class_name", "") or ""
-#         bare = cn.rpartition("::")[2] if "::" in cn else cn
-#         if bare == _IDENTITY:
-#             _fire(2140, src, getattr(node, "line", 0) or 0, at=node)
-#         for a in (node.args or []):
-#             _walk(a, src)
-#         return
-#     if isinstance(node, (list, tuple)):
-#         for x in node:
-#             _walk(x, src)
-#         return
-#     if dataclasses.is_dataclass(node) and not isinstance(node, type):
-#         src = getattr(node, "source_file", "") or src
-#         for f in dataclasses.fields(node):
-#             _walk(getattr(node, f.name, None), src)

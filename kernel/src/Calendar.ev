@@ -1,6 +1,5 @@
 /*
- Calendar.ev — the proleptic Gregorian calendar in UTC: epoch milliseconds
- split into year-through-millisecond fields, and joined back.
+ Calendar.ev — the Calendar namespace, UTC epoch milliseconds to and from calendar fields.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,26 +9,22 @@
 MODULE ENVZN
 
 
-/// Kernel-internal. DateTime splits with it and DateTimeFactory joins with it.
+/// The proleptic Gregorian calendar in UTC: splits epoch milliseconds into
+/// year-through-millisecond fields and joins them back. DateTime and DateTimeFactory use it.
 ///
-/// The day arithmetic is Howard Hinnant's days_from_civil / civil_from_days,
-/// which needs no libc and has no failure value: a 400-year era is 146,097
-/// days, and counting years from 1 March puts the leap day last.
-///
-/// No operation here can overflow. A day number is at most |int64| / 86,400,000
-/// ≈ 1.07e11, and every product below is at most that times 146,097's
-/// complement or 153 — far inside int64 — so the split never PANICs, even for
-/// an epoch value outside [year 1, year 9999]: it answers in the proleptic
-/// calendar instead. The year of such a value is at most ≈ 2.9e8, inside int32.
+/// The day arithmetic is Howard Hinnant's days_from_civil / civil_from_days: a
+/// 400-year era is 146,097 days, and counting years from 1 March puts the leap day last.
+/// No step can overflow: a day number is at most about 1.07e11, so the split never
+/// PANICs, even for an epoch value outside years 1 to 9999.
 INTERNAL NAMESPACE Calendar {
 
     PRIVATE CONSTANT int64 MS_PER_DAY = 86400000
-    /// Days from 0000-03-01 to 1970-01-01.
+    // Days from 0000-03-01 to 1970-01-01.
     PRIVATE CONSTANT int64 EPOCH_SHIFT = 719468
     PRIVATE CONSTANT int64 DAYS_PER_ERA = 146097
 
 
-    /// TRUE when `year` has a 29 February.
+    /// Whether year has a 29 February.
     METHOD isLeapYear(int32 year) RETURNS boolean {
         IF year % 400 == 0 THEN {
             RETURN (TRUE)
@@ -41,7 +36,7 @@ INTERNAL NAMESPACE Calendar {
     }
 
 
-    /// The number of days in `month` (1..12) of `year`.
+    /// The number of days in month (1 to 12) of year.
     METHOD daysInMonth(int32 year, int32 month) RETURNS int32 {
         IF month == 2 THEN {
             IF isLeapYear(year) THEN {
@@ -56,7 +51,7 @@ INTERNAL NAMESPACE Calendar {
     }
 
 
-    /// Days from 1970-01-01 to year-month-day (days_from_civil). `year` ≥ 0.
+    /// The number of days from 1970-01-01 to year-month-day; year must be at least 0.
     METHOD daysFromCivil(int64 year, int64 month, int64 day) RETURNS int64 {
         int64 y = year
         IF month <= 2 THEN {
@@ -71,9 +66,7 @@ INTERNAL NAMESPACE Calendar {
     }
 
 
-    /// Split `epochMs` (UTC) into `out`'s seven fields. Every int64 value
-    /// splits: a negative one rounds toward the past, so -1 is 1969-12-31
-    /// 23:59:59.999.
+    /// Splits epochMs into out's seven fields; every value splits, and -1 is 1969-12-31 23:59:59.999.
     METHOD epochMsToFields(int64 epochMs, MUTABLE REFERENCE DateTimeFields out) {
         int64 days = epochMs / MS_PER_DAY
         int64 msOfDay = epochMs % MS_PER_DAY
@@ -81,7 +74,7 @@ INTERNAL NAMESPACE Calendar {
             msOfDay = msOfDay + MS_PER_DAY
             days = days - 1
         }
-        // civil_from_days
+        // civil_from_days.
         int64 shifted = days + EPOCH_SHIFT
         int64 era = shifted ~/ DAYS_PER_ERA
         int64 dayOfEra = shifted - era * DAYS_PER_ERA                 // [0, 146096]
@@ -105,10 +98,9 @@ INTERNAL NAMESPACE Calendar {
     }
 
 
-    /// Join the fields back into epoch ms, or NumericLimits.INT64_MIN when any
-    /// is out of range: year [1, 9999] (LOCKED), a day that exists in its month
-    /// (no 30 February), hour, minute, second (60 allowed — a leap second,
-    /// counted as the first second of the next minute) and millisecond.
+    /// Joins the fields into epoch milliseconds, or returns NumericLimits.INT64_MIN when one
+    /// is out of range: year 1 to 9999, a day its month has, or second above 60 (a leap
+    /// second 60 counts as the first second of the next minute).
     METHOD fieldsToEpochMs(int32 year, int32 month, int32 day, int32 hour, int32 minute,
                            int32 second, int32 millisecond) RETURNS int64 {
         int64 refused = NumericLimits.INT64_MIN

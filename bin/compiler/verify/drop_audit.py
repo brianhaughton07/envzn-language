@@ -5,11 +5,14 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# WHY THIS EXISTS. The C++ backend STRIPS every IrDrop (`cxx_emit/emitter/shell.py`
-# renders a drop-free view and relies on clang's RAII), so the emitted C++ is
-# correct no matter what the drop set says. Golden, smokes, negatives and the
-# battery therefore stay green through ANY drop defect — a missing drop, a doubled
-# drop, a drop of a moved-out local. Under LLVM there are no destructors and the
+# Module:   compiler.verify.drop_audit
+#
+# WHY THIS EXISTS. The C++ backend renders every IrDrop as a `// IrDrop <name>`
+# comment (`cxx_emit/emitter/stmt_return._s_IrDrop`) and relies on clang's RAII, so
+# the emitted C++ is correct no matter what the drop set says. Smokes, negatives
+# and the battery therefore stay green through ANY drop defect — a missing drop, a
+# doubled drop, a drop of a moved-out local — and golden shows it only as a moved
+# comment. Under LLVM there are no destructors and the
 # backend owes every one of them, so a frame that emits `ret` without its drops
 # LEAKS and a frame that drops twice is a double free.
 #
@@ -23,6 +26,8 @@
 # succeeds exactly when the "missing drop on an early-exit path" signature reaches
 # zero. A gate that starts red teaches nothing.
 # ─────────────────────────────────────────────────────────────────────────────
+"""The IrDrop placement ledger: an env-gated corpus instrument that records, never raises."""
+
 from __future__ import annotations
 
 import json
@@ -81,7 +86,7 @@ def _scan(stmts, lets: dict, drops: list) -> None:
     for s in stmts or ():
         # A method-body CONSTANT lowers to `static constexpr` storage, never a
         # heap value, so no drop is owed and none is placed. Counting it reported
-        # `CONSTANT int32[] PRIMES = [2, 3, 5]` as a never-dropped LEAK (2026-10-19).
+        # `CONSTANT int32[] PRIMES = [2, 3, 5]` as a never-dropped LEAK.
         if isinstance(s, ir.IrLet) and not getattr(s, "is_constant", False):
             lets.setdefault(s.name, s)
         elif isinstance(s, ir.IrDrop):
@@ -227,7 +232,7 @@ def _returned_vars(stmts) -> set:
         elif type(s).__name__ == "IrMultiReturn":
             vals = tuple(getattr(s, "values", ()) or ())
         for v in vals:
-            # Phase 4d.1: a returned scalar may arrive `IrCoerce`-wrapped (a
+            # A returned scalar may arrive `IrCoerce`-wrapped (a
             # widen/narrow into the declared return type) — peel it so a
             # wrapped `IrVarRef` is still named here. Harmless today (no
             # RETURN of a droppable OWNING local is ever a scalar crossing),
@@ -250,7 +255,7 @@ def _moved_into_call_vars(stmts) -> set:
     Returns: a set of local names passed as a bare IrVarRef (through any IrCoerce) in an
              argument whose stamped op has the TRANSFER effect; empty when there are none.
     Mutates: nothing.
-    Fails:   an argument past the end of a short `arg_ops` (the unstamped tail, the #7 gap)
+    Fails:   an argument past the end of a short `arg_ops` (the unstamped tail)
              is not counted as a transfer.
     Errors:  never.
 
@@ -360,8 +365,8 @@ def _moved_into_slot_vars(stmts) -> set:
     reported `moveSmoke`, the smoke that exists to prove moves work, as a leak. The field name
     was the whole difference, which is the argument for having one derivation instead of two.
 
-    `is_move` is stamped by D1 and marked INERT TO EMIT: inert to the C++ backend, where RAII
-    covers both cases, and decisive under LLVM, where one is a transfer and the other a leak.
+    `is_move` is stamped by move analysis and marked INERT TO EMIT: inert to the C++ backend, where
+    RAII covers both cases, and decisive under LLVM, where one is a transfer and the other a leak.
     """
     out: set = set()
     for s in stmts or ():
@@ -399,7 +404,7 @@ def _record(rows: list, owner_kind: str, mod: str, owner: str, name: str, body) 
     for d in drops:
         seen[d.var] = seen.get(d.var, 0) + 1
     for var, n in seen.items():
-        # `d.name` is an object held by the stack struct `d` (2026-09-28): the
+        # `d.name` is an object held by the stack struct `d`: the
         # struct owes no drop, the object in its field does.
         let = lets.get(var.split(".", 1)[0])
         binding = (
@@ -426,13 +431,13 @@ def _record(rows: list, owner_kind: str, mod: str, owner: str, name: str, body) 
         )
     # WHY `multi_drop` IS NOT TRIAGED PER ROW, and does not need to be.
     #
-    # It reached 1,195 corpus-wide once exits carried their own drops, which is a
-    # number too large to read. A `multi_tail_drop` signature was built on
-    # 2026-08-26 to split it — EXIT drops (emitted before a terminator, each on a
-    # different jump path) from TAIL drops (a statement list's textual end) — on
-    # the theory that two TAIL drops for one var would share a path.
+    # It reached 1,195 corpus-wide once exits carried their own drops, which is a number
+    # too large to read. A `multi_tail_drop` signature could split it — EXIT drops
+    # (emitted before a terminator, each on a different jump path) from TAIL drops (a
+    # statement list's textual end) — on the theory that two TAIL drops for one var
+    # would share a path.
     #
-    # WITHDRAWN, because that shape is structurally impossible for one BINDING:
+    # It does not exist, because that shape is structurally impossible for one BINDING:
     # a `let` belongs to exactly one frame, that frame emits at most one tail
     # drop, and every exit drop sits on the jump path of a distinct terminator.
     # Two tail drops for one NAME are therefore always two different bindings in
@@ -558,9 +563,8 @@ def audit_module(module, mod_name: str = "") -> None:
                 _record(rows, "class", mod, c.id.name, "<init>", ii.body)
             if getattr(c, "cleanup", None):
                 _record(rows, "class", mod, c.id.name, "<cleanup>", c.cleanup)
-        # The two bodies `_map_module_bodies` did not reach until 2026-08-24 —
-        # recorded separately so the coverage they gained is measurable, not merely
-        # asserted.
+        # The two kinds of body `_map_module_bodies` reaches beyond classes —
+        # recorded separately so their coverage is measurable, not merely asserted.
         for n in getattr(module, "namespaces", ()) or ():
             for m in n.methods:
                 _record(rows, "namespace", mod, n.id.name, m.name, m.body)

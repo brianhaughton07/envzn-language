@@ -5,26 +5,24 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Step 45: landed definitional layer. INERT until build_ir (step 46) constructs
-# these nodes and the `evir` emit-backend (currently the evir_not_ready stub)
-# consumes them. Design: evir-step2-design/DESIGN.md §2.
+# build_ir stamps a ResolvedType on every EvIR node and cxx_emit lowers it; the
+# analyzer reads it too.
 #
 # `ResolvedType` replaces the dual-purpose `ast_nodes.TypeRef` (which is BOTH a
-# parser-written syntactic annotation AND an inferred type, physically aliased —
-# IMPLIED_IR §3/§6.1). Here the type is:
+# parser-written syntactic annotation AND an inferred type, physically aliased).
+# Here the type is:
 #   • frozen + hashable  (safe to attach to every IR node and dedup)
 #   • canonical          (one object per distinct semantic type)
 #   • structural         (the TypeRef flag-soup — is_array / is_optional / is_sso /
 #                         fixed_dims / is_reference / is_mutable_reference — is
 #                         resolved ONCE into a recursive wrapper tree and the flags
-#                         are dropped, per IR_DESIGN §2)
+#                         are dropped)
 #   • total              (there is no `TypeRef("?")` UNKNOWN sentinel; build_ir
 #                         FAILS with a located diagnostic before producing a
-#                         ResolvedType-less node — IR_DESIGN §3)
+#                         ResolvedType-less node)
 #
-# The C++ lowering of every shape here is reproduced byte-for-byte by
-# `evir/type_lowering.py` (whose branch table mirrors bin/compiler/emit/
-# type_lowering.py:296 `lower_storage`).
+# The C++ lowering of every shape here is `cxx_emit/type_lowering.py`
+# (`lower_storage` and its siblings).
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -49,19 +47,19 @@ class TypeId:
     `FOREIGN` for a FOREIGN TYPE / FOREIGN BIND handle. `is_declared` tells a real
     module from a marker.
 
-    IDENTITY is `(name, module)` only — `namespace` is `compare=False` (#48 #4).
+    IDENTITY is `(name, module)` only — `namespace` is `compare=False`.
     The namespace is the C++ *qualifier*, which is functionally derived from the
     module (a dep's types all carry that dep's namespace); it varies only in
     REPRESENTATION (None vs "" vs the real string) at the many mint sites, so
     including it in eq/hash made a qualified `CREATE mda::Foo` (namespace="mda")
-    miss its own decl `TypeId` (namespace=None) — a silent universe-dict miss (the
-    Bug #303 class). Dropping it from eq/hash unifies them; the VALUE stays stored
+    miss its own decl `TypeId` (namespace=None) — a silent universe-dict miss.
+    Dropping it from eq/hash unifies them; the VALUE stays stored
     and readable for lowering (`type_lowering._cxx_name`, the codec-synth qualifiers)."""
 
     name: str
     namespace: str | None = field(
         default=None, compare=False
-    )  # C++ qualifier (identity-EXCLUDED, #4)
+    )  # C++ qualifier (identity-EXCLUDED: not in eq/hash)
     module: str | None = None  # origin module — was SymbolTables.declared_in
 
 
@@ -108,8 +106,8 @@ class TypeKind(Enum):
     FOREIGN_CONCRETE = auto()  # FOREIGN_TYPE BIND (cpp) Name  → cpp_type*  (text on the decl)
     CXX_RESERVED = (
         auto()
-    )  # _cxxmutex / _cxxcondvar / _cxxsetiter / _cxxmapiter (_cxxrawthread retired 2026-11-06)
-    # ── kinds the analyzer resolves (Phase 8 of 11, step 3; experiment E9c) ─────
+    )  # _cxxmutex / _cxxcondvar / _cxxsetiter / _cxxmapiter — the C++-only reserved types
+    # ── kinds the analyzer resolves ────────────────────────────────────────────
     # The default resolver read each of these as a TYPE_PARAM "by elimination";
     # strict resolution names them. None of them is a value type, so none lowers.
     NAMESPACE = auto()  # a NAMESPACE named as a type (the receiver of a static call)
@@ -129,7 +127,7 @@ class TypeKind(Enum):
     # starts at N elements — the same type, pre-sized, NOT a different one
     # and NOT a small-buffer optimization (that was removed; the name
     # outlived it and kept implying an inline buffer that no longer
-    # exists). Renamed from SBO_ARRAY 2026-09-16 for exactly that reason:
+    # exists). Renamed from SBO_ARRAY for exactly that reason:
     # anything that treats this kind as distinct from ARRAY is a bug —
     # see `_ovl_key`, where keying them apart silently resolved
     # `CREATE DynamicString(.data)` to the wrong constructor.
@@ -158,11 +156,10 @@ class RefShape(Enum):
 
 class ValueShape(Enum):
     """The C++ REPRESENTATION shape an expression's result value takes at its
-    use site — DESIGN_QUEUE #48. Decided ONCE upstream (build_ir) from the node's
+    use site. Decided ONCE upstream (build_ir) from the node's
     `type` (kind/ref_shape) + TypeUniverse predicates + `IrCall.returns_reference`,
     and STORED on the node, so the emitter READS a value's shape instead of the
-    ~40 scattered sites each re-deriving it (the borrow-ABI-flip ripple family,
-    #263/#291/#292/#299/#300/#302/#303/#305). The object-shape adapter
+    ~40 scattered sites each re-deriving it. The object-shape adapter
     (`_emit_borrow_arg`) bridges producer-shape → consumer-required-shape; this
     field is what tells it the producer shape without guessing.
 
@@ -242,7 +239,7 @@ class ResolvedType:
     # Unlike `blit` they travel in the sidecar — a reader of the `.evir` is
     # exactly who needs them.
     #
-    # `symbol` — the §9 type symbol of a DECLARED type (CLASS, VALUE_CLASS,
+    # `symbol` — the type symbol of a DECLARED type (CLASS, VALUE_CLASS,
     # STRUCT, INTERFACE, ENUM, and a template instance, which is a CLASS):
     # `ENVZN:String`, `ENVZN:Array[ENVZN:String]`, the same `type-symbol` every
     # method symbol begins with (`common/method_symbol.type_symbol`). None for
@@ -284,7 +281,7 @@ class ResolvedType:
                  decoder.
         Expects: nothing beyond the fields already set.
         Returns: nothing.
-        Mutates: self.symbol: the §9 type symbol (common/method_symbol.type_symbol) for a declared
+        Mutates: self.symbol: the type symbol (common/method_symbol.type_symbol) for a declared
                  CLASS, VALUE_CLASS, STRUCT, INTERFACE or ENUM, else None. self.backing: the kernel
                  value class (`TypeId(name, module="ENVZN")`) for a value-class-backed primitive,
                  else None. Both are written through the frozen wall with `object.__setattr__`.
@@ -435,7 +432,7 @@ def array_of(elem: ResolvedType) -> ResolvedType:
 
 
 def ndarray_of(elem: ResolvedType, dims) -> ResolvedType:
-    """Does:    builds a dense N-dimensional array type (#31) of an element type.
+    """Does:    builds a dense N-dimensional array type of an element type.
     When:    common/type_resolution, resolving an N-D TypeRef; build_ir's lower_expr.
     Expects: elem: the element's ResolvedType. dims: an iterable of Dim, one per axis, so rank ==
              len(dims); `Dim(value=None)` for an axis whose extent is not a type-level fact.

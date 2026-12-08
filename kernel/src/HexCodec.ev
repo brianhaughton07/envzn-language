@@ -1,19 +1,23 @@
-// HexCodec.ev — hexadecimal text<->bytes encoding. These are parameterized,
-// multi-form transforms (a separator arg; the (ByteBuffer,String) shape would
-// also collide with TextConverter's operator key), so they are NOT AS/INTO
-// operators — they live in a NAMESPACE of free functions (no instance), called
-// as `HexCodec.toHex(bb)`.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
+/*
+ HexCodec.ev — the HexCodec namespace, bytes to and from hexadecimal text.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+/// Bytes as hexadecimal text and back, such as "3F 40 6A". Choose it to show
+/// or read binary data; Formatter uses it for a binary argument.
+///
+/// These take a separator, so they are named functions rather than `INTO`.
 NAMESPACE HexCodec {
 
-    /// ByteBuffer -> hex string with " " between bytes. Empty buffer returns
-    /// "". Each byte becomes two uppercase hex digits.
+    /// Returns bb as two upper-case hex digits per byte, separated by spaces.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD toHex(REFERENCE ByteBuffer bb) RETURNS String {
         DynamicString result := CREATE DynamicString()
         int64 n = bb->size()
@@ -34,8 +38,8 @@ NAMESPACE HexCodec {
         RETURN (result->toString())
     }
 
-    /// ByteBuffer -> hex string with caller-chosen separator. Pass "" for
-    /// compact ("3F406A"), " " for canonical ("3F 40 6A"), ":" for MAC-style.
+    /// As toHex(bb), with separator between bytes: "" gives "3F406A" and ":"
+    /// gives "3F:40:6A".
     METHOD toHex(REFERENCE ByteBuffer bb, REFERENCE String separator) RETURNS String {
         DynamicString result := CREATE DynamicString()
         int64 n = bb->size()
@@ -56,9 +60,10 @@ NAMESPACE HexCodec {
         RETURN (result->toString())
     }
 
-    /// Single-byte hex form. Used by the kernel print/stringify dispatch as the
-    /// default formatter for the `binary` primitive (Bug #56). Returns exactly
-    /// two uppercase characters (e.g. "3F" for 0x3F, "00" for zero).
+    /// Returns one byte as two upper-case hex digits, such as "3F" or "00".
+    /// Printing a `binary` value uses it.
+    ///
+    /// Fails:   never.
     METHOD toHex(binary b) RETURNS String {
         DynamicString result := CREATE DynamicString()
         char32 hi = hexDigitOf((b RSHIFT 4) BAND 0x0F)
@@ -68,10 +73,7 @@ NAMESPACE HexCodec {
         RETURN (result->toString())
     }
 
-    /// ASCII hex digit (0..9 -> '0'..'9', 10..15 -> 'A'..'F'). Callers mask the
-    /// input to 0..15, so the out-of-range floor is just defensive.
-    /// The ASCII hex DIGIT for a nibble — a character, not a byte, which is why
-    /// the return is char32 and the two call sites need no conversion.
+    /// The upper-case hex digit for a nibble, 0 to 15.
     PRIVATE METHOD hexDigitOf(binary nibble) RETURNS char32 {
         IF nibble < 0x0A THEN {
             RETURN ((0x30 + nibble) INTO char32)
@@ -79,12 +81,14 @@ NAMESPACE HexCodec {
         RETURN ((0x41 + (nibble - 0x0A)) INTO char32)
     }
 
-    /// Hex string -> ByteBuffer. Accepts upper/lowercase hex digits; ignores
-    /// ASCII whitespace and standard separators (" ", ":", "-") so canonical /
-    /// MAC / UUID formats round-trip. Pipe-XOR — FAILURE on any non-hex
-    /// non-separator character or an odd digit count.
+    /// Reads hex text as bytes. Digits may be either case; space, tab, LF, CR,
+    /// `:` and `-` are skipped, so spaced, MAC and UUID forms all read.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE on any other character, or an odd number of
+    ///          digits.
     METHOD fromHex(REFERENCE String s) RETURNS (ByteBuffer result | STATUS status) {
-        // E2082: the value slot must be populated before any RETURN.
+        // The value slot must be set before any RETURN (E2082).
         result := CREATE ByteBuffer()
         DynamicByteBuffer acc := CREATE DynamicByteBuffer()
         ByteBuffer bytes := s INTO ByteBuffer
@@ -94,28 +98,19 @@ NAMESPACE HexCodec {
         WHILE it->hasNext() DO {
             IF it->nextValue() THEN {
                 binary c = $RETURNED
-                // Sentinel 0xFF marks a separator (skip); valid digits are 0x00..0x0F.
+                // 0xFF marks a separator; a digit is 0x00..0x0F.
                 binary v = 0xFF
                 IF (c >= 0x30) AND (c <= 0x39) {
-                    // The difference IS a nibble, so mask it: that makes the
-                    // narrowing back into the octet PROVABLE, which is what lets
-                    // it stay implicit (docs/CONVERSIONS.md 2e.i).
+                    // Masking to a nibble makes the narrowing to binary provably safe.
                     v = (c - 0x30) BAND 0x0F     // '0'..'9' -> 0..9
                 }
                 ELSE IF (c >= 0x41) AND (c <= 0x46) {
-                    // The difference IS a nibble, so mask it: that makes the
-                    // narrowing back into the octet PROVABLE, which is what lets
-                    // it stay implicit (docs/CONVERSIONS.md 2e.i).
                     v = (c - 0x37) BAND 0x0F     // 'A'..'F' -> 10..15
                 }
                 ELSE IF (c >= 0x61) AND (c <= 0x66) {
-                    // The difference IS a nibble, so mask it: that makes the
-                    // narrowing back into the octet PROVABLE, which is what lets
-                    // it stay implicit (docs/CONVERSIONS.md 2e.i).
                     v = (c - 0x57) BAND 0x0F     // 'a'..'f' -> 10..15
                 }
                 ELSE IF ((((c == 0x20) OR (c == 0x09)) OR ((c == 0x0A) OR (c == 0x0D))) OR ((c == 0x3A) OR (c == 0x2D))) {
-                    // separator: space / \t / \n / \r / ':' / '-' — skip
                     v = 0xFF
                 }
                 ELSE {

@@ -36,20 +36,25 @@ from ..escape_flow import _peel
 class Origin:
     """Where a borrow comes from.
 
-    `kind` ∈ {SELF, PARAM, LOCAL, CALL, UNKNOWN}. `name` is the local or parameter
-    name; `index` the parameter position (what a caller has to discharge against);
-    `call` the node rooting stopped at, for step 3b to resolve.
+    `kind` ∈ {SELF, PARAM, LOCAL, CALL, UNKNOWN} as rooted here, plus the kinds a
+    callee summary carries: NONE (borrows nothing that can die — an owned return, a
+    CONSTANT, an IDENTITY static), DANGLING (already decided; the finding propagates),
+    TYPE_PARAM (a type-parameter receiver: nothing to follow yet) and RECV_OR_ARGS
+    (the callee could not be named; the worst root among receiver and arguments).
+    `name` is the local or parameter name; `index` the parameter position (what a
+    caller has to discharge against); `call` the node rooting stopped at, for step 3b
+    to resolve.
     """
 
     kind: str
     name: "str | None" = None
     index: "int | None" = None
     call: object = None
-    # WHY an UNKNOWN is unknown, when the cause is a CALLEE (gh #445). The firing
-    # step has to choose between two refusal codes (§10): E3045 when the verdict
+    # WHY an UNKNOWN is unknown, when the cause is a CALLEE. The firing
+    # step has to choose between two refusal codes: E3045 when the verdict
     # rests on a callee whose body or summary could not be read, E3046 when the walk
     # could not name the owner in THIS frame. Reading that back out of a message
-    # string would be the guess the design forbids, so the fact rides on the origin
+    # string would be a guess, so the fact rides on the origin
     # from the one place that knows it — `resolve_call`. `None` everywhere else.
     cause: "str | None" = None
 
@@ -139,11 +144,11 @@ def root_origin(expr, param_names=(), pipes=None) -> Origin:
         if isinstance(cur, ir.IrFieldRead):
             cur = cur.obj
             continue
-        # `m[i, j]` — the N-D subscript is its OWN node (#31), not an `IrIndex`, and
-        # it roots the same way: a cell lives exactly as long as its array. Missing
-        # until gh #445 made the walk fire, at which point
-        # `diagnostics/core GridOps.readStrings` (`REFERENCE String a =@ m[0, 0]`)
-        # rooted to UNKNOWN and refused a module that borrows from a parameter.
+        # `m[i, j]` — the N-D subscript is its OWN node, not an `IrIndex`, and
+        # it roots the same way: a cell lives exactly as long as its array. Without
+        # this arm `diagnostics/core GridOps.readStrings` (`REFERENCE String a =@
+        # m[0, 0]`) roots to UNKNOWN and refuses a module that borrows from a
+        # parameter.
         if isinstance(cur, (ir.IrIndex, ir.IrMultiIndex, ir.IrProvenReadAt, ir.IrProvenWriteAt)):
             cur = cur.obj
             continue
@@ -155,7 +160,7 @@ def root_origin(expr, param_names=(), pipes=None) -> Origin:
         if isinstance(cur, ir.IrAddressOf):
             cur = getattr(cur, "value", None) or getattr(cur, "operand", None)
             continue
-        # A view of a fixed array roots in the array whose cells it views (§19.2).
+        # A view of a fixed array roots in the array whose cells it views.
         if isinstance(cur, ir.IrArrayView):
             cur = cur.cells
             continue
@@ -181,7 +186,7 @@ def root_origin(expr, param_names=(), pipes=None) -> Origin:
         if isinstance(cur, ir.IrCall):
             return Origin("CALL", call=cur)
         if isinstance(cur, ir.IrStaticValue):
-            # An IDENTITY static (serde design §4.2 A13): one instance built once and
+            # An IDENTITY static: one instance built once and
             # alive for the whole program. A borrow of it borrows nothing that can die.
             return Origin("NONE")
         if isinstance(cur, (ir.IrCreate, ir.IrIdentityThroughLens)):

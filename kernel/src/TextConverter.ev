@@ -1,8 +1,5 @@
 /*
- TextConverter.ev — CONVERSIONS host for the String ↔ ByteBuffer hard line.
- The `AS`/`INTO` surface over the kernel's text/binary
- boundary, and its implementation — the UTF-8 encode/decode logic lives here in
- the operators (and the shared encoder helper), not delegated elsewhere.
+ TextConverter.ev — the INTO conversions between text and UTF-8 bytes.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,26 +8,18 @@
 
 MODULE ENVZN
 
-/// CONVERSIONS host for the String ↔ ByteBuffer hard line. The `AS`/`INTO` surface over the kernel's text/binary boundary, and its implementation — the UTF-8 encode/decode logic lives here in the operators (and the shared encoder helper), not delegated elsewhere.
+/// The INTO conversions across the text and binary boundary, all in UTF-8:
+/// String to ByteBuffer and back, and UTF-8 code units to code points or bytes.
 ///
-/// Asymmetry (by design):
-///   String INTO ByteBuffer  — lossless, total    (every code point UTF-8 encodes)
-///   ByteBuffer INTO String  — lossless, fallible  (arbitrary bytes may not be
-///                                                  valid UTF-8 → FAILURE; each
-///                                                  decoded code point also passes
-///                                                  the Tier-1 text check)
-///   char8[] INTO char32[]   — lossless, fallible  (UTF-8 code units → code points;
-///                                                  malformed → FAILURE)
-///   char8[] INTO binary[]   — lossless, total     (each code unit as its octet)
-///
-/// `INTO` here assumes UTF-8 — the canonical text encoding. Other encodings, and
-/// the hex/base64 transforms, are parameterized and stay as named functions on
-/// the Converter and Codec classes (out of scope for single-source/single-target AS/INTO operators).
+/// Encoding text always succeeds; decoding bytes fails on malformed UTF-8 or
+/// on a code point that is not valid text. Other encodings, hex and Base64
+/// take parameters, so they are named functions on the codec namespaces.
 CONVERSIONS TextConverter {
 
-    /// String → ByteBuffer (UTF-8 bytes; lossless, total). The kernel's one encoder
-    /// (through TextEncoding) writes straight into the buffer, sized for one byte per
-    /// code point up front.
+    /// Encodes a String as its UTF-8 bytes.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     OPERATOR INTO (FROM String s) RETURNS ByteBuffer {
         int64 n = s->length()
         binary[] out := CREATE(n)
@@ -39,28 +28,18 @@ CONVERSIONS TextConverter {
         RETURN (bb)
     }
 
-    /// ByteBuffer → String (UTF-8 decode; lossless, fallible). Every code point
-    /// must decode as well-formed UTF-8 AND pass the Tier-1 text check. Rebuilt
-    /// through DynamicString — whose append(char32) enforces that check — so a
-    /// String can never carry non-text content. All-or-nothing: the first bad
-    /// code point aborts with FAILURE.
+    /// Decodes UTF-8 bytes as a String, all or nothing.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the bytes are not well-formed UTF-8, or a
+    ///          code point is a surrogate, noncharacter or control code point.
     OPERATOR INTO (FROM ByteBuffer bb) RETURNS (String result | STATUS status) {
-        // `size()` returns int64; declaring the length at its own width is what
-        // the String→ByteBuffer twin above already does (`int64 n = s->length()`).
-        // It was `int32 n` here, a silent narrowing of a buffer length — the one
-        // shape the memory-safety floor refuses (2026-09-10).
         int64 n = bb->size()
-        // ASCII fast path: when every byte is a *text-valid* ASCII code point —
-        // printable 0x20..0x7E or whitespace 0x09..0x0D (the same Tier-1 set
-        // isStringSafeCodePoint admits below 0x80) — the whole buffer is one bulk
-        // char8→char32 widen (vectorized): no UTFCodec, no per-char append, no
-        // toString snapshot. Bytes that are non-ASCII OR invalid-text ASCII (NUL,
-        // DEL, other C0 controls) drop to the full validated path below, which
-        // accepts well-formed multibyte UTF-8 and rejects junk. The gate scan
-        // reads through bb[ci] (ByteBuffer's backing is PRIVATE), the widen reads
-        // bb->data().
+        // Fast path: when every byte is printable ASCII or whitespace 0x09..0x0D,
+        // the text-valid set below 0x80, each byte is its own code point. Any
+        // other byte takes the validating decode below.
         boolean ascii = TRUE
-        int32 ci = 0
+        int64 ci = 0
         WHILE ascii AND (ci < n) DO {
             binary gb = bb[ci]
             boolean ok = ((gb >= 0x20) AND (gb <= 0x7E)) OR ((gb >= 0x09) AND (gb <= 0x0D))
@@ -72,31 +51,23 @@ CONVERSIONS TextConverter {
             FOR i = 0 UNTIL n {
                 cps[cps.length] = bb[i] INTO char32
             }
-            // The OWNING INIT: `cps` was built for this String and is not read
-            // again, so it moves in. `CREATE String(cps)` (the REFERENCE INIT)
-            // copied it a second time.
+            // The owning INIT takes cps without a second copy.
             result := CREATE String(cps, n)
             RETURN (result)
         }
-        // Non-ASCII: full UTF-8 decode through the Tier-1-checked builder.
+        // Decode, then check each code point is valid text.
         char8[] units := CREATE(n)
         FOR i = 0 UNTIL n {
             binary b = bb[i]
-            // An octet is a bit pattern, not a number: the `binary INTO char8`
-            // operator is where it becomes a code unit. `units[i] = b` said it
-            // silently (2026-09-10).
+            // An octet becomes a code unit only through `INTO char8`.
             units[i] = b INTO char8
         }
         IF UTFCodec.encodeToUTF32(units) THEN {
             char32[] cps := $RETURNED
-            // The Tier-1 text check `DynamicString.append(char32)` applies, with
-            // its message, on each decoded code point; then the decoded array
-            // moves into the String (owning INIT) instead of being appended into
-            // a builder and copied out again by `toString()`.
             int64 m = cps.length
             FOR j = 0 UNTIL m {
                 IF NOT UTFCodec.isStringSafeCodePoint(cps[j]) THEN {
-                    status = FAILURE("DynamicString.append: code point is not valid text (noncharacter, surrogate, or control)")
+                    status = FAILURE("conversion ByteBuffer->String: code point is not valid text (noncharacter, surrogate, or control)")
                     RETURN (status)
                 }
             }
@@ -107,13 +78,14 @@ CONVERSIONS TextConverter {
         RETURN (status)
     }
 
-    /// char8[] → char32[] (UTF-8 decode; lossless, fallible). The code units are
-    /// decoded as UTF-8, one code point per slot; a malformed sequence is FAILURE.
-    /// It is the bridge from raw UTF-8 code units to text:
+    /// Decodes UTF-8 code units as code points, one per slot:
     ///     IF units INTO char32[] THEN {
     ///         char32[] buffer := $RETURNED
     ///         String s := CREATE String(buffer)
     ///     }
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when the units are not well-formed UTF-8.
     OPERATOR INTO (FROM char8[] units) RETURNS (char32[] result | STATUS status) {
         IF UTFCodec.encodeToUTF32(units) THEN {
             char32[] cps := $RETURNED
@@ -124,10 +96,12 @@ CONVERSIONS TextConverter {
         RETURN (status)
     }
 
-    /// char8[] → binary[] (lossless, total). Each UTF-8 code unit becomes the octet
-    /// it is, so any char8[] converts. It is the bridge from code units to bytes:
+    /// Copies UTF-8 code units as bytes, each unit the octet it is:
     ///     binary[] buffer2 := (units INTO binary[])
     ///     ByteBuffer bb := CREATE ByteBuffer(buffer2)
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     OPERATOR INTO (FROM char8[] units) RETURNS binary[] {
         int64 n = units.length
         binary[] out := CREATE(n)

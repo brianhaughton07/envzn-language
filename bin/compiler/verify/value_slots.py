@@ -10,8 +10,8 @@
 # opens, every cell of an N-D array, every cell of a `T[N]`. For a value class
 # that default is its zero-argument INIT, or, with no INIT at all, its fields'
 # own defaults. A value class whose every INIT takes arguments has no default,
-# so it cannot be an array element (Brian, 2026-11-10: zeroed bytes are not a
-# value of it, and since value classes are tagged, not even the tag is right).
+# so it cannot be an array element (zeroed bytes are not a value of it, and since
+# value classes are tagged, not even the tag is right).
 #
 # Judged on the EvIR, where every template instance the module uses is a
 # concrete class: `Array[Money]` arrives as a class with a `Money[]` field, so

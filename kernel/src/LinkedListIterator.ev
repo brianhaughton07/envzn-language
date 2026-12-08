@@ -1,5 +1,5 @@
 /*
- LinkedListIterator.ev — concrete BidirectionalIterator OF T for
+ LinkedListIterator.ev — the LinkedListIterator[T] class, the iterator over a
  LinkedList[T].
 
  The Data Science Group, LLC (c) 2026
@@ -10,101 +10,29 @@
 MODULE ENVZN
 
 
-/// Concrete BidirectionalIterator OF T for LinkedList[T].
+/// The iterator LinkedList[T]->iterator() returns: walks the elements
+/// front to back.
 ///
-/// A LinkedList[T]'s `->iterator()` method yields a fresh
-/// LinkedListIterator[T] positioned at the first user node (or at
-/// the ender sentinel if the list is empty). Multiple iterators on
-/// the same list are independent (each has its own cursor REFERENCE);
-/// the source list is locked against mutation while any iterator is
-/// held (per §Iterator's mutation-lock rule).
-///
-/// ──────────────────────────────────────────────────────────────────
-/// CURSOR MODEL
-/// ──────────────────────────────────────────────────────────────────
-///
-/// The cursor REFERENCEs the node "about to be read" by the next
-/// forward operation. Valid cursor positions:
-///
-///   - Any user node (id ≥ 2): peek/next reads this node's value.
-///   - The ender sentinel (id = 1): the off-the-end position;
-///     hasNext is false, peek/next return EMPTY.
-///
-/// The cursor never sits at the head sentinel (id = 0). Stepping
-/// backward stops at the first user node — going further would land
-/// at head (which has no readable value), so hasPrevious returns
-/// false there and previous/skipBack return EMPTY without moving.
-///
-/// For an empty list, the cursor starts at the ender; both hasNext
-/// and hasPrevious are false.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// SAFETY
-/// ──────────────────────────────────────────────────────────────────
-///
-/// - `source_head_node_ref` is a REFERENCE to the source list's
-///   head sentinel. Set in INIT from a by-`&` parameter; satisfies
-///   §REFERENCE structural condition 2 (mutation-locked at INIT) —
-///   the mutation lock prevents append/prepend/pop on the source
-///   while any iterator exists.
-/// - `cursor_ref` is a REFERENCE to a node owned by the source
-///   list's `_head` chain. Safe under condition 1 (ownership-
-///   reachable from SELF via the validated source-head REFERENCE).
-/// - The mutation lock guarantees the cursor's referent cannot be
-///   deleted out from under the iterator — no dangling.
-///
-/// ──────────────────────────────────────────────────────────────────
-/// SKIP / SKIP-BACK BOUNDS
-/// ──────────────────────────────────────────────────────────────────
-///
-/// - `skip(n)` walks forward; on overshoot the cursor lands on the
-///   ender sentinel (a valid cursor position) and EMPTY is returned.
-///   No rollback needed — landing on the ender keeps the cursor
-///   model intact.
-/// - `skipBack(n)` walks backward; on underflow the cursor stops at
-///   the first user node (the position whose `_prev_ref.id == 0`)
-///   and EMPTY is returned. The check is *peek-before-step* so the
-///   cursor never lands on the head sentinel — preserving the
-///   "cursor never at head" invariant.
-///
-/// No local REFERENCE-typed variables are used (REFERENCE is
-/// restricted to class instance fields per Bug #29 V1; non-owning
-/// local handles use Bug #30's `=@` operator instead). The cursor
-/// field is the walker.
+/// It is forward-only, since the list links only forward; copy the list to an
+/// Array to walk it backward. It borrows the list, which cannot change while it
+/// is held.
 TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
 FINAL CLASS LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
 
-    // 2.0 migration (2026-05-14): LinkedListIterator now implements
-    // only ReferenceIterator OF T (forward-only). BidirectionalIterator's
-    // previous() / skipBack() / hasPrevious() were dropped because
-    // 2.0's REFERENCE-field-is-read-only rule precludes per-node
-    // back-pointers, and walking from head for every backward step
-    // is unattractive. Downstream consumers needing reverse iteration
-    // should clone the list to an Array (which has a cursor-based
-    // ArrayIterator).
-
-    // Non-owning REFERENCE to the source list's head sentinel.
-    // Set in INIT from a mutation-locked parameter (§REFERENCE
-    // condition 2). Never reassigned. Holding this reference also
-    // pins the source LinkedList against mutation for the
-    // iterator's declaring-block lifetime.
+    // The source list's head sentinel, borrowed for the iterator's life.
     PRIVATE REFERENCE LinkedListNode[T] source_head_node_ref
 
-    // Non-owning REFERENCE to the node about to be read by the
-    // next forward operation. Reassigned by every navigation
-    // method via `=@`. Always points at either a user node
-    // (id ≥ 2) or the ender sentinel (id = 1); never at the
-    // head sentinel.
+    // The node the next forward step reads: an element node, or the ender
+    // (id 1) at the end. Never the head sentinel.
     PRIVATE REFERENCE LinkedListNode[T] cursor_ref
 
 
+    /// Creates an iterator at the first element of the list whose head
+    /// sentinel is source_head_node.
     INIT(REFERENCE LinkedListNode[T] source_head_node) {
         .source_head_node_ref =@ source_head_node
 
-        // Cursor starts at head.next — first user node, or the
-        // ender if the list is empty. Either way, IS VALID. ELSE
-        // arm is unreachable on a well-formed source list; ASSERT
-        // fires in dev only, INIT can't return STATUS.
+        // Start at the first node, or at the ender when the list is empty.
         IF source_head_node.next IS VALID THEN {
             .cursor_ref =@ source_head_node.next
         }
@@ -115,19 +43,23 @@ FINAL CLASS LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
 
 
     CLEANUP {
-        // No-op. Both REFERENCEs hold non-owning pointers with no
-        // resource to release. The mutation lock on the source
-        // LinkedList is lifted when this iterator's declaring
-        // block exits.
+        // Nothing to do: the iterator owns nothing.
     }
 
 
+    /// Whether an element remains ahead of the cursor.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
-        // Cursor is at end iff it's the ender sentinel.
+        // The ender marks the end.
         RETURN (.cursor_ref.id != 1)
     }
 
 
+    /// Returns the next element and advances past it.
+    ///
+    /// Returns: a reference to the element.
+    /// Fails:   STATUS FAILURE at the end.
     MODIFY METHOD next() RETURNS (REFERENCE T value | STATUS s) {
         IF .cursor_ref.id == 1 THEN {
             s = FAILURE("end of iteration")
@@ -147,6 +79,10 @@ FINAL CLASS LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
     }
 
 
+    /// The next element, without advancing.
+    ///
+    /// Returns: a reference to the element.
+    /// Fails:   STATUS FAILURE at the end.
     METHOD peek() RETURNS (REFERENCE T value | STATUS s) {
         IF .cursor_ref.id == 1 THEN {
             s = FAILURE("end of iteration")
@@ -157,28 +93,42 @@ FINAL CLASS LinkedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
     }
 
 
-    /// skip(n) — moves cursor forward by n positions. skip(0) is
-    /// equivalent to peek(). On overshoot, the cursor lands on
-    /// the ender sentinel and FAILURE is returned.
+    /// Moves the cursor forward n places and returns the element there,
+    /// without stepping past it. skip(0) is the same as peek().
+    ///
+    /// Returns: a reference to the element at the new position.
+    /// Cost:    O(n), walking the n places twice.
+    /// Fails:   STATUS FAILURE when the new position is past the end; the cursor
+    ///          is then unchanged.
     MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE T value | STATUS s) {
-        uint32 stepsTaken = 0
+        // Walk a probe first, so a failure leaves the cursor where it was.
+        REFERENCE LinkedListNode[T] probe =@ .cursor_ref
+        uint64 stepsTaken = 0
         WHILE stepsTaken < n DO {
-            IF .cursor_ref.id == 1 THEN {
+            IF probe.id == 1 THEN {
                 s = FAILURE("skip past end")
                 RETURN (s)
             }
-            IF .cursor_ref.next IS NOT VALID THEN {
+            IF probe.next IS NOT VALID THEN {
                 ASSERT(FALSE) => "LinkedListIterator skip invariant: user node next unexpectedly EMPTY"
                 s = FAILURE("user node next unexpectedly EMPTY")
                 RETURN (s)
             }
-            .cursor_ref =@ .cursor_ref.next
+            probe =@ probe.next
             stepsTaken = stepsTaken + 1
         }
-
-        IF .cursor_ref.id == 1 THEN {
+        IF probe.id == 1 THEN {
             s = FAILURE("skip landed past end")
             RETURN (s)
+        }
+        // The probe landed on an element: move the cursor the same n places.
+        uint64 moved = 0
+        WHILE moved < n DO {
+            IF .cursor_ref.next IS NOT VALID THEN {
+                UNREACHABLE! => "LinkedListIterator skip: the probe walked this path"
+            }
+            .cursor_ref =@ .cursor_ref.next
+            moved = moved + 1
         }
         value =@ .cursor_ref.value
         RETURN (value)

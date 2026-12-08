@@ -8,8 +8,8 @@
 # Module:   compiler.analyze.reference_init_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Bug #37 — definite-assignment tracking for `REFERENCE T? x = NONE`
-#   locals. A reference declared with the NONE-init pattern starts in the
+#   Definite-assignment tracking for `REFERENCE T x =@ EMPTY`
+#   locals. A reference declared with the EMPTY-init pattern starts in the
 #   UNASSIGNED state; any read that reaches it without a prior `=@` rebind
 #   to a real source fires E5024. Keeps the kernel's `LOOP { x =@ ... }`
 #   idiom correct while flagging the legitimate "read before rebind" bug.
@@ -17,9 +17,10 @@
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   Codes fired: E5024.
 #
-#   The parser at parser.py:1886-1897 lifts the `REFERENCE` keyword from
-#   `REFERENCE T? x = NONE` and flips the VarDecl op to `=@`, so the
-#   analyzer sees a uniform `VarDecl(op="=@", init=NoneLit())` shape. The
+#   The parser (`_parse_stmt_dispatch`'s REFERENCE branch, parse/parser/
+#   stmt_simple.py) requires `=@` on a REFERENCE local (E1111) and parses
+#   `EMPTY` to `NoneLit`, so the analyzer sees
+#   `VarDecl(op="=@", init=NoneLit())`. The
 #   pass walks every method / INIT body in a per-block linear scan with a
 #   `bound: dict[name, ASSIGNED|UNASSIGNED]` state map:
 #
@@ -36,7 +37,7 @@
 #   at the join). Loop-iteration fixed-point and cross-method-call effects
 #   are also deferred to a future CFG-style extension.
 #
-#   The kernel pattern `x = NONE; LOOP { x =@ ...; ... use x ... }`
+#   The kernel pattern `x =@ EMPTY; LOOP { x =@ ...; ... use x ... }`
 #   compiles correctly under the per-block linear scan (the rebind always
 #   precedes the use within the loop body).
 #
@@ -47,18 +48,19 @@
 #   diagnose_reference_init(program, src)            — public entry
 #   _walk_block(stmts, bound, src)                    — per-block scan
 #   _walk_stmt(s, bound, src)                          — per-stmt dispatch
+#   _vouch_bound(name)                                 — the positive verdict
 #   _check_expr(e, bound, src)                         — recursive expr walker
 # ─────────────────────────────────────────────────────────────────────────────
-"""REFERENCE-local definite-assignment diagnostic (Bug #37).
+"""REFERENCE-local definite-assignment diagnostic.
 
-Tracks `REFERENCE T? x = NONE` locals and fires E5024 if any read
+Tracks `REFERENCE T x =@ EMPTY` locals and fires E5024 if any read
 reaches them on a path where they haven't been `=@`-rebound to a real
 source.
 
-A `REFERENCE T? x = NONE` parses to `VarDecl(op="=@", init=NoneLit())`
-— the parser at parser.py:1886-1897 lifts the `REFERENCE` keyword and
-flips the VarDecl op to `=@` so the analyzer sees a uniform handle-
-binding shape. We use that to identify the "declared NONE" pattern.
+A `REFERENCE T x =@ EMPTY` parses to `VarDecl(op="=@", init=NoneLit())`
+— the parser requires `=@` on a REFERENCE local and parses `EMPTY` to
+`NoneLit`, so the analyzer sees a uniform handle-binding shape. We use
+that to identify the "declared EMPTY" pattern.
 
 Flow model (intentionally simple for V1):
   - Per-block linear scan with a `bound: dict[name, ASSIGNED|UNASSIGNED]`
@@ -81,7 +83,7 @@ Limitations (deferred to V2 / a CFG-style extension):
   - No loop-iteration-fixed-point: `WHILE { x =@ ...; ... use x ... }`
     sees the use inside the loop with x still UNASSIGNED on the first
     iteration's pre-state and reports incorrectly. The kernel's pattern
-    is `x = NONE; LOOP { x =@ ...; ... }` where the rebind always
+    is `x =@ EMPTY; LOOP { x =@ ...; ... }` where the rebind always
     precedes the use within the loop body — checked correctly by the
     per-block linear scan.
   - Cross-method-call effects (a method call rebinding x) not tracked.
@@ -135,11 +137,22 @@ ASSIGNED = "ASSIGNED"
 
 
 def diagnose_reference_init(program: "Program", src: str, index=None) -> None:
-    """Walk every executable body — METHOD, INIT, extra INIT, CONVERSIONS
-    operator, CLEANUP — and fire E5024 at any site where a `REFERENCE T? x =
-    NONE` local is read before being `=@` rebound. Operators and CLEANUP were
-    never walked, and every finding named the program's file rather than the
-    class's (Phase 7 of 11, step 11)."""
+    """Does:    reports E5024 where a `REFERENCE` local declared `=@ EMPTY` is read before it
+             is `=@` rebound.
+    When:    the analyzer pipeline's `reference_init` pass (pipeline_definition);
+             tests/test_ownership_proofs.py.
+    Expects: program: the analyzed Program. src: its source file, the fallback location.
+             index: the pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: the module's `_program`, which _vouch_bound reads; the verdict ledger, through
+             _vouch_bound.
+    Fails:   does nothing when no such local is read early.
+    Errors:  E5024 at the first early read, fatal, so the build fails; with no CES engine, a
+             ValueError.
+
+    Every executable body is walked: METHOD, INIT, extra INIT, CONVERSIONS operator, CLEANUP.
+    A finding names the class's file, not the program's.
+    """
     global _program
     _program = program
     index = index_for(program, index, src)
@@ -148,19 +161,41 @@ def diagnose_reference_init(program: "Program", src: str, index=None) -> None:
 
 
 def _walk_block(stmts, bound: dict, src: str) -> None:
-    """Walk one block in source order. `bound` is the live state at
-    block entry; this function MUTATES it as VarDecl/AssignStmt at the
-    block's own level fire. Nested blocks are walked with a snapshot
-    of the current state and their own internal mutations DO NOT
-    propagate back (conservative join)."""
+    """Does:    walks one block's statements in source order.
+    When:    diagnose_reference_init, for each body; _walk_stmt, for each nested block.
+    Expects: stmts: a statement list. bound: name -> ASSIGNED / UNASSIGNED at block entry.
+             src: the file to report in.
+    Returns: nothing.
+    Mutates: bound, as the block's own declarations and `=@` rebinds update it. A caller
+             passes a nested block a copy, so the block's changes do not reach the join
+             point (a conservative join).
+    Fails:   never.
+    Errors:  none of its own; E5024 propagates from _check_expr.
+    """
     for s in stmts:
         _walk_stmt(s, bound, src)
 
 
 def _walk_stmt(s, bound: dict, src: str) -> None:
-    # VarDecl: classify whether this is a NONE-init handle
+    # VarDecl: classify whether this is an EMPTY-init handle
     # declaration. Read the init expr first (may itself reference
     # other handles), then update `bound` for the new name.
+    """Does:    checks one statement's reads and records the bindings it makes.
+    When:    _walk_block, for each statement.
+    Expects: s: a statement. bound: the live state map. src: the file to report in.
+    Returns: nothing.
+    Mutates: bound: a `=@` VarDecl sets its name UNASSIGNED (init EMPTY) or ASSIGNED; a plain
+             `=@` AssignStmt to a tracked name sets it ASSIGNED. Every nested block is walked
+             with a copy of bound.
+    Fails:   never.
+    Errors:  none of its own; E5024 propagates from _check_expr.
+
+    Each expression is read before the binding it makes is recorded, so `x =@ x.next` still
+    sees the state before it. A statement kind with no branch of its own has its expression
+    slots checked (`target` included: `alias[0] = 99` writes through `alias`, which reads its
+    binding), and every block statement_blocks finds in it is walked (VALUE MATCH, WHEN
+    IMPLEMENTS, SYNCHRONIZED, CONCURRENT, PARALLEL, UNSAFE, the N-D FOR).
+    """
     if isinstance(s, VarDecl):
         if s.init is not None:
             _check_expr(s.init, bound, src)
@@ -237,9 +272,7 @@ def _walk_stmt(s, bound: dict, src: str) -> None:
     if isinstance(s, (ForInStmt, ForEachStmt, LoopIterStmt)):
         # Iterable expression read at loop entry; body walked with
         # snapshot.
-        # A LOOP ITER keeps its source in `iter_expr`, which this list lacked
-        # (Phase 7 of 11, step 16). DEAD-CANDIDATE 2026-10-10 — dropped `expr`
-        # and `source`, which no node has.
+        # A LOOP ITER keeps its source in `iter_expr`.
         for attr in ("iterable", "iter_expr"):
             v = getattr(s, attr, None)
             if v is not None:
@@ -292,20 +325,28 @@ def _walk_stmt(s, bound: dict, src: str) -> None:
         else:
             _check_expr(v, bound, src)
     # Every other block-bearing statement — VALUE MATCH, WHEN IMPLEMENTS,
-    # SYNCHRONIZED, CONCURRENT, PARALLEL, UNSAFE, the N-D FOR — had its
-    # expressions checked here and its body never entered (Phase 7 of 11,
-    # step 11). Each block gets a snapshot, as every arm above does.
+    # SYNCHRONIZED, CONCURRENT, PARALLEL, UNSAFE, the N-D FOR — has its
+    # expressions checked above and every block it holds walked here. Each
+    # block gets a snapshot, as every arm above does.
     for block in statement_blocks(s):
         _walk_block(block, dict(bound), src)
 
 
-# The program under analysis, for the proof a bound read vouches (Phase 9 of 11, step 4).
+# The program under analysis, for the proof a bound read vouches.
 _program = None
 
 
 def _vouch_bound(name) -> None:
-    """The positive branch: the name is no REFERENCE local still waiting on its
-    `=@` here. Vouched only where it is owed (a REFERENCE local's read)."""
+    """Does:    vouches REFERENCE_BOUND_BEFORE_READ for a read that does not reach an unbound
+             REFERENCE local (the positive branch).
+    When:    _check_expr, at each VarRef whose name is not UNASSIGNED.
+    Expects: name: a VarRef.
+    Returns: nothing.
+    Mutates: the ledger of the program diagnose_reference_init set in `_program`.
+    Fails:   does nothing when no ledger is open, the node has no `nid`, or it does not owe
+             the obligation.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or getattr(name, "nid", None) is None:
         return
@@ -317,8 +358,19 @@ def _vouch_bound(name) -> None:
 
 
 def _check_expr(e, bound: dict, src: str) -> None:
-    """Walk an expression; fire E5024 on any VarRef whose name is
-    UNASSIGNED in the current `bound` map."""
+    """Does:    walks an expression and reports E5024 on a VarRef whose name is UNASSIGNED.
+    When:    _walk_stmt, for each expression a statement reads; itself, recursively.
+    Expects: e: an expression, or None. bound: the live state map. src: the file to report in.
+    Returns: nothing.
+    Mutates: the verdict ledger, through _vouch_bound, for each other VarRef.
+    Fails:   does nothing for None or a literal. A lambda's body is not entered: it runs
+             elsewhere.
+    Errors:  E5024, fatal, so the build fails; with no CES engine, a ValueError naming the
+             local.
+
+    Any expression kind without its own branch (DUPLICATE, IS VALID / IS STATUS, a
+    conversion, a conditional) is walked through its dataclass fields, skipping TypeRefs.
+    """
     if e is None:
         return
     if isinstance(e, VarRef):
@@ -331,7 +383,7 @@ def _check_expr(e, bound: dict, src: str) -> None:
                 ces._ces.report_fatal(5024, src, line, col)
             raise ValueError(
                 f"REFERENCE local '{e.name}' read before being "
-                f"rebound to a real source (declared `= NONE`; needs "
+                f"rebound to a real source (declared `=@ EMPTY`; needs "
                 f"`{e.name} =@ <source>` before any read)."
             )
         return

@@ -14,7 +14,7 @@
 # sites" into "fix one row" (the anti-whack-a-mole core). Modelled on `primitives.py`
 # (a data table + thin accessors): the `when`/slot callables are the thin functions.
 #
-# CANONIZED against `docs/ENVZN_SPEC.tsv` (per-(node, variant) columns EvIRNode /
+# CANONIZED against the EvIR spec table (per-(node, variant) columns EvIRNode /
 # SecondGenCpp / Predicates / GuardOrder): a NodeLowering's Variant list mirrors a
 # node's TSV rows in GuardOrder; each `template` implements a row's SecondGenCpp and
 # each `when` a row's Predicate. Future: GENERATE this table from the TSV (CPython
@@ -59,37 +59,87 @@ class NodeLowering:
 
 
 def _one(node: str, template: str, slots: dict | None = None) -> NodeLowering:
-    """A single-variant node (one unconditional arm)."""
+    """Does:    builds a table row for a node with one unconditional arm.
+    When:    at import, building LOWERINGS (IrGetPointee, IrAddressOf, IrDeref, IrRefOf and
+             others).
+    Expects: node: the IR node class name. template: the C++ with `{slot}` placeholders.
+             slots: slot name -> filler, or None for no slots.
+    Returns: a NodeLowering with a single default Variant.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return NodeLowering(node, (Variant(None, template, slots or {}),))
 
 
 def _delegate(node: str, fn) -> NodeLowering:
-    """Register a node whose lowering has NO pure-data template — its logic is
-    genuinely computed and stays the named emitter method, called as the sole
-    computed slot (`fn(emitter, node) -> str`). Keeps node_lowering the single
-    catalog + dispatch point while the computed body lives in the emitter, exactly
-    like the IrBinary computed slots (`_emit_power` &c). The reader still finds every
-    node here; the entry just points at the method that realises it."""
+    """Does:    builds a table row for a node whose lowering has NO pure-data template: its
+             sole computed slot calls the emitter method that realises it.
+    When:    at import, building LOWERINGS (the literals, references, calls, conversions).
+    Expects: node: the IR node class name. fn: `fn(emitter, node) -> str`.
+    Returns: a NodeLowering whose one default Variant is `{c}`, filled by `fn`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Keeps node_lowering the single catalog + dispatch point while the computed body
+    lives in the emitter, exactly like the IrBinary computed slots (`_emit_power` &c).
+    The reader still finds every node here; the entry just points at the method that
+    realises it.
+    """
     return NodeLowering(node, (Variant(None, "{c}", {"c": fn}),))
 
 
 # ── computed-slot / predicate helpers (the thin functions) ─────────────────────
 def _status_fn(em, n) -> str:
-    """`_STATUS_FAILURE` / `_STATUS_PARTIAL` for a non-SUCCESS status literal."""
+    """Does:    names the C++ constructor for a non-SUCCESS status literal.
+    When:    lower_node, filling the `fn` slot of the IrStatusLit rows.
+    Expects: em: the IrEmitter (unused). n: the IrStatusLit.
+    Returns: `_STATUS_FAILURE` for a FAILURE literal; `_STATUS_PARTIAL` for any other kind.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return "_STATUS_FAILURE" if n.kind is ir.StatusKind.FAILURE else "_STATUS_PARTIAL"
 
 
 def _status_msg(em, n) -> str:
+    """Does:    renders a status literal's message argument.
+    When:    lower_node, filling the `msg` slot of the IrStatusLit rows.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text of `n.msg` (em._status_message_arg).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._status_message_arg(n.msg)
 
 
 # Value-consuming operands (deref a handle-mode reference local, cast past a value-
 # array `_Ref` proxy) — the shape an infix arithmetic/logical operand takes.
 def _vo_left(em, n) -> str:
+    """Does:    renders a binary node's left operand as a value operand: a handle-mode
+             reference local dereferenced, a value-array `_Ref` proxy cast to its value.
+    When:    lower_node, filling `left` in the logical and comparison rows of IrBinary.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the operand's C++ text (em._emit_value_operand).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_value_operand(n.left)
 
 
 def _vo_right(em, n) -> str:
+    """Does:    renders a binary node's right operand as a value operand, as _vo_left does
+             the left.
+    When:    lower_node, filling `right` in the logical and comparison rows of IrBinary.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the operand's C++ text (em._emit_value_operand).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_value_operand(n.right)
 
 
@@ -98,30 +148,82 @@ def _vo_right(em, n) -> str:
 #    floor-div/checked-arith — has no pure-data template, so it delegates to the
 #    ONE emitter method that defines it). Each is the sole definition of that op. ──
 def _bin_power(em, n) -> str:
+    """Does:    lowers a `^` (power) binary through its one emitter method.
+    When:    lower_node, for the IrBinary `^` row.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text (em._emit_power).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_power(n)
 
 
 def _bin_beq(em, n) -> str:
+    """Does:    lowers a BEQUALS / BNEQUALS (bit-equality) binary through its one emitter
+             method.
+    When:    lower_node, for the IrBinary BEQUALS / BNEQUALS row.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text (em._emit_beq).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_beq(n)
 
 
 def _bin_setop(em, n) -> str:
+    """Does:    lowers a set-algebra binary (`|+|`, `|&|`, `|-|`) through its one emitter
+             method.
+    When:    lower_node, for the IrBinary set-algebra row.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text (em._emit_set_op).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_set_op(n)
 
 
 def _bin_floordiv(em, n) -> str:
+    """Does:    lowers a `~/` (floor division) binary through its one emitter method.
+    When:    lower_node, for the IrBinary `~/` row.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text (em._emit_floordiv).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_floordiv(n)
 
 
 def _bin_checked(em, n) -> str:
+    """Does:    lowers a binary that is proved safe or checked: raw infix when proved,
+             otherwise the kernel's checked helper.
+    When:    lower_node, for the IrBinary rows of BAND/BOR/BXOR, non-class `+ - *`, `/`, `%`
+             and the shifts.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text (em._checked_or_infix).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._checked_or_infix(n)
 
 
 def _bin_rotate(em, n) -> str:
+    """Does:    lowers an LROTATE / RROTATE binary through its one emitter method.
+    When:    lower_node, for the IrBinary rotate row.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the C++ text (em._emit_rotate).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_rotate(n)
 
 
-# MIXED-SIGN COMPARISON (Phase 8 family #2, Brian's ruling 1). C converts the
+# MIXED-SIGN COMPARISON. C converts the
 # signed operand to unsigned before comparing, so a negative value becomes
 # enormous and the answer silently INVERTS — `-1 < 1u` is false. `build_ir`
 # stamped `IrBinary.sign_mode` with WHICH shim this comparison owes; this only
@@ -135,6 +237,16 @@ _INTSIGN_CMP = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": 
 
 
 def _bin_intsign_cmp(em, n) -> str:
+    """Does:    spells a mixed-sign comparison as the shim build_ir stamped it owes:
+             `ev_intsign_<op>_<sign_mode>(left, right)`.
+    When:    lower_node, for the IrBinary row of a comparison carrying a `sign_mode` stamp.
+    Expects: em: the IrEmitter. n: an IrBinary whose op is in _INTSIGN_CMP and whose
+             `sign_mode` is set.
+    Returns: the call text, operands in source order, each a value operand.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  KeyError when `n.op` is not a comparison; the row's guard rules that out.
+    """
     return f"ev_intsign_{_INTSIGN_CMP[n.op]}_{n.sign_mode}({_vo_left(em, n)}, {_vo_right(em, n)})"
 
 
@@ -142,6 +254,15 @@ def _bin_intsign_cmp(em, n) -> str:
 # A unary operand is value-consuming exactly like a binary operand: a raw-pointer
 # reference local derefs to its value, a value-array `_Ref` proxy decays.
 def _uo(em, n) -> str:
+    """Does:    renders a unary node's operand as a value operand: a raw-pointer reference
+             local dereferenced, a value-array `_Ref` proxy decayed.
+    When:    lower_node, filling `x` in the IrUnary rows; _un_bnot.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the operand's C++ text (em._emit_value_operand).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._emit_value_operand(n.operand)
 
 
@@ -149,8 +270,17 @@ _INT64_MAX = 9223372036854775807  # 2^63 - 1
 
 
 def _is_neg_bigint(n) -> bool:
-    """`-(<int literal past INT64_MAX>)` — a bare `-` prefix would negate in unsigned
-    64-bit with the wrong sign, so the magnitude folds into a correctly-typed literal."""
+    """Does:    tests whether a unary node is `-` applied to an integer literal past INT64_MAX.
+    When:    lower_node, as the guard of the first IrUnary row.
+    Expects: n: an IrUnary.
+    Returns: True for `-(<int literal past INT64_MAX>)`; else False.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A bare `-` prefix would negate in unsigned 64-bit with the wrong sign, so the
+    magnitude folds into a correctly-typed literal (_un_bigint).
+    """
     return (
         n.op == "-"
         and isinstance(n.operand, ir.IR_INTEGER_LITERALS)
@@ -160,18 +290,34 @@ def _is_neg_bigint(n) -> bool:
 
 
 def _un_bigint(em, n) -> str:
+    """Does:    folds `-` and a big integer literal into one correctly-typed literal.
+    When:    lower_node, for the IrUnary row _is_neg_bigint guards.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: the literal's C++ text (em._neg_bigint_literal).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
     return em._neg_bigint_literal(n)
 
 
 def _un_bnot(em, n) -> str:
-    # Phase 4d.2 item 3: `~` on an octet reads through `EV_binary.hpp`'s own
+    """Does:    lowers a BNOT (`~`) unary as `(~x)`, the operand a value operand.
+    When:    lower_node, for the IrUnary BNOT row.
+    Expects: em: the IrEmitter. n: the node being lowered.
+    Returns: `(~<operand>)`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from the emitter method propagates.
+    """
+    # `~` on an octet reads through `EV_binary.hpp`'s own
     # `operator~(binary)` (returns `binary` again) when the operand is already
     # `binary`-typed in C++ — which the analyzer-adopted literal case always
     # is — but the SAME-TYPE crossing into an octet SLOT gets no `IrCoerce`
     # (source and destination names are both `binary`), so nothing else casts
     # this expression at its use site. Mirrors the BAND/BOR/BXOR routing
-    # above. Phase 4d.3: that outer octet cast is `IrCoerce(OCTET_RESULT)` on
-    # the node now (`coerce_pass._wrap_octet_result`), applied unconditionally
+    # above. That outer octet cast is `IrCoerce(OCTET_RESULT)` on
+    # the node (`coerce_pass._wrap_octet_result`), applied unconditionally
     # by `_coerce_cast_text` off the node's `kind`, not here.
     return f"(~{_uo(em, n)})"
 
@@ -206,8 +352,6 @@ LOWERINGS: tuple = (
     _delegate("IrSelf", lambda em, n: em._e_IrSelf(n)),
     _delegate("IrFieldRead", lambda em, n: em._e_IrFieldRead(n)),
     _delegate("IrCall", lambda em, n: em._e_IrCall(n)),
-    # DEAD-CANDIDATE 2026-10-29 — IrOpaqueOp is no longer built (see expr_index_create).
-    # _delegate("IrOpaqueOp",   lambda em, n: em._e_IrOpaqueOp(n)),
     _delegate("IrCreate", lambda em, n: em._e_IrCreate(n)),
     # A format call's handle argument: a null test, then the Formattable test.
     _delegate("IrFormatObject", lambda em, n: em._e_IrFormatObject(n)),
@@ -221,16 +365,17 @@ LOWERINGS: tuple = (
     _delegate("IrArrayCell", lambda em, n: em._e_IrArrayCell(n)),
     _delegate("IrMultiIndex", lambda em, n: em._e_IrMultiIndex(n)),
     _delegate("IrNdAlloc", lambda em, n: em._e_IrNdAlloc(n)),
-    _delegate("IrNdWiden", lambda em, n: em._e_IrNdWiden(n)),
+    # DEAD-CANDIDATE 2026-12-04 — IrNdWiden has no producer: build_ir lowers a widen to the
+    # view's clone(). Remove after a clean full run:
+    # _delegate("IrNdWiden", lambda em, n: em._e_IrNdWiden(n)),
     _delegate("IrArrayView", lambda em, n: em._e_IrArrayView(n)),
-    _delegate("IrIndexGuard", lambda em, n: em._e_IrIndexGuard(n)),  # #19
+    _delegate("IrIndexGuard", lambda em, n: em._e_IrIndexGuard(n)),
     _delegate("IrProvenReadAt", lambda em, n: em._e_IrProvenReadAt(n)),
     _delegate("IrProvenWriteAt", lambda em, n: em._e_IrProvenWriteAt(n)),
     _delegate("IrConvert", lambda em, n: em._e_IrConvert(n)),
-    # An IMPLICIT scalar conversion the analyzer admitted, STATED on the IR
-    # (Phase 4d.1) — genuinely computed (kind-keyed cast selection, an octet
-    # destination's runtime-check/offset-shim choice), so a delegate like
-    # IrConvert/IrPrimCast rather than a data-only template.
+    # An IMPLICIT scalar conversion the analyzer admitted, STATED on the IR — genuinely computed
+    # (kind-keyed cast selection, an octet destination's runtime-check/offset-shim choice), so a
+    # delegate like IrConvert/IrPrimCast rather than a data-only template.
     _delegate("IrCoerce", lambda em, n: em._e_IrCoerce(n)),
     _delegate("IrDuplicate", lambda em, n: em._e_IrDuplicate(n)),
     _delegate("IrIsValid", lambda em, n: em._e_IrIsValid(n)),
@@ -240,14 +385,14 @@ LOWERINGS: tuple = (
     _one("IrGetPointee", "{inner}.get()", {"inner": "expr"}),
     _one("IrAddressOf", "&{inner}", {"inner": "expr"}),
     _one("IrDeref", "(*{inner})", {"inner": "expr"}),
-    # SMR `=@`: a new strong count on the borrowed SHARED object (shared-arc-design.md).
+    # SMR `=@`: a new strong count on the borrowed SHARED object.
     _one("IrShared", "ENVZN::_ev_share({inner})", {"inner": "expr"}),
     # A computed slot rather than a pure-data row ONLY because it must reach the
     # array-storage seam (`_arr_slot`) — the raw-backing spelling has to live in
     # one place so the veneer swap can flip it. Shape is otherwise unchanged.
     _delegate("IrElementRef", lambda em, n: em._e_IrElementRef(n)),
     _one("IrRefOf", "_ev_ref_of({inner})", {"inner": "expr"}),
-    # A delegate, not a template, since gh #487: an Array subscript in value
+    # A delegate, not a template: an Array subscript in value
     # position is already the element pointer, with no tuple to take a slot of.
     _delegate("IrPipeSlotRef", lambda em, n: em._slot_ptr(n.inner)),
     _one(
@@ -432,15 +577,32 @@ _BY_NODE: dict = {r.node: r for r in LOWERINGS}
 
 
 def has_lowering(node) -> bool:
-    """True when `node`'s class has a canonical EXPR table entry. Every IrExprNode is
-    now registered, so this holds for all of them; kept for callers that probe."""
+    """Does:    tests whether a node's class has an EXPR row in the canonical table.
+    When:    no caller in compiler/ or tests/ today; kept for callers that probe.
+    Expects: node: an IR node.
+    Returns: True when its class name is in _BY_NODE; else False.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return type(node).__name__ in _BY_NODE
 
 
 def lower_node(emitter, node) -> str:
-    """Realise an EXPRESSION `node` to C++ from its canonical table row. `emitter` is
-    the IrEmitter (its `emit_expr` recursively lowers `expr` slots; computed-slot
-    callables may use any of its methods)."""
+    """Does:    realises an EXPRESSION node as C++ from its canonical table row: the first
+             Variant whose `when` holds (or the default arm) fills its slots and formats
+             its template.
+    When:    the IrEmitter's expression dispatch (emitter/shell.py `_EXPR_EMIT`), for every
+             expression node with a row.
+    Expects: emitter: the IrEmitter; its `emit_expr` lowers each `expr` slot, and computed
+             slots may call any of its methods. node: an IR expression node.
+    Returns: the C++ text. An `expr` slot is the field lowered recursively, a `raw` slot
+             the field's `str`, a callable slot its result.
+    Mutates: nothing of its own; a slot's emitter method may.
+    Fails:   never quietly.
+    Errors:  KeyError when the node's class has no row, or when no Variant matches; an
+             error from a slot propagates.
+    """
     row = _BY_NODE[type(node).__name__]
     for v in row.variants:
         if v.when is None or v.when(node):
@@ -471,7 +633,6 @@ _STMT_TABLE: dict = {
     "IrAssign":       lambda em, s, i: em._s_IrAssign(s, i),
     "IrIndexAssign":  lambda em, s, i: em._s_IrIndexAssign(s, i),
     "IrMultiAssign":  lambda em, s, i: em._s_IrMultiAssign(s, i),
-    "IrNdForEach":    lambda em, s, i: em._s_IrNdForEach(s, i),
     "IrIf":           lambda em, s, i: em._s_IrIf(s, i),
     "IrPipeIf":       lambda em, s, i: em._s_IrPipeIf(s, i),
     "IrPipeWhile":    lambda em, s, i: em._s_IrPipeWhile(s, i),
@@ -504,10 +665,30 @@ _STMT_TABLE: dict = {
 
 
 def has_stmt_lowering(node) -> bool:
+    """Does:    tests whether a node's class has a STATEMENT entry in the catalog.
+    When:    no caller in compiler/ or tests/ today.
+    Expects: node: an IR node.
+    Returns: True when its class name is in _STMT_TABLE; else False.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return type(node).__name__ in _STMT_TABLE
 
 
 def lower_stmt(emitter, node, indent) -> str:
-    """Realise a STATEMENT node from its catalog entry. All stmt entries are computed
-    (indent-aware) delegates, so this is a distinct interpreter from `lower_node`."""
+    """Does:    realises a STATEMENT node as C++ through its catalog entry, which calls the
+             emitter's indent-aware `_s_Ir*` method.
+    When:    the IrEmitter's statement dispatch (emitter/shell.py), for every statement node.
+    Expects: emitter: the IrEmitter. node: an IR statement node. indent: the indentation
+             the emitter method takes.
+    Returns: the method's C++ text.
+    Mutates: nothing of its own; the emitter method may.
+    Fails:   never quietly.
+    Errors:  KeyError when the node's class has no entry; an error from the emitter method
+             propagates.
+
+    All stmt entries are computed (indent-aware) delegates, so this is a distinct
+    interpreter from `lower_node`.
+    """
     return _STMT_TABLE[type(node).__name__](emitter, node, indent)

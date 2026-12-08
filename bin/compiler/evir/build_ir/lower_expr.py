@@ -1,5 +1,6 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/lower_expr.py — ExprLoweringMixin — expression lowering (literals, refs, calls, indexing, operators, conversions).
+# compiler/evir/build_ir/lower_expr.py — ExprLoweringMixin: expression lowering
+# (literals, refs, calls, indexing, operators, conversions).
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -20,6 +21,7 @@ from compiler.common.type_reading import head_name, head_of, is_dynamic_array
 from compiler.evir.build_ir import literal_counters
 
 from .. import nodes as ir
+from ..ir_walker import iter_nodes
 from compiler.common.resolved_type import (
     TEMPLATE_MODULE,
     Dim,
@@ -39,12 +41,21 @@ from compiler.common.supertype_edges import class_parent_ref, qualified_edge_nam
 
 
 def _authored_zero(src=None):
-    """An `IntLit(0)` build_ir writes for itself — the real or imaginary part a
-    complex literal left out. Marked `authored_after_typing` so `_literal_type`
-    counts it as AUTHORED (the author decided its type) rather than as a
-    fallback (nobody decided). `hotloop_diagnostics._affine_offset` marks its
-    own synthesized zero the same way. It takes the position of `src`, the
-    expression whose missing part it fills."""
+    """Does:    builds the `IntLit(0)` build_ir writes for itself: the real or imaginary part a
+             complex literal left out.
+    When:    _lower_ComplexLit, for a missing real part; builder._widen_into_complex, for the
+             imaginary 0 of a widened real.
+    Expects: src: the expression whose missing part the zero fills; the zero takes its
+             position.
+    Returns: a new IntLit of value 0, positioned like `src`, marked `authored_after_typing`.
+    Mutates: nothing; only the new node is marked.
+    Fails:   never.
+    Errors:  never.
+
+    Marked `authored_after_typing` so `_literal_type` counts it as AUTHORED (the author
+    decided its type) rather than as a fallback (nobody decided).
+    `hotloop_diagnostics._affine_offset` marks its own synthesized zero the same way.
+    """
     from compiler.common.ast_nodes import IntLit as _IntLit
     from compiler.common.spans import stamp_like
 
@@ -55,7 +66,7 @@ def _authored_zero(src=None):
 
 # The value-class-backed primitives whose literals decompose/widen into a
 # backing VALUE_CLASS ctor at every widen-in site (var init, assignment, arg,
-# return). Bug #321: the arg path had to opt back into this funnel explicitly.
+# return). The arg path opts into this funnel explicitly.
 # Derived — the VALUE-CLASS-BACKED primitives, which is exactly what the
 # hand-written `{number, complex, decimal128}` enumerated. `primitives`
 # already answers this per type via `is_value_class_backed`.
@@ -71,7 +82,7 @@ class ExprLoweringMixin:
     )
     # ≈/≉ operator-default tolerance (Number.isClose). rtol ≈ √machine-eps
     # (Julia isapprox convention); a small absolute floor so compare-to-zero
-    # works. Tunable before ship (number-and-complex-design.md §≈).
+    # works. Tunable before ship.
     _APPROX_RTOL = 1.5e-8
     _APPROX_ATOL = 1.0e-12
     # number operator → backing Number value-class method. Equality (1d) →
@@ -105,7 +116,7 @@ class ExprLoweringMixin:
     _NUMBER_BOOL_OPS = frozenset({"==", "!=", "<", ">", "<=", ">="})
     # decimal128 operator → backing Decimal128 value-class method. Arithmetic
     # routes to the op-mangled methods; `==`/`!=` are NOT here — they use the
-    # synthesized C++ `operator==` (delegates to equals()). Ordering lands Phase 4.
+    # synthesized C++ `operator==` (delegates to equals()). Ordering is not built yet.
     _DECIMAL_OP_METHOD: ClassVar[dict[str, str]] = {
         "+": "__op_plus__",
         "-": "__op_minus__",
@@ -136,39 +147,62 @@ class ExprLoweringMixin:
     }
 
     # ── literals: STAMP ONCE ────────────────────────────────────────────────
-    # The analyzer decides a literal's type; this phase TRANSPORTS it. Until
-    # 2026-09-08 `_lower_IntLit` re-derived a type from the value's magnitude
-    # (`42` → int32 while the analyzer said int64) and read the analyzer only
-    # for a hex/binary spelling — two authorities, and the later one landed in
-    # the IR and the `.evir` sidecar (gh #268). Now every literal lowerer asks
-    # the same three questions in the same order (Phase 4, §4.2 of
-    # docs/specifications-drafted/literal-typing-authority-design.md):
+    # The analyzer decides a literal's type; this phase TRANSPORTS it. Re-deriving
+    # a type from the value's magnitude (`42` → int32 while the analyzer said int64)
+    # would make two authorities, and the later one would land in the IR and the
+    # `.evir` sidecar. So every literal lowerer asks the same three questions in the
+    # same order:
     #   1. an explicit slot handed down by the caller (`ctx`) wins WHEN THE
     #      VALUE FITS IT — it is the developer's own statement of width, and
     #      `literal_types.ctx_type` is the one fit test (the analyzer asks it
     #      the same question). A slot the value cannot fit never wins: `char8
     #      bad = 'ç'` stamped char8 emitted `u8'ç'`, which clang refuses —
-    #      the same "narrower than itself" failure as the 2026-08-25 int32
-    #      PANIC, found by negatives/charLiteralOverflowsUnit;
+    #      the same "narrower than itself" failure as an over-wide int32
+    #      literal, pinned by negatives/charLiteralOverflowsUnit;
     #   2. else the analyzer's stamp in `expr_types` is transported as-is;
     #   3. else the node is a HOLE — synthesized after analysis, or under a
     #      node the analyzer never recursed into (StatusLit.msg) — and it takes
     #      `literal_types.default_type`, COUNTED in `literal_counters`. A hole
     #      is "nobody decided", never "the ladder's turn".
     def _lit(self, name):
+        """Does:    resolves a type name, as written in source, to its ResolvedType in the current
+                 scope.
+        When:    wherever build_ir stamps a fixed type (`String`, `boolean`, `int64`, `Complex`):
+                 the lowerers in this file, builder, lower_stmt, type_inference, debug_dump, and
+                 tests.
+        Expects: name: a type name: a primitive, a class, or a type parameter in scope.
+        Returns: resolve_typeref's ResolvedType, read with the current type parameters and
+                 constant owner.
+        Mutates: nothing.
+        Fails:   a name no table classifies resolves as a type parameter (resolve_typeref's
+                 non-strict rule).
+        Errors:  never.
+        """
         return resolve_typeref(
             _AstTypeRef(name), self.u, type_params=self._type_params, const_owner=self._const_owner
         )
 
     def _literal_type(self, e, ctx):
-        """The stamp-once rule for one literal node."""
+        """Does:    picks one literal node's type by the stamp-once rule: the slot, else the
+                 analyzer's stamp, else the literal's default.
+        When:    _lower_IntLit, _lower_BinaryLit, _lower_FloatLit and _lower_CharLit.
+        Expects: e: the literal AST node. ctx: the slot type the caller hands down, or None.
+        Returns: `ctx`, when it is a primitive the value fits (literal_types.ctx_type); else the
+                 analyzer's stamp, read by its head, when it is known and has no type arguments;
+                 else the type literal_types.default_type names for the literal.
+        Mutates: literal_counters (count_stamped, count_authored or count_fallback); on a
+                 fallback, also self._literal_fallbacks.
+        Fails:   never; a node with no stamp takes its default type, counted as AUTHORED when it
+                 is marked `authored_after_typing` and as a fallback otherwise.
+        Errors:  never.
+        """
         if ctx is not None and ctx.kind is TypeKind.PRIMITIVE:
             slot_name = getattr(getattr(ctx, "decl", None), "name", None)
             if slot_name and literal_types.ctx_type(e, slot_name) == slot_name:
                 return ctx
         # The analyzer's stamp names the literal's type by its HEAD: a literal that
         # adopted a partner typed `MUTABLE REFERENCE float64` is a float64, as the
-        # stamp's name read before (Phase 8 of 11, step 18).
+        # stamp's name reads.
         stamped = head_of(self.resolved_type_of(e))
         if stamped is not None and stamped.kind is not TypeKind.UNKNOWN and not stamped.args:
             literal_counters.count_stamped()
@@ -187,6 +221,14 @@ class ExprLoweringMixin:
         return self._lit(literal_types.default_type(e))
 
     def _lower_StringLit(self, e, ctx=None):
+        """Does:    lowers a string literal.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a StringLit. ctx: unused.
+        Returns: an IrStringLit typed `String`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrStringLit(value=e.value, type=self._lit("String"), span=_span(e))
 
     # The widest integer the C++ backend can spell: an IrIntLit past these is
@@ -195,6 +237,16 @@ class ExprLoweringMixin:
     _UINT128_MAX: ClassVar[int] = (1 << 128) - 1
 
     def _lower_IntLit(self, e, ctx=None):
+        """Does:    lowers an integer literal, with the type _literal_type picks.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an IntLit. ctx: the slot type, or None.
+        Returns: an IrIntLit keeping the literal's spelling (`fmt`, `digits`, `bits`); an
+                 IrFloatLit instead when the type is a float primitive and the value lies outside
+                 `_INT128_MIN`..`_UINT128_MAX`, which no C++ integer type can spell.
+        Mutates: literal_counters, through _literal_type.
+        Fails:   never.
+        Errors:  never.
+        """
         t = self._literal_type(e, ctx)
         # An integer literal the analyzer stamped FLOAT (a float slot, or the
         # float64 arm `number` gives a value past uint64) and too wide for any
@@ -225,8 +277,16 @@ class ExprLoweringMixin:
         )
 
     def _lower_BinaryLit(self, e, ctx=None):
+        """Does:    lowers a binary literal, keeping its spelling as the node kind.
+        When:    lower_expr, through _EXPR_DISPATCH (BinaryLit has its own row).
+        Expects: e: a BinaryLit. ctx: the slot type, or None.
+        Returns: an IrBinaryLit with `fmt`, `digits` and `bits`, typed by _literal_type.
+        Mutates: literal_counters, through _literal_type.
+        Fails:   never.
+        Errors:  never.
+        """
         # Same rule, its own node: the spelling survives into the IR as the node
-        # kind, and the type is whatever the analyzer decided (Phase 4b).
+        # kind, and the type is whatever the analyzer decided.
         return ir.IrBinaryLit(
             value=e.value,
             type=self._literal_type(e, ctx),
@@ -237,18 +297,54 @@ class ExprLoweringMixin:
         )
 
     def _lower_FloatLit(self, e, ctx=None):
+        """Does:    lowers a float literal.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a FloatLit. ctx: the slot type, or None.
+        Returns: an IrFloatLit typed by _literal_type.
+        Mutates: literal_counters, through _literal_type.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrFloatLit(value=e.value, type=self._literal_type(e, ctx), span=_span(e))
 
     def _lower_BoolLit(self, e, ctx=None):
+        """Does:    lowers TRUE or FALSE.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a BoolLit. ctx: unused.
+        Returns: an IrBoolLit typed `boolean`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrBoolLit(value=e.value, type=self._lit("boolean"), span=_span(e))
 
     def _lower_CharLit(self, e, ctx=None):
+        """Does:    lowers a character literal at the width the analyzer resolved.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a CharLit. ctx: the slot type, or None.
+        Returns: an IrCharLit typed by _literal_type (char8 in a char8 slot, char32 against a
+                 char32 parameter); the emitter picks the C++ literal prefix from that type.
+        Mutates: literal_counters, through _literal_type.
+        Fails:   never.
+        Errors:  never.
+        """
         # The width the analyzer resolved (char8 in a char8 slot, char32 against
         # a char32 param) — the emitter picks the C++ literal prefix from it, so
-        # a flat char32 meant `U'a'` written into a `char8_t`. (2026-08-26.)
+        # a flat char32 would mean `U'a'` written into a `char8_t`.
         return ir.IrCharLit(value=e.value, type=self._literal_type(e, ctx), span=_span(e))
 
     def _lower_ComplexLit(self, e, ctx=None):
+        """Does:    lowers a complex literal `real +|- coeff im` to
+                 `CREATE Complex(number(real or 0), number(+-coeff))`.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a ComplexLit; its real part may be None. ctx: unused.
+        Returns: an IrCreate of `Complex` whose two arguments are the parts lowered in a `number`
+                 context, and whose init_params name Complex's INIT. A missing real part is an
+                 _authored_zero; a `-` before the imaginary term negates a literal coefficient.
+        Mutates: nothing; the negated coefficient is a copy that keeps the node kind and `nid`.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a part propagates.
+        """
         # `real +|- coeff im` → `Complex(number(real or 0), number(±coeff))`. Each
         # component widens into a `number` via the Stage-1 widen-into-number path
         # (number ctx), so the int/float subtype of each is recorded. A `-` before
@@ -278,19 +374,49 @@ class ExprLoweringMixin:
         )
 
     def _lower_EmptyLit(self, e, ctx=None):
+        """Does:    lowers EMPTY, which takes its type from the slot it fills.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an EmptyLit. ctx: the slot type, or None.
+        Returns: an IrEmpty typed `ctx`.
+        Mutates: nothing.
+        Fails:   with no slot (`ctx` None) the node has no type; lower_expr's total guard then
+                 raises IrBuildError.
+        Errors:  never.
+        """
         # EMPTY zero-inits the contextual slot — its type is `ctx`, never its own
         # (the analyzer leaves `?`). A bare EMPTY with no slot context is an
         # IrBuildError (the total guard), as it must be.
         return ir.IrEmpty(type=ctx, span=_span(e))
 
     def _lower_NoneLit(self, e, ctx=None):
+        """Does:    lowers a NoneLit, which takes its type from the slot it fills.
+        When:    lower_expr, which dispatches a NoneLit before any widen-in.
+        Expects: e: a NoneLit. ctx: the slot type, or None.
+        Returns: an IrNone typed `ctx`.
+        Mutates: nothing.
+        Fails:   with no slot (`ctx` None) the node has no type; lower_expr's total guard then
+                 raises IrBuildError.
+        Errors:  never.
+        """
         return ir.IrNone(type=ctx, span=_span(e))
 
     # references / access ----------------------------------------------------
     def _lower_VarRef(self, e, ctx=None):
+        """Does:    lowers a name read to an IrVarRef with its binding, owner and type.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a VarRef. ctx: the slot type, used when the analyzer left the read unknown.
+        Returns: an IrVarRef named by the joined spelling (`Json::Codec`). A FOREIGN BIND
+                 constant no local or parameter shadows is bound CONSTANT, names its module,
+                 carries the symbol `_ev_fbc_<name>`, and takes its declared type when nothing
+                 else types it. `flipped_handle` is set for a local read after its `=@` (the L-8
+                 mode flip).
+        Mutates: nothing.
+        Fails:   the type is None when _resolve_varref, the analyzer, `ctx` and the foreign
+                 constants all leave it open; lower_expr then raises IrBuildError.
+        Errors:  none of its own; an error in _resolve_varref propagates.
+        """
         # The reference as written — `Json::Codec` for a qualified one, whose
-        # qualifier the parser stores apart (Phase 8 step 6b); the IR keeps the
-        # joined spelling until build_ir reads resolved types (step 18).
+        # qualifier the parser stores apart; the IR keeps the joined spelling.
         name = e.qualified_name
         binding, owner, t = self._resolve_varref(name)
         # FOREIGN BIND CONSTANT (`INT64_MIN`, `O_RDONLY`, …) — a bare VarRef naming
@@ -333,9 +459,60 @@ class ExprLoweringMixin:
         )
 
     def _lower_SelfRef(self, e, ctx=None):
+        """Does:    lowers a read of the receiver.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a SelfRef. ctx: unused.
+        Returns: an IrSelf typed as the current class, or as the analyzer typed the node when no
+                 class is being lowered.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrSelf(type=self._self_type or self._etype(e), span=_span(e))
 
+    def _constant_in_chain(self, cls_name, name):
+        """Does:    finds the class CONSTANT `name` on `cls_name` or the nearest ancestor that
+                 declares it, walking the EXTENDS chain as _field_type_in_chain does.
+        When:    _lower_FieldAccess, for a CONSTANT read through an instance.
+        Expects: cls_name: a class name. name: the member name.
+        Returns: (the declaring class's TypeId, the constant's ResolvedType); None when no
+                 class on the chain declares a CONSTANT of that name.
+        Mutates: nothing.
+        Fails:   returns None for an unknown class; an EXTENDS cycle ends the walk.
+        Errors:  never.
+        """
+        seen = set()
+        current = cls_name
+        while current and current not in seen:
+            seen.add(current)
+            consts = self._class_constants.get(current)
+            if consts is not None and name in consts:
+                return self.u.type_id(current), consts[name]
+            ci = self.u.class_of(current)
+            current = ci.extends.name if (ci is not None and ci.extends is not None) else None
+        return None
+
     def _lower_FieldAccess(self, e, ctx=None):
+        """Does:    lowers `obj.field`, deciding first whether it is a field read at all.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a FieldAccess. ctx: unused.
+        Returns: `Class.CONST`: an IrVarRef CONSTANT owned by the class (symbol `_ev_fbc_<NAME>`
+                 for a FOREIGN BIND CONSTANT member). `Enum.CASE`: an IrVarRef ENUM_CASE named
+                 `Enum::CASE`. `FOREIGN::CONST`: an IrVarRef CONSTANT with no owner and symbol
+                 `_ev_fbc_<CONST>`. `.K`, a CONSTANT of the current class, and `h.K`, one of
+                 the receiver's class or an ancestor when reaching the receiver is a pure read:
+                 an IrVarRef CONSTANT owned by the declaring class, never a field read. `.value` on an enum: an IrCoerce
+                 ENUM_TO_INT (I.K.viii). A shape query on a fixed array: its constant
+                 (_fixed_shape). `.rank` / `.count` on a runtime `T[,]`: an IrCall of
+                 NativeNdArray's method. Otherwise an IrFieldRead: typed as the
+                 declared REFERENCE for a REFERENCE field; else as the analyzer typed it; else
+                 int64 for `.length` / `.capacity` on an array, the C member's type on a
+                 FOREIGN_TYPE, or the field's type found up the EXTENDS chain.
+        Mutates: nothing.
+        Fails:   the IrFieldRead's type is None when nothing types it; lower_expr then raises
+                 IrBuildError.
+        Errors:  none of its own; an error lowering the receiver propagates.
+        """
         # `ClassName.CONST` → a CONSTANT reference (`Class::CONST`), NOT a field
         # read: the obj is a class NAME (not a value), so it can't be lowered as
         # an expression. Detect by (obj is a VarRef naming a class) + (field is a
@@ -383,7 +560,7 @@ class ExprLoweringMixin:
             # generated `_ev_fbc_<CONST>` symbol — symmetric to the `FOREIGN::call(…)`
             # case in _lower_MethodCallExpr and to a bare foreign-constant VarRef.
             # The analyzer leaves the synthesized "FOREIGN" receiver untyped, so
-            # lowering it as a value would trip the total-type guard (Bug #204).
+            # lowering it as a value would trip the total-type guard.
             if e.obj.qualified_name == "FOREIGN":
                 fct = self._foreign_constants.get(e.field)
                 if fct is not None:
@@ -400,7 +577,7 @@ class ExprLoweringMixin:
         # binding as the bare `K` (`_resolve_varref`): a CONSTANT reference, not a
         # field read. A class CONSTANT is emitted as an `inline static const` VALUE,
         # never an owning handle, so reading it as a field (`_ev_lazy(this->K)`)
-        # reached clang (#446), and at an owning parameter it must be the copy
+        # reached clang, and at an owning parameter it must be the copy
         # `normalize_constant_args` makes for a CONSTANT binding.
         if (
             type(e.obj).__name__ == "SelfRef"
@@ -416,6 +593,28 @@ class ExprLoweringMixin:
                 span=_span(e),
             )
         obj = self.lower_expr(e.obj)
+        # `h.NAME` — a CONSTANT read through an instance is the constant of the class
+        # that declares it (the receiver's class or an ancestor), the same binding as
+        # `Holder.NAME`: a class CONSTANT is a static value, never an owning field, so a
+        # field read of it (`_ev_lazy(h->NAME)`) reached clang. Only when reaching the
+        # receiver is a pure read (names and field reads, nothing that can call or
+        # panic), so dropping its evaluation changes nothing.
+        _owner_head = obj.type.head if obj.type is not None else None
+        _owner_decl = _owner_head.decl if _owner_head is not None else None
+        _declared = self._constant_in_chain(_owner_decl.name, e.field) if _owner_decl else None
+        if _declared is not None and all(
+            isinstance(n, (ir.IrVarRef, ir.IrSelf, ir.IrFieldRead))
+            for n in iter_nodes(obj)
+            if isinstance(n, ir.IrExpr)
+        ):
+            _const_owner, _const_type = _declared
+            return ir.IrVarRef(
+                name=e.field,
+                binding=ir.Binding.CONSTANT,
+                owner=_const_owner,
+                type=_const_type,
+                span=_span(e),
+            )
         # `e.value` — an enum's backing integer (I.K.viii(a)): the enum's own
         # integer as an `int32`, the ENUM_TO_INT crossing stated by the reader.
         _et = (
@@ -433,7 +632,7 @@ class ExprLoweringMixin:
             )
             return dataclasses.replace(node, value_shape=classify_value_shape(node, self.u))
         # `.rank` / `.count` on a runtime-extent `T[,]` read NativeNdArray[T]'s own
-        # `rank()` / `count()` (§19.2): an instance call, so the instance carries them.
+        # `rank()` / `count()`: an instance call, so the instance carries them.
         _fft = self._fixed_array_type(obj.type)
         if _fft is not None and e.field in ("rank", "count", "length", "capacity"):
             _folded = self._fixed_shape(_fft, e.field, (), _span(e))
@@ -468,11 +667,10 @@ class ExprLoweringMixin:
         t = self._etype(e)
         if t is None and obj.type is not None:
             # `.length` / `.capacity` on any array-shaped receiver (T[], fixed
-            # `T[N]`, or SSO) is int64 (#4; this fallback said int32 until Phase
-            # 4, 2026-09-08) — the analyzer's check only accepts the dynamic
+            # `T[N]`, or SSO) is int64 — the analyzer's check only accepts the dynamic
             # `is_array` form + String, so SSO/fixed receivers reach here.
             # Peel a REFERENCE wrapper — `.length` on a `REFERENCE char8[8+]`
-            # (a `=@`-bound SSO/array reference, Bug #111) still targets the
+            # (a `=@`-bound SSO/array reference) still targets the
             # underlying array accessor.
             ot = obj.type.inner if obj.type.kind is TypeKind.REFERENCE else obj.type
             if (
@@ -482,7 +680,7 @@ class ExprLoweringMixin:
             ):
                 t = self._lit("int64")
             elif ot is not None and ot.kind in (TypeKind.FOREIGN_CONCRETE, TypeKind.FOREIGN_OPAQUE):
-                # FOREIGN_TYPE handle field read (Bug #204): the bound C-member's
+                # FOREIGN_TYPE handle field read: the bound C-member's
                 # declared type, from the foreign-type field index. Robust to a
                 # SYNTHESIZED node (FINAL-inline copy) the analyzer never typed —
                 # the analyzer's nid stash only covers the original source node.
@@ -500,18 +698,30 @@ class ExprLoweringMixin:
 
     # calls ------------------------------------------------------------------
     def _lower_MethodCallExpr(self, e, ctx=None):
-        # DEAD-CANDIDATE 2026-10-29 — every `opaque[T]->wrap/unwrap` is routed to its instance of
-        # `Opaque.wrap[T]` / `unwrap[T]` by the instancer, in module and single-file mode
-        # alike (analyze/templates/methods.py), and a refused T stops in run 2 (E2114 /
-        # E2171), so no OpaqueReceiver call reaches lowering. Remove after a clean full run.
-        # # `opaque[T]->wrap(v)` / `->unwrap(d)` fold to IrOpaqueOp (the receiver is
-        # # an OpaqueReceiver, never a value).
-        # if type(e.obj).__name__ == "OpaqueReceiver":
-        #     arg = self.lower_expr(e.args[0]) if e.args else None
-        #     return ir.IrOpaqueOp(
-        #         op=e.method, type_arg=resolve_typeref(e.obj.type_arg, self.u,
-        #                                               type_params=self._type_params, const_owner=self._const_owner),
-        #         arg=arg, type=self._etype(e), span=_span(e))
+        """Does:    lowers a call `recv->m(args)` to an IrCall, deciding its CallKind here, where
+                 the reason the receiver looks the way it does is known.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a MethodCallExpr. ctx: the slot type, used when the analyzer left the call
+                 unknown.
+        Returns: `FOREIGN::f(...)` naming a known bind: a FOREIGN IrCall typed by the bind's
+                 RETURNS (`void` when it has none), a generic bind's own `T` read as the call's
+                 type argument and borrowed when the bind returns a REFERENCE.
+                 `SUPER->m(...)`: a SUPER IrCall on IrSelf against the class's direct parent.
+                 `f(...)` on a LAMBDA parameter: a LAMBDA IrCall with no receiver.
+                 `arr->clone()` on any array shape: what `DUPLICATE arr` lowers to. Otherwise
+                 an IrCall of kind SINGLETON, NAMESPACE or QUALIFIED for a static owner,
+                 NAMESPACE inside a CONVERSIONS host, SELF for an IrSelf receiver, else
+                 INSTANCE. On that path a value-class-backed primitive's methods resolve on its
+                 backing class, an array's on its native-array instance, a `WHEN x IS <Class>`
+                 receiver's on <Class>; a fixed array's shape query folds to a
+                 constant and its other methods run on a view of its cells; literal arguments
+                 into value-class-backed parameters are widened and a `T...` tail is
+                 packed; an AUTO clone() is typed as the concrete class.
+        Mutates: nothing.
+        Fails:   a call the analyzer left untyped keeps type None; lower_expr then raises
+                 IrBuildError.
+        Errors:  none of its own; an error lowering the receiver or an argument propagates.
+        """
         # `FOREIGN::name(...)` — the receiver is the FOREIGN pseudo-namespace
         # (a VarRef "FOREIGN"), not a value. Resolve the call type from the
         # FOREIGN BIND registry (mirrors emitter._foreign_bind_by_name); a bind
@@ -529,7 +739,7 @@ class ExprLoweringMixin:
                 )
                 args = tuple(self.lower_expr(a) for a in (e.args or []))
                 callee = self.method_id(None, e.method, tuple(a.type for a in args))
-                # a generic bind's call names its `[T]` (§16): in a template
+                # a generic bind's call names its `[T]`: in a template
                 # instance's body T is already concrete
                 targs = tuple(
                     resolve_typeref(
@@ -543,7 +753,7 @@ class ExprLoweringMixin:
                     or getattr(fd, "returns_is_mutable_reference", False)
                 )
                 if rt is not None and rt.name in fparams and fparams.index(rt.name) < len(targs):
-                    # the bind's own `T` returns as the call's `[T]`, or a borrow of it (§2.1)
+                    # the bind's own `T` returns as the call's `[T]`, or a borrow of it
                     ftype = targs[fparams.index(rt.name)]
                     if is_ref:
                         ftype = reference_to(
@@ -580,13 +790,6 @@ class ExprLoweringMixin:
             args = tuple(self.lower_expr(a) for a in (e.args or []))
             callee = self.method_id(parent_tid, e.method, tuple(a.type for a in args), call=e)
             rtype = self._etype(e, ctx)
-            # DEAD-CANDIDATE 2026-11-13 — the analyzer types every SUPER call it
-            # lowers here (Phase 9 item 0 corpus probe: 0 of 47 targets reach this
-            # fallback); build_ir no longer types one itself. Remove after a clean
-            # full-suite run.
-            # rtype = (self._etype(e, ctx)
-            #          or (self._method_return_type(parent_tid, e.method)
-            #              if parent_tid is not None else None))
             return ir.IrCall(
                 recv=ir.IrSelf(type=self._self_type, span=_span(e)),
                 kind=ir.CallKind.SUPER,
@@ -602,7 +805,7 @@ class ExprLoweringMixin:
                 span=_span(e),
             )
         # A bare invoke of a LAMBDA-typed parameter — `f(5)` where `f` is a
-        # `LAMBDA` param of the enclosing method (Bug #59 / I.F.v). It parses as
+        # `LAMBDA` param of the enclosing method (I.F.v). It parses as
         # MethodCallExpr(obj=SelfRef, method="f"), but it is NOT a self-method
         # call: lower it to a recv-None IrCall (owner None) so the emitter's
         # bare-call path emits `f(5)`, invoking the C++20 `auto` parameter direct.
@@ -641,7 +844,7 @@ class ExprLoweringMixin:
             # Implicit-self sibling-helper call inside a CONVERSIONS operator/helper
             # body. The host is a free-function namespace, not a class, so there is
             # no self: lower to an unqualified free call (recv None, owner = the
-            # CONVERSIONS host). Mirrors first-gen _in_conversion_ns routing.
+            # CONVERSIONS host).
             recv, owner = None, self._conv_host
             kind = ir.CallKind.NAMESPACE
         else:
@@ -653,14 +856,13 @@ class ExprLoweringMixin:
             # owner was the primitive, which declares no methods, so `method_id` fell
             # back to an undeclared MethodId and the symbol read `number.kind(void)->
             # (void)` instead of `ENVZN:Number.kind(void)->(ENVZN:NumberKind)`
-            # (native-array-primitive-design §12.1; 36 kernel calls).
             if recv.type is not None and recv.type.head.backing is not None:
                 owner = recv.type.head.backing
             _na = self._native_array_owner(recv.type)
             if _na is not None:
                 owner = _na
             # A fixed array: its shape query is a constant; any other method is the
-            # native array's, called on a view of the cells (§19.2).
+            # native array's, called on a view of the cells.
             # (`clone()` is its own route below: DUPLICATE, which views the cells too)
             _ft = self._fixed_array_type(recv.type) if e.method != "clone" else None
             if _ft is not None:
@@ -682,7 +884,7 @@ class ExprLoweringMixin:
             # interface static type (e.g. `Path.toString()` on a Cloneable-typed
             # `c` from `original->clone()`) must resolve against the concrete
             # class, not the interface — otherwise the call is left untyped and
-            # build_ir cannot lower it (Bug #181). The emit side narrows the
+            # build_ir cannot lower it. The emit side narrows the
             # receiver with a runtime dynamic_cast.
             if type(e.obj).__name__ == "VarRef" and e.obj.name in self._tp_is_class:
                 nt = resolve_typeref(
@@ -717,26 +919,11 @@ class ExprLoweringMixin:
             return self._lower_DuplicateExpr(_Dup(value=e.obj, line=getattr(e, "line", 0)), ctx)
         ast_args = list(e.args or [])
         args = tuple(self.lower_expr(a) for a in ast_args)
-        # DEAD-CANDIDATE 2026-10-29 — no String `format` call reaches build_ir: the
-        # format rewrite (analyze/format_calls) sends each to Formatter.format with
-        # FormatArgument arguments, which take number/complex/decimal128 directly
-        # and convert a char32[] there. Remove after a clean full-suite run.
-        # # `("$1")->format(x)` packs each arg raw into the C++ Formatter, which has
-        # # no renderer for a value-class-backed primitive (decimal128/number/
-        # # complex) and prints the "??" sentinel. Pre-convert such an arg through
-        # # its registered `INTO String` operator so the Formatter receives a String
-        # # it can render. Pure build_ir lowering — reuses the conversion registry,
-        # # no emitter/C++ change. Other arg types pass through untouched (the
-        # # Formatter renders primitives/String natively), so existing format emit
-        # # stays byte-identical.
-        # if e.method == "format" and self._recv_is_string(recv):
-        #     args = tuple(self._fmt_arg_to_string(a, lo)
-        #                  for a, lo in zip(ast_args, args))
         arg_types = tuple(a.type for a in args)
         callee = self.substrate_method_id(
             owner, getattr(recv, "type", None), e.method, arg_types
         ) or self.method_id(owner, e.method, arg_types, call=e)
-        # Bug #321: widen a value-class-backed-primitive LITERAL arg
+        # Widen a value-class-backed-primitive LITERAL arg
         # (number/complex/decimal128) into its param type via the decl-site
         # funnel. Args lower with ctx_type=None (for overload resolution), so
         # the funnel never fired on them and e.g. a `decimal128` literal reached
@@ -749,7 +936,7 @@ class ExprLoweringMixin:
         # AUTO clone() returns the concrete class as a raw pointer (`Cls*`) — but
         # the analyzer types the no-RETURNS call as void/the Cloneable interface.
         # Force the concrete-class type so the binding site re-wraps the result
-        # into the owning handle (`_ev_unique<Cls>(...)`). emit/emitter.py:3833.
+        # into the owning handle (`_ev_unique<Cls>(...)`).
         if owner is not None and e.method == "clone":
             md = (self._class_methods.get(owner.name, {}) or {}).get("clone")
             if md is not None and getattr(md, "is_auto", False):
@@ -767,17 +954,10 @@ class ExprLoweringMixin:
                 for p in (e.type_args or [])
             ),
             type=rtype,
-            # DEAD-CANDIDATE 2026-11-13 — the analyzer types every call
-            # lowered here (Phase 9 item 0 corpus probe: 0 of 47 targets
-            # reach this fallback). Remove after a clean full-suite run.
-            # type=(rtype
-            #       or self._method_return_type(owner, e.method)
-            #       or self._array_method_return_type(recv, e.method)
-            #       or self._cxx_method_return_type(recv, e.method)),
             span=_span(e),
         )
 
-    # ── a fixed array's view (native-array-primitive-design §3, §19.2) ──────────
+    # ── a fixed array's view ─────────────────────────────────────────────────────
     # A fixed `T[N]` / `T[M,N]` is C's own cells. What a method or operator on one
     # means is the native array's body, reached through an `IrArrayView` over the
     # cells; what its shape is, its type states, so a shape query is a constant.
@@ -787,7 +967,15 @@ class ExprLoweringMixin:
 
     @staticmethod
     def _fixed_array_type(t):
-        """The FIXED_ARRAY / FIXED_NDARRAY type of `t` (through a REFERENCE), else None."""
+        """Does:    finds the fixed-array type of `t`, looking through a REFERENCE.
+        When:    _lower_FieldAccess, _lower_MethodCallExpr, _lower_BinaryExpr, _array_view,
+                 _view_call, _duplicate_of, and lower_stmt._copy_into_fixed.
+        Expects: t: a ResolvedType, or None.
+        Returns: the FIXED_ARRAY or FIXED_NDARRAY type; None for None and for every other kind.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if t is not None and t.kind is TypeKind.REFERENCE and t.args:
             t = t.args[0]
         if t is not None and t.kind in (TypeKind.FIXED_ARRAY, TypeKind.FIXED_NDARRAY):
@@ -796,13 +984,34 @@ class ExprLoweringMixin:
 
     @staticmethod
     def _runtime_form(ft):
-        """The runtime array a fixed one is viewed as: `T[N]` is `T[]`, `T[M,N]` is `T[,]`."""
+        """Does:    names the runtime array a fixed one is viewed as: `T[N]` is `T[]`, `T[M,N]` is
+                 `T[,]`.
+        When:    _array_view and _view_call, and wherever a view call's result type is needed
+                 (_lower_MethodCallExpr, _lower_BinaryExpr, _duplicate_of,
+                 lower_stmt._copy_into_fixed).
+        Expects: ft: a FIXED_ARRAY or FIXED_NDARRAY type.
+        Returns: an array of the element type for a FIXED_ARRAY; for anything else an N-D array
+                 of the element type with one runtime extent per dimension.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if ft.kind is TypeKind.FIXED_ARRAY:
             return array_of(ft.inner)
         return ndarray_of(ft.inner, tuple(Dim() for _ in ft.dims))
 
     def _array_view(self, cells, mutable: bool = False):
-        """`cells` (a fixed array) seen as its runtime form, by reference."""
+        """Does:    presents a fixed array's cells as its runtime form, by reference.
+        When:    _lower_MethodCallExpr, _lower_BinaryExpr, _view_call, and
+                 lower_stmt._copy_into_fixed.
+        Expects: cells: a lowered expression of fixed-array type (a REFERENCE to one is
+                 accepted). mutable: True when the method called through the view writes.
+        Returns: an IrArrayView over `cells`, typed `MUTABLE REFERENCE` (or `REFERENCE`) to the
+                 runtime form, at the cells' span.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         rt = self._runtime_form(self._fixed_array_type(cells.type))
         return ir.IrArrayView(
             cells=cells,
@@ -811,12 +1020,31 @@ class ExprLoweringMixin:
         )
 
     def _method_writes(self, owner, name):
+        """Does:    tests whether a class's method, found by name, is a MODIFY method.
+        When:    _lower_MethodCallExpr and _view_call, choosing a mutable view of a fixed array.
+        Expects: owner: the class's TypeId (its `name` keys _class_methods). name: the method's
+                 name.
+        Returns: True when the method is declared `is_modify`; False when it is not, or when the
+                 class or the method is not in _class_methods.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         md = (self._class_methods.get(owner.name, {}) or {}).get(name)
         return bool(getattr(md, "is_modify", False))
 
     def _view_call(self, view_of, name, args, rtype, span):
-        """`name(args)` on the native array a fixed array is viewed as; None when this
-        program carries no such instance."""
+        """Does:    builds `name(args)` on the native array a fixed array is viewed as.
+        When:    _duplicate_of and builder.lower_expr (a view's `clone()`), and _lower_BinaryExpr
+                 (a FIXED_ND_OPERATOR plan).
+        Expects: view_of: a lowered expression of fixed-array type. name: the method. args: the
+                 lowered arguments. rtype: the call's result type. span: the call's span.
+        Returns: an INSTANCE IrCall on an IrArrayView of `view_of`, mutable when the method
+                 writes; None when this program carries no instance of that native array.
+        Mutates: nothing.
+        Fails:   returns None when there is no native-array instance; the caller falls back.
+        Errors:  never.
+        """
         ft = self._fixed_array_type(view_of.type)
         owner = self._native_array_owner(self._runtime_form(ft))
         if owner is None:
@@ -832,10 +1060,19 @@ class ExprLoweringMixin:
         )
 
     def _fixed_shape(self, ft, name, args, span):
-        """A fixed array's shape query as the constant its type states — `rank`,
-        `count` / `length` / `capacity`, `dim(k)` / `stride(k)` for a literal `k` in
-        range, `isContiguous` — else None (a CONSTANT-named extent, a computed axis or
-        an out-of-range one is the instance's to answer)."""
+        """Does:    folds a fixed array's shape query to the constant its type states.
+        When:    _lower_FieldAccess and _lower_MethodCallExpr, for a query on a fixed array.
+        Expects: ft: a FIXED_ARRAY or FIXED_NDARRAY type. name: the query. args: the lowered
+                 arguments. span: the query's span.
+        Returns: an int64 IrIntLit for `rank` and `count` (N-D), `length` and `capacity` (1-D),
+                 and `dim(k)` / `stride(k)` for a literal `k` in range (N-D, stride being the
+                 product of the extents before `k`); an IrBoolLit TRUE for `isContiguous` (N-D).
+                 None for a CONSTANT-named extent, a computed or out-of-range axis, or a query
+                 its kind does not answer: those are the instance's to answer.
+        Mutates: nothing.
+        Fails:   returns None when the shape is not known here.
+        Errors:  never.
+        """
         ext = [d.value for d in ft.dims]
         if not ext or any(v is None for v in ext):
             return None
@@ -868,11 +1105,22 @@ class ExprLoweringMixin:
         return None
 
     def _native_array_owner(self, t):
-        """A 1-D array IS `NativeArray[elem]` and a runtime-extent `T[,]` IS
-        `NativeNdArray[elem]` (§19.2), so a call on one is a call of that instance's
-        declared method — its parameters, and so its argument passing, are the
-        class's own. None for anything else (a fixed `T[M,N]` is C cells), or when
-        this program carries no such instance."""
+        """Does:    names the native-array class a call on an array is a call of:
+                 `NativeArray[elem]` for a 1-D or SSO array, `NativeNdArray[elem]` for a
+                 runtime-extent `T[,]`, so the call's parameters and argument passing are
+                 that class's own.
+        When:    _lower_FieldAccess, _lower_MethodCallExpr, _lower_BinaryExpr, _view_call, and
+                 lower_stmt (_copy_into_fixed, _extent_of).
+        Expects: t: a ResolvedType, or None; a REFERENCE is looked through.
+        Returns: the TypeId of the instance `ENVZN:<head>[<elem>]` when this program carries it;
+                 else of the template `NativeArray` / `NativeNdArray` when the program carries
+                 that (a generic body's `T[]`, whose calls are the template's own); else
+                 None. None for every other kind: a fixed
+                 `T[M,N]` is C cells.
+        Mutates: nothing.
+        Fails:   returns None when there is no such class in this program.
+        Errors:  never.
+        """
         if t is None:
             return None
         if t.kind is TypeKind.REFERENCE and t.args:
@@ -892,18 +1140,30 @@ class ExprLoweringMixin:
             return self.u.type_id(sym)
         # A generic body's array (`T[]` inside `Array[T]`) has no instance: its calls
         # are the template's own methods, as a call on `Array[T]` there names `Array`
-        # (REQUEST_intrinsic_calls; the owner was the element `T`, and the call had no
-        # symbol). The instance's own lowering names the instance.
+        # (with the element `T` as owner, the call would have no symbol). The
+        # instance's own lowering names the instance.
         if head in self._class_methods:
             return self.u.type_id(head)
         return None
 
     def _pack_variadic_tail(self, owner, method_name, args):
-        """A `T...` parameter other than `opaque...` receives ONE argument: the
-        array of the call's trailing arguments, built in the call's own expression
-        (`IrArrayLit`, typed `T[]`). The callee's body reads it as that array; a
-        backend passes the literal as the array parameter, so no backend packs.
-        `opaque...` keeps its own packing until it retires."""
+        """Does:    packs a call's trailing arguments into the one array a `T...` parameter
+                 receives.
+        When:    _lower_MethodCallExpr, after the arguments are widened.
+        Expects: owner: the callee's class TypeId, or None. method_name: the method, found by
+                 name in _class_methods. args: the lowered arguments.
+        Returns: `args` with the tail replaced by one IrArrayLit typed `T[]`. `args` unchanged
+                 when there is no owner or method, the last parameter is not variadic or is
+                 `opaque...`, there are fewer arguments than fixed parameters, or the one
+                 trailing argument is already an array (a forwarded pack).
+        Mutates: nothing.
+        Fails:   leaves `args` as they are in each case above.
+        Errors:  never.
+
+        The callee's body reads the parameter as that array; a backend passes the literal as the
+        array parameter, so no backend packs. `opaque...` keeps its own packing until it
+        retires.
+        """
         if owner is None:
             return args
         m = (self._class_methods.get(owner.name, {}) or {}).get(method_name)
@@ -935,19 +1195,30 @@ class ExprLoweringMixin:
         return tuple(args[:fixed]) + (pack,)
 
     def _widen_call_args(self, callee, ast_args, args):
-        """Re-widen each value-class-backed-primitive LITERAL arg into its param
-        type via the same funnel the decl-site uses (Bug #321). Args flow through
-        `lower_expr` with `ctx_type=None` during their first lowering (needed for
-        overload resolution), so the number/complex/decimal128 widen-in never
-        fired on them — a `decimal128`/`number` literal reached its param slot as
-        a bare scalar (no `double`->`Decimal128`, ambiguous `int`->`Number`).
+        """Does:    re-lowers each argument whose parameter is a value-class-backed primitive
+                 (`number`, `complex`, `decimal128`) in that parameter's type, so the widen-in
+                 funnel the declaration site uses fires.
+        When:    _lower_MethodCallExpr, after the callee is chosen.
+        Expects: callee: the chosen overload's MethodId, or None. ast_args: the call's argument
+                 AST nodes. args: the same arguments, already lowered with no context.
+        Returns: `args` with each such argument replaced by its widened lowering; `args` itself
+                 when the callee is None or its parameters were not declared, the arity differs,
+                 or nothing changed.
+        Mutates: nothing of its own; re-lowering an argument runs lower_expr on it a second
+                 time, so a literal there is counted again in literal_counters.
+        Fails:   leaves `args` unchanged in the cases above.
+        Errors:  none of its own; an error re-lowering an argument propagates.
 
-        Params are the CHOSEN overload's (`callee`, from the analyzer's recorded
-        resolution), never a by-name lookup: `take(boolean)` beside `take(number)`
-        read the first-declared `boolean` and left `take(1)` unwidened. Args are
-        left untouched when the callee's params are not a real match, arity
-        differs, or the param is an array / REFERENCE (a borrow, never a widen-in
-        target)."""
+        Args flow through `lower_expr` with `ctx_type=None` during their first lowering (needed
+        for overload resolution), so the number/complex/decimal128 widen-in never fired on them:
+        a `decimal128`/`number` literal reached its param slot as a bare scalar (no
+        `double`->`Decimal128`, ambiguous `int`->`Number`).
+
+        Params are the CHOSEN overload's (`callee`, from the analyzer's recorded resolution),
+        never a by-name lookup: `take(boolean)` beside `take(number)` read the first-declared
+        `boolean` and left `take(1)` unwidened. An array or REFERENCE parameter (a borrow, never
+        a widen-in target) is not a PRIMITIVE, so its argument is left as it is.
+        """
         if callee is None or not callee.params_declared:
             return args
         params = callee.params
@@ -969,73 +1240,46 @@ class ExprLoweringMixin:
                 out[i] = widened
         return tuple(out) if out is not None else args
 
-    # DEAD-CANDIDATE 2026-10-29 — `_recv_is_string` / `_fmt_arg_to_string` served only
-    # the String `format` branch of _lower_MethodCallExpr, commented out above.
-    # Remove after a clean full-suite run.
-    # def _recv_is_string(self, recv) -> bool:
-    #     """The receiver is a bare (non-wrapper) `String` — the
-    #     `("$1")->format(...)` shape the C++ Formatter handles. Mirrors the
-    #     emitter's format gate (cxx_emit/emitter/call_core.py:35)."""
-    #     t = getattr(recv, "type", None)
-    #     return (t is not None and not t.is_wrapper
-    #             and t.kind is TypeKind.CLASS
-    #             and t.decl is not None and t.decl.name == "String")
-    # def _fmt_arg_to_string(self, ast_arg, lowered):
-    #     """A value-class-backed primitive (decimal128/number/complex) OR a
-    #     char-array (`char[]`/`char8[]`/… — the `error.message`/`error.cause`
-    #     case) reaches the C++ Formatter raw, which can't render it (prints "??").
-    #     If its type has a registered `INTO String` conversion, wrap the arg in
-    #     that conversion so the Formatter is handed a String. All other args pass
-    #     through unchanged — the Formatter renders primitives/String natively.
-    #     Mirrors the registry resolution in _lower_ConvertExpr for a fixed
-    #     `String` target. (The char-array arm restores the retired first-gen
-    #     `_autoconvert_chararray_args`, which the evir port had dropped.)"""
-    #     from compiler.common.conversions import conversion_type_token
-    #     # Value-class-backed primitives (decimal128/number/complex) are typed in
-    #     # expr_types; a char-array (`error.message`/`.cause` — a field read on a
-    #     # RECOVER bind) often is NOT, so read its shape from the lowered IR type,
-    #     # which carries the ARRAY kind + char element head directly.
-    #     src_t = type_by_nid(self.expr_types, ast_arg)
-    #     src_name = getattr(src_t, "name", None)
-    #     is_array = bool(getattr(src_t, "is_array", False))
-    #     lt = getattr(lowered, "type", None)
-    #     if lt is not None and lt.kind in (TypeKind.ARRAY, TypeKind.FIXED_ARRAY,
-    #                                       TypeKind.SSO_ARRAY):
-    #         head = lt.head
-    #         hn = head.decl.name if (head is not None and head.decl is not None) else None
-    #         if hn in ("char", "char8", "char16", "char32"):
-    #             src_name, is_array = hn, True
-    #     elif src_name is None and lt is not None and lt.decl is not None:
-    #         src_name = lt.decl.name
-    #     is_char_array = is_array and src_name in ("char", "char8", "char16", "char32")
-    #     if not (src_name and (primitives.is_value_class_backed(src_name) or is_char_array)):
-    #         return lowered
-    #     entry = self._conv_registry.get((conversion_type_token(src_name, is_array),
-    #                                      "String"))
-    #     if entry is None:
-    #         return lowered
-    #     target = resolve_typeref(_AstTypeRef("String"), self.u,
-    #                              type_params=self._type_params, const_owner=self._const_owner)
-    #     return ir.IrConvert(kind="INTO", value=lowered,
-    #                         conv_ns=entry["ns"], conv_fn=entry["fn"],
-    #                         conv_module=entry.get("module", ""),
-    #                         fallible=entry["fallible"], type=target,
-    #                         span=_span(ast_arg))
     def _lower_OpaqueReceiver(self, e, ctx=None):
+        """Does:    refuses an OpaqueReceiver lowered as a value.
+        When:    lower_expr, through _EXPR_DISPATCH; an OpaqueReceiver only ever appears as a
+                 call's receiver, so reaching here is a compiler bug.
+        Expects: e: an OpaqueReceiver. ctx: unused.
+        Returns: nothing; it always raises.
+        Mutates: nothing.
+        Fails:   never returns.
+        Errors:  IrBuildError, always.
+        """
         # OpaqueReceiver only ever appears as MethodCallExpr.obj (folded into
         # IrOpaqueOp above); it is never lowered as a standalone value.
         raise IrBuildError("OpaqueReceiver is only valid as a call receiver")
 
     def _lower_CreateExpr(self, e, ctx=None):
+        """Does:    lowers `CREATE Cls(args)`, the `CREATE(args)` shortcut, and the array copy
+                 `CREATE(source)`.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a CreateExpr. ctx: the slot type, which names the class of a shortcut.
+        Returns: a format object: _lower_format_object's IrFormatObject. `CREATE(source)` from an
+                 array: the native array's copy, as `DUPLICATE source`. Otherwise an IrCreate:
+                 the class as written (a type parameter in scope gets a `<template>` TypeId) or,
+                 for a shortcut, the head of `ctx` in preference to the analyzer's type; each
+                 argument lowered in the context slot_ctx picks; a value-class-backed primitive
+                 constructed by its backing class (`Number`, `Decimal128`); init_params the
+                 analyzer's chosen INIT.
+        Mutates: nothing.
+        Fails:   a shortcut with no `ctx` and no analyzer type has no class and no type;
+                 lower_expr then raises IrBuildError.
+        Errors:  none of its own; an error lowering an argument propagates.
+        """
         if getattr(e, "format_object", False):
             return self._lower_format_object(e)
         # `CREATE(args)` shortcut: the class identity comes from the declared LHS
-        # (ctx) — the LHS-CreateExpr inference (IR_DESIGN U8). Otherwise from the
+        # (ctx) — the LHS-CreateExpr inference. Otherwise from the
         # written class name.
         own_t = self._etype(e, ctx)
         if not e.class_name and len(e.args or []) == 1:
             # `CREATE(source)`, an array from an array: the native array's copy, which
-            # DUPLICATEs each element (gh #529, Brian 2026-11-21) — `DUPLICATE source`.
+            # DUPLICATEs each element — `DUPLICATE source`.
             source = self.lower_expr(e.args[0])
             st = getattr(source, "type", None)
             if st is not None and st.kind is TypeKind.REFERENCE:
@@ -1068,7 +1312,7 @@ class ExprLoweringMixin:
             # over the analyzer's type: in the assignment form (`arr = CREATE(n)`,
             # no annotation) the analyzer mis-types the shortcut as the ELEMENT
             # (`char8` for `char8[]`), which emits `arr = char8(n)` — clang
-            # rejects it (Bug #201). The declaration form's `ctx` is the declared
+            # rejects it. The declaration form's `ctx` is the declared
             # type, so this is identical there (no churn).
             if ctx is not None:
                 own_t = ctx
@@ -1086,6 +1330,16 @@ class ExprLoweringMixin:
         # method argument does (`_widen_call_args`): `CREATE Thing(1)` builds the
         # Number the chosen INIT takes, rather than leaving `1` to an ambiguous cast.
         def slot_ctx(i, a):
+            """Does:    picks the context type one CREATE argument is lowered in.
+            When:    _lower_CreateExpr, lowering each argument.
+            Expects: i: the argument's position. a: the argument's AST node.
+            Returns: the chosen INIT's parameter type for a NoneLit argument or a
+                     value-class-backed primitive parameter; None otherwise, and when no INIT was
+                     chosen or `i` is past its parameters.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             if chosen is None or i >= len(chosen):
                 return None
             pt = chosen[i]
@@ -1114,10 +1368,18 @@ class ExprLoweringMixin:
         )
 
     def _lower_format_object(self, e):
-        """A handle argument of a format call (`CreateExpr.format_object`, set by
-        analyze/format_calls) → IrFormatObject. Only a class or interface object
-        can implement Formattable; a FOREIGN_TYPE pointer, an array or a literal
-        EMPTY is ABSENT-or-UNKNOWN with no test."""
+        """Does:    lowers a handle argument of a format call to an IrFormatObject.
+        When:    _lower_CreateExpr, for a CreateExpr marked `format_object` by
+                 analyze/format_calls.
+        Expects: e: that CreateExpr; its first argument is the object.
+        Returns: an IrFormatObject typed `FormatArgument`, carrying the `FormatKind` and
+                 `Formattable` types. `tests_object` is True only for a class or interface
+                 object, the only kinds that can implement Formattable; a FOREIGN_TYPE pointer,
+                 an array or a literal EMPTY is ABSENT-or-UNKNOWN with no test.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the argument propagates.
+        """
         arg = e.args[0]
         value = self.lower_expr(arg)
         vt = getattr(value, "type", None)
@@ -1149,10 +1411,19 @@ class ExprLoweringMixin:
         )
 
     def _chosen_init_params(self, e):
-        """The analyzer's overload decision for this CREATE (`resolved_init_params`,
-        the universal call-site checker's), lowered the way `lower_param` lowers a
-        parameter — so `shape_queries.chosen_init` can match it against the class's
-        IrInits. None when the analyzer decided nothing."""
+        """Does:    reads the analyzer's overload decision for a CREATE (`resolved_init_params`,
+                 set by the universal call-site checker) and resolves it the way `lower_param`
+                 lowers a parameter, so `shape_queries.chosen_init` can match it against the
+                 class's IrInits.
+        When:    _lower_CreateExpr, and lower_stmt._lower_PanicStmt.
+        Expects: e: a CreateExpr or PanicStmt, with `args` and `resolved_init_params`.
+        Returns: the parameter types as a tuple; None when the analyzer decided nothing, when
+                 the count differs from the arguments (a variadic INIT has no per-position
+                 list), or when any type is missing.
+        Mutates: nothing.
+        Fails:   returns None in each case above.
+        Errors:  never.
+        """
         declared = getattr(e, "resolved_init_params", None)
         if declared is None:
             return None
@@ -1166,6 +1437,19 @@ class ExprLoweringMixin:
 
     # indexing ---------------------------------------------------------------
     def _lower_IndexExpr(self, e, ctx=None):
+        """Does:    lowers `obj[i]`: a pipe success-slot read `$=[i]`, or a subscript.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an IndexExpr. ctx: the slot type, used for an untyped `$=[i]`.
+        Returns: `$=[i]` with a literal `i`: an IrPipeRead of SLOT `i` on the active pipe
+                 temporary, typed by the pipe's slot types, else as the analyzer typed the node
+                 or the `$=`. Otherwise an IrIndex with its container kind; on a guarded array
+                 a proven read (`unchecked`) is an IrProvenReadAt instead, and every other
+                 index carries its guard.
+        Mutates: nothing.
+        Fails:   a subscript the analyzer left untyped keeps type None; lower_expr then raises
+                 IrBuildError.
+        Errors:  none of its own; an error lowering the object or index propagates.
+        """
         # `$=[i]` — a pipe SUCCESS-SLOT read, NOT a subscript. It parses as an
         # IndexExpr over a `kind="slot"` PipeResultExpr, and without this arm it
         # fell through to the subscript path below, which produced an untyped node
@@ -1176,8 +1460,8 @@ class ExprLoweringMixin:
         #
         # Load-bearing now: `Dictionary.remove()` RETURNS `(K removedKey,
         # V removedValue | STATUS status)`, so reading both halves through the pipe
-        # form is its ordinary use. §4206 requires a compile-time integer literal
-        # index; a non-literal falls through to the subscript path unchanged.
+        # form is its ordinary use. The pipe form takes a compile-time integer
+        # literal index; a non-literal falls through to the subscript path unchanged.
         from compiler.common.ast_nodes import IntLit as _IL
         from compiler.common.ast_nodes import PipeResultExpr as _PipeResultExpr
 
@@ -1204,12 +1488,8 @@ class ExprLoweringMixin:
         obj = self.lower_expr(e.obj)
         index = self.lower_expr(e.index)
         t = self._etype(e)
-        # DEAD-CANDIDATE 2026-11-13 — the analyzer types every subscript (Phase 9 item
-        # 0 corpus probe: 0 of 47 targets reach this fallback). Remove after a clean
-        # full-suite run.
-        # t = self._etype(e) or self._index_element_type(obj.type)
         if guarded_array(obj.type, nd=False):
-            # #19: the bounds are build_ir's. A proven read (HOTLOOP, loop elision) is
+            # the bounds are build_ir's. A proven read (HOTLOOP, loop elision) is
             # the proven cell; every other one carries its coordinate's guard.
             if getattr(e, "unchecked", False):
                 return ir.IrProvenReadAt(obj=obj, indices=(index,), type=t, span=_span(e))
@@ -1219,14 +1499,21 @@ class ExprLoweringMixin:
         )
 
     def _lower_MultiIndexExpr(self, e, ctx=None):
-        # #31 `a[i, j, …]` → IrMultiIndex (column-major dense N-D subscript).
+        """Does:    lowers `a[i, j, ...]`, a column-major dense N-D subscript.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a MultiIndexExpr. ctx: unused.
+        Returns: an IrMultiIndex; on a guarded N-D array a proven read (`unchecked`, A2-nd or
+                 HOTLOOP) is an IrProvenReadAt instead, and every other index carries the guard
+                 for its axis.
+        Mutates: nothing.
+        Fails:   a subscript the analyzer left untyped keeps type None; lower_expr then raises
+                 IrBuildError.
+        Errors:  none of its own; an error lowering the object or an index propagates.
+        """
+        # `a[i, j, …]` → IrMultiIndex (column-major dense N-D subscript).
         obj = self.lower_expr(e.obj)
         indices = tuple(self.lower_expr(ix) for ix in e.indices)
         t = self._etype(e)
-        # DEAD-CANDIDATE 2026-11-13 — the analyzer types every subscript (Phase 9 item
-        # 0 corpus probe: 0 of 47 targets reach this fallback). Remove after a clean
-        # full-suite run.
-        # t = self._etype(e) or self._index_element_type(obj.type)
         if guarded_array(obj.type, nd=True):
             if getattr(e, "unchecked", False):  # A2-nd / HOTLOOP
                 return ir.IrProvenReadAt(obj=obj, indices=indices, type=t, span=_span(e))
@@ -1234,12 +1521,42 @@ class ExprLoweringMixin:
         return ir.IrMultiIndex(obj=obj, indices=indices, type=t, span=_span(e))
 
     def _lower_ArrayLit(self, e, ctx=None):
+        """Does:    lowers an array literal, each element in the array's element type.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an ArrayLit. ctx: the slot type, used when the analyzer left it unknown.
+        Returns: an IrArrayLit; its elements are lowered in the element type when the array's
+                 own type is a wrapper, else with no context.
+        Mutates: nothing.
+        Fails:   an untyped literal with no `ctx` keeps type None; lower_expr then raises
+                 IrBuildError.
+        Errors:  none of its own; an error lowering an element propagates.
+        """
         own_t = self._etype(e, ctx)
         elem_ctx = own_t.inner if (own_t is not None and own_t.is_wrapper) else None
         elements = tuple(self.lower_expr(x, elem_ctx) for x in (e.elements or []))
         return ir.IrArrayLit(elements=elements, type=own_t, span=_span(e))
 
     def _lower_BinaryExpr(self, e, ctx=None):
+        """Does:    lowers `left OP right` by building the nodes the analyzer's operator plan names:
+                 a method call, swapped or negated, or the operator itself.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a BinaryExpr with an operator plan in self.operator_plans. ctx: unused.
+        Returns: by the plan's arm: `≈` / `≉` (APPROX_*): the closeness method, with
+                 `_APPROX_RTOL` / `_APPROX_ATOL` for number. COMPLEX, NUMBER, DECIMAL,
+                 DECIMAL_COMPARE: the value class's method, typed `decimal128`, `boolean` or the
+                 class. HANDLE_ORDER, CLASS_OPERATOR: the left operand's class method.
+                 ND_OPERATOR: NativeNdArray's OPERATOR. FIXED_ND_OPERATOR: the native
+                 array's operator on views. Any call is swapped and wrapped in `!` as the plan
+                 says. Otherwise, and when no native-array instance exists, an infix IrBinary
+                 carrying the analyzer's overflow verdict and the _sign_mode stamp. An untyped
+                 result is `boolean` for a comparison or logical op, `uint64` for `#`, the
+                 operator method's return type for `+ - * /` on a class, else an operand's type.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError when the node has no operator plan, or when a
+                 HANDLE_ORDER / CLASS_OPERATOR plan names a class other than the left operand's:
+                 a compiler bug, never a user error.
+        """
         left = self.lower_expr(e.left)
         right = self.lower_expr(e.right)
         # build_ir COMPUTES the result type when the analyzer left it untyped
@@ -1274,7 +1591,7 @@ class ExprLoweringMixin:
                     )
                 if t is None:
                     t = lt or getattr(right, "type", None)
-        # THE ANALYZER DECIDED (Phase 9 of 11, step 1): which method the operator
+        # THE ANALYZER DECIDED which method the operator
         # calls, swapped, negated, or with an operand widened first. This builds
         # the nodes the plan names and reads no operand type to choose.
         plan = self._operator_plan(e)
@@ -1342,7 +1659,7 @@ class ExprLoweringMixin:
             )
             return self._negated(call, t, e) if plan.negate else call
         if arm == oplan.ND_OPERATOR:
-            # `b + c` on a runtime-extent `T[,]`: NativeNdArray's declared OPERATOR (§19.2).
+            # `b + c` on a runtime-extent `T[,]`: NativeNdArray's declared OPERATOR.
             # With no instance in this program, the operator stands infix, as before.
             nd_owner = self._native_array_owner(lt)
             if nd_owner is not None:
@@ -1382,18 +1699,33 @@ class ExprLoweringMixin:
         )
 
     def _operator_plan(self, e):
-        """The analyzer's plan for operator `e`, or None. A copy the analyzer made
-        after planning (loop_elision's hoisted bounds, re-stamped with fresh nids)
-        follows the plan of the expression it copies, named by `_nid_provenance`."""
+        """Does:    finds the analyzer's plan for an operator node.
+        When:    _lower_BinaryExpr and _lower_UnaryExpr.
+        Expects: e: a BinaryExpr or UnaryExpr.
+        Returns: the plan recorded for its `nid`; for a copy the analyzer made after planning
+                 (loop_elision's hoisted bounds, re-stamped with fresh nids), the plan of the
+                 expression it copies, named by `_nid_provenance`; else None.
+        Mutates: nothing.
+        Fails:   returns None when no plan is recorded.
+        Errors:  never.
+        """
         plan = self.operator_plans.get(e.nid)
         if plan is None:
             plan = self.operator_plans.get(getattr(e, "_nid_provenance", None))
         return plan
 
     def _widen_operand(self, inner, src, widen):
-        """`inner` widened as the operator plan says (`common.operator_plan.WIDEN_*`),
-        or `inner` itself. A widen that does not apply (an int128 into decimal128:
-        fallible, refused by the analyzer as E2121) leaves the operand as it is."""
+        """Does:    widens one operator operand as the plan says (`common.operator_plan.WIDEN_*`).
+        When:    _lower_BinaryExpr, for each operand.
+        Expects: inner: the lowered operand. src: its AST node, for the span. widen: the plan's
+                 widen (WIDEN_NUMBER, WIDEN_COMPLEX, WIDEN_DECIMAL; any other value takes the
+                 comparison widen, _widen_decimal_operand), or None.
+        Returns: the widened operand; `inner` itself when `widen` is None or the widen does not
+                 apply (an int128 into decimal128: fallible, refused by the analyzer as E2121).
+        Mutates: nothing.
+        Fails:   returns `inner` unchanged when the widen does not apply.
+        Errors:  never.
+        """
         if widen is None:
             return inner
         widened = (
@@ -1408,284 +1740,94 @@ class ExprLoweringMixin:
         return widened or inner
 
     def _negated(self, call, t, e):
-        """`NOT call`: the plan's negation of a method's answer."""
+        """Does:    wraps a method's answer in `NOT`, the plan's negation.
+        When:    _lower_BinaryExpr, when the operator plan says `negate`.
+        Expects: call: the lowered call. t: the result type. e: the operator node, for the span.
+        Returns: an IrUnary `!` over `call`, typed `t`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrUnary(op="!", operand=call, type=t, span=_span(e))
 
-        # DEAD-CANDIDATE 2026-11-17 Phase 9 of 11, step 1 (1A): build_ir's own operator
-        # decision. The analyzer decides it once (`analyze/operator_plans`, the arms in
-        # the same order) and the plan above is followed instead. Remove after a clean
-        # full-suite run.
-        # # number operands → route operators to the backing Number value-class
-        # # methods (Brian's decision 2026-06-23: number is value-class-backed and
-        # # carries its operators). Either operand being `number` triggers it; a
-        # # non-number numeric operand widens into number first so both the receiver
-        # # and the arg are Number values. `==`/`!=` → equals() (negate for `!=`);
-        # # arithmetic/≈ method names land in cycles 1e/1f.
-        # # ≈ / ≉ — number approximate-equality → isClose(other, rtol, atol) with
-        # # the operator-default tolerances; ≉ negates. number-only relational op.
-        # if e.op in ("≈", "≉") and (self._is_number_t(getattr(left, "type", None))
-        #                            or self._is_number_t(getattr(right, "type", None))):
-        #     lnum = (left if self._is_number_t(getattr(left, "type", None))
-        #             else (self._widen_into_number(left, e.left) or left))
-        #     rnum = (right if self._is_number_t(getattr(right, "type", None))
-        #             else (self._widen_into_number(right, e.right) or right))
-        #     ncls = self._lit("Number")
-        #     f64 = self._lit("float64")
-        #     rtol = ir.IrFloatLit(value=self._APPROX_RTOL, type=f64, span=_span(e))
-        #     atol = ir.IrFloatLit(value=self._APPROX_ATOL, type=f64, span=_span(e))
-        #     call = ir.IrCall(
-        #         recv=lnum, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(ncls.decl, "isClose", (rnum.type, rtol.type, atol.type)),
-        #         args=(rnum, rtol, atol), type=self._lit("boolean"), span=_span(e))
-        #     if e.op == "≉":
-        #         return ir.IrUnary(op="!", operand=call,
-        #                           type=self._lit("boolean"), span=_span(e))
-        #     return call
-        # # ≈ / ≉ on decimal128 → Decimal128.closeTo(other) (RELATIVE tolerance —
-        # # the decimal analog of number's isClose, with a far tighter epsilon; see
-        # # Decimal128.closeTo). ≉ negates. An integer counterpart widens in exactly
-        # # (Decimal128((__int128)v, 0)); the analyzer (E2119) has already rejected a
-        # # float/number/complex/String counterpart (decimal stays clean).
-        # if e.op in ("≈", "≉") and (self._is_decimal_t(getattr(left, "type", None))
-        #                            or self._is_decimal_t(getattr(right, "type", None))):
-        #     ldec = (left if self._is_decimal_t(getattr(left, "type", None))
-        #             else (self._widen_into_decimal(left, e.left) or left))
-        #     rdec = (right if self._is_decimal_t(getattr(right, "type", None))
-        #             else (self._widen_into_decimal(right, e.right) or right))
-        #     dcls = self._lit("Decimal128")
-        #     call = ir.IrCall(
-        #         recv=ldec, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(dcls.decl, "closeTo", (rdec.type,)),
-        #         args=(rdec,), type=self._lit("boolean"), span=_span(e))
-        #     if e.op == "≉":
-        #         return ir.IrUnary(op="!", operand=call,
-        #                           type=self._lit("boolean"), span=_span(e))
-        #     return call
-        # # ORDER MATTERS: complex is asked BEFORE number. `number` widens into
-        # # `complex`, never the reverse, so a number/complex pair belongs to
-        # # Complex in either operand order. With number first, `n + c` and
-        # # `c + n` both reached `Number.__op_plus__(Complex)`, which clang
-        # # refused (primitive matrix, class B, 2026-09-24).
-        # # complex operands → route to the backing Complex value-class methods,
-        # # widening a real/number operand into complex first (so `complex + 3`
-        # # and `complex == (1+2im)` work). Mirrors the number-operand branch
-        # # above. Arithmetic + `==`/`!=`; ordering is NOT in the map (rejected
-        # # upstream). Either operand being complex (the PRIMITIVE `complex` or a
-        # # ComplexLit's backing VALUE_CLASS `Complex`) triggers it.
-        # cmethod = self._COMPLEX_OP_METHOD.get(e.op)
-        # if cmethod is not None and (self._is_complex_t(getattr(left, "type", None))
-        #                             or self._is_complex_t(getattr(right, "type", None))):
-        #     lcx = (left if self._is_complex_t(getattr(left, "type", None))
-        #            else (self._widen_into_complex(left, e.left) or left))
-        #     rcx = (right if self._is_complex_t(getattr(right, "type", None))
-        #            else (self._widen_into_complex(right, e.right) or right))
-        #     ccls = self._lit("Complex")
-        #     res_t = self._lit("boolean") if e.op in ("==", "!=") else ccls
-        #     call = ir.IrCall(
-        #         recv=lcx, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(ccls.decl, cmethod, (rcx.type,)),
-        #         args=(rcx,), type=res_t, span=_span(e))
-        #     if e.op == "!=":
-        #         return ir.IrUnary(op="!", operand=call,
-        #                           type=self._lit("boolean"), span=_span(e))
-        #     return call
-        # nmethod = self._NUMBER_OP_METHOD.get(e.op)
-        # if nmethod is not None and (self._is_number_t(getattr(left, "type", None))
-        #                             or self._is_number_t(getattr(right, "type", None))):
-        #     lnum = (left if self._is_number_t(getattr(left, "type", None))
-        #             else (self._widen_into_number(left, e.left) or left))
-        #     rnum = (right if self._is_number_t(getattr(right, "type", None))
-        #             else (self._widen_into_number(right, e.right) or right))
-        #     ncls = self._lit("Number")
-        #     res_t = (self._lit("boolean") if e.op in self._NUMBER_BOOL_OPS
-        #              else ncls)
-        #     # `>` / `>=` reuse the less-than methods with the operands the other
-        #     # way round. The widen above already ran on both sides, so a mixed
-        #     # `4 > n` swaps two already-number operands.
-        #     if e.op in self._NUMBER_OP_SWAP:
-        #         lnum, rnum = rnum, lnum
-        #     call = ir.IrCall(
-        #         recv=lnum, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(ncls.decl, nmethod, (rnum.type,)),
-        #         args=(rnum,), type=res_t, span=_span(e))
-        #     if e.op == "!=":
-        #         return ir.IrUnary(op="!", operand=call,
-        #                           type=self._lit("boolean"), span=_span(e))
-        #     return call
-        # # decimal128 operands → route arithmetic to the backing Decimal128 methods.
-        # # An integer-scalar other operand widens in exactly (Decimal128((__int128)v,0));
-        # # `==`/`!=` are handled by the synthesized C++ operator== (not routed here).
-        # dmethod = self._DECIMAL_OP_METHOD.get(e.op)
-        # if dmethod is not None and (self._is_decimal_t(getattr(left, "type", None))
-        #                             or self._is_decimal_t(getattr(right, "type", None))):
-        #     ldec = (left if self._is_decimal_t(getattr(left, "type", None))
-        #             else (self._widen_into_decimal(left, e.left) or left))
-        #     rdec = (right if self._is_decimal_t(getattr(right, "type", None))
-        #             else (self._widen_into_decimal(right, e.right) or right))
-        #     dcls = self._lit("Decimal128")
-        #     return ir.IrCall(
-        #         recv=ldec, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(dcls.decl, dmethod, (rdec.type,)),
-        #         args=(rdec,), type=self._lit("decimal128"), span=_span(e))
-        # # Class-operand `+`/`-` → desugar to the operator-method call HERE, at
-        # # IR-build time — NOT in the emitter. This keeps the codegen layer free of
-        # # operator semantics (the phase-responsibility contract: the emitter never
-        # # re-derives a method call from operand types). The emitter lowers the
-        # # resulting IrCall like any other method call. The analyzer has already
-        # # rejected (E2060) a class `+`/`-` whose operator method is absent.
-        # # MIXED int/decimal128 COMPARISON — widen the integer side in, then let
-        # # the infix operator stand. `Decimal128` carries synthesized C++
-        # # comparisons, so `d < d` already lowered; what did NOT was `i < d`,
-        # # which reached clang as `(i < d)` — "invalid operands to binary
-        # # expression ('int32_t' and 'Decimal128')" — in BOTH operand orders.
-        # #
-        # # This is the same widen the arithmetic and `≈`/`≉` arms above already do;
-        # # the comparison ops simply never got it, because `_DECIMAL_OP_METHOD`
-        # # holds only `+ - * /` and nothing else claimed them. Widening rather than
-        # # routing to a method is deliberate: it leaves `decimal128 <op> decimal128`
-        # # emitting the byte-identical text it emits today, so the fix is confined
-        # # to the pairs that were actually broken.
-        # #
-        # # `_widen_into_decimal` returns None for int128/uint128 — 39 digits can
-        # # exceed decimal128's 34, so that widen is fallible and must be explicit
-        # # (Bug #269). The analyzer already refuses those pairs with E2121, so this
-        # # arm never sees them; if one ever arrives the operand is left untouched
-        # # rather than silently widened wrong. (Phase 8 family #2, 2026-09-21: 48
-        # # BROKEN rows — the eight ≤64-bit members x six operators.)
-        # if e.op in self._COMPARE_OPS:
-        #     _ld = self._is_decimal_t(getattr(left, "type", None))
-        #     _rd = self._is_decimal_t(getattr(right, "type", None))
-        #     if _ld != _rd:
-        #         if _rd:
-        #             left = self._widen_decimal_operand(left, e.left) or left
-        #         else:
-        #             right = self._widen_decimal_operand(right, e.right) or right
-        #     # A decimal128 comparison names the method it calls (translate
-        #     # REQUEST_classbacked_compare), as `number`'s and `complex`'s do: the
-        #     # C++ backend used to synthesize `operator<` &c. in the header, so which
-        #     # method, the swap and the negation lived in one backend only. Two
-        #     # methods cover six operators. Negating is sound here, unlike `number`'s
-        #     # float arm: a decimal128 has no NaN, so `a <= b` is exactly
-        #     # `NOT b.isLessThan(a)`, the synthesized operator's own definition.
-        #     if (self._is_decimal_t(getattr(left, "type", None))
-        #             and self._is_decimal_t(getattr(right, "type", None))
-        #             and e.op in self._DECIMAL_COMPARE):
-        #         dmeth, swap, negate = self._DECIMAL_COMPARE[e.op]
-        #         recv, arg = (right, left) if swap else (left, right)
-        #         dcls = self._lit("Decimal128")
-        #         call = ir.IrCall(
-        #             recv=recv, kind=ir.CallKind.INSTANCE,
-        #             callee=self.method_id(dcls.decl, dmeth, (arg.type,)),
-        #             args=(arg,), type=self._lit("boolean"), span=_span(e))
-        #         if negate:
-        #             return ir.IrUnary(op="!", operand=call,
-        #                               type=self._lit("boolean"), span=_span(e))
-        #         return call
-        # op_method = {"+": "__op_plus__", "-": "__op_minus__", "*": "__op_times__", "/": "__op_divide__"}.get(e.op)
-        # lt = getattr(left, "type", None)
-        # head = lt.head if lt is not None else None
-        # # gh #399 — an ordering on an owning-handle class (not a VALUE CLASS, whose
-        # # C++ operator bridge works) lowers to the declared operator method, as the
-        # # arithmetic operators below do: comparing the C++ handles compared
-        # # pointers. A missing `>`/`<=`/`>=` is derived from `<` (I.F.ii(d)): one
-        # # method carries the ordering logic.
-        # if (e.op in ("<", ">", "<=", ">=") and head is not None
-        #         and head.decl is not None
-        #         and head.kind in (TypeKind.CLASS, TypeKind.INTERFACE)):
-        #     ordered = self._lower_handle_ordering(e, left, right, head, t)
-        #     if ordered is not None:
-        #         return ordered
-        # # `b + c` on a runtime-extent `T[,]`: NativeNdArray's declared OPERATOR (§19.2).
-        # _nd_owner = (self._native_array_owner(lt)
-        #              if op_method is not None and lt is not None
-        #              and (lt.inner if lt.kind is TypeKind.REFERENCE and lt.args else lt).kind
-        #              is TypeKind.NDARRAY else None)
-        # if _nd_owner is not None:
-        #     if self._fixed_array_type(right.type) is not None:
-        #         right = self._array_view(right)
-        #     return ir.IrCall(
-        #         recv=left, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(_nd_owner, op_method, (right.type,)),
-        #         args=(right,), type=t, span=_span(e))
-        # # `p * q` on fixed `T[M,N]`s: the native array's operator on views of both; the
-        # # result is a runtime array, which a fixed destination takes with `copyInto`.
-        # _lf = self._fixed_array_type(lt) if (op_method is not None and lt is not None) else None
-        # if _lf is not None and _lf.kind is TypeKind.FIXED_NDARRAY:
-        #     _r = self._array_view(right) if self._fixed_array_type(right.type) is not None else right
-        #     _c = self._view_call(left, op_method, (_r,), self._runtime_form(_lf), _span(e))
-        #     if _c is not None:
-        #         return _c
-        # if (op_method is not None and head is not None and head.decl is not None
-        #         and head.kind in (TypeKind.CLASS, TypeKind.VALUE_CLASS,
-        #                           TypeKind.INTERFACE)):
-        #     return ir.IrCall(
-        #         recv=left, kind=ir.CallKind.INSTANCE,
-        #         callee=self.method_id(head.decl, op_method, (right.type,)),
-        #         args=(right,), type=t, span=_span(e))
-        # # Transcribe the analyzer's overflow verdict; build_ir never asks whether
-        # # it is legal, it only carries it (same contract as IrIndex.unchecked).
-        # return ir.IrBinary(op=e.op, left=left, right=right, type=t, span=_span(e),
-        #                    overflow_proven=getattr(e, "unchecked", False),
-        #                    sign_mode=self._sign_mode(e.op, left, right, t))
-
-    _ORDER_METHODS: ClassVar[dict] = {
-        "<": "__op_lt__",
-        ">": "__op_gt__",
-        "<=": "__op_lte__",
-        ">=": "__op_gte__",
-    }
-
-    def _lower_handle_ordering(self, e, left, right, head, t):
-        """gh #399 — `a OP b` on a handle class → `a->__op_OP__(b)` when declared,
-        else derived from `__op_lt__`: `a > b` is `b < a`, `a <= b` is `!(b < a)`,
-        `a >= b` is `!(a < b)`. None when neither exists (the analyzer's E2060
-        territory) so the caller falls through unchanged."""
-        overloads = getattr(self, "_op_overloads", {})
-        cname = head.decl.name
-        meth = self._ORDER_METHODS[e.op]
-        if (cname, meth) in overloads:
-            return ir.IrCall(
-                recv=left,
-                kind=ir.CallKind.INSTANCE,
-                callee=self.method_id(head.decl, meth, (right.type,)),
-                args=(right,),
-                type=t,
-                span=_span(e),
-            )
-        if (cname, "__op_lt__") not in overloads:
-            return None
-        recv, arg = (right, left) if e.op in (">", "<=") else (left, right)
-        call = ir.IrCall(
-            recv=recv,
-            kind=ir.CallKind.INSTANCE,
-            callee=self.method_id(head.decl, "__op_lt__", (arg.type,)),
-            args=(arg,),
-            type=t,
-            span=_span(e),
-        )
-        if e.op in ("<=", ">="):
-            return ir.IrUnary(op="!", operand=call, type=t, span=_span(e))
-        return call
+    # DEAD-CANDIDATE 2026-12-03 — _lower_handle_ordering has no caller in compiler/, evc or
+    # tests (the HANDLE_ORDER operator plan in _lower_BinaryExpr replaced it), and
+    # _ORDER_METHODS was read only by it. Remove after a clean full run:
+    # _ORDER_METHODS: ClassVar[dict] = {
+    #     "<": "__op_lt__",
+    #     ">": "__op_gt__",
+    #     "<=": "__op_lte__",
+    #     ">=": "__op_gte__",
+    # }
+    #
+    # def _lower_handle_ordering(self, e, left, right, head, t):
+    #     """Does:    lowers `a OP b` on a handle class to `a->__op_OP__(b)` when declared, else
+    #              derives it from `__op_lt__`: `a > b` is `b < a`, `a <= b` is `!(b < a)`,
+    #              `a >= b` is `!(a < b)`.
+    #     When:    no live caller: the HANDLE_ORDER operator plan in _lower_BinaryExpr replaced
+    #              it.
+    #     Expects: e: the BinaryExpr, an ordering op. left, right: the lowered operands. head:
+    #              the left operand's head type, with `decl`. t: the result type.
+    #     Returns: an INSTANCE IrCall, wrapped in IrUnary `!` for a derived `<=` / `>=`; None when
+    #              neither the operator nor `__op_lt__` is declared (the analyzer's E2060
+    #              territory), so the caller falls through unchanged.
+    #     Mutates: nothing.
+    #     Fails:   returns None when no ordering method exists.
+    #     Errors:  never.
+    #     """
+    #     overloads = getattr(self, "_op_overloads", {})
+    #     cname = head.decl.name
+    #     meth = self._ORDER_METHODS[e.op]
+    #     if (cname, meth) in overloads:
+    #         return ir.IrCall(
+    #             recv=left,
+    #             kind=ir.CallKind.INSTANCE,
+    #             callee=self.method_id(head.decl, meth, (right.type,)),
+    #             args=(right,),
+    #             type=t,
+    #             span=_span(e),
+    #         )
+    #     if (cname, "__op_lt__") not in overloads:
+    #         return None
+    #     recv, arg = (right, left) if e.op in (">", "<=") else (left, right)
+    #     call = ir.IrCall(
+    #         recv=recv,
+    #         kind=ir.CallKind.INSTANCE,
+    #         callee=self.method_id(head.decl, "__op_lt__", (arg.type,)),
+    #         args=(arg,),
+    #         type=t,
+    #         span=_span(e),
+    #     )
+    #     if e.op in ("<=", ">="):
+    #         return ir.IrUnary(op="!", operand=call, type=t, span=_span(e))
+    #     return call
 
     # The six comparisons, spelled as the IR carries them (`_BINOP_CPP` passes
     # every one through to C++ verbatim, so these are also the C++ spellings).
     _COMPARE_OPS: ClassVar[tuple] = ("==", "!=", "<", "<=", ">", ">=")
 
     def _widen_decimal_operand(self, inner, src):
-        """`_widen_into_decimal` for a COMPARISON operand: the same
-        `Decimal128((__int128)inner, 0)`, but typed as the PRIMITIVE `decimal128`
-        rather than the backing `Decimal128` value class.
+        """Does:    widens a COMPARISON operand into decimal128: the same
+                 `Decimal128((__int128)inner, 0)` as `_widen_into_decimal`, but typed as the
+                 PRIMITIVE `decimal128` rather than the backing `Decimal128` value class.
+        When:    _widen_operand, for a plan widen other than number, complex and decimal (the
+                 WIDEN_DECIMAL_COMPARE widen).
+        Expects: inner: the lowered operand. src: its AST node, for the span.
+        Returns: the widened IrCreate typed `decimal128`; None when `_widen_into_decimal` does
+                 not apply (not an integer of 64 bits or fewer, or already a decimal128).
+        Mutates: nothing.
+        Fails:   returns None when the widen does not apply.
+        Errors:  never.
 
-        The distinction decides whether the comparison lowers at all.
-        `_binary_infix` refuses `== / !=` when `has_class_operand(e)` is true, so
-        the widen's natural VALUE_CLASS type turned `i == d` from one broken
-        lowering into another — `<` and `>` went infix while `==` reached
-        `class-operator dispatch (==): later 49d`. Stamping the primitive is not a
-        dodge, it is the more accurate type: the value being compared IS a
-        `decimal128`, exactly what the other operand is, and both lower to the
-        same C++ `Decimal128`. The arithmetic and `≈` arms keep the class type
-        because they use the widened node as a METHOD RECEIVER, which the
-        primitive spelling would not resolve."""
+        The distinction decides whether the comparison lowers at all. `_binary_infix` refuses
+        `== / !=` when `has_class_operand(e)` is true, so the widen's natural VALUE_CLASS type
+        turned `i == d` from one broken lowering into another: `<` and `>` went infix while
+        `==` reached `class-operator dispatch (==): later 49d`. Stamping the primitive is not a
+        dodge, it is the more accurate type: the value being compared IS a `decimal128`, exactly
+        what the other operand is, and both lower to the same C++ `Decimal128`. The arithmetic
+        and `≈` arms keep the class type because they use the widened node as a METHOD
+        RECEIVER, which the primitive spelling would not resolve.
+        """
         w = self._widen_into_decimal(inner, src)
         if w is None:
             return None
@@ -1693,8 +1835,15 @@ class ExprLoweringMixin:
 
     @staticmethod
     def _operand_prim(t) -> "str | None":
-        """The primitive name behind an operand's type, or None when the operand
-        is not a bare primitive (a class, an array, a wrapper)."""
+        """Does:    names the primitive behind an operand's type.
+        When:    _sign_mode, for each operand and the result.
+        Expects: t: a ResolvedType, or None.
+        Returns: the primitive's name; None when the type is not a bare primitive (a class, an
+                 array, a wrapper) or is None.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (
             t.decl.name
             if (
@@ -1707,15 +1856,23 @@ class ExprLoweringMixin:
         )
 
     def _sign_mode(self, op, left, right, result) -> str:
-        """The MIXED-SIGN stamp for this operator (Phase 8 family #2, Brian's
-        rulings 1 and 2), or "" when there is nothing to say.
+        """Does:    decides the MIXED-SIGN stamp for one operator.
+        When:    _lower_BinaryExpr, stamping an infix IrBinary's `sign_mode`.
+        Expects: op: the operator. left, right: the lowered operands. result: the result type.
+        Returns: primitives.mixed_sign_compare_mode for a comparison;
+                 primitives.mixed_sign_arith_mode for `+ - *`, against the widest of (result,
+                 left, right) with ties going to the earliest; "" when either operand is not a
+                 bare primitive, for any other operator, or when no type has a bit width.
+        Mutates: nothing.
+        Fails:   returns "" when there is nothing to say.
+        Errors:  never.
 
-        Decided HERE, once, because this is the only phase that holds both
-        operand types AND the result type together and is allowed to have an
-        opinion. `primitives` owns the rule itself; this just asks it and writes
-        the answer down, so the emitter reads a stamp instead of re-deriving a
-        decision from operand types — the re-derivation the fallback census
-        exists to catch, and the mistake `_maybe_cast_octet` made."""
+        Decided HERE, once, because this is the only phase that holds both operand types AND
+        the result type together and is allowed to have an opinion. `primitives` owns the rule
+        itself; this just asks it and writes the answer down, so the emitter reads a stamp
+        instead of re-deriving a decision from operand types: the re-derivation the fallback
+        census exists to catch, and the mistake `_maybe_cast_octet` made.
+        """
         lname = self._operand_prim(getattr(left, "type", None))
         rname = self._operand_prim(getattr(right, "type", None))
         if not (lname and rname):
@@ -1729,10 +1886,10 @@ class ExprLoweringMixin:
             # THE DESTINATION IS THE WIDEST OF (result, left, right), NOT the
             # result type. This is not a choice — it is the rule the emitter's
             # checked-arith helper already applies, and the two must agree or
-            # this stamp is a lie. `build_ir` defaults an untyped IntLit to
-            # int32 independently of what the analyzer decided, so an IR result
-            # type can be NARROWER than its own operands; range-checking into
-            # that narrower type would panic on values that never left range.
+            # this stamp is a lie. An IR result type can be NARROWER than its
+            # own operands (a literal HOLE takes `literal_types.default_type`,
+            # see `_literal_type`); range-checking into that narrower type would
+            # panic on values that never left range.
             # (The emitter's `rp` at cxx_emit/emitter/expr_operator.py carries
             # the same computation and the same reason; this is the one place
             # the two are coupled, so a change to either owes a look at the
@@ -1755,13 +1912,26 @@ class ExprLoweringMixin:
         return ""
 
     def _lower_UnaryExpr(self, e, ctx=None):
+        """Does:    lowers a unary operator: a value-class negate as its host's method, anything
+                 else as itself.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a UnaryExpr with an operator plan in self.operator_plans. ctx: unused.
+        Returns: a NEGATE plan: an INSTANCE IrCall of the host's method (Number, Complex or
+                 Decimal128), typed as the host. Otherwise an IrUnary typed as the analyzer
+                 typed it; untyped, `boolean` for NOT, `uint64` for `#` (I.F.ii(a)), else the
+                 operand's type (the type inside a generic's `WHEN K ...` arm, which the
+                 analyzer leaves untyped).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  CompilerInvariantError when the node has no operator plan: a compiler bug,
+                 never a user error.
+        """
         operand = self.lower_expr(e.expr)
         # Unary `-` on a value-class primitive → its host's negate() (no C++
         # unary operator- on the value-class). Routed HERE at IR-build, like the
-        # binary desugars. All three hosts, not just Complex: until 2026-09-24
-        # only complex routed, so `-d` / `-n` emitted a bare `(-d)` that clang
-        # refused (primitive matrix, class E) — the analyzer had admitted them.
-        # The analyzer decided which host, if any (Phase 9 of 11, step 1).
+        # binary desugars. All three hosts, not just Complex: a bare `(-d)` / `(-n)`
+        # is refused by clang, though the analyzer admits them.
+        # The analyzer decided which host, if any.
         plan = self._operator_plan(e)
         if plan is None:
             raise CompilerInvariantError(
@@ -1778,23 +1948,6 @@ class ExprLoweringMixin:
                 type=hcls,
                 span=_span(e),
             )
-        # DEAD-CANDIDATE 2026-11-17 Phase 9 of 11, step 1 (1A): build_ir's own choice
-        # of the host; the analyzer's plan above replaces it. Remove after a clean
-        # full-suite run.
-        # if e.op == "-":
-        #     ot = getattr(operand, "type", None)
-        #     host = ("Complex" if self._is_complex_t(ot)
-        #             else "Decimal128" if self._is_decimal_t(ot)
-        #             else "Number" if self._is_number_t(ot)
-        #             or (ot is not None and ot.kind is TypeKind.VALUE_CLASS
-        #                 and ot.decl is not None and ot.decl.name == "Number")
-        #             else None)
-        #     if host is not None:
-        #         hcls = self._lit(host)
-        #         return ir.IrCall(
-        #             recv=operand, kind=ir.CallKind.INSTANCE,
-        #             callee=self.method_id(hcls.decl, "negate", ()),
-        #             args=(), type=hcls, span=_span(e))
         t = self._etype(e)
         if t is None:
             # `NOT` is a boolean and `#` a hash word whatever the operand (I.F.ii(a));
@@ -1811,11 +1964,32 @@ class ExprLoweringMixin:
         return ir.IrUnary(op=e.op, operand=operand, type=t, span=_span(e))
 
     def _lower_LayoutOfExpr(self, e, ctx=None):
+        """Does:    lowers a layout query over a type.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a LayoutOfExpr. ctx: unused.
+        Returns: an IrLayoutOf with the query's kind and the resolved type it asks about, typed
+                 as the analyzer typed the node.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrLayoutOf(
             kind=e.kind, of_type=self.resolve_typeref(e.of_type), type=self._etype(e), span=_span(e)
         )
 
     def _lower_ArrayCellExpr(self, e, ctx=None):
+        """Does:    lowers a native-array cell intrinsic: `get`, `set` or `take` on slot `i` of a
+                 store.
+        When:    lower_expr, through _EXPR_DISPATCH, inside the kernel's native-array classes.
+        Expects: e: an ArrayCellExpr; `value` only for `set`. ctx: unused.
+        Returns: an IrArrayCell carrying the element type: the current member's element, else
+                 _instance_cell_element of the current class, else array_cell_element of it. A
+                 `get` with an element type is typed as that element (the slot itself); other
+                 ops as the analyzer typed them.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the store, index or value propagates.
+        """
         store = self.lower_expr(e.store)
         index = self.lower_expr(e.index)
         value = self.lower_expr(e.value) if e.value is not None else None
@@ -1834,6 +2008,16 @@ class ExprLoweringMixin:
         )
 
     def _lower_DuplicateExpr(self, e, ctx=None):
+        """Does:    lowers `DUPLICATE x`, a deep copy.
+        When:    lower_expr, through _EXPR_DISPATCH; _lower_MethodCallExpr, for `arr->clone()`
+                 on an array.
+        Expects: e: a DuplicateExpr. ctx: unused.
+        Returns: _duplicate_of's node: a fresh value of the REFERENT type, so a REFERENCE
+                 operand still yields a by-value T.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the operand propagates.
+        """
         # `DUPLICATE x` — a deep copy. The RESULT is a fresh value of the
         # REFERENT type: a REFERENCE operand (`DUPLICATE someRef`) still yields a by-value T,
         # so peel the REFERENCE wrapper off the node type.
@@ -1841,9 +2025,20 @@ class ExprLoweringMixin:
         return self._duplicate_of(operand, self._etype(e), _span(e))
 
     def _duplicate_of(self, operand, t, span):
-        """The IR of `DUPLICATE operand` (lowered), a value of type `t` (or the
-        operand's): shared by `DUPLICATE x` and the native array's copy
-        `CREATE(source)` (gh #529), which is the same element-wise copy."""
+        """Does:    builds the IR of `DUPLICATE operand`, a value of type `t`.
+        When:    _lower_DuplicateExpr; _lower_CreateExpr, for the native array's copy
+                 `CREATE(source)`, which is the same element-wise copy.
+        Expects: operand: the lowered operand. t: the result type, or None for the operand's.
+                 span: the expression's span.
+        Returns: for a fixed array with a native instance, its view's `clone()` IrCall (a
+                 runtime array, which a fixed destination takes back with `copyInto`). Else an
+                 IrDuplicate typed `t` with any REFERENCE peeled; a subscript operand becomes
+                 the borrow `=@` would take of it (`_ref_source`), and a value-stored CLASS
+                 constant gets the VALUE_REF->BORROW bridge (`constant_borrow_bridge`).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         # A fixed array's copy is its view's `clone()`: a runtime array, which a fixed
         # destination takes back with `copyInto` (lower_stmt).
         _ft = self._fixed_array_type(getattr(operand, "type", None))
@@ -1855,18 +2050,17 @@ class ExprLoweringMixin:
             t = getattr(operand, "type", None)
         if t is not None and t.kind is TypeKind.REFERENCE:
             t = t.inner
-        # The value-vs-reference SHAPE decision lives HERE, not the emitter (#48
-        # cluster 5 migration). A storage-array cell (`DUPLICATE arr[i]`) becomes an
-        # explicit IrElementRef transition (BORROW referent pointer); the emitter then
+        # The value-vs-reference SHAPE decision lives HERE, not the emitter. A
+        # storage-array cell (`DUPLICATE arr[i]`) becomes an explicit IrElementRef
+        # transition (BORROW referent pointer); the emitter then
         # routes any BORROW operand to `_ev_duplicate_ref` uniformly. Reference-local /
         # handle-ABI-param operands already carry `value_shape == BORROW`, so they need
         # no transform.
         #
-        # A subscript is NOT always a storage cell (corrected 2026-09-23). The note
-        # here claimed a wrapper subscript never reaches DUPLICATE as an IrIndex; it
-        # does — `DUPLICATE arr[0]` on an `Array[String]` — and wrapping it as a
-        # storage cell emitted `_ev_proven_at(arr, 0)` on the Array HANDLE, which
-        # clang rejected. `DUPLICATE arr[i]` is now the spelling E6040 tells every
+        # A subscript is NOT always a storage cell. A wrapper subscript reaches
+        # DUPLICATE as an IrIndex too — `DUPLICATE arr[0]` on an `Array[String]` — and
+        # wrapping it as a storage cell would emit `_ev_proven_at(arr, 0)` on the Array
+        # HANDLE, which clang rejects. `DUPLICATE arr[i]` is now the spelling E6040 tells every
         # element move to use, so every subscript shape has to work. The `=@` path
         # already classifies all of them (storage cell → IrElementRef, Array wrapper
         # → IrPipeSlotRef, user mirror accessor → the pointer it returns); DUPLICATE
@@ -1891,6 +2085,20 @@ class ExprLoweringMixin:
         return ir.IrDuplicate(value=constant_borrow_bridge(operand), type=t, span=span)
 
     def _lower_IdentityExpr(self, e, ctx=None):
+        """Does:    lowers `IDENTITY(subject)` to the compile-time `Identity` value the analyzer's
+                 facts describe.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an IdentityExpr; its facts are in identity_facts under its `nid`. ctx:
+                 unused.
+        Returns: the IrStaticValue _identity_static builds (from empty IdentityFields when no
+                 facts were recorded). When the facts say a runtime lens is involved, an
+                 IrIdentityThroughLens over that static and the lowered subject, whose own
+                 class's record is read through its tag; a
+                 bare-name subject takes the IDENTITY's span.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the subject propagates.
+        """
         # `IDENTITY(subject)` — synthesize a compile-time `Identity` STRUCT value
         # whose fields are literals computed by the analyzer (identity_facts,
         # keyed by node id), its member lists as nested `IdentityField` /
@@ -1906,8 +2114,8 @@ class ExprLoweringMixin:
         static = self._identity_static(f, sp)
         if not f.runtime_lens:
             return static
-        # Q20: a value held through an object-class lens — its own class's record is
-        # read through its tag (LENS_LOWERING_DESIGN.md §2.8).
+        # A value held through an object-class lens — its own class's record is
+        # read through its tag.
         subject = self.lower_expr(
             e.subject_expr
             if e.subject_expr is not None
@@ -1925,7 +2133,19 @@ class ExprLoweringMixin:
         )
 
     def _identity_static(self, f, sp):
-        """The `Identity` static for the facts `f` (A13: one instance per value)."""
+        """Does:    builds the `Identity` static for a set of identity facts (one instance per
+                 value).
+        When:    _lower_IdentityExpr; builder.lower_class, for an object class's own identity
+                 record.
+        Expects: f: an identity_facts.IdentityFields. sp: the span every node takes.
+        Returns: an IrStaticValue keyed by identity_facts.static_key(f), holding
+                 `CREATE Identity(...)` with nested IdentityField / IdentityMethod /
+                 IdentityParameter / EnumKind values and the field-name byte tables, in the
+                 argument order of STRUCT Identity in kernel/src/structs.ev.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         from compiler.common import identity_facts as _idf
 
         str_t = self._lit("String")
@@ -1934,6 +2154,14 @@ class ExprLoweringMixin:
         acc_t = self._lit("IdentityAccess")
 
         def _arr_t(name):
+            """Does:    resolves `name[]`, the array type of one Identity member list.
+            When:    the array builders in _identity_static.
+            Expects: name: the element type's name.
+            Returns: the array's ResolvedType.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return resolve_typeref(
                 _AstTypeRef(name, is_array=True),
                 self.u,
@@ -1942,18 +2170,50 @@ class ExprLoweringMixin:
             )
 
         def _s(v):
+            """Does:    builds a String literal of one fact.
+            When:    every String field of the Identity values.
+            Expects: v: a string, or None.
+            Returns: an IrStringLit of `v`, "" for None or empty.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrStringLit(value=v or "", type=str_t, span=sp)
 
         def _b(v):
+            """Does:    builds a boolean literal of one fact.
+            When:    every boolean field of the Identity values.
+            Expects: v: any value; its truth is taken.
+            Returns: an IrBoolLit of `bool(v)`.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrBoolLit(value=bool(v), type=bool_t, span=sp)
 
         def _i(v):
+            """Does:    builds an int32 literal of one fact.
+            When:    counts, positions, indexes and enum values in the Identity values.
+            Expects: v: an integer.
+            Returns: an int32 IrIntLit of `int(v)`.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrIntLit(value=int(v), type=int_t, span=sp)
 
         bin_t = self._lit("binary")
         i64_t = self._lit("int64")
 
         def _bytes(bs):
+            """Does:    builds a `binary[]` literal from raw bytes.
+            When:    _identity_static, for `fieldNameBytes`.
+            Expects: bs: the bytes.
+            Returns: an IrArrayLit of IrBinaryLit, each byte spelled as two hex digits.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrArrayLit(
                 elements=tuple(
                     ir.IrBinaryLit(
@@ -1966,6 +2226,14 @@ class ExprLoweringMixin:
             )
 
         def _i64s(xs):
+            """Does:    builds an `int64[]` literal.
+            When:    _identity_static, for `fieldNameStarts`.
+            Expects: xs: the integers.
+            Returns: an IrArrayLit of int64 IrIntLits.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrArrayLit(
                 elements=tuple(ir.IrIntLit(value=int(v), type=i64_t, span=sp) for v in xs),
                 type=_arr_t("int64"),
@@ -1973,11 +2241,28 @@ class ExprLoweringMixin:
             )
 
         def _strs(xs):
+            """Does:    builds a `String[]` literal.
+            When:    the lens list and a method's descriptors and fills.
+            Expects: xs: strings, or None.
+            Returns: an IrArrayLit of IrStringLits; empty for None.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrArrayLit(
                 elements=tuple(_s(x) for x in (xs or [])), type=_arr_t("String"), span=sp
             )
 
         def _access(case):
+            """Does:    builds a read of one `IdentityAccess` enum case.
+            When:    _field and _method, for a member's access.
+            Expects: case: the case name, or empty for the default.
+            Returns: an ENUM_CASE IrVarRef `IdentityAccess::<case>`; ACCESS_PUBLIC when `case` is
+                     empty.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrVarRef(
                 name=f"IdentityAccess::{case or _idf.ACCESS_PUBLIC}",
                 binding=ir.Binding.ENUM_CASE,
@@ -1987,13 +2272,37 @@ class ExprLoweringMixin:
             )
 
         def _create(type_name, args):
+            """Does:    builds a CREATE of one Identity STRUCT.
+            When:    _param, _field, _method, the enum cases, and the Identity itself.
+            Expects: type_name: the STRUCT's name. args: its arguments, in declaration order.
+            Returns: an IrCreate of that STRUCT.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             t = self._lit(type_name)
             return ir.IrCreate(cls=t.decl, type_args=(), args=tuple(args), type=t, span=sp)
 
         def _array(type_name, elements):
+            """Does:    builds an array literal of one Identity member list.
+            When:    the cases, fields, methods and parameter lists.
+            Expects: type_name: the element type's name. elements: the lowered elements.
+            Returns: an IrArrayLit typed `type_name[]`.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             return ir.IrArrayLit(elements=tuple(elements), type=_arr_t(type_name), span=sp)
 
         def _param(p):
+            """Does:    builds one `IdentityParameter` value.
+            When:    _method, for its in- and out-parameters.
+            Expects: p: a parameter's facts (name, type, kind, modifier, position).
+            Returns: the IrCreate, its arguments in the STRUCT's order.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             # STRUCT IdentityParameter { name, type, kind, modifier, position }
             return _create(
                 "IdentityParameter",
@@ -2001,6 +2310,14 @@ class ExprLoweringMixin:
             )
 
         def _field(x):
+            """Does:    builds one `IdentityField` value.
+            When:    _identity_static, for each data field.
+            Expects: x: a data field's facts.
+            Returns: the IrCreate, its arguments in the STRUCT's order.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             # STRUCT IdentityField { name, type, kind, access, modifier,
             #   declarationIndex, derived, inherited, declaredIn }
             return _create(
@@ -2019,6 +2336,14 @@ class ExprLoweringMixin:
             )
 
         def _method(m):
+            """Does:    builds one `IdentityMethod` value.
+            When:    _identity_static, for each method.
+            Expects: m: a method's facts.
+            Returns: the IrCreate, its arguments in the STRUCT's order, parameter lists included.
+            Mutates: nothing.
+            Fails:   never.
+            Errors:  never.
+            """
             # STRUCT IdentityMethod { name, descriptors, typeParameters, access,
             #   numberOfInParameters, inParameters, numberOfOutParameters,
             #   outParameters, pipe, inherited, declaredIn, overrides, fills }
@@ -2084,7 +2409,7 @@ class ExprLoweringMixin:
             _bytes(name_bytes),
             _i64s(name_starts),
         )
-        # A13 (serde design §4.2, "`IDENTITY` is a static"): the value is built ONCE and
+        # `IDENTITY` is a static: the value is built ONCE and
         # every `IDENTITY(…)` of an equal value reads that one instance by reference.
         # The key is a hash of the facts alone — no span, no nid, no file — so the same
         # value written at two sites, or in two modules, names the same instance.
@@ -2111,9 +2436,26 @@ class ExprLoweringMixin:
         return info is not None and info.category == "scalar"
 
     def _lower_ConvertExpr(self, e, ctx=None):
+        """Does:    lowers `v AS T` / `v INTO T` to an IrConvert naming the conversion that runs.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a ConvertExpr. ctx: unused.
+        Returns: into or out of a FOREIGN_TYPE scalar: an IrConvert of FOREIGN_SCALAR_FN,
+                 fallible for AS. Into decimal128 from String,
+                 a float, number, complex, ByteBuffer, int128 or uint128: an IrConvert of
+                 DECIMAL_PARSE_FN with the kernel parts helper in `conv_ns`, fallible
+                 Into decimal128 from an integer of 64 bits or fewer:
+                 _widen_into_decimal's IrCreate. Otherwise an IrConvert with the registry
+                 entry's namespace, function, module and fallibility, keyed by (source token,
+                 target token); the source is the analyzer's type, else the lowered type with a
+                 REFERENCE peeled, then any `WHEN K IS <Class>` narrowing.
+        Mutates: nothing.
+        Fails:   a registry miss is not refused here: the IrConvert carries an empty namespace,
+                 function and module and is not fallible.
+        Errors:  IrBuildError when the source or target type is the analyzer's `?` sentinel;
+                 driver/stage_guard turns it into the located E9039.
+        """
         # Resolve the AS/INTO conversion operator (ns + fn + fallibility) against
-        # the registry by the (source-token, target-token) pair — the crystallize
-        # of bin's _conv_entry_for (emit/emitter.py:8495).
+        # the registry by the (source-token, target-token) pair.
         from compiler.common.conversions import conversion_type_token
 
         target = resolve_typeref(
@@ -2146,7 +2488,7 @@ class ExprLoweringMixin:
         # Follow a `WHEN K IS <Class>` narrowing: inside that arm the type-param's
         # effective source type is the narrowed class, so a conversion operator
         # declared on the class resolves at a `key INTO T` site (SipHasher). The
-        # narrowed class is a scalar — drop any array-ness. emit/emitter.py:8912.
+        # narrowed class is a scalar — drop any array-ness.
         if src_name in self._tp_is_class:
             src_name = self._tp_is_class[src_name]
             src_arr = False
@@ -2155,7 +2497,7 @@ class ExprLoweringMixin:
             getattr(e.target, "name", None), getattr(e.target, "is_array", False)
         )
         # A conversion into or out of a FOREIGN_TYPE scalar (`n AS Nfds`, `f INTO
-        # int128`; foreign-scalar-type-design §4). The type is module-local, so no
+        # int128`). The type is module-local, so no
         # kernel host declares it: the emitter renders the checked narrowing inline
         # against the C type, and the analyzer has already ruled which pairs exist.
         if self._is_foreign_scalar(target) or self._is_foreign_scalar(src_t):
@@ -2185,7 +2527,7 @@ class ExprLoweringMixin:
                 "number": "NumberToDecimal::numberParts",
                 "complex": "NumberToDecimal::complexParts",
                 "ByteBuffer": "DecimalCodec::bidToParts",
-                # int128/uint128 → decimal128 is INTO-fallible (Bug #269): exact
+                # int128/uint128 → decimal128 is INTO-fallible: exact
                 # when < 10^34, else FAILURE — never a silent round. The narrower
                 # ints (≤ int64/uint64) stay total exact-widen via _widen_into_decimal.
                 "int128": "NumberToDecimal::int128Parts",
@@ -2213,7 +2555,7 @@ class ExprLoweringMixin:
             widened = self._widen_into_decimal(value, e)
             if widened is not None:
                 return widened
-        # THE `?` SENTINEL IS A FAILURE, AND IT MUST FAIL HERE (Brian, 2026-09-15).
+        # THE `?` SENTINEL IS A FAILURE, AND IT MUST FAIL HERE.
         #
         # `?` is the analyzer's "I could not resolve this type". `_etype` tolerates
         # it where CONTEXT supplies the answer (EMPTY/NONE/pipe-`$=`/foreign), but
@@ -2260,6 +2602,16 @@ class ExprLoweringMixin:
 
     # status / presence ------------------------------------------------------
     def _lower_StatusLit(self, e, ctx=None):
+        """Does:    lowers a STATUS literal (`SUCCESS`, `FAILURE("msg")`, ...).
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a StatusLit; `msg` and `code` may be None. ctx: unused.
+        Returns: an IrStatusLit with its kind and lowered message and code, typed as the analyzer
+                 typed it or `STATUS`, so the node is total where the analyzer did not walk the
+                 enclosing body.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the message or code propagates.
+        """
         # A STATUS literal (`SUCCESS`/`FAILURE("msg")`/…) is intrinsically STATUS —
         # self-type it so the node is total even where the analyzer didn't walk the
         # enclosing body (its msg/code sub-exprs are lowered for their own types).
@@ -2274,6 +2626,14 @@ class ExprLoweringMixin:
         )
 
     def _lower_IsStatusExpr(self, e, ctx=None):
+        """Does:    lowers a status test: `x IS SUCCESS`, `x IS FAILURE` and the rest.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an IsStatusExpr. ctx: unused.
+        Returns: an IrIsStatus, typed as the analyzer typed it or `boolean`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the subject propagates.
+        """
         # `x IS SUCCESS/FAILURE/…` is intrinsically boolean — self-type it so the
         # node is total even where the analyzer didn't walk the enclosing body.
         return ir.IrIsStatus(
@@ -2284,6 +2644,17 @@ class ExprLoweringMixin:
         )
 
     def _lower_IsValidExpr(self, e, ctx=None):
+        """Does:    lowers `x IS [NOT] VALID`.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: an IsValidExpr. ctx: unused.
+        Returns: a template's test against `T`, answered by an instance whose `T` is a
+                 primitive: an IrBoolLit folded to TRUE (FALSE for NOT), since a primitive always
+                 holds a value. Otherwise an IrIsValid, typed as the analyzer
+                 typed it or `boolean`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the subject propagates.
+        """
         # `x IS [NOT] VALID` is intrinsically boolean (see _lower_IsStatusExpr).
         subject = self.lower_expr(e.expr)
         st = subject.type
@@ -2292,7 +2663,7 @@ class ExprLoweringMixin:
             and st is not None
             and st.kind is TypeKind.PRIMITIVE
         ):
-            # R25 (#76 §6.4.2): the template's test against `T`, answered by an
+            # The template's test against `T`, answered by an
             # instance whose `T` is a primitive — a value-class-backed one
             # (`decimal128`) included. A primitive always holds a value, so the
             # test folds; the analyzer admitted it on exactly that ground.
@@ -2306,6 +2677,15 @@ class ExprLoweringMixin:
 
     # lambda / pipe / raw C++ ------------------------------------------------
     def _lower_LambdaExpr(self, e, ctx=None):
+        """Does:    lowers a LAMBDA, a block body or an expression body.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a LambdaExpr. ctx: the slot type, used when the analyzer left it unknown.
+        Returns: an IrLambda with the parameters as written and either the lowered, flattened
+                 statements (`is_block`) or the lowered body expression.
+        Mutates: nothing of its own; lowering the body's statements runs lower_stmt.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the body propagates.
+        """
         if e.is_block and isinstance(e.body, list):
             body_stmts = self._flat(self.lower_stmt(s) for s in e.body)
             return ir.IrLambda(
@@ -2325,6 +2705,17 @@ class ExprLoweringMixin:
         )
 
     def _lower_PipeResultExpr(self, e, ctx=None):
+        """Does:    lowers `$=`, `$!` or `$#` to a read of the active pipe temporary.
+        When:    lower_expr, through _EXPR_DISPATCH, inside the pipe-IF desugar's body.
+        Expects: e: a PipeResultExpr. ctx: the slot type, used for an untyped `$=`.
+        Returns: an IrPipeRead: `$!` (the status message) typed String and `$#` (the error code)
+                 typed int32, both reading the STATUS slot; `$=` reading success slot 0, typed by
+                 the pipe's slot types, else as the analyzer typed it, else `ctx`.
+        Mutates: nothing.
+        Fails:   an untyped `$=` with no slot types and no `ctx` keeps type None; lower_expr
+                 then raises IrBuildError.
+        Errors:  never.
+        """
         # $=/$!/$# → IrPipeRead over the active pipe temp bound by the step-48
         # pipe-IF desugar. `$!` (status message) is always String and `$#`
         # (errcode) always int32 — fixed, no context needed. `$=` (success slot)
@@ -2349,14 +2740,32 @@ class ExprLoweringMixin:
         )
 
     def _lower_ForeignBlockExpr(self, e, ctx=None):
+        """Does:    lowers an inline C++ block used as an expression.
+        When:    lower_expr, through _EXPR_DISPATCH.
+        Expects: e: a ForeignBlockExpr. ctx: the slot type, used when the analyzer left it
+                 unknown.
+        Returns: an IrForeignExpr carrying the C++ text as written.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrForeignExpr(cpp_text=e.cpp_text, type=self._etype(e, ctx), span=_span(e))
 
 
 def _instance_cell_element(cls):
-    """The element of a `NativeArray[...]` instance whose element is itself an
-    instance (`NativeArray[Array[int32]]`), as the instance's symbol. Its
-    `template_args` keep the caller's generic spelling (`Array[int32]`), which
-    lowers to the generic; the instance's own name carries the element's symbol."""
+    """Does:    names the element of a `NativeArray[...]` instance whose element is itself an
+             instance (`NativeArray[Array[int32]]`), as that instance's symbol.
+    When:    _lower_ArrayCellExpr, choosing a cell's element type.
+    Expects: cls: the class being lowered, or None.
+    Returns: a TypeRef naming the element instance; None when `cls` is not a NativeArray
+             instance or its element is not an instance name.
+    Mutates: nothing.
+    Fails:   returns None in the cases above; the caller then reads the template arguments.
+    Errors:  never.
+
+    Its `template_args` keep the caller's generic spelling (`Array[int32]`), which lowers to
+    the generic; the instance's own name carries the element's symbol.
+    """
     from compiler.common import template_names
     from compiler.common.ast_nodes import TypeRef
 

@@ -1,5 +1,5 @@
 /*
- enums.ev — kernel-level reserved ENUM declarations.
+ enums.ev — the kernel's enums.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,34 +8,8 @@
 
 MODULE ENVZN
 
-/// Per the ENVZN module convention, this single file holds the
-/// constitution's reserved enums. They're small (2–3 cases each) so
-/// grouping them in one file matches the pattern used for STRUCTs
-/// and INTERFACEs.
-///
-/// Each enum is referenced by name from the constitution and/or
-/// standard library:
-///   - DeliveryMode — used by `CHANNEL[T]->send_message()` to
-///     specify how a message reaches subscribers.
-///   - Severity     — used by logging APIs and the constitution's
-///     Compiler-Error-Strategy spec to grade diagnostic levels.
-///   - Build        — used by `WHEN_BUILD` conditional compilation
-///     to switch on debug-vs-release at compile time.
-
-/// Severity — diagnostic and logging level. Ordered (informally)
-/// from least to most serious. Consumers can compare ordinally
-/// via the implicit enum order.
-///
-///   - INFO     — routine operational message.
-///   - WARNING  — something unexpected but recoverable.
-///   - ERROR    — operation failed; caller should handle.
-///   - FATAL    — unrecoverable; typical follow-up is exit() or
-///                PANIC.
-///
-/// Spec reference: §17 mentions `ENVZN::Severity.WARNING` for
-/// compiler-driven diagnostics; user-side logging follows the
-/// same enum.
-
+/// How serious a diagnostic or log message is, from least to most serious: INFO, WARNING,
+/// ERROR, FATAL. The order is the declaration order, so levels compare.
 ENUM Severity {
     INFO,
     WARNING,
@@ -44,50 +18,18 @@ ENUM Severity {
 }
 
 
-/// Build — compile-time build flavor. Available to user code via
-/// the `WHEN Build IS DEBUG/RELEASE` conditional-compilation construct
-/// (analogous to `#ifdef DEBUG` in C/C++; #5, shipped 2026-06-26 — the
-/// unmatched arm is removed before semantic analysis, never emitted):
+/// The build flavor, tested at compile time with `WHEN Build IS DEBUG { } ELSE { }`; the arm
+/// that does not match is removed before it is checked.
 ///
-///     WHEN Build IS DEBUG {
-///         log("debug-only state: $1")->format(detail)
-///     } ELSE {
-///         // release path
-///     }
-///
-///   - DEBUG    — assertions on, optimizations relaxed, debug
-///                output enabled.
-///   - RELEASE  — assertions stripped, optimizations on.
-///
-/// Spec reference: §Control Flow > Conditional Compilation.
-
+/// DEBUG keeps assertions; RELEASE strips the development-only ASSERT.
 ENUM Build {
     DEBUG,
     RELEASE
 }
 
 
-/// Encoding — text-encoding tag used by Convert text↔bytes bridges.
-/// Consumed by the four-form String/ByteBuffer type system (added
-/// 2026-05-03 in the String/Binary rework).
-///
-///   - UTF8     — Unicode 8-bit variable-length, the standard text
-///                encoding for new files / network payloads / source
-///                code. The kernel's String class stores text as
-///                UTF-8 internally; UTF8 is the natural round-trip.
-///   - UTF16LE  — Unicode 16-bit little-endian (Windows native, .NET).
-///   - UTF16BE  — Unicode 16-bit big-endian (Java DataOutput, BMP).
-///   - ASCII    — 7-bit ASCII subset; bytes ≥ 0x80 fail decode.
-///   - LATIN1   — ISO-8859-1; round-trips all byte values 0–255 to
-///                code points 0–255 without failure.
-///
-/// Used by:
-///   - Convert.toBytes(String, Encoding) → ByteBuffer
-///   - Convert.toString(ByteBuffer, Encoding) → (String, STATUS)
-///
-/// V1 implementation: UTF-8 round-trip is end-to-end; the other four
-/// variants are stubbed as STATUS-FAILURE returns until needed.
-
+/// A text encoding: UTF32, UTF16LE, UTF16BE, UTF8, ASCII (7 bits) or LATIN1 (ISO-8859-1,
+/// every byte a code point from 0 to 255).
 ENUM Encoding {
     UTF32,
     UTF16LE,
@@ -98,24 +40,9 @@ ENUM Encoding {
 }
 
 
-/// Endianness — byte-order tag used by Convert numeric↔binary bridges.
-/// Consumed by the four-form String/ByteBuffer type system (added
-/// 2026-05-03 in the String/Binary rework).
-///
-///   - LITTLE   — least-significant byte first. x86 / ARM64 native;
-///                the dominant choice for new wire formats.
-///   - BIG      — most-significant byte first. Network byte order
-///                (RFC 1700), JVM / .NET BinaryWriter big-endian
-///                methods, many older protocols.
-///   - NATIVE   — host CPU's native order; resolved at call site.
-///                Use only when the bytes will not leave the
-///                process — otherwise always specify LITTLE or BIG.
-///
-/// Used by:
-///   - Convert.toBytes(int32, Endianness) → ByteBuffer
-///   - Convert.toInt32(ByteBuffer, Endianness) → (int32, STATUS)
-///   - …and every other Convert numeric↔binary bridge.
-
+/// A byte order for numbers written as bytes: LITTLE (least significant first), BIG (most
+/// significant first, network order) or NATIVE (the host's order). Use NATIVE only for bytes
+/// that never leave the process.
 ENUM Endianness {
     LITTLE,
     BIG,
@@ -123,32 +50,12 @@ ENUM Endianness {
 }
 
 
-// SubscriberRate retired (V1 Part H, 2026-05-28): the Contract /
-// per-subscriber-rate model is gone. A subscriber's buffer depth is now
-// the explicit `capacity` arg to Channel's INIT / MessageBroker.subscribe,
-// paired with a BackpressurePolicy (below).
-
-
-/// BackpressurePolicy — what a Channel[T] / MessageBroker[T] subscriber does
-/// when its bounded buffer is full at send/publish time. V1 Part H
-/// (ENVZN_CONSTITUTION.md §12). The Channel constructor and the
-/// MessageBroker.subscribe call both take an explicit policy; there is no
-/// default — every site declares its choice so the failure mode is
-/// visible.
+/// What a full Channel or MessageBroker subscription does with a new value. Every Channel and
+/// subscription names its policy; there is no default.
 ///
-///   - BLOCK        — sender blocks until a slot is available. The
-///                    safe choice for correctness-critical streams;
-///                    propagates backpressure upstream.
-///   - DROP_OLDEST  — drop the oldest queued value, append the new
-///                    one. The Kotlin SharedFlow default; friendly to
-///                    telemetry-style streams where freshness wins.
-///   - DROP_NEWEST  — drop the incoming value, keep the buffered
-///                    backlog. Used when older messages have priority
-///                    (e.g. ordered event replay).
-///   - CONFLATE     — collapse to a single most-recent value; the
-///                    buffer holds only the latest. State-update
-///                    streams where intermediate values don't matter.
-
+/// BLOCK makes the sender wait for room, passing backpressure upstream. DROP_OLDEST drops the
+/// oldest buffered value, for streams where freshness wins. DROP_NEWEST drops the new value
+/// and keeps the backlog. CONFLATE keeps only the latest value, for state updates.
 ENUM BackpressurePolicy {
     BLOCK,
     DROP_OLDEST,
@@ -157,17 +64,8 @@ ENUM BackpressurePolicy {
 }
 
 
-/// BinaryMode — how a Formatter renders a `binary` placeholder
-/// argument. Selected at Formatter construction; the default
-/// Formatter uses HEX_SPACED.
-///
-///   - HEX_SPACED — uppercase hex, byte pairs space-separated:
-///                  "DE AD BE EF". The default.
-///   - HEX_PACKED — uppercase hex, no separators: "DEADBEEF".
-///   - BASE64     — standard base64 with `=` padding: "3q2+7w==".
-///
-/// Spec reference: stdio-spec.md §4.
-
+/// How a Formatter renders a binary argument: HEX_SPACED ("DE AD BE EF", the default),
+/// HEX_PACKED ("DEADBEEF") or BASE64 ("3q2+7w==").
 ENUM BinaryMode {
     HEX_SPACED,
     HEX_PACKED,
@@ -175,35 +73,18 @@ ENUM BinaryMode {
 }
 
 
-/// Three-way comparison result for DateTime->compareTo.
-/// Co-exists with Comparable[DateTime]'s isLessThan / equals — both
-/// surfaces are intentional per the constitution §28.5 reservation.
-/// Comparable derives the ordering operators (<, <=, >, >=); compareTo
-/// names the result for callers that want the explicit enum.
+/// Where one DateTime stands relative to another: BEFORE, EQUAL or AFTER, as
+/// DateTime.compareTo answers.
 ENUM TimeComparison {
     BEFORE,
     EQUAL,
     AFTER
 }
 
-/// GrowthHint — advisory sizing hint for hash-based collections
-/// (Dictionary impls, Set). Passed at construction alongside an
-/// initial capacity so an implementation can tune its backing storage.
+/// A hint about how a hash collection's size will change. STABLE: roughly constant once
+/// filled. GROW_ONLY: only grows. DYNAMIC: grows and shrinks often.
 ///
-///   - STABLE     — size stays roughly constant after fill; size the
-///                  backing store once and avoid rehash churn.
-///   - GROW_ONLY  — size only increases; pre-grow aggressively, never
-///                  shrink.
-///   - DYNAMIC    — size moves up and down frequently; keep headroom
-///                  and tolerate rehash. (`VOLATILE` is a reserved
-///                  concurrency keyword, so the churn case is named
-///                  DYNAMIC.)
-///
-/// V1: the hint is accepted and stored but only `initialCapacity`
-/// drives behavior (ChainedHashDictionary pre-sizes its bucket array).
-/// GrowthHint-driven tuning (shrink policy, load-factor selection) is
-/// a future performance pass.
-
+/// The hint is stored, but only the initial capacity changes behavior.
 ENUM GrowthHint {
     STABLE,
     GROW_ONLY,
@@ -211,37 +92,17 @@ ENUM GrowthHint {
 }
 
 
-/// SipVariant — which SipHash round schedule a SipHasher runs.
-///
-/// STRONG_2_4 (the DEFAULT) is canonical SipHash-2-4: two compression rounds per
-/// message word, four finalization rounds. It is the conservative choice and what
-/// SipHash's authors specify for general keyed hashing.
-///
-/// FAST_1_3 is SipHash-1-3: one compression round, three finalization — a third fewer
-/// rounds, and the schedule Rust ships in its default HashMap. It is still considered
-/// adequate against hash-flooding, but it IS a weaker PRF than 2-4, so it is opt-in and
-/// never the default: choosing it is a security decision, not a performance one.
+/// The round schedule a SipHasher runs. STRONG_2_4, the default, is standard SipHash-2-4.
+/// FAST_1_3 runs a third fewer rounds; it still resists hash flooding but is a weaker
+/// function, so choosing it is a security decision, not a performance one.
 ENUM SipVariant {
     STRONG_2_4,
     FAST_1_3
 }
 
 
-// WorkerPool's attachment (ATTACHED/DETACHED) and lifetime
-// (LONG_LIVED/TEMPORARY) are NOT enums — they are reserved concurrency
-// keywords (see tokens.py, siblings of DETACHED), so the pair is reusable
-// as scope/pool modifiers across thread patterns rather than pool-only
-// enum values. V1 WorkerPool is implicitly DETACHED + LONG_LIVED with no
-// option argument; the modifier grammar lands later (V1 Part H.4.1).
-
-
-/// NumberKind — the subtype tag carried by a `number` primitive: a signed
-/// integer (int64) XOR an unsigned integer (uint64, reached only when a value
-/// overflows the int64 arm into (int64_max, uint64_max]) XOR a float (float64).
-/// `number->kind()` returns this (a typed, MATCH-able surface). Backs the
-/// `Number` value-class (Number.ev, V1 Part D). UNSIGNED is appended last so the
-/// shipped INTEGER/FLOAT ordinals are unchanged. See number-and-complex-design.md,
-/// number-unsigned-arm-design.md / ENVZN_CONSTITUTION I.D.i(g).
+/// The kind a number holds, as `number->kind()` returns it: INTEGER (int64), FLOAT (float64)
+/// or UNSIGNED (a uint64 above int64's range, reached only by an integer that outgrows int64).
 ENUM NumberKind {
     INTEGER,
     FLOAT,
@@ -249,13 +110,8 @@ ENUM NumberKind {
 }
 
 
-/// DataKind — the public kind of one node of a `DataValue` document, the kernel's
-/// neutral, format-independent value model (the abstract shape shared by JSON,
-/// BSON, CBOR, MessagePack, and DB rows): `DataValue.kind(v)` answers it. The
-/// storage layer's own tag, `DataNodeKind`, is finer (three number kinds); this is
-/// the shape a reader asks about. Promoted from the Json module's `Kind` so the
-/// value model is a kernel citizen while wire *formats* stay in their modules
-/// (Json maps `DataValue ↔ text`).
+/// The kind of one value in a DataValue document, as DataValue.kind answers it: null, boolean,
+/// number, string, array or object.
 ENUM DataKind {
     NULL_KIND,
     BOOL_KIND,
@@ -266,29 +122,12 @@ ENUM DataKind {
 }
 
 
-/// RoundingMode — how a `decimal128` operation breaks at the boundary where
-/// it must drop digits. The bare operators `+ - * /` always round to 34
-/// significant digits with HALF_EVEN; the explicit-context methods
-/// (`roundTo`, and `add`/`subtract`/`multiply`/`divide` with an explicit
-/// precision) take a mode. There is NO ambient/global rounding context —
-/// every mode-taking call names its choice (the readable north-star).
-/// The set is Java's `RoundingMode` minus `UNNECESSARY`; a superset of
-/// IEEE 754's five rounding-direction attributes. HALF_EVEN is the
-/// zero-default (it is listed first), matching the bare-operator behavior.
-/// Backs the `Decimal128` value-class (Decimal128.ev, V1 Part #40).
+/// How a decimal128 operation rounds when it must drop digits. The operators always use
+/// HALF_EVEN; roundTo, add, subtract, multiply and divide take a mode, and there is no ambient one.
 ///
-///   - HALF_EVEN  — ties to the nearest even digit (banker's rounding).
-///                  The IEEE default; minimizes cumulative bias. DEFAULT.
-///   - HALF_UP    — ties away from zero (0.5 → 1, −0.5 → −1). The rounding
-///                  taught in schools; IEEE roundTiesToAway.
-///   - HALF_DOWN  — ties toward zero (0.5 → 0, −0.5 → 0).
-///   - UP         — always away from zero (round magnitude up on any
-///                  nonzero dropped part).
-///   - DOWN       — always toward zero (truncate). IEEE roundTowardZero.
-///   - CEILING    — toward +∞ (round up for positives, truncate for
-///                  negatives). IEEE roundTowardPositive.
-///   - FLOOR      — toward −∞ (truncate for positives, round up for
-///                  negatives). IEEE roundTowardNegative.
+/// HALF_EVEN: ties to the even digit (banker's rounding), the default. HALF_UP: ties away
+/// from zero. HALF_DOWN: ties toward zero. UP: away from zero on any dropped digit. DOWN:
+/// toward zero. CEILING: toward +∞. FLOOR: toward −∞.
 ENUM RoundingMode {
     HALF_EVEN,
     HALF_UP,
@@ -299,41 +138,31 @@ ENUM RoundingMode {
     FLOOR
 }
 
-/// IdentityAccess — the declared access of a member, as IDENTITY(subject) reports
-/// it on `IdentityField.access` and `IdentityMethod.access`. PUBLIC_ACCESS when
-/// the member declares no access modifier.
+/// The declared access of a member, as IDENTITY reports it on IdentityField.access and
+/// IdentityMethod.access; PUBLIC_ACCESS when the member declares none.
 ENUM IdentityAccess { PUBLIC_ACCESS, PROTECTED_ACCESS, INTERNAL_ACCESS, PRIVATE_ACCESS }
 
-/// ParseMode — how a `Reconstructable.reconstruct` treats a document that does not
-/// match the type (I.P(k.i)): LENIENT skips an unknown key and defaults a missing
-/// one; STRICT refuses either. A value of the wrong shape fails in both.
+/// How reconstruct treats a document that does not match the type: LENIENT skips an unknown
+/// key and defaults a missing one; STRICT refuses both. A value of the wrong shape fails in both.
 ENUM ParseMode { LENIENT, STRICT }
 
-/// DataNodeKind — the tag of one `DataNode` in a `DataValue` document: the storage
-/// layer's kind. It is finer than the public `DataKind` (three number kinds, the
-/// width the value was written at); `DataValue.kind(v)` maps it onto `DataKind`.
-///   JNULL · JBOOL · JINT (int64) · JUINT (a uint64 past INT64_MAX) · JFLT (float64)
-///   · JSTR · JARR · JOBJ
+/// The storage tag of one node in a DataValue: finer than DataKind, with three number kinds.
+/// JINT is an int64, JUINT a uint64 above int64's range, JFLT a float64.
 ENUM DataNodeKind { JNULL, JBOOL, JINT, JUINT, JFLT, JSTR, JARR, JOBJ }
 
-/// FormatKind — what one `FormatArgument` holds (format-argument-design.md §3).
-/// The integer and float kinds are WIDENED: `INT` holds every signed width up to
-/// 64 bits as an int64, `UINT` every unsigned one as a uint64, `FLOAT` both floats
-/// as a float64, and the argument's `width` remembers the source width so it
-/// renders as written (a negative int8 in hex is two digits; a float32 keeps its
-/// own shortest round-trip). `INT128`/`UINT128` cannot widen to 64 bits and are
-/// their own kinds. The text kinds and FORMATTABLE are borrowed; ABSENT is an
-/// EMPTY handle (renders "EMPTY"); UNKNOWN is anything else (renders "[??]").
+/// What one format argument holds. INT and UINT hold every width widened to 64 bits, and the
+/// argument remembers the source width so it renders as written. FLOAT is a float64 and FLOAT32
+/// a float32, each kept as it is. The text kinds and FORMATTABLE are borrowed; ABSENT is an
+/// EMPTY handle, rendered "EMPTY"; UNKNOWN renders "[??]".
 ENUM FormatKind {
-    INT, UINT, INT128, UINT128, FLOAT, BOOLEAN, CHAR, BINARY,
+    INT, UINT, INT128, UINT128, FLOAT, FLOAT32, BOOLEAN, CHAR, BINARY,
     NUMBER, COMPLEX, DECIMAL128,
     STRING, DYNAMIC_STRING, BYTE_BUFFER, DYNAMIC_BYTE_BUFFER,
     FORMATTABLE, ABSENT, UNKNOWN
 }
 
-/// OpaqueKind — what an `opaque` holds (OpaqueStorage.ev). A primitive is its
-/// own kind; a C handle is HANDLE; a class, an interface object or an array
-/// (held in an OpaqueArrayCell) is OBJECT and carries its own class.
+/// What an opaque holds: a primitive is its own kind, a C handle is HANDLE, and a class,
+/// interface object or array is OBJECT.
 ENUM OpaqueKind {
     UNLOADED,
     INT8, INT16, INT32, INT64, INT128,

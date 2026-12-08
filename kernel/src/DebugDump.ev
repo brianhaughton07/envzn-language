@@ -1,5 +1,5 @@
 /*
- DebugDump.ev — the SNAPSHOT / STACKTRACE writer the compiler calls. Not for developers.
+ DebugDump.ev — the DebugDump namespace, the writer behind SNAPSHOT and STACKTRACE.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,8 +9,7 @@
 MODULE ENVZN
 
 
-// The line formatters (EV_snap.c) and the shadow stack's print (EV_shadow.c). Every one writes to
-// fd 2. Design: docs/specifications-drafted/snapshot-stacktrace-c-design.md §4.
+// The C line formatters and the shadow stack's printer; each writes to standard error.
 FOREIGN BIND ev_snap_header(String at)
 FOREIGN BIND ev_snap_line(String line)
 FOREIGN BIND ev_snap_count(String header, int64 n, String unit)
@@ -27,83 +26,96 @@ FOREIGN BIND ev_snap_complex(String pad, String type, String name, NumberKind re
 FOREIGN BIND ev_shadow_print()
 
 
-/// The compiler's SNAPSHOT / STACKTRACE writer. build_ir lowers a SNAPSHOT — and the dump an ASSERT
-/// or UNREACHABLE! prints before it aborts — into calls to these methods, one per line, and the C++
-/// emitter emits those calls only under `-debug`.
+/// The writer behind SNAPSHOT, STACKTRACE and the dump an ASSERT or UNREACHABLE! prints
+/// before it aborts. The compiler calls it, one call per line, only in debug builds.
 ///
-/// Public because a module's generated code must reach it (an INTERNAL namespace is callable from
-/// nowhere else, E6034); left out of the developer docs on purpose (Brian, 2026-11-12) — it is not
-/// a developer API, and its lines are the debug output's format, not a contract.
+/// It is public because every module's compiled code must reach it, and hidden from the
+/// developer docs because it is not a developer API: its lines are debug output, not a contract.
 /// @HIDDEN
 NAMESPACE DebugDump {
 
-    /// `SNAPSHOT at <at>` — `at` is `<src>:<line>`, with ` in LABEL a > b` when inside labels.
+    /// Writes `SNAPSHOT at <at>`, where at is `<src>:<line>`, plus ` in LABEL a > b` inside labels.
+    ///
+    /// Fails:   never.
     METHOD header(REFERENCE String at) {
         FOREIGN::ev_snap_header(at)
     }
 
-    /// One structural line: `@T[]`, `@Class`, `{`, `}`, `(empty)`.
+    /// Writes one structural line, such as `@T[]`, `@Class`, `{`, `}` or `(empty)`.
+    ///
+    /// Fails:   never.
     METHOD line(REFERENCE String text) {
         FOREIGN::ev_snap_line(text)
     }
 
-    /// A collection's summary: `<header> (<n> <unit>)`.
+    /// Writes a collection's summary, `<header> (<n> <unit>)`.
+    ///
+    /// Fails:   never.
     METHOD count(REFERENCE String header, int64 n, REFERENCE String unit) {
         FOREIGN::ev_snap_count(header, n, unit)
     }
 
+    /// Writes one int64 value line: pad, type, name and v.
+    ///
+    /// Fails:   never.
     METHOD integer(REFERENCE String pad, REFERENCE String type, REFERENCE String name, int64 v) {
         FOREIGN::ev_snap_i64(pad, type, name, v)
     }
 
+    /// As integer, for uint64.
     METHOD unsignedInteger(REFERENCE String pad, REFERENCE String type, REFERENCE String name, uint64 v) {
         FOREIGN::ev_snap_u64(pad, type, name, v)
     }
 
+    /// As integer, for int128.
     METHOD wideInteger(REFERENCE String pad, REFERENCE String type, REFERENCE String name, int128 v) {
         FOREIGN::ev_snap_i128(pad, type, name, v)
     }
 
+    /// As integer, for uint128.
     METHOD wideUnsigned(REFERENCE String pad, REFERENCE String type, REFERENCE String name, uint128 v) {
         FOREIGN::ev_snap_u128(pad, type, name, v)
     }
 
+    /// As integer, for float64.
     METHOD real(REFERENCE String pad, REFERENCE String type, REFERENCE String name, float64 v) {
         FOREIGN::ev_snap_f64(pad, type, name, v)
     }
 
+    /// As integer, for boolean.
     METHOD flag(REFERENCE String pad, REFERENCE String type, REFERENCE String name, boolean v) {
         FOREIGN::ev_snap_bool(pad, type, name, v)
     }
 
-    /// A character as `U+XXXX`; build_ir widens char8 / char16 to the code point.
+    /// As integer, for a character, shown as `U+XXXX`; char8 and char16 arrive widened to a code point.
     METHOD codePoint(REFERENCE String pad, REFERENCE String type, REFERENCE String name, uint32 cp) {
         FOREIGN::ev_snap_cp(pad, type, name, cp)
     }
 
-    /// A String, in double quotes.
+    /// As integer, for a String, shown in double quotes.
     METHOD text(REFERENCE String pad, REFERENCE String type, REFERENCE String name, REFERENCE String v) {
         FOREIGN::ev_snap_text(pad, type, name, v, TRUE)
     }
 
-    /// A value shown by its own text, bare (a decimal128's digits).
+    /// As integer, for a value shown by its own text, unquoted, such as a decimal128's digits.
     METHOD bare(REFERENCE String pad, REFERENCE String type, REFERENCE String name, REFERENCE String v) {
         FOREIGN::ev_snap_text(pad, type, name, v, FALSE)
     }
 
-    /// A `number`: its own tag and store, which C switches on. By value (Brian, 2026-11-12):
-    /// a `number` is a 16-byte value, and passing one to a `REFERENCE Number` does not lower.
+    /// As integer, for a number, shown by its own kind.
     METHOD number(REFERENCE String pad, REFERENCE String type, REFERENCE String name, number n) {
         FOREIGN::ev_snap_number(pad, type, name, n.tag, n.store)
     }
 
-    /// A `complex`: its two `number`s' tags and stores, each by value as for `number`.
+    /// As integer, for a complex given as its two parts.
     METHOD complex(REFERENCE String pad, REFERENCE String type, REFERENCE String name,
                    number re, number imag) {
         FOREIGN::ev_snap_complex(pad, type, name, re.tag, re.store, imag.tag, imag.store)
     }
 
-    /// The STACKTRACE: this thread's frames, innermost first.
+    /// Writes the STACKTRACE: this thread's frames, innermost first.
+    ///
+    /// Fails:   never.
     METHOD stack() {
         FOREIGN::ev_shadow_print()
     }

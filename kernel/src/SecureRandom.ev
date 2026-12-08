@@ -1,9 +1,5 @@
 /*
- SecureRandom.ev — a cryptographically-secure Random drawing fresh
- operating-system entropy on every call (getentropy via the native shim).
- For tokens, session identifiers, salts, and keys. Not a PRNG: there is no
- seed and no reproducibility. INIT raises a PANIC RandomError if the OS entropy
- source is unavailable.
+ SecureRandom.ev — the SecureRandom class, random numbers fresh from operating-system entropy.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -17,23 +13,27 @@ FOREIGN BIND ev_random_available() RETURNS boolean
 FOREIGN BIND ev_random_u64() RETURNS uint64
 
 
-/// A cryptographically-secure Random drawing fresh operating-system entropy on every call 
-/// (getentropy via the native shim). For tokens, session identifiers, salts, and keys. 
-/// Not a PRNG: there is no seed and no reproducibility. INIT raises RandomError if the 
-/// OS entropy source is unavailable.
+/// Cryptographically secure random numbers, each draw taken fresh from operating-system
+/// entropy: for tokens, session identifiers, salts and keys. Choose CasualRandom or
+/// SeededRandom when speed or a repeatable sequence matters more.
 ///
-/// Thread-affine (see the `Random` interface note): not a SHARED CLASS.
+/// There is no seed, so nothing can be reproduced. It is not a SHARED CLASS: an instance
+/// stays on one thread.
 FINAL CLASS SecureRandom IMPLEMENTS Random {
 
+    /// Creates a generator after checking that the system can supply entropy.
+    ///
+    /// Fails:   PANIC RandomError when operating-system entropy is unavailable.
     INIT() {
         IF NOT FOREIGN::ev_random_available() THEN {
             PANIC RandomError("SecureRandom: operating-system entropy is unavailable")
         }
     }
 
-    /// Uniform unsigned in [0, bound) over fresh entropy — the same
-    /// 128-bit Lemire rejection as the PRNG path, but each draw pulls new
-    /// OS entropy rather than advancing a seeded engine. Assumes bound >= 1.
+    /// Returns a uniform random uint64 in 0 ..< bound, with no bias.
+    ///
+    /// Expects: bound >= 1.
+    /// Fails:   never.
     METHOD boundedSecure(uint64 bound) RETURNS uint64 {
         uint64 r = FOREIGN::ev_random_u64()
         uint128 m = r
@@ -54,43 +54,41 @@ FINAL CLASS SecureRandom IMPLEMENTS Random {
         RETURN (hi)
     }
 
-    /// Uniform in `[0, bound)` over fresh entropy. `bound <= 0` PANICs.
+    /// Returns a uniform random integer in 0 ..< bound.
     ///
-    /// The former `nextLong`; see `Xoshiro256.nextInt` for why the two collapsed.
-    ///
-    /// A checked `r AS int64` was tried here and its ELSE branch had nothing to
-    /// put in it, because the draw cannot reach the upper half of uint64:
-    /// `bound > 0` by the guard, so `b <= INT64_MAX`, and `boundedSecure` returns
-    /// Lemire-uniform in `[0, b)` — the value is bounded BY an int64 and is
-    /// therefore always one. An `UNREACHABLE!` in that branch would be honest but
-    /// would still be a branch written for a statically-impossible case, which is
-    /// what the unchecked, NAMED helper exists to avoid. `toInt64` states the
-    /// crossing in one line and is exact for every value this can produce.
+    /// Fails:   PANIC RandomError when bound <= 0.
     MODIFY METHOD nextInt(int64 bound) RETURNS int64 {
         IF bound <= 0 THEN {
             PANIC RandomError("SecureRandom.nextInt: bound must be positive")
         }
-        // `bound` is > 0 by the guard above, so the sign cross is value-preserving
-        // in both directions — but it is still a sign cross, and it is now stated.
-        // These are the kernel's own named helpers for exactly this (2026-08-25).
+        // bound > 0, so both sign crossings keep the value.
         uint64 b = NumericUtilities.toUint64(bound)
         uint64 r = .boundedSecure(b)
         int64 out = NumericUtilities.toInt64(r)
         RETURN (out)
     }
 
+    /// Returns a uniform random uint128 over its whole range.
+    ///
+    /// Fails:   never.
     MODIFY METHOD nextUInt128() RETURNS uint128 {
         uint128 hi = FOREIGN::ev_random_u64()
         uint128 lo = FOREIGN::ev_random_u64()
         RETURN ((hi LSHIFT 64) BOR lo)
     }
 
+    /// Returns a uniform random float64 in [0, 1), with 53 random bits.
+    ///
+    /// Fails:   never.
     MODIFY METHOD nextFloat() RETURNS float64 {
         int64 mant = FOREIGN::ev_random_u64() RSHIFT 11
         float64 m = mant INTO float64
         RETURN (m / 9007199254740992.0)
     }
 
+    /// Returns TRUE or FALSE with equal probability.
+    ///
+    /// Fails:   never.
     MODIFY METHOD nextBoolean() RETURNS boolean {
         uint64 bits = FOREIGN::ev_random_u64()
         RETURN ((bits RSHIFT 63) == 1)

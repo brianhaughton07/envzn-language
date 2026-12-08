@@ -8,8 +8,8 @@
 # Module:   compiler.analyze.move_analysis
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Control-flow-aware replacement for the linear `_validate_move_outs`
-#   walk that previously lived in `module_driver.py`. Tracks per-branch
+#   Control-flow-aware move-out tracking (it replaced a linear
+#   `_validate_move_outs` walk). Tracks per-branch
 #   move state and merges at IF / MATCH / WHILE / FOR / TRY join points,
 #   so a name moved on one branch but not the other is flagged as
 #   "possibly moved" rather than mis-classified as "definitely moved" or
@@ -58,36 +58,30 @@
 # ─────────────────────────────────────────────────────────────────────────────
 """CFG-aware move-out tracking.
 
-Phase 4 of the analyzer-pass implementation plan: replace the linear
-`_validate_move_outs` walk in `module_driver.py` with a control-flow-
-aware analysis that merges per-branch state at join points.
+A control-flow-aware analysis that merges per-branch state at join points.
 
-Closes L-9 part 1 — per-branch poison merging:
+Per-branch poison merging:
 
   IF cond {
       y := x        // moves x on truthy
   } ELSE {
-      use x         // reads x — fine on this path; LINEAR walk false-rejects
+      use x         // reads x — fine on this path; a LINEAR walk false-rejects
   }
-  use x             // possibly moved — both walks reject, but for the
-                    // right reason now ("possibly moved on truthy
-                    // branch") instead of the wrong reason ("definitely
-                    // moved").
+  use x             // possibly moved — rejected for the right reason
+                    // ("possibly moved on truthy branch"), not the wrong
+                    // one ("definitely moved").
 
-L-9 parts 2 + 3 (arg-pass and RETURN as semantic moves) were originally
-in the plan but are not real V1 features — class-typed parameters emit
+Arg-pass and RETURN are not semantic moves in V1 — class-typed parameters emit
 as `const T&` (pass-by-const-reference), so `f(c); use c` does NOT
 consume `c`. Only `:=` produces a move; `append(c)` is the one
 exception (kernel-idiom move into collection), and that's already
-handled by the analyzer's iterator-lock machinery. Phase 4 therefore
+handled by the analyzer's iterator-lock machinery. This pass therefore
 focuses entirely on branch-aware tracking.
 
-Design choice: full replacement, single commit. The new analyser
-subsumes the linear walk's behaviour (it walks the same statements,
-applies the same rules at `:=` sites, calls into the same
-`_reject_disallowed_move_rhs`) plus adds CFG-aware merge at IF / MATCH /
-WHILE / FOR / TRY join points. Same diagnostic shape for the moved-read
-case; new diagnostic for possibly-moved.
+The analyser walks every statement, applies the move rules at `:=` sites
+(through `_reject_disallowed_move_rhs`), and merges state at IF / MATCH /
+WHILE / FOR / TRY join points. A moved read and a possibly-moved read each
+have their own diagnostic.
 """
 
 from __future__ import annotations
@@ -175,20 +169,20 @@ class MoveState:
     moved: dict[str, str] = field(default_factory=dict)
     possibly_moved: dict[str, str] = field(default_factory=dict)
     owning_locals: dict = field(default_factory=dict)
-    # EVERY local's declared TypeRef, class-typed or not (#257 Phase 3).
-    # `owning_locals` is narrower — class handles, and since 2026-09-23 growable
+    # EVERY local's declared TypeRef, class-typed or not.
+    # `owning_locals` is narrower — class handles, and growable
     # array LOCALS too (`b := a` moves the array and poisons `a`); never array
     # parameters, whose ABI is a borrow.
     # The owning-parameter path needs arrays too, so it reads this map and
     # filters with `_is_owning_type` rather than reusing the narrower one.
     local_types: dict = field(default_factory=dict)
-    # gh #256 — BORROWER local name -> the owned local it borrows from. A class
+    # BORROWER local name -> the owned local it borrows from. A class
     # with a REFERENCE data field (StringView.source) holds a pointer into
     # another value's storage, so it is only as alive as that value. The move
     # checker poisoned the source and said nothing about the borrower, which
     # then read through a moved-from object at run time.
     borrows: dict[str, str] = field(default_factory=dict)
-    # #332 — a `=@` local's declared type (an invalidating call through it needs
+    # A `=@` local's declared type (an invalidating call through it needs
     # the receiver's class), and the array element it was bound to, when that is
     # `.arr[i]` with a bare local index: invalidating the referent invalidates
     # that slot, which must then leave the array in the same method.
@@ -196,7 +190,16 @@ class MoveState:
     ref_into: dict[str, str] = field(default_factory=dict)
 
     def copy(self) -> "MoveState":
-        """Return a shallow copy — `moved` / `possibly_moved` / `owning_locals` cloned."""
+        """Does:    copies the state for a branch: every map is cloned one level deep (the TypeRefs
+                 inside are shared).
+        When:    _walk_stmt, at every IF / MATCH / loop / TRY / arm entry.
+        Expects: nothing.
+        Returns: a new MoveState with copies of moved, possibly_moved, owning_locals,
+                 local_types, borrows, ref_types and ref_into.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return MoveState(
             moved=dict(self.moved),
             possibly_moved=dict(self.possibly_moved),
@@ -209,15 +212,22 @@ class MoveState:
 
 
 def merge_branch_states(branch_states: list[MoveState], owning_locals: dict) -> MoveState:
-    """At a join point, compute the merged MoveState.
-
-    Definitely moved: name appears in *every* branch's `moved` set.
-    Possibly moved: name appears in *any* branch's moved or
-    possibly_moved set, minus the definitely-moved set.
-
-    `owning_locals` is taken from the entry state (locals declared
-    inside a branch don't survive the branch — the existing parser
-    scoping handles that)."""
+    """Does:    computes the MoveState at a join point. Definitely moved: a name in EVERY
+             branch's `moved`. Possibly moved: a name in ANY branch's moved or possibly_moved,
+             minus the definitely moved.
+    When:    _walk_stmt, after IF, MATCH, TRY, VALUE MATCH and WHEN IMPLEMENTS arms.
+             verify/ownership_flow ports the same lattice.
+    Expects: branch_states: the states of the branches that reach the join. owning_locals:
+             the entry state's (locals declared inside a branch do not survive it; parser
+             scoping handles that).
+    Returns: the merged state. Borrow edges, `=@` types and element bindings are STRUCTURAL,
+             not flow-poison, so they are unioned where `moved` intersects. `local_types` is
+             not carried (empty); the callers keep only `moved` and `possibly_moved`. For no
+             branches, an empty state with `owning_locals`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not branch_states:
         return MoveState(moved={}, possibly_moved={}, owning_locals=dict(owning_locals))
 
@@ -270,20 +280,35 @@ _move_params: "dict[tuple[str, str, int, int], bool]" = {}
 # one arity disagree — not known to be non-owning.
 _ambiguous_positions: "set[tuple[str, str, int, int]]" = set()
 
-# gh #256 — classes that hold a REFERENCE data field, i.e. whose instances
+# Classes that hold a REFERENCE data field, i.e. whose instances
 # BORROW storage they do not own. Same lifetime as `_move_params`: rebuilt at
 # each `analyze_program` entry, read by the walk below.
 _borrower_classes: "set[str]" = set()
 
 
 def _collect_borrower_classes(program) -> "set[str]":
-    """Every class with at least one REFERENCE data field, local and dependency
-    alike. `StringView` (`PRIVATE REFERENCE char32[] source`) is the motivating
-    member; the rule is structural, so a developer's own borrowing class is
-    tracked on the same terms."""
+    """Does:    collects every class with at least one REFERENCE data field, local and dependency
+             alike. `StringView` (`PRIVATE REFERENCE char32[] source`) is the
+             motivating member; the rule is structural, so a developer's own borrowing class
+             is tracked on the same terms.
+    When:    analyze_program, at entry.
+    Expects: program: the Program, with its symbols tables.
+    Returns: the class names as a set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: "set[str]" = set()
 
     def _scan(decls) -> None:
+        """Does:    adds each declaration with a REFERENCE field to the result set.
+        When:    _collect_borrower_classes, over the program's and the tables' classes.
+        Expects: decls: class declarations, or None.
+        Returns: nothing.
+        Mutates: the enclosing result set.
+        Fails:   never.
+        Errors:  never.
+        """
         for c in decls or ():
             if any(getattr(f, "is_reference", False) for f in (getattr(c, "fields", None) or [])):
                 out.add(getattr(c, "name", ""))
@@ -298,10 +323,23 @@ def _collect_borrower_classes(program) -> "set[str]":
 
 
 def _borrow_source(init, state: "MoveState") -> "str | None":
-    """The local a borrower is constructed FROM: the receiver of `src->view(0,5)`,
-    or the first local-named argument of `CREATE StringView(chars, 0, 5)`.
-    None when it cannot be resolved — an unresolved source binds nothing, the
-    same silence-on-uncertainty the receiver resolution above keeps."""
+    """Does:    finds the local a borrower is constructed FROM: the receiver of
+             `src->view(0,5)`, or the first local argument of `CREATE StringView(chars, 0, 5)`
+             that does not land on an owning INIT parameter.
+    When:    _walk_stmt, for a borrower-class VarDecl or a rebinding `=` / `=@`.
+    Expects: init: the initializer or assigned value. state: the MoveState.
+    Returns: the local's name; None when it cannot be resolved: an unresolved source binds
+             nothing.
+    Mutates: nothing.
+    Fails:   returns None when unresolved.
+    Errors:  never.
+
+    An owning argument is TRANSFERRED, not borrowed: the constructor now OWNS it.
+    `ByteBufferIterator` proves the distinction: it declares a REFERENCE field and so is a
+    borrower class, but its OWNING `INIT(binary[])` takes a local snapshot precisely so the
+    referent lives as long as the iterator. Binding that argument would
+    accuse the kernel's own fix for the neighbouring dangle.
+    """
     if isinstance(init, MethodCallExpr):
         obj = getattr(init, "obj", None)
         if isinstance(obj, VarRef) and obj.name in state.local_types:
@@ -313,7 +351,7 @@ def _borrow_source(init, state: "MoveState") -> "str | None":
         # case that proves the distinction: it declares a REFERENCE field and
         # so is a borrower class, but its OWNING `INIT(binary[])` takes a
         # local snapshot precisely so the referent lives as long as the
-        # iterator (the gh #248 remedy). Binding that argument would accuse
+        # iterator. Binding that argument would accuse
         # the kernel's own fix for the neighbouring dangle.
         cname = getattr(init, "class_name", "") or ""
         args = list(getattr(init, "args", None) or [])
@@ -326,8 +364,15 @@ def _borrow_source(init, state: "MoveState") -> "str | None":
 
 
 def _iter_calls(obj):
-    """Yield every MethodCallExpr / CreateExpr inside an AST value, nested ones
-    included — an argument may itself be a call whose own arguments are moved."""
+    """Does:    yields every MethodCallExpr and CreateExpr inside an AST value, nested ones
+             included: an argument may itself be a call whose own arguments are moved.
+    When:    _consume_move_args, _invalidating_calls and _discharges.
+    Expects: obj: any AST value.
+    Returns: a generator of the calls, outer before inner.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     if isinstance(obj, (MethodCallExpr, CreateExpr)):
@@ -343,21 +388,30 @@ def _iter_calls(obj):
 
 
 def _receiver_class(call, state: "MoveState", class_decl=None) -> "str | None":
-    """The class name a method call dispatches on, or None when it cannot be
-    resolved. Deliberately conservative: an unresolved receiver poisons NOTHING.
+    """Does:    names the class a method call dispatches on: the enclosing class for a bare
+             sibling call (`.take(a)`) or a SELF receiver, a non-array owning local's class,
+             or a NAMESPACE or PRIMITIVE member reached by name (`Sorter.what[T](x)`,
+             `opaque[T]->wrap(x)`).
+    When:    _consume_move_args.
+    Expects: call: the MethodCallExpr. state: the MoveState. class_decl: the enclosing class,
+             or None.
+    Returns: the class name; None when it cannot be resolved.
+    Mutates: nothing.
+    Fails:   returns None: deliberately conservative, an unresolved receiver poisons NOTHING.
+    Errors:  never.
 
-    Under-approximating misses some real moves; over-approximating poisons an
-    argument that was never consumed, which rejects correct code. Between a gap
-    and a false accusation, the gap is the safer default — and the gap is
-    exactly what the queued universal call-site checker closes properly."""
+    Under-approximating misses some real moves; over-approximating poisons an argument that
+    was never consumed, which rejects correct code. Between a gap and a false accusation, the
+    gap is the safer default, and the queued universal call-site checker closes it properly.
+    Resolving only VarRef receivers would miss every self-call (tests/test_passes.py covers
+    it). An ARRAY local's
+    TypeRef names its ELEMENT; its methods are the substrate's, never the element class's.
+    """
     obj = getattr(call, "obj", None)
     # A BARE SIBLING CALL — `.take(a)` — dispatches on the enclosing class.
     # Its receiver is absent or a SelfRef, not a VarRef, so resolving only
     # VarRef receivers missed every self-call: the shape kernel code is full of.
-    # Caught by tests/test_passes.py when the linear mechanism was neutered in
-    # Phase 6, which is precisely the case the comment-out-before-delete rule
-    # exists to surface — a probe covers the inputs I thought of, the suite
-    # covers the ones the repo has.
+    # tests/test_passes.py covers it.
     if obj is None or isinstance(obj, SelfRef):
         return getattr(class_decl, "name", None)
     if isinstance(obj, VarRef):
@@ -375,18 +429,26 @@ def _receiver_class(call, state: "MoveState", class_decl=None) -> "str | None":
 
 
 def _consume_move_args(expr, state: "MoveState", class_names: set, class_decl=None) -> None:
-    """Poison every argument that lands on an owning parameter (#257).
+    """Does:    poisons every argument that lands on an owning parameter: a bare owning
+             local is moved, an owning field read is moved out, and a subscript at an owning
+             position is refused.
+    When:    _walk_stmt, for every expression of a statement and every condition, iterable
+             and range, strictly AFTER the read-check of the same statement.
+    Expects: expr: the expression. state: the MoveState. class_names: the known class names.
+             class_decl: the enclosing class, or None.
+    Returns: nothing.
+    Mutates: state.moved (and possibly_moved, through _poison_field_move); the verdict
+             ledger (SUBSCRIPT_NOT_REMOVAL, outside the dry pass).
+    Fails:   does nothing with no owning-parameter table; skips an unresolved receiver, an
+             argument that is an expression, and a local whose type owns nothing.
+    Errors:  E3043 for a subscript at an owning position, fatal, so the build fails; with no
+             CES engine, a ValueError.
 
-    MUST run AFTER the read-check for the same statement. `sink->append(a)`
-    both READS `a` and consumes it; checking reads first lets that call be
-    legal, and it is the next read of `a` that is rejected. Reversed, a call
-    would flag its own argument.
-
-    Only a bare `VarRef` of an owning type is poisoned. An argument that is
-    itself an expression owns nothing the caller still holds, and a primitive
-    scalar transfers nothing — `_is_owning_type` draws that line, and it admits
-    arrays where `_is_class_type` does not, which is the half of this the linear
-    walk never had.
+    The order matters: `sink->append(a)` both READS `a` and consumes it; checking reads first
+    lets that call be legal, and it is the next read of `a` that is rejected. A subscript is
+    refused HERE rather than left to the emitter, which would reach clang with "copying
+    parameter of type 'const _ev_unique<DynamicString>'", an internal handle type at a
+    location the developer never wrote; `remove(index)` is what moves an element out.
     """
     if expr is None or not _move_params:
         return
@@ -402,7 +464,7 @@ def _consume_move_args(expr, state: "MoveState", class_names: set, class_decl=No
             member = getattr(call, "method", "")
         if not cname:
             continue
-        # SUBSCRIPT_NOT_REMOVAL's positive branch (Phase 9 of 11, step 4): every
+        # SUBSCRIPT_NOT_REMOVAL's positive branch: every
         # subscript argument lands on a parameter the map knows does not own. An
         # ambiguous overload position (also False) and a member the map does not
         # know under this class (an inherited one) decide nothing.
@@ -419,7 +481,7 @@ def _consume_move_args(expr, state: "MoveState", class_names: set, class_decl=No
         ):
             _vouch_claim(call, "SUBSCRIPT_NOT_REMOVAL")
         for i, arg in enumerate(args):
-            # A SUBSCRIPT at a owning position is a mistake, not a move (#259).
+            # A SUBSCRIPT at a owning position is a mistake, not a move.
             # `sink->append(arr[0])` asks to take an element out of `arr` while
             # leaving `arr.length` still counting it — a hole. Taking an element
             # out is what `remove(index)` is for: it returns the element moved
@@ -476,55 +538,45 @@ def _consume_move_args(expr, state: "MoveState", class_names: set, class_decl=No
 
 
 def _collect_move_params(program) -> "dict[tuple[str, str, int, int], bool]":
-    """Map `(class name, member name, ARITY, param index)` -> True for every
-    parameter that owns, across the program AND its dep/kernel classes.
+    """Does:    maps `(class name, member name, ARITY, param index)` -> True for every parameter
+             that owns, across the program AND its dependency and kernel classes,
+             constructors included under the member name "INIT".
+    When:    analyze_program, at entry.
+    Expects: program: the Program, with its symbols tables.
+    Returns: the map. A position where two overloads of one arity disagree is recorded False.
+    Mutates: the module set `_ambiguous_positions`, adding each such position.
+    Fails:   never; an ambiguous position poisons nothing.
+    Errors:  never.
 
-    Two things this does that the linear walk's collector (removed 2026-09-05)
-    did not, and both are defects it had rather than choices it made (#257):
+    Two defects a simpler collector would have are avoided. KEYED BY
+    CLASS: a `(method_name, index)` key would make any class's `append` at index 0 poison
+    every class's, and since every INIT is named "INIT", one owning constructor would poison
+    every constructor. INCLUDES CONSTRUCTORS: not `c.methods` only.
 
-    KEYED BY CLASS. The old key was `(method_name, index)`, so any class's
-    `append` at index 0 poisoned every class's `append` at index 0. For
-    constructors that is not merely imprecise, it is unusable: every INIT is
-    named "INIT", so one class's owning `INIT(...)` would poison the matching
-    argument of every constructor in the program.
+    `owns` and `is_reference` are separate flags, so a REFERENCE parameter is never
+    collected; REFERENCE is the family-wide text/binary constructor default, so most array
+    parameters in the kernel are borrows.
 
-    INCLUDES CONSTRUCTORS. The old collector walked `c.methods` only, and a
-    class's constructors live on `c.init` and `c.extra_inits` — which is why
-    `CREATE T(x)` never poisoned anything, whatever T's INIT declared.
-
-    `owns` and `is_reference` are separate flags, so a `REFERENCE`
-    parameter is never collected. That matters more than it used to: Phase 2 of
-    the text/binary reconciliation made `REFERENCE` the family-wide constructor
-    default, so most array parameters in the kernel are borrows and must NOT
-    poison their argument.
-
-    ARITY IS IN THE KEY, and it is not optional. Overloads share a name and
-    both may declare a parameter at the same index. `StringIterator` is the
-    live proof:
-
-        INIT#0  arity=3:  REFERENCE source, start, length
-        INIT#1  arity=1:  snapshot (owns)
-
-    Both have a parameter at index 0 — one a borrow, one a move. Keyed without
-    arity they collide, and `CREATE StringIterator(src, 0, len)` — which selects
-    the REFERENCE overload — would find the owning entry and poison a borrowed
-    argument. Arity separates them, and it is what the call site already knows:
-    the argument count IS the arity.
-
-    Arity is a sound discriminator but not a complete one: two overloads of the
-    same arity differing only in parameter TYPE share a key. That pair DOES
-    exist — `DynamicString.append(String)` against
-    `DynamicString.append(DynamicString)` — so such a position is recorded
-    as False and poisons nothing, because only the argument's type could decide
-    it and that is the queued universal call-site checker's job. The cost is a
-    missed move; the alternative is a false accusation against correct code.
-
-    The member name for a constructor is "INIT"; the caller resolving a
-    `CreateExpr` looks it up under that name, with the argument count as arity.
+    ARITY IS IN THE KEY. `StringIterator` has INIT#0 (arity 3, REFERENCE source, start,
+    length) and INIT#1 (arity 1, an owned snapshot); without arity
+    `CREATE StringIterator(src, 0, len)` would poison a borrowed argument. Arity is sound but
+    not complete: `DynamicString.append(String)` and `append(DynamicString)` share a key, so
+    that position is False (benchmarks/s03_string was once rejected this way); only the
+    argument's type could decide it, which is the queued universal call-site checker's job.
     """
     out: "dict[tuple[str, str, int, int], bool]" = {}
 
     def _add(class_name: str, member_name: str, member) -> None:
+        """Does:    records each parameter of one member under its (class, member, arity, index)
+                 key, marking a position ambiguous when overloads of one arity disagree.
+        When:    _scan, for each method, INIT and extra INIT.
+        Expects: class_name: the class. member_name: the method's name or "INIT". member: the
+                 declaration.
+        Returns: nothing.
+        Mutates: the result map and `_ambiguous_positions`.
+        Fails:   never.
+        Errors:  never.
+        """
         params = getattr(member, "params", []) or []
         arity = len(params)
         for i, p in enumerate(params):
@@ -555,6 +607,14 @@ def _collect_move_params(program) -> "dict[tuple[str, str, int, int], bool]":
                 out[key] = moves
 
     def _scan(classes) -> None:
+        """Does:    records every method and constructor of each named class.
+        When:    _collect_move_params, over the program's and the tables' classes.
+        Expects: classes: class declarations, or None.
+        Returns: nothing.
+        Mutates: the result map, through _add.
+        Fails:   skips a class with no name.
+        Errors:  never.
+        """
         for c in classes or ():
             cname = getattr(c, "name", None)
             if not cname:
@@ -574,14 +634,33 @@ def _collect_move_params(program) -> "dict[tuple[str, str, int, int], bool]":
     return out
 
 
-# The program under analysis, for the proofs a read vouches (Phase 9 of 11, step 4).
+# The program under analysis, for the proofs a read vouches.
 _program = None
 
 
 def analyze_program(program: "Program", index=None) -> None:
-    """Walk every method/INIT body in every class; raise on any
-    move violation. Replaces the linear `_validate_move_outs` walk in
-    module_driver.py."""
+    """Does:    checks every executable body (METHOD, INIT, extra INIT, CONVERSIONS operator,
+             CLEANUP) for use-after-move, possibly-moved reads, borrowers outliving their
+             source, and always-present fields read or left moved out.
+    When:    the analyzer pipeline's moves_cfg pass (pipeline_definition imports it as
+             analyze_moves_cfg).
+    Expects: program: the Program, with its symbols tables. index: the node index, or None
+             (built then).
+    Returns: nothing.
+    Mutates: the module tables (`_program`, `_move_params`, `_ambiguous_positions`,
+             `_borrower_classes`, `_class_decls`, `_emptied_fields`, `_field_reads`,
+             `_effects`, `_writes`), rebuilt per call so a second module in the same process
+             cannot inherit the first's; `is_move` on each moving site; the verdict ledger.
+    Fails:   in the dry pre-pass, a body that raises is ignored (it fails loudly in the real
+             pass); the pre-pass stops after 8 rounds even if not settled.
+    Errors:  E3010, E3024, E3026, E3043, E3047 and E3025 from the walk, each fatal, so the
+             build fails; a ValueError for each with no CES engine.
+
+    Invalidation effects: a DRY pass, with CES detached and nothing reported, records
+    which of its own fields each body leaves moved out on some exit, and which it writes on
+    every path; a method that invalidates by calling another needs the callee's effect first,
+    so the pass repeats until the tables stop changing.
+    """
     global _program
     _program = program
     class_names = {c.name for c in program.classes}
@@ -594,7 +673,7 @@ def analyze_program(program: "Program", index=None) -> None:
     _sym_classes = getattr(_syms, "classes", None) if _syms is not None else None
     if _sym_classes is not None:
         class_names |= set(_sym_classes.keys())
-    # #257 Phase 3: the owning-parameter table for this module. Rebuilt per call
+    # The owning-parameter table for this module. Rebuilt per call
     # so a second module in the same process cannot inherit the first's.
     global _move_params, _borrower_classes, _effects, _field_reads
     global _class_decls, _exit_record, _cur_body
@@ -609,7 +688,7 @@ def analyze_program(program: "Program", index=None) -> None:
     _emptied_fields = _collect_emptied_fields(program.classes)
 
     # Every executable body — METHOD, INIT, extra INIT, CONVERSIONS operator and
-    # CLEANUP. Operators and CLEANUP were never walked (Phase 7 of 11, step 11).
+    # CLEANUP.
     index = index_for(program, index, getattr(program, "source_file", "") or "")
     bodies: list = []
     for c, members in group_by_node(executable_bodies(index), key=lambda b: b[1]):
@@ -624,7 +703,7 @@ def analyze_program(program: "Program", index=None) -> None:
             mname = member_name(c, owner)
             bodies.append((owner, c, mname, mbody, owner_params(owner), ref_fields, owning_fields))
 
-    # #332 — invalidation effects. A DRY pass (nothing reported) records which of
+    # Invalidation effects. A DRY pass (nothing reported) records which of
     # its own fields each body leaves moved out on some exit; a method that
     # invalidates by calling another needs the callee's effect first, so the
     # pass repeats until the table stops changing.
@@ -690,8 +769,22 @@ def analyze_program(program: "Program", index=None) -> None:
 
 
 def _walk_body(owner, c, mname, mbody, mparams, class_names, ref_fields, owning_fields) -> None:
-    """One executable body from its parameters to its end — the end is an exit
-    too, unless every path returned already."""
+    """Does:    walks one executable body from its parameters to its end (the end is an exit
+             too, unless every path returned already), then vouches FIELDS_RESTORED_AT_EXIT
+             when no exit left a field moved out, or the method is one no other module can
+             call (INTERNAL / PRIVATE) and leaves only whole fields moved: that is its
+             recorded effect, which every caller in the module is held to (E3026), as
+             `HashBucket.removeEntry` is to `takeOut`.
+    When:    analyze_program, in the dry pre-pass and the real pass.
+    Expects: owner: the method, INIT, operator or CLEANUP. c: its class. mname: its member
+             name. mbody: its statements. mparams: its parameters. class_names: the known class
+             names. ref_fields, owning_fields: the class's REFERENCE and owning fields.
+    Returns: nothing.
+    Mutates: `_cur_body`, `_exit_dirty`, `_exit_elements`; the verdict ledger (real pass,
+             methods only).
+    Fails:   never quietly.
+    Errors:  whatever the walk reports.
+    """
     global _cur_body
     _cur_body = (owner, c, mname)
     state = MoveState()
@@ -711,7 +804,7 @@ def _walk_body(owner, c, mname, mbody, mparams, class_names, ref_fields, owning_
     _walk_block(mbody, state, c, mname, class_names, ref_fields, owning_fields)
     if not _block_diverges(mbody):
         _at_exit(state, None)
-    # The positive branch (Phase 9 of 11, step 4): no exit of the body left a field
+    # The positive branch: no exit of the body left a field
     # (or a field's element) moved out or possibly moved out — or the method is one
     # no other module can call (INTERNAL / PRIVATE) and leaves only whole fields
     # moved: that is its recorded effect (`_effects`), and every caller, all in this
@@ -738,41 +831,8 @@ def _walk_body(owner, c, mname, mbody, mparams, class_names, ref_fields, owning_
             vouch(_program, owner, FIELDS_RESTORED_AT_EXIT, "moves_cfg")
 
 
-# DEAD-CANDIDATE 2026-10-08 — the class-by-class loop replaced above.
-#     for c in program.classes:
-#         owning_fields = {
-#             f.name: f for f in c.fields
-#             if not getattr(f, "is_reference", False)
-#             and not getattr(f, "foreign_cpp_type", None)
-#         }
-#         ref_fields = {f.name for f in c.fields
-#                       if getattr(f, "is_reference", False)}
-#
-#         method_contexts = []
-#         # _all_inits is in analyzer_support — duplicate the iteration shape.
-#         if c.init is not None:
-#             method_contexts.append(("INIT", c.init.body, c.init.params))
-#         for ii in (getattr(c, "extra_inits", None) or []):
-#             method_contexts.append(("INIT", ii.body, ii.params))
-#         for m in c.methods:
-#             method_contexts.append((m.name, m.body, m.params))
-#
-#         for mname, mbody, mparams in method_contexts:
-#             state = MoveState()
-#             for p in mparams:
-#                 if _is_class_type(p.type, class_names):
-#                     state.owning_locals[p.name] = p.type
-#                 # Every parameter's declared type, class-typed or not — the
-#                 # consumption path filters with `_is_owning_type` and needs
-#                 # arrays too. Recording only VarDecls missed PARAMETERS
-#                 # entirely, so `run(Foo a) { .take(a) }` poisoned nothing.
-#                 state.local_types[p.name] = p.type
-#             _walk_block(mbody, state, c, mname, class_names,
-#                           ref_fields, owning_fields)
-
-
 # ── Field paths: a moved-out field is legal, a READ before the next WRITE is
-#    not (#332, E3026 repurposed 2026-10-12) ────────────────────────────────
+#    not (E3026) ─────────────────────────────────────────────────────────────
 #
 # A field is tracked in the same `moved` / `possibly_moved` maps as a local,
 # under a key no local can spell:
@@ -810,13 +870,21 @@ _class_decls: "dict[str, object]" = {}
 _exit_record: "list | None" = None
 # The executable body being walked: (owner node, class decl, member name).
 _cur_body: "tuple | None" = None
-# Set when an exit of the current body leaves a field moved out (Phase 9, step 4).
+# Set when an exit of the current body leaves a field moved out.
 _exit_dirty = False
 # Set when an exit of the current body leaves a field's ELEMENT moved out (never legal).
 _exit_elements = False
 
 
 def _base_name(t) -> str:
+    """Does:    strips a TypeRef's name to its last `::` segment.
+    When:    analyze_program, _field_is_owning, _field_key, _invalidating_calls.
+    Expects: t: a TypeRef, a declaration, or None.
+    Returns: the bare name; "" when there is none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (getattr(t, "name", "") or "").split("::")[-1]
 
 
@@ -833,7 +901,14 @@ _emptied_fields: "dict[str, frozenset]" = {}
 
 
 def _scan_emptied(o, hit: set) -> None:
-    """Add to `hit` every own field a `.f = EMPTY` under `o` assigns."""
+    """Does:    adds to `hit` every own field a `.f = EMPTY` under `o` assigns.
+    When:    _collect_emptied_fields, and itself recursively.
+    Expects: o: any AST value. hit: the set to fill.
+    Returns: nothing.
+    Mutates: `hit`.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     if (
@@ -853,6 +928,16 @@ def _scan_emptied(o, hit: set) -> None:
 
 
 def _collect_emptied_fields(classes) -> "dict[str, frozenset]":
+    """Does:    maps each class to the fields it assigns EMPTY somewhere (INITs, methods,
+             CLEANUP): those fields are EMPTY-able, so moving out of one is a state its readers
+             already test.
+    When:    analyze_program, at entry.
+    Expects: classes: the program's class declarations.
+    Returns: {class name: frozenset of field names}.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: dict = {}
     for c in classes:
         hit: set = set()
@@ -870,7 +955,19 @@ def _collect_emptied_fields(classes) -> "dict[str, frozenset]":
 
 
 def _field_is_owning(cls, fname: str, class_names: set) -> bool:
-    """True when `cls.fname` is an ALWAYS-PRESENT field (above) a `:=` moves."""
+    """Does:    tests whether `cls.fname` is an ALWAYS-PRESENT field that a `:=` moves: a String
+             or ByteBuffer (no EMPTY state, I.D.vii), a type parameter some instantiation
+             binds to a handle, or a class-typed field its class never assigns EMPTY (INIT
+             must assign it, I.E(e.i)).
+    When:    analyze_program's dry pass, _field_key.
+    Expects: cls: the class declaration, or None. fname: the field. class_names: the known
+             class names.
+    Returns: True for such a field; False for a REFERENCE, FOREIGN, CONSTANT or array field,
+             a primitive-only type parameter (a bit copy), an EMPTY-able field, or no field.
+    Mutates: nothing.
+    Fails:   returns False when the class or field is unknown.
+    Errors:  never.
+    """
     if cls is None:
         return False
     for f in getattr(cls, "fields", None) or []:
@@ -902,8 +999,15 @@ def _field_is_owning(cls, fname: str, class_names: set) -> bool:
 
 
 def _is_own_field(name: str, state: "MoveState") -> bool:
-    """A BARE name that is not a local or parameter but a field of the body's own
-    object (`valid = FALSE` reads and writes `.valid`)."""
+    """Does:    tests whether a BARE name is a field of the body's own object rather than a local
+             or parameter (`valid = FALSE` reads and writes `.valid`).
+    When:    _field_read_paths and _walk_stmt.
+    Expects: name: the bare name. state: the MoveState.
+    Returns: True for such a field; False outside a body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if _cur_body is None or name in state.local_types or name in state.owning_locals:
         return False
     cls = _cur_body[1]
@@ -911,7 +1015,16 @@ def _is_own_field(name: str, state: "MoveState") -> bool:
 
 
 def _field_key(expr, state: "MoveState", class_names: set) -> "str | None":
-    """The tracked key of an owning field read by `expr`, or None."""
+    """Does:    gives the tracked key of an owning field read by `expr`: `.f` for SELF's field,
+             `x.f` for a local's.
+    When:    _poison_field_move.
+    Expects: expr: an expression. state: the MoveState. class_names: the known class names.
+    Returns: the key; None for a non-owning field or any other expression. A BARE field name
+             (`cmd := compilerSetting`) is lowered as a copy, never a move, so it moves nothing.
+    Mutates: nothing.
+    Fails:   returns None in those cases.
+    Errors:  never.
+    """
     cls = _cur_body[1] if _cur_body is not None else None
     if isinstance(expr, FieldAccess):
         obj = expr.obj
@@ -929,8 +1042,16 @@ def _field_key(expr, state: "MoveState", class_names: set) -> "str | None":
 
 
 def _poison_field_move(expr, state: "MoveState", class_names: set, how: str) -> None:
-    """`x := .f`, `ret := .f` or `.f` handed to an owning parameter: the field
-    is moved out. Legal; its next READ is not, until it is written."""
+    """Does:    marks an owning field moved out: `x := .f`, `ret := .f`, or `.f` handed to an
+             owning parameter. Legal; its next READ is not, until it is written.
+    When:    _consume_move_args and _walk_stmt, at every `:=` and owning argument.
+    Expects: expr: the moved expression. state: the MoveState. class_names: the known class
+             names. how: the reason, for the diagnostic.
+    Returns: nothing.
+    Mutates: state.moved and state.possibly_moved.
+    Fails:   does nothing when `expr` reads no owning field.
+    Errors:  never.
+    """
     key = _field_key(expr, state, class_names)
     if key is not None:
         state.moved[key] = how
@@ -938,8 +1059,16 @@ def _poison_field_move(expr, state: "MoveState", class_names: set, how: str) -> 
 
 
 def _unpoison(state: "MoveState", prefix: str) -> None:
-    """A write to `prefix` (a field, a local or an element) makes it whole again —
-    and a whole-object write makes every path under it whole too."""
+    """Does:    makes `prefix` (a field, a local or an element) whole again after a write, and
+             every path under it too.
+    When:    _walk_stmt, for writes and redeclarations; _invalidating_calls, for a sibling
+             call that refills fields.
+    Expects: state: the MoveState. prefix: the written key.
+    Returns: nothing.
+    Mutates: state.moved and state.possibly_moved.
+    Fails:   never.
+    Errors:  never.
+    """
     for m in (state.moved, state.possibly_moved):
         for k in [
             k for k in m if k == prefix or k.startswith(prefix + ".") or k.startswith(prefix + "[")
@@ -948,7 +1077,15 @@ def _unpoison(state: "MoveState", prefix: str) -> None:
 
 
 def _element_key(expr) -> "str | None":
-    """`.arr[i]` with a bare local index — the only element shape trackable."""
+    """Does:    gives the key of `.arr[i]` with a bare local index: the only element shape
+             trackable.
+    When:    _walk_stmt, for `=@` bindings and element writes.
+    Expects: expr: an expression.
+    Returns: `.arr[i]`; None for any other shape.
+    Mutates: nothing.
+    Fails:   returns None for other shapes.
+    Errors:  never.
+    """
     if (
         isinstance(expr, IndexExpr)
         and isinstance(expr.obj, FieldAccess)
@@ -960,8 +1097,15 @@ def _element_key(expr) -> "str | None":
 
 
 def _poisoned(state: "MoveState", key: str) -> "tuple[str, bool, str] | None":
-    """`(why, definite, the moved key)` if `key` — or anything inside it — is
-    moved out."""
+    """Does:    tests whether `key`, or anything inside it, is moved out.
+    When:    _check_field_reads.
+    Expects: state: the MoveState. key: a tracked key.
+    Returns: (why, definite, the moved key) for the first match, definitely moved first;
+             None when nothing is.
+    Mutates: nothing.
+    Fails:   returns None when nothing matches.
+    Errors:  never.
+    """
     for m, definite in ((state.moved, True), (state.possibly_moved, False)):
         for k, why in m.items():
             if k == key or k.startswith(key + ".") or k.startswith(key + "["):
@@ -970,9 +1114,18 @@ def _poisoned(state: "MoveState", key: str) -> "tuple[str, bool, str] | None":
 
 
 def _field_read_paths(expr, state: "MoveState", skip: set):
-    """Yield `(key, node)` for every field-path READ in `expr`: `.f`, `x.f`,
-    the array field `.arr` (any subscript of it reads it), and `(".", call)`
-    for a bare sibling call, which reads that sibling's own field set."""
+    """Does:    yields `(key, node)` for every field-path READ in `expr`: `.f`, `x.f`, every
+             prefix of a chain (`.head.next`), a bare own field, a whole local (`x*`, which
+             reads every field of it), and `(".", call)` for a bare sibling call, which reads
+             that sibling's own field set.
+    When:    _check_field_reads.
+    Expects: expr: an expression. state: the MoveState. skip: node ids to leave out (a slot
+             written, an array a `remove(i)` discharges).
+    Returns: a generator of pairs.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     if expr is None or getattr(expr, "nid", None) in skip:
@@ -1021,9 +1174,17 @@ def _field_read_paths(expr, state: "MoveState", skip: set):
 
 
 def _report_field(code_detail: str, node, stmt, class_decl, method_name: str) -> None:
-    """E3026 — one code for every way an always-present field is used while
-    moved out: read before rewritten, left invalidated where no caller can
-    see it, or left invalidated in a slot of an array."""
+    """Does:    reports E3026, one code for every way an always-present field is used while
+             moved out: read before rewritten, left invalidated where no caller can see it,
+             or left invalidated in a slot of an array.
+    When:    _check_field_reads, _at_exit and _walk_stmt.
+    Expects: code_detail: the detail line. node: the node to span. stmt: the enclosing
+             statement, or None. class_decl: the class. method_name: the member.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing in the dry pre-pass, which records exits and judges nothing.
+    Errors:  E3026, fatal, so the build fails; with no CES engine, a ValueError (§I.I).
+    """
     if _exit_record is not None:
         return  # dry pass: record exits, judge nothing
     if ces._ces:
@@ -1047,11 +1208,22 @@ def _report_field(code_detail: str, node, stmt, class_decl, method_name: str) ->
 def _check_field_reads(
     expr, state: "MoveState", class_decl, method_name: str, stmt=None, skip: "set | None" = None
 ) -> None:
-    """The read half of the field rule. A no-op until something is moved out."""
+    """Does:    the read half of the field rule: reports a read of a field, a path under it, or a
+             whole local while something in it is moved out, and a sibling call that reads a
+             moved-out field.
+    When:    _check_reads, first.
+    Expects: expr: the expression read. state: the MoveState. class_decl: the class.
+             method_name: the member. stmt: the enclosing statement, or None. skip: node ids
+             to leave out, or None.
+    Returns: nothing.
+    Mutates: the verdict ledger: FIELD_NOT_MOVED_OUT on reads proven clean.
+    Fails:   with nothing moved out, vouches every field read in `expr` and returns.
+    Errors:  E3026, through _report_field.
+    """
     if expr is None:
         return
     if not (state.moved or state.possibly_moved):
-        # The positive branch (Phase 9 of 11, step 4): nothing is moved out at this
+        # The positive branch: nothing is moved out at this
         # point, so no field read in `expr` reads a moved-out field.
         _vouch_field_reads(expr)
         return
@@ -1106,7 +1278,15 @@ def _check_field_reads(
 
 
 def _vouch_field_reads(expr, whole: bool = True) -> None:
-    """FIELD_NOT_MOVED_OUT for `expr` (a field read), or every field read inside it."""
+    """Does:    vouches FIELD_NOT_MOVED_OUT for a field read, or for every field read inside an
+             expression.
+    When:    _check_field_reads, _walk_stmt.
+    Expects: expr: a FieldAccess or an expression. whole: False to vouch `expr` itself only.
+    Returns: nothing.
+    Mutates: the verdict ledger, through vouch.
+    Fails:   does nothing with no ledger open.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.obligations import FIELD_NOT_MOVED_OUT
     from compiler.analyze.acceptance.proof import vouch
 
@@ -1118,7 +1298,14 @@ def _vouch_field_reads(expr, whole: bool = True) -> None:
 
 
 def _iter_field_accesses(obj):
-    """Every FieldAccess inside any AST value."""
+    """Does:    yields every FieldAccess inside any AST value.
+    When:    _vouch_field_reads.
+    Expects: obj: any AST value.
+    Returns: a generator of FieldAccess nodes.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     if isinstance(obj, FieldAccess):
@@ -1134,9 +1321,17 @@ def _iter_field_accesses(obj):
 
 
 def _invalidating_calls(expr, state: "MoveState", class_decl) -> None:
-    """A call to a method whose effect leaves fields moved out invalidates its
-    receiver: `.f`s of this object for a sibling call, the receiver local (and
-    the array element it was bound to by `=@`) otherwise."""
+    """Does:    applies the recorded effects of the calls in `expr`: a sibling call refills the
+             fields it always writes and moves out the fields it leaves moved out; a call on
+             a local invalidates the local (and the array element it was bound to by `=@`); a
+             call on an own field invalidates that field.
+    When:    _walk_stmt, after the consume step, for every expression and condition.
+    Expects: expr: the expression. state: the MoveState. class_decl: the enclosing class.
+    Returns: nothing.
+    Mutates: state.moved and state.possibly_moved.
+    Fails:   does nothing while no effects or writes are recorded.
+    Errors:  never.
+    """
     if not (_effects or _writes):
         return
     for call in _iter_calls(expr):
@@ -1179,8 +1374,15 @@ def _invalidating_calls(expr, state: "MoveState", class_decl) -> None:
 
 
 def _discharges(expr, state: "MoveState") -> set:
-    """`.arr->remove(i)` takes an invalidated element out of the array: the one
-    read of `.arr` a poisoned slot allows. Returns the node ids to skip."""
+    """Does:    finds `.arr->remove(i)` calls that take an invalidated element out of the array,
+             the one read of `.arr` a poisoned slot allows, and clears that slot.
+    When:    _walk_stmt, before the read-checks of a straight-line statement.
+    Expects: expr: the expression. state: the MoveState.
+    Returns: the node ids of the `.arr` receivers to skip in the read-check.
+    Mutates: state.moved and state.possibly_moved.
+    Fails:   returns an empty set when there is none.
+    Errors:  never.
+    """
     out: set = set()
     for call in _iter_calls(expr):
         if (
@@ -1200,7 +1402,18 @@ def _discharges(expr, state: "MoveState") -> set:
 
 
 def _at_exit(state: "MoveState", stmt) -> None:
-    """A path leaves the body. Record (dry pass) or enforce (real pass)."""
+    """Does:    handles a path leaving the body: in the dry pre-pass records the own fields left
+             moved out; in the real pass marks the body dirty and refuses an element left
+             invalidated, an INIT leaving a field moved out, and a visible method leaving one
+             (a caller in another module cannot see that).
+    When:    _walk_body, at a body's end; _walk_stmt, at every RETURN.
+    Expects: state: the MoveState. stmt: the RETURN, or None at the body's end.
+    Returns: nothing.
+    Mutates: the dry-pass record, or `_exit_dirty` and `_exit_elements`.
+    Fails:   does nothing outside a body; an INTERNAL or PRIVATE method may leave whole fields
+             moved out (its recorded effect).
+    Errors:  E3026, through _report_field.
+    """
     if _cur_body is None:
         return
     owner, cls, mname = _cur_body
@@ -1237,18 +1450,6 @@ def _at_exit(state: "MoveState", stmt) -> None:
             cls,
             mname,
         )
-    # DEAD-CANDIDATE 2026-10-29 — every way to move a whole REFERENCE parameter
-    # already has its own code at the move site: E6040 for `:=` and RETURN, E3038
-    # for an argument to an owning parameter (including a method type parameter's
-    # slot, arg_ownership_diagnostics). This exit report only ever followed one of
-    # those, as a second, misleading E3026 ("always-present field … moved out").
-    # Probe-verified on `Dot d := r`, `.keep := r`, `RETURN (r)`, `b->put(r)` and
-    # `b->put[Dot](r)`; remove after a clean full-suite run.
-    # refs = [p.name for p in owner_params(owner)
-    #         if getattr(p, "is_reference", False) and p.name in keys]
-    # if refs:
-    #     _report_field(f"`{refs[0]}` is left invalidated through a REFERENCE "
-    #                   f"parameter — its owner cannot see it", node, stmt, cls, mname)
     if own and mname not in ("INIT", "CLEANUP"):
         visible = not (
             getattr(cls, "is_internal", False)
@@ -1268,15 +1469,30 @@ def _at_exit(state: "MoveState", stmt) -> None:
 
 
 def _outlives_body(key: str, entry_names: set) -> bool:
-    """A loop body's poison survives the body for a name that existed before it
-    — and for every field path, whose object outlives any block (#332)."""
+    """Does:    tests whether a loop body's poison survives the body: a name that existed before
+             it, and every field path, whose object outlives any block.
+    When:    _walk_stmt, for the loop second pass and the outward merge.
+    Expects: key: a moved key. entry_names: the locals in scope at loop entry.
+    Returns: True when it survives.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if key in entry_names or key.startswith("."):
         return True
     return key.split(".", 1)[0] in entry_names and "." in key
 
 
 def _scan_own_reads(o, fnames: set, seen: set, sib: set) -> None:
-    """Add to `seen` the own fields read under `o`, to `sib` the bare siblings called."""
+    """Does:    collects the own fields read under `o` and the bare sibling methods it calls.
+    When:    _collect_field_reads, and itself recursively.
+    Expects: o: any AST value. fnames: the class's field names. seen: the set of fields read.
+             sib: the set of sibling methods called.
+    Returns: nothing.
+    Mutates: `seen` and `sib`.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     if isinstance(o, FieldAccess) and isinstance(o.obj, (SelfRef, type(None))):
@@ -1296,7 +1512,14 @@ def _scan_own_reads(o, fnames: set, seen: set, sib: set) -> None:
 
 
 def _collect_field_reads(index, class_names: set) -> "dict[tuple[str, str], frozenset]":
-    """Own-field read sets, closed over bare sibling calls."""
+    """Does:    builds each body's own-field read set, closed over bare sibling calls.
+    When:    analyze_program, before the dry pre-pass.
+    Expects: index: the node index. class_names: the known class names (unused).
+    Returns: {(class name, member name): frozenset of field names}.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     direct: dict = {}
     calls: dict = {}
     for owner, cls, body in executable_bodies(index):
@@ -1331,26 +1554,48 @@ def _walk_block(
     ref_fields: set,
     owning_fields: dict,
 ) -> None:
-    """Walk a straight-line block, threading `state` through each statement."""
+    """Does:    walks a straight-line block, threading `state` through each statement.
+    When:    _walk_body and _walk_stmt, for every body.
+    Expects: stmts: the statements, or None. state: the MoveState. class_decl: the class.
+             method_name: the member. class_names: the known class names. ref_fields,
+             owning_fields: the class's REFERENCE and owning fields.
+    Returns: nothing.
+    Mutates: `state`, and what _walk_stmt mutates.
+    Fails:   never.
+    Errors:  whatever _walk_stmt reports.
+    """
     for stmt in stmts or ():
         _walk_stmt(stmt, state, class_decl, method_name, class_names, ref_fields, owning_fields)
 
 
 def _consume_move_rhs(stmt, expr, state: "MoveState", target_desc: str) -> None:
-    """Bug #146 / #187: EVERY `:=` MOVES its RHS owning-local into the target,
-    regardless of the LHS form (local / field / indexed / chained). Poison the
-    RHS so a later read is a use-after-move (E3010). The `owning_locals` guard is
-    the safety net Brian flagged: only class / String / ByteBuffer locals are
-    owning locals, so a `:=` whose RHS is a primitive value is never poisoned."""
+    """Does:    poisons the RHS owning local of a `:=`, whatever the LHS form
+             (local, field, indexed, chained), so a later read is a use-after-move (E3010).
+    When:    _walk_stmt, for a `:=` assignment, field write or element write.
+    Expects: stmt: the statement. expr: its RHS. state: the MoveState. target_desc: the
+             target, for the reason text.
+    Returns: nothing.
+    Mutates: state.moved; `stmt.is_move = True` (D1: the MOVE verdict on the site).
+    Fails:   does nothing unless the RHS is a bare owning local. The owning_locals guard is
+             the safety net: a `:=` whose RHS is a primitive value is never
+             poisoned.
+    Errors:  never.
+    """
     if isinstance(expr, VarRef) and expr.name in state.owning_locals:
         state.moved[expr.name] = f"moved by `{target_desc} := {expr.name}`"
         stmt.is_move = True  # D1: record the MOVE verdict on the site
 
 
 def _index_target_desc(target) -> str:
-    """A readable `arr[…]`-style label for an IndexedAssignStmt target, for the
-    move diagnostic. Falls back to a generic label if the index root isn't a
-    plain VarRef (a nested index / field-access chain)."""
+    """Does:    renders an IndexedAssignStmt target as `arr[...]` for the move diagnostic.
+    When:    _walk_stmt, for an element write.
+    Expects: target: the IndexExpr.
+    Returns: `name[...]`; "<array element>" when the index root is not a plain VarRef (a
+             nested index or a field chain).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = getattr(getattr(target, "obj", None), "name", None)
     return f"{name}[…]" if isinstance(name, str) else "<array element>"
 
@@ -1359,13 +1604,22 @@ _DIVERGING_STMTS = (ReturnStmt, MultiReturnStmt, PanicStmt, BreakStmt, ContStmt)
 
 
 def _block_diverges(block) -> bool:
-    """True if `block` exits on EVERY path (returns / throws / breaks / continues),
-    so a move inside it never flows to the statement after the enclosing IF/MATCH.
-    Excluding such a branch from the branch-merge keeps `possibly_moved` precise: a
-    `:=` move in a branch that then RETURNs must not leave its RHS possibly-moved
-    downstream. (Bug #146 surfaced this on `RedBlackTreeDictionary.alloc`, which
-    moves `fresh` into the arena on the free-list branch, then RETURNs, then moves
-    it on the fall-through — two disjoint single-move paths, not a use-after-move.)"""
+    """Does:    tests whether a block exits on EVERY path (RETURN, THROW, BREAK, CONTINUE), so a
+             move inside it never flows past the enclosing IF / MATCH.
+    When:    _walk_body and _walk_stmt, to drop diverging branches from the merge.
+    Expects: block: a statement list, or None.
+    Returns: True when its last statement diverges, or is an IF with ELSE / a MATCH with a
+             NONE arm whose every arm diverges; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Excluding such a branch keeps `possibly_moved` precise: a `:=` move in a branch that then
+    RETURNs must not leave its RHS possibly moved downstream. (This shows on
+    `RedBlackTreeDictionary.alloc`, which moves `fresh` into the arena on the free-list
+    branch, then RETURNs, then moves it on the fall-through: two disjoint single-move paths,
+    not a use-after-move.)
+    """
     if not block:
         return False
     last = block[-1]
@@ -1397,22 +1651,43 @@ def _walk_stmt(
     ref_fields: set,
     owning_fields: dict,
 ) -> None:
-    """Walk a single statement; apply read-checks and structural updates.
-    For block-bearing statements (IF/WHILE/FOR/MATCH/TRY), branch the
-    state via copy and merge at exit."""
+    """Does:    walks one statement: read-checks, consumption, effects, and the structural
+             update; branches the state at IF / MATCH / TRY / VALUE MATCH / WHEN arms and
+             merges at the join, walks a loop body twice (the second pass sees what the next
+             iteration sees), and walks a bare block, SYNCHRONIZED, UNSAFE, CONCURRENT
+             or PARALLEL body in line.
+    When:    _walk_block, per statement; itself, for a C-style FOR's init.
+    Expects: stmt: the statement. state: the MoveState. class_decl: the class. method_name:
+             the member. class_names: the known class names. ref_fields, owning_fields: the
+             class's REFERENCE and owning fields.
+    Returns: nothing.
+    Mutates: `state`; `is_move` on moving sites; the verdict ledger (NO_FIELD_LEFT_MOVED,
+             field-move and field-read claims).
+    Fails:   a diverging branch is left out of the merge; when every branch diverges, the
+             state is left unchanged.
+    Errors:  E3010, E3024, E3025, E3026, E3043, E3047, each fatal, so the build fails.
+
+    Loops are conservative: the body's moves become possibly moved after the loop, but only
+    for names that existed on entry (a name first seen inside the body is block-local: found
+    in Networking/HttpClient.ev, where a body's `h` poisoned the next `FOR h IN`). The second
+    pass seeds only DEFINITELY moved entry names, as possibly moved (the loop may run zero
+    times): a conditional move on the path that ENDS the loop is never re-read, and seeding it
+    rejected four correct benchmarks. A PANIC with an own field moved out is refused (the
+    take_mut hazard, evir-battery t15: the RECOVER that catches it could read the field).
+    """
 
     # ── IF / ELIF / ELSE ─────────────────────────────────────────────────
     if isinstance(stmt, IfStmt):
         # Condition is read in the outer scope (same state).
         _check_reads(stmt.if_clause.cond, state, class_decl, method_name, stmt)
-        # Then consume (gh #560): a call in the condition moves its arguments as one
+        # Then consume: a call in the condition moves its arguments as one
         # in a statement does, and a subscript there is no removal (E3043).
         _consume_move_args(stmt.if_clause.cond, state, class_names, class_decl)
         _invalidating_calls(stmt.if_clause.cond, state, class_decl)
         # Each branch gets its own copy of the entry state.
         # A branch that DIVERGES (returns/throws/breaks/continues on every path)
         # never flows to the code after the IF, so its move-state is excluded from
-        # the merge (Bug #146: else the returning free-list branch's `fresh` move
+        # the merge (else the returning free-list branch's `fresh` move
         # would make the fall-through append a false E3024). Each branch is still
         # walked for its own read-checks; only the merge contribution is dropped.
         branch_states = []
@@ -1430,7 +1705,7 @@ def _walk_stmt(
             branch_states.append(truthy_state)
         for ec in stmt.elif_clauses or []:
             _check_reads(ec.cond, state, class_decl, method_name, stmt)
-            _consume_move_args(ec.cond, state, class_names, class_decl)  # gh #560
+            _consume_move_args(ec.cond, state, class_names, class_decl)
             _invalidating_calls(ec.cond, state, class_decl)
             elif_state = state.copy()
             _walk_block(
@@ -1520,7 +1795,7 @@ def _walk_stmt(
             e = getattr(stmt, attr, None)
             if e is not None:
                 _check_reads(e, state, class_decl, method_name, stmt)
-                _consume_move_args(e, state, class_names, class_decl)  # gh #560
+                _consume_move_args(e, state, class_names, class_decl)
                 _invalidating_calls(e, state, class_decl)
         body_state = state.copy()
         if isinstance(stmt, CStyleForStmt) and getattr(stmt, "init", None):
@@ -1536,7 +1811,7 @@ def _walk_stmt(
         _walk_block(
             stmt.body, body_state, class_decl, method_name, class_names, ref_fields, owning_fields
         )
-        # ── SECOND PASS — what the NEXT iteration sees (#258) ────────────────
+        # ── SECOND PASS — what the NEXT iteration sees ────────────────
         # The walk above is iteration ONE. A name it moves is still moved when
         # the body runs again, and reading it there is a use-after-move that
         # one pass structurally cannot see: the body was entered from a copy of
@@ -1642,10 +1917,10 @@ def _walk_stmt(
     # ── VALUE MATCH / WHEN IMPLEMENTS — alternative arms ────────────────
     # Each arm is one path, as a MATCH arm is: walk it from a copy and merge.
     # With no DEFAULT / ELSE the statement may run no arm at all, so the state
-    # before it is one of the paths. These, and every block below, fell through
-    # to the straight-line handler until Phase 7 of 11 step 11, which checks a
-    # statement's expressions and never walks its body: a use-after-move inside
-    # any of them was not seen.
+    # before it is one of the paths. These, and every block below, must not fall
+    # through to the straight-line handler, which checks a statement's
+    # expressions and never walks its body: a use-after-move inside any of them
+    # would not be seen.
     if isinstance(stmt, (ValueMatchStmt, WhenImplementsStmt)):
         if isinstance(stmt, ValueMatchStmt):
             _check_reads(stmt.expr, state, class_decl, method_name, stmt)
@@ -1688,21 +1963,21 @@ def _walk_stmt(
 
     # ── Straight-line statements ─────────────────────────────────────────
     # (a) Read-check every embedded expression first — every expression the
-    # statement holds, derived from its fields (Phase 7 of 11, step 16). The
-    # hand-kept list this replaces had no IndexedAssignStmt `target`, so
+    # statement holds, derived from its fields. A
+    # hand-kept list would have no IndexedAssignStmt `target`, so
     # `xs[k] = v` read `xs` and `k` unchecked after either had moved; it also
     # named `scrutinee` and `values`, which no node has.
     _skip: set = set()
     for e in expression_children(stmt):
         _skip |= _discharges(e, state)
     if isinstance(stmt, IndexedAssignStmt):
-        _skip.add(getattr(stmt.target, "nid", None))  # the slot written, not read (#332)
+        _skip.add(getattr(stmt.target, "nid", None))  # the slot written, not read
     for e in expression_children(stmt):
         _check_reads(e, state, class_decl, method_name, stmt, skip=_skip)
     if isinstance(stmt, IndexedAssignStmt) and isinstance(stmt.target, IndexExpr):
         # The slot is written, but its index is read and its array is the place
         # written into: `.vals[i] := v` needs `.vals` itself in place (an element
-        # of it moved out is what the write repairs, #332).
+        # of it moved out is what the write repairs).
         _check_reads(stmt.target.index, state, class_decl, method_name, stmt)
         holder = stmt.target.obj
         if isinstance(holder, FieldAccess) and _exit_record is None:
@@ -1715,42 +1990,18 @@ def _walk_stmt(
             )
             if key is not None and key not in state.moved and key not in state.possibly_moved:
                 _vouch_field_reads(holder, whole=False)
-    # DEAD-CANDIDATE 2026-10-10 — the hand-kept read list replaced above.
-    # for attr in ("expr", "init", "cond", "from_expr", "to_expr", "step",
-    #              "iterable", "rhs", "scrutinee", "message"):
-    #     e = getattr(stmt, attr, None)
-    #     if e is not None and not isinstance(e, list):
-    #         _check_reads(e, state, class_decl, method_name, stmt)
-    # for attr in ("args", "values", "exprs"):
-    #     items = getattr(stmt, attr, None)
-    #     if items:
-    #         for e in items:
-    #             _check_reads(e, state, class_decl, method_name, stmt)
-
-    # (a.2) THEN consume: poison any argument landing on a owning parameter
-    # (#257). Strictly after (a) — a consuming call also READS its argument,
+    # (a.2) THEN consume: poison any argument landing on a owning parameter.
+    # Strictly after (a) — a consuming call also READS its argument,
     # and checking reads first is what makes the call itself legal while the
     # NEXT read of that name is rejected.
     for e in expression_children(stmt):
         _consume_move_args(e, state, class_names, class_decl)
         _invalidating_calls(e, state, class_decl)
-    # DEAD-CANDIDATE 2026-10-10 — the hand-kept consume list replaced above.
-    # for attr in ("expr", "init", "cond", "from_expr", "to_expr", "step",
-    #              "iterable", "rhs", "scrutinee", "message"):
-    #     e = getattr(stmt, attr, None)
-    #     if e is not None and not isinstance(e, list):
-    #         _consume_move_args(e, state, class_names, class_decl)
-    # for attr in ("args", "values", "exprs"):
-    #     items = getattr(stmt, attr, None)
-    #     if items:
-    #         for e in items:
-    #             _consume_move_args(e, state, class_names, class_decl)
-
     # (b) Apply structural updates per stmt kind.
     if isinstance(stmt, VarDecl) and stmt.init is not None:
         op = getattr(stmt, "op", "=")
         _vouch_if_no_field_move(stmt, stmt.init)
-        # #332 — a redeclared name starts whole, paths under it included.
+        # A redeclared name starts whole, paths under it included.
         _unpoison(state, stmt.name)
         state.ref_types.pop(stmt.name, None)
         state.ref_into.pop(stmt.name, None)
@@ -1792,7 +2043,7 @@ def _walk_stmt(
             state.local_types[stmt.name] = stmt.type
             state.moved.pop(stmt.name, None)
             state.possibly_moved.pop(stmt.name, None)
-        # gh #256 — a BORROWER declaration binds to the local it borrows from,
+        # A BORROWER declaration binds to the local it borrows from,
         # whichever operator declared it: `StringView w := src->view(0, 5)`
         # makes `w` only as alive as `src`. Re-declaring the name drops any
         # stale edge first, so a rebound borrower never carries the old source.
@@ -1810,7 +2061,7 @@ def _walk_stmt(
         _vouch_if_no_field_move(stmt, stmt.expr)
         _nm = stmt.name if isinstance(stmt.name, str) else None
         if _nm is not None:
-            # #332 — rebinding the index of an invalidated slot would aim the
+            # Rebinding the index of an invalidated slot would aim the
             # `remove(i)` that must follow at a different element.
             for _k in list(state.moved) + list(state.possibly_moved):
                 if _k.startswith(".") and _k.endswith(f"[{_nm}]"):
@@ -1832,7 +2083,7 @@ def _walk_stmt(
         if op == ":=":
             base = stmt.name if isinstance(stmt.name, str) else "?"
             if chain:
-                # Bug #146: a chained-LHS move `local.f := x` MOVES the RHS into
+                # A chained-LHS move `local.f := x` MOVES the RHS into
                 # the field — the old `if chain: return` skipped this, leaving a
                 # later read of `x` undiagnosed. Poison the RHS (no LHS rebind).
                 _consume_move_rhs(stmt, stmt.expr, state, ".".join([base] + list(chain)))
@@ -1854,7 +2105,7 @@ def _walk_stmt(
         if isinstance(stmt.name, str):
             state.moved.pop(stmt.name, None)
             state.possibly_moved.pop(stmt.name, None)
-            # gh #256 — rebinding either END invalidates the edge: the borrower
+            # Rebinding either END invalidates the edge: the borrower
             # now points somewhere else, and a rebound SOURCE is no longer the
             # value the borrower captured. Dropping rather than re-deriving is
             # deliberate: a stale edge would accuse correct code.
@@ -1876,11 +2127,11 @@ def _walk_stmt(
         if getattr(stmt, "op", "=") == ":=":  # `.current := .pending`
             _poison_field_move(stmt.expr, state, class_names, f"moved out by `.{stmt.field} := …`")
         if not (getattr(stmt, "chain", None) or []):
-            _unpoison(state, "." + stmt.field)  # #332 — written: whole again
+            _unpoison(state, "." + stmt.field)  # written: whole again
         # `.field := source` MOVES the RHS owning-local into the field — the
         # source is consumed exactly like a local- or indexed-target `:=`. The
-        # field-target case was Bug #187 (a read of `source` after the move
-        # null-deref'd at runtime); the LHS depth (`chain`) doesn't change that
+        # field-target case matters (a read of `source` after the move
+        # null-derefs at runtime); the LHS depth (`chain`) doesn't change that
         # the RHS local is moved.
         if getattr(stmt, "op", "=") == ":=":
             tgt = ".".join([stmt.field] + list(getattr(stmt, "chain", []) or []))
@@ -1897,8 +2148,8 @@ def _walk_stmt(
             )
         _slot = _element_key(stmt.target)
         if _slot is not None:
-            _unpoison(state, _slot)  # #332 — overwritten
-        # Bug #146: `arr[idx] := x` MOVES the RHS owning-local into the slot — the
+            _unpoison(state, _slot)  # overwritten
+        # `arr[idx] := x` MOVES the RHS owning-local into the slot — the
         # value-array append idiom `arr[arr.length] := x`. The emitter `std::move`s
         # the RHS into the element, so a later read of `x` is a use-after-move;
         # poison it (E3010) exactly like the local- and field-target cases.
@@ -1935,7 +2186,7 @@ def _walk_stmt(
                 method_name,
             )
         elif _exit_record is None:
-            # The positive branch (Phase 9 of 11, step 4): judged, and no owned
+            # The positive branch: judged, and no owned
             # field is moved out where this PANIC unwinds (E3026 is fatal, so a
             # later pass that found one would stop the build).
             _vouch_claim(stmt, "NO_FIELD_LEFT_MOVED")
@@ -1949,12 +2200,18 @@ def _walk_stmt(
 
 
 def _diag_pos(vr, stmt, class_decl):
-    """Bug #143: source location for a move-checker diagnostic. The consumed
-    read's own `VarRef.line` is preferred (set for real source reads); when the
-    read sits on a position-less synthesized node (multi-return / pipe-slot
-    desugaring) it falls back to the enclosing statement's line, then the class
-    declaration's line — never `:0:0`. The file is always the class's source
-    file (one class per file, so every method statement shares it)."""
+    """Does:    picks the source location for a move-checker diagnostic.
+    When:    _report_field and _check_reads.
+    Expects: vr: the node read. stmt: the enclosing statement, or None. class_decl: the class.
+    Returns: (the class's source file, the read's own line, else the statement's, else the
+             class's): never `:0:0` while one is known.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A position-less read comes from multi-return or pipe-slot desugaring. The file is always
+    the class's (one class per file, so every method statement shares it).
+    """
     src = getattr(class_decl, "source_file", "") or ""
     line = (
         getattr(vr, "line", 0)
@@ -1967,14 +2224,29 @@ def _diag_pos(vr, stmt, class_decl):
 def _check_reads(
     expr, state: MoveState, class_decl, method_name: str, stmt=None, skip: "set | None" = None
 ) -> None:
-    """Walk every VarRef inside `expr`; reject reads of moved or
-    possibly-moved names. `stmt` is the enclosing statement, used only as a
-    source-location fallback for the diagnostics (Bug #143)."""
+    """Does:    rejects reads in `expr` of moved or possibly-moved names, of a borrower whose
+             source was moved away, and of moved-out fields.
+    When:    _walk_stmt, for every expression a statement reads, before consumption.
+    Expects: expr: the expression. state: the MoveState. class_decl: the class. method_name:
+             the member. stmt: the enclosing statement, a location fallback.
+             skip: node ids the field rule leaves out, or None.
+    Returns: nothing.
+    Mutates: the verdict ledger: NAME_NOT_MOVED and VIEW_SOURCE_LIVE on each read that passed.
+    Fails:   does nothing for None.
+    Errors:  E3047 (a borrow outlives its source; checked first, since the borrower's own
+             name is never moved), E3010 (definitely moved), E3024 (possibly moved), and
+             E3026 from the field rule, each fatal, so the build fails; with no CES engine, a
+             ValueError.
+
+    E3044 refuses the two ESCAPE clauses of I.J.i(d) (returned, stored into a field); E3047 is
+    the third way a view outlives what it points at, and the only one the escape clauses do
+    not name.
+    """
     if expr is None:
         return
     _check_field_reads(expr, state, class_decl, method_name, stmt, skip)
     for vr in _iter_var_refs(expr):
-        # gh #256 — a BORROWER is poisoned with its source. `StringView w`
+        # A BORROWER is poisoned with its source. `StringView w`
         # holds a REFERENCE into `src`'s storage, so once `src` is moved away
         # every read through `w` reaches a moved-from object. Checked BEFORE
         # the plain moved-name arms below: the borrower's own name is not in
@@ -1986,9 +2258,9 @@ def _check_reads(
         _owner = state.borrows.get(vr.name)
         if _owner is not None and (_owner in state.moved or _owner in state.possibly_moved):
             _definite = _owner in state.moved
+            _why = state.moved.get(_owner) or state.possibly_moved.get(_owner) or "moved"
             if ces._ces:
                 _src, _line = _diag_pos(vr, stmt, class_decl)
-                _why = state.moved.get(_owner) or state.possibly_moved.get(_owner) or "moved"
                 ces._ces.report_fatal(
                     3047,
                     file_of(vr) or _src,
@@ -2055,7 +2327,7 @@ def _check_reads(
                 f"See ENVZN_CONSTITUTION.md §Memory Model > Assignment "
                 f"Operators."
             )
-        # The positive branch (Phase 9 of 11, step 4): the read got past every
+        # The positive branch: the read got past every
         # refusal above, so here the name still holds its value and any source it
         # borrows from is still there.
         from compiler.analyze.acceptance.obligations import NAME_NOT_MOVED, VIEW_SOURCE_LIVE
@@ -2065,11 +2337,18 @@ def _check_reads(
         vouch(_program, vr, VIEW_SOURCE_LIVE, "moves_cfg")
 
 
-# ── Helpers (subset of analyzer_support's set, duplicated to avoid cycles) ──
+# ── Helpers (subset of analyze.support's set, duplicated to avoid cycles) ──
 
 
 def _iter_var_refs(obj):
-    """Recursively walk any AST value; yield every VarRef encountered."""
+    """Does:    yields every VarRef inside any AST value.
+    When:    _check_reads.
+    Expects: obj: any AST value.
+    Returns: a generator of VarRef nodes.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     if isinstance(obj, VarRef):
@@ -2085,7 +2364,14 @@ def _iter_var_refs(obj):
 
 
 def _is_class_type(t, class_names: set) -> bool:
-    """True if `t` is a non-array class-typed TypeRef in `class_names`."""
+    """Does:    tests whether a TypeRef is a non-array class type in `class_names`.
+    When:    _walk_body, _field_is_owning, _walk_stmt; analyze/facts.
+    Expects: t: a TypeRef, or None. class_names: the known class names.
+    Returns: True for such a type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None:
         return False
     if getattr(t, "is_array", False):
@@ -2094,11 +2380,22 @@ def _is_class_type(t, class_names: set) -> bool:
 
 
 def _is_move_only_value(t) -> bool:
-    """A move-only primitive value (`opaque`, I.D.v (c)): owned by one binding, so
-    a transfer moves it — spelled `:=`, as for an object; `=` between two is E3023
-    (expr_diagnostics) — and a later read is a use-after-move (E3010). Kept apart
-    from `_is_class_type`, which also drives class-only rules (which RHS may be
-    moved, field presence). translate/REQUEST_opaque_move.md, item 1."""
+    """Does:    tests whether a TypeRef is a move-only value: a move-only primitive (`opaque`,
+             I.D.v (c)), owned by one binding, or a GROUP that can hold an owning handle (it
+             lowers to `std::variant<_ev_unique<...>, ...>`, which has no copy).
+    When:    _walk_body, _walk_stmt, _is_owning_type.
+    Expects: t: a TypeRef, or None.
+    Returns: True for such a type; False for an array or None.
+    Mutates: nothing.
+    Fails:   returns False for a group when the active program has no symbol tables.
+    Errors:  never.
+
+    A transfer moves such a value, spelled `:=` as for an object; `=` between two is E3023
+    (expr_diagnostics), and a later read is a use-after-move (E3010). Kept apart from
+    `_is_class_type`, which also drives class-only rules (which RHS may be moved, field
+    presence). The group test is the one the
+    parameter modes use (`param_modes._group_holds_owner`), so the two rules cannot disagree.
+    """
     from compiler.common import primitives
 
     if (
@@ -2126,44 +2423,41 @@ def _is_move_only_value(t) -> bool:
 
 
 def _is_array_local_type(t) -> bool:
-    """A growable array LOCAL — `T[]`, `T[N+]` or `T[R,C]` — whose `:=` MOVES it.
+    """Does:    tests whether a TypeRef is a growable array LOCAL (`T[]`, `T[N+]` or `T[R,C]`)
+             whose `:=` MOVES it (`Widget[] b := a` moves the handle and POISONS `a`; it is
+             not a deep copy).
+    When:    _receiver_class and _walk_stmt.
+    Expects: t: a TypeRef, or None.
+    Returns: True for such a type; False for a fixed `T[N]` (a whole-array `:=` onto it is
+             already E2046) and None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Brian, 2026-09-23: `Widget[] b := a` (a let or an assignment) moves the
-    array handle and POISONS `a`; it used to be a silent deep copy, which is why
-    `owning_locals` kept arrays out. The fixed form `T[N]` is excluded: a whole-
-    array `:=` onto it is already E2046. Locals only — the caller registers
-    declarations, never parameters, whose array ABI is a borrow."""
+    Locals only: the caller registers declarations, never parameters, whose array ABI is a
+    borrow.
+    """
     if t is None or getattr(t, "fixed_dims", None):
         return False  # `T[N+]` is is_array with no fixed_dims
     return bool(getattr(t, "is_array", False) or getattr(t, "is_ndarray", False))
 
 
 def _is_owning_type(t, class_names: set) -> bool:
-    """True if `t` names a local that OWNS heap storage an owning param could transfer.
+    """Does:    tests whether a TypeRef names a value that OWNS heap storage an owning parameter
+             could transfer: any array (dynamic, fixed or N-D), a class, or a move-only value.
+    When:    _consume_move_args, for a local passed to an owning parameter.
+    Expects: t: a TypeRef, or None. class_names: the known class names.
+    Returns: True for such a type; False for None and a primitive scalar.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    Deliberately NOT the same test as `_is_class_type` above, and deliberately
-    not a replacement for it (#257, design §4.1.1). The two answer different
-    questions and `:=` proves it:
-
-        DynamicString b := a     -> a is EMPTIED   (class handle: a move)
-        int32[]       b := arr   -> arr is INTACT  (array: a deep COPY)
-
-    Measured — after the second, `arr[0]` still reads 41 while `b[0]` reads 99.
-    So `owning_locals` (which drives `:=` poisoning) must keep rejecting arrays,
-    or every array-to-array `:=` would be reported as a use-after-move against
-    correct code. What arrays DO need is poisoning when a owning PARAMETER
-    consumes them, which is the only caller of this function.
-
-    All three array spellings, because only the dynamic `T[]` sets `is_array`:
-    `T[N]` and `T[N+]` set `fixed_dims` and leave it FALSE, and `dims` is the
-    EvIR spelling that is absent from a TypeRef entirely. Testing one of the
-    three is how three separate compiler bugs have already been written — a
-    guard that reads correct and matches nothing, or one that lets a fixed
-    array through as a bare element type.
-
-    A primitive SCALAR is excluded and an array of primitives is not: what
-    matters is whether a CREATE allocated, not what the elements are
-    (Brian, 2026-08-28 — `int32[] arr := CREATE(5)` is an owning handle).
+    Deliberately NOT the same test as `_is_class_type`. All three array
+    spellings are tested, because only the dynamic `T[]` sets `is_array`: `T[N]` and `T[N+]`
+    set `fixed_dims`, and `dims` is the EvIR spelling absent from a TypeRef; testing one of
+    the three is how three separate compiler bugs were written. An array of primitives
+    counts: what matters is whether a CREATE allocated (`int32[] arr := CREATE(5)` is an
+    owning handle). A growable array local's `:=` moves it, see _is_array_local_type.
     """
     if t is None:
         return False
@@ -2177,7 +2471,14 @@ def _is_owning_type(t, class_names: set) -> bool:
 
 
 def _vouch_claim(stmt, claim_name: str) -> None:
-    """Vouch `claim_name` on `stmt` where it is owed."""
+    """Does:    vouches `claim_name` on `stmt` where it is owed.
+    When:    _consume_move_args (SUBSCRIPT_NOT_REMOVAL), _walk_stmt (NO_FIELD_LEFT_MOVED).
+    Expects: stmt: the node. claim_name: the claim's name in acceptance/obligations.
+    Returns: nothing.
+    Mutates: the verdict ledger, through vouch.
+    Fails:   does nothing with no ledger, no entry, or the claim not owed.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(stmt) or not ledger.entry_of(stmt).owes(claim_name):
         return
@@ -2188,8 +2489,14 @@ def _vouch_claim(stmt, claim_name: str) -> None:
 
 
 def _vouch_field_move_checked(stmt) -> None:
-    """MOVE_NOT_FROM_REFERENCE_FIELD where E3025's check ran and held (Phase 9 of
-    11, step 4)."""
+    """Does:    vouches MOVE_NOT_FROM_REFERENCE_FIELD where E3025's check ran and held.
+    When:    _walk_stmt, after _reject_disallowed_move_rhs; _vouch_if_no_field_move.
+    Expects: stmt: the declaration or assignment.
+    Returns: nothing.
+    Mutates: the verdict ledger, through vouch.
+    Fails:   does nothing with no ledger, no entry, or the claim not owed.
+    Errors:  never.
+    """
     ledger = getattr(_program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(stmt):
         return
@@ -2201,9 +2508,18 @@ def _vouch_field_move_checked(stmt) -> None:
 
 
 def _vouch_if_no_field_move(stmt, rhs) -> None:
-    """The vacuous half: no `:=`, or a source that reads no field — there is no
-    REFERENCE field to move out of. A `:=` from any field read is judged only at
-    the E3025 sites (a `.field` on SELF, bound to an owned local)."""
+    """Does:    the vacuous half: vouches MOVE_NOT_FROM_REFERENCE_FIELD when there is no `:=`, or
+             its source reads no field, or reads a field declared owning on its receiver's
+             class.
+    When:    _walk_stmt, for every VarDecl, AssignStmt and SelfAssignStmt.
+    Expects: stmt: the statement. rhs: its value.
+    Returns: nothing.
+    Mutates: the verdict ledger.
+    Fails:   leaves the claim owed for a `:=` from a REFERENCE field, judged at E3025's site
+             (a `.field` on SELF bound to an owned local), or owed where no site judges it (a
+             named return).
+    Errors:  never.
+    """
     if getattr(stmt, "op", "=") != ":=" or not isinstance(rhs, FieldAccess):
         _vouch_field_move_checked(stmt)
     elif _owning_field_read(rhs):
@@ -2214,8 +2530,19 @@ def _vouch_if_no_field_move(stmt, rhs) -> None:
 
 
 def _owning_field_read(access) -> bool:
-    """The field `access` reads is declared, on its receiver's resolved class, as
-    no (MUTABLE) REFERENCE."""
+    """Does:    tests whether the field `access` reads is declared, on its receiver's resolved
+             class (searched up the EXTENDS chain), or on its STRUCT or UNION, as no (MUTABLE)
+             REFERENCE.
+    When:    _vouch_if_no_field_move.
+    Expects: access: a FieldAccess.
+    Returns: True for an owning field; False otherwise.
+    Mutates: nothing.
+    Fails:   returns False for an unproven receiver, one of another kind, or a field not found.
+    Errors:  never.
+
+    A UNION resolves as a STRUCT; a union arm may be a REFERENCE (a "ref" arm), so its flags
+    still decide.
+    """
     from compiler.analyze.acceptance.proof import is_proven, proven_type
     from compiler.common.resolved_type import TypeKind
 
@@ -2256,10 +2583,18 @@ def _owning_field_read(access) -> bool:
 def _reject_disallowed_move_rhs(
     class_decl, method_name: str, rhs, ref_fields: set, owning_fields: dict
 ) -> None:
-    """Reject `:=` RHS shapes that aren't legal ownership sources:
-    REFERENCE-field reads and non-Optional owning self-fields. This is the
-    rule's only home: the copy module_driver.py once carried went with its
-    dead `_validate_move_outs` in 2d6afac7b."""
+    """Does:    rejects a `:=` whose RHS is a REFERENCE-field read of SELF: REFERENCEs do not
+             own, so ownership cannot be transferred from one. This is the rule's only home.
+    When:    _walk_stmt, for a `:=` declaration or assignment to an owning class local.
+    Expects: class_decl: the class. method_name: the member. rhs: the moved value.
+             ref_fields: the class's REFERENCE fields. owning_fields: its owning fields
+             (unused: the blanket move-out ban that read it is retired).
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for any other RHS. A move out of an owning self-field is legal;
+             reading it before the next write is E3026, judged by the field-path tracking.
+    Errors:  E3025, fatal, so the build fails; with no CES engine, a ValueError.
+    """
     if isinstance(rhs, FieldAccess) and isinstance(rhs.obj, SelfRef):
         if rhs.field in ref_fields:
             if ces._ces:
@@ -2280,25 +2615,3 @@ def _reject_disallowed_move_rhs(
                 f"See ENVZN_CONSTITUTION.md §Memory Model > Assignment "
                 f"Operators."
             )
-        # DEAD-CANDIDATE 2026-10-12 — the blanket move-out ban (old E3026). A
-        # move out of a field is legal now; the read before the next write is
-        # what E3026 refuses, in the field-path tracking above (#332). Remove
-        # after a clean full-suite run.
-        # f = owning_fields.get(rhs.field)
-        # if f is not None and not getattr(f.type, "is_optional", False):
-        #     if not getattr(f.type, "is_array", False):
-        #         if ces._ces:
-        #             ces._ces.report_fatal(
-        #                 3026,
-        #                 file_of(rhs) or getattr(class_decl, "source_file", "") or "",
-        #                 getattr(rhs, "line", 0) or 0,
-        #                 getattr(rhs, "col", 0) or 0, at=rhs)
-        #         raise ValueError(
-        #             f"class '{class_decl.name}' / {method_name}: cannot "
-        #             f"use `:=` to move out of non-Optional owning field "
-        #             f"`.{rhs.field}` — the field's always-set invariant "
-        #             f"prohibits move-out. Use `.{rhs.field}.clone()` to "
-        #             f"deep-copy, or change the field to Optional. "
-        #             f"See ENVZN_CONSTITUTION.md §Memory Model > Assignment "
-        #             f"Operators."
-        #         )

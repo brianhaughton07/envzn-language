@@ -25,17 +25,36 @@ else:
 
 class InlineMixin(_MixinBase):
     def _inline_target(self, e):
-        """The (owner IrClass, callee IrMethod) for a FINAL-class inline splice, or
-        None. Mirrors bin's _maybe_inline_method_call gate (emit/emitter.py:3620):
-        a ROOT-module FINAL class (dep = forward-decl, deferred), the resolved
-        overload is inlinable, non-parametric (V1 scope here). The receiver must be
-        a value object (not None / not a static call)."""
+        """Does:    decides whether a call can be spliced inline as a FINAL-class method body, and
+                 which body.
+        When:    _maybe_inline, and call_core's _call_result_is_adopted (asking whether the
+                 call will be spliced).
+        Expects: e: an IrCall with its callee and argument types resolved.
+        Returns: the (owner IrClass, callee IrMethod) pair, or None.
+        Mutates: nothing.
+        Fails:   returns None for a FOREIGN call; an implicit-self call outside a splice; a
+                 receiver with no declaration; a class that is not a ROOT-module, FINAL,
+                 non-parametric class; no method of that name; a body that reads a PRIVATE
+                 field; a method _is_inlinable declines.
+        Errors:  never.
+
+        The inline gate: a dependency's class is only
+        forward-declared, so it is deferred, and the receiver must be a value object (not
+        None, not a static call). The overload build_ir chose is used when its signature
+        names exactly one body; otherwise the inliner re-picks it from the argument types.
+
+        The re-pick shares a hazard with the CREATE and method-call paths: an int literal
+        matches neither `boolean` nor `number` exactly, so a bare fallback would splice
+        whichever body was DECLARED FIRST. Non-viable candidates are dropped first (a numeric
+        argument can never bind a boolean parameter); the first full name match wins, else the
+        first candidate.
+        """
         if e.is_foreign:
             return None
         if e.recv is None:
-            # Implicit-self call (`.bump()`): bin only inlines it once the
+            # Implicit-self call (`.bump()`): inlined only once the
             # enclosing body is ITSELF spliced (the SELF→recv rewrite makes it an
-            # explicit-recv call). In an out-of-line body bin emits the plain call,
+            # explicit-recv call). In an out-of-line body it emits the plain call,
             # so only inline when we're inside a splice (_inline_recv set).
             # Keyed on KIND, not on `owner is None`. SELF calls now carry their
             # owner (nodes.CallKind), so the old owner-nullability test read every
@@ -68,14 +87,13 @@ class InlineMixin(_MixinBase):
             cands = decided
         # arg-type overload pick (mirrors _callee_params); first full match else first.
         #
-        # Bug #85, THIRD path. The FINAL-class inliner re-picks the overload itself, and
-        # had the same defect as the CREATE and method-call paths: an int literal matched
-        # neither `boolean` nor `number` exactly, so the fallback spliced whichever body
-        # was DECLARED FIRST. Unlike those two this is not a C++ delegation — the emitter
-        # chooses the body directly — but it is the same root: a fallback that ignores
-        # whether a candidate is even VIABLE. Drop the non-viable ones first (a numeric arg
-        # can never bind a boolean param). No pin is needed: the body is spliced inline, so
-        # C++ never re-resolves anything.
+        # The FINAL-class inliner re-picks the overload itself, and shares a hazard with
+        # the CREATE and method-call paths: an int literal matches neither `boolean` nor
+        # `number` exactly, so a bare fallback would splice whichever body was DECLARED
+        # FIRST. Here the emitter chooses the body directly rather than delegating to
+        # C++, but the guard is the same: test whether a candidate is even VIABLE. Drop the
+        # non-viable ones first (a numeric arg can never bind a boolean param). No pin is
+        # needed: the body is spliced inline, so C++ never re-resolves anything.
         arg_keys = [self._ovl_key(getattr(a, "type", None)) for a in e.args]
         same_arity = [m for m in cands if len(m.params) == len(e.args)]
         viable = [
@@ -95,7 +113,7 @@ class InlineMixin(_MixinBase):
                 ):
                     method = m
                     break
-        # gh #205: never splice a body that reads a PRIVATE field — that puts a
+        # Never splice a body that reads a PRIVATE field — that puts a
         # private access at the CALL SITE, which C++ rejects once PRIVATE lowers
         # to `private:`. See _body_touches_private_field.
         if self._body_touches_private_field(method.body, cls):
@@ -103,17 +121,32 @@ class InlineMixin(_MixinBase):
         return (cls, method) if self._is_inlinable(method) else None
 
     def _is_inlinable(self, m) -> bool:
-        """bin's is_inlinable_method (inline_method.py:164) over the IR: small body
-        (≤5 top-level stmts, block-as-one), single non-pipe return, not AUTO, no
-        type-params, and no THROW / SUPER / self-recursion / WHEN-IMPLEMENTS."""
+        """Does:    asks whether a method's body is small and simple enough to splice: at most 5
+                 top-level statements (a block counts as one), not AUTO, no type parameters,
+                 no extra returns, not a pipe return, at most one RETURN and that one
+                 terminal, not a RETURN of an owned SELF place, and no THROW, SUPER init,
+                 WHEN-IMPLEMENTS or self-recursion.
+        When:    _inline_target, after the body is chosen.
+        Expects: m: an IrMethod with a lowered body.
+        Returns: True when it can be spliced; False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        The statement-expression splice handles only a single TERMINAL return (turned into
+        the splice's value) or a void body. A method with EARLY returns (a `for` loop with
+        `return false` and a trailing `return true`) would need a RETURN→assign+goto
+        rewrite, which is not built, so it is declined and emits as a normal call
+        (correct, just not inlined). DEFERRED optimization: the multi-return goto splice.
+        """
         if m.is_auto or m.type_params or m.extra_returns or m.is_pipe_return or len(m.body) > 5:
             return False
         # The stmt-expr splice only handles a single TERMINAL return (converted to
         # the stmt-expr value) or a void body. A method with EARLY returns (e.g. a
-        # `for` loop with `return false` + trailing `return true`) needs first-gen's
-        # RETURN→assign+goto rewrite (inline_method.transform_returns_for_inline),
-        # not yet ported — decline so it emits as a normal call (correct, just not
-        # inlined). DEFERRED optimization: port the multi-return goto splice.
+        # `for` loop with `return false` + trailing `return true`) needs a
+        # RETURN→assign+goto rewrite, which is not built — decline so it emits as a
+        # normal call (correct, just not inlined). DEFERRED optimization: the
+        # multi-return goto splice.
         n_ret = self._count_ir_returns(m.body)
         if n_ret > 1:
             return False
@@ -124,18 +157,26 @@ class InlineMixin(_MixinBase):
         return not self._body_has_inline_bailout(m.body, m.name)
 
     def _returns_owned_self_place(self, m) -> bool:
-        """True when the method's RETURN hands back a place rooted at SELF — a
-        field, a field of a field, an element of a field — that it does not own
-        outright: a class, value class, array, struct or STATUS, anything but a
-        scalar.
+        """Does:    asks whether the method's terminal RETURN hands back a place rooted at SELF —
+                 a field, a field of a field, an element of a field — that it does not own
+                 outright: a class, value class, array, struct or STATUS, anything but a
+                 scalar.
+        When:    _is_inlinable, for a method with one terminal RETURN.
+        Expects: m: an IrMethod whose last statement is an IrReturn.
+        Returns: True for such a return; False for a REFERENCE return (it borrows the place
+                 and is spliced as before), a value-less RETURN, a primitive or enum value, or
+                 a value not rooted at SELF.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
 
-        The splice yields its RETURN as `std::move(<expr>)` against a NON-const
-        receiver, so splicing `RETURN (.inner)` moved the field out of the object
-        on a plain read: the second `t->part()` dereferenced an EMPTY handle, and a
-        value-class field read back `""` (the #322 probe). The non-inlined method
-        is `const`, and its RETURN lowers through `_s_IrReturn`, which copies a
-        SELF field — so such a method keeps the ordinary call. A REFERENCE return
-        borrows the place and is spliced as before."""
+        The splice yields its RETURN as `std::move(<expr>)` against a NON-const receiver,
+        so splicing `RETURN (.inner)` moved the field out of the object on a plain read:
+        the second `t->part()` dereferenced an EMPTY handle, and a value-class field read
+        back `""`. The non-inlined method is `const`, and its RETURN lowers
+        through `_s_IrReturn`, which copies a SELF field — so such a method keeps the
+        ordinary call.
+        """
         rt = m.return_type
         if rt is not None and rt.kind is TypeKind.REFERENCE:
             return False
@@ -155,21 +196,26 @@ class InlineMixin(_MixinBase):
         return False
 
     def _body_touches_private_field(self, body, cls) -> bool:
-        """True when the body reads a field this class declares PRIVATE.
+        """Does:    asks whether a method body reads a field its class declares PRIVATE.
+        When:    _inline_target, before splicing the chosen body.
+        Expects: body: the method's statements. cls: the method's IrClass.
+        Returns: True when any IrFieldRead anywhere in the body names a PRIVATE field;
+                 False when it reads none, or the class has no PRIVATE fields.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
 
-        Splicing such a body into a call site puts a private read OUTSIDE the
-        class, which C++ rejects the moment `PRIVATE` actually lowers to
-        `private:` (gh #205). Before that it compiled only because a FINAL
-        class routed its private section to `public:` for this very reason
-        (Bug #27) — so the language's visibility word was enforced nowhere in
-        the artifact.
+        Splicing such a body into a call site puts a private read OUTSIDE the class, which
+        C++ rejects the moment `PRIVATE` actually lowers to `private:`. Before
+        that it compiled only because a FINAL class routed its private section to `public:`
+        for this very reason — so the language's visibility word was enforced
+        nowhere in the artifact.
 
-        Suppression is unconditional rather than "only when the call site is
-        outside the class", which would need enclosing-class context the inliner
-        does not carry. The extra suppression costs ~nothing: these bodies are
-        one-line accessors whose definitions sit in the same header, so clang
-        inlines them itself at -O3. What is bought is that `PRIVATE` can mean
-        `private:`.
+        Suppression is unconditional rather than "only when the call site is outside the
+        class", which would need enclosing-class context the inliner does not carry. The
+        extra suppression costs ~nothing: these bodies are one-line accessors whose
+        definitions sit in the same header, so clang inlines them itself at -O3. What is
+        bought is that `PRIVATE` can mean `private:`.
         """
         import dataclasses as _dc
 
@@ -179,6 +225,15 @@ class InlineMixin(_MixinBase):
         hit = [False]
 
         def walk(n):
+            """Does:    searches one node and everything beneath it for a read of a PRIVATE field.
+            When:    _body_touches_private_field, once per body statement, then recursively.
+            Expects: n: an IR node, a list or tuple of them, None, or any other field value.
+            Returns: nothing.
+            Mutates: sets hit[0] to True on the first PRIVATE read, after which every call returns
+                     at once.
+            Fails:   never.
+            Errors:  never.
+            """
             if hit[0] or n is None:
                 return
             if isinstance(n, ir.IrFieldRead) and getattr(n, "field", None) in priv:
@@ -196,11 +251,30 @@ class InlineMixin(_MixinBase):
         return hit[0]
 
     def _body_has_inline_bailout(self, body, own_name) -> bool:
+        """Does:    asks whether a method body holds anything the splice cannot carry: a THROW
+                 (IrPanic), a SUPER init, a WHEN-IMPLEMENTS, or a call on SELF to the method
+                 itself (self-recursion).
+        When:    _is_inlinable, as its last test.
+        Expects: body: the method's statements. own_name: the method's name.
+        Returns: True when any such node appears anywhere in the body; False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         import dataclasses as _dc
 
         bail = [False]
 
         def walk(n):
+            """Does:    searches one node and everything beneath it for a bail-out node.
+            When:    _body_has_inline_bailout, once per body statement, then recursively.
+            Expects: n: an IR node, a list or tuple of them, None, or any other field value.
+            Returns: nothing.
+            Mutates: sets bail[0] to True on the first bail-out node, after which every call
+                     returns at once.
+            Fails:   never.
+            Errors:  never.
+            """
             if bail[0] or n is None:
                 return
             if isinstance(n, (ir.IrPanic, ir.IrSuperInit, ir.IrWhenImplements)):
@@ -225,7 +299,17 @@ class InlineMixin(_MixinBase):
         return bail[0]
 
     def _maybe_inline(self, e, *, has_value):
-        """Return the FINAL-inline stmt-expr splice for this call, or None."""
+        """Does:    returns the FINAL-inline statement-expression splice for a call, when the
+                 call can be spliced.
+        When:    call_core's _e_IrCall (a call whose value is used) and stmt_return's
+                 _s_IrExprStmt (a call in statement position, its value discarded).
+        Expects: e: an IrCall. has_value: True when the call's value is used.
+        Returns: the splice's C++ text, or None.
+        Mutates: what _emit_inline_splice mutates, when it splices.
+        Fails:   returns None when inlining is suppressed (_suppress_inline) or
+                 _inline_target finds no target.
+        Errors:  none of its own; an error emitting the splice propagates.
+        """
         if self._suppress_inline:
             return None
         tgt = self._inline_target(e)
@@ -235,9 +319,46 @@ class InlineMixin(_MixinBase):
         return self._emit_inline_splice(e, cls, method, has_value=has_value)
 
     def _emit_inline_splice(self, e, cls, method, *, has_value) -> str:
-        """Splice a FINAL-class method body inline as a GCC statement-expression
-        `({ auto&& _inl_N_recv = (recv); …params…; body; trailing; })`. SELF →
-        recv_var, params → `_inl_N_<param>`, no `#line` inside. emit/emitter.py:3733."""
+        """Does:    splices a FINAL-class method body inline as a GCC statement-expression
+                 `({ auto&& _inl_N_recv = (recv); …params…; body; trailing; })`: SELF becomes
+                 the receiver variable, each parameter and top-level local and every label
+                 is renamed `_inl_N_<name>`, and no `#line` is emitted inside.
+        When:    _maybe_inline, once _inline_target has chosen the body.
+        Expects: e: the IrCall. cls: the callee's FINAL IrClass. method: the body to splice.
+                 has_value: True when the call's value is used.
+        Returns: the statement-expression text. With a used value and a terminal RETURN it
+                 yields the value (by `std::move`, or as is for a REFERENCE return); a void
+                 or discarded result that would end in a value-array element write ends in
+                 `(void)0;` instead.
+        Mutates: increments self._inline_counter. Sets the splice context (_inline_recv,
+                 _inline_renames, _inline_self_class, _inline_recv_sep, _suppress_line)
+                 while it emits the body, and _expr_override while it adapts a hoisted
+                 argument; both are restored afterwards, even when emitting raises.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the receiver, an argument or a body
+                 statement propagates.
+
+        Each argument is bound PARAM-AWARE, through _emit_method_call_arg with
+        its STAMPED ownership op, exactly as the ordinary call path does. A
+        param-blind bind handed a `const _ev_unique<String>` to a `const String*`
+        parameter, so the same call compiled or not depending on whether the callee was
+        small enough to splice (DataValue and Path stopped building).
+
+        When the adapted argument differs from the raw one and the argument can be a
+        temporary (not a variable, SELF or field read), the raw value is first bound to
+        `_inl_N_<param>__own` so the borrow points at block-scoped storage: the splice
+        splits one full-expression into statements, so a `.get()` on a temporary handle
+        would otherwise dangle at the semicolon (`"true"->equals("true")` returned FALSE;
+        conversionSmoke caught it).
+
+        Labels are prefixed too: a C++ label is FUNCTION-scoped, so splicing a
+        labelled method twice into one caller emitted the same label twice and clang
+        refused the redefinition.
+
+        A REFERENCE-returning method's RETURN is emitted without `std::move`, as the
+        non-inlined path's _s_IrReturn does, or the owning handle would be copied BY VALUE
+        (Logger `fieldsRef()` inlined at a `=@` binding).
+        """
         prefix = f"_inl_{self._inline_counter}_"
         self._inline_counter += 1
         recv_var = f"{prefix}recv"
@@ -248,9 +369,9 @@ class InlineMixin(_MixinBase):
         # ref-var param, a value-class, a singleton) the bound reference is a value
         # → `.`; if it is an owning handle (`_ev_unique<T>`) or a raw REFERENCE
         # pointer it is pointer-shaped → `->`. Computed in the OUTER context (before
-        # the swap, where _cur_ref_var_names is still the caller's). Mirrors bin's
-        # `receiver_is_ref_var` → registers the hoisted recv as a ref-var so the body
-        # uses dot (emit/emitter.py:3816). e.recv None (implicit self / nested inline)
+        # the swap, where _cur_ref_var_names is still the caller's). A ref-var
+        # receiver registers the hoisted recv as a ref-var so the body
+        # uses dot. e.recv None (implicit self / nested inline)
         # inherits the current separator.
         # _receiver_sep already distinguishes a value-reference receiver (a `const
         # T&` ref-var param / a `REFERENCE T` lowered to a value reference — in
@@ -260,13 +381,13 @@ class InlineMixin(_MixinBase):
         inner = [f"auto&& {recv_var} = ({recv_cpp});"]
         _ops = tuple(getattr(e, "arg_ops", ()) or ())
         for _i, (p, a) in enumerate(zip(method.params, e.args)):
-            # The STAMPED ownership op rides along (2026-09-23), exactly as the
+            # The STAMPED ownership op rides along, exactly as the
             # ordinary call path passes it (call_core `arg()`): without it every
             # spliced argument was re-derived by `_argop_classify` even where
             # normalize_arg_ops had already decided it — a silent re-derivation
             # the fallback census counted as `argop`, twice on the hoist path.
             _op = _ops[_i] if _i < len(_ops) else None
-            # PARAM-AWARE, not param-blind (2026-09-16). This bound each argument
+            # PARAM-AWARE, not param-blind. This bound each argument
             # through `_emit_call_arg`, which cannot see the callee's parameter —
             # so a handle-ABI argument never reached the borrow adapter and the
             # SPLICED body then handed a `const _ev_unique<String>` to a
@@ -281,8 +402,8 @@ class InlineMixin(_MixinBase):
             # Path stopped building.
             raw = self.emit_expr(a)
             adapted = self._emit_method_call_arg(a, p, _op)
-            # HOIST THE OWNER WHEN THE BORROW POINTS INTO A TEMPORARY
-            # (2026-09-16). `_emit_borrow_arg`'s own docstring states the
+            # HOIST THE OWNER WHEN THE BORROW POINTS INTO A TEMPORARY.
+            # `_emit_borrow_arg`'s own docstring states the
             # invariant this splice breaks: "a `.get()` on a TEMPORARY handle is
             # safe: the temporary outlives the full-expression, so it outlives
             # the call." True of a call. NOT true here — the splice decomposes
@@ -315,7 +436,7 @@ class InlineMixin(_MixinBase):
         renames = {p.name: f"{prefix}{p.name}" for p in method.params}
         for nm in self._collect_let_names(method.body):
             renames[nm] = f"{prefix}{nm}"
-        # LABELS TOO (2026-09-17). A C++ label is FUNCTION-scoped, so splicing a
+        # LABELS TOO. A C++ label is FUNCTION-scoped, so splicing a
         # labelled method twice into one caller emitted `_ev_brk_<name>:` twice
         # and clang refused the redefinition. Locals were prefixed here from the
         # start; labels were the one binding class left out.
@@ -341,10 +462,10 @@ class InlineMixin(_MixinBase):
                 for s in body[:-1]:
                     inner.append(self.emit_stmt(s, 0))
                 term = body[-1]
-                # gh #362: a DISCARDED result drops the terminal RETURN, so the body
+                # A DISCARDED result drops the terminal RETURN, so the body
                 # before it is the whole splice. If that body ends in a value-array
                 # element write, the stmt-expr would yield the non-copyable _Ref
-                # proxy; end it with a void no-op, as the Bug #158 arm below does.
+                # proxy; end it with a void no-op, as the arm below does.
                 if (
                     not (has_value and term.value is not None)
                     and len(body) > 1
@@ -360,9 +481,9 @@ class InlineMixin(_MixinBase):
                     # reference-source machinery (owning field → `.get()` borrow),
                     # exactly as the non-inlined path does in _s_IrReturn. Emitting
                     # the raw return expr here would yield the owning `_ev_unique<…>`
-                    # BY VALUE → a copy of a move-only handle (deleted ctor). Bug
-                    # surfaced by Logger `fieldsRef()` (RETURNS REFERENCE Array[Field],
-                    # `RETURN (.fields)`) inlined at a `=@` binding, 2026-06-17.
+                    # BY VALUE → a copy of a move-only handle (deleted ctor), e.g.
+                    # Logger `fieldsRef()` (RETURNS REFERENCE Array[Field],
+                    # `RETURN (.fields)`) inlined at a `=@` binding.
                     if is_ref:
                         inner.append(f"({self.emit_expr(term.value)});")
                     else:
@@ -370,9 +491,9 @@ class InlineMixin(_MixinBase):
             else:
                 for s in body:
                     inner.append(self.emit_stmt(s, 0))
-                # Bug #158: a void method ending in a value-array element write
+                # A void method ending in a value-array element write
                 # (`arr[i] = v`) yields the non-copyable _Ref proxy; terminate with
-                # a void no-op so the stmt-expr yields void. emit/emitter.py:3969.
+                # a void no-op so the stmt-expr yields void.
                 if body and isinstance(body[-1], ir.IrIndexAssign):
                     inner.append("(void)0;")
         finally:
@@ -386,11 +507,27 @@ class InlineMixin(_MixinBase):
         return "({ " + " ".join(inner) + " })"
 
     def _collect_label_names(self, body) -> list:
-        """Every LABEL declared anywhere in an inline body — nested, unlike the
-        top-level-only `IrLet` sweep, because a label may sit at any depth."""
+        """Does:    collects every LABEL declared anywhere in an inline body — nested, unlike the
+                 top-level-only IrLet sweep, because a label may sit at any depth.
+        When:    _emit_inline_splice, to prefix-rename the labels.
+        Expects: body: the method's statements, or None.
+        Returns: the label names, in walk order; a BREAK or CONTINUE's target label is not
+                 counted; an empty list when there are none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         out: list = []
 
         def walk(n):
+            """Does:    collects the labels one node and everything beneath it declare.
+            When:    _collect_label_names, on the whole body, then recursively.
+            Expects: n: an IR node, a list or tuple of them, None, or any other field value.
+            Returns: nothing.
+            Mutates: appends each label found to `out`.
+            Fails:   never.
+            Errors:  never.
+            """
             if n is None:
                 return
             if _dc.is_dataclass(n):
@@ -407,15 +544,38 @@ class InlineMixin(_MixinBase):
         return out
 
     def _collect_let_names(self, body) -> list:
-        """Top-level IrLet names in an inline body (for prefix-renaming)."""
+        """Does:    collects the names of the top-level IrLet statements in an inline body.
+        When:    _emit_inline_splice, to prefix-rename the locals.
+        Expects: body: the method's statements.
+        Returns: the names, in order; nested lets are not included.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return [s.name for s in body if isinstance(s, ir.IrLet)]
 
     def _count_ir_returns(self, body) -> int:
+        """Does:    counts the RETURN statements anywhere in a body, nested ones included.
+        When:    _is_inlinable and _emit_inline_splice, to find a single terminal RETURN.
+        Expects: body: a list of IR statements.
+        Returns: the count; 0 for a body with none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         import dataclasses as _dc
 
         cnt = [0]
 
         def walk(n):
+            """Does:    counts the RETURNs in one node and everything beneath it.
+            When:    _count_ir_returns, once per body statement, then recursively.
+            Expects: n: an IR node, a list or tuple of them, None, or any other field value.
+            Returns: nothing.
+            Mutates: adds to cnt[0].
+            Fails:   never.
+            Errors:  never.
+            """
             if n is None:
                 return
             if isinstance(n, ir.IrReturn):

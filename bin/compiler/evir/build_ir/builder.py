@@ -1,5 +1,7 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/builder.py — The _Builder lowering core: shell (__init__/_etype), declaration lowering, the stmt/expr dispatchers, and the dispatch tables. Composes the lowering mixins.
+# compiler/evir/build_ir/builder.py — the _Builder lowering core: shell (__init__/_etype),
+# declaration lowering, the stmt/expr dispatchers, and the dispatch tables. Composes
+# the lowering mixins.
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -52,10 +54,20 @@ from compiler.evir.value_shape import classify_value_shape
 # unions can't hide a node here).
 # ─────────────────────────────────────────────────────────────────────────────
 def _module_source_base(program) -> str:
-    """The directory a SNAPSHOT header names its file relative to: the common ancestor of
-    the module's source files — the base `serialize.normalize_spans` derives for the
-    `.evir`'s spans — so a header carries `src/Foo.ev`, never the machine's absolute path
-    (Brian, 2026-11-12). "" when the module's files cannot be told."""
+    """Does:    finds the directory a SNAPSHOT header names its file relative to: the common
+             ancestor of the module's source files, the base `serialize.normalize_spans`
+             derives for the `.evir`'s spans, so a header carries `src/Foo.ev`, never the
+             machine's absolute path.
+    When:    _Builder.lower_module, storing self._dump_src_base for DebugDumpMixin._dump_file.
+    Expects: program: a Program; the `source_file` of each declaration in its classes, enums,
+             structs, unions, interfaces, conversions and groups is read. Its `foreign_binds`
+             bucket is read too, but a Program names that field `foreigns`, so it adds nothing.
+    Returns: the common directory of those files; "" when the module's files cannot be told.
+    Mutates: nothing.
+    Fails:   returns "" when no declaration names a file, or when commonpath raises
+             ValueError (the paths mix absolute and relative).
+    Errors:  never.
+    """
     import os
 
     files = set()
@@ -91,19 +103,36 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         call_resolutions: dict | None = None,
         operator_plans: dict | None = None,
     ):
+        """Does:    creates a builder for one build: the type universe, the analyzer's facts and
+                 tables, and empty per-module and per-method construction state.
+        When:    build_ir's driver (driver.py), which then fills the index tables and calls
+                 lower_module; tests build a bare one (test_build_ir_stmt, test_build_ir_expr).
+        Expects: universe: the build's TypeUniverse. facts: the AnalysisFacts. target: the
+                 BuildTarget. resolved_types: the analyzer's per-node resolved types (nid to
+                 ResolvedType, `program.expr_resolved_types`), or None. call_resolutions: the
+                 analyzer's per-call resolution (call nid to CallResolution,
+                 `program.call_resolutions`), or None. operator_plans: the analyzer's per-operator
+                 plan (BinaryExpr / UnaryExpr nid to OperatorPlan, `program.operator_plans`), or
+                 None.
+        Returns: nothing.
+        Mutates: self: sets u, facts, target and the three analyzer tables (None becomes {}),
+                 and every construction table and per-method field to its empty value.
+        Fails:   never.
+        Errors:  never.
+        """
         self.u = universe
         self.facts = facts
         self.target = target
         # The analyzer's per-node RESOLVED types (nid → ResolvedType,
         # `program.expr_resolved_types`), read as they are: build_ir no longer
-        # re-folds the analyzer's TypeRefs (Phase 8 of 11, step 18).
+        # re-folds the analyzer's TypeRefs.
         self.resolved_types: dict = resolved_types or {}
         # The analyzer's per-call resolution (call nid → CallResolution,
-        # `program.call_resolutions`, step 17): the chosen overload and a static
+        # `program.call_resolutions`): the chosen overload and a static
         # call's owner, read instead of decided a second time.
         self.call_resolutions: dict = call_resolutions or {}
         # The analyzer's per-operator plan (BinaryExpr / UnaryExpr nid →
-        # OperatorPlan, `program.operator_plans`, Phase 9 of 11 step 1): which
+        # OperatorPlan, `program.operator_plans`): which
         # method an operator calls, swapped, negated or widened — followed here.
         self.operator_plans: dict = operator_plans or {}
         # per-method state used only DURING construction (not stored on the IR):
@@ -118,10 +147,10 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         # ("locals (declaration order) → params → SELF.* fields"). The result: SNAPSHOT
         # / ASSERT dumps emitted their bindings in a DIFFERENT ORDER EVERY PROCESS, so
         # a `-debug` build was not reproducible. Golden never caught it because SNAPSHOT
-        # is a no-op without `-debug`. Iterate this, never `_params`. (2026-07-13)
+        # is a no-op without `-debug`. Iterate this, never `_params`.
         self._param_order: tuple[str, ...] = ()
-        self._param_by_name: dict[str, ir.IrParam] = {}  # #48: name → IrParam (for value_shape)
-        self._ref_locals: set[str] = set()  # #48: `=@` REFBIND local names (BORROW subjects)
+        self._param_by_name: dict[str, ir.IrParam] = {}  # name → IrParam (for value_shape)
+        self._ref_locals: set[str] = set()  # `=@` REFBIND local names (BORROW subjects)
         # L-8 mode flip: Envzn local name -> emitted C++ name, for a local whose
         # OWNING handle was rebound to a borrow (`x =@ src` declares a fresh
         # `x__h` raw pointer; later reads of `x` emit `x__h`).
@@ -145,7 +174,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         self._pipe_status_idx = 0  # active pipe call's STATUS slot index ($!/$#)
         self._pipe_temp_counter = 0  # deterministic __pipe_N (byte-identical)
         self._class_methods: dict = {}  # {class_name: {method_name: MethodDecl}} (pipe lookup)
-        self._class_decls: dict = {}  # {class_name: ClassDecl} (FOR-IN element derivation, Bug #331)
+        self._class_decls: dict = {}  # {class_name: ClassDecl} (FOR-IN element derivation)
         self._method_overloads: dict = {}  # {class_name: {method_name: [MethodDecl,…]}} (resolve_overload)
         self._override_sets: dict = {}  # {class_name: set_of_sig_keys} (is_override)
         self._virtual_sets: dict = {}  # {class_name: set_of_sig_keys} (base is_base_virtual)
@@ -153,7 +182,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         self._class_constants: dict = {}  # {class: {const: ResolvedType}}
         self._class_foreign_constants: dict = {}  # {class_name: {NAME}} binds declared inside a NAMESPACE
         self._literal_fallbacks: int = (
-            0  # literals typed by default_type because the analyzer never stamped them (Phase 4)
+            0  # literals typed by default_type because the analyzer never stamped them
         )
         self._class_fields: dict = {}  # {class: {field: ResolvedType}}
         self._tp_implements: dict[
@@ -165,7 +194,8 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         self._foreign_binds: dict = {}  # {name: ForeignDecl} FOREIGN BIND registry (FOREIGN::name return type)
         self._foreign_constants: dict = {}  # {name: ResolvedType} FOREIGN BIND CONSTANT registry (bare VarRef type)
         self._foreign_constant_modules: dict = {}  # {name: module} file-scope FOREIGN BIND CONSTANTs
-        self._foreign_type_fields: dict = {}  # {handle_name: {field: ResolvedType}} FOREIGN_TYPE BIND field types (Bug #204; inlined-node fallback)
+        # {handle_name: {field: ResolvedType}} FOREIGN_TYPE BIND field types (inlined-node fallback)
+        self._foreign_type_fields: dict = {}
         # The declaring module of every declaration and the names each module declares
         # (`_declaring_modules`, set by build_ir) — what a supertype edge resolves in.
         # Empty for a bare _Builder: every edge then takes the local-first answer.
@@ -174,10 +204,18 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
 
     # ── type read-back (the crystallize helper) ──────────────────────────────
     def _etype(self, node, ctx_type: ResolvedType | None = None) -> ResolvedType | None:
-        """The node's ResolvedType: the analyzer's answer, as it resolved it
-        (Phase 8 of 11, step 18). Returns `ctx_type` when the analyzer left the
-        unknown type (EMPTY/NONE/pipe-`$=`/foreign — context-dependent), or None
-        when neither is available (the total-construction guard then fires)."""
+        """Does:    reads a node's ResolvedType: the analyzer's answer, as it resolved it.
+        When:    the expression lowerers in lower_expr.py, each reading its own node's type.
+        Expects: node: an AST expression node. ctx_type: the type of the slot the node fills, or
+                 None.
+        Returns: the analyzer's type; `ctx_type` when the analyzer recorded none, or recorded
+                 the unknown `?` at the head (`?`, `?[]`: EMPTY, NONE, pipe `$=`, foreign, whose
+                 type the context decides); None when neither is available.
+        Mutates: nothing.
+        Fails:   returns None when neither a type nor a context exists; lower_expr's
+                 total-construction guard then fires.
+        Errors:  never.
+        """
         resolved = self.resolved_type_of(node)
         # Unknown at the HEAD — `?`, or a container of it (`?[]`, an array literal
         # the analyzer typed without its slot) — is the context's to decide, as the
@@ -185,44 +223,78 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         if resolved is None or head_name(resolved) == "?":
             return ctx_type
         return resolved
-        # DEAD-CANDIDATE 2026-11-02 Phase 8 of 11, step 18: the re-fold of the
-        # analyzer's TypeRef — the analyzer now publishes the resolved type itself;
-        # remove after a clean full run.
-        # tref = type_by_nid(self.expr_types, node)
-        # if tref is None or getattr(tref, "name", None) == "?":
-        #     return ctx_type
-        # return resolve_typeref(tref, self.u, type_params=self._type_params, const_owner=self._const_owner)
 
     def resolved_type_of(self, node) -> ResolvedType | None:
-        """THE accessor for an expression's type in build_ir: the analyzer's
-        resolved type for `node`, or None when the analyzer typed no such node."""
+        """Does:    reads the analyzer's resolved type for an expression: THE accessor for an
+                 expression's type in build_ir.
+        When:    _etype, lower_expr's _literal_type and _lower_ConvertExpr, lower_stmt's
+                 _pipe_cond_info and _pipe_info_for_call; tests.
+        Expects: node: an AST expression node, or None.
+        Returns: the ResolvedType keyed by the node's nid; None for None, a node with no nid, or a
+                 node the analyzer typed no entry for.
+        Mutates: nothing.
+        Fails:   returns None when there is no entry.
+        Errors:  never.
+        """
         return self.resolved_types.get(getattr(node, "nid", None)) if node is not None else None
 
     def recorded_static_owner(self, call):
-        """A static call's owner as the analyzer recorded it; for a node the
-        analyzer never saw (one build_ir wrote), the owner build_ir derives."""
+        """Does:    names a static call's owner as the analyzer recorded it.
+        When:    lower_expr's _lower_MethodCallExpr and lower_stmt's _pipe_info_for_call.
+        Expects: call: a method-call AST node.
+        Returns: the recorded CallResolution's `static_owner`; for a node the analyzer never saw
+                 (one build_ir wrote), the owner _static_call_owner derives from the receiver:
+                 a singleton or namespace class's TypeId, or None.
+        Mutates: nothing.
+        Fails:   returns None when an unrecorded call's receiver is not a static class.
+        Errors:  never.
+        """
         recorded = self.recorded_call(call)
         if recorded is not None:
             return recorded.static_owner
         return self._static_call_owner(getattr(call, "obj", None))
 
     def recorded_call(self, call):
-        """The analyzer's resolution of `call` (`CallResolution`), or None — a call
-        the analyzer could not settle, or a node build_ir wrote itself."""
+        """Does:    reads the analyzer's resolution of a call.
+        When:    recorded_static_owner, and type_inference's method_id, to take the analyzer's
+                 chosen overload rather than resolve it again.
+        Expects: call: a call AST node, or None.
+        Returns: the CallResolution; None for None, a call the analyzer could not settle, or a
+                 node build_ir wrote itself.
+        Mutates: nothing.
+        Fails:   returns None when there is no record.
+        Errors:  never.
+        """
         return self.call_resolutions.get(getattr(call, "nid", None)) if call is not None else None
 
     @property
     def _const_owner(self):
-        """The class whose scope a type is written in: it declares any constant
-        that names a fixed-array size there (`int32[CAP]`), so the `Dim` names
-        it as its owner. None outside a class."""
+        """Does:    names the class whose scope a type is written in: it declares any constant that
+                 names a fixed-array size there (`int32[CAP]`), so the `Dim` names it as its
+                 owner.
+        When:    every resolve_typeref call in this file and type_inference, as `const_owner`.
+        Expects: nothing; it reads self._cur_class.
+        Returns: the universe's TypeId for the enclosing class; None outside a class.
+        Mutates: nothing.
+        Fails:   returns None outside a class.
+        Errors:  never.
+        """
         c = self._cur_class
         return self.u.type_id(c.name) if c is not None else None
 
     def _edge_id(self, declaration, reference) -> TypeId:
-        """The id a supertype edge's ref names — the universe's own rule
-        (`supertype_edge_id`), so an IrClass / IrInterface parent is the id its
-        ClassInfo / InterfaceInfo carries (Phase 8 of 11, step 5)."""
+        """Does:    names the TypeId a supertype edge's ref names, by the universe's own rule
+                 (`supertype_edge_id`), so an IrClass / IrInterface parent is the id its
+                 ClassInfo / InterfaceInfo carries.
+        When:    lower_class (EXTENDS and IMPLEMENTS) and lower_interface (EXTENDS).
+        Expects: declaration: the ClassDecl or InterfaceDecl that writes the edge; its nid keys
+                 self._module_of_declaration. reference: the edge's TypeRef, read through
+                 supertype_edges.
+        Returns: the edge's TypeId.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return supertype_edge_id(
             reference,
             self._module_of_declaration.get(declaration.nid),
@@ -232,7 +304,23 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
 
     # ── module / decls ───────────────────────────────────────────────────────
     def lower_module(self, program, *, is_dep: bool) -> IrModule:
-        """Program → IrModule."""
+        """Does:    lowers a Program to an IrModule.
+        When:    build_ir's driver: once for the root module (is_dep False), then once per
+                 dependency (is_dep True); tests.
+        Expects: program: an analyzed Program. is_dep: True for a dependency, lowered from its
+                 `.headers` (signatures only).
+        Returns: the IrModule _lower_module_body builds.
+        Mutates: self._lowering_dep; self._root_class_decls (the classes this module declares,
+                 whose EXTENDS chain an AUTO clone() copies through, auto_clone.py);
+                 self._dump_src_base; self._union_owning_arms (every union this module can write,
+                 its own and its dependencies', to the names of its class or interface arms). For
+                 a dependency, self.u is swapped for a copy whose `declared_in` points each name
+                 the dependency declares and something else shadows back at the dependency,
+                 and restored afterwards even when lowering raises. All the state the
+                 declaration lowerers set.
+        Fails:   never.
+        Errors:  none of its own; an error in a declaration lowerer (IrBuildError) propagates.
+        """
         # Lower classes + namespaces in a SINGLE pass over program.classes so the
         # per-module `__pipe_N` counter increments in source order exactly as
         # before the namespace split (a two-comprehension split would renumber
@@ -242,11 +330,11 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         self._lowering_dep = is_dep
         self._root_class_decls = {c.name: c for c in (program.classes or [])}
         self._dump_src_base = _module_source_base(program)
-        # gh #488: A DEPENDENCY'S OWN NAMES ARE ITS OWN while it is lowered. The
-        # universe's `declared_in` puts the LOCAL declaration first (#301), which is
+        # A DEPENDENCY'S OWN NAMES ARE ITS OWN while it is lowered. The
+        # universe's `declared_in` puts the LOCAL declaration first, which is
         # right for the consumer's source and wrong here: building Data, mda's
-        # `TextColumn` was minted `TypeId("TextColumn", module="Data")` — the SAME
-        # identity as Data's own class — so a dependency-body lookup routed to a
+        # `TextColumn` would be minted `TypeId("TextColumn", module="Data")` — the SAME
+        # identity as Data's own class — so a dependency-body lookup would route to a
         # `Data` sidecar that does not exist, and the two classes could not be told
         # apart. Only a name this dependency declares AND something else shadows is
         # re-pointed, so every other id is exactly what it was.
@@ -290,6 +378,18 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             self.u = saved_u
 
     def _lower_module_body(self, program, *, is_dep: bool) -> IrModule:
+        """Does:    lowers each declaration list of the Program into the IrModule's tuples.
+        When:    lower_module, inside its universe swap.
+        Expects: program: an analyzed Program. is_dep: True for a dependency.
+        Returns: an IrModule named by the per-file `MODULE` line, else the manifest's
+                 target.module_name, else "". Classes and namespaces come from ONE pass over
+                 program.classes in source order, so the per-module `__pipe_N` counter numbers as
+                 it did before the namespace split; a CONVERSIONS host (a class with `operators`)
+                 is skipped there, since lower_conversions lowers it.
+        Mutates: the per-class and per-method state the declaration lowerers set.
+        Fails:   never.
+        Errors:  none of its own; an error in a declaration lowerer propagates.
+        """
         _classes, _namespaces = [], []
         for c in program.classes or []:
             # A CONVERSIONS host is a NAMESPACE class, but it is lowered by
@@ -336,72 +436,56 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def _resolve_edges(self, decl, refs):
-        """One supertype clause — IMPLEMENTS, or EXTENDS on a class or interface —
-        STRUCTURALLY, as `tuple[ResolvedType, ...]` (gh #220).
+        """Does:    resolves one supertype clause (IMPLEMENTS, or EXTENDS on a class or interface)
+                 STRUCTURALLY, as `tuple[ResolvedType, ...]`.
+        When:    lower_class (implements_resolved, extends_resolved) and lower_interface
+                 (extends_resolved); tests (test_evir_bump_20260914).
+        Expects: decl: the declaring ClassDecl or InterfaceDecl; its type parameters scope the
+                 refs. refs: the clause's edge TypeRefs, read through supertype_edges.
+        Returns: one ResolvedType per ref, in order; `()` (computed, no edges), never `None`,
+                 which means NOT COMPUTED.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error in resolve_typeref propagates.
 
-        `refs` are the clause's edge refs, read through compiler/common/
-        supertype_edges.py (Phase 8 of 11, step 6a), never the fused C++ spelling
-        (`ValueIterator<binary>`): a `TypeId` has no `args` field, and minting one
-        from `Array<T>` misses `declared_in` and lands `module=None`.
+        `refs` are read through compiler/common/supertype_edges.py,
+        never the fused C++ spelling (`ValueIterator<binary>`): a `TypeId` has no `args` field,
+        and minting one from `Array<T>` misses `declared_in` and lands `module=None`.
 
         `ResolvedType` has both `decl` and `args`, so the edge becomes addressable:
-        `ValueIterator<binary>` and `ValueIterator<char32>` are different keys, which
-        they must be — their implementer sets are DISJOINT (ByteBufferIterator vs
-        StringIterator), and a catalog keyed on the base name answers both with both.
+        `ValueIterator<binary>` and `ValueIterator<char32>` are different keys, which they must
+        be: their implementer sets are DISJOINT (ByteBufferIterator vs StringIterator), and a
+        catalog keyed on the base name answers both with both.
 
-        The edge TypeRefs the parser builds (`name` = the bare base, `params` = the
-        arguments, nested) go through `resolve_typeref`, the same resolver every
-        field and parameter type goes through: a bare type PARAMETER is TYPE_PARAM,
-        not a type — `Hasher<K>` is a declaration, not an instantiation — and the
-        module comes from the universe, `namespace` or `declared_in`, so no resolved
-        edge carries `module=None` by construction.
-
-        Returns `()` — computed, no edges — never `None`, which means NOT COMPUTED.
+        The edge TypeRefs the parser builds (`name` = the bare base, `params` = the arguments,
+        nested) go through `resolve_typeref`, the same resolver every field and parameter type
+        goes through: a bare type PARAMETER is TYPE_PARAM, not a type (`Hasher<K>` is a
+        declaration, not an instantiation), and the module comes from the universe, `namespace`
+        or `declared_in`, so no resolved edge carries `module=None` by construction.
         """
         params = tuple(getattr(decl, "type_params", ()) or ())
         return tuple(resolve_typeref(r, self.u, type_params=params) for r in refs)
 
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a) — a declaration's edge refs are
-    # read through compiler/common/supertype_edges.py, which raises on a declaration
-    # whose refs are missing rather than falling back to the fused strings, so this
-    # fallback is unreachable. Remove after a clean full-suite run.
-    #     def _resolve_edges_from_strings(self, decl, fused, args_by_edge):
-    #         """FALLBACK for a decl built outside `parse_class` / `parse_interface`
-    #         (synthesis, tests), which carries the fused strings but no edge TypeRefs:
-    #         the pre-#220 resolution, re-splitting `full.split("<")`. A nested argument
-    #         stays a fused name here, exactly as before — this path gains nothing, it only
-    #         keeps such a decl COMPUTED rather than `None`. `.headers` are parsed by the
-    #         same `parse_class`, so dependency classes do not take it."""
-    #         from compiler.common.resolved_type import ResolvedType, TypeKind
-    #         from compiler.common import primitives
-    #
-    #         params = set(getattr(decl, "type_params", ()) or ())
-    #
-    #         def _one(name: str) -> ResolvedType:
-    #             if name in params:
-    #                 return ResolvedType(TypeKind.TYPE_PARAM, TypeId(name, None, TEMPLATE_MODULE))
-    #             if primitives.is_primitive(name):
-    #                 return ResolvedType(TypeKind.PRIMITIVE, TypeId(name, None, LANGUAGE_MODULE))
-    #             tid = self.u.type_id(name)
-    #             kind = (TypeKind.INTERFACE if self.u.is_interface(tid)
-    #                     else TypeKind.ENUM if self.u.is_enum(tid)
-    #                     else TypeKind.STRUCT if self.u.is_struct(tid)
-    #                     else TypeKind.CLASS)
-    #             return ResolvedType(kind, tid)
-    #
-    #         out = []
-    #         for i, full in enumerate(fused):
-    #             base = full.split("<", 1)[0]
-    #             tid = self.u.type_id(base)
-    #             kind = TypeKind.INTERFACE if self.u.is_interface(tid) else TypeKind.CLASS
-    #             raw = args_by_edge[i] if i < len(args_by_edge) else []
-    #             out.append(ResolvedType(kind, tid, tuple(_one(a) for a in raw)))
-    #         return tuple(out)
-
     def lower_class(self, c) -> ir.IrClass:
-        """ClassDecl → IrClass. Resolves the nominal-property flags from the decl
-        ONCE (was the emitter's __init__ sets); lowers fields, [init]+extra_inits,
-        methods, cleanup."""
+        """Does:    lowers a ClassDecl to an IrClass: fields, INIT and extra INITs, CLEANUP,
+                 methods, PRIVATE nested ENUM / STRUCT declarations and supertype edges, with the
+                 nominal-property flags resolved from the declaration ONCE (they were the
+                 emitter's __init__ sets).
+        When:    _lower_module_body, for each class that is not a NAMESPACE or CONVERSIONS host.
+        Expects: c: the ClassDecl.
+        Returns: the IrClass. It is a value class when the declaration says so, IMPLEMENTS
+                 ValueClass, or is a primitive. An object class with an identity record in
+                 identity_facts carries `identity`, its Identity static.
+        Mutates: self._type_params (the class's, reset to () at the end), self._cur_class (left
+                 at `c`), and the per-method state _enter and lower_method set.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a member propagates.
+
+        Methods are lowered in EMIT order: INITs, then the CLEANUP, then PUBLIC methods, then
+        PRIVATE ones, so the per-module `__pipe_N` counter (assigned here) increments in the
+        order the emitter lays the members out. Numbering in raw declaration order mis-numbered
+        a private method's pipe temp that emits late (proHashDictionarySmoke).
+        """
         self._type_params = tuple(c.type_params or ())
         self._cur_class = c
         tid = self.u.type_id(c.name)
@@ -423,7 +507,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         ]
         methods = tuple(self.lower_method(m, tid) for m in _ordered)
         # PRIVATE nested ENUM/STRUCT decls — rendered in a leading private:
-        # section of the emitted class (emit/emitter.py:8390 nested_decls_top).
+        # section of the emitted class.
         nested: list = []
         for nd in getattr(c, "nested_decls", []) or []:
             kind = type(nd).__name__
@@ -477,9 +561,19 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         return node
 
     def lower_namespace(self, c) -> ir.IrNamespace:
-        """ClassDecl(class_kind=NAMESPACE) → IrNamespace. A namespace lowers only
-        its free-function methods + CONSTANT fields/arrays + PRIVATE nested
-        enums/structs — no init/cleanup/extends/instance state (it has none)."""
+        """Does:    lowers a NAMESPACE ClassDecl to an IrNamespace: its free-function methods, its
+                 CONSTANT fields and its PRIVATE nested enums / structs; there is no INIT,
+                 CLEANUP, EXTENDS or instance state (it has none).
+        When:    _lower_module_body, for each NAMESPACE class that is not a CONVERSIONS host.
+        Expects: c: a ClassDecl with is_namespace set.
+        Returns: the IrNamespace, its methods PUBLIC before PRIVATE. Every field the parser
+                 admitted is lowered as a constant (the analyzer rejects regular fields), a
+                 `FOREIGN BIND CONSTANT` member among them.
+        Mutates: self._type_params (set to ()), self._cur_class (left at `c`), and the
+                 per-method state _enter and lower_method set.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a member propagates.
+        """
         self._type_params = ()
         self._cur_class = c
         tid = self.u.type_id(c.name)
@@ -509,8 +603,17 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         return node
 
     def _is_override(self, m) -> bool:
-        """The AST flag OR a signature match against the enclosing class's
-        interface/parent override-set (bin's caller-supplied `is_override`)."""
+        """Does:    decides whether a method overrides: the AST flag, OR a signature match against
+                 the enclosing class's interface / parent override set (bin's caller-supplied
+                 `is_override`).
+        When:    _lower_method_inner, for IrMethod.is_override.
+        Expects: m: a MethodDecl; self._cur_class is the enclosing class.
+        Returns: True when the AST marks it an override or its `_ev_method_sig` is in the
+                 class's override set; False otherwise.
+        Mutates: nothing.
+        Fails:   returns False outside a class.
+        Errors:  never.
+        """
         if getattr(m, "is_override", False):
             return True
         cls = getattr(self._cur_class, "name", None)
@@ -519,21 +622,39 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         return _ev_method_sig(m) in self._override_sets.get(cls, ())
 
     def _needs_base_virtual(self, m) -> bool:
-        """True when this concrete method must emit `virtual` because a descendant
-        overrides it (the base side of _is_override). The emitter suppresses the
-        `virtual` on a method that is ITSELF an override — that already carries
-        `override` (implicitly virtual)."""
+        """Does:    decides whether a concrete method must emit `virtual` because a descendant
+                 overrides it: the base side of _is_override.
+        When:    _lower_method_inner, for IrMethod.is_base_virtual.
+        Expects: m: a MethodDecl; self._cur_class is the enclosing class.
+        Returns: True when the method's `_ev_method_sig` is in the class's virtual set; False
+                 otherwise. The emitter suppresses the `virtual` on a method that is ITSELF an
+                 override, which already carries `override` (implicitly virtual).
+        Mutates: nothing.
+        Fails:   returns False outside a class.
+        Errors:  never.
+        """
         cls = getattr(self._cur_class, "name", None)
         if cls is None:
             return False
         return _ev_method_sig(m) in self._virtual_sets.get(cls, ())
 
     def lower_method(self, m, owner: TypeId) -> ir.IrMethod:
-        """MethodDecl → IrMethod. Seeds scope from params + self fields + named
-        return slots (was expr_typing Scope); records the per-method flags on the
-        NODE (was the emitter side maps). pipe_info / ref_return_positions are
-        deferred to where their analyzer detection is wired."""
-        # 3C.0 (#84): a METHOD may carry its OWN type params, on top of the
+        """Does:    lowers a MethodDecl to an IrMethod, with the method's OWN type parameters
+                 added to the enclosing class's for its duration, so `T` in its
+                 signature or body resolves to a TYPE_PARAM rather than an unknown class name.
+        When:    lower_class, lower_namespace and lower_conversions (the host's helpers).
+        Expects: m: a MethodDecl. owner: the enclosing type's TypeId; not read.
+        Returns: the IrMethod _lower_method_inner builds.
+        Mutates: self._type_params, widened and restored afterwards even when lowering raises;
+                 the per-method state _lower_method_inner sets.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the method propagates.
+
+        Seeds scope from params + self fields + named return slots (was expr_typing Scope);
+        records the per-method flags on the NODE (was the emitter side maps). pipe_info /
+        ref_return_positions are deferred to where their analyzer detection is wired.
+        """
+        # 3C.0: a METHOD may carry its OWN type params, on top of the
         # enclosing class's. Widen the resolution scope for the duration of this
         # method so `T` in its signature/body resolves to a TYPE_PARAM rather
         # than an unknown class name. Restored in the finally below.
@@ -547,6 +668,23 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             self._type_params = _saved_tp
 
     def _lower_method_inner(self, m, _m_tp: tuple):
+        """Does:    builds the IrMethod: seeds the scope, lowers the parameters and the body, and
+                 records the per-method flags on the node.
+        When:    lower_method, inside its type-parameter widening.
+        Expects: m: a MethodDecl. _m_tp: the method's own type parameters, stored on the node.
+        Returns: the IrMethod. With no RETURNS its return type is void, except an AUTO clone(),
+                 typed as the enclosing class (its C++ is `Self* clone() override`, the covariant
+                 override of `Cloneable* clone() = 0`). An empty AUTO clone() outside a
+                 dependency gets the body synthesize_auto_clone_body builds (auto_clone.py). It is
+                 a mirror accessor when it is not MODIFY and its first success slot is a MUTABLE
+                 REFERENCE.
+        Mutates: the per-method state _enter resets; self._cur_member_elem (the element of a
+                 template member lifted to a host); self._scope and self._snap_return_names for
+                 each named return slot; self._param_by_name, set to the lowered IrParams before
+                 the body is walked.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a parameter or the body propagates.
+        """
         # A template class's member lifted to a host reads its class's array cells
         # (methods._lift_to_host): their element is the one it was lifted with.
         self._enter(self._cur_class, m.params, m.return_type)
@@ -564,7 +702,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         # AUTO METHOD clone() is written without a RETURNS clause; its synthesised
         # C++ signature is `Self* clone() override` (covariant override of
         # `Cloneable* clone() = 0`). Type the return as the concrete enclosing
-        # class so the emitter lowers it to `Cls*`. emit/emitter.py:7284.
+        # class so the emitter lowers it to `Cls*`.
         is_auto = getattr(m, "is_auto", False)
         if (
             is_auto
@@ -574,9 +712,9 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         ):
             rt = self._self_type
         params = tuple(self.lower_param(p) for p in (m.params or []))
-        # #48: register the LOWERED IrParams so the
+        # register the LOWERED IrParams so the
         # body walk (below) can read a param's value_shape — e.g. a WHEN-IS narrow
-        # subject that is a borrowed param (Bug #305).
+        # subject that is a borrowed param.
         self._param_by_name = {p.name: p for p in params}
         _is_modify = _method_is_modify(m)
         # Mirror (borrow-propagating) accessor: a non-MODIFY method whose success
@@ -589,7 +727,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         body = self._lower_block(m.body)
         # AUTO METHOD clone() { } — the deep copy is synthesized HERE, as EvIR, so
         # it reaches the verifier, the sidecar and every backend like a written
-        # body (serde plan Phase 4). A dependency's lowering carries signatures
+        # body. A dependency's lowering carries signatures
         # only, so it gets none.
         if (
             is_auto
@@ -616,7 +754,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             is_mirror_accessor=_is_mirror,
             is_internal=getattr(m, "is_internal", False),
             is_auto=is_auto,
-            type_params=_m_tp,  # 3C.0 (#84) — method-level generics
+            type_params=_m_tp,  # 3C.0 — method-level generics
             is_private=getattr(m, "is_private", False),
             is_protected=getattr(m, "is_protected", False),
             descriptors=tuple(getattr(m, "descriptors", None) or ()),
@@ -625,9 +763,25 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
 
     # ── decl-piece builders ──────────────────────────────────────────────────
     def _enter(self, cls, params, return_type=None):
-        """Reset per-method construction state and seed the scope from the
-        method's params + the enclosing class fields + self-type (mirrors
-        expr_typing.type_program's per-method Scope)."""
+        """Does:    resets the per-method construction state and seeds the scope from the method's
+                 parameters, the enclosing class's fields and the self type (mirrors
+                 expr_typing.type_program's per-method Scope).
+        When:    lower_class (for the CLEANUP, fields only), lower_namespace, _lower_method_inner,
+                 lower_init and lower_conversion_op.
+        Expects: cls: the enclosing ClassDecl, or None in a free-function context (a conversion
+                 operator). params: the AST Params, or None. return_type: the return TypeRef, or
+                 None.
+        Returns: nothing.
+        Mutates: self: _scope (each parameter's type; a VARIADIC parameter is typed as the array
+                 it is received as), _scope_frames, _flipped_locals, _snap_return_names,
+                 _ref_locals and _cur_member_elem emptied; _params and _param_order from
+                 `params`; _param_by_name emptied (the caller fills it with the lowered
+                 IrParams); _lambda_param_types (a LAMBDA parameter's inferred
+                 signature); _fields; _const_field_names (CONSTANT fields, read as `Class::NAME`);
+                 _self_type (None with no class); _return_type.
+        Fails:   never.
+        Errors:  none of its own; an error in resolve_typeref propagates.
+        """
         self._scope = {}
         self._cur_member_elem = None  # set by _lower_method_inner for a lifted member
         self._scope_frames = []  # reset per method/init — _lower_block pushes a frame per block
@@ -635,12 +789,12 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         self._snap_return_names = set()  # named-return slot(s) — excluded from _capture_scope
         self._params = {p.name for p in (params or [])}
         self._param_order = tuple(p.name for p in (params or []))
-        # #48: `_param_by_name` holds LOWERED IrParams (ref_shape/owns) —
+        # `_param_by_name` holds LOWERED IrParams (ref_shape/owns) —
         # NOT the AST `Param`s passed here — so it is populated by the caller AFTER
         # `lower_param`, before the body is walked. Reset to empty here.
         self._param_by_name = {}
-        self._ref_locals = set()  # #48: per-method reset
-        # Phase 4d.1: a `LAMBDA`-typed param's INFERRED signature
+        self._ref_locals = set()  # per-method reset
+        # A `LAMBDA`-typed param's INFERRED signature
         # (`p.type.lambda_param_types`, ast_nodes.py) is AST-only — resolving
         # it into `p.type`'s ResolvedType (type_resolution.py `LAMBDA` arm)
         # drops it, so a bare invoke of the param later (`f(5)`) had no
@@ -654,7 +808,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             # the array. `IrParam.type` keeps the element — the emitter spells the
             # array from `variadic` — but a body VarRef typed as the element could
             # not be handed to a `REFERENCE opaque[]` slot: normalize_shapes' array
-            # bridge never saw an array (param-modes Phase 1, DynamicString.format).
+            # bridge never sees an array (DynamicString.format).
             _bt = p.type
             if (
                 getattr(p, "variadic", False)
@@ -682,7 +836,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             for f in (getattr(cls, "fields", []) or [])
         }
         # CONSTANT fields are static — a bare in-body reference resolves to
-        # `Class::NAME`, not `this->NAME` (emit/emitter.py field-constant-qualified).
+        # `Class::NAME`, not `this->NAME`.
         self._const_field_names = {
             f.name for f in (getattr(cls, "fields", []) or []) if getattr(f, "is_constant", False)
         }
@@ -702,6 +856,17 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_param(self, p) -> ir.IrParam:
+        """Does:    lowers an AST Param to an IrParam.
+        When:    _lower_method_inner, lower_init, lower_foreign_bind, lower_conversion_op and
+                 lower_method_sig, for parameters and extra return slots; tests.
+        Expects: p: a Param; its type is read in the current type parameters and constant
+                 owner.
+        Returns: an IrParam: the resolved type, `variadic`, the ref shape from its REFERENCE /
+                 MUTABLE REFERENCE flags, `owns` and `is_load`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error in resolve_typeref propagates.
+        """
         return ir.IrParam(
             name=p.name,
             type=resolve_typeref(
@@ -716,6 +881,26 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_field(self, f) -> ir.IrField:
+        """Does:    lowers a field declaration to an IrField.
+        When:    lower_class, lower_namespace and lower_conversions (constants), lower_struct,
+                 lower_union and lower_foreign_type_bind; auto_clone._clone_fields.
+        Expects: f: a field declaration; its type is read in the current type parameters and
+                 constant owner.
+        Returns: an IrField. A CONSTANT carries its value, lowered against the field's type. A
+                 SHARED reference field is re-shaped to RefShape.SHARED: SHARED is a field
+                 modifier, not on the TypeRef, and a shared reference is a STRONG `_ev_shared<T>`
+                 handle that retains its referent (arcOutlivesSmoke Subscription.channelRef).
+                 PRIVATE, PROTECTED and DERIVED (I.P.d, never travels) come from the modifiers. A
+                 `FOREIGN BIND CONSTANT` member is named `_ev_fbc_<name>`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the type or the constant's value propagates.
+
+        A `FOREIGN BIND CONSTANT` member's value is the C macro of its own name, which makes the
+        Envzn name unusable as a C++ member name (`Limits::INT8_MIN` is rewritten before clang
+        sees a declaration), so it is emitted as `_ev_fbc_<name>` INSIDE the namespace: owned by
+        its declarer, never hoisted to module scope where two declarers of one C name collide.
+        """
         t = resolve_typeref(
             f.type, self.u, type_params=self._type_params, const_owner=self._const_owner
         )
@@ -731,8 +916,8 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         # MUTABLE (raw `T*`). A shared reference is a STRONG `_ev_shared<T>` handle
         # that RETAINS the referent — the channel outlives its broker
         # (arcOutlivesSmoke Subscription.channelRef). Re-shape to SHARED so
-        # lower_reference emits `_ev_shared<T>`. emit/type_lowering: _ev_shared via
-        # is_shared_eligible; here driven by the explicit SHARED field marker.
+        # cxx_emit/type_lowering.lower_reference emits `_ev_shared<T>`, driven here
+        # by the explicit SHARED field marker.
         if "SHARED" in mods and t.kind is TypeKind.REFERENCE:
             import dataclasses as _dc
 
@@ -761,18 +946,36 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_init(self, ii, cls) -> ir.IrInit:
+        """Does:    lowers an INIT to an IrInit, stating the parent's no-argument INIT call that an
+                 INIT with no SUPER makes (I.K.v(b)), so a backend without C++'s implicit base
+                 construction sees it.
+        When:    lower_class, for the INIT and each extra INIT.
+        Expects: ii: the INIT declaration. cls: the enclosing ClassDecl.
+        Returns: the IrInit. Its body starts with an implicit IrSuperInit when the class EXTENDS
+                 a parent, the body has no SUPER, and it is not a dependency's signature-only
+                 INIT.
+        Mutates: the per-method state _enter resets; self._param_by_name, set to the lowered
+                 IrParams before the body is walked.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a parameter or the body propagates.
+
+        A dependency's INIT lowered from its `.headers` has no body, so whether it wrote a SUPER
+        is unknown there, not "no". Stating an implicit SUPER() made the body non-empty, so the
+        flat INIT chain never read the real body from the sidecar (`_FlatWorld._hydrate`), and a
+        module class EXTENDS MathError lost MathError's `SUPER(message)`.
+        """
         self._enter(cls, ii.params)
         params = tuple(self.lower_param(p) for p in (ii.params or []))
-        self._param_by_name = {p.name: p for p in params}  # #48: before the body walk
+        self._param_by_name = {p.name: p for p in params}  # before the body walk
         body = self._lower_block(ii.body)
         # An INIT with no SUPER still calls the parent's no-argument INIT
         # (I.K.v(b)); state that call so a backend without C++'s implicit base
-        # construction sees it (translate request super_init_target).
+        # construction sees it.
         # NOT for a dependency's INIT lowered from its `.headers` (signature only,
         # no body): whether it wrote a SUPER is unknown there, not "no". Stating an
         # implicit SUPER() made the body non-empty, so the flat INIT chain never
         # read the real body from the sidecar (`_FlatWorld._hydrate`) and a module
-        # class EXTENDS MathError lost MathError's `SUPER(message)` (2026-11-11).
+        # class EXTENDS MathError lost MathError's `SUPER(message)`.
         signature_only = getattr(self, "_lowering_dep", False) and not ii.body
         if (
             class_parent_ref(cls) is not None
@@ -787,26 +990,35 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         return ir.IrInit(params=params, body=body, span=_span(ii))
 
     def lower_foreign_bind(self, fb) -> ir.IrForeignBind:
-        """ForeignDecl (FOREIGN BIND) → IrForeignBind. A bodyless C-function
-        binding: its shape parallels lower_method_sig, plus the SETS_ERRNO and
-        owned-return markers. A FOREIGN BIND lowers to a direct call of the bare
-        C symbol with no wrapper (see ENVZN_IR_SPEC.md C.vi)."""
+        """Does:    lowers a ForeignDecl (FOREIGN BIND) to an IrForeignBind: a bodyless C-function
+                 binding, shaped like lower_method_sig plus the SETS_ERRNO and owned-return
+                 markers. It lowers to a direct call of the bare C symbol with no wrapper.
+        When:    _lower_module_body, for each of program.foreigns.
+        Expects: fb: the ForeignDecl.
+        Returns: the IrForeignBind; void with no return type. The SETS_ERRNO sentinel is None
+                 when absent, an IrEmpty (a pointer return's NULL) for EMPTY, an int32 IrIntLit
+                 for the raw int the parser stores, and otherwise the lowered expression.
+        Mutates: self._type_params, _scope, _params, _param_order, _fields, _param_by_name and
+                 _ref_locals, reset to empty.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a type or the sentinel propagates.
+        """
         self._type_params = ()
         self._scope = {}
         self._params = set()
         self._param_order = ()
         self._fields = {}
         self._param_by_name = {}
-        self._ref_locals = set()  # #48
+        self._ref_locals = set()
         rt = (
             resolve_typeref(fb.return_type, self.u)
             if getattr(fb, "return_type", None) is not None
             else ResolvedType(TypeKind.VOID, TypeId("void", None, LANGUAGE_MODULE))
         )
         # SETS_ERRNO sentinel: the parser stores the raw comparison literal (an
-        # int the first-gen interpolates directly as `if (_r == {sentinel})`),
-        # NOT an AST expr. Wrap an int as an IrIntLit so the node's IrExpr field
-        # holds a typed literal the second-gen emitter can render identically.
+        # int, rendered as `if (_r == {sentinel})`), NOT an AST expr. Wrap an int
+        # as an IrIntLit so the node's IrExpr field holds a typed literal the
+        # emitter can render.
         _sent = getattr(fb, "sets_errno_sentinel", None)
         sentinel: ir.IrExpr | None
         if _sent is None:
@@ -833,7 +1045,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             # the C prototype `check_against_c_catalog` checked the binding against
             c_params=tuple(getattr(fb, "c_params", None) or ()),
             c_return=getattr(fb, "c_return", None),
-            # a generic bind's `LAYOUT OF T` / `ELEMENT OF T` (§16): each call fills them
+            # a generic bind's `LAYOUT OF T` / `ELEMENT OF T`: each call fills them
             type_params=tuple(getattr(fb, "type_params", None) or ()),
             facts=tuple(
                 ir.ForeignFact(
@@ -853,12 +1065,24 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_conversions(self, cv) -> ir.IrConversions:
-        """ConversionsDecl → IrConversions. A CONVERSIONS host lowers to a C++
-        namespace of free-function operators (see ENVZN_IR_SPEC.md C.vi)."""
+        """Does:    lowers a ConversionsDecl to an IrConversions: a CONVERSIONS host lowers to a
+                 C++ namespace of free-function operators.
+        When:    _lower_module_body, for each of program.conversions.
+        Expects: cv: the ConversionsDecl.
+        Returns: the IrConversions: the host's TypeId (minted once and stored), its operators,
+                 its helper methods, and its CONSTANT fields (I.D.viii.d),
+                 lowered as a NAMESPACE lowers its constants.
+        Mutates: self._conv_host, set to the host while lowering (so an implicit-self sibling
+                 call routes as an unqualified free call) and restored afterwards even when
+                 lowering raises; self._cur_class and self._type_params, cleared for each helper;
+                 the per-method state the operators and helpers set.
+        Fails:   never.
+        Errors:  none of its own; an error lowering an operator or helper propagates.
+        """
         # A CONVERSIONS host is a free-function namespace, not a class — implicit-
         # self sibling-helper calls inside the operator/helper bodies must route as
         # unqualified free calls (no self to type against). _conv_host flags that
-        # context for _lower_MethodCallExpr (mirrors first-gen _in_conversion_ns).
+        # context for _lower_MethodCallExpr.
         prev_host = self._conv_host
         host_id = self.u.type_id(cv.name)  # computed ONCE, now also STORED
         self._conv_host = host_id
@@ -872,7 +1096,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
                 self._cur_class = None
                 self._type_params = ()
                 helpers.append(self.lower_method(h, host_id))
-            # CONSTANT fields (I.D.viii.d, admitted 2026-09-08): the host's only
+            # CONSTANT fields (I.D.viii.d): the host's only
             # data, lowered exactly as a NAMESPACE lowers its constants.
             constants = tuple(self.lower_field(f) for f in (cv.fields or []))
         finally:
@@ -890,9 +1114,19 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_conversion_op(self, op, ns: str = "", module: str = "") -> ir.IrConversionOp:
-        """ConversionOp → IrConversionOp. A free function with the single FROM
-        source parameter in scope and no self/fields. `ns`/`module` name its
-        CONVERSIONS host, as every call through it is stamped."""
+        """Does:    lowers a ConversionOp to an IrConversionOp: a free function with the single
+                 FROM source parameter in scope and no self or fields.
+        When:    lower_conversions, for each operator.
+        Expects: op: the ConversionOp. ns / module: the name and module of its CONVERSIONS host,
+                 which every call through it is stamped with ("" by default).
+        Returns: the IrConversionOp, its return type void when it declares none, its C++
+                 function name from _conv_fn_name.
+        Mutates: self._cur_class (None), self._type_params (()), the per-method state _enter
+                 resets, self._scope for each named return slot, and self._param_by_name, set
+                 to the lowered FROM parameter before the body is walked.
+        Fails:   never.
+        Errors:  none of its own; an error lowering the parameter or body propagates.
+        """
         self._cur_class = None
         self._type_params = ()
         self._enter(None, [op.from_param], op.return_type)
@@ -903,7 +1137,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
                 self._scope[ex.name] = resolve_typeref(ex.type, self.u)
         rt = self._return_type or ResolvedType(TypeKind.VOID, TypeId("void", None, LANGUAGE_MODULE))
         from_param = self.lower_param(op.from_param)
-        self._param_by_name = {from_param.name: from_param}  # #48: before the body walk
+        self._param_by_name = {from_param.name: from_param}  # before the body walk
         return ir.IrConversionOp(
             kind=op.kind,
             from_param=from_param,
@@ -919,25 +1153,41 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_foreign_constant(self, fc) -> ir.IrForeignConstant:
-        """ForeignConstantDecl (FOREIGN BIND CONSTANT) → IrForeignConstant. A
-        single C integer constant; lowers to a link-time macro-shim symbol of
-        the bound primitive type (see ENVZN_IR_SPEC.md C.vi)."""
+        """Does:    lowers a ForeignConstantDecl (FOREIGN BIND CONSTANT) to an IrForeignConstant:
+                 a single C integer constant, lowered to a link-time macro-shim symbol of the
+                 bound primitive type.
+        When:    _lower_module_body, for each of program.foreign_constants.
+        Expects: fc: the ForeignConstantDecl.
+        Returns: the IrForeignConstant: its name and resolved type.
+        Mutates: self._type_params, set to ().
+        Fails:   never.
+        Errors:  none of its own; an error in resolve_typeref propagates.
+        """
         self._type_params = ()
         return ir.IrForeignConstant(
             name=fc.name, type=resolve_typeref(fc.type, self.u), span=_span(fc)
         )
 
     def lower_foreign_type_bind(self, ft) -> ir.IrForeignTypeBind:
-        """ForeignTypeBindDecl (FOREIGN_TYPE BIND) → IrForeignTypeBind. An opaque
-        handle (newtype over `opaque` → `void*`) or a concrete C type bound by
-        pointer (`<cpp_type> *`), with any declared C-member fields."""
+        """Does:    lowers a ForeignTypeBindDecl (FOREIGN_TYPE BIND) to an IrForeignTypeBind: an
+                 opaque handle (a newtype over `opaque`, `void*`) or a concrete C type bound by
+                 pointer (`<cpp_type> *`), with any declared C-member fields.
+        When:    _lower_module_body, for each of program.foreign_type_binds.
+        Expects: ft: the ForeignTypeBindDecl.
+        Returns: the IrForeignTypeBind: `concrete` when its kind is "concrete", its C++ pointee
+                 type, and its lowered fields.
+        Mutates: self._type_params, _scope, _params, _param_order, _fields, _param_by_name and
+                 _ref_locals, reset to empty.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a field propagates.
+        """
         self._type_params = ()
         self._scope = {}
         self._params = set()
         self._param_order = ()
         self._fields = {}
         self._param_by_name = {}
-        self._ref_locals = set()  # #48
+        self._ref_locals = set()
         flds = tuple(self.lower_field(f) for f in (getattr(ft, "fields", []) or []))
         return ir.IrForeignTypeBind(
             id=self.u.type_id(ft.name),
@@ -948,6 +1198,17 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_interface(self, i) -> ir.IrInterface:
+        """Does:    lowers an InterfaceDecl to an IrInterface: its method signatures, parent
+                 interfaces (as ids and resolved), type parameters, template identity and
+                 instantiation site.
+        When:    _lower_module_body, for each of program.interfaces.
+        Expects: i: the InterfaceDecl.
+        Returns: the IrInterface.
+        Mutates: self._type_params, set to the interface's while its signatures are lowered and
+                 reset to () at the end.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a signature propagates.
+        """
         self._type_params = tuple(i.type_params or ())
         sigs = tuple(self.lower_method_sig(s) for s in (i.methods or []))
         node = ir.IrInterface(
@@ -964,6 +1225,18 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         return node
 
     def lower_method_sig(self, s) -> ir.IrMethodSig:
+        """Does:    lowers an interface's method signature to an IrMethodSig.
+        When:    lower_interface, for each method.
+        Expects: s: the method signature declaration; its types are read in the current type
+                 parameters.
+        Returns: the IrMethodSig, its return type void when it declares none. It is a mirror
+                 accessor (same rule as lower_method) when it is not MODIFY and its primary return
+                 is a MUTABLE REFERENCE: the interface emit needs this to generate the two
+                 pure-virtual forms matching each concrete override.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a type propagates.
+        """
         rt = (
             resolve_typeref(
                 s.return_type, self.u, type_params=self._type_params, const_owner=self._const_owner
@@ -990,9 +1263,20 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_struct(self, st) -> ir.IrStruct:
+        """Does:    lowers a StructDecl to an IrStruct.
+        When:    _lower_module_body, and lower_class / lower_namespace for a PRIVATE nested STRUCT.
+        Expects: st: the StructDecl.
+        Returns: the IrStruct: its fields, type parameters, boundary-POD flag, all-blittable flag,
+                 and its nested GROUP / ENUM declarations, which render inside the struct body
+                 before the fields so a field can name them bare.
+        Mutates: self._type_params, set to the struct's while it is lowered and reset to () at
+                 the end.
+        Fails:   never.
+        Errors:  none of its own; an error lowering a member propagates.
+        """
         self._type_params = tuple(st.type_params or ())
         fields = tuple(self.lower_field(f) for f in (st.fields or []))
-        # Bug #61: nested GROUP / ENUM decls render inside the struct body
+        # Nested GROUP / ENUM decls render inside the struct body
         # (before the fields) so a field can reference them by bare name.
         nested: list = []
         for nd in getattr(st, "nested_decls", []) or []:
@@ -1016,13 +1300,37 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         return node
 
     def lower_union(self, un) -> ir.IrUnion:
-        # Stage 0: a UNION lowers like a fieldset, but no nested decls / type
+        """Does:    lowers a UnionDecl to an IrUnion: like a fieldset, but with no nested
+                 declarations, type parameters or boundary-POD flag; POD arms only.
+        When:    _lower_module_body, for each of program.unions.
+        Expects: un: the UnionDecl.
+        Returns: the IrUnion: its id and lowered arms. The enclosing value class owns
+                 the discriminant.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error lowering an arm propagates.
+        """
+        # a UNION lowers like a fieldset, but no nested decls / type
         # params / boundary-POD — POD arms only. The enclosing value-class
-        # (Stage 1) owns the discriminant.
+        # owns the discriminant.
         fields = tuple(self.lower_field(f) for f in (un.fields or []))
         return ir.IrUnion(id=self.u.type_id(un.name), fields=fields, span=_span(un))
 
     def lower_enum(self, en) -> ir.IrEnum:
+        """Does:    lowers an EnumDecl to an IrEnum.
+        When:    _lower_module_body, lower_class / lower_namespace (a PRIVATE nested ENUM) and
+                 lower_struct (a nested ENUM).
+        Expects: en: the EnumDecl; its `raw_values` is always populated (explicit, or 1-indexed
+                 auto-increment).
+        Returns: the IrEnum: its cases, each case's value (so the emitter renders `CASE = N`; ()
+                 when some case has none), and the backing integer primitives.enum_backing picks
+                 over those values, or over 1..n without them.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  IrBuildError when a case value lies outside int64. The parser refuses that
+                 first (E1021 out_of_range), so it is a compiler bug; driver/stage_guard turns
+                 the exception into E9039, fatal, so the build fails.
+        """
         raw = getattr(en, "raw_values", {}) or {}
         cases = tuple(en.cases or [])
         # raw_values is always populated (explicit or 1-indexed auto-increment);
@@ -1037,9 +1345,20 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def lower_group(self, g) -> ir.IrGroup:
+        """Does:    lowers a GroupDecl to an IrGroup, resolving each member name to a ResolvedType
+                 so the emitter lowers a primitive member (`int32` to `int32_t`) like bin's
+                 `emit_type`.
+        When:    _lower_module_body, and lower_struct for a nested GROUP.
+        Expects: g: the GroupDecl; a member's `mod::` qualifier is stored apart and read through
+                 `member_namespace`.
+        Returns: the IrGroup: its id, each member's TypeId and each member's ResolvedType.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error in resolve_typeref propagates.
+        """
         # Resolve each member name to a ResolvedType so the emitter lowers
-        # primitive members (`int32` → `int32_t`) like bin's `emit_type`.
-        # A member's `mod::` qualifier is stored apart (Phase 8 step 4).
+        # primitive members (`int32` → `int32_t`) like any other primitive.
+        # A member's `mod::` qualifier is stored apart.
         member_types = tuple(
             resolve_typeref(
                 _AstTypeRef(m, namespace=g.member_namespace(index)),
@@ -1060,11 +1379,25 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     # ── statements (exhaustive dispatch) ─────────────────────────────────────
-    # 46c lowers the surface statement forms to their IR shapes; the pipe-`$=`
-    # and LHS-`CreateExpr` DESUGARS are STEP 48 (so IfStmt → IrIf here, never
-    # IrPipeIf yet). Block-local VarDecls are scoped (save/restore) so they don't
-    # leak past their block — mirroring expr_typing's per-block Scope.
+    # The surface statement forms lower to their IR shapes, the pipe-`$=` and
+    # LHS-`CreateExpr` forms through their desugars. Block-local VarDecls are scoped
+    # (save/restore) so they don't leak past their block — mirroring expr_typing's
+    # per-block Scope.
     def lower_stmt(self, s) -> ir.IrStmt:
+        """Does:    lowers one statement through the exhaustive _STMT_DISPATCH table.
+        When:    lower_stmt's _lower_block and its C-style FOR (init and step); lower_expr's
+                 _lower_LambdaExpr, for a block lambda's body.
+        Expects: s: an AST statement node.
+        Returns: what the statement's `_lower_<Node>` returns: an IrStmt, or a tuple of them for
+                 a statement that lowers to several (_flat splices those).
+        Mutates: self._label_chain: a labelled loop or block pushes its LABEL for whatever it
+                 encloses (SNAPSHOT / STACKTRACE print it) and pops it afterwards, even when
+                 lowering raises. BREAK / CONTINUE carry a label only to NAME a target, so they
+                 push nothing. The state the statement's lowerer sets.
+        Fails:   never.
+        Errors:  KeyError for a statement type with no row in _STMT_DISPATCH: a compiler bug,
+                 never a user error. An error in the statement's lowerer propagates.
+        """
         # A labelled loop or block puts its LABEL on the lexical chain for whatever
         # it encloses (SNAPSHOT / STACKTRACE print it). BREAK / CONTINUE carry a
         # label too, but only to NAME a target — they enclose nothing.
@@ -1082,44 +1415,79 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
     # analyzer (self._etype). `ctx_type` threads the contextual slot type down to
     # the `?`-sentinel literals (EMPTY/NONE) and to was_shortcut CREATE — the only
     # nodes whose type comes from their position, not themselves.
-    def _is_number_t(self, t) -> bool:
-        """True if `t` is the `number` primitive type (value-class-backed)."""
-        return (
-            t is not None
-            and t.kind is TypeKind.PRIMITIVE
-            and t.decl is not None
-            and t.decl.name == "number"
-        )
-
-    def _is_complex_t(self, t) -> bool:
-        """True if `t` is the `complex` type — either the PRIMITIVE surface
-        (`complex` var/param) or its backing VALUE_CLASS `Complex` (the type a
-        ComplexLit/IrCreate carries). Both must count so `(3+4im) * (1+2im)`
-        (two VALUE_CLASS operands) and `complex c; c * (1+2im)` both route."""
-        if t is None or t.decl is None:
-            return False
-        if t.kind is TypeKind.PRIMITIVE and t.decl.name == "complex":
-            return True
-        return t.kind is TypeKind.VALUE_CLASS and t.decl.name == "Complex"
-
-    def _is_decimal_t(self, t) -> bool:
-        """True if `t` is the `decimal128` type — either the PRIMITIVE surface
-        (a `decimal128` var/param/literal) or its backing VALUE_CLASS `Decimal128`
-        (the type an arithmetic result / IrCreate carries). Both must count so a
-        chained `(a + b) * c` routes."""
-        if t is None or t.decl is None:
-            return False
-        if t.kind is TypeKind.PRIMITIVE and t.decl.name == "decimal128":
-            return True
-        return t.kind is TypeKind.VALUE_CLASS and t.decl.name == "Decimal128"
+    # DEAD-CANDIDATE 2026-12-03 — _is_number_t, _is_complex_t and _is_decimal_t have no caller in
+    # compiler/, evc or tests (grep finds only their definitions). Remove after a clean full run:
+    # def _is_number_t(self, t) -> bool:
+    #     """Does:    tests whether a type is the `number` primitive (value-class-backed).
+    #     When:    no live caller in compiler/ or evc.
+    #     Expects: t: a ResolvedType, or None.
+    #     Returns: True for the PRIMITIVE `number`; False otherwise, None included.
+    #     Mutates: nothing.
+    #     Fails:   never.
+    #     Errors:  never.
+    #     """
+    #     return (
+    #         t is not None
+    #         and t.kind is TypeKind.PRIMITIVE
+    #         and t.decl is not None
+    #         and t.decl.name == "number"
+    #     )
+    #
+    # def _is_complex_t(self, t) -> bool:
+    #     """Does:    tests whether a type is `complex`: the PRIMITIVE surface (a `complex` variable
+    #              or parameter) or its backing VALUE_CLASS `Complex` (the type a ComplexLit or
+    #              IrCreate carries).
+    #     When:    no live caller in compiler/ or evc.
+    #     Expects: t: a ResolvedType, or None.
+    #     Returns: True for either form, so `(3+4im) * (1+2im)` (two VALUE_CLASS operands) and
+    #              `complex c; c * (1+2im)` both count; False otherwise, None included.
+    #     Mutates: nothing.
+    #     Fails:   never.
+    #     Errors:  never.
+    #     """
+    #     if t is None or t.decl is None:
+    #         return False
+    #     if t.kind is TypeKind.PRIMITIVE and t.decl.name == "complex":
+    #         return True
+    #     return t.kind is TypeKind.VALUE_CLASS and t.decl.name == "Complex"
+    #
+    # def _is_decimal_t(self, t) -> bool:
+    #     """Does:    tests whether a type is `decimal128`: the PRIMITIVE surface (a `decimal128`
+    #              variable, parameter or literal) or its backing VALUE_CLASS `Decimal128` (the type
+    #              an arithmetic result or IrCreate carries).
+    #     When:    no live caller in compiler/ or evc.
+    #     Expects: t: a ResolvedType, or None.
+    #     Returns: True for either form, so a chained `(a + b) * c` counts; False otherwise, None
+    #              included.
+    #     Mutates: nothing.
+    #     Fails:   never.
+    #     Errors:  never.
+    #     """
+    #     if t is None or t.decl is None:
+    #         return False
+    #     if t.kind is TypeKind.PRIMITIVE and t.decl.name == "decimal128":
+    #         return True
+    #     return t.kind is TypeKind.VALUE_CLASS and t.decl.name == "Decimal128"
 
     def _widen_into_number(self, inner: ir.IrExpr, src) -> ir.IrExpr | None:
-        """If `inner` is an int*/float* scalar, wrap it as the exact-typed
-        `Number(static_cast<int64_t|double>(inner))` construction so the int64
-        vs double constructor is selected unambiguously (the bare int->Number
-        conversion is otherwise ambiguous). Returns None if `inner` is not a
-        widen-in source (already a `number`, or non-numeric — the analyzer is
-        the legality gate; this only chooses the lowering)."""
+        """Does:    wraps an int* / float* scalar as the exact-typed
+                 `Number(static_cast<int64_t|uint64_t|double>(inner))` construction, so the
+                 Number constructor is selected unambiguously (the bare int-to-Number conversion
+                 is otherwise ambiguous).
+        When:    lower_expr, in a `number` context; _widen_into_complex, for the real part; and
+                 lower_expr's _widen_operand, for an operator's planned widen; tests.
+        Expects: inner: the lowered source expression. src: its AST node, for the span.
+        Returns: an IrCreate of Number over an IrPrimCast, naming the INIT it chose
+                 (`init_params`), since Number's int64 / uint64 / float64 INITs are all arity 1.
+                 uint64 takes the uint64 arm (the one integer source that can exceed int64; the
+                 classifying ctor value-classifies it, the unsigned overflow arm); every other
+                 integer takes int64; a float takes float64.
+        Mutates: nothing.
+        Fails:   returns None when `inner` is not a widen-in source: not a primitive, already a
+                 `number` (no double-wrap), or not numeric. The analyzer is the legality gate;
+                 this only chooses the lowering.
+        Errors:  never.
+        """
         it = getattr(inner, "type", None)
         if it is None or it.kind is not TypeKind.PRIMITIVE or it.decl is None:
             return None
@@ -1132,7 +1500,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             # uint64 is the one integer source that can exceed the int64 arm, so it
             # routes to Number(uint64_t) — the classifying ctor value-classifies it
             # INTEGER (≤int64_max) or UNSIGNED. Every other int (incl. uint8..uint32,
-            # which fit int64) stays the int64_t arm. (#38 unsigned overflow arm.)
+            # which fit int64) stays the int64_t arm.
             scalar = "uint64"
         elif p.kind in ("signed_int", "unsigned_int"):
             scalar = "int64"
@@ -1155,10 +1523,20 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def _widen_into_complex(self, inner: ir.IrExpr, src) -> ir.IrExpr | None:
-        """A real source (int*/float*/`number`) widens implicitly into `complex`
-        as `Complex(number(real), number(0))` — the lossless real→complex edge
-        (`complex c = 5` → `(5 + 0im)`). Returns None when `inner` is already a
-        `complex` (no double-wrap) or is non-numeric."""
+        """Does:    widens a real source (int*, float* or `number`) into `complex` as
+                 `Complex(number(real), number(0))`: the lossless real-to-complex edge
+                 (`complex c = 5` is `(5 + 0im)`).
+        When:    lower_expr, in a `complex` context; lower_expr's _widen_operand, for an
+                 operator's planned widen.
+        Expects: inner: the lowered source expression. src: its AST node, for the span and the
+                 authored zero.
+        Returns: an IrCreate of Complex whose real part is `inner` (a `number`) or its Number
+                 widen, and whose imaginary part is a zero lowered in a `number` context.
+        Mutates: nothing.
+        Fails:   returns None when `inner` is already `complex` (no double-wrap), is not a
+                 primitive, or is not numeric.
+        Errors:  none of its own; an error lowering the zero propagates.
+        """
         it = getattr(inner, "type", None)
         if it is None or it.kind is not TypeKind.PRIMITIVE or it.decl is None:
             return None
@@ -1187,10 +1565,21 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def _decimal_literal_node(self, e) -> "ir.IrExpr | None":
-        """An int/float LITERAL in a `decimal128` context lowers to an EXACT
-        `Decimal128(coeff, exp)` parsed from the literal's raw lexeme — never via
-        float64, so `decimal128 p = 0.1` is exactly 1/10. value = coeff × 10^exp.
-        Returns None when `e` is not a literal (a variable widen-in is separate)."""
+        """Does:    lowers an int / float LITERAL in a `decimal128` context to an EXACT
+                 `Decimal128(coeff, exp)` parsed from the literal's raw lexeme, never via float64,
+                 so `decimal128 p = 0.1` is exactly 1/10 (value = coeff x 10^exp).
+        When:    lower_expr, in a `decimal128` context, before any widen.
+        Expects: e: the AST expression; a negative literal arrives as `-(literal)`, a UnaryExpr
+                 over the bare literal, which is unwrapped.
+        Returns: an IrCreate of Decimal128 over an int128 coefficient and an int32 exponent,
+                 naming its INIT (`Decimal128._init(int128, int32)`, so the stamp pass can name
+                 it). A literal with no lexeme uses its
+                 value's repr.
+        Mutates: nothing.
+        Fails:   returns None when `e` is not a literal (a variable widen-in is separate) or its
+                 lexeme does not decompose.
+        Errors:  never.
+        """
         from compiler.common.ast_nodes import (
             INTEGER_LITERALS as _INTEGER_LITERALS,
             FloatLit as _FloatLit,
@@ -1230,7 +1619,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         exp_node = ir.IrIntLit(value=exp, type=self._lit("int32"), span=_span(e))
         # The INIT is fixed: `Decimal128._init(int128, int32)` is the one taking a
         # coefficient and a scale, and stating it here is what lets the stamp pass
-        # name it (translate request create_init_symbol).
+        # name it.
         return ir.IrCreate(
             cls=dcls.decl,
             type_args=(),
@@ -1241,10 +1630,22 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def _widen_into_decimal(self, inner: ir.IrExpr, src) -> "ir.IrExpr | None":
-        """An integer scalar (variable/expr) widens EXACTLY into `decimal128` as
-        `Decimal128((__int128)inner, 0)`. Float scalars do NOT widen in (binary→
-        decimal is lossy — an explicit `AS` is required, Phase 5); returns None
-        there and when `inner` is already a decimal128 (no double-wrap)."""
+        """Does:    widens an integer scalar (variable or expression) EXACTLY into `decimal128` as
+                 `Decimal128((__int128)inner, 0)`.
+        When:    lower_expr, in a `decimal128` context; lower_expr's _widen_operand,
+                 _widen_decimal_operand and _lower_ConvertExpr (an int `INTO decimal128`).
+        Expects: inner: the lowered source expression. src: its AST node, for the span.
+        Returns: an IrCreate of Decimal128 over an int128 cast and a zero exponent, naming its
+                 INIT.
+        Mutates: nothing.
+        Fails:   returns None when `inner` is already a decimal128 (no double-wrap), is not an
+                 integer primitive, or is wider than 64 bits. A float does NOT widen in
+                 (binary-to-decimal is lossy: an explicit `AS` is required). int128 /
+                 uint128 can exceed decimal128's 34 digits, so they are INTO-fallible
+                 (NumberToDecimal::int128Parts / uint128Parts) and must be explicit, never
+                 silently widened in.
+        Errors:  never.
+        """
         it = getattr(inner, "type", None)
         if it is None or it.kind is not TypeKind.PRIMITIVE or it.decl is None:
             return None
@@ -1256,7 +1657,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         # Only ≤64-bit ints widen EXACTLY + implicitly into decimal128 (max ~20
         # digits < 10^34). int128/uint128 can exceed decimal128's 34 digits, so
         # they are INTO-fallible (NumberToDecimal::int128Parts/uint128Parts) and
-        # must be explicit — never silently widened in (Bug #269).
+        # must be explicit — never silently widened in.
         if p.bit_width is not None and p.bit_width > 64:
             return None
         dcls = self._lit("Decimal128")
@@ -1272,18 +1673,53 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
         )
 
     def _complex_init_params(self) -> tuple:
-        """The parameters of `Complex._init(number re, number imag)`, the INIT every
-        synthesized `complex` CREATE calls (translate request create_init_symbol)."""
+        """Does:    names the parameters of `Complex._init(number re, number imag)`, the INIT every
+                 synthesized `complex` CREATE calls.
+        When:    _widen_into_complex, and lower_expr's _lower_ComplexLit.
+        Expects: nothing.
+        Returns: a 2-tuple of the `number` type.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (self._lit("number"), self._lit("number"))
 
     def _decimal_init_params(self) -> tuple:
-        """The parameters of the INIT both synthesized `decimal128` CREATEs call."""
+        """Does:    names the parameters of the INIT both synthesized `decimal128` CREATEs call.
+        When:    _decimal_literal_node and _widen_into_decimal.
+        Expects: nothing.
+        Returns: the tuple (int128, int32).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (self._lit("int128"), self._lit("int32"))
 
     def lower_expr(self, e, ctx_type: ResolvedType | None = None) -> ir.IrExpr:
+        """Does:    lowers one expression to a typed IrExpr through the exhaustive _EXPR_DISPATCH
+                 table, applying the implicit widen INTO `number`, `complex` or `decimal128` its
+                 context asks for, and stamps its value shape.
+        When:    every lowering of an expression: lower_stmt, lower_expr.py, debug_dump, and the
+                 declaration lowerers here (a constant's value, a SETS_ERRNO sentinel).
+        Expects: e: an AST expression. ctx_type: the type of the slot it fills, or None; it
+                 types the `?`-sentinel literals (EMPTY / NONE) and a was_shortcut CREATE.
+        Returns: the IrExpr. EMPTY takes its type from the slot and is never widened. In a `number`
+                 / `complex` context the source is lowered with its NATURAL type and widened; in a
+                 `decimal128` context a literal is parsed exactly and an integer widened (a float
+                 needs an explicit AS). A fixed-shape array flowing into a runtime N-D array slot of
+                 the same element and rank becomes its view's `clone()`. The node carries
+                 `value_shape` when it is not VALUE.
+        Mutates: nothing of its own; the state the expression's lowerer sets.
+        Fails:   lowers the source unwidened when a widen does not apply.
+        Errors:  IrBuildError ("unresolved type") when the node has no type: THE contract is that
+                 build_ir never produces a type-less expression; driver/stage_guard turns it into
+                 E9039, fatal, so the build fails. KeyError for an expression type with no row in
+                 _EXPR_DISPATCH: a compiler bug, never a user error. An error in the expression's
+                 lowerer propagates.
+        """
         # `EMPTY` is not a value to widen: it takes its type from the slot, and the
         # widen-INTO paths below re-lower without one. A template's `.value = EMPTY`
-        # with `T := decimal128` lost its only type there (#76 Phase 6, B2).
+        # with `T := decimal128` would lose its only type there.
         if type(e).__name__ == "NoneLit":
             return _EXPR_DISPATCH["NoneLit"](self, e, ctx_type)
         # Widen INTO `number`: lower the source with its NATURAL numeric type
@@ -1326,7 +1762,7 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             wrapped = self._widen_into_decimal(inner, e)
             return wrapped if wrapped is not None else inner
         node = _EXPR_DISPATCH[type(e).__name__](self, e, ctx_type)
-        # #31 fixed→spine widening: a compile-time fixed-shape array (`float64[3,4]`)
+        # Fixed→spine widening: a compile-time fixed-shape array (`float64[3,4]`)
         # flowing into a runtime spine `float64[,]` context materializes a runtime
         # _NdArray. Total (same element type + same rank), one-directional — the same
         # widen funnel as the number/complex/decimal cases above.
@@ -1338,27 +1774,24 @@ class _Builder(StmtLoweringMixin, ExprLoweringMixin, TypeInferenceMixin, DebugDu
             and node.type.inner == ctx_type.inner
             and len(node.type.dims) == len(ctx_type.dims)
         ):
-            # The widen is the fixed array's view's `clone()` (§19.2): a runtime
+            # The widen is the fixed array's view's `clone()`: a runtime
             # array with the same extents and an owning copy of every cell.
             _c = self._view_call(node, "clone", (), ctx_type, node.span)
             if _c is not None:
                 return _c
-            # DEAD-CANDIDATE 2026-11-05 — the view switch: the widen was a node of its
-            # own, lowered by each backend. Remove after a clean full run:
-            # return ir.IrNdWiden(value=node, type=ctx_type, span=node.span)
         if node.type is None:
             # THE contract: build_ir never produces a type-less expression node.
-            # In 46b this fires exactly where the analyzer left `?` and no context
-            # supplied a type — the cases the design UPGRADES at the step-50 flip
-            # (overload/subscript completeness, EMPTY/NONE without a slot).
+            # This fires exactly where the analyzer left `?` and no context
+            # supplied a type (overload/subscript completeness, EMPTY/NONE without
+            # a slot).
             raise IrBuildError(
                 f"unresolved type for {type(e).__name__} @ nid={getattr(e, 'nid', '?')}", node=e
             )
-        # #48 #1a: stamp the representation shape ONCE, here — the single
+        # Stamp the representation shape ONCE, here — the single
         # post-dispatch choke point where node.type is guaranteed non-None. The
         # emitter READS node.value_shape instead of re-deriving it. Only replace
         # off the VALUE default (keeps the common value-node identity/roundtrip
-        # churn-free). INERT until sub-step B wires the readers.
+        # churn-free).
         shape = classify_value_shape(node, self.u, ctx=self)
         if shape is not ValueShape.VALUE:
             import dataclasses as _dc
@@ -1447,8 +1880,16 @@ _STMT_DISPATCH = {
 
 
 def _template_identity(c) -> TypeId | None:
-    """#76 §4: an instance's TEMPLATE at its HOME module (`ClassDecl.template_id` is
-    `home:Name`), kept apart from the instance's own `TypeId`; None when authored."""
+    """Does:    names a template instance's TEMPLATE at its HOME module, kept apart from
+             the instance's own TypeId.
+    When:    _Builder.lower_class and _Builder.lower_interface, for `template_id`.
+    Expects: c: a ClassDecl or InterfaceDecl; its `template_id` is `home:Name` for an
+             instance.
+    Returns: the template's TypeId; None for an authored declaration.
+    Mutates: nothing.
+    Fails:   returns None when the declaration is not an instance.
+    Errors:  never.
+    """
     if not c.template_id:
         return None
     home, _sep, name = c.template_id.partition(":")
@@ -1456,8 +1897,16 @@ def _template_identity(c) -> TypeId | None:
 
 
 def _instantiation_site(c) -> ir.Span | None:
-    """#76 §4: the use that required the instance — the `at=` of a diagnostic about
-    it and its dedup key. `ClassDecl.instantiated_from` is `(file, line, col)`."""
+    """Does:    names the use that required a template instance: the `at=` of a
+             diagnostic about it, and its dedup key.
+    When:    _Builder.lower_class and _Builder.lower_interface, for `instantiated_from`.
+    Expects: c: a ClassDecl or InterfaceDecl; its `instantiated_from` is `(file, line, col)`
+             for an instance.
+    Returns: a zero-width Span at that point; None for an authored declaration.
+    Mutates: nothing.
+    Fails:   returns None when the declaration is not an instance.
+    Errors:  never.
+    """
     site = c.instantiated_from
     if not site:
         return None

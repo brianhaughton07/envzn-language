@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/templates/archetypes.py — archetype instantiations (#76 §6.7, R14).
+# compiler/analyze/templates/archetypes.py — archetype instantiations.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -12,7 +12,7 @@
 # primitives would have its class-argument behaviour analyzed nowhere. In its
 # home build every template is therefore ALSO instantiated over archetypes:
 # synthesized minimal arguments that satisfy its qualifier, one per qualifier
-# alternative (§6.7):
+# alternative:
 #
 #   - an interface or `(A AND B)` alternative → a synthesized FINAL CLASS
 #     implementing every named interface (arguments substituted), with minimal
@@ -25,7 +25,7 @@
 #   - several parameters → archetypes per parameter, the others held at their
 #     first archetype: linear, never a cartesian product.
 #
-# X5's three construction rules are kept here (design Appendix, X5):
+# The three construction rules:
 #   (a) WHEN arms resolve against tables that already CONTAIN the archetypes —
 #       the caller builds the tables after `synthesize` returns the classes;
 #   (b) an interface atom's arguments bind to what they NAME (`H IS Hasher[K]`
@@ -73,6 +73,15 @@ class Plan:
 
 
 def _tparam_names(decl) -> list:
+    """Does:    lists a declaration's type-parameter names.
+    When:    synthesize, for each template; _contract, to bind an interface's parameters.
+    Expects: decl: a class or interface declaration.
+    Returns: the names in declaration order, a parameter given as a string kept as is;
+             empty when it has none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return [
         p if isinstance(p, str) else getattr(p, "name", str(p))
         for p in (getattr(decl, "type_params", None) or [])
@@ -80,7 +89,16 @@ def _tparam_names(decl) -> list:
 
 
 def _render(t, subst: dict) -> str:
-    """Envzn source spelling of a TypeRef, with parameters substituted."""
+    """Does:    spells a TypeRef as Envzn source, with type parameters substituted.
+    When:    _contract, for an EXTENDS edge's arguments; _class_source, for parameter and
+             return types; itself for nested parameters.
+    Expects: t: a TypeRef. subst: {type-parameter name: the spelling to put in its place}.
+    Returns: the spelling, e.g. `Hasher[int64]`; a bare name in `subst` becomes its value,
+             and an array type gains `[]`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = getattr(t, "name", "")
     if name in subst and not getattr(t, "params", None):
         base = subst[name]
@@ -92,7 +110,18 @@ def _render(t, subst: dict) -> str:
 
 
 def _default_return(t, self_name: str, iface_names: set) -> str | None:
-    """A minimal RETURN for a stubbed method, or None when no minimal value exists."""
+    """Does:    picks the minimal body of a stubbed archetype method from its return type.
+    When:    _class_source, for each method the archetype must implement.
+    Expects: t: the method's return TypeRef, or None. self_name: the archetype's
+             placeholder name. iface_names: the interfaces it implements.
+    Returns: "" for no return or `void`; `RETURN (FALSE)` for boolean, `RETURN (SUCCESS)`
+             for STATUS, `RETURN ("")` for String, `RETURN (CREATE <self>())` for its own
+             type or an implemented interface, `RETURN (0)` for an integer primitive,
+             `RETURN (0.0)` for a float.
+    Mutates: nothing.
+    Fails:   returns None for None, an array, or any other type: no minimal value exists.
+    Errors:  never.
+    """
     if t is None or getattr(t, "is_array", False):
         return None
     name = getattr(t, "name", "")
@@ -114,8 +143,22 @@ def _default_return(t, self_name: str, iface_names: set) -> str | None:
 
 
 def _contract(iface, interfaces: dict, args: list, seen=None) -> list:
-    """(method decl, substitution) for every method `iface` obliges, through its
-    EXTENDS chain, with the interface's parameters bound to `args`."""
+    """Does:    lists every method an interface obliges, through its EXTENDS chain, with
+             the interface's parameters bound.
+    When:    _class_source, for each interface the archetype implements; itself for each
+             parent.
+    Expects: iface: the interface declaration, or None. interfaces: the interface table,
+             a dict by name (or one with `declared_by`, used for a qualified parent).
+             args: the argument spellings for its type parameters. seen: the interface
+             names already listed, or None.
+    Returns: [(method declaration, {parameter name: spelling})], the interface's own
+             methods first; empty for None or an interface already seen.
+    Mutates: seen, gaining each interface listed.
+    Fails:   a parent missing from `interfaces` contributes nothing.
+    Errors:  never.
+
+    A qualified parent is its module's interface.
+    """
     seen = seen if seen is not None else set()
     if iface is None or iface.name in seen:
         return []
@@ -123,7 +166,7 @@ def _contract(iface, interfaces: dict, args: list, seen=None) -> list:
     subst = dict(zip(_tparam_names(iface), args))
     out = [(m, subst) for m in (iface.methods or [])]
     for ref in getattr(iface, "extends_refs", None) or []:
-        # A qualified parent is its module's interface (Phase 8 of 11, step 6b).
+        # A qualified parent is its module's interface.
         parent = (
             interfaces.declared_by(ref.name, ref.namespace)
             if ref.namespace and hasattr(interfaces, "declared_by")
@@ -135,9 +178,21 @@ def _contract(iface, interfaces: dict, args: list, seen=None) -> list:
 
 
 def _class_source(placeholder: str, implements: list, interfaces: dict) -> str | None:
-    """Envzn source for one synthesized FINAL CLASS implementing `implements`
-    (each `(interface name, [arg spellings])`), or None when a method has no
-    minimal body."""
+    """Does:    writes the Envzn source of one synthesized FINAL CLASS implementing the
+             given interfaces with minimal method bodies.
+    When:    synthesize.synth_class.
+    Expects: placeholder: the class's parseable stand-in name. implements: [(interface
+             name, [argument spellings])], `__SELF__` standing for the archetype itself.
+             interfaces: the interface table.
+    Returns: `FINAL CLASS <placeholder> IMPLEMENTS ... { INIT() { } ... }` with one stub
+             per obliged method (the first of a name wins), each parameter keeping its
+             REFERENCE / MUTABLE REFERENCE mode, a MODIFY contract implemented by a
+             MODIFY method (E6094), and a return type naming an implemented interface
+             replaced by the archetype's own (covariant).
+    Mutates: nothing.
+    Fails:   returns None when a method's return type has no minimal value.
+    Errors:  never.
+    """
     heads, stubs, done = [], [], set()
     iface_names = {n for n, _ in implements}
     for name, args in implements:
@@ -175,9 +230,27 @@ def _class_source(placeholder: str, implements: list, interfaces: dict) -> str |
 
 
 def synthesize(templates: dict, program, symbols, module: str, parse_source=None) -> Plan:
-    """Archetype classes and (template, args) seeds for every template `program`
-    declares. The caller parses nothing: the classes come back parsed, named,
-    flagged `is_archetype`, ready to be added to a COPY of the program."""
+    """Does:    plans the archetype instantiations for every template the module
+             declares: the archetype classes and the (template, args) seeds over them.
+    When:    templates/shadow._archetype_run, in a template's home build.
+    Expects: templates: {name: template declaration}. program: the Program (not read).
+             symbols: the symbol tables. module: the module name. parse_source: the
+             driver's parser (`AnalysisCtx.parse_source`), or None.
+    Returns: a Plan. `classes`: the archetype ClassDecls, parsed, named `T~param~n` and
+             flagged `is_archetype`, ready to be added to a COPY of the program; the
+             caller parses nothing. `seeds`: (template name, tuple of TypeRefs), the
+             first archetype of every parameter, then one seed per further value of a
+             parameter with the others held at their first (linear, never a cartesian
+             product), dependants re-synthesized for it (construction rule c). `errors`: one
+             message per construction failure.
+    Mutates: nothing outside the Plan it returns.
+    Fails:   a template with no qualifier or no type parameters is skipped; one with a
+             parameter that has no archetype gets an error in the Plan and no seed.
+    Errors:  none of its own; an error from the qualifier helpers propagates.
+
+    A parameter is synthesized after the parameters its atoms name (construction rule c), so a
+    dependant sees its dependency's current value.
+    """
     from compiler.analyze.template_qualifier_diagnostics import _constraint_for
 
     plan = Plan()
@@ -185,6 +258,20 @@ def synthesize(templates: dict, program, symbols, module: str, parse_source=None
     counter = [0]
 
     def synth_class(tname: str, param: str, implements: list) -> str | None:
+        """Does:    synthesizes, parses and names one archetype class.
+        When:    _alternative_values, for an interface alternative, through values_for.
+        Expects: tname: the template name. param: the type parameter it stands for.
+                 implements: [(interface name, [argument spellings])].
+        Returns: the archetype's name, `<tname>~<param>~<n>`.
+        Mutates: the shared counter; plan.classes, gaining the parsed class; plan.errors.
+        Fails:   returns None, with a message in plan.errors, when a method has no minimal
+                 body or the source does not parse.
+        Errors:  never.
+
+        A `~` name is not source-writable, so the class is parsed under a placeholder, and
+        any other archetype named in its source under an `ArchetypeRef<i>x<n>` stand-in;
+        _parse_class renames all of them back after the parse.
+        """
         counter[0] += 1
         placeholder = f"ArchetypePlaceholder{counter[0]}"
         src = _class_source(placeholder, implements, interfaces)
@@ -214,6 +301,18 @@ def synthesize(templates: dict, program, symbols, module: str, parse_source=None
         constraints = {p: _constraint_for(qual, p) for p in params}
 
         def values_for(p: str, bound: dict, constraints=constraints, tname=tname) -> list:
+            """Does:    lists the archetype values of one type parameter.
+            When:    synthesize, for each parameter in dependency order, and to re-synthesize
+                     a dependant for a new value of the parameter it names.
+            Expects: p: the parameter name. bound: {parameter: current value} for the
+                     parameters its atoms may name. constraints, tname: bound at definition,
+                     the template's constraints and name.
+            Returns: the values of every qualifier alternative, duplicates removed, first-seen
+                     order; empty when the parameter has no constraint.
+            Mutates: through synth_class, the counter, plan.classes and plan.errors.
+            Fails:   an alternative with no archetype contributes nothing.
+            Errors:  never.
+            """
             tc = constraints.get(p)
             if tc is None:
                 return []
@@ -257,6 +356,14 @@ def synthesize(templates: dict, program, symbols, module: str, parse_source=None
 
 
 def _names_in(tc) -> set:
+    """Does:    collects the names a type constraint's atoms pass as type arguments.
+    When:    _depends_on; synthesize, finding the dependants of a parameter.
+    Expects: tc: a TypeConstraint, or None.
+    Returns: the argument names across every alternative's atoms; empty for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: set = set()
     for alt in getattr(tc, "alternatives", None) or []:
         for atom in alt.atoms:
@@ -266,11 +373,36 @@ def _names_in(tc) -> set:
 
 
 def _depends_on(tc, params: list, me: str) -> int:
+    """Does:    counts how many other type parameters a parameter's constraint names.
+    When:    synthesize, as the sort key that orders parameters after their dependencies.
+    Expects: tc: the parameter's TypeConstraint, or None. params: every parameter name.
+             me: the parameter itself.
+    Returns: the count, 0 for an independent parameter.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return len((_names_in(tc) & set(params)) - {me})
 
 
 def _alternative_values(tname, param, alt, bound: dict, symbols, synth_class) -> list:
-    """The archetype values for one qualifier alternative (`alt.atoms`, ANDed)."""
+    """Does:    finds the archetype values for one qualifier alternative (its atoms ANDed).
+    When:    synthesize.values_for.
+    Expects: tname, param: the template and the parameter. alt: the alternative.
+             bound: {parameter: current value}. symbols: the symbol tables.
+             synth_class: the callback that makes an archetype class.
+    Returns: for primitive and GROUP atoms only, the first name of each primitive family
+             (integer, float, char, octet) and the group's first class member that
+             satisfies every atom; for a single class atom, that class; for interface
+             and CLASS atoms (and atoms of no known kind, which fall to the same arm),
+             one synthesized class implementing them, its arguments
+             binding to what they NAME (construction rule b: the parameter itself becomes the
+             archetype, another parameter its bound value).
+    Mutates: through synth_class, the synthesize Plan.
+    Fails:   returns [] for a mix the arms do not cover (a class beside an interface) or
+             when synth_class fails.
+    Errors:  none of its own; an error from _type_satisfies_atom propagates.
+    """
     from compiler.analyze.template_qualifier_diagnostics import _type_satisfies_atom
 
     atoms = list(alt.atoms)
@@ -326,11 +458,21 @@ def _alternative_values(tname, param, alt, bound: dict, symbols, synth_class) ->
 
 
 def _parse_class(src: str, module: str, placeholder: str, renames: dict, parse_source):
-    """Parse one synthesized class, then give it its unwritable name.
+    """Does:    parses one synthesized class and gives it its unwritable name.
+    When:    synthesize.synth_class.
+    Expects: src: the class source. module: the module name. placeholder: the name
+             `__SELF__` is spelled as. renames: {stand-in: real archetype name}.
+             parse_source: the driver's parser, `parse_source(text, file) -> Program`, or
+             None.
+    Returns: the ClassDecl, renamed and flagged `is_archetype`.
+    Mutates: the parsed declaration (a new object).
+    Fails:   returns None when parse_source is None, the parse raises, or the source
+             yields no class: a construction error the caller records.
+    Errors:  never; a parse exception is swallowed.
 
-    `parse_source(text, file) -> Program` is the driver's (`AnalysisCtx.parse_source`):
-    `analyze/` may not import `parse/` (run_stage_layering.sh), so the analyzer is
-    handed the parser rather than reaching for it."""
+    The driver hands the analyzer the parser rather than the analyzer reaching for it:
+    `analyze/` may not import `parse/` (run_stage_layering.sh).
+    """
     if parse_source is None:
         return None
     text = f"MODULE {module}\n" + src.replace("__SELF__", placeholder)
@@ -347,6 +489,18 @@ def _parse_class(src: str, module: str, placeholder: str, renames: dict, parse_s
 
 
 def _rename(node, renames: dict, seen=None) -> None:
+    """Does:    renames stand-in names throughout a parsed declaration.
+    When:    _parse_class; itself, walking the tree.
+    Expects: node: any AST node, list or tuple. renames: {old name: new name}.
+             seen: the ids already walked, or None.
+    Returns: nothing.
+    Mutates: the name of each TypeRef and ClassDecl, and the class_name of each
+             CreateExpr, found in `renames`; seen.
+    Fails:   never.
+    Errors:  never.
+
+    It walks reflectively over dataclass fields, so a new node shape is covered.
+    """
     seen = seen if seen is not None else set()
     if node is None or isinstance(node, (str, bytes, int, float, bool)) or id(node) in seen:
         return
@@ -359,24 +513,11 @@ def _rename(node, renames: dict, seen=None) -> None:
         return
     if isinstance(node, (ast.TypeRef, ast.ClassDecl)) and node.name in renames:
         node.name = renames[node.name]
-    # A CREATE target's qualifier is stored apart (Phase 8 step 4), so the bare
+    # A CREATE target's qualifier is stored apart, so the bare
     # name is renamed whether or not a `mod::` is written — the placeholder is
     # compiler-invented, so a qualified spelling names the same class (the way
     # `_rename_text` renames the bare token inside an `IMPLEMENTS mod::X`).
     if isinstance(node, ast.CreateExpr) and node.class_name in renames:
         node.class_name = renames[node.class_name]
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a) — the IMPLEMENTS string mirror is
-    # no longer read outside the parser; the edge REFS are renamed by the TypeRef arm
-    # above as this walk reaches them. Remove after a clean full-suite run.
-    # if isinstance(node, ast.ClassDecl):
-    #     node.implements = [_rename_text(i, renames) for i in (node.implements or [])]
     for f in dataclasses.fields(node):
         _rename(getattr(node, f.name, None), renames, seen)
-
-
-# DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a) — its one caller renamed the IMPLEMENTS
-# string mirror (commented out in `_rename`); remove after a clean full-suite run.
-# def _rename_text(text: str, renames: dict) -> str:
-#     for old, new in renames.items():
-#         text = re.sub(rf"\b{re.escape(old)}\b", new, text)
-#     return text

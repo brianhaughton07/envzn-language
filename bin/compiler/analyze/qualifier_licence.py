@@ -6,7 +6,7 @@
 
 """What a template's qualifier licenses its generic body to do with a type parameter.
 
-gh #551, option 1 (Brian, 2026-11-20): a generic body is proven at its definition
+A generic body is proven at its definition
 from its qualifier. An operation on `T` is legal there when every alternative of
 T's qualifier licenses it, so a type that satisfies the qualifier can never fail
 inside the body (I.K.ix(b): the qualifier is "the only thing a downstream developer
@@ -38,19 +38,54 @@ class _Alternative:
     __slots__ = ("atoms",)
 
     def __init__(self, atoms):
+        """Does:    builds one AND-conjunction of a qualifier from its atoms.
+        When:    alternatives_at and plus here; call_resolutions._admitted.
+        Expects: atoms: an iterable of (name, except-names) pairs.
+        Returns: nothing.
+        Mutates: self.atoms, set to the atoms as a tuple.
+        Fails:   never.
+        Errors:  never.
+        """
         self.atoms = tuple(atoms)
 
     def names(self) -> frozenset:
+        """Does:    lists the names of this alternative's atoms.
+        When:    alternatives_at, for an ELSE arm; admitted_primitives, licenses_copy.
+        Expects: nothing.
+        Returns: the atom names as a frozenset.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return frozenset(name for name, _ in self.atoms)
 
     def plus(self, name: str) -> "_Alternative":
         # `WHEN T IS PRIMITIVE` holds for the primitives the test admits
         # (`when_primitive_candidates`: no `opaque`), not every primitive.
+        """Does:    gives this alternative with one more atom, `name`, as the taken arm of a
+                 compile-time WHEN adds it.
+        When:    alternatives_at, inside a `WHEN T IMPLEMENTS X` / `WHEN T IS X` arm.
+        Expects: name: the tested atom's qualified name.
+        Returns: a new _Alternative. `WHEN T IS PRIMITIVE` holds for the primitives the test
+                 admits (`when_primitive_candidates`: no `opaque`), not every primitive, so a
+                 PRIMITIVE atom excepts the rest.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         excepted = _NOT_WHEN_PRIMITIVE() if name == _PRIMITIVE else frozenset()
         return _Alternative((*self.atoms, (name, excepted)))
 
 
 def _NOT_WHEN_PRIMITIVE() -> frozenset:
+    """Does:    lists the active primitives a `WHEN T IS PRIMITIVE` test does not admit.
+    When:    _Alternative.plus, for a PRIMITIVE atom.
+    Expects: nothing.
+    Returns: their names as a frozenset (`opaque` among them).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     candidates = set(primitives.when_primitive_candidates())
     return frozenset(
         p.name for p in primitives.all_active() if primitives.lower(p.name) not in candidates
@@ -58,9 +93,17 @@ def _NOT_WHEN_PRIMITIVE() -> frozenset:
 
 
 def alternatives_at(index, entry, name: str) -> "list[_Alternative] | None":
-    """T's qualifier alternatives at `entry`, narrowed by every enclosing compile-time
-    `WHEN` on T; None when `name` is no type parameter in scope there, or its
-    template states no constraint for it."""
+    """Does:    gives T's qualifier alternatives at `entry`, narrowed by every enclosing
+             compile-time `WHEN` on T: the taken arm adds the tested atom to every alternative,
+             the ELSE arm drops the alternatives that already name it.
+    When:    _expansion, licenses_binary and licenses_copy.
+    Expects: index: the node index. entry: the node's index entry. name: the type parameter.
+    Returns: the list of _Alternative; None when `name` is no type parameter in scope there,
+             or its template states no constraint for it. A negated WHEN narrows nothing.
+    Mutates: nothing.
+    Fails:   returns None for an unconstrained or unknown parameter.
+    Errors:  never.
+    """
     from compiler.analyze.template_qualifier_diagnostics import _scope_constraints
 
     constraint = _scope_constraints(entry).get(name)
@@ -91,7 +134,15 @@ def alternatives_at(index, entry, name: str) -> "list[_Alternative] | None":
 
 
 def _group_primitives(name: str, symbols) -> "frozenset | None":
-    """A GROUP's transitive members when every one is a primitive, else None."""
+    """Does:    lists a GROUP's transitive members when every one is a primitive.
+    When:    admitted_primitives, for an atom that is not PRIMITIVE or a primitive name.
+    Expects: name: the atom's name. symbols: the SymbolTables, or None.
+    Returns: the canonical primitive names as a frozenset, from the baked group table or the
+             program's groups; None when the name is no group or a member is not a primitive.
+    Mutates: nothing.
+    Fails:   returns None in those cases.
+    Errors:  never.
+    """
     if name in primitives.BAKED_GROUP_MEMBERS:
         members = frozenset(primitives.BAKED_GROUP_MEMBERS[name])
     elif symbols is not None and name in (getattr(symbols, "groups", None) or {}):
@@ -107,9 +158,19 @@ def _group_primitives(name: str, symbols) -> "frozenset | None":
 
 
 def admitted_primitives(alternative: _Alternative, symbols) -> "frozenset | None":
-    """The primitive names `alternative` admits, or None when it admits a type that is
-    not a primitive. The primitive atoms intersect; another atom only narrows them
-    further, so keeping their intersection is the pessimistic answer."""
+    """Does:    gives the primitive names `alternative` admits. The primitive atoms intersect;
+             another atom only narrows them further, so keeping their intersection is the
+             pessimistic answer.
+    When:    _expansion, licenses_binary, licenses_copy; call_resolutions._admitted.
+    Expects: alternative: an _Alternative. symbols: the SymbolTables, or None.
+    Returns: the frozenset of names; empty when a CLASS atom stands beside a primitive atom
+             (CLASS admits no primitive, so `(Cloneable AND CLASS)` inside `WHEN T IS
+             PRIMITIVE` admits nothing at all); None when no atom admits primitives, so the
+             alternative admits a type that is not a primitive.
+    Mutates: nothing.
+    Fails:   returns None for an open alternative.
+    Errors:  none of its own; an error from group_members propagates.
+    """
     sets = []
     for name, excepted in alternative.atoms:
         if name == _PRIMITIVE:
@@ -136,7 +197,14 @@ def admitted_primitives(alternative: _Alternative, symbols) -> "frozenset | None
 
 
 def type_parameter_of(resolved) -> "str | None":
-    """The type parameter a resolved operand is (or borrows), else None."""
+    """Does:    names the type parameter a resolved operand is, or borrows through a REFERENCE.
+    When:    licenses_slot, expands_to_plain_primitives, licenses_binary, licenses_copy.
+    Expects: resolved: a ResolvedType, or None.
+    Returns: the type parameter's name; None for None or any other type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if resolved is None:
         return None
     if resolved.kind is TypeKind.REFERENCE and resolved.args:
@@ -147,8 +215,17 @@ def type_parameter_of(resolved) -> "str | None":
 
 
 def _expansion(program, context, entry, param) -> "list | None":
-    """The concrete types T may be at `entry`: the primitives every narrowed alternative
-    admits, or None when one admits an open type (or T states no constraint)."""
+    """Does:    lists the concrete types T may be at `entry`: the primitives every narrowed
+             alternative admits.
+    When:    licenses_slot and expands_to_plain_primitives.
+    Expects: program: the analyzed Program. context: the pass context, carrying node_index
+             and type_universe. entry: the node's index entry. param: the type parameter.
+    Returns: the resolved primitive types, sorted by name; None when an alternative admits an
+             open type or T states no constraint.
+    Mutates: nothing.
+    Fails:   returns None in those cases.
+    Errors:  none of its own; an error from resolve_typeref propagates.
+    """
     alternatives = alternatives_at(context.node_index, entry, param)
     if alternatives is None:
         return None
@@ -165,10 +242,19 @@ _HANDLES = frozenset({"HANDLE", "MUTEX", "CONDVAR"})
 
 
 def licenses_slot(program, context, entry, value, slot, value_node=None) -> "bool | None":
-    """Whether a value of `value`'s type is ADMITTED into a slot of `slot`'s type at
-    `entry` when either is a type parameter: every concrete type the narrowed
-    qualifier admits for it is, under the ordinary slot rule. None when neither side
-    is a type parameter, or both are the same one (the ordinary rule's own case)."""
+    """Does:    judges whether a value of `value`'s type is ADMITTED into a slot of `slot`'s type
+             at `entry` when either is a type parameter: every concrete type the narrowed
+             qualifier admits for it must be, under the ordinary slot rule.
+    When:    prove_licensed_generics, for a declaration or assignment in a generic body.
+    Expects: program: the analyzed Program. context: the pass context. entry: the statement's
+             index entry. value, slot: the resolved types. value_node: the value expression,
+             passed to the slot rule when the value is no type parameter, or None.
+    Returns: True or False; None when neither side is a type parameter, or both are the same
+             one (the ordinary rule's own case).
+    Mutates: nothing.
+    Fails:   returns False when a side's parameter has no closed expansion.
+    Errors:  none of its own; an error from slot_verdict propagates.
+    """
     from compiler.analyze.resolve_names import _scope_of
     from compiler.analyze.support import SlotVerdict, slot_verdict
 
@@ -189,8 +275,16 @@ def licenses_slot(program, context, entry, value, slot, value_node=None) -> "boo
 
 
 def expands_to_plain_primitives(program, context, entry, resolved) -> bool:
-    """A type parameter whose every admitted type here is a primitive and not an
-    UNSAFE handle: a value `=` copies it (I.J(d))."""
+    """Does:    tests whether a type parameter's every admitted type here is a primitive and not
+             an UNSAFE handle (HANDLE, MUTEX, CONDVAR), so a value `=` copies it (I.J(d)).
+    When:    prove_licensed_generics, for VALUE_FORM_FITS.
+    Expects: program: the analyzed Program. context: the pass context. entry: the statement's
+             index entry. resolved: the operand's resolved type, or None.
+    Returns: True then; False for no type parameter, no closed expansion or an empty one.
+    Mutates: nothing.
+    Fails:   returns False in those cases.
+    Errors:  none of its own; an error from _expansion propagates.
+    """
     param = type_parameter_of(resolved)
     expansion = _expansion(program, context, entry, param) if param else None
     if not expansion:
@@ -199,6 +293,14 @@ def expands_to_plain_primitives(program, context, entry, resolved) -> bool:
 
 
 def _primitive_type(name: str, universe):
+    """Does:    resolves a primitive's name to its ResolvedType, non-strictly.
+    When:    _expansion and licenses_binary's expansions.
+    Expects: name: a canonical primitive name. universe: the TypeUniverse.
+    Returns: the resolved type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from resolve_typeref propagates.
+    """
     from compiler.analyze.resolve_names import resolve_typeref
     from compiler.common.ast_nodes import TypeRef
 
@@ -208,12 +310,27 @@ def _primitive_type(name: str, universe):
 def licenses_binary(
     program, context, entry, op: str, left, right, left_node=None, right_node=None
 ) -> "bool | None":
-    """Whether T's qualifier licenses `left op right` at `entry`, an operator with a
-    type-parameter operand: True or False, or None when neither operand is a type
-    parameter with a stated constraint (nothing for the qualifier to decide).
+    """Does:    judges whether T's qualifier licenses `left op right` at `entry`, an operator
+             with a type-parameter operand, by asking the ordinary rule
+             (`operator_proofs.binary_proof`) about every expansion.
+    When:    prove_licensed_generics and diagnose_unlicensed_generics.
+    Expects: program: the analyzed Program, carrying symbols and callee_index. context: the
+             pass context, carrying node_index and type_universe. entry: the BinaryExpr's
+             index entry. op: the operator. left, right: the operands' resolved types.
+             left_node, right_node: the operand expressions, or None.
+    Returns: True when every pair is defined and compatible; False when one is not, or an
+             alternative admits an open type; None when neither operand is a type parameter
+             with a stated constraint (nothing for the qualifier to decide).
+    Mutates: nothing.
+    Fails:   returns None or False as above.
+    Errors:  none of its own; an error from plan_binary or binary_proof propagates.
 
-    The same parameter on both sides is the same concrete type in every instance, so
-    it is expanded once; two different parameters are expanded independently."""
+    The same parameter on both sides is the same concrete type in every instance, so it is
+    expanded once; two different parameters are expanded independently. Each pair is planned
+    as an instance's operator is: a value-class primitive (`number`, `complex`, `decimal128`)
+    compares through its kernel class's method, which is declared, so the method arm stands as
+    recorded.
+    """
     from compiler.analyze.operator_proofs import binary_proof
 
     params = [type_parameter_of(left), type_parameter_of(right)]
@@ -235,6 +352,15 @@ def licenses_binary(
     universe = context.type_universe
 
     def expansions(param, fixed):
+        """Does:    lists the operand types one side of the operator stands for.
+        When:    licenses_binary, building the operand pairs.
+        Expects: param: that side's type parameter, or None. fixed: that side's own type.
+        Returns: [fixed] when the side is no type parameter; otherwise the resolved primitives
+                 chosen for it.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an error from resolve_typeref propagates.
+        """
         return [fixed] if param is None else [_primitive_type(n, universe) for n in choices[param]]
 
     pairs = []
@@ -246,13 +372,16 @@ def licenses_binary(
         ]
     from compiler.analyze.operator_plans import _declares_in, plan_binary
     from compiler.common.type_reading import head_namespace
+    from compiler.analyze.support import home_of
 
     callee_index = getattr(program, "callee_index", None)
     for lt, rt in pairs:
         # Planned as an instance's operator is: a value-class primitive (`number`,
         # `complex`, `decimal128`) compares through its kernel class's method, which
         # is declared, so the method arm stands as recorded.
-        plan = plan_binary(op, lt, rt, _declares_in(callee_index, head_namespace(lt)))
+        plan = plan_binary(
+            op, lt, rt, _declares_in(callee_index, head_namespace(lt, home_of(program)))
+        )
         defined, compatible, _equality = binary_proof(
             op,
             lt,
@@ -268,10 +397,21 @@ def licenses_binary(
 
 
 def licenses_copy(program, context, entry, resolved) -> "bool | None":
-    """Whether T's qualifier licenses `DUPLICATE` of a T value at `entry`: every
-    alternative admits only primitives or blittable types (a value copy), or names
-    `Cloneable` or an interface or class that is or reaches it. None when the operand is no
-    constrained type parameter."""
+    """Does:    judges whether T's qualifier licenses `DUPLICATE` of a T value at `entry`: every
+             alternative admits only primitives, or names BLITTABLE, VALUE CLASS or ARRAY (a
+             copy by value or element-wise), or names `Cloneable` or an interface or class
+             that is or reaches it.
+    When:    prove_licensed_generics and diagnose_unlicensed_generics.
+    Expects: program: the analyzed Program, carrying symbols. context: the pass context.
+             entry: the DuplicateExpr's index entry. resolved: the value's resolved type.
+    Returns: True or False; None when the operand is no constrained type parameter.
+    Mutates: nothing.
+    Fails:   returns None in that case.
+    Errors:  none of its own; an error from build_type_hierarchy propagates.
+
+    An array copies element-wise (NativeArray's copying INIT): defined for every array, where
+    a class element that is not Cloneable is a CloneError (I.M.ii), never a byte copy.
+    """
     param = type_parameter_of(resolved)
     if param is None:
         return None
@@ -287,7 +427,7 @@ def licenses_copy(program, context, entry, resolved) -> "bool | None":
             continue
         # An array copies element-wise (NativeArray's copying INIT): defined for
         # every array, where a class element that is not Cloneable is a CloneError
-        # (I.M.ii, gh #571), never a byte copy (gh #587 added the ARRAY atom).
+        # (I.M.ii), never a byte copy.
         if alternative.names() & {"BLITTABLE", "VALUE CLASS", "ARRAY"}:
             continue  # a blittable type or a value class is copied by value
         if not any(_reaches_cloneable(name, hierarchy) for name in alternative.names()):
@@ -296,6 +436,15 @@ def licenses_copy(program, context, entry, resolved) -> "bool | None":
 
 
 def _reaches_cloneable(name: str, hierarchy) -> bool:
+    """Does:    tests whether an atom is `Cloneable` or an interface or class that reaches it.
+    When:    licenses_copy.
+    Expects: name: the atom's name. hierarchy: the type hierarchy, or None.
+    Returns: True for `Cloneable` or a type Cloneable is a base of; False otherwise, and for
+             any other name when there is no hierarchy.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if name == "Cloneable":
         return True
     if hierarchy is None:
@@ -306,10 +455,22 @@ def _reaches_cloneable(name: str, hierarchy) -> bool:
 
 
 def prove_licensed_generics(program, context) -> None:
-    """Vouch, in a generic body, the operator and copy claims T's qualifier licenses
-    (gh #551 option 1). The ordinary rules leave them unproven: a type parameter is
-    no operand category and no copy kind. A licence of False proves nothing; the
-    definition-site refusal of it waits on gh #571."""
+    """Does:    vouches, in a generic body, the slot, value-form, operator and copy claims T's
+             qualifier licenses.
+    When:    the analyzer pipeline's generic_licence_proofs pass (pipeline_definition).
+    Expects: program: the analyzed Program, carrying symbols and its verdict_ledger. context:
+             the pass context, carrying node_index and type_universe.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: ASSIGNMENT_TYPES_COMPATIBLE and VALUE_FORM_FITS
+             on declarations and assignments, BINARY_OPERATOR_DEFINED, OPERANDS_COMPATIBLE
+             and EQUALITY_DEFINED on operators, DUPLICATE_SOURCE_CLONEABLE on a DUPLICATE,
+             each only where still owed.
+    Fails:   does nothing with no ledger open; a licence of False or None proves nothing.
+    Errors:  none of its own; an error from a callee propagates.
+
+    The ordinary rules leave these claims unproven: a type parameter is no operand category
+    and no copy kind. The definition-site refusal of a False licence is not built yet.
+    """
     from compiler.analyze.acceptance import obligations as owed
     from compiler.analyze.acceptance.proof import proven_type, vouch
 
@@ -318,6 +479,14 @@ def prove_licensed_generics(program, context) -> None:
         return
 
     def owes(node, claim) -> bool:
+        """Does:    tests whether `claim` is still outstanding on `node` in the ledger.
+        When:    prove_licensed_generics, before each vouch.
+        Expects: node: an AST node. claim: an Obligation.
+        Returns: True when the node has a ledger entry and the claim is outstanding.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ledger.has_entry(node) and claim.name in ledger.entry_of(node).outstanding
 
     from compiler.analyze.pipe_caller_diagnostics import _binding_type
@@ -393,15 +562,24 @@ def prove_licensed_generics(program, context) -> None:
 
 
 def diagnose_unlicensed_generics(program, context) -> None:
-    """E2178 (gh #551 option 1, Brian 2026-11-21): a generic body may do with T only
-    what T's qualifier licenses. An operator on T, or a DUPLICATE of T, that some
-    type the qualifier admits does not support is refused at the DEFINITION, where
-    the author can see it, not only when an instance of that type is finally built
-    (or never, for a template its own build never instantiates). The judgement is
-    the licence's: each alternative, narrowed by the enclosing compile-time WHEN
-    arms, is expanded into the types it admits, and the ordinary rule is asked
-    about each one. A slot is not judged here — admitting a class is no refusal
-    of a T-to-T binding, and that answer is None/False alike in licenses_slot."""
+    """Does:    refuses, at the DEFINITION, an operator on T or a DUPLICATE of T that some type
+             T's qualifier admits does not support.
+    When:    the analyzer pipeline's template_body_licence pass (pipeline_definition).
+    Expects: program: the analyzed Program. context: the pass context, carrying node_index
+             and type_universe.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine active; a licence of True or None is no refusal.
+    Errors:  E2178 for each refused operator or DUPLICATE, reported with stop_compilation on,
+             so the build fails.
+
+    The refusal belongs where the author can see it, not only when an instance of that type
+    is finally built (or never, for a template its own build never instantiates). The
+    judgement is the licence's: each alternative, narrowed by the enclosing compile-time WHEN
+    arms, is expanded into the types it admits, and the ordinary rule is asked about each one.
+    A slot is not judged here: admitting a class is no refusal of a T-to-T binding, and that
+    answer is None/False alike in licenses_slot.
+    """
     from compiler.analyze.acceptance.proof import proven_type
     from compiler.common import ces
 

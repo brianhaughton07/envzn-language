@@ -5,20 +5,17 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# DEAD-CANDIDATE 2026-10-26 — Phase 8 of 11, step 1 moved the resolver to `common/`
-# so the analyzer can resolve without importing a later stage. Every importer in
-# `build_ir` now reads it from there (tests/test_type_resolution_home.py); this module
-# only re-exports the same objects for any reader outside the tree. Remove after a
-# clean full-suite run.
+# DEAD-CANDIDATE 2026-12-03 — the whole module: the resolver lives in common/type_resolution.py,
+# and nothing imports this re-export any more (the tests read common/). Remove after a clean
+# full run:
+# from __future__ import annotations
 #
-from __future__ import annotations
-
-from compiler.common.type_resolution import *  # noqa: F401,F403
-from compiler.common.type_resolution import (  # noqa: F401
-    _build_type_universe,
-    _iterator_interfaces,
-    _bare_type_name,
-    _instance_parents,
-    resolve_typeref,
-    sidecar_class_infos,
-)
+# from compiler.common.type_resolution import *  # noqa: F401,F403
+# from compiler.common.type_resolution import (  # noqa: F401
+#     _build_type_universe,
+#     _iterator_interfaces,
+#     _bare_type_name,
+#     _instance_parents,
+#     resolve_typeref,
+#     sidecar_class_infos,
+# )

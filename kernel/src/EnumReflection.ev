@@ -1,5 +1,5 @@
 /*
- EnumReflection.ev — the generic enum name<->value capability.
+ EnumReflection.ev — the EnumReflection namespace, maps enum case names to values and back.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,25 +8,17 @@
 
 MODULE ENVZN
 
-/// The generic enum name<->value capability.
+/// Maps an enum's case names to values and back, for serialization, logging, configuration
+/// and anything else that round-trips an enum through text.
 ///
-/// An enum's case names are per-enum compile-time data the compiler alone knows, so
-/// the compiler emits them: `IDENTITY(SomeEnum).cases` yields an `EnumKind[]`, one
-/// pair per case (the "cases as instances" model). This namespace is the generic
-/// LOGIC over that table — written once, reused by anything that needs an enum's
-/// name<->value mapping (serde, logging, config/UI, round-tripping through any
-/// format). No feature synthesizes its own per-enum lookups; they all call here.
-///
-/// `EnumKind` (a case's name + value) lives in structs.ev next to `Identity`: it is
-/// referenced by both `Identity.cases` and this namespace, and a STRUCT may not
-/// share a file with a NAMESPACE (E9008) — so the ">1 consumer -> structs.ev" rule
-/// applies.
-///
-/// The lookups walk `cases` by index (`FOR i = 0 UNTIL cases.length`): FOR/IN over a
-/// `T[]` value-array PARAM mis-emits `cases->iterator()` (arrow on a value) today, so
-/// the index form is the working idiom here.
+/// `IDENTITY(SomeEnum).cases` gives the table, one EnumKind per case; every lookup takes it.
+/// Each lookup is a linear walk, as enums are small.
 NAMESPACE EnumReflection {
-    /// value -> case name; the empty String when no case has that value.
+    /// The name of the case whose value is value.
+    ///
+    /// Returns: "" when no case has that value.
+    /// Cost:    O(cases).
+    /// Fails:   never.
     METHOD name(REFERENCE EnumKind[] cases, int32 value) RETURNS String {
         FOR i = 0 UNTIL cases.length {
             EnumKind k = cases[i]
@@ -38,7 +30,10 @@ NAMESPACE EnumReflection {
         RETURN (result)
     }
 
-    /// case name -> value; FAILURE when no case carries that name.
+    /// The value of the case named target.
+    ///
+    /// Cost:    O(cases).
+    /// Fails:   STATUS FAILURE when no case has that name.
     METHOD valueForName(REFERENCE EnumKind[] cases, REFERENCE String target) RETURNS (int32 value | STATUS status) {
         FOR i = 0 UNTIL cases.length {
             EnumKind k = cases[i]
@@ -51,7 +46,10 @@ NAMESPACE EnumReflection {
         RETURN (status)
     }
 
-    /// Validate a value names a live case; echoes it back, else FAILURE.
+    /// Returns candidate when it is the value of a case.
+    ///
+    /// Cost:    O(cases).
+    /// Fails:   STATUS FAILURE when no case has that value.
     METHOD checkValue(REFERENCE EnumKind[] cases, int32 candidate) RETURNS (int32 value | STATUS status) {
         FOR i = 0 UNTIL cases.length {
             EnumKind k = cases[i]

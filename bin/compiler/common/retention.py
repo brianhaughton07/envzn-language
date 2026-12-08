@@ -23,8 +23,8 @@
 #   `verify/` imports from `evir/` and from itself — it has ZERO edges into
 #   `analyze/`, and this is not the change that should open one. The root
 #   (`primitives.py`, `conversions.py`, `ast_nodes.py`, …) is where a fact two
-#   phases both need already lives. Same shape as `primitives.BORROW_PARAM_CLASS_NAMES`
-#   and `ALWAYS_PRESENT_TYPE_NAMES`: a fact consulted across a phase boundary
+#   phases both need already lives. Same shape as `primitives.borrow_param_class_names`
+#   and `always_present_type_names`: a fact consulted across a phase boundary
 #   belongs in one place, next to its reason.
 #
 #   This module imports NOTHING. The node-shaped half — "which names are the
@@ -32,14 +32,14 @@
 #   caller knows its node types. What arrives here is already shape-free.
 #
 # ── Why one rule and not two implementations ─────────────────────────────────
-#   Because the cost of two is measured. The Part-D.3 spike wrote a second
-#   BLITTABILITY walk over IR to test whether the sidecar was sufficient; it
-#   disagreed with the analyzer on 26 of 98 types, calling `Lock` and all 13
-#   `Atomic*` byte-copyable, because it re-derived the RULE instead of re-reading
+#   Because the cost of two is measured. A second BLITTABILITY walk over IR,
+#   written to test whether the sidecar was sufficient, disagreed with the
+#   analyzer on 26 of 98 types, calling `Lock` and all 13 `Atomic*`
+#   byte-copyable, because it re-derived the RULE instead of re-reading
 #   the DATA. Re-reading a node in a second vocabulary is fine and is what the
 #   two extractors do. Re-deciding is not, and that is what this module prevents.
 #
-# ── The widening (gh #191) ───────────────────────────────────────────────────
+# ── The widening ─────────────────────────────────────────────────────────────
 #   The predicate this replaces gated on the `REFERENCE` KEYWORD:
 #
 #       ref_params = {p.name for p in params
@@ -57,7 +57,7 @@
 #   The FIELD is `REFERENCE`; the PARAM need not be, because `=@` is what does the
 #   retaining. So E3021 — "a temporary passed where the callee RETAINS the borrow"
 #   — could not see `CREATE ArrayIterator(<temporary>)` at all. Dropping the gate
-#   is a strict STRENGTHENING of an existing diagnostic, independent of #191.
+#   is a strict STRENGTHENING of an existing diagnostic.
 #
 #   Measured before the change (read-only over the nine shipped `.evir` sidecars):
 #   16 retaining positions, of which 3 were visible to the old keyword gate. No

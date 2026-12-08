@@ -1,5 +1,5 @@
 /*
- Formatter.ev — auto-conversion text formatter (stdio-spec.md §4).
+ Formatter.ev — the Formatter class, which renders format templates.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,71 +8,50 @@
 
 MODULE ENVZN
 
-// Bound to the floor rather than routed through `NumericUtilities`: a call into
-// another host is a node edge in the kernel's topological sort, and these are
-// codec/format leaves that must not acquire one. (2026-08-25.)
-// FOREIGN BIND ev_convert_u32_to_i32(uint32 v) RETURNS int32   // unused since 2026-10-30: the format width is int64 now
+// A same-width reinterpret, bound directly so Formatter depends on no other
+// conversion host.
 FOREIGN BIND ev_convert_i64_to_u64(int64 v) RETURNS uint64
 
 
-/// Auto-conversion text formatter (stdio-spec.md §4).
+/// Renders a template such as `"$1 of $2:>8"` with its arguments: the engine
+/// behind String.format. Create one directly only to choose how binary
+/// arguments render, through BinaryMode; reuse it as you like.
 ///
-/// Formatter is the kernel surface that powers the user-facing
-/// `("...$1")->format(args)` form. The compiler rewrites that call to
-/// `Formatter->format(template, args)` whenever at least one arg's
-/// static type is not String — see stdio-spec.md §4.3.
-///
-/// A Formatter carries one piece of configuration: how it renders a
-/// `binary` / `ByteBuffer` / `DynamicByteBuffer` placeholder. Construct
-/// a Formatter once and reuse it — as a local, a CONSTANT field, or
-/// held by a Writable for consistent output. The compiler's default
-/// rewrite uses `Formatter()` (HEX_SPACED); call Formatter explicitly
-/// to choose a different `BinaryMode`.
-///
-/// Architecture note: the template-walking + type cascade live here,
-/// not on String. String is upstream of every renderable type's
-/// conversion (the Converter and Codec classes, FloatFormat) in the kernel
-/// .hpp DAG; placing
-/// the cascade on String would create a cycle. Formatter is downstream
-/// of both and can freely call into them. The compiler-rewrite from
-/// `stringExpr->format(args)` to `Formatter->format(stringExpr, args)`
-/// is what lets users keep the natural call shape while preserving
-/// the topological invariant.
-///
-/// Format specifiers: a placeholder may carry a Python-style `:spec`
-/// suffix (stdio-spec.md §4.4). The spec governs width / fill / align
-/// and — for select types — base override and sign. The spec grammar
-/// lives in `parseSpec` below; the rendering side dispatches in
-/// `renderArg` / `applyWidth`.
+/// The renderers live here rather than on String because String must not
+/// depend on the conversions they call. A placeholder's `:spec` follows
+/// Python's: `[[fill]align][sign][width][group][type]`.
 CLASS Formatter {
 
-    // How a `binary` / `ByteBuffer` / `DynamicByteBuffer` placeholder
-    // is rendered. Set at INIT.
+    // How a binary, ByteBuffer or DynamicByteBuffer argument renders.
     BinaryMode binaryMode
 
-    /// Default Formatter — binary args render as spaced hex.
+    /// Creates a Formatter that renders binary arguments as spaced hex.
     INIT() {
         .binaryMode = BinaryMode.HEX_SPACED
     }
 
-    /// Formatter with an explicit binary-rendering mode.
+    /// Creates a Formatter that renders binary arguments in mode.
     INIT(BinaryMode mode) {
         .binaryMode = mode
     }
 
-    /// Render `tmpl` against `args`, substituting `$1`..`$9`, `$$` (a
-    /// literal `$`) per stdio-spec.md §4.1, and `$:` (a literal `:`,
-    /// gh #289). A placeholder may carry a
-    /// format spec `:<spec>` (§4.4) — width / fill / align /
-    /// sign / type-letter — that is parsed and applied to the
-    /// rendered value.
+    /// Renders tmpl: `$1`..`$9` become the matching argument, `$$` a literal
+    /// `$` and `$:` a literal `:`. A placeholder may carry a `:spec` for fill,
+    /// alignment, sign, width, digit grouping and type (`d x X o b s`). A
+    /// placeholder with no matching argument is copied as `$N`, without its
+    /// spec. Over-wide text, boolean, char, number, complex or decimal128 output
+    /// is cut to the width, plus "..." when the width is 6 or more; an
+    /// over-wide integer, float or binary value is kept whole.
+    ///
+    /// Cost:    O(n) in the template plus the rendered arguments.
+    /// Fails:   never, unless a Formattable argument's toString() raises an
+    ///          error other than MathError, IndexOutOfBoundsError,
+    ///          EmptyHandleError, CloneError, ResourceExhaustedError or
+    ///          FileError; that PANIC propagates.
     METHOD format(REFERENCE String tmpl, FormatArgument... args) RETURNS String {
         int64 n = tmpl->length()
-        // Build in one buffer: each segment and rendered argument is appended,
-        // never re-concatenated into a fresh String (that was O(n²) in the
-        // number of placeholders).
+        // One buffer for the whole result, so each piece is appended once.
         DynamicString out := CREATE DynamicString(n)
-        // #4: a value array's element count is int64.
         int64 count = args.length
         int64 segStart = 0
         int64 i = 0
@@ -93,7 +72,7 @@ CLASS Formatter {
                 }
             }
             IF special THEN {
-                // Flush the literal segment before the placeholder.
+                // Copy the literal text before the placeholder.
                 IF i > segStart THEN {
                     out->append(tmpl->substring(segStart, i - segStart))
                 }
@@ -103,25 +82,22 @@ CLASS Formatter {
                     segStart = i
                 }
                 ELSE IF nextc == ':' THEN {
-                    // `$:` — a literal colon (gh #289). Written right after a
-                    // placeholder, where a bare `:` would open a format spec:
-                    // `("$1$://$2")` renders `https://host`.
+                    // `$:` is a literal colon, needed right after a placeholder,
+                    // where `:` would open a spec: `("$1$://$2")`.
                     out->append(":")
                     i = i + 2
                     segStart = i
                 }
                 ELSE {
                     int32 idx = nextc - '1'
-                    // Parse optional :spec starting at i+2 (right
-                    // after the digit). `specLen` is 0 when there
-                    // is no `:` directly after the digit.
+                    // A `:` right after the digit opens a spec.
                     FormatSpec spec
                     spec.present = FALSE
                     spec.fill = ' '
-                    spec.align = 0
+                    spec.align = 0x0
                     spec.sign = '-'
                     spec.width = 0
-                    spec.typeLetter = 0
+                    spec.typeLetter = 0x0
                     int64 nextPos = i + 2
                     IF (i + 2) < n THEN {
                         char colonC = tmpl[i + 2]
@@ -133,9 +109,7 @@ CLASS Formatter {
                         out->append(renderArg(args[idx], spec))
                     }
                     ELSE {
-                        // No matching arg — emit the placeholder
-                        // verbatim (`$N`); the spec part is dropped
-                        // since it has no value to apply to.
+                        // No matching argument: copy `$N`, drop the spec.
                         out->append(tmpl->substring(i, 2))
                     }
                     i = nextPos
@@ -152,31 +126,20 @@ CLASS Formatter {
         RETURN (out->toString())
     }
 
-    /// Parse a `:<spec>` directive starting at `start` in `tmpl`,
-    /// up to `end`. Returns the parsed FormatSpec and the position
-    /// past the consumed spec. Stops at the first char that doesn't
-    /// match the current parse state — that position becomes the
-    /// continuation for the template scanner.
-    ///
-    /// Grammar (stdio-spec.md §4.4):
-    ///   [<fill> <align>] [<align>] [<sign>] [<width>] [<type>]
-    ///
-    /// Parsing rule for fill+align: if the spec's second character
-    /// is one of `< > ^`, the first character is the fill;
-    /// otherwise the spec starts at the optional `<align>`.
+    /// Parses the spec from start, stopping at the first character that fits no part, and returns it with the position after it.
     PRIVATE METHOD parseSpec(REFERENCE String tmpl, int64 start, int64 end)
                   RETURNS (FormatSpec spec, int64 nextPos) {
         spec.present = TRUE
         spec.fill = ' '
-        spec.align = 0
+        spec.align = 0x0
         spec.sign = '-'
         spec.width = 0
-        spec.typeLetter = 0
-        spec.groupSep = 0
+        spec.typeLetter = 0x0
+        spec.groupSep = 0x0
 
         int64 p = start
 
-        // Optional fill+align (2-char lookahead).
+        // When the second character is `<`, `>` or `^`, the first is the fill.
         IF (p + 1) < end THEN {
             char c0 = tmpl[p]
             char c1 = tmpl[p + 1]
@@ -187,7 +150,6 @@ CLASS Formatter {
             }
         }
 
-        // Optional align (1-char) if fill+align didn't match.
         IF (spec.align == 0) AND (p < end) THEN {
             char ac = tmpl[p]
             IF (ac == '<') OR (ac == '>') OR (ac == '^') THEN {
@@ -196,7 +158,6 @@ CLASS Formatter {
             }
         }
 
-        // Optional sign.
         IF p < end THEN {
             char sc = tmpl[p]
             IF (sc == '+') OR (sc == '-') THEN {
@@ -205,7 +166,6 @@ CLASS Formatter {
             }
         }
 
-        // Optional width (one or more decimal digits).
         WHILE p < end DO {
             char dc = tmpl[p]
             IF (dc >= '0') AND (dc <= '9') THEN {
@@ -217,10 +177,8 @@ CLASS Formatter {
             }
         }
 
-        // Optional grouping separator (I.F.iii(d)) — after width, before
-        // type. `,` and `_` are treated uniformly; Python forbids `,` on the
-        // radix types and Envzn deliberately does not, so `1_000` mirrors the
-        // literal separator the lexer already uses.
+        // A grouping separator, `,` or `_` (I.F.iii(d)). Unlike Python, `,`
+        // is allowed with the radix types too.
         IF p < end THEN {
             char gc = tmpl[p]
             IF (gc == ',') OR (gc == '_') THEN {
@@ -229,7 +187,6 @@ CLASS Formatter {
             }
         }
 
-        // Optional type letter.
         IF p < end THEN {
             char tc = tmpl[p]
             IF (tc == 'd') OR (tc == 'x') OR (tc == 'X') OR (tc == 'o')
@@ -243,21 +200,19 @@ CLASS Formatter {
         RETURN (spec, nextPos)
     }
 
-    /// Digits per group for a type letter: 4 for the radix letters (a
-    /// nibble), 3 for decimal and the default render.
+    /// Digits per group: 4 for x, X, o and b, otherwise 3.
     PRIVATE METHOD groupSizeFor(char typeLetter) RETURNS int32 {
         IF (typeLetter == 'x') OR (typeLetter == 'X')
                 OR (typeLetter == 'o') OR (typeLetter == 'b') THEN { RETURN (4) }
         RETURN (3)
     }
 
-    /// Insert `sep` every `size` digits of `digits`, counting from the RIGHT.
-    /// `digits` is the bare magnitude — no sign, no padding.
+    /// Inserts sep every size digits of an unsigned digit string, counting from the right.
     PRIVATE METHOD groupDigits(REFERENCE String digits, char sep, int32 size) RETURNS String {
         int64 n = digits->length()
         IF n <= size THEN { RETURN (digits->clone()) }
         DynamicString out := CREATE DynamicString()
-        // `lead` is the size of the first (left-most) group; the rest are full.
+        // lead is the size of the leftmost group; the rest are full.
         int64 lead = n - (((n - 1) / size) * size)
         int64 i = 0
         WHILE i < n DO {
@@ -272,39 +227,19 @@ CLASS Formatter {
         RETURN (out->toString())
     }
 
-    /// Apply the spec's width / fill / align to an already-rendered
-    /// value. `alignRightDefault` chooses the default alignment when
-    /// `spec.align == 0` — numbers default to right-align; everything
-    /// else defaults to left.
-    ///
-    /// String truncate-with-`...` for over-width strings is Phase 3c
-    /// scope; this version just renders the over-width string as-is
-    /// (no truncation).
+    /// Pads or cuts rendered to the spec's width; alignRightDefault (numbers) also keeps an over-wide value whole.
     PRIVATE METHOD applyWidth(REFERENCE String rendered, FormatSpec spec,
                                boolean alignRightDefault) RETURNS String {
-        // Owning-return note: `rendered` is a const _ev_unique<String>&
-        // at C++ (heap-class param lowering); to return it as an
-        // owning String we clone — the cost is one allocation, but
-        // the no-spec / no-width fastpaths are short enough that this
-        // is unmeasurable in V1. (A V2 optimization could thread a
-        // mutable-builder shape through to avoid the clone.)
+        // rendered is borrowed, so returning it unchanged costs a clone.
         IF NOT spec.present THEN { RETURN (rendered->clone()) }
         IF spec.width == 0 THEN { RETURN (rendered->clone()) }
         int64 currentLen = rendered->length()
-        // `FormatSpec.width` is a uint32 minimum; the layout arithmetic below is
-        // signed and measured against lengths, which are int64. Every uint32
-        // fits an int64, so the widening is exact and needs no branch.
         int64 specWidth = spec.width INTO int64
-        // Over-width handling per §4.4.4. Truncate-with-ellipsis is
-        // string-only — numeric renderers preserve their full digit
-        // string when over-width (the spec acts as a *minimum* for
-        // numbers). For string-like renders (alignRightDefault==FALSE):
-        // width ≥ 6 → first `width` chars + "..." (final = width+3);
-        // width < 6 → just the first `width` chars, no ellipsis.
+        // Over-wide: a right-aligned value stays whole; text is cut to the width, plus
+        // "..." when the width is 6 or more.
         IF currentLen > specWidth THEN {
             IF alignRightDefault THEN { RETURN (rendered->clone()) }
-            // width provably valid here (currentLen > specWidth), so the
-            // substring range never trips its precondition check.
+            // currentLen > specWidth, so the range is valid.
             String prefix := rendered->substring(0, specWidth)
             IF specWidth < 6 THEN { RETURN (prefix) }
             DynamicString cut := CREATE DynamicString(specWidth + 3)
@@ -331,7 +266,7 @@ CLASS Formatter {
         RETURN (result->toString())
     }
 
-    /// Append `c` to `out`, `count` times.
+    /// Appends c to out count times.
     PRIVATE METHOD appendPad(MUTABLE REFERENCE DynamicString out, char c, int64 count) {
         int64 i = 0
         WHILE i < count DO {
@@ -340,8 +275,7 @@ CLASS Formatter {
         }
     }
 
-    /// `digits` with a leading `sign` character — the `-` of a negative value
-    /// or the `+` that `:+` asks for.
+    /// Returns digits with sign in front.
     PRIVATE METHOD withSign(char sign, REFERENCE String digits) RETURNS String {
         DynamicString out := CREATE DynamicString(digits->length() + 1)
         out->append(sign)
@@ -349,10 +283,7 @@ CLASS Formatter {
         RETURN (out->toString())
     }
 
-    /// Convert an unsigned 64-bit value to a base-N digit string,
-    /// where N is determined by `typeLetter`: 'd' → 10, 'x'/'X' →
-    /// 16, 'o' → 8, 'b' → 2. Case-folds digits for 'X'. Zero
-    /// renders as "0".
+    /// Returns value's digits in the base typeLetter names: x and X 16 (X upper case), o 8, b 2, otherwise 10.
     PRIVATE METHOD unsignedToBase(uint64 value, char typeLetter) RETURNS String {
         uint64 base = 10
         boolean upper = FALSE
@@ -389,20 +320,15 @@ CLASS Formatter {
         RETURN (tmp->toString())
     }
 
-    /// Render a signed integer with optional base override and sign
-    /// handling. `value` is widened to int64 by the caller. The
-    /// type letter ('d'/'x'/'X'/'o'/'b' or 0 for default) picks the
-    /// base; `spec.sign` adds '+' on non-negatives when set to '+'.
+    /// Renders a signed integer by the spec's type, grouping and sign; `+` marks a non-negative value.
     PRIVATE METHOD renderSignedInt(int64 value, FormatSpec spec) RETURNS String {
         char typeLetter = spec.typeLetter
-        IF typeLetter == 's' THEN { typeLetter = 0 }
+        IF typeLetter == 's' THEN { typeLetter = 0x0 }
         boolean isNeg = value < 0
         uint64 absVal = 0
         IF isNeg THEN {
-            // Negate via uint64 to cover INT64_MIN cleanly: `toUint64` is the
-            // full-width reinterpretation, so the magnitude of INT64_MIN survives
-            // where a signed negate would overflow.
-            absVal = FOREIGN::ev_convert_i64_to_u64(-1 * value)
+            // -1 - value is |value| - 1, which fits int64 even at INT64_MIN; the + 1 happens in uint64.
+            absVal = FOREIGN::ev_convert_i64_to_u64(-1 - value) + 1
         }
         ELSE {
             absVal = FOREIGN::ev_convert_i64_to_u64(value)
@@ -416,11 +342,10 @@ CLASS Formatter {
         RETURN (digits)
     }
 
-    /// Render an unsigned integer with optional base override. Sign
-    /// is a no-op (unsigned values are always non-negative).
+    /// Renders an unsigned integer by the spec's type and grouping; the sign is ignored.
     PRIVATE METHOD renderUnsignedInt(uint64 value, FormatSpec spec) RETURNS String {
         char typeLetter = spec.typeLetter
-        IF typeLetter == 's' THEN { typeLetter = 0 }
+        IF typeLetter == 's' THEN { typeLetter = 0x0 }
         String digits := unsignedToBase(value, typeLetter)
         IF spec.groupSep != 0 THEN {
             digits := groupDigits(digits, spec.groupSep, groupSizeFor(typeLetter))
@@ -428,8 +353,7 @@ CLASS Formatter {
         RETURN (digits)
     }
 
-    /// 128-bit base conversion — mirror of `unsignedToBase(uint64)` for
-    /// the value primitives that exceed 64 bits (no libc print path).
+    /// As unsignedToBase, for uint128.
     PRIVATE METHOD unsignedToBase128(uint128 value, char typeLetter) RETURNS String {
         uint128 base = 10
         boolean upper = FALSE
@@ -466,15 +390,16 @@ CLASS Formatter {
         RETURN (tmp->toString())
     }
 
+    /// As renderSignedInt, for int128.
     PRIVATE METHOD renderSignedInt128(int128 value, FormatSpec spec) RETURNS String {
         char typeLetter = spec.typeLetter
-        IF typeLetter == 's' THEN { typeLetter = 0 }
+        IF typeLetter == 's' THEN { typeLetter = 0x0 }
         boolean isNeg = value < 0
         uint128 absVal = 0
         IF isNeg THEN {
-            // Full-width mask = the reinterpretation, so INT128_MIN's magnitude
-            // survives (see renderSignedInt's int64 twin above).
-            absVal = (-1 * value) BAND 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+            // -1 - value is |value| - 1, which fits int128 even at INT128_MIN; the full-width mask
+            // makes it unsigned, and the + 1 happens in uint128.
+            absVal = ((-1 - value) BAND 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF) + 1
         }
         ELSE {
             absVal = value BAND 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
@@ -488,9 +413,10 @@ CLASS Formatter {
         RETURN (digits)
     }
 
+    /// As renderUnsignedInt, for uint128.
     PRIVATE METHOD renderUnsignedInt128(uint128 value, FormatSpec spec) RETURNS String {
         char typeLetter = spec.typeLetter
-        IF typeLetter == 's' THEN { typeLetter = 0 }
+        IF typeLetter == 's' THEN { typeLetter = 0x0 }
         String digits := unsignedToBase128(value, typeLetter)
         IF spec.groupSep != 0 THEN {
             digits := groupDigits(digits, spec.groupSep, groupSizeFor(typeLetter))
@@ -498,12 +424,7 @@ CLASS Formatter {
         RETURN (digits)
     }
 
-    /// Render a single byte (0..255) in the base named by `typeLetter`,
-    /// zero-padded to the natural byte-width for that base: 2 for
-    /// `x`/`X`, 3 for `o`, 8 for `b`. Decimal (`d`) returns the
-    /// unpadded digit string. Per stdio-spec §4.4.1, this is the
-    /// per-byte cell of the binary / ByteBuffer / DynamicByteBuffer
-    /// renderers when a type-letter override is in effect.
+    /// Renders one byte in typeLetter's base, zero-padded to 2 digits for hex, 3 for octal and 8 for binary; decimal is unpadded.
     PRIVATE METHOD byteToBase(uint64 b, char typeLetter) RETURNS String {
         String digits := unsignedToBase(b, typeLetter)
         int64 width = 0
@@ -521,15 +442,11 @@ CLASS Formatter {
         RETURN (padded->toString())
     }
 
-    /// Render every byte of `bb` in the base named by `typeLetter`,
-    /// packed without separators for `x`/`X`/`o`/`b`, and
-    /// space-separated for `d` (stdio-spec §4.4.1). The caller is
-    /// responsible for gating this only when `typeLetter` is one of
-    /// `d`/`x`/`X`/`o`/`b`.
+    /// Renders every byte of bb with byteToBase: packed, or space-separated for d.
     PRIVATE METHOD renderBufferTyped(REFERENCE ByteBuffer bb, char typeLetter) RETURNS String {
         DynamicString out := CREATE DynamicString()
         int64 n = bb->size()
-        int32 i = 0
+        int64 i = 0
         WHILE i < n DO {
             uint64 b = 0
             binary one = bb[i]
@@ -544,11 +461,7 @@ CLASS Formatter {
         RETURN (out->toString())
     }
 
-    /// Render one argument (stdio-spec.md §4.2, format-argument-design §6). The
-    /// spec (when `present`) governs width / fill / align / sign and the
-    /// type-letter overrides. The argument is read in place: a text argument
-    /// is borrowed, never copied, and nothing here allocates per argument
-    /// beyond the rendered text.
+    /// Renders one argument by its kind and the spec; a text argument is read in place.
     PRIVATE METHOD renderArg(REFERENCE FormatArgument a, FormatSpec spec) RETURNS String {
         MATCH a->kindOf() {
             WHEN STRING: {
@@ -557,9 +470,7 @@ CLASS Formatter {
             WHEN DYNAMIC_STRING: {
                 RETURN (applyWidth(a->asDynamicString()->toString(), spec, FALSE))
             }
-            // Signed ints of every width up to 64 bits arrive widened to int64,
-            // unsigned to uint64 (FormatKind), and render through the same two
-            // functions they always did.
+            // Integers up to 64 bits arrive widened to int64 or uint64.
             WHEN INT: {
                 RETURN (applyWidth(renderSignedInt(a->asInt(), spec), spec, TRUE))
             }
@@ -572,28 +483,23 @@ CLASS Formatter {
             WHEN UINT128: {
                 RETURN (applyWidth(renderUnsignedInt128(a->asUint128(), spec), spec, TRUE))
             }
-            // A float32 renders by its own shortest round-trip, a float64 by its;
-            // a sign prefix on a non-negative value when `:+`.
+            // Each float width renders its own shortest round-trip text.
             WHEN FLOAT: {
-                String r := ""
-                boolean nonNegative = FALSE
-                IF a->widthOf() == 32 THEN {
-                    float32 f32 = a->asFloat32()
-                    r := f32 INTO String
-                    nonNegative = f32 >= 0
-                }
-                ELSE {
-                    float64 f64 = a->asFloat()
-                    r := f64 INTO String
-                    nonNegative = f64 >= 0
-                }
-                IF (spec.sign == '+') AND nonNegative THEN { r := withSign('+', r) }
+                float64 f64 = a->asFloat()
+                String r := f64 INTO String
+                IF (spec.sign == '+') AND (f64 >= 0) THEN { r := withSign('+', r) }
+                RETURN (applyWidth(r, spec, TRUE))
+            }
+            WHEN FLOAT32: {
+                float32 f32 = a->asFloat32()
+                String r := f32 INTO String
+                IF (spec.sign == '+') AND (f32 >= 0) THEN { r := withSign('+', r) }
                 RETURN (applyWidth(r, spec, TRUE))
             }
             WHEN BOOLEAN: {
                 RETURN (applyWidth(a->asBoolean() INTO String, spec, FALSE))
             }
-            // char — the character; `:d` renders the code point as a decimal.
+            // `:d` renders a char's code point as a number.
             WHEN CHAR: {
                 char cv = a->asChar()
                 IF spec.typeLetter == 'd' THEN {
@@ -602,8 +508,7 @@ CLASS Formatter {
                 }
                 RETURN (applyWidth(cv INTO String, spec, FALSE))
             }
-            // binary — one byte. A `:x/:X/:o/:b/:d` type letter overrides the
-            // Formatter's BinaryMode for this placeholder (stdio-spec §4.4.1).
+            // A type letter x, X, o, b or d overrides the BinaryMode.
             WHEN BINARY: {
                 binary bin = a->asBinary()
                 String r := ""
@@ -630,8 +535,7 @@ CLASS Formatter {
             WHEN DYNAMIC_BYTE_BUFFER: {
                 RETURN (renderBuffer(a->asDynamicByteBuffer()->toByteBuffer(), spec))
             }
-            // number / complex / decimal128 render as their text, aligned as
-            // text — the form they always had in a format call.
+            // number, complex and decimal128 align as text.
             WHEN NUMBER: {
                 RETURN (applyWidth(a->asNumber() INTO String, spec, FALSE))
             }
@@ -654,10 +558,7 @@ CLASS Formatter {
         UNREACHABLE! => "renderArg: every FormatKind is an arm of the MATCH above"
     }
 
-    /// A ByteBuffer — the same type-letter override rule as `binary`: packed (no
-    /// inter-byte separator) for `:x/:X/:o/:b`, space-separated decimal for `:d`.
-    /// The default follows the instance's BinaryMode; HEX_SPACED is the
-    /// canonical "DE AD BE" form (stdio-spec §4.4.1).
+    /// Renders a ByteBuffer by its type letter if any, otherwise by the BinaryMode.
     PRIVATE METHOD renderBuffer(REFERENCE ByteBuffer bb, FormatSpec spec) RETURNS String {
         String r := ""
         char tl2 = spec.typeLetter
@@ -680,11 +581,7 @@ CLASS Formatter {
         RETURN (applyWidth(r, spec, TRUE))
     }
 
-    /// A Formattable object's own text. Building a FormatArgument cannot fail, and
-    /// neither may rendering one: a `toString()` that PANICs with any of the
-    /// kernel's errors renders `[??]` (format-argument-design §3). Envzn has no
-    /// RECOVER for all(E4016), so an error a module defines itself still
-    /// unwinds.
+    /// Returns f->toString(), or "[??]" when it raises a kernel error; there is no catch-all RECOVER (E4016).
     PRIVATE METHOD renderFormattable(REFERENCE Formattable f) RETURNS String {
         String r := "[??]"
         TRY {

@@ -1,4 +1,4 @@
-# compiler/build_staleness.py
+# compiler/driver/build_staleness.py
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -13,8 +13,7 @@ recompiled wholesale. That is tolerable for one module and wrong for a workspace
 The rule is the classic one — *a target is stale if any input is newer than it* — but
 "input" and "target" both have non-obvious members here, and getting either set wrong
 produces a build that silently does nothing. The five cases below are the ones that
-bite; they are settled design (see
-`docs/specifications-drafted/epm-build-integration-design.md` §3.1c), not guesses.
+bite; they are settled, not guesses.
 
 1.  **A library has TWO targets.** `<out_dir>/lib<name>.dylib` *and* the `--install`
     copy staged into the libs dir, which is what dependents actually read. Checking only
@@ -58,7 +57,13 @@ from pathlib import Path
 
 
 def _mtime(p: Path) -> float:
-    """Modification time, or -1.0 if the path does not exist or cannot be read.
+    """Does:    reads a path's modification time.
+    When:    _newest, for every input, and is_current, for every target and the stamp.
+    Expects: p: any path.
+    Returns: the mtime in seconds.
+    Mutates: nothing.
+    Fails:   returns -1.0 when the path does not exist or cannot be read.
+    Errors:  never.
 
     Missing INPUTS are ignored (-1 never wins a max); a missing TARGET is handled by
     the caller, which treats it as an outright rebuild rather than a timestamp.
@@ -70,7 +75,16 @@ def _mtime(p: Path) -> float:
 
 
 def _newest(paths, *, _skip_missing: bool = True) -> tuple[float, Path | None]:
-    """The newest mtime across `paths`, with the path that carried it."""
+    """Does:    finds the newest mtime across `paths`, with the path that carried it.
+    When:    compiler_sources, over the compiler package, and is_current, over the inputs.
+    Expects: paths: an iterable of paths, missing ones allowed. _skip_missing: unused;
+             a missing path is always skipped, since its -1.0 never wins.
+    Returns: (newest mtime, its path); (-1.0, None) when `paths` is empty or every path
+             is missing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an OSError from iterating `paths` (a glob) propagates.
+    """
     best = -1.0
     who: Path | None = None
     for p in paths:
@@ -83,7 +97,18 @@ def _newest(paths, *, _skip_missing: bool = True) -> tuple[float, Path | None]:
 def module_targets(
     out_dir: Path, name: str, target_kind: str, shared_lib_name: str, libs_dir: Path | None
 ) -> list[Path]:
-    """Every artifact a successful build of this module must leave behind.
+    """Does:    lists every artifact a successful build of this module must leave behind.
+    When:    driver/module_build.compile_module, before deciding whether the module is current; also
+             tests/test_build_staleness.py.
+    Expects: out_dir: the module's output directory. name: the module's name.
+             target_kind: the manifest `target`. shared_lib_name: the platform's library
+             file name. libs_dir: the libs directory when --install is on, else None.
+    Returns: the library (for "shared_library") or the executable `name` (any other
+             kind), then `<name>.headers` and `<name>.evir` in out_dir; with libs_dir,
+             also the staged `.headers`, `.hpp`, `.evir` and, for a library, the library.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     `libs_dir` is None when --install is off, in which case the staged copies are not
     this build's responsibility and must not be demanded (case 1 applies only when the
@@ -107,7 +132,7 @@ def module_targets(
     # It was omitted here while being staged by `--install` and listed in the
     # plan's `stage` set, so deleting it left every layer content: evc called
     # the module current, epm skipped a source it could not see, and the gap
-    # persisted until something downstream tried to read it. (2026-09-04.)
+    # persisted until something downstream tried to read it.
     targets.append(out_dir / f"{name}.evir")
     if libs_dir is not None:
         targets.append(libs_dir / f"{name}.headers")
@@ -119,7 +144,15 @@ def module_targets(
 
 
 def module_inputs(folder: Path, ev_files, manifest_paths) -> list[Path]:
-    """Every file whose change must trigger a rebuild.
+    """Does:    lists every file whose change must trigger a rebuild.
+    When:    driver/module_build.compile_module, before deciding whether the module is current; also
+             tests/test_build_staleness.py.
+    Expects: folder: the module folder (unused, see below). ev_files: the module's `.ev`
+             files. manifest_paths: its manifest and entrypoint files.
+    Returns: the `.ev` files followed by the manifest paths, as one list.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     Deliberately NOT the module directory. Directory mtime was the first answer to
     case 3 (a deletion leaves no newer file) and it is wrong for a FLAT module, where
@@ -136,12 +169,26 @@ def module_inputs(folder: Path, ev_files, manifest_paths) -> list[Path]:
 
 
 def stamp_path(out_dir: Path, name: str) -> Path:
-    """Where the build-completion stamp for `name` lives."""
+    """Does:    names the file of the build-completion stamp for `name`.
+    When:    write_stamp, and driver/module_build.compile_module, handing is_current its stamp.
+    Expects: out_dir: the module's output directory. name: the module's name.
+    Returns: `<out_dir>/<name>.buildstamp`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return out_dir / f"{name}.buildstamp"
 
 
 def write_stamp(out_dir: Path, name: str) -> None:
-    """Record that a build of `name` FINISHED, now.
+    """Does:    records that a build of `name` FINISHED, now, as an empty stamp file.
+    When:    driver/module_build.compile_module, after a successful build.
+    Expects: out_dir: the module's output directory. name: the module's name.
+    Returns: nothing.
+    Mutates: writes `<out_dir>/<name>.buildstamp`, empty, so its mtime is now.
+    Fails:   does nothing when the stamp cannot be written: that costs incrementality,
+             never correctness, since is_current then compares artifacts.
+    Errors:  never.
 
     Exists because the emitted artifacts cannot answer that question. They are
     written through `write_if_changed`, which deliberately does not touch a file
@@ -153,7 +200,7 @@ def write_stamp(out_dir: Path, name: str) -> None:
     that leaves output identical, the compiler is forever newer than an artifact
     whose mtime is pinned in the past, so the module is stale on every build and
     never converges. Correct output, no incrementality, and silent — the build
-    is right, it is just doing all the work again, every time. (2026-09-04.)
+    is right, it is just doing all the work again, every time.
 
     A stamp separates the two facts a timestamp was being asked to carry at once:
     the ARTIFACTS answer "does the output exist", and the STAMP answers "when did
@@ -169,12 +216,29 @@ def write_stamp(out_dir: Path, name: str) -> None:
 
 
 def sidecar_path(out_dir: Path, name: str) -> Path:
-    """Where the recorded source set for `name` lives."""
+    """Does:    names the file holding the recorded source set for `name`.
+    When:    write_sources and sources_changed.
+    Expects: out_dir: the module's output directory. name: the module's name.
+    Returns: `<out_dir>/<name>.sources`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return out_dir / f"{name}.sources"
 
 
 def write_sources(out_dir: Path, name: str, ev_files) -> None:
-    """Record the source set this build consumed, one path per line.
+    """Does:    records the source set this build consumed, one resolved path per line,
+             sorted.
+    When:    driver/module_build.compile_module, after a successful build;
+             also tests/test_build_staleness.py.
+    Expects: out_dir: the module's output directory. name: the module's name. ev_files:
+             the `.ev` files the build read.
+    Returns: nothing.
+    Mutates: writes `<out_dir>/<name>.sources`.
+    Fails:   does nothing when the file cannot be written: the next build reads nothing,
+             finds a mismatch, and rebuilds.
+    Errors:  never.
 
     Written AFTER a successful build, beside the artifacts, so a failed build leaves
     the previous record intact and the next run still sees itself as stale.
@@ -189,9 +253,19 @@ def write_sources(out_dir: Path, name: str, ev_files) -> None:
 
 
 def sources_changed(out_dir: Path, name: str, ev_files) -> str:
-    """ "" if the source set matches what the last successful build recorded.
+    """Does:    compares the current source set with the one the last successful build
+             recorded.
+    When:    driver/module_build.compile_module, deciding whether the module is current; also
+             tests/test_build_staleness.py.
+    Expects: out_dir: the module's output directory. name: the module's name. ev_files:
+             the module's current `.ev` files.
+    Returns: "" when the sets match; otherwise a reason naming a removed file (checked
+             first) or an added one, the first in sorted order.
+    Mutates: nothing.
+    Fails:   returns "no recorded source set (...)" when the record cannot be read.
+    Errors:  never.
 
-    Otherwise a reason naming a file that appeared or vanished. This is case 3 done
+    This is case 3 done
     exactly: an ADDED file would also be caught by its own mtime, but a REMOVED one
     leaves no trace in any timestamp — the emitted C++ still reflects a class whose
     source is gone.
@@ -212,7 +286,18 @@ def sources_changed(out_dir: Path, name: str, ev_files) -> str:
 
 
 def dependency_artifacts(dep_dirs) -> list[Path]:
-    """The artifacts of each DIRECT dependency, including the kernel.
+    """Does:    lists the artifacts of each DIRECT dependency, as staleness inputs.
+    When:    driver/module_build.compile_module, building the input list;
+             also tests/test_build_staleness.py.
+    Expects: dep_dirs: an iterable of (name, artifact_dir), described below.
+    Returns: per dependency, `<name>.headers`, `<name>.hpp`, `<name>.evir`,
+             `lib<name>.dylib` and `lib<name>.so`, whether or not each exists (a missing
+             input never wins the newest-mtime comparison).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The kernel is not listed here; kernel_artifacts names it.
 
     `dep_dirs` is an iterable of (name, artifact_dir) — for a path dependency the dir is
     the dep's own `build/` (or its root, flat-layout); for a libs-dir dependency every
@@ -236,7 +321,16 @@ def dependency_artifacts(dep_dirs) -> list[Path]:
 def kernel_artifacts(
     kernel_dir: Path, *, artifact_dir: Path | None = None, prelude_dir: Path | None = None
 ) -> list[Path]:
-    """The kernel's artifacts — a dependency of EVERY module, named explicitly.
+    """Does:    lists the kernel's artifacts — a dependency of EVERY module, named explicitly.
+    When:    driver/module_build.compile_module, building the input list;
+             also tests/test_build_staleness.py.
+    Expects: kernel_dir: the kernel directory. artifact_dir, prelude_dir: the split
+             kernel's `build/` and `native/`, each defaulting to kernel_dir.
+    Returns: `ENVZN.headers`, `ENVZN.hpp` (from prelude_dir), `libENVZN.dylib`,
+             `libENVZN.so`, then every `EV_*.hpp` in artifact_dir, sorted.
+    Mutates: nothing.
+    Fails:   never quietly; see the caller contract below.
+    Errors:  OSError when the artifact directory cannot be read, deliberately let out.
 
     The per-class `EV_*.hpp` headers are included: they are emitted from the kernel's
     `.ev` sources, so a kernel change that alters one must rebuild every consumer whose
@@ -267,7 +361,14 @@ def kernel_artifacts(
 
 
 def compiler_sources(compiler_pkg_dir: Path) -> list[Path]:
-    """The compiler's own `.py` files — an input to EVERY module it builds.
+    """Does:    finds the compiler's newest `.py` file — an input to EVERY module it builds.
+    When:    driver/module_build.compile_module, building the input list, with the compiler package
+             directory; also tests/test_build_staleness.py.
+    Expects: compiler_pkg_dir: the compiler package directory.
+    Returns: a one-element list holding the newest `.py` file under it, recursively.
+    Mutates: nothing.
+    Fails:   returns [] when there is no `.py` file or the walk raises OSError.
+    Errors:  never.
 
     A compiler change can alter emitted C++, so a module built by the old compiler is
     stale even though none of its own sources moved. Treating the package as an input
@@ -289,13 +390,22 @@ def compiler_sources(compiler_pkg_dir: Path) -> list[Path]:
 
 
 def schema_changed(targets) -> str:
-    """A reason when an `.evir` among `targets` was written under another EvIR
-    schema than this compiler's, else "".
+    """Does:    checks every existing `.evir` among `targets` against this compiler's EvIR
+             schema hash.
+    When:    driver/module_build.compile_module, beside the timestamp check; a reason here
+             overrides a current verdict.
+    Expects: targets: the module's target paths.
+    Returns: "" when every existing `.evir` matches; otherwise a reason naming the first
+             that was written under another schema or is in a retired format.
+    Mutates: nothing.
+    Fails:   returns a reason, not an exception, for an unreadable header (EvirFormatError).
+             A missing `.evir` is skipped.
+    Errors:  none of its own; any other error from reading a header propagates.
 
     No timestamp can see this. A sidecar from another compiler — the PROD tree after
     a DEV build, or the reverse — can be NEWER than every input and still be in a
     format this compiler refuses (E9042 at the first consumer). The format's identity
-    is its schema hash (`serialize.schema_hash`, since 2026-10-29), and every head seal
+    is its schema hash (`serialize.schema_hash`), and every head seal
     carries it, so the content answers what the clock cannot: a sidecar under another
     hash is stale, and the module is rebuilt instead of handing its consumers a file
     they cannot read."""
@@ -318,14 +428,24 @@ def schema_changed(targets) -> str:
 
 
 def is_current(targets, inputs, stamp: Path | None = None) -> tuple[bool, str]:
-    """(True, "") when every target exists and no input is newer than the build.
+    """Does:    decides whether a module's artifacts are current.
+    When:    driver/module_build.compile_module, before it rebuilds;
+             also tests/test_build_staleness.py.
+    Expects: targets: the artifacts the build must leave. inputs: every file whose change
+             forces a rebuild. stamp: the build-completion stamp, or None.
+    Returns: (True, "") when every target exists and no input is newer than the build;
+             otherwise (False, a reason naming the file that forced the rebuild): no
+             targets declared, a missing target, a missing stamp, or a newer input.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     TWO QUESTIONS, two sources. Every target must EXIST — a deleted library is
-    stale however recently anything was built. But "when was this built" is read
-    from the completion `stamp`, not from the artifacts: they go through
-    `write_if_changed` and stop advancing when their content is unchanged, so
-    using them as the clock made a module permanently stale after any compiler
-    edit that left output identical. See `write_stamp`.
+    stale however recently anything was built. But "when was this built" is read from
+    the completion `stamp`, not from the artifacts: they go through `write_if_changed`
+    and stop advancing when their content is unchanged, so using them as the clock made
+    a module permanently stale after any compiler edit that left output identical. See
+    `write_stamp`.
 
     Without a stamp — an older tree, or a build that could not write one — this
     falls back to the oldest artifact, which is the behaviour that predates it:

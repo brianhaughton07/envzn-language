@@ -24,16 +24,50 @@ _CONCURRENT = frozenset({"ConcurrentStmt"})
 
 
 def prove_concurrency(program, context) -> None:
-    """Vouch for every PARALLEL inside a CONCURRENT, every call that is not a wait,
-    and every field read that is not a Mutex's `data`."""
+    """Does:    vouches the concurrency claims the structure alone proves: a PARALLEL inside a
+             CONCURRENT, a field read that is neither a Mutex's `data` nor a guarded field, and a
+             method call that is not `wait`/`waitFor`.
+    When:    the analyzer pipeline's concurrency_proofs pass (pipeline_definition), once the verdict
+             ledger is open; tests/test_concurrency_proofs.py.
+    Expects: program: the analyzed Program, carrying its verdict ledger and proven types. context:
+             the analysis context, whose node_index lists the ParallelStmt, FieldAccess and
+             MethodCallExpr nodes.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: INSIDE_CONCURRENT, MUTEX_DATA_IN_SYNCHRONIZED and
+             CXXCONDVAR_WAIT_MUTEX are discharged on the nodes that meet them.
+    Fails:   does nothing when no ledger is open. A `data` read whose receiver is unproven, has no
+             declaration, or is a Mutex (seen through one REFERENCE) stays owed, as does a METHOD's
+             read of a field its class guards (mutex_data_access_diagnostics._guarded_fields) and
+             every `wait`/`waitFor` call.
+    Errors:  never.
+    """
     node_index = context.node_index
     for entry in node_index.nodes_of_kind("ParallelStmt"):
         if entry.has_ancestor_of_kind(_CONCURRENT):
             vouch(program, entry.node, owed.INSIDE_CONCURRENT, _RULE)
-    # Mutex[T].data is the one guarded field: any other field read is not it.
+    # Mutex[T].data and a guarded field read in a METHOD are the guarded reads: any
+    # other field read is not one. A guarded field's read is left for the mutex
+    # data-access pass, which proves it only inside SYNCHRONIZED.
     from compiler.analyze.acceptance.proof import is_proven, proven_type
+    from compiler.analyze.mutex_data_access_diagnostics import _guarded_fields
+    from compiler.common.ast_nodes import ClassDecl, MethodDecl, SelfRef
 
+    guarded_by_class: list[tuple[object, frozenset[str]]] = []
     for entry in node_index.nodes_of_kind("FieldAccess"):
+        chain = entry.declaration_chain
+        if (
+            isinstance(entry.node.obj, SelfRef)
+            and len(chain) >= 2
+            and isinstance(chain[-1], MethodDecl)
+            and isinstance(chain[-2], ClassDecl)
+        ):
+            cls = chain[-2]
+            guarded = next((g for owner, g in guarded_by_class if owner is cls), None)
+            if guarded is None:
+                guarded = _guarded_fields(cls)
+                guarded_by_class.append((cls, guarded))
+            if entry.node.field in guarded:
+                continue
         receiver = proven_type(program, entry.node.obj)
         if receiver is not None and receiver.kind.name == "REFERENCE" and receiver.args:
             receiver = receiver.args[0]

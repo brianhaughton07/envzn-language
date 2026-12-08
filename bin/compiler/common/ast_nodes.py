@@ -11,11 +11,12 @@
 #   Pure dataclass definitions for every AST node produced by the parser
 #   and consumed by the analyzer / emitter — expressions, statements,
 #   declarations — plus the module-system metadata dataclasses
-#   (`ModuleManifest`, `EntryPoint`, `Dependency`, etc.). No behavior;
-#   this file is data shapes only.
+#   (`ModuleManifest`, `EntryPoint`, `Dependency`, etc.). Mostly data
+#   shapes; the behavior is small node helpers (nid stamping, qualifier
+#   questions, derived properties) that every stage shares.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   The parser (`compiler.parser`) is the sole producer. Every analyzer
+#   The parser (`compiler.parse.parser`) is the sole producer. Every analyzer
 #   pass and the emitter pattern-match on these dataclass shapes. Forward
 #   references between nodes resolve under `from __future__ import
 #   annotations`, which is why each `Expr` / `Stmt` union is declared at
@@ -24,14 +25,14 @@
 #   Most fields carry plain Python types; class-instance references between
 #   nodes use `object` rather than precise unions to avoid forward-ref
 #   gymnastics. Many fields carry phase / version markers
-#   (`return_is_pipe`, `is_mutable_reference`, `is_brace`, `is_storage`)
+#   (`return_is_pipe`, `is_mutable_reference`, `is_storage`)
 #   so analyzer passes that arrived after the parser shape stabilised can
 #   still introspect on what the source actually said vs. what it lowered
 #   to.
 #
 #   Multi-INIT support: `ClassDecl.extra_inits` holds additional
-#   constructor overloads beyond the primary `init`; iterators in
-#   analyzer_support's `_all_inits()` walk `[init] + extra_inits` in
+#   constructor overloads beyond the primary `init`; iterators such as
+#   `analyze/support._all_inits()` walk `[init] + extra_inits` in
 #   source order.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
@@ -46,80 +47,67 @@
 #   source token.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
+#   ClassKind                         — REGULAR / SINGLETON / NAMESPACE / VALUE_CLASS
+#
+#   Node identity
+#     _next_nid() / restamp_nids(node) / origin_nid(node)
+#     type_by_nid(expr_types, node)   — read the nid-keyed type side-table
+#     _NodeMeta                       — the shared source-file / span base
+#
 #   Type-machinery nodes
-#     IntDim                          — fixed-array dim from INT_LIT
-#     ConstDim                        — fixed-array dim from CONSTANT name
-#     TypeRef                         — qualified type reference (with
-#                                       optional / array / namespace /
-#                                       parametric / reference / adjective
-#                                       markers)
-#     Param                           — method parameter (type,
-#                                       variadic, is_reference,
-#                                       is_mutable_reference, owns)
+#     IntDim, ConstDim                — fixed-array dims
+#     TypeRef                         — qualified type reference and its markers
+#     Param                           — method parameter
 #
 #   Expression nodes
-#     StringLit, IntLit, FloatLit, BoolLit, CharLit
-#     VarRef, SelfRef
-#     BinaryExpr, UnaryExpr
-#     FieldAccess, MethodCallExpr
-#     OpaqueReceiver                  — V1 Part G `opaque[T]` receiver
-#     PipeResultExpr                  — `$=`, `$!`, `$#` pipe slots
-#     CreateExpr, IndexExpr, ArrayLit
-#     EmptyLit, NoneLit, StatusLit
-#     IsStatusExpr, IsValidExpr
-#     LambdaExpr
+#     StringLit, IntLit, BinaryLit, FloatLit, BoolLit, CharLit, ComplexLit
+#     VarRef, IdentityExpr, SelfRef
+#     BinaryExpr, UnaryExpr, DuplicateExpr, LayoutOfExpr
+#     ArrayCellExpr, array_cell_element(cls)
+#     ConvertExpr, FieldAccess, MethodCallExpr, OpaqueReceiver, PipeResultExpr
+#     CreateExpr, IndexExpr, MultiIndexExpr, ArrayLit
+#     EmptyLit, NoneLit, StatusLit, IsStatusExpr, IsValidExpr
+#     LambdaExpr, ForeignBlockExpr
 #     Expr                            — union of every expression node
 #
 #   Statement nodes
-#     ReturnStmt
-#     VarDecl, AssignStmt, SelfAssignStmt, IndexedAssignStmt
-#     WhenImplementsStmt              — compile-time type-param branch
-#     IfClause, IfStmt
-#     WhileStmt, SynchronizedStmt, ConcurrentStmt
-#     ForStmt, ForInStmt, ForEachStmt, LoopIterStmt, CStyleForStmt
-#     WhenClause, MatchStmt
-#     ForeignBlockExpr, ForeignBlockStmt
-#     AssertStmt
+#     ReturnStmt, VarDecl, AssignStmt, SelfAssignStmt, IndexedAssignStmt
+#     WhenImplementsStmt, IfClause, IfStmt
+#     WhileStmt, SynchronizedStmt, ConcurrentStmt, UnsafeStmt, ParallelStmt
+#     ForStmt, WhenClause, MatchStmt
+#     ForInStmt, ForEachStmt, NdForEachStmt, LoopIterStmt, CStyleForStmt
+#     ForeignBlockStmt, AssertStmt, UnreachableStmt, SnapshotStmt, StacktraceStmt
 #     SuperInitStmt, ExprStmt, PanicStmt, BreakStmt, ContStmt
-#     WhenValueClause, ValueMatchStmt
-#     RecoverClause, TryStmt
+#     WhenValueClause, ValueMatchStmt, RecoverClause, TryStmt
 #     MultiReturnStmt, MultiAssignStmt
 #     BlockStmt, UntilStmt, DoWhileStmt, RepeatStmt
 #     Stmt                            — union of every statement node
 #
 #   Declaration nodes
-#     FieldDecl                       — class field (incl. CONSTANT, FOREIGN,
-#                                       REFERENCE, MUTABLE REFERENCE markers)
-#     InitDecl                        — INIT() constructor
-#     MethodDecl                      — METHOD (incl. AUTO / MODIFY / FINAL /
-#                                       ABSTRACT / OVERRIDE / pipe-return)
-#     ClassDecl                       — CLASS (incl. SINGLETON, type_params,
-#                                       extra_inits, cleanup, is_forward_decl)
-#     EnumDecl                        — ENUM
-#     MethodSig                       — INTERFACE method declaration
-#     ForeignDecl                     — FOREIGN BIND function (V1 Part E)
-#     ForeignConstantDecl             — FOREIGN BIND CONSTANT (V1 Part E)
-#     ForeignTypeBindDecl             — FOREIGN_TYPE BIND (V1 Part E)
-#     InterfaceDecl                   — INTERFACE
-#     StructDecl                      — STRUCT (incl. nested_decls,
-#                                       type_params)
-#     GroupDecl                       — GROUP
-#     PrimitiveDecl                   — PRIMITIVE block (V1 Part G; doc-only)
-#     Program                         — top-level container; carries
-#                                       symbols, expr_types, language_version
-#                                       side tables for analyzer passes
+#     FieldDecl, InitDecl, MethodDecl
+#     ConstraintAtom, ConstraintConjunction, TypeConstraint, Qualifier
+#     qualifier_forces_all_blittable / qualifier_param_admits_owning /
+#     qualifier_pins_param_to_primitive
+#     ClassDecl, EnumDecl, MethodSig
+#     ForeignDecl, AliasDecl, ForeignConstantDecl, ForeignTypeBindDecl
+#     InterfaceDecl, StructDecl, UnionDecl, GroupDecl, PrimitiveDecl
+#     ConversionOp, ConversionsDecl
+#     Program                         — top-level container; carries symbols,
+#                                       expr_types and the analyzer's side tables
 #
 #   Module-system metadata
 #     ModuleManifest                  — parsed `<ModuleName>.json`
-#     EntryPoint                      — parsed `entrypoint.json`
+#     EntryPoint, CommandSpec, OptionSpec — parsed `entrypoint.json`
 #     Dependency                      — one dep entry from the manifest
 #     BuildFlags                      — compiler/linker escape hatch
 #     ForeignLibrary                  — one native library to link
 #     ForeignMetadata                 — manifest's `foreign` block
 #     ModuleHeaders                   — `.headers` file payload
+#
+#   _stamp_every_node_with_a_nid()    — stamps a nid on every other node class
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.common.ast_nodes — AST node dataclasses + module-system dataclasses.
-Pure data; no behavior. Forward references between nodes resolve under
+Data shapes plus small shared node helpers. Forward references between nodes resolve under
 `from __future__ import annotations`.
 """
 
@@ -143,7 +131,7 @@ import itertools as _itertools
 #              reached with `.` (a scope member). Lowers to C++ `namespace N {…}`.
 # Replaces the former overlapping is_singleton/is_namespace boolean pair, where a
 # NAMESPACE deliberately set BOTH — the source of a long-standing design smell.
-#   The third type-kind (2026-06-24):
+#   The third type-kind:
 # VALUE_CLASS — a value-semantics class: methods + generics + IMPLEMENTS like a
 #              CLASS, but value identity + inline storage (no heap/handle), copied
 #              by value, reached with `.`. Inheritance leaf (no EXTENDS). Strict
@@ -156,15 +144,15 @@ class ClassKind(Enum):
     VALUE_CLASS = "value_class"
 
 
-# ── nid: stable per-node identity (IR transition, Step 1A) ──────────────────────
+# ── nid: stable per-node identity ───────────────────────────────────────────────
 # A process-global monotonic counter stamps every freshly-constructed expression
 # node with a unique `nid` (via the `default_factory` on each expression
 # dataclass's `nid` field). "Global, not per-Parser" so nids stay unique across
 # the local program AND every dep program compiled in the same process — the
-# side-table can then key on nid instead of id() (steps 12-16). Construction
+# side-table can then key on nid instead of id(). Construction
 # order is deterministic for a given source, so nids are reproducible.
 #
-# Caveat (step 11): copy.deepcopy() bypasses __init__, so a deep-copied node
+# Caveat: copy.deepcopy() bypasses __init__, so a deep-copied node
 # INHERITS its source's nid (a collision). The emit-time rewrite/deepcopy sites
 # (inline splice, was_shortcut CreateExpr) must re-stamp via `_next_nid()` and
 # record provenance — never inherit. Fresh fabricated nodes already get a unique
@@ -186,7 +174,7 @@ def _next_nid() -> int:
 
 
 def restamp_nids(node):
-    """Does:    re-stamps a freshly deep-copied AST subtree with fresh, unique nids (step 11).
+    """Does:    re-stamps a freshly deep-copied AST subtree with fresh, unique nids.
     When:    immediately after copy.deepcopy of an AST subtree: analyze/templates
              (substitute, shadow), loop_elision, hotloop_diagnostics, format_calls,
              foreign_marshal, and driver/kernel_paths.parse_headers_file.
@@ -198,9 +186,9 @@ def restamp_nids(node):
     Errors:  never.
 
     copy.deepcopy bypasses __init__, so the copy INHERITS its source's nids — a
-    collision that breaks the id/nid lookup parity the side-table re-key (step 13)
-    depends on. Moving each inherited nid to `_nid_provenance` lets the step-17 ledger
-    map a fabricated node back to its original. "Re-stamp, never inherit."
+    collision in the nid-keyed side-table. Moving each inherited nid to
+    `_nid_provenance` lets the verdict ledger map a fabricated node back to its
+    original. "Re-stamp, never inherit."
     """
     from compiler.common.dataclass_fields import fields_of as _dcf, is_dataclass
 
@@ -223,8 +211,7 @@ def restamp_nids(node):
 def origin_nid(node) -> int:
     """Does:    names the nid of the node `node` was copied from, or its own nid if it is no
              copy.
-    When:    analyze/acceptance/verdict_ledger.open_entry, which groups its entries by it
-             (Phase 7 of 11, step 20).
+    When:    analyze/acceptance/verdict_ledger.open_entry, which groups its entries by it.
     Expects: node: an AST node carrying a `nid`.
     Returns: its `_nid_provenance` when set, else `node.nid`.
     Mutates: nothing.
@@ -239,11 +226,9 @@ def origin_nid(node) -> int:
     return vars(node).get("_nid_provenance", node.nid)
 
 
-# IR transition step 16 (▣ nid live): the type side-table is keyed by node.nid.
-# Every read goes through type_by_nid(); the old id()-keyed path is gone. The
-# whole-corpus parity sweep (step 14) established that nid and id agreed
-# everywhere, which licensed this flip — id() reuse can no longer cause a stale
-# hit, because nids are never reused.
+# The type side-table is keyed by node.nid, and every read goes through
+# type_by_nid(). Keying on nid rather than id() means id() reuse cannot cause a
+# stale hit, because nids are never reused.
 def type_by_nid(expr_types, node, default=None):
     """Does:    looks up `node`'s type in the expression-type side-table, keyed by node.nid.
     When:    every analyzer read of that side-table: expr_typing, opaque_calls,
@@ -275,7 +260,7 @@ def type_by_nid(expr_types, node, default=None):
 class _NodeMeta:
     source_file: str = field(default="", compare=False, kw_only=True)
     was_parenthesized: bool = field(default=False, compare=False, kw_only=True)
-    # SPAN COORDINATES — #15 Phase 2, split by FIELD not by node (spike 8).
+    # SPAN COORDINATES — split by FIELD, not by node.
     #
     # `col` / `end_line` / `end_col` live here because NO node declares those
     # names, so they compose with all 103 dataclasses at zero cost.
@@ -296,8 +281,8 @@ class _NodeMeta:
 
 
 def _joined(namespace: "str | None", name: str) -> str:
-    """Does:    renders a qualifier stored apart (Phase 8 step 4) back into the joined
-             `namespace::name` spelling.
+    """Does:    renders a qualifier stored apart back into the joined `namespace::name`
+             spelling.
     When:    every `qualified_*` property in this file, so the spelling has one definition.
     Expects: namespace: the qualifier, or None / "". name: the bare name.
     Returns: `namespace::name`, or the bare `name` when no qualifier is set.
@@ -318,12 +303,12 @@ def _joined(namespace: "str | None", name: str) -> str:
 @dataclass
 class IntDim:
     value: int  # parsed INT_LIT, always >= 1 by the time
-    # diagnostics run (Phase 3 enforces >= 1)
+    # diagnostics run (the analyzer enforces >= 1)
 
 
 @dataclass
 class ConstDim:
-    name: str  # bare CONSTANT name; resolved in Phase 2
+    name: str  # bare CONSTANT name; resolved by the analyzer
     # against the enclosing class's
     # `tables.class_constants` entry
 
@@ -335,18 +320,18 @@ class TypeRef(_NodeMeta):
     is_optional: bool = False
     params: list = field(default_factory=list)  # [elem] or [key, val] for parameterized types
     namespace: str | None = None  # module qualifier: animals::Dog → namespace="animals"
-    # Fixed-size in-class array dims (2026-04-30 plan). Empty list = not
+    # Fixed-size in-class array dims. Empty list = not
     # a fixed-array. Mutually exclusive with `is_array`: fixed-array and
     # opaque-vector forms can't compose in V1. Set by parser when the
     # bracket form is unambiguously fixed (`[INT_LIT]` or 2+ chained
-    # bracket pairs); set by Phase-2 reclassification when a single
+    # bracket pairs); set by the analyzer's reclassification when a single
     # `[IDENT]` resolves to a class-scope CONSTANT.
     fixed_dims: list = field(default_factory=list)
     # `T[N+]` — a GROWABLE array whose STARTING size is N. The name is
     # historical: this began as starting-size optimization (N inline on the
     # stack, spilling to the heap), the performance never materialised, and
-    # what remains is an ordinary growable array with an initial capacity
-    # (Brian, 2026-08-31). The flag is vestigial and slated for excision.
+    # what remains is an ordinary growable array with an initial capacity.
+    # The flag is vestigial and slated for excision.
     #
     # The SIZE lives in `start_dims`, NOT in `fixed_dims`, and `is_array` is
     # True — because that is what `T[N+]` IS. Storing it in `fixed_dims` made a
@@ -360,7 +345,7 @@ class TypeRef(_NodeMeta):
     # `fixed_dims` so a fixed-array rule cannot mistake a growable array for a
     # fixed one; `_resolve_dim` consumes it in the same shape.
     start_dims: list = field(default_factory=list)
-    # Bug #46 Phase 1: storage shorthand marker. Set by `parse_field_decl`
+    # Storage shorthand marker. Set by `parse_field_decl`
     # when the field's type is `T[]` (i.e., `is_array=True` with no fixed
     # dims) or `{T}` (brace-set) or `{K: V}` (brace-map) at field-decl
     # position. Distinguishes raw container storage from the wrapper
@@ -368,28 +353,25 @@ class TypeRef(_NodeMeta):
     # dispatch the storage method API; wrapper receivers dispatch the
     # existing wrapper API.
     is_storage: bool = False
-    # Bug #46 Phase 2: brace-syntax origin marker. Set by `parse_typeref`
-    # when `{T}` or `{K: V}` is used in a type position. parse_field_decl
-    # reads this to decide whether to tag the outer TypeRef with
-    # `is_storage` (only at field-decl position). Inner recursion's marker
-    # is harmless — only the outer TypeRef's marker is consulted.
-    # DEAD-CANDIDATE 2026-10-13: nothing sets this — `{` has not been a type since #16 and
-    # Envzn has no set literal — and every reader is commented out. The field itself is
-    # left in place for now: removing it changes the dataclass's fields (repr/eq, and the
-    # substituter's _BINDING_SITE_FIELDS), which wants its own green run before deletion.
-    is_brace: bool = False
-    # Reference-checker (2026-05-13, language_version 2.0): reference shape markers.
+    # DEAD-CANDIDATE 2026-12-03 — nothing in compiler/ sets `is_brace` (`{` is not a type and
+    # Envzn has no set literal) and no live code reads it. Remove after a clean full run:
+    # # Brace-syntax origin marker. Set by `parse_typeref`
+    # # when `{T}` or `{K: V}` is used in a type position. parse_field_decl
+    # # reads this to decide whether to tag the outer TypeRef with
+    # # `is_storage` (only at field-decl position). Inner recursion's marker
+    # # is harmless — only the outer TypeRef's marker is consulted.
+    # is_brace: bool = False
+    # Reference-checker: reference shape markers.
     # `is_reference` marks an immutable reference (`REFERENCE T`); `is_mutable_reference`
     # marks an exclusive-write reference (`MUTABLE REFERENCE T`). The two are
     # mutually exclusive — `MUTABLE REFERENCE` implies `is_reference=False`,
-    # `is_mutable_reference=True`. Both default False (owned). Phase 1c
-    # adds the flag; Phase 1d wires the parser to set it; semantics land
-    # in subsequent phases (Phase 3 reference checker enforces lifetime +
-    # aliasing rules per these flags). Both flags are False for owned T
-    # under 1.x — they're only set when the source uses the new keywords.
+    # `is_mutable_reference=True`. Both default False (owned); the parser
+    # sets them, and the reference checker enforces lifetime + aliasing
+    # rules per these flags. Both flags are False for owned T — they are set
+    # only when the source uses the reference keywords.
     is_reference: bool = False
     is_mutable_reference: bool = False
-    # V1 Part E Phase 8 — runtime-adjective family. UNSAFE / DIRTY /
+    # Runtime-adjective family. UNSAFE / DIRTY /
     # SECRET / ENCRYPTED can prefix a type name to mark the value as
     # carrying that property through the type system. Sticky modifier:
     # propagates through assignments, returns, field reads. UNSAFE is
@@ -405,7 +387,7 @@ class TypeRef(_NodeMeta):
     # it across the boundary. Empty list / None = no exported signature.
     lambda_param_types: list = field(default_factory=list)
     lambda_return_type: "TypeRef | None" = None
-    # #31 ND-array primitive. `is_ndarray` marks a dense N-dimensional array
+    # ND-array primitive. `is_ndarray` marks a dense N-dimensional array
     # type (column-major, blittable element T → C++ `_NdArray<T,RANK>`).
     # `nd_rank` is the axis count (the RANK the companion carries). `nd_dims`
     # carries the per-axis IntDim list ONLY for the compile-time fixed form
@@ -423,15 +405,14 @@ class TypeRef(_NodeMeta):
     # nd_dims as IntDims). len == nd_rank when present. build_ir turns these into
     # the IrNdAlloc construction of the declared local.
     nd_dim_exprs: list = field(default_factory=list)
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
-    # RETARGET (template-monomorphization design §6.0.5 rule 1): when a ground use
-    # of a template is pointed at its instance, `name` becomes the instance's §9
-    # symbol, `params` clear, and the ORIGIN is kept here — (template bare name,
-    # the argument TypeRefs as written) — so no later phase re-derives it from the
-    # name. None on every authored TypeRef. Not part of equality.
+    # RETARGET: when a ground use of a template is pointed at its instance,
+    # `name` becomes the instance's symbol, `params` clear, and the ORIGIN is kept
+    # here — (template bare name, the argument TypeRefs as written) — so no later
+    # phase re-derives it from the name. None on every authored TypeRef. Not part of equality.
     origin: tuple | None = field(default=None, compare=False)
-    # An ARRAY whose element is itself an array (#435). Envzn has no `T[][]`
+    # An ARRAY whose element is itself an array. Envzn has no `T[][]`
     # spelling, so only substitution builds one: `T[]` with `T := int32[]` is an
     # array of `int32[]` — `is_array` set and `element` the whole element type
     # (`int32[]`); `name`/`namespace`/`params` mirror the element's head. None on
@@ -444,9 +425,9 @@ class Param(_NodeMeta):
     name: str
     type: TypeRef
     variadic: bool = False
-    # Bug #33 extension: REFERENCE prefix on a multi-return position. Only
+    # REFERENCE prefix on a multi-return position. Only
     # set from `_parse_returns`'s parenthesized branch; never set on actual
-    # method parameters (parser rejects REFERENCE on params per Bug #29).
+    # method parameters (the parser rejects REFERENCE on params).
     is_reference: bool = False
     # Reference-checker 2.0: MUTABLE REFERENCE prefix on a multi-return position
     # (or on a parameter, once params accept reference shapes). Mutually
@@ -454,23 +435,23 @@ class Param(_NodeMeta):
     is_mutable_reference: bool = False
     # owning marker on a parameter — the caller's value is consumed by
     # the call and poisoned at the call site afterward. The formal
-    # mechanism behind §10.2's append/appendCopy convention. Mutually
+    # mechanism behind I.J.ii's append/appendCopy convention. Mutually
     # exclusive with both `is_reference` and `is_mutable_reference`.
     owns: bool = False
-    # LOAD marker — V1 Part E (FOREIGN BIND parameter slot only). Declares
+    # LOAD marker (FOREIGN BIND parameter slot only). Declares
     # a write-through DynamicByteBuffer parameter. Parser-rejected outside
     # a FOREIGN BIND parameter list (E2100); analyzer validates the param
     # type is `DynamicByteBuffer` (E2101). Mutually exclusive with the
     # other markers. Lowering is under design.
     is_load: bool = False
-    # A COMPILER-FILLED parameter of a generic FOREIGN BIND (native-array-
-    # primitive-design §16, §19.2): `LAYOUT OF T` ("layout" — crosses as two C
-    # parameters, the size and alignment of T's lowering) or `ELEMENT OF T`
+    # A COMPILER-FILLED parameter of a generic FOREIGN BIND: `LAYOUT OF T`
+    # ("layout" — crosses as two C parameters, the size and alignment of T's
+    # lowering) or `ELEMENT OF T`
     # ("element" — crosses as `const EvElem *`, the per-instance element facts).
     # `type` is `T`. The call site never passes it; each monomorphized call does.
     fact: str | None = None
     fact_pos: int = -1
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
@@ -480,10 +461,10 @@ class Param(_NodeMeta):
 @dataclass
 class StringLit(_NodeMeta):
     value: str
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -501,10 +482,10 @@ class IntLit(_NodeMeta):
     # Reproduced rather than rebuilt from `value` — see `Token.digits`.
     bits: int = 0  # WRITTEN width in bits (hex: 4/digit, bin: 1/digit,
     # decimal: value.bit_length()). See `Token.bits`.
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -516,11 +497,11 @@ class BinaryLit(_NodeMeta):
     it fits an octet, the unsigned width ladder when wider — `literal_types`).
     Constitution I.D(b) keeps `binary` and `uint8` apart "because an octet and
     a small number are different things and the compiler is expected to say
-    so"; until 2026-09-08 (Phase 4b of the literal-typing design) the AST could
-    not say so — a bit pattern was an IntLit whose `fmt` field, a presentation
-    detail, did the semantic work, and every consumer re-inspected it.
+    so". A separate node lets the AST say so; were a bit pattern an IntLit, its
+    `fmt` field, a presentation detail, would do the semantic work and every
+    consumer would re-inspect it.
 
-    A SIBLING of IntLit, not a subclass (the design's §5.3.1 shape): the
+    A SIBLING of IntLit, not a subclass: the
     distinction is structural, an `isinstance` no consumer can forget. A site
     that means "an integer literal by value" tests `INTEGER_LITERALS`; a site
     that tests bare `IntLit` means "written in decimal" (W2136's premise).
@@ -543,7 +524,7 @@ INTEGER_LITERALS = (BinaryLit, IntLit)  # the bit pattern first, by convention
 
 @dataclass
 class FloatLit(_NodeMeta):
-    """CONSTANT plan Phase 3 (2026-04-30): floating-point literal token.
+    """Floating-point literal token.
     Lexer recognises the `<int>.<frac>` form (e.g. `3.14`, `0.5`); the
     parser builds FloatLit(value=<float>) from it. Used at CONSTANT
     initializer sites today; expressions later if/when general-purpose
@@ -552,36 +533,36 @@ class FloatLit(_NodeMeta):
     value: float
     text: str = ""  # raw source lexeme (e.g. "19.99"); used for the exact-decimal
     # parse when this literal targets `decimal128` (float() is lossy). "" for synthetic.
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class BoolLit(_NodeMeta):
     value: bool
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class CharLit(_NodeMeta):
     value: str  # single character
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class ComplexLit(_NodeMeta):
-    """A `complex` literal in the `real + coeff im` form (V1 Part D). `real` is
+    """A `complex` literal in the `real + coeff im` form. `real` is
     the real-part Expr (a numeric literal) or None for a pure-imaginary literal
     (`4im` / `im`); `imag` is the imaginary coefficient Expr; `imag_negated`
     records a `-` before the imaginary term (`3 - 4im`). Lowers to
@@ -591,23 +572,23 @@ class ComplexLit(_NodeMeta):
     real: object  # Expr | None  (None = pure-imaginary → real 0)
     imag: object  # Expr — the imaginary coefficient
     imag_negated: bool = False
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class VarRef(_NodeMeta):
     name: str
-    # Bug #133: source line of the bare identifier, when the parser knows it
+    # Source line of the bare identifier, when the parser knows it
     # (the parse_primary IDENT path sets it). Default 0 for synthetic VarRefs
     # the compiler builds internally (VarRef("FOREIGN"), VarRef("Stdio"), …) —
     # those never resolve to "undefined" so a missing line is harmless.
     line: int = 0
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # Phase 8 of 11, step 6b: what precedes `::` in a qualified reference
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # What precedes `::` in a qualified reference
     # (`Networking::HttpMethod`, `Json::Codec`, `Agg::COUNT`), stored apart from the
     # bare `name`. It may name a module, an enum or a class; a reader decides which
     # by lookup, never by splitting a string. None for an unqualified reference.
@@ -632,8 +613,7 @@ class VarRef(_NodeMeta):
 class IdentityExpr(_NodeMeta):
     """`IDENTITY(subject)` — the compile-time reflection intrinsic. Yields a
     value of the kernel `STRUCT Identity` whose fields the compiler fills from
-    static type + binding knowledge. See
-    docs/specifications-drafted/identity-reflection-design.md.
+    static type + binding knowledge.
 
     Exactly one of `subject_name` / `subject_expr` is set:
       - `subject_name` (+ optional `type_args`) — a bare name: a value variable,
@@ -647,8 +627,8 @@ class IdentityExpr(_NodeMeta):
     subject_expr: object = None
     type_args: list = field(default_factory=list)  # list[TypeRef] for a generic type subject
     line: int = 0
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # Phase 8 of 11, step 6b: the module qualifier of a qualified `subject_name`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # The module qualifier of a qualified `subject_name`
     # (`IDENTITY(linkpeer::Badge)`), stored apart; None when unqualified.
     subject_namespace: "str | None" = None
 
@@ -671,10 +651,10 @@ class IdentityExpr(_NodeMeta):
 @dataclass
 class SelfRef(_NodeMeta):
     pass
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -688,10 +668,10 @@ class BinaryExpr(_NodeMeta):
     # with overflow_proven, and the emitter drops the
     # `_ev_check*` helper. Analyzer-set only; default CHECKED,
     # so a missing proof keeps the I.F.ii(a.iii) PANIC.
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -699,10 +679,10 @@ class BinaryExpr(_NodeMeta):
 class UnaryExpr(_NodeMeta):
     op: str
     expr: object
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -716,23 +696,23 @@ class DuplicateExpr(_NodeMeta):
     { x }` element-copy ladder."""
 
     value: object  # the operand expression
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class LayoutOfExpr(_NodeMeta):
     """`SIZE OF T` / `ALIGNMENT OF T` — the size or alignment of one stored value of
-    `T`, a compile-time `C.size_t` (native-array-primitive-design §5). Each backend
+    `T`, a compile-time `C.size_t`. Each backend
     asks its own layout authority: C++ `sizeof` / `alignof` of the slot type, LLVM
     its data layout. Passed to the C array floor, which counts bytes with it."""
 
     kind: str  # "size" | "alignment"
     of_type: object  # TypeRef
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
     line: int = 0
 
 
@@ -740,7 +720,7 @@ class LayoutOfExpr(_NodeMeta):
 class ArrayCellExpr(_NodeMeta):
     """`_ev_getArrAt(store, i)` / `_ev_setArrAt(store, i, v)` / `_ev_takeArrAt(store, i)`:
     slot `i` of an `EvArr` / `EvNdArr` store as a value of the array's element type,
-    inside the kernel's native-array classes (native-array-primitive-design §2).
+    inside the kernel's native-array classes.
     `get` borrows the slot, `set` moves `v` into it (dropping what was there), `take`
     moves it out and leaves it empty. Each backend lowers them in place."""
 
@@ -748,7 +728,7 @@ class ArrayCellExpr(_NodeMeta):
     store: object
     index: object
     value: object = None  # `set` only
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
     line: int = 0
 
 
@@ -777,7 +757,7 @@ def array_cell_element(cls) -> TypeRef | None:
 
 @dataclass
 class ConvertExpr(_NodeMeta):
-    """V1 Part F piece 4 — the use-site conversion operator `value AS Type`
+    """The use-site conversion operator `value AS Type`
     (lossy) / `value INTO Type` (lossless). `kind` is "AS" | "INTO"; `value`
     is the source expression; `target` is the destination TypeRef. The
     analyzer resolves it against the conversion registry (by source+target);
@@ -789,7 +769,7 @@ class ConvertExpr(_NodeMeta):
     # every consumer that used it AS a TypeRef had to be written around the
     # declaration — `expr_typing` returns it from a function annotated
     # `-> TypeRef` and mypy rightly objected. One construction site
-    # (`parse/parser/expr.py:478`) and it passes a TypeRef. (2026-09-03.)
+    # (`parse/parser/expr.parse_convert`) and it passes a TypeRef.
     target: TypeRef
     line: int = 0
     # THE RESOLVED FALLIBILITY, recorded by the analyzer. I.D.viii(d) puts the
@@ -800,17 +780,17 @@ class ConvertExpr(_NodeMeta):
     # flag; the value-position rule of (e) (E6064, in
     # `analyze/pipe_caller_diagnostics`) reads it rather than re-resolving.
     is_fallible: bool = field(default=False, compare=False)
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
 
 
 @dataclass
 class FieldAccess(_NodeMeta):
     obj: object
     field: str
-    nid: int = _dc_field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = _dc_field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -822,7 +802,7 @@ class MethodCallExpr(_NodeMeta):
     used_arrow: bool = False  # True when the source used `obj->method(args)`,
     # False when it used `obj.method(args)` or an
     # implicit-self call. Needed by the analyzer to
-    # enforce §19's singleton-access rule (-> for
+    # enforce I.K.ii's singleton-access rule (-> for
     # methods, . for fields).
     # Call-site type arguments: `recv->method[int32](args)`. Empty for a
     # non-parametric call; populated by the parser from the explicit `[...]`
@@ -832,10 +812,10 @@ class MethodCallExpr(_NodeMeta):
     # as written (E3050 still reads it), and the mark that a `peek` is the
     # compiler's own (analyze/opaque_calls). None on every other call.
     opaque_type_arg: object = field(default=None, compare=False)
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -847,16 +827,16 @@ class OpaqueReceiver(_NodeMeta):
     `wrap` / `unwrap` here."""
 
     type_arg: object  # TypeRef
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class PipeResultExpr(_NodeMeta):
-    """Phase 4 pipe-return caller token. Three surface spellings, one
+    """Pipe-return caller token. Three surface spellings, one
     AST node — `kind` distinguishes them.
 
       kind="slot"    — `$=` — reads a populated success slot from the
@@ -876,14 +856,14 @@ class PipeResultExpr(_NodeMeta):
 
     kind: str  # "slot" | "status" | "errcode"
     line: int = 0
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
 
 
 @dataclass
 class CreateExpr(_NodeMeta):
     class_name: str
     # The module qualifier of a `CREATE mod::X(...)` target, stored apart from
-    # the bare `class_name` (TypeRef.namespace's convention, Phase 8 step 4).
+    # the bare `class_name` (TypeRef.namespace's convention).
     # None when the target is written bare.
     class_namespace: str | None = field(default=None, kw_only=True)
     args: list
@@ -891,25 +871,25 @@ class CreateExpr(_NodeMeta):
     # class name. The parser may later auto-fill
     # `class_name` from the LHS type; this field
     # preserves the original intent for the analyzer.
-    # DEMAGIC C1: type arguments for a parametric instantiation
+    # Type arguments for a parametric instantiation
     # `CREATE Foo[int32](args)`. Empty for non-parametric classes; populated
     # by the parser from the explicit `[...]` form, or by the emitter's
     # LHS-inference when filling in a `was_shortcut` CREATE.
     type_args: list = field(default_factory=list)  # list[TypeRef]
     # `CREATE T[](args)` — an array allocation that names its element, the long
-    # form of the `CREATE(args)` shortcut (2026-11-06). The parser makes it that
+    # form of the `CREATE(args)` shortcut. The parser makes it that
     # shortcut (`class_name` empty, `was_shortcut` set) and keeps the element it
     # wrote here, so the analyzer can check it against the declared array. Before,
     # the empty `[]` was read as an empty type-argument list: `CREATE Widget[]()`
     # became `CREATE Widget()`, a single Widget emitted into a `Widget[]`, and
     # `CREATE complex[](2)` was judged against Complex's INITs (a false E2057).
     array_element: TypeRef | None = field(default=None, kw_only=True, compare=False)
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
-    # RETARGET (§6.0.5 rule 1) — the same origin TypeRef carries: (template bare
+    # RETARGET — the same origin TypeRef carries: (template bare
     # name, argument TypeRefs as written), set when `class_name` is pointed at an
     # instance. None on every authored CREATE.
     origin: tuple | None = field(default=None, compare=False)
@@ -924,7 +904,7 @@ class CreateExpr(_NodeMeta):
     # body — `ArrayIterator`'s INIT walked as part of `Array.iterator()`, a false
     # E1122 at the wrong file and line.
     resolved_init_params: tuple | None = field(default=None, compare=False, repr=False)
-    # FormatArgument (format-argument-design §4): this CREATE was written by the
+    # FormatArgument: this CREATE was written by the
     # compiler for one argument of a `FormatArgument...` call
     # (analyze/format_calls.py). It is built inside the call's own expression, so
     # a temporary it borrows outlives the call (E3021 does not apply).
@@ -953,8 +933,7 @@ class CreateExpr(_NodeMeta):
         Fails:   never.
         Errors:  never.
 
-        Phase 8 step 3's (module, name) keys retire it; a reader that wants the parts
-        reads `class_namespace` and `class_name` directly.
+        A reader that wants the parts reads `class_namespace` and `class_name` directly.
         """
         return _joined(self.class_namespace, self.class_name)
 
@@ -966,16 +945,16 @@ class IndexExpr(_NodeMeta):
     unchecked: bool = False  # HOTLOOP (I.H): analyze/hotloop_diagnostics proved this
     # subscript in-range up front → build_ir lowers it to an
     # unchecked IrIndex. Analyzer-set only; default checked.
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class MultiIndexExpr(_NodeMeta):
-    """#31 dense N-D subscript `a[i, j, …]` — the comma-separated multi-coordinate
+    """Dense N-D subscript `a[i, j, …]` — the comma-separated multi-coordinate
     form, distinct from the 1-D `IndexExpr` (and from chained `a[i][j]`). `indices`
     is the ordered tuple of coordinate expressions; rank == len(indices)."""
 
@@ -984,40 +963,40 @@ class MultiIndexExpr(_NodeMeta):
     unchecked: bool = False  # every coordinate PROVEN in range (analyze/loop_elision
     # A2-nd-coord / A2-nd-range, or a HOTLOOP) → build_ir lowers
     # it to an unchecked IrMultiIndex. Analyzer-set only.
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class ArrayLit(_NodeMeta):
     elements: list
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class EmptyLit(_NodeMeta):
     pass
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class NoneLit(_NodeMeta):
     pass
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -1027,10 +1006,10 @@ class StatusLit(_NodeMeta):
     msg: object  # Expr or None
     code: object = None  # Expr or None — optional int32 error code on
     # FAILURE(msg, code) / PARTIAL_SUCCESS(msg, code)
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -1038,29 +1017,29 @@ class StatusLit(_NodeMeta):
 class IsStatusExpr(_NodeMeta):
     expr: object  # Expr — the STATUS variable being tested
     kind: str  # "SUCCESS" / "FAILURE" / "PARTIAL_SUCCESS"
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
 @dataclass
 class IsValidExpr(_NodeMeta):
-    """Bug #31 — Optional presence test. Surfaces both the spec spellings
+    """Optional presence test. Surfaces both the spec spellings
     `IS VALID` / `IS NOT VALID` and the legacy `IS NONE` / `IS NOT NONE`
     (which lower to the same AST shape — IS NONE is `negated=True`)."""
 
     expr: object  # Expr — the Optional value being tested
     negated: bool  # True for IS NOT VALID / IS NONE; False for IS VALID / IS NOT NONE
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # R24 (#76 §6.4.2): set by SUBSTITUTE when the subject was declared with a type
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Set by SUBSTITUTE when the subject was declared with a type
     # parameter — (parameter, the name it binds). The only record, after
     # substitution, that the question came from the template.
     template_param: tuple | None = field(default=None, compare=False)
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -1069,10 +1048,10 @@ class LambdaExpr(_NodeMeta):
     params: list  # list[str] — param names (auto-typed)
     body: object  # Expr (expression form) or list[Stmt] (block form)
     is_block: bool = False
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
-    # #15 Phase 2 — source line. `col`/`end_*` come from `_NodeMeta`; `line`
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
+    # Source line. `col`/`end_*` come from `_NodeMeta`; `line`
     # cannot (38 subclasses declare their own, and a kw_only base `line`
-    # they redeclare raises at class creation — spike 8).
+    # they redeclare raises at class creation).
     line: int = 0
 
 
@@ -1114,15 +1093,15 @@ class VarDecl(_NodeMeta):
     # usage_scan_diagnostics.py is exactly such a walk).
     #
     # Set by `parse_var_decl`; EMPTY on a VarDecl built anywhere else, so every
-    # reader must fall back rather than assume it is present. (2026-09-03.)
+    # reader must fall back rather than assume it is present.
     name_ref: object | None = field(default=None, compare=False, kw_only=True)
     init: Expr
-    # Bug #30: assignment operator used in the init. "=" (default), ":="
+    # Assignment operator used in the init. "=" (default), ":="
     # (deep copy / move), or "=@" (non-owning handle bind). For local-mode
     # tracking the analyzer keys off this field.
     op: str = "="
     line: int = 0
-    # Bug #97: CONSTANT inside a method body. When True, the VarDecl is
+    # CONSTANT inside a method body. When True, the VarDecl is
     # parsed as `CONSTANT <type> <name> = <literal>` and lowers to
     # `static constexpr <cpp-type> <name> = <rhs>;` inside the method's
     # C++ body (or block-scope `static const String ...` for String, or
@@ -1142,7 +1121,7 @@ class VarDecl(_NodeMeta):
     # handle a LOAD into an opaque field goes through): its `_` name is the
     # compiler's own, so E1020 — which keeps a developer out of that space — skips it.
     compiler_named: bool = field(default=False, compare=False)
-    # Phase 9 of 11, step 4 — set by the parser where it checked the binding form:
+    # Set by the parser where it checked the binding form:
     # a REFERENCE declaration took `=@` (E1111) and an owned one did not (E6038).
     # Read by DECLARED_BINDING_FORM's proof; False on a declaration the parser
     # never checked (one the compiler built).
@@ -1153,35 +1132,34 @@ class VarDecl(_NodeMeta):
 class AssignStmt(_NodeMeta):
     name: str
     expr: Expr
-    op: str = "="  # Bug #30: "=", ":=", or "=@"
+    op: str = "="  # "=", ":=", or "=@"
     # Chained-LHS form: `name.chain[0].chain[1]... <op> rhs`. Empty for
     # the bare-name form. Mirrors SelfAssignStmt.chain.
     chain: list = field(default_factory=list)  # list[str]
     line: int = 0
-    is_move: bool = False  # D1: move_analysis marks a MOVE `:=` (see VarDecl.is_move)
+    is_move: bool = False  # move_analysis marks a MOVE `:=` (see VarDecl.is_move)
 
 
 @dataclass
 class SelfAssignStmt(_NodeMeta):
     field: str
     expr: Expr
-    op: str = "="  # Bug #30: "=", ":=", or "=@"
+    op: str = "="  # "=", ":=", or "=@"
     # Chained-LHS form: `.field.chain[0].chain[1]... <op> rhs`. Empty for
     # the bare-`.field <op> rhs` form. Each entry is the next field name
     # in the LHS path; the emitter walks the chain picking `.` vs `->`
     # per link's storage shape.
     chain: list = _dc_field(default_factory=list)  # list[str]
     line: int = 0
-    is_move: bool = False  # D1: move_analysis marks a MOVE `.field := local` (see VarDecl.is_move)
+    is_move: bool = False  # move_analysis marks a MOVE `.field := local` (see VarDecl.is_move)
 
 
 # Indexed (cell) assignment: `name[expr] op rhs` or chained
 # `name[i][j] op rhs`. `target` is a chained IndexExpr — its outermost
 # `obj` walks down through nested IndexExpr nodes to a VarRef at the
 # root. `op` is one of "=", ":=", "=@" with the same operator-specific
-# semantics as bare-name assignment. Introduced 2026-04-30 alongside
-# fixed-size in-class arrays; the diagnostics layer (E2048) catches an
-# owning-class `=@` at this site (a cell `:=` is a move: E2049 retired 2026-11-19).
+# semantics as bare-name assignment. The diagnostics layer (E2048) catches an
+# owning-class `=@` at this site (a cell `:=` is a move).
 @dataclass
 class IndexedAssignStmt(_NodeMeta):
     target: object  # IndexExpr (chain root is a VarRef)
@@ -1196,7 +1174,7 @@ class IndexedAssignStmt(_NodeMeta):
 
 @dataclass
 class WhenImplementsStmt(_NodeMeta):
-    """Bug #49: compile-time type-parameter conditional. Lowers to
+    """Compile-time type-parameter conditional. Lowers to
     C++17 `if constexpr (std::is_base_of_v<interface, T>) { … }
     else { … }`. Per concrete instantiation, exactly one arm is
     emitted; the other is a discarded statement (parsed but not
@@ -1209,9 +1187,8 @@ class WhenImplementsStmt(_NodeMeta):
     emitter expands them as `Comparable<T, ...>` inside the
     `std::is_base_of_v<...>` test.
 
-    `predicate` discriminates the keyword: `"IMPLEMENTS"` (interface test,
-    the original Bug #49 form) or `"IS"` (the 2026-05-29 compile-time
-    type-check — names a class / abstract class / group / `PRIMITIVE`;
+    `predicate` discriminates the keyword: `"IMPLEMENTS"` (interface test)
+    or `"IS"` (the compile-time type-check — names a class / abstract class / group / `PRIMITIVE`;
     abstract parents match via `is_base_of_v`). `negated` is the
     `WHEN x IS NOT <Type>` form (the predicate is wrapped in `!(...)`).
     The subject (`type_param_name`) may be a type parameter OR a value;
@@ -1220,7 +1197,7 @@ class WhenImplementsStmt(_NodeMeta):
     type_param_name: str  # subject: the `T`/`x` in `WHEN T IS X { ... }`
     interface_name: str  # the named type `X`
     # The module qualifier of `WHEN T IS mod::X`, stored apart from the bare
-    # `interface_name` (Phase 8 step 4). None when the type is written bare.
+    # `interface_name`. None when the type is written bare.
     interface_name_namespace: str | None = field(default=None, kw_only=True)
     if_body: list  # list[Stmt]
     else_body: list  # list[Stmt] — mandatory in V1
@@ -1232,7 +1209,7 @@ class WhenImplementsStmt(_NodeMeta):
     # developer could not state that type's kind, so either keyword accepts a
     # class or an interface here (I.K.iii(b)); the test is the same.
     target_from_type_param: bool = False
-    # #15 Phase 2 — source line; col/end_* come from `_NodeMeta`. Filled by
+    # Source line; col/end_* come from `_NodeMeta`. Filled by
     # `parse_stmt`'s back-fill like every other statement.
     line: int = 0
 
@@ -1241,7 +1218,7 @@ class WhenImplementsStmt(_NodeMeta):
         """Does:    renders the tested type's joined `mod::X` spelling (`_joined`).
         When:    a reader that keys a table or renders a message by it: build_ir's
                  lower_stmt, build_conditionals, cross_module_diagnostics,
-                 qualifier_licence, templates/substitute. Retires with step 3's keys.
+                 qualifier_licence, templates/substitute.
         Expects: nothing.
         Returns: the joined spelling, or the bare `interface_name` when unqualified.
         Mutates: nothing.
@@ -1255,7 +1232,7 @@ class WhenImplementsStmt(_NodeMeta):
 class IfClause(_NodeMeta):
     cond: Expr
     body: list
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
@@ -1274,7 +1251,7 @@ class WhileStmt(_NodeMeta):
     line: int = 0
     hot: bool = False  # HOTLOOP prefix — bounds-check-hoisting (I.H); a suggestion
     # Set by analyze/hotloop_diagnostics when the HOTLOOP proof fails: the loop keeps
-    # every check and loop_elision treats it as unannotated (2026-10-09; was E5027).
+    # every check and loop_elision treats it as unannotated (formerly E5027).
     hotloop_unproven: bool = False
     # Bounds-hoist obligations, set by analyze/loop_elision's A2-read rule (never
     # by HOTLOOP — I.H is FOR-only in V1). Same shape as ForStmt.hoist_plan: a
@@ -1294,11 +1271,11 @@ class WhileStmt(_NodeMeta):
     # it). Lowered to IrLoop.nd_hoist_checks. Uses hoist_start/hoist_bound like the
     # 1-D plan.
     nd_hoist_plan: object = None
-    # #69: `LABEL <name>` prefix — None when unlabelled.
+    # `LABEL <name>` prefix — None when unlabelled.
     label: str | None = None
 
 
-# Bug #38: SYNCHRONIZED <mutex-expr> { ... } — scoped lock around `body`.
+# SYNCHRONIZED <mutex-expr> { ... } — scoped lock around `body`.
 # Lowers to a C++ block with `std::lock_guard<std::mutex>` over the
 # Mutex's `native` _cxxmutex field; lock-release is automatic on every
 # exit path including RETURN, BREAK, THROW.
@@ -1309,7 +1286,7 @@ class SynchronizedStmt(_NodeMeta):
     line: int = 0
 
 
-# V1 Part H (2026-05-26, updated 2026-05-27): CONCURRENT { ... }
+# CONCURRENT { ... }
 # structured-concurrency block. The body executes on the calling thread;
 # each PARALLEL { ... } statement within the body spawns a task on a
 # new OS thread; the block does not exit until every spawned task has
@@ -1317,14 +1294,14 @@ class SynchronizedStmt(_NodeMeta):
 # propagates to the enclosing scope; the scope owns the lifetime of
 # every Channel/Future/cancellation token created inside.
 # DETACHED CONCURRENT is deferred to V2.
-# Spec at ENVZN_CONSTITUTION.md §12 + §28.6.
+# Spec at ENVZN_CONSTITUTION.md I.L.
 @dataclass
 class ConcurrentStmt(_NodeMeta):
     body: list
     line: int = 0
 
 
-# V1 Part E — `UNSAFE { ... }` statement block. Emits a plain C++ scope;
+# `UNSAFE { ... }` statement block. Emits a plain C++ scope;
 # it is purely a compile-time gate. The UNSAFE-access analyzer requires
 # every read of an `UNSAFE.HANDLE` value or a FOREIGN_TYPE-struct field to
 # sit lexically inside one of these blocks (E3036).
@@ -1334,7 +1311,7 @@ class UnsafeStmt(_NodeMeta):
     line: int = 0
 
 
-# V1 Part H (2026-05-27): PARALLEL { ... } task-launch statement. Only
+# PARALLEL { ... } task-launch statement. Only
 # legal inside a (transitively) enclosing CONCURRENT block — the analyzer
 # rejects PARALLEL-outside-CONCURRENT with E4105. The body runs as a
 # task on a new OS thread; the spawned task registers with the
@@ -1359,7 +1336,7 @@ class ForStmt(_NodeMeta):
     line: int = 0
     hot: bool = False  # HOTLOOP prefix — bounds-check-hoisting (I.H); a suggestion
     # Set by analyze/hotloop_diagnostics when the HOTLOOP proof fails: the loop keeps
-    # every check and loop_elision treats it as unannotated (2026-10-09; was E5027).
+    # every check and loop_elision treats it as unannotated (formerly E5027).
     hotloop_unproven: bool = False
     # HOTLOOP hoist obligations, set by analyze/hotloop_diagnostics after the
     # proof succeeds: a list of (array_ast, offset_ast) pairs. build_ir lowers
@@ -1372,7 +1349,7 @@ class ForStmt(_NodeMeta):
     # C3-fill obligations (analyze/loop_elision): [(dst VarRef copy, count copy)]
     # — after the loop, each `dst` takes length `count` (IrLoop.fill_after).
     fill_plan: object = None
-    # #69: `LABEL <name>` prefix — None when unlabelled.
+    # `LABEL <name>` prefix — None when unlabelled.
     label: str | None = None
 
 
@@ -1380,7 +1357,7 @@ class ForStmt(_NodeMeta):
 class WhenClause(_NodeMeta):
     type_name: str
     # The module qualifier of a `WHEN mod::X x:` arm type, stored apart from the
-    # bare `type_name` (Phase 8 step 4) — the same value `type_ref.namespace`
+    # bare `type_name` — the same value `type_ref.namespace`
     # carries. None when the type is written bare.
     type_name_namespace: str | None = field(default=None, kw_only=True)
     bind_name: str
@@ -1393,14 +1370,14 @@ class WhenClause(_NodeMeta):
     # routes through `type_ref` via `emit_type` instead of trusting
     # the stringified form.
     type_ref: object = None
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
     @property
     def qualified_type_name(self) -> str:
         """Does:    renders the WHEN arm type's joined `mod::X` spelling (`_joined`).
         When:    a reader that keys a table or renders a message by it: analyze/support.py
-                 and expr_diagnostics. Retires with step 3's keys.
+                 and expr_diagnostics.
         Expects: nothing.
         Returns: the joined spelling, or the bare `type_name` when unqualified.
         Mutates: nothing.
@@ -1424,13 +1401,13 @@ class ForInStmt(_NodeMeta):
     iterable: object  # Expr
     body: list
     line: int = 0
-    # #67: set ONLY by `LOOP e IN c WITH INDEX i` — the element binding is
+    # Set ONLY by `LOOP e IN c WITH INDEX i` — the element binding is
     # identical to FOR/IN, so LOOP rides this node rather than its own. None for
     # every `FOR ... IN`, which is what keeps the emit byte-identical (the whole
     # change is additive). Declared AFTER `line` on purpose: the parser builds
     # this node positionally as ForInStmt(var, iterable, body).
     index_var: str | None = None
-    # #69: `LABEL <name>` prefix — None when unlabelled.
+    # `LABEL <name>` prefix — None when unlabelled.
     label: str | None = None
 
 
@@ -1444,7 +1421,7 @@ class ForEachStmt(_NodeMeta):
 
 @dataclass
 class NdForEachStmt(_NodeMeta):
-    """#31 dense N-D coordinate iterator `FOR (i, j) IN grid` — walks every
+    """Dense N-D coordinate iterator `FOR (i, j) IN grid` — walks every
     coordinate of an N-D array in column-major (cache-optimal) order. `coords`
     is the ordered list of loop-variable names (one per axis; arity must equal
     the array's rank); `iterable` is the N-D receiver."""
@@ -1456,17 +1433,12 @@ class NdForEachStmt(_NodeMeta):
     hot: bool = False  # HOTLOOP prefix (I.H) — a suggestion; an unprovable one keeps its checks
 
 
-# Bug #10: LOOP <ident> = <expr>->iterator() { body } — explicit-iterator form.
+# LOOP <ident> = <expr>->iterator() { body } — explicit-iterator form.
 # Reuses the standard for-in emit shape but preserves the source's iterator
 # binding for downstream tooling and clearer diagnostics.
 @dataclass
-# DEAD-CANDIDATE 2026-08-18 (#67) — the LOOP iterator-handle form is WITHDRAWN.
-# `parse_loop_stmt` no longer constructs this node (it reports E1151 with the
-# `iterator_handle` situation instead), so nothing downstream can receive one.
-# NOT removed in this change: ~20 harmless `isinstance` tuples across cfg.py,
-# facts.py, loop_elision.py, reference_init/fixed_array diagnostics still name
-# it, and ripping them out is its own comment-out -> full-suite -> delete pass
-# per the never-delete-in-one-step rule. Left constructible-by-nobody for now.
+# The parser never builds a LoopIterStmt: the iterator-handle LOOP form is withdrawn and
+# reports E1151. Kept in case the form returns.
 class LoopIterStmt(_NodeMeta):
     var: str
     iter_expr: object  # Expr — typically a `<expr>->iterator()` MethodCallExpr
@@ -1474,7 +1446,7 @@ class LoopIterStmt(_NodeMeta):
     line: int = 0
 
 
-# Bug #10: C-style FOR — `FOR <typeref> <ident> = <init>; <cond>; <step> { ... }`.
+# C-style FOR — `FOR <typeref> <ident> = <init>; <cond>; <step> { ... }`.
 # Init clause is a typed declaration; cond is a boolean expression; step is a
 # statement (assignment or `++`/`--`). Header tokens must all be on the same
 # source line as the FOR keyword (enforced at parse time).
@@ -1487,22 +1459,22 @@ class CStyleForStmt(_NodeMeta):
     line: int = 0
     hot: bool = False  # HOTLOOP prefix — bounds-check-hoisting (I.H); a suggestion
     # Set by analyze/hotloop_diagnostics when the HOTLOOP proof fails: the loop keeps
-    # every check and loop_elision treats it as unannotated (2026-10-09; was E5027).
+    # every check and loop_elision treats it as unannotated (formerly E5027).
     hotloop_unproven: bool = False
     # C3-fill obligations — see ForStmt.fill_plan.
     fill_plan: object = None
-    # #69: `LABEL <name>` prefix — None when unlabelled.
+    # `LABEL <name>` prefix — None when unlabelled.
     label: str | None = None
 
 
-# Bug #22: inline FOREIGN { ... } block — embeds raw C++ inside an Envzn
+# Inline FOREIGN { ... } block — embeds raw C++ inside an Envzn
 # method body. Two surface forms: expression (yields a value, no trailing `;`)
 # and statement (zero or more C++ statements). Both restricted to ENVZN.
 @dataclass
 class ForeignBlockExpr(_NodeMeta):
     cpp_text: str  # captured C++ expression text (no surrounding braces)
     line: int = 0
-    nid: int = field(default_factory=_next_nid, compare=False)  # IR step 9 — monotonic node id
+    nid: int = field(default_factory=_next_nid, compare=False)  # monotonic node id
 
 
 # The Expr union — defined HERE, after its last member (ForeignBlockExpr), so a
@@ -1548,7 +1520,7 @@ class ForeignBlockStmt(_NodeMeta):
     line: int = 0
 
 
-# Bug #14 / #4: ASSERT(cond) => "msg" — programmer-error contract check.
+# ASSERT(cond) => "msg" — programmer-error contract check.
 # All assertion failures HALT (abort without unwind). `always_on` is the
 # `!` tier (`ASSERT!`): when False (plain `ASSERT`) the check is dev-only and
 # stripped under `-prod`; when True (`ASSERT!`) it survives `-prod`.
@@ -1559,13 +1531,13 @@ class AssertStmt(_NodeMeta):
     cond: object  # Expr
     message: object  # Expr (must yield String)
     source_line: int
-    always_on: bool = False  # `ASSERT!` — survives -prod (#4)
-    # #15 Phase 2 — source line; col/end_* come from `_NodeMeta`. Filled by
+    always_on: bool = False  # `ASSERT!` — survives -prod
+    # Source line; col/end_* come from `_NodeMeta`. Filled by
     # `parse_stmt`'s back-fill like every other statement.
     line: int = 0
 
 
-# #4: UNREACHABLE! => "msg" — the always-on, unconditional, DIVERGING
+# UNREACHABLE! => "msg" — the always-on, unconditional, DIVERGING
 # impossible-marker (the exhaustive-MATCH default, the NYI stub, a dead
 # branch). Halts unconditionally; message optional. The analyzer treats it
 # as a CFG terminator so it satisfies definite-return / exhaustiveness.
@@ -1576,23 +1548,23 @@ class UnreachableStmt(_NodeMeta):
     line: int = 0  # #line-injection slot (set by the parse-dispatch wrapper)
 
 
-# §28.7: SNAPSHOT — point-local in-scope variable dump. Bare statement (no
+# II.M.a: SNAPSHOT — point-local in-scope variable dump. Bare statement (no
 # args). Emit only under `-debug` (and not `-prod`); no-op otherwise. The
 # emitter walks its scope stack at this location to render every live binding.
 @dataclass
 class SnapshotStmt(_NodeMeta):
     source_line: int
-    # #15 Phase 2 — source line; col/end_* come from `_NodeMeta`. Filled by
+    # Source line; col/end_* come from `_NodeMeta`. Filled by
     # `parse_stmt`'s back-fill like every other statement.
     line: int = 0
 
 
-# §28.7: STACKTRACE — point-local call-stack dump, read from the `-debug`-only
+# II.M.a: STACKTRACE — point-local call-stack dump, read from the `-debug`-only
 # shadow stack. Bare statement (no args). Emit only under `-debug`.
 @dataclass
 class StacktraceStmt(_NodeMeta):
     source_line: int
-    # #15 Phase 2 — source line; col/end_* come from `_NodeMeta`. Filled by
+    # Source line; col/end_* come from `_NodeMeta`. Filled by
     # `parse_stmt`'s back-fill like every other statement.
     line: int = 0
 
@@ -1618,7 +1590,7 @@ class ExprStmt(_NodeMeta):
 class PanicStmt(_NodeMeta):
     class_name: str
     # The module qualifier of a `PANIC mod::Error(...)` class, stored apart from
-    # the bare `class_name` (Phase 8 step 4). Named like CreateExpr's field on
+    # the bare `class_name`. Named like CreateExpr's field on
     # purpose: readers duck-type `class_name` across both nodes. None when bare.
     class_namespace: str | None = field(default=None, kw_only=True)
     args: list  # list[Expr]
@@ -1635,8 +1607,7 @@ class PanicStmt(_NodeMeta):
         """Does:    renders the raised class's joined `mod::X` spelling (`_joined`).
         When:    a reader that keys a table or renders a message by it; it mirrors
                  CreateExpr's property so `class_name` readers can treat both nodes alike.
-                 No reader in the compiler is known to ask it of a PANIC. Retires with
-                 step 3's keys.
+                 No reader in the compiler is known to ask it of a PANIC.
         Expects: nothing.
         Returns: the joined spelling, or the bare `class_name` when unqualified.
         Mutates: nothing.
@@ -1650,7 +1621,7 @@ class PanicStmt(_NodeMeta):
 class BreakStmt(_NodeMeta):
     pass
     line: int = 0
-    # #69: set by the `LABEL <name>` prefix. None on every unlabelled
+    # Set by the `LABEL <name>` prefix. None on every unlabelled
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
@@ -1660,7 +1631,7 @@ class BreakStmt(_NodeMeta):
 class ContStmt(_NodeMeta):
     pass
     line: int = 0
-    # #69: set by the `LABEL <name>` prefix. None on every unlabelled
+    # Set by the `LABEL <name>` prefix. None on every unlabelled
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
@@ -1670,14 +1641,14 @@ class ContStmt(_NodeMeta):
 class WhenValueClause(_NodeMeta):
     pattern: object  # Expr — enum case, literal, or condition expression
     body: list
-    # Bug #18: implicit-subject WHEN (operator-prefix `WHEN == 0:`,
+    # Implicit-subject WHEN (operator-prefix `WHEN == 0:`,
     # leading-dot `WHEN .equals(x):`, or NOT-leading-dot `WHEN NOT .foo():`).
     # When True, the parser has already rewritten `pattern` to a full
     # boolean condition referencing the MATCH subject; the emitter must
     # treat the pattern as a condition (like Form 2), not as a value to
     # compare with `==`. Default False for legacy value patterns.
     is_condition: bool = False
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
@@ -1693,11 +1664,11 @@ class ValueMatchStmt(_NodeMeta):
 class RecoverClause(_NodeMeta):
     error_type: str
     # The module qualifier of a `RECOVER (mod::Error e)` catch type, stored apart
-    # from the bare `error_type` (Phase 8 step 4). None when written bare.
+    # from the bare `error_type`. None when written bare.
     error_type_namespace: str | None = field(default=None, kw_only=True)
     bind_name: str
     body: list
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
     @property
@@ -1705,7 +1676,6 @@ class RecoverClause(_NodeMeta):
         """Does:    renders the RECOVER clause's error type in its joined `mod::X` spelling
                  (`_joined`).
         When:    a reader that keys a table or renders a message by it: recovery_diagnostics.
-                 Retires with step 3's keys.
         Expects: nothing.
         Returns: the joined spelling, or the bare `error_type` when unqualified.
         Mutates: nothing.
@@ -1735,12 +1705,12 @@ class MultiAssignStmt(_NodeMeta):
     first_name: str  # newly declared name
     extra_names: list  # list[str] — extras
     rhs: object  # Expr — must be a method call returning tuple
-    # Bug #33 multi-return extension: ":=" or "=@". The operator must
+    # Multi-return: ":=" or "=@". The operator must
     # match the source method's REFERENCE-ness — `=@` for a method
     # with any REFERENCE class position; `:=` for a method with none.
     # Default ":=" preserves prior parsing of `int32 v, s := ...`.
     op: str = ":="
-    # Per-slot-type form (post-2026-05-02): when non-empty, each
+    # Per-slot-type form: when non-empty, each
     # `extra_names[i]` gets `extra_types[i]` as a NEW declaration
     # (parallels first_type/first_name). When empty, the extras are
     # pre-declared variables in scope and the multi-assign just
@@ -1762,7 +1732,7 @@ class MultiAssignStmt(_NodeMeta):
 class BlockStmt(_NodeMeta):
     body: list  # list[Stmt]
     line: int = 0
-    # #69: set by the `LABEL <name>` prefix. None on every unlabelled
+    # Set by the `LABEL <name>` prefix. None on every unlabelled
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
@@ -1773,7 +1743,7 @@ class UntilStmt(_NodeMeta):
     cond: object  # Expr
     body: list  # list[Stmt]
     line: int = 0
-    # #69: set by the `LABEL <name>` prefix. None on every unlabelled
+    # Set by the `LABEL <name>` prefix. None on every unlabelled
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
@@ -1785,7 +1755,7 @@ class DoWhileStmt(_NodeMeta):
     cond: object  # Expr
     negate: bool = False  # True → do-until (negate condition)
     line: int = 0
-    # #69: set by the `LABEL <name>` prefix. None on every unlabelled
+    # Set by the `LABEL <name>` prefix. None on every unlabelled
     # statement — which is what keeps the emit byte-identical. Declared
     # LAST because these nodes are built positionally.
     label: str | None = None
@@ -1793,14 +1763,14 @@ class DoWhileStmt(_NodeMeta):
 
 @dataclass
 class RepeatStmt(_NodeMeta):
-    # #69: `count is None` is the BARE infinite form `REPEAT { }` — REPEAT with
+    # `count is None` is the BARE infinite form `REPEAT { }` — REPEAT with
     # no count reads as "repeat indefinitely", reusing the keyword that already
     # means "do this n times" rather than spending a new one on FOREVER. Lowers
     # to `for (;;)`. The counted form is unchanged.
     count: object | None  # Expr, or None for the bare infinite form
     body: list  # list[Stmt]
     line: int = 0
-    # #69: `LABEL <name>` prefix — None when unlabelled.
+    # `LABEL <name>` prefix — None when unlabelled.
     label: str | None = None
 
 
@@ -1853,26 +1823,25 @@ class FieldDecl:
     type: TypeRef
     name: str
     modifiers: list = field(default_factory=list)  # ["PRIVATE"], ["VOLATILE"], ["SHARED"], etc.
-    # Bug #22: when set, this field is a `FOREIGN_TYPE (<cpp-text>) <name>`
+    # When set, this field is a `FOREIGN_TYPE (<cpp-text>) <name>`
     # binding — the field has no Envzn type, just an opaque C++ payload
     # that's only legal to touch from inside a FOREIGN { ... } block. The
     # `type` field above is set to a sentinel TypeRef("__foreign__") so the
     # rest of the analyzer can recognize and skip it.
     foreign_cpp_type: str | None = None
-    # Bug #24: §17 module-private field — accessible to any class in the same
+    # Module-private field — accessible to any class in the same
     # module, omitted from .headers, rejected at cross-module access sites.
     is_internal: bool = False
-    # Bug #29: REFERENCE — non-owning class-instance reference. Field emits
-    # as a raw C++ pointer; assignment uses `=@` (Bug #30); structural
+    # REFERENCE — non-owning class-instance reference. Field emits
+    # as a raw C++ pointer; assignment uses `=@`; structural
     # condition (SELF-rooted ownership chain or INIT-mutation-locked param)
     # validated by the analyzer at every assignment site.
     is_reference: bool = False
     # Reference-checker 2.0: MUTABLE REFERENCE — exclusive-write reference field.
-    # Mutually exclusive with `is_reference`. Semantic enforcement
-    # (uniqueness, lifetime) lands in Phase 2/3; the parser only carries
-    # the flag through.
+    # Mutually exclusive with `is_reference`. The parser only carries the
+    # flag through; the analyzer enforces uniqueness and lifetime.
     is_mutable_reference: bool = False
-    # CONSTANT (2026-04-30 plan) — class-level compile-time constant.
+    # CONSTANT — class-level compile-time constant.
     # When set, the field emits as `static constexpr T NAME = <value>` (or
     # `inline static const std::string` for String) rather than as an
     # instance member. `constant_value` carries the parsed literal RHS
@@ -1880,8 +1849,8 @@ class FieldDecl:
     # restricted to primitive and String types; requires a literal RHS.
     is_constant: bool = False
     constant_value: object | None = None  # Expr (literal); None when not CONSTANT
-    # A `FOREIGN BIND CONSTANT <type> <NAME>` declared INSIDE a NAMESPACE body
-    # (2026-09-08). The value comes from C — the constant is read once into the
+    # A `FOREIGN BIND CONSTANT <type> <NAME>` declared INSIDE a NAMESPACE body.
+    # The value comes from C — the constant is read once into the
     # generated `_ev_fbc_<NAME>` symbol — so `constant_value` stays None, the
     # namespace emits no definition for it, and a `Namespace.NAME` read lowers
     # to that symbol rather than to `Namespace::NAME`. Always `is_constant`.
@@ -1889,13 +1858,17 @@ class FieldDecl:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
+    # A UNION arm's `WHEN <Enum>.<CASE>`: the value of the enclosing value class's
+    # tag field that says this arm is live, as "Enum.CASE". None on every other
+    # field, and on an arm written without WHEN (E6119).
+    union_tag: str | None = None
 
 
 @dataclass
@@ -1905,10 +1878,10 @@ class InitDecl:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -1926,17 +1899,17 @@ class MethodDecl:
     is_final: bool = False
     is_abstract: bool = False
     is_deprecated: str | None = None  # None = not deprecated; str = deprecation message
-    # Bug #24: §17 module-private method — same audience/visibility rules as
+    # Module-private method — same audience/visibility rules as
     # is_internal on FieldDecl.
     is_internal: bool = False
-    # §17 Visibility: class-private method (PRIVATE modifier). Mutually
+    # Visibility: class-private method (PRIVATE modifier). Mutually
     # exclusive with is_internal. Emitter routes it into the C++ `private:`
     # section — the same enforcement path PRIVATE fields use.
     is_private: bool = False
     # PROTECTED method (I.K.i(b)): callable from the declaring class and its
     # subclasses only — enforced by receiver_diagnostics E6096.
     is_protected: bool = False
-    # Bug #33: REFERENCE return — `RETURNS REFERENCE T` / `RETURNS REFERENCE T?`.
+    # REFERENCE return — `RETURNS REFERENCE T` / `RETURNS REFERENCE T?`.
     # Method yields a non-owning handle; emitter lowers the return type to a
     # raw pointer; analyzer validates every RETURN site against the structural
     # conditions and the lifetime-bound rule.
@@ -1944,7 +1917,7 @@ class MethodDecl:
     # Reference-checker 2.0: MUTABLE REFERENCE return shape. Mutually exclusive
     # with `returns_is_reference`. Single-bare-form and first-position only.
     returns_is_mutable_reference: bool = False
-    # Bug #23: AUTO METHOD — body is compiler-generated. V1 only legal on
+    # AUTO METHOD — body is compiler-generated. V1 only legal on
     # clone(); emitter synthesizes the deep-copy body from the enclosing
     # class's fields. The user-supplied body must be empty.
     is_auto: bool = False
@@ -1958,9 +1931,9 @@ class MethodDecl:
     # wrote them in, and IDENTITY(subject).methods[i].descriptors reports it.
     # Empty for a method the parser did not build (a synthesized one).
     descriptors: list = field(default_factory=list)
-    # V1 Part G: method-level type parameters. Populated only when the
+    # Method-level type parameters. Populated only when the
     # method is declared inside a PRIMITIVE block using the
-    # `METHOD [T] name(...)` form, OR — since 3C.0 (serde #84) — on any CLASS /
+    # `METHOD [T] name(...)` form, OR on any CLASS /
     # NAMESPACE method using the canonical post-name form
     #     TEMPLATE: GIVEN TYPE T IS <qualifier>:
     #     METHOD parse[T](String text) RETURNS (T value | STATUS status)
@@ -1970,10 +1943,10 @@ class MethodDecl:
     # A generic method's INSTANCE only: its type arguments as symbols (`appb:Thing`),
     # set by `templates/methods.py` when it renders the instance. A dependency's
     # instance is checked from its home module's view, where the caller's types
-    # resolve only as the arguments it supplied (cross_module_diagnostics, #468).
+    # resolve only as the arguments it supplied (cross_module_diagnostics).
     # Empty on every method the template round did not instantiate.
     instance_args: list[str] = field(default_factory=list)
-    # Phase 9 of 11, step 4 — set by SUBSTITUTE when the template's qualifier admitted
+    # Set by SUBSTITUTE when the template's qualifier admitted
     # this instance's type arguments (`substitute._qualifier_admits`, or the generic-method
     # paths in `templates/methods.py`). The judgment record `generic_proofs` reads for
     # QUALIFIER_ADMITS_INSTANCE; False on every authored declaration.
@@ -1983,7 +1956,7 @@ class MethodDecl:
     # name is still read in the source, which W10091 judges. Empty elsewhere.
     dropped_arm_reads: frozenset = frozenset()
     # A template class's generic member lifted to a consumer's host function
-    # (`templates/methods.py`, native-array-primitive-design §19) only: the class
+    # (`templates/methods.py`) only: the class
     # instance it is a member of (`ENVZN:NativeArray[int32]`), whose visibility its
     # body has, and that instance's element, which types the body's array cells —
     # the host has no `T`. None on every other method.
@@ -1994,7 +1967,7 @@ class MethodDecl:
     # generic). None for a non-generic method; a generic method without one is
     # E2110, exactly as for a templated CLASS.
     qualifier: object | None = None
-    # Reference-checker (2026-05-13, language_version 2.0): pipe-return marker.
+    # Reference-checker: pipe-return marker.
     # When True, the return shape is mutually-exclusive — exactly one of
     # `return_type` / `extra_returns[0]` (typically a STATUS) is populated
     # per call. Set by the parser when the source uses `|` between return
@@ -2007,10 +1980,10 @@ class MethodDecl:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -2028,12 +2001,10 @@ class ConstraintAtom:
     name: str
     except_members: list[str] = field(default_factory=list)
     # TYPE ARGUMENTS on the atom — `Equatable[K]`, `Comparable[T]`, and the
-    # `OF` spelling of the same. Added 2026-09-15: a parametric interface is
-    # written in its parametric form EVERYWHERE it appears (Brian), and a
-    # qualifier atom was the one position that could not express it — the
-    # grammar took a bare IDENT, so `K IS (Cloneable AND Equatable[K])` was a
-    # parse error while the identical constraint was spelled parametrically at
-    # every other site. Empty for a non-parametric atom (`Cloneable`) and for
+    # `OF` spelling of the same. A parametric interface is written in its
+    # parametric form EVERYWHERE it appears, a qualifier atom included, so
+    # `K IS (Cloneable AND Equatable[K])` spells the constraint exactly as every
+    # other site does. Empty for a non-parametric atom (`Cloneable`) and for
     # the reserved meta-categories (`PRIMITIVE` / `CLASS` / `BLITTABLE`).
     type_args: list[str] = field(default_factory=list)
     line: int = 0
@@ -2043,7 +2014,7 @@ class ConstraintAtom:
     end_line: int = 0
     end_col: int = 0
     # The module that declares the atom's type, stored apart from the bare
-    # `name` (Phase 8 step 4). The parser never sets it — an atom is written
+    # `name`. The parser never sets it — an atom is written
     # bare — but a DEPENDENCY's template asked from a consumer names its home
     # module here (`substitute._qualified_from`). None for an unqualified atom.
     name_namespace: str | None = field(default=None, kw_only=True)
@@ -2053,7 +2024,6 @@ class ConstraintAtom:
         """Does:    renders the atom's joined `mod::X` spelling (`_joined`), the key the
                  consumer's symbol tables hold a dependency's interface or group by.
         When:    qualifier_licence, call_resolutions and template_qualifier_diagnostics.
-                 Retires with step 3's keys.
         Expects: nothing.
         Returns: the joined spelling, or the bare `name` when unqualified.
         Mutates: nothing.
@@ -2090,7 +2060,7 @@ class TypeConstraint:
 
 @dataclass
 class Qualifier:
-    """V1 Part I (language_version 2.0) — the `TEMPLATE: GIVEN ... :`
+    """The `TEMPLATE: GIVEN ... :`
     preamble that sits immediately above every templated CLASS. Carries
     one TypeConstraint per declared type parameter in source order."""
 
@@ -2152,8 +2122,8 @@ def qualifier_param_admits_owning(qualifier, type_param_name) -> bool:
     Errors:  never.
 
     Such a param must be value-copied with `:= DUPLICATE` (never `=`, which
-    copy-constructs the deleted owning handle for the object instantiations —
-    Bug #144). The per-param inverse of `qualifier_forces_all_blittable`.
+    copy-constructs the deleted owning handle for the object instantiations).
+    The per-param inverse of `qualifier_forces_all_blittable`.
     """
     if qualifier is None:
         return True
@@ -2165,8 +2135,7 @@ def qualifier_param_admits_owning(qualifier, type_param_name) -> bool:
     for alt in alts:
         atoms = getattr(alt, "atoms", None) or []
         # An alternative is NON-owning when some atom pins it to value
-        # semantics. Three spellings do that, and the third was missing until
-        # 2026-09-15: the meta-categories `PRIMITIVE` / `BLITTABLE`, and a
+        # semantics. Three spellings do that: the meta-categories `PRIMITIVE` / `BLITTABLE`, and a
         # CONCRETE PRIMITIVE NAME — `H IS int32, int64, uint32, uint64`.
         #
         # Naming the primitives you want is now a legal atom form, and it says
@@ -2207,10 +2176,9 @@ def qualifier_pins_param_to_primitive(qualifier, type_param_name) -> "str | None
     a lookup that silently picked one would be wrong for the other. `EXCEPT`
     likewise disqualifies: it carves a set, and a set is not one type.
 
-    Added 2026-09-15 for `StringKeyedDictionary`, where `K IS binary` made the
-    whole byte substrate unconvertible: `buf[i] INTO uint64` resolved on `K`,
-    found no registry entry, and reported E2086 — while the identical
-    expression on a concrete `binary` compiled clean.
+    It exists for cases like `StringKeyedDictionary`, where `K IS binary`: without
+    it `buf[i] INTO uint64` resolves on `K`, finds no registry entry, and reports
+    E2086, while the identical expression on a concrete `binary` compiles clean.
     """
     if qualifier is None:
         return None
@@ -2246,7 +2214,7 @@ def _value_semantic_primitive(name: str) -> bool:
     `opaque` is the exclusion and the reason this is not a bare
     `is_primitive` test: it is a MOVE-ONLY primitive (deleted C++ copy and
     assign), so `H IS opaque` admits a type whose `=` copy-constructs a
-    deleted handle — the exact Bug #144 shape the caller exists to prevent.
+    deleted handle — the exact shape the caller exists to prevent.
     A positive list is only value-semantic if every name on it is.
     """
     from compiler.common import primitives as _p
@@ -2257,8 +2225,8 @@ def _value_semantic_primitive(name: str) -> bool:
 @dataclass
 class ClassDecl:
     name: str
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a): no reader outside parse/ — read extends_ref /
-    # implements_refs through compiler/common/supertype_edges.py
+    # The parser's string record of this edge; common/supertype_edges.py cross-checks it
+    # against the TypeRef edges, which every consumer reads.
     extends: str | None
     fields: list[FieldDecl]
     init: InitDecl | None
@@ -2268,27 +2236,27 @@ class ClassDecl:
     # case). Order is source order. The validators / emitter walk
     # all_inits() = [init] + extra_inits when iterating.
     extra_inits: list[InitDecl] = field(default_factory=list)
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a): no reader outside parse/ — read extends_ref /
-    # implements_refs through compiler/common/supertype_edges.py
+    # The parser's string record of this edge; common/supertype_edges.py cross-checks it
+    # against the TypeRef edges, which every consumer reads.
     implements: list[str] = field(default_factory=list)
     # The same edges' type ARGUMENTS, index-aligned with `implements` — `[[]]` for a
     # non-generic edge. `implements` fuses them into a C++ spelling (`Pair<A, B>`)
     # chosen for `.headers` round-trip fidelity; this is the structural form that
     # `IrClass.implements_resolved` carries into the sidecar.
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a): no reader outside parse/ — read extends_ref /
-    # implements_refs through compiler/common/supertype_edges.py
+    # The parser's string record of this edge; common/supertype_edges.py cross-checks it
+    # against the TypeRef edges, which every consumer reads.
     implements_args: list[list[str]] = field(default_factory=list)
     # EXTENDS' type ARGUMENTS, the counterpart of `implements_args` for the single
-    # parent (gh #220): `[]` when there is no parent or it is not generic. The
+    # parent: `[]` when there is no parent or it is not generic. The
     # structured form, with nesting, is `extends_ref.params`.
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a): no reader outside parse/ — read extends_ref /
-    # implements_refs through compiler/common/supertype_edges.py
+    # The parser's string record of this edge; common/supertype_edges.py cross-checks it
+    # against the TypeRef edges, which every consumer reads.
     extends_args: list[str] = field(default_factory=list)
     is_abstract: bool = False
     is_final: bool = False
     cleanup: list = field(default_factory=list)  # list[Stmt] — CLEANUP block body
     is_deprecated: str | None = None
-    is_internal: bool = False  # §17: module-private, omitted from .headers
+    is_internal: bool = False  # module-private, omitted from .headers
     # The mutually-exclusive kind of this CLASS-family decl (REGULAR / SINGLETON
     # / NAMESPACE). Set by the parser: `SINGLETON CLASS Foo` → SINGLETON,
     # `NAMESPACE Foo` → NAMESPACE, plain `CLASS Foo` → REGULAR. Replaces the
@@ -2306,7 +2274,7 @@ class ClassDecl:
     # resolve an implicit-self sibling call against, and build_ir compensated with
     # a `_conv_host` branch. One construct, one node.
     operators: list = field(default_factory=list)  # list[ConversionOp]
-    # SHARED class-prefix modifier (V1 Part H, 2026-05-28) — an interior-
+    # SHARED class-prefix modifier — an interior-
     # mutable, internally-synchronized monitor. Set by the parser when
     # `SHARED CLASS Foo` is declared. Required for a type held via
     # `SHARED MUTABLE REFERENCE`. The analyzer enforces: the class must
@@ -2314,20 +2282,20 @@ class ClassDecl:
     # internal synchronization itself is the author's responsibility
     # (auto-gating is the deferred `AUTO SYNCHRONIZED CLASS` form).
     is_shared: bool = False
-    # IMMUTABLE class modifier (I.K.i(c), Brian 2026-11-23) — an instance cannot
+    # IMMUTABLE class modifier (I.K.i(c)) — an instance cannot
     # change once INIT returns. Set by the parser on `IMMUTABLE CLASS Foo`;
     # immutable_class_diagnostics enforces the five rules (E6114–E6118). An
     # analyzer fact only: it changes no lowering.
     is_immutable: bool = False
-    # HIDDEN class-prefix modifier (V1 #16) — a concrete impl that may only
+    # HIDDEN class-prefix modifier — a concrete impl that may only
     # appear as the target of CREATE. Set by the parser when `HIDDEN CLASS
     # Foo` is declared. hidden_class_diagnostics enforces: non-empty
     # implements/extends [E1130] and no use as a type [E1131].
     is_hidden: bool = False
-    # DEMAGIC C1: parametric class declaration. Type parameter names from
+    # Parametric class declaration. Type parameter names from
     # `CLASS Foo[T]` / `CLASS Foo[K, V]`. Empty list = non-parametric.
     type_params: list[str] = field(default_factory=list)
-    # V1 Part I (language_version 2.0): mandatory template qualifier
+    # Mandatory template qualifier
     # expression on every templated CLASS. None on non-templated classes
     # by construction. None on a templated class is the error condition
     # template_qualifier_diagnostics fires at the definition site
@@ -2340,7 +2308,7 @@ class ClassDecl:
     # signatures only — bodies are `[]` because there's no body in the
     # source. Passes that need to distinguish "no body because the
     # source is unavailable" from "no body because the author wrote
-    # nothing" should check this flag. Bug #27's FINAL-class inliner
+    # nothing" should check this flag. The FINAL-class inliner
     # uses it to decline inlining of dep classes — the actual method
     # implementation is in the linked dylib and must be reached via
     # regular dispatch, not a no-op stmt-expr splice.
@@ -2365,10 +2333,10 @@ class ClassDecl:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -2380,7 +2348,7 @@ class ClassDecl:
     # undeclared one could therefore only point at the ClassDecl, whose span is
     # the WHOLE CLASS BODY — so E2103 rendered a caret under the `C` of `CLASS`
     # and a "… through line 43" tail, blaming the class name for a bad interface
-    # name (gh #260, 2026-09-03). These carry the token span of each supertype
+    # name. These carry the token span of each supertype
     # name so the caret lands on the name the developer got wrong.
     #
     # Populated by `parse_class`; EMPTY on a ClassDecl built anywhere else
@@ -2390,16 +2358,16 @@ class ClassDecl:
     extends_ref: object | None = None  # TypeRef | None
     implements_refs: list = field(default_factory=list)  # list[TypeRef]
 
-    # ── PROVENANCE (template-monomorphization design §6.3.1 item 2) — set by
+    # ── PROVENANCE — set by
     # SUBSTITUTE on an instance, empty on every authored class. The origin travels
     # as DATA so no later phase re-derives it from a name string:
-    #   template_id        the template's §9 head, `ENVZN:Array` (home module, not the consumer)
+    #   template_id        the template's head, `ENVZN:Array` (home module, not the consumer)
     #   template_args      the type-argument TypeRefs it was instantiated over
     #   instantiated_from  (file, line, col) of the use that caused it, or None
-    #   is_archetype       an analysis-only instance over a synthesized argument (§6.7):
+    #   is_archetype       an analysis-only instance over a synthesized argument:
     #                      analyzed by run 2, never emitted or written to .headers/.evir
     template_id: str | None = None
-    # Phase 9 of 11, step 4 — set by SUBSTITUTE when the template's qualifier admitted
+    # Set by SUBSTITUTE when the template's qualifier admitted
     # this instance's type arguments (`substitute._qualifier_admits`, or the generic-method
     # paths in `templates/methods.py`). The judgment record `generic_proofs` reads for
     # QUALIFIER_ADMITS_INSTANCE; False on every authored declaration.
@@ -2411,7 +2379,7 @@ class ClassDecl:
     #                      instance dropped: still read in the source (W10091)
     dropped_arm_reads: frozenset = frozenset()
 
-    # Derived flags over `class_kind`. Mutually exclusive (Phase B): a NAMESPACE
+    # Derived flags over `class_kind`. Mutually exclusive: a NAMESPACE
     # is NOT a singleton. Sites that want "static receiver: singleton OR namespace"
     # (method resolution, static-call binding) must test BOTH or the enum directly;
     # sites that want a true singleton (the `_Name` instance rename, `.`-render) get
@@ -2459,9 +2427,9 @@ class ClassDecl:
 class EnumDecl(_NodeMeta):
     name: str
     cases: list[str]
-    is_internal: bool = False  # §17: module-private, omitted from .headers
+    is_internal: bool = False  # module-private, omitted from .headers
     doc_comment: str = ""
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
@@ -2472,24 +2440,24 @@ class MethodSig(_NodeMeta):
     return_type: TypeRef
     return_name: str
     extra_returns: list = field(default_factory=list)  # list[Param] for multi-return
-    # Bug #33: interface declarations of REFERENCE-returning methods.
+    # Interface declarations of REFERENCE-returning methods.
     returns_is_reference: bool = False
     # Reference-checker 2.0: interface declaration of MUTABLE REFERENCE return.
     returns_is_mutable_reference: bool = False
-    # Phase 1e: interface declaration uses pipe `|` separator in multi-
+    # Interface declaration uses pipe `|` separator in multi-
     # return — mutually-exclusive result-style return.
     return_is_pipe: bool = False
     # MODIFY — interface declaration of a mutating method. Concrete
     # implementations must also be MODIFY (compiler enforces the match).
     is_modify: bool = False
     doc_comment: str = ""
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
 @dataclass
 class ForeignDecl(_NodeMeta):
-    """§17 FOREIGN declaration — a free C/C++ function signature, declared at
+    """FOREIGN declaration (I.N.h) — a free C/C++ function signature, declared at
     the top of a .ev file and implemented in a sibling .hpp/.cpp in the
     module. Carries no body; the Envzn compiler only type-checks calls
     against this signature. Shape parallels MethodSig (param list, return
@@ -2500,13 +2468,12 @@ class ForeignDecl(_NodeMeta):
     return_type: TypeRef
     return_name: str
     extra_returns: list = field(default_factory=list)  # list[Param] for multi-return
-    # V1 Part E: True when declared as `FOREIGN BIND ...` (the modern form);
+    # True when declared as `FOREIGN BIND ...` (the modern form);
     # False for the legacy bodyless `FOREIGN funcname(...)` declaration.
     is_bind: bool = False
     # A generic FOREIGN BIND, `FOREIGN BIND ev_arr_reserve[T](…, LAYOUT OF T)`,
     # qualified by the TEMPLATE line above it. The C function is ONE symbol; only a
-    # call's compiler-filled `LAYOUT OF T` / `ELEMENT OF T` arguments depend on T
-    # (native-array-primitive-design §16).
+    # call's compiler-filled `LAYOUT OF T` / `ELEMENT OF T` arguments depend on T.
     type_params: list = field(default_factory=list)
     qualifier: object | None = None
     # Its compiler-filled parameters, kept OUT of `params` so every arity and
@@ -2515,23 +2482,20 @@ class ForeignDecl(_NodeMeta):
     facts: list = field(default_factory=list)
     # A generic bind's `RETURNS REFERENCE T` / `RETURNS MUTABLE REFERENCE T`: C returns
     # the address of a T it owns (a cell), typed in Envzn as a borrow of it. Only the
-    # bind's own `T` may be returned so (E1143); every other FOREIGN return is a value
-    # (native-array-primitive-design §2.1).
+    # bind's own `T` may be returned so (E1143); every other FOREIGN return is a value.
     returns_is_reference: bool = False
     returns_is_mutable_reference: bool = False
-    # V1 Part E: SETS_ERRNO(<sentinel>). When not None, holds the sentinel
+    # SETS_ERRNO(<sentinel>). When not None, holds the sentinel
     # literal Expr (the return value that signals failure); the binding is a
     # pipe-XOR producer and the emitter wraps it with an errno snapshot.
     # Does the RETURNS list SPELL the pipe? `RETURNS (int32 fd | STATUS status)`
     # is a pipe; `RETURNS int32` is not, whatever the call site does with it.
-    # The parser has always computed this — `_parse_returns` returns it sixth —
-    # and the FOREIGN path alone threw it away, which is how a `SETS_ERRNO`
-    # binding came to be pipe-XOR at its call site while its declaration said
-    # `RETURNS int32`. (Brian, 2026-09-22: "if there's no pipe char | present in
-    # the RETURNS list, then it is NOT a pipe.")
+    # `_parse_returns` computes it (its sixth result), and the FOREIGN path keeps
+    # it, so a `SETS_ERRNO` binding whose declaration says `RETURNS int32` is not
+    # pipe-XOR: with no `|` in the RETURNS list, it is NOT a pipe.
     return_is_pipe: bool = False
     sets_errno_sentinel: object | None = None
-    # V1 Part E: owned-return marker. None = callee-owned (no free);
+    # Owned-return marker. None = callee-owned (no free);
     # "free" = `$*` (compiler frees with `::free()`); any other string = the
     # named freer C symbol from `$(<freer>)`. String-return bindings only.
     owned_return: str | None = None
@@ -2545,8 +2509,8 @@ class ForeignDecl(_NodeMeta):
     # The concrete class a `Dictionary[String, String, H]` return is MARSHALLED
     # into (`ChainedHashDictionary[String, String, H]`), stamped by the analyzer
     # (`analyze/foreign_marshal.py`) so the class is a use COLLECT sees and
-    # RETARGET points at its instance — the emitter used to rebuild it by name,
-    # a use no source line names (gh #438). None for every other return.
+    # RETARGET points at its instance, rather than the emitter rebuilding it by
+    # name, a use no source line names. None for every other return.
     marshal_impl: object | None = None
     # The C prototype the module's catalog gives this binding (one C type per
     # parameter, and the return), stamped by `check_against_c_catalog` and carried
@@ -2554,22 +2518,22 @@ class ForeignDecl(_NodeMeta):
     c_params: tuple = ()
     c_return: str | None = None
     # True when `check_against_c_catalog` compared this binding with its C declaration
-    # and found nothing (Phase 9 of 11, step 4); the census proof reads it.
+    # and found nothing; the census proof reads it.
     c_catalog_agrees: bool = False
     # True when `validate_foreign_bind_decls` found every slot able to cross the C
-    # boundary (Phase 9 of 11, step 4); the census proof reads it.
+    # boundary; the census proof reads it.
     boundary_checked: bool = False
     line: int = 0
     doc_comment: str = ""
     # Where a DEPENDENCY's declaration came from when `.headers` did not carry it:
-    # `"evir:<module>"` (plan Phase 5, `driver/foreign_resolution.py`). Empty for
+    # `"evir:<module>"` (`driver/foreign_resolution.py`). Empty for
     # every declaration the parser read.
     resolved_from: str = ""
 
 
 @dataclass
 class AliasDecl:
-    """DESIGN_QUEUE #48 — `ALIAS <fully-qualified-name>`, a FILE-SCOPED import.
+    """`ALIAS <fully-qualified-name>`, a FILE-SCOPED import.
     Declared at the top of a .ev file (after MODULE, before any CLASS/INTERFACE/
     NAMESPACE), it binds the SHORT name to the qualified target for the rest of
     THIS file only. Two forms, distinguished by the qualifier:
@@ -2583,17 +2547,17 @@ class AliasDecl:
     short_name: str  # the bound short name: "JsonWriter" / "toHex" / "Math"
     # The module qualifier of the `ALIAS Mod::Type` form ("Json"), stored apart
     # so a reader needing (module, type) reads it with `short_name` instead of
-    # re-splitting `qualified_name` (Phase 8 step 4). None for the `.` and the
+    # re-splitting `qualified_name`. None for the `.` and the
     # whole-namespace forms, whose qualifier is not a module.
     qualified_name_namespace: str | None = field(default=None, kw_only=True)
     is_namespace_func: bool = False  # True for the `.` (namespace-function) form
     is_whole_namespace: bool = False  # True for the bare `ALIAS Math` (import-all) form
     source_file: str = ""
     line: int = 0
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -2601,7 +2565,7 @@ class AliasDecl:
 
 @dataclass
 class ForeignConstantDecl(_NodeMeta):
-    """V1 Part E — `FOREIGN BIND CONSTANT <int-type> <NAME>`. Binds a single
+    """`FOREIGN BIND CONSTANT <int-type> <NAME>`. Binds a single
     C integer constant (typically a preprocessor macro: O_RDONLY, …),
     resolved at link time through a generated C macro shim. Declared at the
     top of a .ev file alongside FOREIGN BIND functions."""
@@ -2614,7 +2578,7 @@ class ForeignConstantDecl(_NodeMeta):
 
 @dataclass
 class ForeignTypeBindDecl(_NodeMeta):
-    """V1 Part E — `FOREIGN_TYPE BIND opaque <Name>` (a named opaque handle
+    """`FOREIGN_TYPE BIND opaque <Name>` (a named opaque handle
     type — a newtype over `opaque`, lowered to `void*`) or
     `FOREIGN_TYPE BIND (<cpp type>) <Name>` (a TYPED POINTER handle to the
     bound C type — lowered to `<cpp type> *` — so it passes directly to a C
@@ -2636,7 +2600,7 @@ class ForeignTypeBindDecl(_NodeMeta):
     # "scalar" | "aggregate" | "pointer" | "unknown": what the platform's C catalog says the
     # bound C type is (c_catalog.classify_foreign), stamped by
     # analyze/foreign_bind_diagnostics.check_against_c_catalog before typing. None for the
-    # opaque form, and when there is no catalog (`--single`). foreign-scalar-type-design §3.
+    # opaque form, and when there is no catalog (`--single`).
     category: str | None = None
 
 
@@ -2644,22 +2608,18 @@ class ForeignTypeBindDecl(_NodeMeta):
 class InterfaceDecl:
     name: str
     methods: list[MethodSig]
-    # PARENT INTERFACES — a LIST since 2026-09-14 (Constitution I.K.ii(a): "an
-    # interface may extend one or more other interfaces"). It was `str | None`
-    # for as long as the parser accepted only one, which is why
-    # `INTERFACE Dictionary EXTENDS Cloneable, Equatable OF Dictionary,
-    # Comparable OF Dictionary` was a parse error against a spec that had
-    # always allowed it.
+    # PARENT INTERFACES — a LIST (Constitution I.K.ii(a): "an interface may
+    # extend one or more other interfaces"), so `INTERFACE Dictionary EXTENDS
+    # Cloneable, Equatable OF Dictionary, Comparable OF Dictionary` parses.
     #
     # A CLASS is NOT affected: `ClassDecl.extends` stays a single `str`, and one
     # parent class remains the rule (E6018). Only the INTERFACE side is a list —
     # an interface is a contract, and composing contracts carries none of the
     # layout ambiguity that multiple base CLASSES would.
     #
-    # Entries are qualified/templated exactly as before ("mod::Parent",
-    # "Parent<T>"); only the arity changed.
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a): no reader outside parse/ — read extends_refs
-    # through compiler/common/supertype_edges.py
+    # Entries are qualified/templated ("mod::Parent", "Parent<T>").
+    # The parser's string record of this edge; common/supertype_edges.py cross-checks it
+    # against the TypeRef edges, which every consumer reads.
     extends: list[str] = field(default_factory=list)
     # Span-carrying refs parallel to `extends` BY INDEX — the same relationship
     # `ClassDecl.implements_refs` has to `implements`, and for the same reason:
@@ -2668,16 +2628,16 @@ class InterfaceDecl:
     # caret lands on the one parent at fault rather than the whole clause.
     extends_refs: list = field(default_factory=list)  # list[TypeRef]
     # The same parents' type ARGUMENTS, index-aligned with `extends` — `[[]]` for a
-    # non-generic parent (gh #220). Mirrors `ClassDecl.implements_args`; the
+    # non-generic parent. Mirrors `ClassDecl.implements_args`; the
     # structured form, with nesting, is each `extends_refs[i].params`.
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a): no reader outside parse/ — read extends_refs
-    # through compiler/common/supertype_edges.py
+    # The parser's string record of this edge; common/supertype_edges.py cross-checks it
+    # against the TypeRef edges, which every consumer reads.
     extends_args: list[list[str]] = field(default_factory=list)
-    # DEMAGIC C1: parametric interface declaration. Type parameter names
+    # Parametric interface declaration. Type parameter names
     # from `INTERFACE Iterator[T]` / `INTERFACE Pair[K, V]`. Empty list =
     # non-parametric. Drives `template<typename ...>` wrapping in emit.
     type_params: list[str] = field(default_factory=list)
-    # V1 #16 (language_version 2.0): optional template qualifier on a
+    # Optional template qualifier on a
     # parametric INTERFACE (e.g. Hasher[T], Dictionary[K, V, H]). Mirrors
     # ClassDecl.qualifier. None on a parametric interface is the error
     # condition template_qualifier_diagnostics fires (E2110). Populated by
@@ -2689,17 +2649,17 @@ class InterfaceDecl:
     # instead of `:0:0`.
     line: int = 0
     source_file: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
-    # PROVENANCE — the same four fields as ClassDecl's (§6.3.1 item 2; §6.6 R9:
-    # a parametric interface is instantiated by the same pipeline).
+    # PROVENANCE — the same four fields as ClassDecl's (a parametric interface is
+    # instantiated by the same pipeline).
     template_id: str | None = None
-    # Phase 9 of 11, step 4 — set by SUBSTITUTE when the template's qualifier admitted
+    # Set by SUBSTITUTE when the template's qualifier admitted
     # this instance's type arguments (`substitute._qualifier_admits`, or the generic-method
     # paths in `templates/methods.py`). The judgment record `generic_proofs` reads for
     # QUALIFIER_ADMITS_INSTANCE; False on every authored declaration.
@@ -2713,17 +2673,17 @@ class InterfaceDecl:
 class StructDecl(_NodeMeta):
     name: str
     fields: list  # list[FieldDecl]
-    is_internal: bool = False  # §17: module-private, omitted from .headers
+    is_internal: bool = False  # module-private, omitted from .headers
     nested_decls: list = field(
         default_factory=list
     )  # list[GroupDecl|EnumDecl] declared inside the STRUCT body
-    # Bug #47: parametric STRUCT declaration. `STRUCT Foo[T]` /
+    # Parametric STRUCT declaration. `STRUCT Foo[T]` /
     # `STRUCT Foo[K, V]`. Type parameter names from the bracket tail.
     # Empty list = non-parametric (the typical case). Drives
     # `template<typename ...>` wrapping in emit_struct.
     type_params: list[str] = field(default_factory=list)
     doc_comment: str = ""
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
@@ -2738,7 +2698,7 @@ class UnionDecl(_NodeMeta):
     fields: list  # list[FieldDecl] — the union arms
     is_internal: bool = False
     doc_comment: str = ""
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
 
 
@@ -2748,13 +2708,13 @@ class GroupDecl(_NodeMeta):
     members: list[str]  # type names belonging to this group (bare)
     # The module qualifier of each member, PARALLEL to `members` (same length):
     # `mod::Type` is stored as `members[i] = "Type"`, `member_namespaces[i] =
-    # "mod"` (Phase 8 step 4); None for a member written bare. Empty only for a
+    # "mod"`; None for a member written bare. Empty only for a
     # group built without one (synthesized), which reads as all-bare.
     member_namespaces: list[str | None] = field(default_factory=list, kw_only=True)
     doc_comment: str = ""
-    # #15 Phase 2 — source line (see `_NodeMeta` for col/end_*).
+    # Source line (see `_NodeMeta` for col/end_*).
     line: int = 0
-    # #14 — per-member (line, col), parallel to `members`. A PARALLEL LIST
+    # Per-member (line, col), parallel to `members`. A PARALLEL LIST
     # rather than a member dataclass because `.members` is read as a plain
     # `list[str]` in ~10 places (symbols, type_resolution, the `.headers`
     # writer, the qualifier EXCEPT check) and must not change shape.
@@ -2783,8 +2743,7 @@ class GroupDecl(_NodeMeta):
         """Does:    renders the members in their joined `mod::X` spelling (`_joined`).
         When:    a reader that keys a table or renders a message by them:
                  _build_type_universe, driver/headers_writer, kernel_inventory,
-                 serde_diagnostics, group_diagnostics, analyze/support.py. Retires with
-                 step 3's keys.
+                 group_diagnostics, analyze/support.py.
         Expects: nothing.
         Returns: one string per member, in order; bare where the member is unqualified.
         Mutates: nothing.
@@ -2799,7 +2758,7 @@ class GroupDecl(_NodeMeta):
 
 @dataclass
 class PrimitiveDecl:
-    """V1 Part G — top-level declaration for a primitive type that carries
+    """Top-level declaration for a primitive type that carries
     methods (and optionally fields, reserved for future complex_*/decimal128
     populating). The runtime implementation lives in a hand-written
     `EV_<name>.hpp`; this declaration is doc-only — the compiler does
@@ -2814,10 +2773,10 @@ class PrimitiveDecl:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -2844,10 +2803,10 @@ class ConversionOp:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # The operator's EXTENT, as `MethodDecl` has carried since #15 Phase 1. Without
-    # these `spanned()` had nothing to write, so an operator's span was the POINT of
-    # its `AS`/`INTO` keyword and its `IrConversionOp` frame covered one line of a
-    # multi-line body (translate REQUEST_evir_completeness, the piece left over).
+    # The operator's EXTENT, as `MethodDecl` carries. Without these `spanned()`
+    # would have nothing to write, so an operator's span would be the POINT of its
+    # `AS`/`INTO` keyword and its `IrConversionOp` frame would cover one line of a
+    # multi-line body.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -2855,7 +2814,7 @@ class ConversionOp:
 
 @dataclass
 class ConversionsDecl:
-    """V1 Part F piece 4 — `CONVERSIONS Name { OPERATOR AS/INTO ... }` top-level
+    """`CONVERSIONS Name { OPERATOR AS/INTO ... }` top-level
     construct. A typeless registry of conversion operators; lowers to a C++
     `namespace Name`. Never instantiated, never named at a use site."""
 
@@ -2867,10 +2826,10 @@ class ConversionsDecl:
     line: int = 0
     source_file: str = ""
     doc_comment: str = ""
-    # #15 Phase 2 — span coordinates. This class declares its own
+    # Span coordinates. This class declares its own
     # `source_file`, so it CANNOT inherit `_NodeMeta` (a redeclared
-    # kw_only base field loses kw_only and reorders __init__ —
-    # spike 8). The fields are therefore declared here instead.
+    # kw_only base field loses kw_only and reorders __init__).
+    # The fields are therefore declared here instead.
     col: int = 0
     end_line: int = 0
     end_col: int = 0
@@ -2889,48 +2848,46 @@ class Program:
     module_name: str | None = (
         None  # value of the `MODULE <name>` declaration at top of file, if present
     )
-    # #48 ALIAS — file-scoped dep imports (`ALIAS Mod::Type` / `ALIAS Ns.func`),
+    # ALIAS — file-scoped dep imports (`ALIAS Mod::Type` / `ALIAS Ns.func`),
     # declared at file top. Each `AliasDecl` carries source_file, so resolution is
     # per-file even after per-module symbol merge.
     aliases: list = field(default_factory=list)  # list[AliasDecl]
     foreigns: list = field(
         default_factory=list
-    )  # list[ForeignDecl] — §17 FOREIGN declarations at file top
-    # V1 Part E: FOREIGN BIND CONSTANT and FOREIGN_TYPE BIND declarations,
+    )  # list[ForeignDecl] — FOREIGN declarations at file top
+    # FOREIGN BIND CONSTANT and FOREIGN_TYPE BIND declarations,
     # also at file top alongside `foreigns`.
     foreign_constants: list = field(default_factory=list)  # list[ForeignConstantDecl]
     foreign_type_binds: list = field(default_factory=list)  # list[ForeignTypeBindDecl]
-    # D-b (#76 §7.4): a dependency's templates as PUBLISHED — whole, bodies included —
-    # read from its `.headers`. Cross-module instantiation (§7) re-lowers from these;
+    # A dependency's templates as PUBLISHED — whole, bodies included — read from
+    # its `.headers`. Cross-module instantiation re-lowers from these;
     # `classes`/`interfaces` keep the signature-only form every other consumer reads.
     published_templates: list = field(default_factory=list)
-    # V1 Part G: PRIMITIVE-block declarations (top-level, parallel to
+    # PRIMITIVE-block declarations (top-level, parallel to
     # classes/structs/etc.). Currently only `opaque.ev` populates this.
     # PrimitiveDecls are doc-only — module driver skips emission since
     # the runtime is hand-written (e.g. `EV_opaque.hpp`).
     primitives: list = field(default_factory=list)  # list[PrimitiveDecl]
-    # V1 Part F piece 4: CONVERSIONS-block declarations (top-level, parallel
+    # CONVERSIONS-block declarations (top-level, parallel
     # to classes/groups/etc.). Each lowers to a C++ namespace of conversion
     # operator free functions; reached via the `AS`/`INTO` use-site operators.
     conversions: list = field(default_factory=list)  # list[ConversionsDecl]
-    # Phase 0 (analyzer-pass plan): SymbolTables snapshot attached by
+    # SymbolTables snapshot attached by
     # `compile_module` once dep programs are resolved. None for programs
     # that haven't been through the symbol-build step (e.g. parsed-but-
     # not-compiled headers, parser unit tests).
     symbols: object | None = None
     # ── ANALYZER SIDE-CHANNELS ───────────────────────────────────────────────
     # A pass computes a whole-program fact and attaches it here for a LATER
-    # consumer; `analyze/pass_registry.py` declares the handoff explicitly
+    # consumer; `analyze/pipeline_definition.py` declares the handoff explicitly
     # (`produces=frozenset({"handle_guarantors"})`), so this is the designed
     # mechanism, not an accident.
     #
-    # DECLARED, because they were not. Both were assigned dynamically and mypy
-    # reported `"Program" has no attribute …` — two of the 29 banked `analyze`
-    # errors. Worse, the alternative of writing them through `setattr` makes
-    # them INVISIBLE to mypy, so the pattern could grow without ever moving the
-    # ratchet. Loosely typed on purpose: naming the real types would make the
-    # parse-phase AST import from `analyze`, the layering violation
-    # `symbols: object | None` above already avoids. (2026-09-03.)
+    # DECLARED, so mypy sees them: assigned dynamically they would read as
+    # `"Program" has no attribute …`, and written through `setattr` they would be
+    # INVISIBLE to mypy, so the pattern could grow unseen. Loosely typed on
+    # purpose: naming the real types would make the parse-phase AST import from
+    # `analyze`, the layering violation `symbols: object | None` above avoids.
     #
     # `shared_eligible_types` — frozenset of SHARED-eligible base class names,
     #   from `populate_shared_eligible_types`, read by the emitter.
@@ -2939,7 +2896,7 @@ class Program:
     #   `lifetime_analysis`, keyed for the reference/lifetime walk.
     handle_guarantors: object | None = None
     # `dep_sidecars` — {module_name: SidecarIndex} for every dependency whose
-    #   `.evir` verified (Phase 3B). Published by `analyze/driver.analyze_program` and read by
+    #   `.evir` verified. Published by `analyze/driver.analyze_program` and read by
     #   `build_ir`, which is reached through four emit entry points — threading a
     #   parameter through all of them to deliver one optional map would be a wider
     #   change than the feature. `object | None` for the same layering reason
@@ -2951,11 +2908,11 @@ class Program:
     #   emit a SECOND E2103 for the same undeclared type (one error, one
     #   message). Published at the end of that pass.
     _e2103_reported: object | None = None
-    # Phase 1 (analyzer-pass plan): expression-type side table populated
+    # Expression-type side table populated
     # after symbol resolution. `id(expr_node) → TypeRef`. None for
     # programs that skipped the typing pass.
     expr_types: object | None = None
-    # Phase 8 of 11, step 7 — the `resolve_names` prepare's answers, both keyed by
+    # The `resolve_names` prepare's answers, both keyed by
     # a TypeRef's nid: the strict ResolvedType of every declaration-position and
     # supertype TypeRef, and the TypeResolutionRefused of each name that resolves
     # to nothing. E2103 decides from the refusals. None until the prepare runs
@@ -2964,7 +2921,7 @@ class Program:
     # them; excluded from the node index.
     resolved_declared_types: dict | None = None
     declared_type_refusals: dict | None = None
-    # Phase 8 of 11, step 8 — every expression type in `expr_types`, resolved
+    # Every expression type in `expr_types`, resolved
     # (same node ids, ResolvedType values); read through
     # `analyze/resolve_names.resolved_type_of`. Excluded from the node index.
     expr_resolved_types: dict | None = None
@@ -2973,20 +2930,20 @@ class Program:
     # build reported an error (`check_expression_type_refusals`). Excluded from the
     # node index.
     expression_type_refusals: dict | None = None
-    # Phase 8 of 11, step 17 — each method call's resolution (call nid ->
+    # Each method call's resolution (call nid ->
     # `common.call_resolution.CallResolution`), recorded by the `call_resolutions`
     # prepare and read by build_ir. Excluded from the node index.
     call_resolutions: dict | None = None
-    # Phase 9 of 11, step 1 (1A) — each operator's lowering (BinaryExpr / UnaryExpr
+    # Each operator's lowering (BinaryExpr / UnaryExpr
     # nid -> `common.operator_plan.OperatorPlan`), recorded by the `operator_plans`
     # prepare and followed by build_ir. Excluded from the node index.
     operator_plans: dict | None = None
-    # Phase 9 of 11, step 4 — the verdict ledger (`analyze/acceptance/verdict_ledger.
+    # The verdict ledger (`analyze/acceptance/verdict_ledger.
     # VerdictLedger`), opened by the `verdict_ledger` prepare, so a rule vouches for a
     # node through the program it already reads (`acceptance/proof.vouch`). Excluded
     # from the node index.
     verdict_ledger: object = None
-    # Phase 9 of 11, step 4 — the nids of arguments the null-safety rule found fit for
+    # The nids of arguments the null-safety rule found fit for
     # the REFERENCE parameter they land in (`field_validity_diagnostics`
     # `_check_reference_args`): a tracked place POPULATED there, or a value that is no
     # place at all. Read by the CALL_ARGUMENT_MODES proof. Excluded from the node index.
@@ -3011,33 +2968,31 @@ class ModuleManifest:
     version: str
     target: str  # "executable" or "shared_library"
     allows_foreign: bool = (
-        False  # V1 Part E manifest merge (2026-05-17): `dependencies.json` is folded
+        False  # dependencies, foreign and build flags live in `<ModuleName>.json`
     )
-    # into `<ModuleName>.json`. These three fields carry what used to be a
-    # separate file / sections:
-    #   dependencies — list[Dependency] (was the whole `dependencies.json`)
+    # These three fields carry the manifest's dependency and native sections:
+    #   dependencies — list[Dependency]
     #   foreign      — ForeignMetadata: native headers / libraries / includePaths
     #   build_flags  — BuildFlags: the raw compiler/linker escape hatch
     dependencies: list = field(default_factory=list)
     foreign: object | None = None  # ForeignMetadata
     build_flags: object | None = None  # BuildFlags
-    # Versioning subgroups (2026-06-22): name -> list of fnmatch patterns over
+    # Versioning subgroups: name -> list of fnmatch patterns over
     # source files, for the per-subgroup build provenance written to
     # <outdir>/buildinfo.json (compiler/driver/buildinfo.py). Advisory metadata, never
     # read for compilation; absent for test-fixture modules (smokes/negatives).
     groups: dict = field(default_factory=dict)
-    # Linter config (linter-design.md §4). Optional `lint` block in the
+    # Linter config. Optional `lint` block in the
     # manifest mapping a diagnostic code → user-facing severity
     # (`off`/`info`/`warn`/`error`). Consumed ONLY by `envzn lint`
     # (`--lint`); inert for a normal build. Raw `{code-string: severity}`
     # as written; the driver normalizes keys to int codes for the sink.
     lint: dict = field(default_factory=dict)
-    # epm-upgrade-design Part E (2026-10-08): the manifest's "entrypoint" key,
+    # The manifest's "entrypoint" key,
     # verbatim as written — None when the key is absent. Validated by
     # `load_entrypoint_manifest`, which falls back to entrypoint.json only when this is None.
     entrypoint: object | None = None
-    # M5.D (kernel-runtime-natives-design.md §9.9 ruling 3): the manifest's
-    # "thread-stack-size" key verbatim (None when absent), and the byte count
+    # The manifest's "thread-stack-size" key verbatim (None when absent), and the byte count
     # `load_thread_stack_size` validated it to (None = the 8 MB default).
     thread_stack_size: object | None = None
     thread_stack_bytes: int | None = None
@@ -3056,27 +3011,27 @@ class EntryPoint:
     generated `int main()` should construct + invoke.
 
     The entry class comes from the manifest's `entrypoint` key
-    (`<module>::<Class>::start`, epm-upgrade-design Part E), or from a
+    (`<module>::<Class>::start`), or from a
     sibling `entrypoint.json` (`{"class": "<Class>"}`) when the key is absent.
 
-    Loaded by `load_entrypoint_manifest`. Per CONSTITUTION §21:
+    Loaded by `load_entrypoint_manifest`. Per Constitution I.N.c.v:
       - executable modules MUST declare an entry point (key or file)
       - shared_library modules MUST NOT declare one
 
-    A program that takes arguments writes the key as an object (program-entry
-    design §2): `options` describes each field of its options class, and
-    `after_double_dash` names the program the words after `--` are handed to."""
+    A program that takes arguments writes the key as an object: `options`
+    describes each field of its options class, and `after_double_dash` names the
+    program the words after `--` are handed to."""
 
     class_name: str
     options: tuple = ()  # tuple[OptionSpec, ...], manifest order
     after_double_dash: "str | None" = None
-    commands: tuple = ()  # tuple[CommandSpec, ...], manifest order (§3b)
+    commands: tuple = ()  # tuple[CommandSpec, ...], manifest order
 
 
 @dataclass
 class CommandSpec:
-    """One entry of the manifest's `entrypoint.commands` block (program-entry design
-    §3b): a command word, its help, and the options-class fields it takes."""
+    """One entry of the manifest's `entrypoint.commands` block: a command word, its
+    help, and the options-class fields it takes."""
 
     word: str
     help: str = ""
@@ -3086,7 +3041,7 @@ class CommandSpec:
 @dataclass
 class OptionSpec:
     """One entry of the manifest's `entrypoint.options` block: how the field of
-    the same name is offered on the command line (program-entry design §2)."""
+    the same name is offered on the command line."""
 
     name: str  # the field, or `field.member` for a struct member
     type: str  # the field's declared type, as the source spells it
@@ -3095,7 +3050,7 @@ class OptionSpec:
     required: bool = False
     positional: bool = False
     forward: str = ""  # the program this option is also handed to
-    command: bool = False  # the enum field that receives the chosen command (§3b)
+    command: bool = False  # the enum field that receives the chosen command
 
 
 @dataclass
@@ -3109,16 +3064,16 @@ class Dependency:
 class BuildFlags:
     compiler: list[str] = field(default_factory=list)
     linker: list[str] = field(default_factory=list)
-    # Bug #7: explicit list of native source files (relative to the module folder)
+    # Explicit list of native source files (relative to the module folder)
     # to compile and link in addition to the top-level `*.cpp`/`*.c` glob.
     # Used by modules that vendor a native dependency tree (e.g. SQLite/SQLiteCpp).
-    # Paths are resolved against the module folder, matching Bug #6's cwd convention.
+    # Paths are resolved against the module folder, matching the build's cwd convention.
     nativeSources: list[str] = field(default_factory=list)
 
 
 @dataclass
 class ForeignLibrary:
-    """V1 Part E — a native library a module links. Contributes `-lname`,
+    """A native library a module links. Contributes `-lname`,
     plus `-Lpath` when `path` is given (omitted for system-default search)."""
 
     name: str
@@ -3127,7 +3082,7 @@ class ForeignLibrary:
 
 @dataclass
 class ForeignMetadata:
-    """V1 Part E — the manifest `foreign` block. Native-dependency metadata
+    """The manifest `foreign` block. Native-dependency metadata
     the compiler needs: C `headers` to `#include` in the emitted
     `{module}.cpp`, `libraries` to link, and `include_paths` (`-I`)."""
 
@@ -3142,9 +3097,9 @@ class ModuleHeaders:
     program: Program
 
 
-# ── Every node carries a nid (Phase 7 of 11, step 17) ────────────────────────────
-# Until here only the 29 expression classes carried a `nid` (a declared field,
-# stamped at construction by `_next_nid`). The verdict ledger of step 18 needs a
+# ── Every node carries a nid ─────────────────────────────────────────────────────
+# The 29 expression classes carry a `nid` as a declared field, stamped at
+# construction by `_next_nid`. The verdict ledger needs a
 # stable key for EVERY node — statement, clause, declaration, TypeRef, Param — so
 # each node class without a `nid` field is stamped here, from the same global
 # counter, as the last act of its constructor.
@@ -3152,12 +3107,11 @@ class ModuleHeaders:
 # WHY AN ATTRIBUTE AND NOT A FIELD. A field would have to be declared on each of
 # the 75 classes: `_NodeMeta` cannot carry it, because the expression classes
 # redeclare `nid` as a non-kw_only field and a redeclared kw_only base field
-# raises at class creation (the `line` finding of spike 8). It would also put a
+# raises at class creation (the same reason `line` is not on `_NodeMeta`). It would also put a
 # `nid` into `dataclasses.fields()`, which every field-derived walker,
-# `__eq__` and `__repr__` read. As an attribute it is invisible to all three —
-# which is what experiment E16 measured: emitted C++ byte-identical, `.evir`
-# payloads identical; only expression nid VALUES shift, because statements now
-# draw from the same counter (construction order is still deterministic).
+# `__eq__` and `__repr__` read. As an attribute it is invisible to all three:
+# emitted C++ and `.evir` payloads do not depend on it, and statements draw from
+# the same counter as expressions (construction order is deterministic).
 #
 # Copies: `copy.deepcopy` bypasses `__init__`, so a copied node inherits its
 # source's nid, exactly as an expression always did — `restamp_nids` already

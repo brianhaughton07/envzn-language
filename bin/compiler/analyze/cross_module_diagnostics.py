@@ -5,10 +5,8 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Extracted from module_driver.py 2026-07-24 (phase 3b). These four are analyzer
-# passes, not orchestration: each decides program legality by reading the local
-# program against its dependency programs. They lived in the driver only because
-# that is where `dep_programs` was in scope — a location accident, not a design.
+# These four are analyzer passes, not orchestration: each decides program
+# legality by reading the local program against its dependency programs.
 #
 #   _validate_namespaces      namespace resolution, reserved names, shadowing,
 #                             leading-underscore rules (the bulk, ~810 LOC)
@@ -16,7 +14,8 @@
 #   _check_modify_contract    E1098 — a non-MODIFY method must not mutate *this*
 #   _alias_error              shared reporting helper (E2107 / E2108)
 #
-# Kernel name tables come from `compiler.kernel_glue`; the TypeRef formatter from
+# Kernel name tables come from `compiler.common.kernel_names` and
+# `compiler.analyze.kernel_surface_names`; the TypeRef formatter from
 # `compiler.analyze.support`. Nothing here imports driver/ — the dependency
 # runs orchestrator -> analyzer, never back.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -67,33 +66,42 @@ from compiler.analyze.control_flow_scope import (
     _TYPE_PARAM_HOSTS,
 )
 from compiler.common.ast_node_index import group_by_node
-from compiler.common.supertype_edges import class_interface_refs, class_parent_ref
+from compiler.common.supertype_edges import class_interface_refs, class_parent_ref, parent_name
 
 
 _NO_TYPE_PARAMS: frozenset[str] = frozenset()
 
 
 def _type_param_scopes(program: "Program") -> "Callable[[object], frozenset[str]]":
-    """`id(node)` → the type-parameter names bound where that node stands.
+    """Does:    computes, for every node of a program, the type-parameter names bound where it
+             stands.
+    When:    _validate_namespaces, for _is_legal_bare's type-parameter test.
+    Expects: program: the analyzed Program.
+    Returns: a lookup `scope_of(node)` -> frozenset of names; empty for a node outside every generic
+             declaration.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
-    A type parameter belongs to the declaration whose `GIVEN` names it — a CLASS,
-    INTERFACE, STRUCT or generic METHOD (`control_flow_scope._TYPE_PARAM_HOSTS`) —
-    and to everything written inside that declaration. The walks in this file reach
-    a type name through a bare `TypeRef`, a `CreateExpr`, a `WhenClause` or a class
-    header, none of which knows what encloses it, so the scope is computed once,
-    top down, and looked up by node. A host is recorded with its OWN parameters
-    already in scope: a generic METHOD's return type, and a class's `IMPLEMENTS`
-    edge, are inside the declaration they belong to.
-
-    The declarations are walked first and the rest of the program after, so a node
-    also reachable some other way keeps the scope of the declaration it is written
-    in. Nothing here knows a parameter's NAME; the set is whatever was declared.
-
-    Returns the lookup, not the table: a `TypeRef` carries no `nid`, so the table
-    is keyed by object identity, and that key stays inside this function."""
+    A type parameter belongs to the declaration whose `GIVEN` names it — a CLASS, INTERFACE, STRUCT
+    or generic METHOD (`control_flow_scope._TYPE_PARAM_HOSTS`) — and to everything written inside
+    it. A host is recorded with its OWN parameters already in scope: a generic METHOD's return type
+    and a class's `IMPLEMENTS` edge are inside the declaration they belong to. The declarations are
+    walked first, so a node reachable some other way keeps the scope of the declaration it is
+    written in. Returns the lookup, not the table: a TypeRef carries no `nid`, so the table is keyed
+    by object identity, and that key stays inside this function.
+    """
     scopes: dict[int, frozenset[str]] = {}
 
     def walk(obj, scope: frozenset[str]) -> None:
+        """Does:    records the scope of every dataclass node under an AST value, top down.
+        When:    _type_param_scopes; recursively.
+        Expects: obj: any AST value. scope: the names bound where obj stands.
+        Returns: nothing.
+        Mutates: the enclosing `scopes` table: id(node) -> scope, first visit wins.
+        Fails:   never.
+        Errors:  never.
+        """
         if obj is None or isinstance(obj, (str, int, float, bool)):
             return
         if isinstance(obj, (list, tuple)):
@@ -121,6 +129,14 @@ def _type_param_scopes(program: "Program") -> "Callable[[object], frozenset[str]
     walk(program, _NO_TYPE_PARAMS)
 
     def scope_of(node) -> frozenset[str]:
+        """Does:    looks a node's type-parameter scope up by identity.
+        When:    _is_legal_bare, through the lookup _type_param_scopes returns.
+        Expects: node: an AST node.
+        Returns: its scope; an empty set for a node never recorded.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         oid = id(node)
         return scopes[oid] if oid in scopes else _NO_TYPE_PARAMS
 
@@ -128,7 +144,14 @@ def _type_param_scopes(program: "Program") -> "Callable[[object], frozenset[str]
 
 
 def _argument_syms(symbol: str, out: dict) -> None:
-    """Every `module:Name` an instance symbol's arguments name, recursively."""
+    """Does:    collects every `module:Name` an instance symbol's type arguments name, recursively.
+    When:    _validate_as_home; _one_argument_syms.
+    Expects: symbol: a type symbol. out: {module: set of names} to fill.
+    Returns: nothing.
+    Mutates: out.
+    Fails:   does nothing for a symbol that is not a template instance.
+    Errors:  never.
+    """
     if not template_names.is_instance_name(symbol):
         return
     for a in template_names.origin(symbol)[2]:
@@ -136,8 +159,15 @@ def _argument_syms(symbol: str, out: dict) -> None:
 
 
 def _one_argument_syms(a: str, out: dict) -> None:
-    """The `module:Name`s one type argument symbol names: itself, or an instance's
-    template and (recursively) its arguments."""
+    """Does:    collects the `module:Name`s one type-argument symbol names: itself, or an instance's
+             template and, recursively, its arguments.
+    When:    _argument_syms; _validate_as_home, for a generic-method instance's arguments.
+    Expects: a: one argument symbol. out: {module: set of names} to fill.
+    Returns: nothing.
+    Mutates: out.
+    Fails:   does nothing for a bare (unqualified) name.
+    Errors:  never.
+    """
     if template_names.is_instance_name(a):
         home, template, _args = template_names.origin(a)
         out.setdefault(home, set()).add(template)
@@ -153,9 +183,23 @@ def _validate_as_home(
     dep_programs: "dict[str, Program] | None",
     kernel_surface: "KernelSurface",
 ) -> None:
-    """The §17 rules over each dependency template's instances in `program`, from
-    their home module's view: the home's own declarations and its dependencies
-    resolve, and so do the arguments `module_name` supplied — nothing else."""
+    """Does:    runs the I.N.d namespace rules over each dependency template's instances in a
+             program from their HOME module's view: the home's own declarations and its
+             dependencies resolve, and so do the arguments this module supplied — nothing else.
+    When:    _validate_namespaces, when the program holds another module's code.
+    Expects: program: the full Program, instances included. module_name: the module being compiled.
+             dep_programs: the dependencies' Programs by name, or None. kernel_surface: the staged
+             kernel surface.
+    Returns: nothing.
+    Mutates: nothing; each home's view is a copy of the program.
+    Fails:   never quietly.
+    Errors:  none of its own; _validate_namespaces's diagnostics propagate.
+
+    The view keeps the home's instances, the FOREIGNs they brought from home (`.evir`) and both
+    modules' FOREIGN_TYPE binds; this module's CONVERSIONS blocks are left out — re-checked from the
+    home's view, the types they name did not resolve (E2103). A dependency
+    NAMESPACE's generic-method instances carry their arguments on each instance.
+    """
     import dataclasses as _dc
 
     groups: dict = {}
@@ -170,7 +214,7 @@ def _validate_as_home(
             _argument_syms(getattr(d, "name", "") or "", args)
             # A dependency NAMESPACE's generic-method instances live in a host this
             # module declares; their arguments are on each instance, not in the
-            # host's name (#468).
+            # host's name.
             for m in getattr(d, "methods", None) or ():
                 for a in getattr(m, "instance_args", None) or ():
                     _one_argument_syms(a, args)
@@ -187,7 +231,7 @@ def _validate_as_home(
             aliases=[],
             # This module's CONVERSIONS blocks are its own code, not the instances':
             # left in, they were re-checked from the home's view, where the types
-            # they name (this module's) do not resolve (E2103, found 2026-10-21).
+            # they name (this module's) do not resolve (E2103).
             conversions=[],
             # The FOREIGNs the instances brought from home (`.evir`), not this module's.
             foreigns=[
@@ -218,19 +262,34 @@ def _validate_namespaces(
     *,
     argument_syms: "dict[str, set] | None" = None,
 ) -> None:
-    """Enforce §17 rules:
-    4B.1  Reserved ENVZN names cannot be shadowed by a local declaration.
-    4B.2  Qualified references 'ns::X' — 'ns' must be ENVZN, the current
-          module, or a dep declared in dependencies.json; 'X' must be
-          declared in that module.
-    4B.3  Bare names — must resolve in the current module, in ENVZN, or
-          match a language primitive; otherwise error directing the dev to
-          qualify and declare.
-    4B.5  No declared identifier may begin with '_' (reserved for the
-          compiler)."""
+    """Does:    enforces the I.N module-system rules over a module's own code: reserved and kernel
+             names are not shadowed (4B.1), no declared identifier begins with `_` (4B.5), every
+             qualified and bare type name resolves (4B.2, 4B.3), plus storage-shorthand,
+             WHEN-predicate, ALIAS, CREATE-on-interface, member-access-operator and supertype
+             rules; then vouches BASE_NOT_PRIMITIVE.
+    When:    module_checks.analyze_module; _validate_as_home, from a home's view; many pass tests
+             (tests/test_namespace_home_view.py, tests/test_type_param_scope.py, …).
+    Expects: program: the merged Program. module_name: the module being compiled. dep_programs: the
+             dependencies' Programs by name, or None. kernel_surface: the staged kernel surface.
+             index: the node index, or None to build one. argument_syms: the names an instance's
+             arguments supply, when checked from a home's view.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: PREDICATE_WELLFORMED per WHEN, UNSAFE_ADJECTIVE_KNOWN per
+             UNSAFE type, BASE_NOT_PRIMITIVE per class whose every edge was tested.
+    Fails:   an E2103 already reported by undefined_type_diagnostics for the same name and line is
+             not reported again. A `::`-qualified supertype edge is not tested
+             for E6089.
+    Errors:  fatal: E9041, E9040, E1020, E2064, E2063, E6092, E1104, E1105, E1096, E1097, E9026,
+             E2107, E2142, E2103, E6079, E6029, E1106, E1124, E1109. Reported and the walk
+             continues: E6089, and E2103 for an unresolved class-name reference. A storage key class
+             missing Hashable / Equatable raises a bare ValueError with no code.
+
+    D-a: an instance of a dependency's template is that dependency's code: it is checked in full,
+    but from its HOME module's view, through _validate_as_home.
+    """
     # D-a: every rule here is about the code of the module it is checked AS. An
     # instance of a dependency's template is that dependency's code: it is checked
-    # in full, but from its HOME module's view (#76, Brian 2026-10-15) — a kernel
+    # in full, but from its HOME module's view — a kernel
     # template's own names are legal in the kernel and must never surface in a
     # developer's build, and the only names substitution added are the arguments
     # this module supplied, visible there as the instance's arguments.
@@ -255,7 +314,7 @@ def _validate_namespaces(
     index = index_for(program, index, getattr(program, "source_file", "") or "")
     ev_syms = kernel_surface.symbols()
     cur_syms = _declared_type_names(program)
-    # V1 Part E: FOREIGN_TYPE BIND handle names (opaque → `void*`, concrete →
+    # FOREIGN_TYPE BIND handle names (opaque → `void*`, concrete →
     # typed pointer `<cpp> *`) are valid bare types in their declaring module —
     # usable as local / param / field types in regular Envzn code, not only
     # in FOREIGN BIND signatures.
@@ -269,23 +328,41 @@ def _validate_namespaces(
             dep_syms[mod] = dep_syms.get(mod, set()) | names
 
     def _declared_at(module: str, name: str) -> bool:
-        """Is `name` declared by `module` — this one, a dependency, or the kernel?"""
+        """Does:    tests whether a name is declared by a module: this one, a dependency, or the
+                 kernel.
+        When:    _instance_resolves.
+        Expects: module: a module name. name: a bare type name.
+        Returns: True when that module declares it. For ENVZN, this compile's own names count too: a
+                 compilation AS the kernel may be one file of it.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if module == "ENVZN":
             # A compilation AS the kernel may be one file of it (`--single` with
             # `MODULE ENVZN`, the pass tests): the staged kernel's declarations are
             # the rest of the same module. Behind the switch gate an array argument
-            # is `ENVZN:NativeArray[T]`, a real template declared there (§19.2).
+            # is `ENVZN:NativeArray[T]`, a real template declared there.
             return name in cur_syms or name in ev_syms or name in dep_syms.get("ENVZN", ())
         if module == module_name:
             return name in cur_syms
         return name in dep_syms.get(module, ())
 
     def _instance_resolves(symbol: str) -> bool:
-        """A template instance's symbol (`ENVZN:LinkedList[m:Elem]`), resolved the way
-        its authored spelling would be: the template is declared in its home module,
-        and every argument is a primitive, a type its module declares, or an
-        instance that resolves in turn. RETARGET wrote it, so this holds by
-        construction — and is checked anyway, never assumed (#76 Phase 8)."""
+        """Does:    tests whether a template instance's symbol (`ENVZN:LinkedList[m:Elem]`) resolves
+                 as its authored spelling would: the template is declared in its home, and every
+                 argument is a primitive, an UNSAFE primitive, a type its module declares, or an
+                 instance that resolves in turn.
+        When:    _is_legal_bare; _check_when, for a retargeted WHEN target; recursively.
+        Expects: symbol: an instance symbol.
+        Returns: True when it resolves; False otherwise. A native-array selector
+                 (`ENVZN:EvArray[int32]`) is not a template, and only its element must resolve.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        RETARGET wrote it, so this holds by construction — and is checked anyway, never assumed.
+        """
         home, template, args = template_names.origin(symbol)
         if not template_names.is_native_selector(home, template) and not _declared_at(
             home, template
@@ -334,13 +411,13 @@ def _validate_namespaces(
             _src = getattr(decl, "source_file", "") or _prog_src
             _line = getattr(decl, "line", 0) or 0
             if dname in RESERVED_EV_NAMES:
-                # Bug #202: a located CES diagnostic, not a raw ValueError traceback.
+                # a located CES diagnostic, not a raw ValueError traceback.
                 if ces._ces:
                     ces._ces.report_fatal(9041, _src, _line, 0)  # raises RecoverableError
                 raise ValueError(
                     f"E9041: {kind} '{dname}' shadows a reserved ENVZN name. "
                     f"Reserved names {sorted(RESERVED_EV_NAMES)} may not be redeclared. "
-                    f"See ENVZN_CONSTITUTION.md §17 Reserved ENVZN Names."
+                    f"See ENVZN_CONSTITUTION.md §I.N.e."
                 )
             # 4B.1b — a module may NOT declare a type whose name collides with any
             # kernel (ENVZN) class/struct/interface/group. The shadow silently
@@ -348,7 +425,7 @@ def _validate_namespaces(
             # the kernel generic's `T` (a `Box`-shadow typed `inner` as TYPE_PARAM,
             # making the IR emit `_ev_ref_of(...)` instead of `&this->inner`).
             elif dname in kernel_surface.toplevel_types() and dname not in _KERNEL_SHADOW_EXEMPT:
-                # Bug #202: a located CES diagnostic, not a raw ValueError traceback.
+                # a located CES diagnostic, not a raw ValueError traceback.
                 if ces._ces:
                     ces._ces.report_fatal(9040, _src, _line, 0)  # raises RecoverableError
                 raise ValueError(
@@ -357,7 +434,7 @@ def _validate_namespaces(
                     f"class/struct/interface/group/enum with the same name as a kernel type, "
                     f"because the shadow silently corrupts type resolution (a concrete local "
                     f"field can be mis-typed as the kernel generic's `T`). Rename the local "
-                    f"{kind.lower()}. See ENVZN_CONSTITUTION.md §17 Module system."
+                    f"{kind.lower()}. See ENVZN_CONSTITUTION.md §I.N.b."
                 )
 
     # 4B.5 Leading-underscore check on every declared identifier.
@@ -367,19 +444,25 @@ def _validate_namespaces(
     # shape is the dunder convention reserved for compiler-generated
     # operator dispatch.
     def _reject_underscore(name: str, where: str, node=None) -> None:
-        """Fire E1020 (located) if `name` starts with '_' (reserved for
-        compiler-generated names). Routes through CES `report_fatal` so a
-        leading-underscore identifier yields a clean located diagnostic, never
-        a raw traceback (Bug #246). `node`, when supplied, carries the line.
+        """Does:    rejects a declared identifier that begins with `_`, which is reserved for
+                 compiler-generated names (4B.5).
+        When:    _validate_namespaces, for every declaration, field, parameter, return name, enum
+                 case, FOREIGN and local the developer wrote.
+        Expects: name: the identifier. where: what it names, for the message. node: the node that
+                 carries its line, or None.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing in the ENVZN kernel, which OWNS the `_`-reserved namespace (as the
+                 parser's `_expect_type_name` carve-out does), and for a `__op_*__` operator name.
+        Errors:  E1020; fatal, so the build fails. With no CES engine, a ValueError.
 
-        The ENVZN kernel is exempt: it OWNS the `_`-reserved namespace, and the
-        quad-array de-templatization declares `_ValueArray` and its siblings in
-        `.ev` there. This mirrors the parser's carve-out on the same code
-        (`parse/parser/decl_method.py::_expect_type_name`) — the rule is checked
-        in BOTH phases, so exempting only one leaves the other firing."""
+        A generic-method instance or its host is compiler-named: the rule is checked on the name the
+        developer wrote inside it (template_names.authored_name), never skipped. Routed through CES
+        so a leading underscore never yields a raw traceback.
+        """
         if module_name == "ENVZN":
             return
-        # A generic-method instance (`_EV_IN4echoA5int32E`, §11) or its host
+        # A generic-method instance (`_EV_IN4echoA5int32E`) or its host
         # (`_EV_NS…`) is compiler-named: the rule is checked on the name the
         # developer wrote inside it (`echo`, the namespace), never skipped.
         name = template_names.authored_name(name)
@@ -413,12 +496,12 @@ def _validate_namespaces(
                 _reject_underscore(m.return_name, f"return name in {c.name}.{m.name}")
             for er in m.extra_returns:
                 _reject_underscore(er.name, f"extra return in {c.name}.{m.name}")
-    # Struct fields (§17 audit: structs follow the same field-name rule).
+    # Struct fields: structs follow the same field-name rule.
     for s in program.structs:
         for f in s.fields:
             _reject_underscore(f.name, f"field '{s.name}'.", f)
     # Enum cases — case names are user-declared identifiers and follow the
-    # same rule (Bug #36 clarification, 2026-05-02).
+    # same rule.
     for e in program.enums:
         for case in e.cases:
             _reject_underscore(case, f"enum case in {e.name}")
@@ -441,12 +524,12 @@ def _validate_namespaces(
             _reject_underscore(fd.return_name, f"return name in FOREIGN {fd.name}")
         for er in fd.extra_returns:
             _reject_underscore(er.name, f"extra return in FOREIGN {fd.name}")
-    # Local variables inside any method body (§17 audit finding A).
+    # Local variables inside any method body.
     for vd in _iter_vardecls(program):
         if not getattr(vd, "compiler_named", False):
             _reject_underscore(vd.name, "local variable", vd)
 
-    # Bug #46 Phase 1 — storage shorthand visibility (E2064). T[] / {T} /
+    # Storage shorthand visibility (E2064). T[] / {T} /
     # {K: V} fields must be declared INTERNAL (module-private) or PRIVATE
     # (class-private). Public storage breaks the wrap-and-encapsulate
     # contract. The marker is set by `parse_field_decl` when the type is
@@ -471,7 +554,7 @@ def _validate_namespaces(
                 f"PRIVATE."
             )
 
-    # Bug #46 Phase 1.5b — storage shorthand non-copyable (E2063). Reading
+    # Storage shorthand non-copyable (E2063). Reading
     # a storage field as a value (e.g. `T[] copy := .data`) would copy the
     # whole vector — silent O(n) for primitive T, hard compile error for
     # class T (vector<unique_ptr<T>> is non-copyable). The rule: a storage
@@ -480,7 +563,7 @@ def _validate_namespaces(
     # or as an indexer base (`.data[i]` — yields the element, not the
     # storage). Detection here covers the common SELF-rooted shape; cross-
     # instance reads (`other.data`) are caught at typing time once the
-    # local-var typing pass is wired (Phase 2 of the analyzer plan).
+    # local-var typing pass is wired.
     _storage_stmts = group_by_node(
         [
             (owner_class(index, owner), (owner, e.node))
@@ -492,7 +575,14 @@ def _validate_namespaces(
     )
 
     def _statements_by_class(cls):
-        """(owner, statement) for every assignment / declaration in `cls`."""
+        """Does:    lists every assignment and declaration in a class's executable bodies.
+        When:    _validate_namespaces, for the storage-shorthand copy check (E2063).
+        Expects: cls: a ClassDecl.
+        Returns: [(owner, statement)], from the node index; [] when the class has none.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         for owner_cls, items in _storage_stmts:
             if owner_cls is cls:
                 return [pair for _c, pair in items]
@@ -504,7 +594,15 @@ def _validate_namespaces(
             continue
 
         def _check_rhs(rhs, where: str) -> None:
-            """Reject copy/move of a storage-shorthand SELF field on the RHS."""
+            """Does:    rejects a copy or move of a storage-shorthand SELF field (`T[] copy :=
+                     .data`) on the right of an assignment or declaration.
+            When:    _validate_namespaces, for each statement of a class with storage fields.
+            Expects: rhs: the right-hand side. where: the statement, for the message.
+            Returns: nothing.
+            Mutates: nothing.
+            Fails:   does nothing for any other right-hand side.
+            Errors:  E2063; fatal, so the build fails. With no CES engine, a ValueError.
+            """
             if (
                 isinstance(rhs, FieldAccess)
                 and isinstance(rhs.obj, SelfRef)
@@ -528,7 +626,7 @@ def _validate_namespaces(
         # (METHODs, INITs, CONVERSIONS operators, CLEANUP), from the node index.
         # The old walk recursed through `body`/`else_body` and IF arms only, so a
         # storage copy inside a loop of another kind, a MATCH arm or a RECOVER
-        # clause was never seen (Phase 7 of 11, step 4).
+        # clause was never seen.
         for owner, s in _statements_by_class(c):
             ctx = body_label(c, owner)
             # `=@` is a REFERENCE rebind, not a copy/move of storage —
@@ -546,7 +644,7 @@ def _validate_namespaces(
             elif isinstance(s, SelfAssignStmt):
                 _check_rhs(s.expr, f"{ctx} self-assignment to '.{s.field}'")
 
-    # Bug #49 — WHEN T IMPLEMENTS X validation (E1096 / E1097).
+    # WHEN T IMPLEMENTS X validation (E1096 / E1097).
     # Walks every method body in every class; for each
     # WhenImplementsStmt, checks that the named type parameter is in
     # scope (an entry of the enclosing class's `type_params`) and that
@@ -592,7 +690,7 @@ def _validate_namespaces(
             known_enums.add(e.name)
         for st in getattr(dp, "structs", None) or []:
             known_structs.add(st.name)
-    # E6092 in a WHEN predicate (2026-09-24): a parametric interface or class
+    # E6092 in a WHEN predicate: a parametric interface or class
     # named there must carry its type arguments, as in every other position
     # that names one. The name SETS above cannot answer "is it parametric", so
     # keep each declaration's type parameters, local first (a local shadow wins).
@@ -610,6 +708,16 @@ def _validate_namespaces(
             _tparams_of.pop(d.name, None)
 
     def _check_when_args(s, base: str, kind: str, source_file: str, where: str) -> None:
+        """Does:    rejects a WHEN predicate that names a parametric interface or class bare,
+                 without its type arguments.
+        When:    _check_when, for a WHEN IS class target and a WHEN IMPLEMENTS interface target.
+        Expects: s: the WhenImplementsStmt. base: the target's bare name. kind: "class" or
+                 "interface". source_file: the file. where: the body, for the message.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing when the target is not parametric or the WHEN carries arguments.
+        Errors:  E6092 naming the spelling to write; fatal. With no CES engine, a ValueError.
+        """
         _tp = [
             p if isinstance(p, str) else getattr(p, "name", str(p))
             for p in (_tparams_of.get(base) or [])
@@ -642,21 +750,34 @@ def _validate_namespaces(
         source_file: str = "",
         value_names: frozenset = frozenset(),
     ) -> None:
-        """Validate each `WHEN <T> IMPLEMENTS X` / `WHEN <T> IS X` in `stmts`
-        against the known interface / class / GROUP names. Checks only — the
-        statements come from the node index (Phase 7 of 11, step 4), so nested
-        WHENs arrive as statements of their own."""
+        """Does:    validates each `WHEN <T> IMPLEMENTS X` / `WHEN <T> IS X` against the known
+                 interface, class, GROUP and primitive names.
+        When:    _validate_namespaces, once per WHEN in an executable body.
+        Expects: stmts: the statements, from the node index. type_param_set: the class's and
+                 method's type parameters. where: the body, for messages. source_file: the file.
+                 value_names: the parameters and locals a value subject may name.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   lets through a category (PRIMITIVE; ARRAY / FOREIGN_TYPE / VALUE CLASS / CLASS for
+                 a type parameter), a type-parameter target, the baked `Numeric` group and a
+                 primitive.
+        Errors:  E1104 for a target of the wrong kind or a retargeted instance that does not
+                 resolve; E1105 for a GROUP target with a parametric member or declared in a
+                 dependency; E1096 for an IMPLEMENTS subject that is neither a type parameter nor a
+                 value in scope; E1097 for an unknown interface; E6092 through _check_when_args. All
+                 fatal; with no CES engine, a ValueError.
+        """
         for s in stmts:
             if isinstance(s, WhenImplementsStmt):
                 pred = getattr(s, "predicate", "IMPLEMENTS")
                 # `named` is the type as written, for messages; `base` drops the
                 # `Module::` scope (e.g. ENVZN::Shape), which the parser stores
-                # apart (Phase 8 step 4) — the known-name sets are keyed by bare name.
+                # apart — the known-name sets are keyed by bare name.
                 named = s.qualified_interface_name
                 base = s.interface_name
                 # A retargeted target (`ENVZN:LinkedList[ENVZN:String]`, run 2) is
                 # checked as it was written — its template against the known names,
-                # its arguments resolved — never skipped (#76 Phase 8). It carries
+                # its arguments resolved — never skipped. It carries
                 # its arguments, so E6092's bare-parametric rule is met.
                 instance_args = False
                 if template_names.is_instance_name(named):
@@ -795,8 +916,15 @@ def _validate_namespaces(
                 continue
 
     def _value_names(owner) -> frozenset:
-        """The values a `WHEN <value> …` subject may name in this body: its
-        parameters and every local it declares."""
+        """Does:    names the values a `WHEN <value> …` subject may name in a body: its parameters
+                 and every local it declares.
+        When:    _validate_namespaces, for each WHEN's body owner.
+        Expects: owner: the body's METHOD, INIT or other owner.
+        Returns: the frozenset of names.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         names = {getattr(p, "name", None) for p in (getattr(owner, "params", None) or [])}
         stack = list(getattr(owner, "body", None) or [])
         while stack:
@@ -816,7 +944,7 @@ def _validate_namespaces(
     # Every WHEN in an executable body (METHODs, INITs, CONVERSIONS operators,
     # CLEANUP), from the node index. The old walk recursed through its own list
     # of block fields and never entered a MATCH or VALUE-MATCH arm, a RECOVER
-    # clause, a CLEANUP block or an operator body (Phase 7 of 11, step 4).
+    # clause, a CLEANUP block or an operator body.
     for entry in index.nodes_of_kind("WhenImplementsStmt"):
         owner = body_owner(index, entry)
         if owner is None:
@@ -829,7 +957,7 @@ def _validate_namespaces(
         _check_when(
             [entry.node], type_param_set, body_label(when_cls, owner), c_src, _value_names(owner)
         )
-        # The positive branch (Phase 9 of 11, step 4): every refusal above is fatal,
+        # The positive branch: every refusal above is fatal,
         # so a WHEN that returns names a real target of the right kind.
         _ledger = getattr(program, "verdict_ledger", None)
         if _ledger is not None and _ledger.has_entry(entry.node):
@@ -839,7 +967,7 @@ def _validate_namespaces(
             if _ledger.entry_of(entry.node).owes(PREDICATE_WELLFORMED.name):
                 vouch(program, entry.node, PREDICATE_WELLFORMED, "when_predicates")
 
-    # Bug #46 Phase 4 — Hashable + Equatable enforcement on storage T/K.
+    # Hashable + Equatable enforcement on storage T/K.
     # When `{T}` or `{K: V}` storage names a concrete class T (or K), that
     # class must IMPLEMENTS both Hashable and Equatable so the underlying
     # `_EvHash<T>` / `_EvEqual<T>` template specialisations link. Type
@@ -853,15 +981,6 @@ def _validate_namespaces(
     # Each class's IMPLEMENTS edges, as refs: the Equatable test asks by template head.
     class_impls = {c.name: class_interface_refs(c) for c in program.classes}
     enum_struct_names = {e.name for e in program.enums} | {s.name for s in program.structs}
-    # DEAD-CANDIDATE 2026-10-13 — the module-wide union of CLASS-level type-parameter
-    # names. Two defects in one set: a METHOD-level parameter was never in it, so
-    # `METHOD firstOf[A, B]` could not name its own parameters (gh #403), and a
-    # class-level one was in it for the whole module, so any declaration could name
-    # another template's parameter (gh #417). Replaced by `_type_param_scopes`,
-    # which answers per node. Remove after a clean full-suite run.
-    # type_param_names: set[str] = set()
-    # for c in program.classes:
-    #     type_param_names.update(c.type_params or [])
     scope_of = _type_param_scopes(program)
     for c in program.classes:
         for f in c.fields:
@@ -922,14 +1041,23 @@ def _validate_namespaces(
 
     # Helpers for 4B.2 / 4B.3 resolution
     def _is_legal_bare(name: str, node=None) -> bool:
-        """True if `name` resolves without a namespace (primitive / current module /
-        ENVZN), or is a type parameter bound where `node` stands."""
+        """Does:    tests whether a bare type name resolves without a module qualifier.
+        When:    _validate_namespaces, for each unqualified TypeRef and class-name reference.
+        Expects: name: the bare name. node: the node it is written at, or None.
+        Returns: True for the `?` discard sentinel, `LAMBDA` (its position is
+                 method_sig_diagnostics' to judge), a resolving instance symbol, a primitive, a name
+                 this module or the kernel declares, or a type parameter bound where node stands;
+                 False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         # "?" is the sentinel TypeRef used for `$?` discard slots and the
         # placeholder `first_type` on pre-declared multi-assigns. Not a
         # real type — skip namespace resolution.
         if name == "?":
             return True
-        # `LAMBDA` is the higher-order-function pseudo-type (Bug #59 / I.F.v).
+        # `LAMBDA` is the higher-order-function pseudo-type (I.F.v).
         # It is legal ONLY in parameter position; this walk is context-free, so it
         # accepts LAMBDA everywhere and the position guard
         # (method_sig_diagnostics._check_lambda_position) rejects it in
@@ -937,7 +1065,7 @@ def _validate_namespaces(
         if name == "LAMBDA":
             return True
         # A template INSTANCE's symbol (`ENVZN:Equatable[m:Elem]`): RETARGET put it
-        # there; its template and every argument must resolve (#76 Phase 8).
+        # there; its template and every argument must resolve.
         if template_names.is_instance_name(name):
             return _instance_resolves(name)
         return (
@@ -946,12 +1074,21 @@ def _validate_namespaces(
             or name in ev_syms
             # A type parameter is legal exactly where its `GIVEN` binds it: inside
             # the CLASS / INTERFACE / STRUCT / generic METHOD that declares it,
-            # under whatever name the developer chose (gh #403, #417).
+            # under whatever name the developer chose.
             or name in scope_of(node)
         )
 
     def _validate_qualified(ns: str, name: str, loc: str, at=None) -> None:
-        """Resolve a `ns::name` qualified reference against known modules."""
+        """Does:    requires the module of a `ns::name` reference to be ENVZN, this module, or a
+                 declared dependency.
+        When:    _validate_namespaces, for qualified TypeRefs and class-name references.
+        Expects: ns: the module qualifier. name: the name. loc: what it is, for the detail. at: the
+                 node to span, or None.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   never checks that `name` exists in the module; that is other checks' job.
+        Errors:  E9026 for an undeclared module; fatal. With no CES engine, a ValueError.
+        """
         if ns == "ENVZN":
             pass
             #     if name not in ev_syms and name not in _PRIMITIVE_TYPE_NAMES:
@@ -970,7 +1107,7 @@ def _validate_namespaces(
             #             f"(check {ns}.headers)."
             #         )
         else:
-            # E9026 (Bug #246): undeclared cross-module dependency — route
+            # E9026: undeclared cross-module dependency — route
             # through CES so it's a located diagnostic, not a raw traceback.
             if ces._ces:
                 # SPANS PROTOCOL: located at the qualified name when the caller
@@ -996,7 +1133,7 @@ def _validate_namespaces(
                 f"Add a dependency entry or drop the '{ns}::' qualifier."
             )
 
-    # #48 ALIAS — second-pass EXISTENCE check. Every ALIAS target must name a REAL
+    # ALIAS — second-pass EXISTENCE check. Every ALIAS target must name a REAL
     # entity in the app's universe; a misspelled / non-existent target is E2107. This
     # pass holds the universe (ev_syms / cur_syms / dep_syms + the namespace tables),
     # so it is where the check belongs (the per-file rewrite already ran in
@@ -1050,7 +1187,7 @@ def _validate_namespaces(
                 )
             continue
         # The `ALIAS Mod::Type` form: the parser stores the module apart and the
-        # type is the bound short name (Phase 8 step 4).
+        # type is the bound short name.
         a_ns, a_nm = a.qualified_name_namespace or "", a.short_name
         exists = (
             (a_ns == "ENVZN" and (a_nm in ev_syms or a_nm in _PRIMITIVE_TYPE_NAMES))
@@ -1077,13 +1214,12 @@ def _validate_namespaces(
     # 4B.2 + 4B.3 — TypeRef walk (field types, params, returns, generic args,
     # VarDecl types, struct fields, interface method sigs — everything).
     for tr in _iter_type_refs(program):
-        # V1 Part E Phase 8 — UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR
-        # primitives. Recognised when `runtime_adjectives` includes
-        # "UNSAFE" and the bare name is one of the UNSAFE primitive type
-        # names. These are kernel-internal primitives — they aren't in
-        # `cur_syms` / `ev_syms` because they're not declared as classes
-        # or structs; the lowering registry in `type_lowering.py` is
-        # what makes them real.
+        # UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR primitives. Recognised
+        # when `runtime_adjectives` includes "UNSAFE" and the bare name is one
+        # of the UNSAFE primitive type names. These are kernel-internal
+        # primitives — they aren't in `cur_syms` / `ev_syms` because they're
+        # not declared as classes or structs; the lowering registry in
+        # `type_lowering.py` is what makes them real.
         if "UNSAFE" in getattr(tr, "runtime_adjectives", []):
             from compiler.common.primitives import UNSAFE_PRIMITIVE_TYPES
 
@@ -1113,13 +1249,10 @@ def _validate_namespaces(
                 # all surface it). The generic "not found" message would
                 # work but doesn't point at the cause; this carve-out names
                 # the Envzn equivalent so the fix is a single rename.
-                # SPANS PROTOCOL. Both arms reported `("", 0, 0)` until
-                # 2026-09-03 — no file, no line, no column — and rendered as
-                # `at :0:0`, while `tr` was in scope the whole time carrying a
-                # full span. The sibling E2142 arm twenty lines above always
-                # passed `source_file` + `line`, so this was an outlier, not a
-                # limitation. `file_of`/`span_of` are the single readers (#15
-                # Phase 3) and `at=tr` supplies the caret range.
+                # SPANS PROTOCOL. Both arms report through `tr`, which carries a full
+                # span, never `("", 0, 0)` (rendered `at :0:0`); the sibling E2142 arm
+                # above does the same. `file_of`/`span_of` are the single readers and `at=tr`
+                # supplies the caret range.
                 _f = file_of(tr) or getattr(program, "source_file", "") or ""
                 _ln, _col = span_of(tr)[:2]
                 envzn_form = _C_TYPE_SUFFIX_MAP.get(tr.name)
@@ -1137,7 +1270,7 @@ def _validate_namespaces(
                 # so) and runs FIRST, so this arm was emitting a SECOND E2103
                 # for the same name on the same line. It still runs, because it
                 # reaches TypeRef positions that pass does not walk — it just
-                # declines when that pass already spoke. (Brian, 2026-09-03.)
+                # declines when that pass already spoke.
                 _already = getattr(program, "_e2103_reported", None) or ()
                 if (_f, _ln, tr.name) in _already or ("", _ln, tr.name) in _already:
                     continue
@@ -1153,13 +1286,20 @@ def _validate_namespaces(
 
     # 5.2 — CREATE RHS qualification on interface/abstract LHS.
     #
-    # Rule (§17): when the LHS declared type is an interface or abstract class,
+    # Rule (I.N.d): when the LHS declared type is an interface or abstract class,
     # the shortcut `CREATE(args)` is forbidden — the dev must name the concrete
     # implementation. And when the RHS explicitly names a class, that class
     # must be concrete.
     def _classify(ns: str, name: str) -> str:
-        """Return 'interface', 'abstract', 'concrete', or 'other' for the type
-        'ns::name' (ns == '' means current-module)."""
+        """Does:    classifies `ns::name` as an interface, abstract class or concrete class.
+        When:    _validate_namespaces, for the CREATE-on-interface rule (5.2).
+        Expects: ns: the module qualifier, "" for this module. name: the bare name.
+        Returns: "interface", "abstract", "concrete", or "other" for anything else or an unknown
+                 module.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if ns == "" or ns == module_name:
             if any(i.name == name for i in program.interfaces):
                 return "interface"
@@ -1190,7 +1330,7 @@ def _validate_namespaces(
             continue
         if not isinstance(vd.init, CreateExpr):
             continue
-        # AN ARRAY LHS IS CONCRETE, whatever its ELEMENT is (2026-09-16).
+        # AN ARRAY LHS IS CONCRETE, whatever its ELEMENT is.
         # `vd.type.name` is the ELEMENT name, so `IColumn[] out := CREATE(n)`
         # classified as "interface" and E6079 fired — but the CREATE targets the
         # ARRAY, not an element: `CREATE(n)` gives the array a capacity and
@@ -1226,12 +1366,12 @@ def _validate_namespaces(
                 f"CREATE shortcut not allowed for {lhs_kind} type '{qual_lhs}'. "
                 f"Name the concrete implementation: "
                 f"`{qual_lhs} {vd.name} = CREATE modulename::ConcreteImpl(...)`. "
-                f"See ENVZN_CONSTITUTION.md §17 CREATE with qualified types."
+                f"See ENVZN_CONSTITUTION.md §I.N.d."
             )
         rhs_ns, rhs_name = vd.init.class_namespace or "", vd.init.class_name
         rhs_kind = _classify(rhs_ns, rhs_name)
         if rhs_kind == "interface":
-            # E6029 (Bug #246): CREATE on a non-concrete type — located
+            # E6029: CREATE on a non-concrete type — located
             # diagnostic, never a raw traceback. `detail` carries the
             # interface-specific wording.
             if ces._ces:
@@ -1252,7 +1392,7 @@ def _validate_namespaces(
             # E6029 for abstract CREATE is owned by the analyzer pass
             # (oop_diagnostics._check_create_abstract); reporting here too
             # would double-fire. Skip — which also removes the former
-            # raw-traceback raise (Bug #246). The interface case above has
+            # raw-traceback raise. The interface case above has
             # no analyzer owner yet, so it still reports here.
             continue
 
@@ -1260,12 +1400,12 @@ def _validate_namespaces(
     #   - a NAMESPACE has no instance — its free functions are reached with `.`
     #     (`Math.sqrt(x)`); using `->` is E1104.
     #   - a class/singleton instance method is reached with `->` (`obj->m()`);
-    #     using `.` is the Bug #19 error (`.` is for fields/constants).
+    #     using `.` is an error (`.` is for fields/constants).
     # Compiler-internal synthetic calls (FOREIGN, SUPER, implicit-self, print
     # shorthand) set used_arrow=True at construction; a namespace `.`-call sets
     # used_arrow=False. NAMESPACE names visible here = local + dep + kernel.
     # Every namespace this module declares — a host for a dependency's generic-
-    # method instances (§11, `_EV_NS…`) included: it is a NAMESPACE declaration
+    # method instances (`_EV_NS…`) included: it is a NAMESPACE declaration
     # like any other, though its code is the home's and `own_code` sets it aside.
     _ns_names = {c.name for c in declared_here.classes if getattr(c, "is_namespace", False)}
     for _p in deps.values():
@@ -1279,7 +1419,7 @@ def _validate_namespaces(
         obj = mc.obj
         recv_bare = None
         if isinstance(obj, VarRef):
-            recv_bare = obj.name  # bare; a qualifier is stored apart (Phase 8 step 6b)
+            recv_bare = obj.name  # bare; a qualifier is stored apart
         is_ns = recv_bare is not None and recv_bare in _ns_names
         if is_ns:
             # NAMESPACE: `.` is correct; `->` is E1104.
@@ -1297,18 +1437,17 @@ def _validate_namespaces(
             continue
         if mc.used_arrow:
             continue
-        # Non-namespace receiver with `.` on a method — the Bug #19 error.
+        # Non-namespace receiver with `.` on a method — an error.
         singleton_name: str | None = None
         if isinstance(obj, VarRef):
             if recv_bare in _EV_SINGLETONS:
                 if obj.qualifier in (None, "ENVZN"):
                     singleton_name = recv_bare
-        # E1124 — reaching a method with `.`. This raised a BARE ValueError
-        # until 2026-09-14, so the most ordinary mistake in the language
-        # reached the developer as a Python traceback: no code, no location,
-        # no remedy, and the build looked like a compiler crash rather than a
-        # source error. It is not a rare path — ANY `receiver.method(...)` in
-        # any module lands here.
+        # E1124 — reaching a method with `.`. A BARE ValueError here would hand the
+        # most ordinary mistake in the language to the developer as a Python
+        # traceback: no code, no location, no remedy, and the build would look like
+        # a compiler crash rather than a source error. It is not a rare path — ANY
+        # `receiver.method(...)` in any module lands here.
         recv_name = singleton_name or (obj.qualified_name if isinstance(obj, VarRef) else "<expr>")
         # The call node itself carries no line — the position rides the
         # RECEIVER (same shape `call_type_arg_diagnostics._loc` documents), so
@@ -1349,12 +1488,31 @@ def _validate_namespaces(
     # valid. `Math::PI` parses as a VarRef `PI` qualified by `Math`; `Math::sqrt(x)` as a
     # MethodCallExpr whose method is "Math::sqrt" — check both qualified names.
     def _ns_scope_head(qualified: str) -> "str | None":
+        """Does:    finds the NAMESPACE a `Head::member` spelling is qualified by.
+        When:    _reject_ns_scope.
+        Expects: qualified: a possibly-qualified name.
+        Returns: the head when it names a known NAMESPACE; None for an unqualified name or a module
+                 head.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if not qualified or "::" not in qualified:
             return None
         head = qualified.split("::", 1)[0]
         return head if head in _ns_names else None
 
     def _reject_ns_scope(qualified: str, mc_line: int) -> None:
+        """Does:    rejects `Namespace::member`: `::` is module qualification, and a namespace's
+                 members are reached with `.`.
+        When:    _validate_namespaces, for every method call and VarRef.
+        Expects: qualified: the call's method name or the VarRef's qualified name. mc_line: its
+                 line.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   does nothing unless the head names a NAMESPACE.
+        Errors:  E1109; fatal. With no CES engine, a ValueError.
+        """
         head = _ns_scope_head(qualified)
         if head is None:
             return
@@ -1403,8 +1561,8 @@ def _validate_namespaces(
             if ctx == "GROUP member":
                 continue
             if ctx in ("EXTENDS", "IMPLEMENTS"):
-                # Every supertype edge reaching this test, per class (Phase 9 of 11,
-                # step 4): a class all of whose edges passed is proven below.
+                # Every supertype edge reaching this test, per class: a class all of
+                # whose edges passed is proven below.
                 _edges_judged[owner.nid] = True  # `owner` is the edge's own ref
             # E6089 — a PRIMITIVE named as a supertype. Checked BEFORE the
             # name-resolution test below, because a primitive is a perfectly
@@ -1414,14 +1572,14 @@ def _validate_namespaces(
             # machinery took the primitive for a Cloneable base and reported
             # E2039 "Cloneable subclass must declare its own clone()", sending
             # the developer after a missing method rather than an impossible
-            # base. (2026-09-03.)
+            # base.
             # A `_cxx*` base is E6060's ("cannot EXTENDS / IMPLEMENTS a
             # `_cxx*` type"), not this check's. Those names ARE in the
             # primitive table, so `is_builtin_type_name` says True and E6089
             # fired on top of E6060 — two codes for one error at one location,
             # which is how `e6060_cxxInheritance` began reporting a pair.
             # E6060 is the specific diagnosis and names the remedy (use the
-            # kernel wrapper), so it wins. (2026-09-03.)
+            # kernel wrapper), so it wins.
             if (
                 ctx in ("EXTENDS", "IMPLEMENTS")
                 and lookup_str not in _CXX_RESERVED
@@ -1454,14 +1612,11 @@ def _validate_namespaces(
                         pass
                 continue
             if not _is_legal_bare(lookup_str, owner):
-                # E2103 — "type name resolves to no in-scope type". This was a
-                # bare `raise ValueError` until 2026-09-03 (gh #260), so an
-                # undeclared `IMPLEMENTS`/`EXTENDS`/`CREATE`/`WHEN` reached the
-                # developer as a PYTHON TRACEBACK: the analysis was right and
-                # the reporting was absent. The blocker was that
-                # `_iter_class_name_refs` yielded names with no node, so there
-                # was no location to report; it now yields the owning
-                # declaration as a third element.
+                # E2103 — "type name resolves to no in-scope type". A bare
+                # `raise ValueError` would hand an undeclared
+                # `IMPLEMENTS`/`EXTENDS`/`CREATE`/`WHEN` to the developer as a
+                # PYTHON TRACEBACK. `_iter_class_name_refs` yields the owning
+                # declaration as a third element, so there is a location to report.
                 #
                 # The caret lands on the DECLARATION HEADER, not the offending
                 # name — `ClassDecl.implements` is a `list[str]` and cannot
@@ -1541,13 +1696,29 @@ from compiler.common.primitives import CXX_RESERVED_TYPES as _CXX_RESERVED
 
 
 def _rooted_at_self(expr) -> bool:
+    """Does:    tests whether a field / index chain bottoms out at SELF.
+    When:    _check_modify_contract's vouching filter.
+    Expects: expr: an expression.
+    Returns: True when unwrapping FieldAccess and IndexExpr reaches a SelfRef.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while isinstance(expr, (FieldAccess, IndexExpr)):
         expr = expr.obj
     return isinstance(expr, SelfRef)
 
 
 def _vouch_unsafe_known(program, typeref) -> None:
-    """The positive branch of E2142: `UNSAFE.<name>` names a known unsafe primitive."""
+    """Does:    vouches UNSAFE_ADJECTIVE_KNOWN for an `UNSAFE.<name>` naming a known unsafe
+             primitive: the positive branch of E2142.
+    When:    _validate_namespaces, in the TypeRef walk.
+    Expects: program: the analyzed Program. typeref: the TypeRef.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open or the TypeRef does not owe it.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if (
         ledger is None
@@ -1562,9 +1733,17 @@ def _vouch_unsafe_known(program, typeref) -> None:
 
 
 def _vouch_self_modify_calls(program, body, judged=None) -> None:
-    """SELF_MODIFY_IN_MODIFY for every call in a body the E1098 walk passed, or in a
-    body that may modify SELF (an INIT, a MODIFY or AUTO method) (Phase 9 of 11,
-    step 4)."""
+    """Does:    vouches SELF_MODIFY_IN_MODIFY for every call in a body the E1098 walk passed, or in
+             a body that may modify SELF (an INIT, CLEANUP, a MODIFY or AUTO method).
+    When:    _check_modify_contract.
+    Expects: program: the analyzed Program. body: a statement list, or None. judged: a filter over
+             calls, or None for every call.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open; skips a call with no entry or one the filter
+             rejects.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
         return
@@ -1577,6 +1756,15 @@ def _vouch_self_modify_calls(program, body, judged=None) -> None:
 
 
 def _vouch_modify_contract(program, method) -> None:
+    """Does:    vouches MODIFY_CONTRACT for a method.
+    When:    _check_modify_contract, for a MODIFY, AUTO or bodyless method and for one with no
+             violation that hands no SELF field to a call that could change it.
+    Expects: program: the analyzed Program. method: the MethodDecl.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch.
+    Fails:   does nothing when no ledger is open (vouch's rule).
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.obligations import MODIFY_CONTRACT
     from compiler.analyze.acceptance.proof import vouch
 
@@ -1584,11 +1772,15 @@ def _vouch_modify_contract(program, method) -> None:
 
 
 def _passes_a_self_field(body, program=None, cls=None) -> bool:
-    """Some call in `body` hands `.field` (a SELF field) to a parameter that could
-    change it: a FOREIGN LOAD (C writes it), a MUTABLE REFERENCE, a plain (owning)
-    parameter given a field that is not a primitive (a move), or a callee this
-    cannot resolve. A read REFERENCE, a FOREIGN plain parameter (C reads it) and a
-    primitive copied into a plain one change nothing."""
+    """Does:    tests whether some call in a body hands a SELF field (`.field`) to a parameter that
+             could change it.
+    When:    _check_modify_contract, before vouching MODIFY_CONTRACT.
+    Expects: body: a statement list. program: the analyzed Program, or None. cls: the class.
+    Returns: True when any such argument passes _may_change; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.dataclass_fields import fields_of as dc_fields, is_dataclass
 
     stack = [body]
@@ -1612,7 +1804,18 @@ def _passes_a_self_field(body, program=None, cls=None) -> bool:
 
 
 def _may_change(call, i: int, arg, program, cls) -> bool:
-    """Whether argument `i` of `call`, the SELF field `arg`, can be changed by it."""
+    """Does:    tests whether argument `i` of a call, a SELF field, can be changed by the call.
+    When:    _passes_a_self_field.
+    Expects: call: the MethodCallExpr. i: the argument's position. arg: the `.field` FieldAccess.
+             program: the analyzed Program, or None. cls: the class.
+    Returns: True for a FOREIGN LOAD, a MUTABLE REFERENCE, a plain parameter given a field that is
+             not a primitive or enum (a move), and for an unresolved callee, a missing or variadic
+             parameter, an unknown field, or no program; False for a REFERENCE, a FOREIGN plain
+             parameter (C reads it), and a primitive or enum copied into a plain one.
+    Mutates: nothing.
+    Fails:   answers True when it cannot tell.
+    Errors:  never.
+    """
     if program is None:
         return True
     foreign = isinstance(call.obj, VarRef) and call.obj.name == "FOREIGN"
@@ -1650,7 +1853,25 @@ def _may_change(call, i: int, arg, program, cls) -> bool:
 
 
 def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program] | None") -> None:
-    """E1098: enforce that non-MODIFY methods don't mutate `*this`."""
+    """Does:    enforces that a non-MODIFY method does not mutate SELF: no field write, no indexed
+             write through a SELF field, and no MODIFY call on SELF or on a SELF field reached by
+             owning hops; and that a MODIFY method does mutate it; then vouches the positive
+             verdicts.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers;
+             tests/test_ownership_proofs.py.
+    Expects: program: the analyzed Program. dep_programs: the dependencies' Programs by name, or
+             None; their classes' MODIFY sets count too.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: MODIFY_CONTRACT per method and SELF_MODIFY_IN_MODIFY per
+             call, through the vouch helpers.
+    Fails:   INITs, CLEANUP, AUTO and bodyless methods are never walked; a MODIFY method is walked
+             only for W10098, and exempt when it fills an inherited slot. A call through a
+             REFERENCE field mutates the referee, not SELF, and passes. With no CES engine a
+             violation is found but reported nowhere.
+    Errors:  E1098 at a method's first violation, one per method; fatal, so the build fails.
+             W10098 for each MODIFY method that changes nothing (_check_modify_has_effect); a
+             warning.
+    """
     from compiler.common.ast_nodes import (
         SelfAssignStmt,
         IndexedAssignStmt,
@@ -1701,30 +1922,32 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
     # C++ calls. Without this seed, the analyzer treats a call like
     # `.mutex->lock()` as non-mutating; emit then puts the surrounding
     # Envzn method in a `const` C++ method body and clang rejects the
-    # non-const std::mutex::lock call. Bugs #40 / #41 / #42 / #44.
+    # non-const std::mutex::lock call.
     #
-    # V1 Part E Phase 8 — `_cxxmutex` / `_cxxcondvar` seeds retired: the
-    # Mutex.ev / ThreadCondition.ev classes now hold `UNSAFE.MUTEX` /
+    # No `_cxxmutex` / `_cxxcondvar` seeds: the
+    # Mutex.ev / ThreadCondition.ev classes hold `UNSAFE.MUTEX` /
     # `UNSAFE.CONDVAR` fields and dispatch through FOREIGN BIND shims
     # (FOREIGN::ev_mutex_lock(.native) etc.), so the surrounding Envzn
     # methods carry explicit `MODIFY METHOD` annotations and the seed
-    # is no longer needed. `_cxxrawthread` stays until Phase 8.10 lands.
+    # is not needed.
     # `_cxxatomic[T]`: NONE of the operations are MODIFY at Envzn level
     # — std::atomic's load / store / compare_exchange_strong are all
     # marked `const` in C++ (thread-safe by design). The `mutable`
     # `_cxxatomic` field convention lets them be called through a const
-    # Atomic[T] handle. This stays until Phase 8.4 lands the AtomicX
-    # family that retires `_cxxatomic`.
-    # DEAD-CANDIDATE 2026-11-06 — `_cxxrawthread` retired (RawThread holds an UNSAFE.HANDLE to a
-    # C thread box; native-array-primitive-design §12.3, as built). Remove after a clean full run.
-    # modify_set.setdefault("_cxxrawthread", set()).update(
-    #     {"spawn", "join", "detach"})
+    # Atomic[T] handle. This stays until the AtomicX family retires
+    # `_cxxatomic`.
 
     def _resolve_self_field_chain(receiver, current_class):
-        """Return the class name of the field at the end of a `.f1.f2…` chain
-        rooted at self, OR None if the receiver isn't a self-rooted field
-        chain, OR None when any field in the chain is REFERENCE (mutations
-        through a REFERENCE land on the referee, not self).
+        """Does:    resolves the class of the field at the end of a `.f1.f2…` chain rooted at SELF.
+        When:    _walk, for an indexed write and a MODIFY call on a field chain; the vouching
+                 filter.
+        Expects: receiver: an expression. current_class: the enclosing class's name.
+        Returns: the final field's type name; None when the receiver is not a SELF-rooted chain, a
+                 hop is through a REFERENCE field (the call targets the referee), or a hop's type is
+                 unknown.
+        Mutates: nothing.
+        Fails:   returns None as above.
+        Errors:  never.
         """
         chain: list = []
         node = receiver
@@ -1748,8 +1971,15 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
         return cur
 
     def _through_reference(receiver, current_class) -> bool:
-        """A self-rooted chain whose hops resolve up to a REFERENCE field: a call on
-        it modifies the referee, which the rule judged and passed."""
+        """Does:    tests whether a SELF-rooted chain reaches a REFERENCE field before its type
+                 stops resolving: a call on it modifies the referee, which the rule passed.
+        When:    the vouching filter, for a call whose chain did not resolve.
+        Expects: receiver: an expression. current_class: the enclosing class's name.
+        Returns: True when a hop is a REFERENCE field; False otherwise, or when not SELF-rooted.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         chain: list = []
         node = receiver
         while isinstance(node, FieldAccess):
@@ -1769,7 +1999,18 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
         return False
 
     def _walk(node, current_class, source_file, violations):
-        """Walk an AST node, collecting MODIFY-contract violations into `violations`."""
+        """Does:    walks an AST node, collecting the MODIFY-contract violations in it.
+        When:    _check_modify_contract, for each statement of a non-MODIFY method, and
+                 _check_modify_has_effect, for each statement of a MODIFY one; recursively.
+        Expects: node: any AST value. current_class: the class's name. source_file: the statement's
+                 file. violations: the list to fill.
+        Returns: nothing.
+        Mutates: violations: appends (file, line, what) for a SELF field write, an indexed write
+                 into a SELF field (the subscript is peeled down to its array), a `++` / `--`
+                 of a SELF field, and a MODIFY call on SELF or a SELF field.
+        Fails:   never.
+        Errors:  never.
+        """
         # Direct field writes.
         if isinstance(node, SelfAssignStmt):
             line = getattr(node, "line", 0) or 0
@@ -1777,9 +2018,9 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
         elif isinstance(node, IndexedAssignStmt):
             tgt = getattr(
                 node, "target", None
-            )  # DEAD-CANDIDATE 2026-10-10 — dropped names no AST node declares (Phase 7 of 11, step 16): `lhs` fallback.
+            )  # an IndexedAssignStmt's target is the subscript, peeled below
             # The target is the SUBSCRIPT (`IndexExpr`), whose `obj` is the array:
-            # peel every subscript down to it (gh #397). The test used to ask
+            # peel every subscript down to it. The test used to ask
             # whether the subscript itself was the self field, which it never is,
             # so `.items[0] = 7` in a plain METHOD escaped E1098 and reached clang
             # writing through a const `this`. A self-field chain through a
@@ -1795,6 +2036,21 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
             ):
                 line = getattr(node, "line", 0) or 0
                 violations.append((source_file, line, "writes self field via index"))
+        # `++` / `--` on a self field writes it as surely as `=` does (I.F.ii(b)).
+        if (
+            isinstance(node, UnaryExpr)
+            and node.op in ("++pre", "--pre", "++post", "--post")
+            and isinstance(node.expr, FieldAccess)
+            and (
+                (
+                    isinstance(node.expr.obj, SelfRef)
+                    and not field_is_ref.get(current_class, {}).get(node.expr.field, False)
+                )
+                or _resolve_self_field_chain(node.expr, current_class) is not None
+            )
+        ):
+            line = getattr(node, "line", 0) or getattr(node.expr, "line", 0) or 0
+            violations.append((source_file, line, "increments self field"))
         # MODIFY calls.
         if isinstance(node, MethodCallExpr):
             line = getattr(node, "line", 0) or 0
@@ -1828,6 +2084,178 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
             for f in dc_fields(node):
                 _walk(getattr(node, f.name), current_class, source_file, violations)
 
+    # Every method name an interface or a class declares, by owner, for the W10098
+    # exemption of a method that fills an inherited slot.
+    interface_method_names: set[str] = set()
+    for prog in [program, *(dep_programs or {}).values()]:
+        for iface in getattr(prog, "interfaces", None) or []:
+            interface_method_names.update(ms.name for ms in getattr(iface, "methods", None) or [])
+    classes_by_name: dict = {}
+    for cls_decl in all_classes:
+        classes_by_name.setdefault(cls_decl.name, cls_decl)
+    all_modify_names: set[str] = set().union(*modify_set.values()) if modify_set else set()
+
+    def _fills_inherited_slot(m, cls) -> bool:
+        """Does:    tests whether a method implements an interface method or overrides a parent
+                 class's, so its MODIFY is fixed by that slot (E6094) and not its own choice.
+        When:    _check_modify_has_effect.
+        Expects: m: the MethodDecl. cls: its ClassDecl.
+        Returns: True for an OVERRIDE; for a class that implements an interface and a method named
+                 like any interface method; for a method named like one of an ancestor class's.
+        Mutates: nothing.
+        Fails:   never. Matches by name only, so it errs toward exempting.
+        Errors:  never.
+        """
+        if getattr(m, "is_override", False):
+            return True
+        if class_interface_refs(cls) and m.name in interface_method_names:
+            return True
+        seen: set[str] = set()
+        parent = parent_name(cls)
+        while parent and parent not in seen:
+            seen.add(parent)
+            parent_decl = classes_by_name.get(parent.split("::")[-1].split("<")[0].split("[")[0])
+            if parent_decl is None:
+                # An ancestor it cannot see may declare the slot.
+                return True
+            if any(pm.name == m.name for pm in parent_decl.methods or []):
+                return True
+            parent = parent_name(parent_decl)
+        return False
+
+    def _may_touch_self(body, current_class) -> bool:
+        """Does:    tests for an effect on SELF that the E1098 walk does not count but that may
+                 still change the object: a FOREIGN block, a FOREIGN call given a SELF-rooted
+                 argument, a call on SELF of a method MODIFY in any class (an inherited one), a
+                 call on a SELF field chain whose class does not resolve, a SELF field handed to
+                 a CREATE or moved out with `:=`, and a MUTABLE REFERENCE local bound into SELF.
+        When:    _check_modify_has_effect, after _walk and _passes_a_self_field find nothing.
+        Expects: body: a statement list. current_class: the class's name.
+        Returns: True when any such effect is present.
+        Mutates: nothing.
+        Fails:   never. Errs toward True, so W10098 fires only on a body that plainly changes
+                 nothing.
+        Errors:  never.
+        """
+        stack = [body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (list, tuple)):
+                stack.extend(node)
+                continue
+            if not is_dataclass(node) or isinstance(node, (str, int, float, bool)):
+                continue
+            if type(node).__name__ in ("ForeignBlockStmt", "ForeignBlockExpr"):
+                return True
+            # A SELF field handed to a constructor may be moved into the new object.
+            if type(node).__name__ == "CreateExpr" and any(
+                _rooted_at_self(a) for a in getattr(node, "args", None) or []
+            ):
+                return True
+            # A `:=` whose source is a SELF field moves it out.
+            if (
+                type(node).__name__ in ("VarDecl", "AssignStmt")
+                and getattr(node, "op", "") == ":="
+                and _rooted_at_self(
+                    getattr(node, "init", None)
+                    if type(node).__name__ == "VarDecl"
+                    else getattr(node, "expr", None)
+                )
+            ):
+                return True
+            # A MUTABLE REFERENCE local bound into SELF writes SELF through the alias.
+            if (
+                type(node).__name__ == "VarDecl"
+                and getattr(getattr(node, "type", None), "is_mutable_reference", False)
+                and _mentions_self(getattr(node, "init", None))
+            ):
+                return True
+            if isinstance(node, MethodCallExpr):
+                obj = node.obj
+                if isinstance(obj, VarRef) and obj.name == "FOREIGN":
+                    if any(_rooted_at_self(a) for a in node.args or []):
+                        return True
+                elif isinstance(obj, SelfRef) or (
+                    isinstance(obj, VarRef) and obj.name == "__self__"
+                ):
+                    if node.method in all_modify_names:
+                        return True
+                elif _rooted_at_self(obj) and not _through_reference(obj, current_class):
+                    target = _resolve_self_field_chain(obj, current_class)
+                    if target is None or target not in modify_set:
+                        return True
+            stack.extend(getattr(node, f.name) for f in dc_fields(node))
+        return False
+
+    def _mentions_self(expr) -> bool:
+        """Does:    tests whether an expression reaches SELF anywhere inside it.
+        When:    _may_touch_self, for a MUTABLE REFERENCE local's initializer.
+        Expects: expr: an expression, or None.
+        Returns: True when a SelfRef (or the `__self__` VarRef) occurs at any depth.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
+        stack = [expr]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (list, tuple)):
+                stack.extend(node)
+                continue
+            if isinstance(node, SelfRef) or (isinstance(node, VarRef) and node.name == "__self__"):
+                return True
+            if is_dataclass(node) and not isinstance(node, (str, int, float, bool)):
+                stack.extend(getattr(node, f.name) for f in dc_fields(node))
+        return False
+
+    def _check_modify_has_effect(m, cls) -> None:
+        """Does:    warns on a MODIFY method that changes nothing: the same walk that finds a
+                 mutation in a non-MODIFY method finds none here.
+        When:    _check_modify_contract, for each MODIFY method.
+        Expects: m: the MODIFY MethodDecl. cls: its ClassDecl.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   a bodyless or ABSTRACT method, one returning a MUTABLE REFERENCE (it hands
+                 out write access to SELF), a method filling an inherited slot
+                 (_fills_inherited_slot), and a SINGLETON or NAMESPACE member are exempt. A mutation counts as _walk counts it, plus a SELF field handed to a
+                 parameter that may change it (_passes_a_self_field) and _may_touch_self's
+                 effects. With no CES engine a violation is found but reported nowhere.
+        Errors:  W10098 at the method, one per method; a warning, so the build continues.
+        """
+        from compiler.common.ast_nodes import ClassKind
+        from compiler.common.ces import RecoverableError
+
+        exempt = (
+            not (m.body or [])
+            or getattr(m, "is_abstract", False)
+            or getattr(m, "returns_is_mutable_reference", False)
+            or getattr(cls, "class_kind", None) in (ClassKind.SINGLETON, ClassKind.NAMESPACE)
+            or _fills_inherited_slot(m, cls)
+        )
+        if not exempt:
+            effects: list = []
+            for s in m.body:
+                _walk(s, cls.name, getattr(s, "source_file", "") or "", effects)
+            exempt = (
+                bool(effects)
+                or _passes_a_self_field(m.body, program, cls)
+                or _may_touch_self(m.body, cls.name)
+            )
+        if exempt:
+            return
+        if ces._ces:
+            try:
+                ces._ces.report_warning(
+                    10098,
+                    getattr(m, "source_file", "") or getattr(cls, "source_file", "") or "",
+                    getattr(m, "line", 0) or 0,
+                    getattr(m, "col", 0) or 0,
+                    detail=f"`{cls.name}.{m.name}` writes no field and calls no MODIFY method",
+                    at=m,
+                )
+            except RecoverableError:
+                pass
+
     for c in program.classes:
         # An INIT may modify SELF by definition; the rule never walks one.
         for init in [c.init, *(getattr(c, "extra_inits", None) or [])]:
@@ -1843,6 +2271,9 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
             if getattr(m, "is_modify", False) or getattr(m, "is_auto", False):
                 _vouch_modify_contract(program, m)  # may modify
                 _vouch_self_modify_calls(program, m.body)
+                # The reverse direction: a MODIFY method must change its object.
+                if getattr(m, "is_modify", False):
+                    _check_modify_has_effect(m, c)
                 continue
             if not (m.body or []):
                 _vouch_modify_contract(program, m)
@@ -1852,7 +2283,7 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
             violations: list = []
             for s in m.body:
                 _walk(s, c.name, getattr(s, "source_file", "") or "", violations)
-            # The positive branch (Phase 9 of 11, step 4): no field written, and no
+            # The positive branch: no field written, and no
             # SELF field handed to a call (the argument rule's field-move case, E1098
             # situation `field_move`, cannot arise without one).
             if not violations and not _passes_a_self_field(m.body, program, c):
@@ -1880,10 +2311,15 @@ def _check_modify_contract(program: "Program", dep_programs: "dict[str, Program]
 
 
 def _alias_error(code: int, a: "AliasDecl", detail: str) -> None:
-    """Fire an ALIAS diagnostic (E2107 unresolved-target / E2108 ambiguous) as a
-    located CES error and stop the build — any alias problem is a hard error
-    (Brian 2026-07-17). Mirrors the dual-mode `_validate_namespaces` reporting:
-    report_fatal when CES is live, always raise so a non-CES caller still fails."""
+    """Does:    reports an ALIAS diagnostic and stops the build: any alias problem is a hard error.
+    When:    _validate_namespaces (E2107); module_structure_diagnostics (E2107, E2108).
+    Expects: code: the error number. a: the AliasDecl. detail: the per-site reason.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code>, spanning the alias; fatal. Then, and with no CES engine, a ValueError, so a
+             non-CES caller still fails.
+    """
     msg = f"ALIAS {a.qualified_name}: {detail}"
     if ces._ces:
         ces._ces.report_fatal(code, a.source_file or "", a.line, 0, detail=msg, at=a)
@@ -1896,21 +2332,25 @@ def _validate_all_foreigns(
     manifest: "ModuleManifest",
     kernel_structs: "frozenset[str]" = frozenset(),
 ) -> None:
-    """§17 FOREIGN — per-file enforcement.
+    """Does:    enforces the I.N.h FOREIGN rules per file, before the files are merged, so each
+             Program still owns its own `foreigns` and errors land in the right file.
+    When:    module_structure_diagnostics.check_module_source_set;
+             tests/test_obligation_applicability.py.
+    Expects: programs: every file's Program. ev_paths: their paths, in the same order. manifest: the
+             module manifest (`allows_foreign`, `name`). kernel_structs: the kernel's STRUCT names.
+    Returns: nothing.
+    Mutates: through validate_foreign_bind_decls, each passing binding's `boundary_checked`.
+    Fails:   never quietly; an unused FOREIGN declaration only prints a warning.
+    Errors:  E3042 when any FOREIGN-family declaration exists without `allows-foreign`; E9010 for a
+             FOREIGN declared twice in one file; E2109 for `FOREIGN::name(…)` with no declaration in
+             the same file; E2138 for a call with the wrong argument count. All fatal; with no CES
+             engine, a ValueError. A legacy bodyless FOREIGN with an illegal parameter or return
+             type raises a bare ValueError with no code. FOREIGN BIND codes through
+             validate_foreign_bind_decls and validate_foreign_bind_redeclarations.
 
-    Called from `compile_module` after parsing every .ev in the module but
-    before `_merge_programs` (so each Program still owns its own `foreigns`
-    list and we can attribute errors to the right file).
-
-    Enforces:
-      • FOREIGN-not-allowed — any FOREIGN decl without `allows-foreign: true`
-      • FOREIGN-illegal-type — signature param/return outside `Foreign_Parameters`
-        or a STRUCT with a transitively-disallowed field
-      • FOREIGN-duplicate — two FOREIGN decls with the same name in the same file
-      • FOREIGN-call-undeclared — `FOREIGN::name(…)` with no matching decl in the
-        SAME file (per-file scope)
-      • FOREIGN-call-arity — call arg count doesn't match declaration
-      • FOREIGN-declared-unused (warning) — decl present but never called
+    A declaration never called in its file prints `warning: …` to stderr, unless it is marked
+    CALLED_BY_EMITTER: the emitter writes calls to such a binding into synthesized C++, which no
+    `.ev` call site names.
     """
     # Collect module-wide STRUCTs so FOREIGN decls in any file can reference a
     # STRUCT declared in structs.ev.
@@ -1919,18 +2359,28 @@ def _validate_all_foreigns(
         for s in p.structs:
             module_structs[s.name] = s
         # A UNION crosses like a STRUCT: when every arm transitively does (the kernel's
-        # `NumStore` to the SNAPSHOT formatters, 2026-11-12). Its C form is the
+        # `NumStore` to the SNAPSHOT formatters). Its C form is the
         # `typedef union _EV_<mod>_<name>` in EV_cstructs.h.
         for u in getattr(p, "unions", None) or []:
             module_structs[u.name] = u
-    # An ENUM crosses a FOREIGN BIND as its int32 value (Brian, 2026-11-12) — the value
+    # An ENUM crosses a FOREIGN BIND as its int32 value — the value
     # the compiler or the developer assigned each case.
-    # The enums that cross a FOREIGN BIND as an int32 (Brian, 2026-11-12): those
+    # The enums that cross a FOREIGN BIND as an int32: those
     # whose backing fits one (I.K.viii(b.i)). An int64-backed enum is no boundary
     # type, so a bind naming one is refused rather than truncated at the cast.
     from compiler.common.primitives import enum_backing as _enum_backing
 
     def _crosses_as_int32(e) -> bool:
+        """Does:    tests whether an enum crosses a FOREIGN BIND as an int32: its backing fits one
+                 (I.K.viii(b.i)).
+        When:    _validate_all_foreigns, building the enum set it hands the BIND checks.
+        Expects: e: an EnumDecl.
+        Returns: True for an int8, int16 or int32 backing, from its raw values or, with none, its
+                 case count.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         raw = getattr(e, "raw_values", None) or {}
         values = [raw[c] for c in e.cases if c in raw] or range(1, len(e.cases) + 1)
         return _enum_backing(values) in ("int8", "int16", "int32")
@@ -1971,7 +2421,17 @@ def _validate_all_foreigns(
     # STRUCTs whose fields are transitively legal. No optionals, arrays, or
     # collection-parameterized types at the boundary.
     def is_foreign_legal(t: TypeRef, _visiting: set[str] | None = None) -> bool:
-        """Recursively check if `t` is a legal FOREIGN boundary type."""
+        """Does:    tests whether a type may cross a legacy bodyless FOREIGN boundary.
+        When:    _validate_all_foreigns, for each legacy FOREIGN's parameters and returns;
+                 recursively for a STRUCT's fields.
+        Expects: t: a TypeRef. _visiting: the STRUCTs already being expanded, or None.
+        Returns: True for a `Foreign_Parameters` member, an array of a `Foreign_Array_Elements`
+                 member, or a module STRUCT or UNION whose every field is legal; False for a type
+                 flagged is_optional and anything else.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if t.is_optional:
             return False
         if t.is_array:
@@ -1992,7 +2452,7 @@ def _validate_all_foreigns(
         for fd in p.foreigns:
             if fd.name in seen:
                 # E9010 — this raised a bare ValueError, which reached the developer
-                # as "the compiler failed unexpectedly" (2026-11-30).
+                # as "the compiler failed unexpectedly".
                 if ces._ces:
                     ces._ces.report_fatal(
                         9010,
@@ -2009,12 +2469,12 @@ def _validate_all_foreigns(
                 raise ValueError(f"{path.name}: FOREIGN '{fd.name}' declared twice in this file.")
             seen[fd.name] = fd
 
-        # V1 Part E — boundary-type / marker / constant checks for
+        # Boundary-type / marker / constant checks for
         # `FOREIGN BIND` declarations (codes 2090–2097).
         validate_foreign_bind_decls(p, path, module_structs, kernel_structs, module_enums)
 
         # Strict type-check: params, return, and extra returns.
-        # V1 Part E: `FOREIGN BIND` decls use the boundary-type rule above;
+        # `FOREIGN BIND` decls use the boundary-type rule above;
         # the legacy `Foreign_Parameters` rule below applies only to the
         # bodyless legacy `FOREIGN funcname(...)` declaration form.
         for fd in p.foreigns:
@@ -2027,20 +2487,20 @@ def _validate_all_foreigns(
                         f"has type '{_typeref_to_str(param.type)}' which is not "
                         f"foreign-legal. Allowed: primitives, String, STATUS, and "
                         f"STRUCTs whose fields are transitively foreign-legal. "
-                        f"See ENVZN_CONSTITUTION.md §17 FOREIGN — Type rule."
+                        f"See ENVZN_CONSTITUTION.md §I.N.h."
                     )
             if fd.return_name and not is_foreign_legal(fd.return_type):
                 raise ValueError(
                     f"{path.name}: FOREIGN '{fd.name}' return type "
                     f"'{_typeref_to_str(fd.return_type)}' is not foreign-legal. "
-                    f"See ENVZN_CONSTITUTION.md §17 FOREIGN — Type rule."
+                    f"See ENVZN_CONSTITUTION.md §I.N.h."
                 )
             for er in fd.extra_returns:
                 if not is_foreign_legal(er.type):
                     raise ValueError(
                         f"{path.name}: FOREIGN '{fd.name}' extra return '{er.name}' "
                         f"type '{_typeref_to_str(er.type)}' is not foreign-legal. "
-                        f"See ENVZN_CONSTITUTION.md §17 FOREIGN — Type rule."
+                        f"See ENVZN_CONSTITUTION.md §I.N.h."
                     )
 
         # Walk every call site in this file; validate `FOREIGN::name(args)`.
@@ -2103,78 +2563,5 @@ def _validate_all_foreigns(
                     file=sys.stderr,
                 )
 
-    # V1 Part E — cross-file conflicting redeclaration (E2097).
+    # Cross-file conflicting redeclaration (E2097).
     validate_foreign_bind_redeclarations(programs, ev_paths)
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walkers _validate_namespaces used before
-# the node index (Phase 7 step 4). The storage-shorthand walk (E2063) followed `body`,
-# `else_body` and IF arms only; the WHEN IMPLEMENTS walk (E1096/E1097) followed a field
-# list and the IF arms. Both stopped at class METHOD/INIT bodies. Replaced by index reads
-# scoped by `body_owner`; remove after a clean full-suite run.
-#
-# (1) storage-shorthand walk, nested in the per-class loop:
-# def _walk(stmts, ctx: str) -> None:
-#     """Recurse into stmts and apply `_check_rhs` to every RHS expression."""
-#     for s in stmts:
-#         # `=@` is a REFERENCE rebind, not a copy/move of storage —
-#         # the LHS observes the storage without taking ownership of
-#         # it, so reading a storage-shorthand field as `=@` RHS is
-#         # well-formed. The non-copyable rule (E2063) is about
-#         # `:=` / `=` shapes that would mass-copy or move-out the
-#         # underlying vector; `=@` only takes its address.
-#         if getattr(s, "op", "=") == "=@":
-#             pass
-#         elif isinstance(s, VarDecl) and s.init is not None:
-#             _check_rhs(s.init, f"{ctx} VarDecl '{s.name}'")
-#         elif isinstance(s, AssignStmt):
-#             _check_rhs(s.expr, f"{ctx} assignment to '{s.name}'")
-#         elif isinstance(s, SelfAssignStmt):
-#             _check_rhs(s.expr,
-#                          f"{ctx} self-assignment to '.{s.field}'")
-#         # Recurse into nested statement bodies.
-#         for attr in ("body", "else_body"):
-#             nested = getattr(s, attr, None)
-#             if isinstance(nested, list):
-#                 _walk(nested, ctx)
-#         if isinstance(s, IfStmt):
-#             if s.if_clause is not None:
-#                 _walk(s.if_clause.body or [], ctx)
-#             for ec in (s.elif_clauses or []):
-#                 _walk(ec.body or [], ctx)
-#             if s.else_body:
-#                 _walk(s.else_body, ctx)
-# if c.init is not None:
-#     _walk(c.init.body or [], f"{c.name}.INIT")
-# for ei in c.extra_inits:
-#     _walk(ei.body or [], f"{c.name}.INIT")
-# for m in c.methods:
-#     _walk(m.body or [], f"{c.name}.{m.name}")
-#
-# (2) the recursive tail of _walk_when and its per-class driver:
-#                 _check_when_args(s, base, "interface", source_file, where)
-#             _walk_when(s.if_body or [], type_param_set, where, source_file)
-#             _walk_when(s.else_body or [], type_param_set, where, source_file)
-#             continue
-#         for attr in ("body", "else_body", "if_body",
-#                       "try_body", "finally_body"):
-#             v = getattr(s, attr, None)
-#             if isinstance(v, list):
-#                 _walk_when(v, type_param_set, where, source_file)
-#         if isinstance(s, IfStmt):
-#             if s.if_clause is not None:
-#                 _walk_when(s.if_clause.body or [], type_param_set, where,
-#                            source_file)
-#             for ec in (s.elif_clauses or []):
-#                 _walk_when(ec.body or [], type_param_set, where, source_file)
-#             if s.else_body:
-#                 _walk_when(s.else_body, type_param_set, where, source_file)
-# for c in program.classes:
-#     type_param_set = set(c.type_params or [])
-#     c_src = getattr(c, "source_file", "") or ""
-#     if c.init is not None:
-#         _walk_when(c.init.body or [], type_param_set, f"{c.name}.INIT", c_src)
-#     for ei in c.extra_inits:
-#         _walk_when(ei.body or [], type_param_set, f"{c.name}.INIT", c_src)
-#     for m in c.methods:
-#         _walk_when(m.body or [], type_param_set, f"{c.name}.{m.name}", c_src)

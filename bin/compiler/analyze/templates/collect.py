@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/templates/collect.py — the reachability walk (#76 §6.2).
+# compiler/analyze/templates/collect.py — the reachability walk.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -9,15 +9,15 @@
 #
 # WHAT THIS PRODUCES. The set of GROUND instantiations a program actually
 # reaches — the monomorphizer's work-list seed, and `facts.instantiations`'s
-# producer. Per-class granularity in v1: an item is (template, key), per §6.2.
+# producer. Per-class granularity in v1: an item is (template, key).
 #
-# REACHABILITY, NOT A SYNTACTIC SWEEP. §6.1 rejected `analyze/facts.py`'s
-# `_instantiation_catalog` partly for a measured 3x dead-instantiation margin —
+# REACHABILITY, NOT A SYNTACTIC SWEEP. `analyze/facts.py`'s
+# `_instantiation_catalog` was rejected partly for a measured 3x dead-instantiation margin —
 # 3 syntactic uses against 1 reachable, the dead two being a never-constructed
 # class and a never-called method. A sweep is a sound UPPER BOUND and useful as a
 # cross-check; it is not the set to generate code for.
 #
-# THREE EDGE KINDS, NOT ONE (§6.2). The prototype followed only call edges and
+# THREE EDGE KINDS, NOT ONE. The prototype followed only call edges and
 # reached `Live.INIT` BY LUCK, via a later method call on an already-constructed
 # object — and its CREATE arm is literally `for t in types: pass`. So:
 #   1. call         — the receiver's type makes its class live, keyed on the
@@ -63,12 +63,21 @@ class CollectResult:
     reached: tuple[tuple[str, str], ...]  # (class, member) actually walked
     constructed: tuple[str, ...]  # classes reached by a CREATE edge
     unresolved: tuple[str, ...]  # edges the walk could not follow
-    cross_module: tuple[str, ...]  # deferred to §7, NOT failures
+    cross_module: tuple[str, ...]  # deferred to the cross-module path, NOT failures
     roots: tuple[str, ...]  # where the walk started, and why
     uses: tuple = ()  # parallel to `items`: the TypeRef that required each
 
 
 def _type_params_of(program) -> set:
+    """Does:    collects the type-parameter names of every class the program declares.
+    When:    collect, before the walk, to tell a template from a use of it.
+    Expects: program: the analyzed Program.
+    Returns: the names, a parameter given as a string kept as is; empty when no class is
+             parametric.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out = set()
     for c in getattr(program, "classes", ()) or ():
         for p in getattr(c, "type_params", ()) or ():
@@ -77,19 +86,42 @@ def _type_params_of(program) -> set:
 
 
 def _is_ground(k: str, tparams: set) -> bool:
-    """A key naming an unbound type parameter is the TEMPLATE, not a use of it."""
+    """Does:    tests whether an instantiation key names no unbound type parameter.
+    When:    _keys_in, before recording a key or a native array's element.
+    Expects: k: an instantiation key from ast_key. tparams: the type-parameter names in
+             scope.
+    Returns: False when the key contains `NOM(<p>)` or `NOM(<p>@` for a parameter in
+             `tparams`: that key is the TEMPLATE, not a use of it. True otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return not any(f"NOM({p})" in k or f"NOM({p}@" in k for p in tparams)
 
 
 def _keys_in(node, declared_in: dict, tparams: set, items: list | None = None) -> set:
-    """Every ground instantiation key mentioned by `node`'s TypeRefs.
+    """Does:    collects every ground instantiation key mentioned by a node's TypeRefs.
+    When:    collect, for each walked member, constructed class's fields, edge, STRUCT
+             field, FOREIGN marshal class, CREATE and WHEN test;
+             collect._record_dependency_signature.
+    Expects: node: any AST node or TypeRef. declared_in: the symbol tables' {bare name:
+             declaring module}. tparams: the type-parameter names that are not
+             ground here. items: the list of structured uses to append to, or None.
+    Returns: the ground keys of every parametric or shaped type (parameters, an array,
+             fixed dimensions or an N-D array); a bare nominal or primitive is no
+             instantiation. A variadic `T...` parameter counts as the packed `T[]`
+             build_ir gives it.
+    Mutates: items, when given: (name, args, the TypeRef used) for each ground
+             parametric type, and (backing template, (element,), the TypeRef) for a
+             native array whose element is ground, since a native array IS its backing
+             instance.
+    Fails:   never.
+    Errors:  never.
 
-    When `items` is given, also records the STRUCTURED (name, args) form for any
-    parametric nominal — `facts.instantiations` is typed
-    `Instantiation(template: TypeId, args: tuple[ResolvedType, ...])`, and a
-    string key cannot be resolved back into either. Recording both here keeps the
-    two views derived from one walk, so they cannot disagree about what was
-    found.
+    Recording the structured form beside the key keeps the two views derived from one
+    walk, so they cannot disagree about what was found: `facts.instantiations` is typed
+    `Instantiation(template: TypeId, args: tuple[ResolvedType, ...])`, and a string key
+    cannot be resolved back into either.
     """
     refs: list = []
     walk_typerefs(node, refs)
@@ -126,7 +158,7 @@ def _keys_in(node, declared_in: dict, tparams: set, items: list | None = None) -
                 items.append((t.name, tuple(t.params), t))  # the use: `instantiated_from`
         _nb = _native_backing(t) if items is not None else None
         if items is not None and _nb is not None:
-            # A native array IS its backing instance (§19.2) — the same rule the
+            # A native array IS its backing instance — the same rule the
             # fixpoint applies to an instance's body (substitute._parametric_refs).
             _tname, elem = _nb
             if _is_ground(ast_key(elem, declared_in), tparams):
@@ -135,8 +167,20 @@ def _keys_in(node, declared_in: dict, tparams: set, items: list | None = None) -
 
 
 def _nodes_of(node, want, out: list, depth: int = 0, seen: set | None = None) -> None:
-    """Every `want`-typed node under `node`. Reflective, so a new expression
-    shape is traversed without an edit here."""
+    """Does:    collects every node of the wanted type under a node.
+    When:    _keys_in, for variadic parameters; collect, for each member's CREATEs, WHEN
+             tests and method calls; itself, descending.
+    Expects: node: any AST node, list, tuple or set. want: a node class, or a tuple of
+             them. out: the list to append to. depth: the recursion depth. seen: the
+             ids of dataclasses already walked, or None.
+    Returns: nothing.
+    Mutates: out, gaining each match in walk order; seen.
+    Fails:   stops descending below depth 90, quietly.
+    Errors:  never.
+
+    Reflective over dataclass fields, so a new expression shape is traversed without an
+    edit here.
+    """
     seen = seen if seen is not None else set()
     if node is None or isinstance(node, (str, bytes, int, float, bool)):
         return
@@ -155,12 +199,18 @@ def _nodes_of(node, want, out: list, depth: int = 0, seen: set | None = None) ->
 
 
 def _receiver_class(call, expr_types: dict) -> str | None:
-    """The class a call's RECEIVER belongs to, from `program.expr_types`.
+    """Does:    finds the class a method call's RECEIVER belongs to.
+    When:    collect, on each method call of a walked member.
+    Expects: call: a MethodCallExpr. expr_types: `program.expr_types`, {nid: type}.
+    Returns: the receiver type's name.
+    Mutates: nothing.
+    Fails:   returns None for a call with no receiver, a receiver whose type is not in
+             `expr_types`, or a primitive receiver.
+    Errors:  never.
 
-    Keyed on the receiver rather than on the callee's owner: §6.2 is explicit
-    that `callee.owner` is the arg-less TypeId, so keying there merges
-    `Holder[int32]` with `Holder[int64]` — the two instantiations this pass
-    exists to tell apart.
+    Keyed on the receiver rather than on the callee's owner, because
+    `callee.owner` is the arg-less TypeId, so keying there merges `Holder[int32]` with
+    `Holder[int64]`, the two instantiations this pass exists to tell apart.
     """
     obj = getattr(call, "obj", None)
     if obj is None:
@@ -175,15 +225,35 @@ def _receiver_class(call, expr_types: dict) -> str | None:
 def collect(
     program, *, entry_class: str = "Main", entry_method: str = "start", reachable_only: bool = False
 ) -> CollectResult:
-    """Ground instantiations reachable from `program`'s roots.
+    """Does:    walks a program for the ground template instantiations it uses.
+    When:    collect_for_lowering; templates/shadow's collect_template_uses and
+             substitute_templates (with reachable_only=True); tests.
+    Expects: program: the analyzed Program, with `symbols` and `expr_types`.
+             entry_class, entry_method: the entry point, read only with
+             reachable_only. reachable_only: True for the former entry-point walk.
+    Returns: a CollectResult: the sorted keys, the structured items (deduplicated by
+             name and argument keys, first seen kept) with their parallel uses, the
+             (class, member) pairs walked, the classes constructed, the edges it could
+             not follow, the dependency edges deferred to the cross-module path, and the roots.
+    Mutates: nothing; the program is only read.
+    Fails:   a call whose receiver type is unknown is recorded in `unresolved`, never
+             dropped; a call or CREATE into a dependency is recorded in `cross_module`,
+             with its signature's uses collected.
+    Errors:  none of its own; an error from a helper propagates.
 
-    ROOTS. An executable's root is its entry point. A LIBRARY has none — the
-    kernel declares `Array` and `Dictionary` and defines no `Main` — so its roots
-    are every externally visible member, because a consumer may call any of them.
-    That is the conservative choice and it is the required direction: over-
-    collecting costs dead work, while under-collecting means an instantiation the
-    program uses is never generated. §6.2 says "walk from roots" without naming
-    them for the library case; this is the reading, stated rather than assumed.
+    ROOTS. By default every member of every authored non-template class ("root authored,
+    prune later"): each one is emitted whether `Main`
+    reaches it or not. With reachable_only, an executable's root is its entry point,
+    and a LIBRARY has none (the kernel declares `Array` and `Dictionary` and defines no
+    `Main`), so its roots are every externally visible member, because a consumer may
+    call any of them. That is the conservative choice and it is the required direction:
+    over-collecting costs dead work, while under-collecting means an instantiation the
+    program uses is never generated. Nothing else names a library's roots;
+    this is the reading, stated rather than assumed.
+
+    EDGES. A call keyed on its receiver, a CREATE (its own node), the fields of a
+    constructed class, ground IMPLEMENTS/EXTENDS edges, STRUCT fields, FOREIGN marshal
+    classes, and the type a CREATE or WHEN test spells.
     """
     declared_in = dict(getattr(getattr(program, "symbols", None), "declared_in", {}) or {})
     expr_types = getattr(program, "expr_types", None) or {}
@@ -200,9 +270,19 @@ def collect(
     work: list = []
 
     def members_of(c):
-        """(name, member, slot). `slot` is the member's POSITION in its class —
-        unique where the name is not: every INIT is named "INIT", and methods can
-        share a name. The walk de-duplicates on it (gh #302)."""
+        """Does:    yields the executable members of a class, each with its slot.
+        When:    collect.construct, the roots, and the call arm of the walk.
+        Expects: c: a ClassDecl.
+        Returns: a generator of (name, member, slot): the primary INIT as ("INIT", init,
+                 "init"), each extra INIT as ("INIT", extra, "init+<k>"), each METHOD as
+                 (its name, method, "method#<k>").
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        `slot` is the member's POSITION in its class, unique where the name is not: every
+        INIT is named "INIT", and methods can share a name. The walk de-duplicates on it.
+        """
         for init in [c.init] if getattr(c, "init", None) else []:
             yield "INIT", init, "init"
         for k, extra in enumerate(getattr(c, "extra_inits", ()) or ()):
@@ -215,9 +295,22 @@ def collect(
     def _record_dependency_signature(
         owner: str, method: str | None, namespace: str | None = None
     ) -> None:
-        """Record the ground uses a dependency class's `method` signature spells
-        (`INIT` for its constructors); `namespace` is the class's module qualifier
-        when it was named qualified (Phase 8 of 11, step 6b)."""
+        """Does:    records the ground uses spelled by a
+                 dependency class's method signature.
+        When:    collect.construct, for a CREATE of a dependency's class; the call arm of
+                 collect, for a call into one.
+        Expects: owner: the class name. method: the method name, `INIT` for its
+                 constructors, or None. namespace: the class's module qualifier when it was
+                 named qualified, or None.
+        Returns: nothing.
+        Mutates: the walk's keys and items, from the return, extra-return and parameter
+                 types of every member of that name.
+        Fails:   does nothing with no symbol tables, no method, or a class it cannot find.
+        Errors:  never.
+
+        A generic METHOD's own type parameters are not ground either (`Mda.row[T]` returns
+        `Column[T]`, mda/tests flag-on): generic-method instantiation makes its instance.
+        """
         if symbols is None or not method:
             return
         dep = symbols.lookup_class((owner, namespace) if namespace else owner)
@@ -236,21 +329,34 @@ def collect(
             sig += [getattr(r, "type", None) for r in (getattr(m, "extra_returns", None) or ())]
             sig += [getattr(p, "type", None) for p in (getattr(m, "params", None) or ())]
             # A generic METHOD's own parameters are not ground either (`Mda.row[T]`
-            # returns `Column[T]`, mda/tests flag-on): its instance is §11's to make.
+            # returns `Column[T]`, mda/tests flag-on): generic-method instantiation makes it.
             m_tparams = dep_tparams | set(getattr(m, "type_params", None) or ())
             for t in sig:
                 if t is not None:
                     keys.update(_keys_in(t, declared_in, m_tparams, items))
 
     def construct(cname: str, namespace: str | None = None) -> None:
-        """A CREATE makes the class live: its INITs run and its FIELDS are stored.
-        `namespace` is the target's module qualifier, stored apart; a target
-        qualified by another module is that module's class, never a local one."""
+        """Does:    makes a CREATEd class live: queues its INITs and records its
+                 field types.
+        When:    the roots of collect, and its walk, for each CREATE and each local call
+                 receiver.
+        Expects: cname: the class name. namespace: the CREATE target's module qualifier,
+                 stored apart, or None.
+        Returns: nothing.
+        Mutates: the walk's constructed, keys, items and work list; for a dependency's
+                 class, cross_module, plus the keys and items of its INIT signatures.
+        Fails:   a class already constructed is skipped.
+        Errors:  never.
+
+        A target qualified by another module is that module's class, never a local one. A
+        dependency's class is not a failure: the cross-module path expands its body, so
+        counting it as unresolved would cry wolf on every `CREATE Array[int32]` in the corpus.
+        """
         local_module = getattr(symbols, "current_module", None) if symbols is not None else None
         c = by_name.get(cname) if namespace in (None, local_module) else None
         if c is None:
-            # A DEPENDENCY'S class, not a failure. §6 is the same-module path; a
-            # dep's body is §7's to expand, and the call arm below already
+            # A DEPENDENCY'S class, not a failure. This is the same-module path; a
+            # dep's body is the cross-module path's to expand, and the call arm below already
             # `continue`s on exactly this condition. Counting it as unresolved
             # would cry wolf on every `CREATE Array[int32]` in the corpus and
             # bury the edges that ARE genuinely unfollowable. The instantiation
@@ -270,14 +376,14 @@ def collect(
                 work.append((cname, mname, m, slot))
 
     # ── roots ────────────────────────────────────────────────────────────────
-    # EVERY MEMBER OF EVERY AUTHORED CLASS (Brian, 2026-10-14: "root authored, prune
-    # later"; changes §6.2's entry-point roots). Every authored member is analyzed and
+    # EVERY MEMBER OF EVERY AUTHORED CLASS ("root authored, prune later", not
+    # entry-point roots). Every authored member is analyzed and
     # EMITTED whether `Main` reaches it or not, so a use in an unreached method names
-    # a type the emitted C++ must have. The §7 census found 262 such uses with no
+    # a type the emitted C++ must have. A census found 262 such uses with no
     # instance (an uncalled `mkArr() RETURNS Array[String]`). Template bodies are
     # still reached only through their instances. `reachable_only=True` keeps the
     # former entry-point walk, so the census can count the instances only dead
-    # members need — the number Phase 7 decides pruning on.
+    # members need — the number a pruning decision rests on.
     ent = by_name.get(entry_class)
     if reachable_only and ent is not None:
         roots = (f"{entry_class}.{entry_method} (+INIT)",)
@@ -304,7 +410,7 @@ def collect(
             for mname, m, slot in members_of(c):
                 work.append((cname, mname, m, slot))
 
-    # ── edges (§6.6, R9) ──────────────────────────────────────────────────────
+    # ── edges ─────────────────────────────────────────────────────────────────
     # An IMPLEMENTS/EXTENDS edge naming a ground parametric interface or class is
     # a use, whether or not anything constructs the class: run 2 checks EVERY
     # declaration's conformance, against the instance its edge names. A template's
@@ -327,15 +433,15 @@ def collect(
                 keys.update(_keys_in(edge, declared_in, tparams, items))
 
     # ── STRUCT fields ────────────────────────────────────────────────────────
-    # A STRUCT has no members to walk, but its `T[]` field IS `NativeArray[T]`
-    # (§19.2), and the emitted struct holds that instance by value.
+    # A STRUCT has no members to walk, but its `T[]` field IS `NativeArray[T]`,
+    # and the emitted struct holds that instance by value.
     for sd in getattr(program, "structs", None) or ():
         if getattr(sd, "type_params", None):
             continue
         for f in getattr(sd, "fields", ()) or ():
             keys.update(_keys_in(getattr(f, "type", None), declared_in, tparams, items))
 
-    # ── compiler-introduced uses (gh #438) ───────────────────────────────────
+    # ── compiler-introduced uses ───────────────────────────────────
     # A FOREIGN Dictionary return is marshalled into the class the analyzer
     # stamped (`foreign_marshal`); no source line names it.
     for fd in getattr(program, "foreigns", None) or ():
@@ -351,7 +457,7 @@ def collect(
         # (class, name) walked whichever INIT the stack popped first and dropped
         # the rest as already reached. `DataValueFrame` has two: the full INIT
         # used by clone() was walked, and the primary one holding
-        # `CREATE ChainedHashDictionary[…]` never was (gh #302). Overloads
+        # `CREATE ChainedHashDictionary[…]` never was. Overloads
         # sharing a method name were exposed the same way.
         if (cname, slot) in walked:
             continue
@@ -366,14 +472,14 @@ def collect(
         _nodes_of(member, ast.CreateExpr, creates)
         for cx in creates:
             cn = getattr(cx, "class_name", "") or ""
-            class_namespace = getattr(cx, "class_namespace", None)  # stored apart (Phase 8 step 4)
+            class_namespace = getattr(cx, "class_namespace", None)  # stored apart
             # `CREATE Foo[A, B](…)` names its instantiation ON THE CREATE — the
             # arguments sit in `type_args`, the class in a bare string — and on
             # no TypeRef. When the slot it lands in is typed by an INTERFACE
             # (`.entries := CREATE ChainedHashDictionary[String, DataValue,
             # DefaultHasher[String]]()` into a `Dictionary[…]` field), no
             # declaration spells `Foo[A, B]` either, so the member walk above
-            # never sees it and the instantiation was silently dropped (gh #302).
+            # never sees it and the instantiation was silently dropped.
             # Rebuild the TypeRef the CREATE denotes and record it like any other.
             targs = list(getattr(cx, "type_args", None) or ())
             if cn and targs:
@@ -447,11 +553,18 @@ def collect(
 
 
 def collect_for_lowering(program):
-    """`collect(program)` for the lowering stage: the result, or the exception the
-    collector raised. The driver runs this just before lowering and hands the
-    outcome to `build_ir`'s facts as data, so a failure stays VISIBLE there as
-    "not computed" rather than as an empty catalog (compiler stage restructure,
-    Phase 6 of 11; until then build_ir imported and ran `collect` itself)."""
+    """Does:    runs collect for the lowering stage, returning the exception if it raises.
+    When:    driver/lowering_sequence.lower_and_verify, just before lowering; tests.
+    Expects: program: the analyzed Program.
+    Returns: the CollectResult, or the exception collect raised.
+    Mutates: nothing.
+    Fails:   returns the exception instead of raising it.
+    Errors:  never.
+
+    The driver hands the outcome to `build_ir`'s facts as data, so a failure stays
+    VISIBLE there as "not computed" rather than as an empty catalog; build_ir never
+    imports or runs `collect` itself.
+    """
     try:
         return collect(program)
     except Exception as exc:  # noqa: BLE001 — the facts record it as NOT COMPUTED

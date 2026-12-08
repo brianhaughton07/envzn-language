@@ -5,19 +5,18 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Step 45: landed definitional layer. INERT until build_ir (step 46).
-# Design: evir-step2-design/DESIGN.md §4.
+# common/type_resolution builds it;
+# the analyzer, build_ir and cxx_emit query it.
 #
-# Today `program.symbols` (bin/compiler/analyze/symbols.py:99) is "the part that
-# already works" (IMPLIED_IR §9 obs.6) — a designed, mostly-snapshot type
-# universe — but it is still a *mutable accumulator* during the pipeline
+# `program.symbols` (analyze/symbols.SymbolTables) is a designed, mostly-snapshot
+# type universe, but it is a *mutable accumulator* during the pipeline
 # (blittable_types / cloneable_classes / unresolved_varrefs are populated AFTER
 # construction). `TypeUniverse` is its frozen promotion: every closure resolved,
 # nothing mutated after build_ir hands the EvIR over.
 #
 # The maps are keyed by `TypeId` (not name strings) so a dep `animals::Dog` and a
-# local `Dog` never collide (today symbols.py double-indexes by bare AND
-# "ns::Name" — a workaround this keying removes).
+# local `Dog` never collide (symbols.py double-indexes by bare AND "ns::Name" —
+# a workaround this keying removes).
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -36,19 +35,20 @@ from compiler.common.resolved_type import LANGUAGE_MODULE, ResolvedType, TypeId
 
 # The names the LANGUAGE defines rather than any module: the heads `resolve_typeref`
 # classifies by name before it consults the universe (void in its three spellings,
-# STATUS, LAMBDA, the PRIMITIVE category a `WHEN … IS` tests, the UNSAFE handle primitives, the parametric C++ iterators), plus
-# every primitive and CXX_RESERVED name. `type_id` must mint these with the same
-# `<language>` module `resolve_typeref` gives them — identity is `(name, module)`,
-# so a lookup minting `module=None` would miss the id the IR carries.
+# STATUS, LAMBDA, the categories a `WHEN … IS` tests, the UNSAFE handle primitives,
+# the parametric C++ iterators), plus every primitive and CXX_RESERVED name.
+# `type_id` must mint these with the same `<language>` module `resolve_typeref`
+# gives them — identity is `(name, module)`, so a lookup minting `module=None`
+# would miss the id the IR carries.
 # `tests/test_type_id_module.py` holds the two in agreement.
 # The CATEGORIES a compile-time `WHEN T IS <X>` tests (I.K.iii(b)): kinds and shapes
-# of type, never a type themselves, so inside the arm T stays T (gh #507).
+# of type, never a type themselves, so inside the arm T stays T.
 # An aligned table: its columns are how it reads, so the formatter leaves it alone.
 # fmt: off
 WHEN_CATEGORIES = frozenset({"PRIMITIVE",       # the category `WHEN T IS PRIMITIVE` tests
                              "ARRAY", "FOREIGN_TYPE",   # the shape categories beside it
-                             "VALUE CLASS",     # the kind category (2026-11-10)
-                             "CLASS"})          # the kind category `WHEN T IS CLASS` tests (gh #571)
+                             "VALUE CLASS",     # the kind category
+                             "CLASS"})          # `WHEN T IS CLASS` tests it
 # fmt: on
 _LANGUAGE_HEADS = WHEN_CATEGORIES | frozenset(
     {
@@ -92,18 +92,17 @@ class ClassInfo:
     type_params: tuple[str, ...] = ()
     extends: TypeId | None = None
     implements: tuple[TypeId, ...] = ()
-    # structural flags (were the emitter-rebuilt sets in Emitter.__init__,
-    # IMPLIED_IR §6.3) — now first-class, queried not re-derived:
+    # structural flags — first-class, queried not re-derived:
     is_abstract: bool = False
     is_singleton: bool = False
     is_hidden: bool = False
     is_shared: bool = False  # SHARED CLASS (monitor)
     is_value_class: bool = False  # DynamicString / DynamicByteBuffer / IMPLEMENTS ValueClass
     is_iterator: bool = False  # IMPLEMENTS Iterator / BidirectionalIterator / …
-    is_forward_decl: bool = False  # came from a .headers file (dep) — never inline (Bug #27)
+    is_forward_decl: bool = False  # came from a .headers file (dep) — never inline
     has_op_index: bool = False  # declares __op_index__  (was _classes_with_op_index)
     op_index_ref: bool = False  # …and its __op_index__ RETURNS a reference (mirror
-    #                                accessor). Bug #300: a generic instantiation loses
+    #                                accessor). A generic instantiation loses
     #                                the REFERENCE wrapper from the call-site IrIndex
     #                                type, so consumption keys off this class-level flag.
     # field name → CONSTANT literal type (for fixed-array Dim const resolution +
@@ -128,7 +127,7 @@ class NamespaceInfo:
 class InterfaceInfo:
     id: TypeId
     type_params: tuple[str, ...] = ()
-    # Parent interfaces — a tuple since 2026-09-14 (I.K.ii(a)). Frozen node,
+    # Parent interfaces — a tuple (I.K.ii(a)). Frozen node,
     # so tuple rather than list. Nothing reads this field today; it is kept
     # truthful so the universe does not quietly describe a one-parent world.
     extends: tuple[TypeId, ...] = ()
@@ -165,13 +164,13 @@ class ForeignTypeInfo:
     concrete: bool
     cpp_pointee: str | None = None  # verbatim C++ text of the bound type (incl. any trailing `*`)
     readable_fields: Mapping[str, str] = field(default_factory=dict)  # envzn name → C member
-    # bind-spec §4.1 option 2: True when the bound C type is a POINTER (cpp text
+    # True when the bound C type is a POINTER (cpp text
     # ends with `*`, e.g. `struct addrinfo *`) — fields via `->`, `LOAD` → `T**`.
     # False for a VALUE struct (`struct stat`) — fields via `.`, `LOAD` → `T*`.
     is_pointer: bool = True
     # "scalar" | "aggregate" | "pointer" | "unknown" from the C catalog (the declaration's
     # `category`); None for opaque or with no catalog. When set to one of the first three,
-    # it decides `is_pointer` (foreign-scalar-type-design §3).
+    # it decides `is_pointer`.
     category: str | None = None
 
 
@@ -182,7 +181,7 @@ class TypeUniverse:
     eligible) resolved; queried via the predicate methods below.
 
     Source → field mapping (from analyze/symbols.py and the emitter's
-    __init__ re-derivations, see DESIGN.md §4 Fact Inventory):
+    __init__ re-derivations):
       classes/interfaces/structs/enums/groups  ← SymbolTables.{classes,…}
       cloneable_closure   ← SymbolTables.cloneable_classes (populate_cloneable)
       blittable           ← SymbolTables.blittable_types (blittability pass)
@@ -198,7 +197,7 @@ class TypeUniverse:
     foreign_types: Mapping[TypeId, ForeignTypeInfo] = field(default_factory=dict)
     # GROUPs declared inside a STRUCT or CLASS body. Kept OUT of `groups` on purpose —
     # build_ir emits such a field's type bare — and read only by strict resolution,
-    # so the analyzer resolves the name instead of refusing it (Phase 8 of 11, step 3).
+    # so the analyzer resolves the name instead of refusing it.
     nested_groups: frozenset[TypeId] = frozenset()
 
     # resolved closures (frozensets of TypeId)
@@ -237,16 +236,27 @@ class TypeUniverse:
     # structure the memory-safety walk reasons over.
     declared_in: Mapping[str, str] = field(default_factory=dict)
 
+    # ── the module this universe's code is emitted INTO ──────────────────────
+    # Set when the universe is constructed and never changed: the compiled module's
+    # name, or for a template instance unit the instance's home (a copy built with
+    # `dataclasses.replace`). The C++ qualifier of a type is derived from its
+    # `module` against this: a type of another module is written `module::Name`, a
+    # type of this one and a kernel type are written bare. TRANSIENT: an emit-time
+    # setting of the compile that built this universe, so it never reaches a `.evir`
+    # (the schema and its hash are unchanged, and a sidecar read back carries "").
+    home_module: str = field(default="", metadata={"transient": True})
+
     # ── TypeId minting + name lookups — the ONLY sanctioned way ──────────────
     def type_id(self, name: str, namespace: str | None = None) -> TypeId:
         """Does:    mints the TypeId for a DECLARED type, provenance attached.
         When:    every TypeId lookup by name: build_ir (builder, type_inference, lower_expr,
-                 lower_stmt, codec_synthesis, ...), cxx_emit (call_core, decl_conversions),
+                 lower_stmt, ...), cxx_emit (call_core, decl_conversions),
                  analyze (resolve_names, call_resolutions), and the *_of lookups below.
         Expects: name: a type name: bare, a fused `Mod::Host`, or a fused edge name
                  `Holds<Elem>`. namespace: an explicit module qualifier, or None.
-        Returns: a TypeId. An explicit `namespace` is both its namespace and module; a
-                 `::` in `name` splits into qualifier and bare name; otherwise the module
+        Returns: a TypeId. An explicit `namespace` (a module qualifier) is its module; a
+                 `::` in `name` splits into the qualifying module and the bare name; either
+                 way the namespace stays None, as on the declaration. Otherwise the module
                  is `declared_in` of the name, then of its head before `<`, then
                  language_module_of.
         Mutates: nothing.
@@ -263,16 +273,19 @@ class TypeUniverse:
         # no MODULE declaration records `declared_in[x] = ""`, and `module=""` would be
         # a DIFFERENT identity from `module=None` — a silent lookup miss.
         #
-        # Bug #315: an EXPLICIT namespace qualifier (`dep::Type`) names the DECLARING
-        # module directly, so it must win over `declared_in`'s #301 local-first
-        # default. Identity is `(name, module)` with `namespace` compare=False, so
-        # without this a qualified `dep::Type` mints `module = <local>` (declared_in
-        # resolves the bare name to a same-named module-local shadow) and COLLIDES
+        # An EXPLICIT namespace qualifier (`dep::Type`) names the DECLARING module
+        # directly, so it must win over `declared_in`'s local-first default. Identity
+        # is `(name, module)` with `namespace` compare=False, so without this a
+        # qualified `dep::Type` mints `module = <local>` (declared_in resolves the
+        # bare name to a same-named module-local shadow) and COLLIDES
         # with the local — the `dep::` qualifier is silently dropped. When the
         # qualifier is the current module, or no shadow exists, `namespace` already
         # equals `declared_in.get(name)`, so this is a no-op there.
         if namespace:
-            return TypeId(name, namespace, namespace)
+            # `namespace` is never a copy of the module: it names a declared NAMESPACE
+            # or CONVERSIONS host only, and a module qualifier names neither. The id is
+            # the declaration's own.
+            return TypeId(name, None, namespace)
         # A FUSED `Mod::Host` NAME carries its own qualifier — split it rather than
         # dropping it. Measured before this: 72 call sites reached the sidecar with
         # `owner.name = "AdvancedMath::SpecialFunctions"` and `module=None`, because
@@ -286,9 +299,9 @@ class TypeUniverse:
         # of the name.
         if "::" in name:
             qual, bare = name.rsplit("::", 1)
-            return TypeId(bare, qual, qual)
+            return TypeId(bare, None, qual)
         # A FUSED edge name (`Holds<Elem>`, the spelling an IMPLEMENTS / EXTENDS
-        # edge keeps beside its resolved tree, gh #220) is declared by its HEAD's
+        # edge keeps beside its resolved tree) is declared by its HEAD's
         # module: `declared_in` is keyed by bare name, so the whole string misses.
         head = name.partition("<")[0]
         return TypeId(
@@ -333,7 +346,7 @@ class TypeUniverse:
 
     def enum_of(self, name: str) -> "EnumInfo | None":
         """Does:    looks up an enum declaration by name.
-        When:    build_ir (lower_expr, codec_synthesis), reading an enum's cases.
+        When:    build_ir (lower_expr), reading an enum's cases.
         Expects: name: a type name, in any spelling type_id accepts.
         Returns: the EnumInfo, or None when no enum of that name is declared.
         Mutates: nothing.
@@ -344,8 +357,7 @@ class TypeUniverse:
 
     def group_of(self, name: str) -> "GroupInfo | None":
         """Does:    looks up a group declaration by name.
-        When:    cxx_emit (when) and build_ir (codec_synthesis), reading a GROUP's
-                 members.
+        When:    cxx_emit (when), reading a GROUP's members.
         Expects: name: a type name, in any spelling type_id accepts.
         Returns: the GroupInfo, or None when no group of that name is declared.
         Mutates: nothing.
@@ -469,14 +481,10 @@ class TypeUniverse:
         Fails:   never; an id with module None answers False.
         Errors:  never.
 
-        This began as a mirror of the retired emitter's is_heap_class. bin keyed the
-        bare form on `interface_names` ∪ `implementing_classes`, i.e. the ROOT module's
-        own interfaces + classes, so a DEP/kernel class OR interface referenced bare
-        (the wrapper collections Dictionary/Set/Array — including the abstract
-        `Dictionary` interface) was NOT root and passed by the owning handle
-        (`const _ev_unique<T>&`). The comments in the body record why a dep and a kernel
-        class now answer True as well (Bug #276, 2026-07-29). value-classes are
-        stack-resident.
+        A ROOT module's own classes and interfaces answer True, and so does a dependency
+        or kernel class or interface referenced bare (the wrapper collections
+        Dictionary/Set/Array, the abstract `Dictionary` interface); the comments in the
+        body say why. Value classes are stack-resident.
         """
         if self.is_value_class(tid):
             return False
@@ -485,21 +493,19 @@ class TypeUniverse:
         # A CROSS-MODULE (dep) class is a heap class too: a plain REFERENCE param to
         # it is a bare borrow `const T&`, matching an intra-module class and the
         # REFERENCE-field/local lowering (`lower_reference`, which never consulted
-        # this). Keying ONLY on `root_classes` sent a dep user class down the
+        # this). Keying ONLY on `root_classes` would send a dep user class down the
         # owning-handle path (`const _ev_unique<T>&`), and the deref'd borrow arg
-        # (`const T`) could not bind — Bug #276. Kernel types (module "ENVZN" — the
-        # wrapper collections + interfaces) stay owning-handle. `is_heap_class`'s
-        # only production caller is the REFERENCE-param lowering, so this is bounded.
-        # The `!= "ENVZN"` exclusion that used to sit here is GONE (2026-07-29).
-        # It made a KERNEL class answer FALSE in a consumer module while answering
-        # TRUE in the kernel's own build (where it is in `root_classes`) — so the
-        # SAME class had two different REFERENCE-param ABIs depending on who was
-        # compiling. Since the borrow-ABI unification the kernel DECLARES
-        # `int32_t compareTo(const ByteBuffer* other)`, but a consumer lowered the
-        # call site as `const _ev_unique<ByteBuffer>&` and passed the owning handle
+        # (`const T`) could not bind. `is_heap_class`'s only production caller is the
+        # REFERENCE-param lowering, so this is bounded.
+        # A KERNEL class is no exception. Excluding `ENVZN` here would make a kernel
+        # class answer FALSE in a consumer module while answering TRUE in the kernel's
+        # own build (where it is in `root_classes`) — the SAME class with two different
+        # REFERENCE-param ABIs depending on who compiles it. The kernel DECLARES
+        # `int32_t compareTo(const ByteBuffer* other)`; a consumer that lowered the
+        # call site as `const _ev_unique<ByteBuffer>&` would pass the owning handle
         # → "no viable conversion from '_ev_unique<ByteBuffer>' to
-        # 'const ByteBuffer *'" (bufferSmoke:141). The declaration is the truth and
-        # it is the same for root and dep, so this predicate must be too.
+        # 'const ByteBuffer *'". The declaration is the truth and it is the same for
+        # root and dep, so this predicate must be too.
         return tid.module is not None
 
     def is_shared_eligible(self, tid: TypeId) -> bool:
@@ -515,7 +521,7 @@ class TypeUniverse:
         Errors:  never.
         """
         # decides _ev_shared<T> vs _ev_unique<T> at every owning-handle site.
-        # EVERY `SHARED CLASS` is co-owned (shared-arc-design.md R4): its owner
+        # EVERY `SHARED CLASS` is co-owned: its owner
         # is the first strong count, and each SHARED MUTABLE REFERENCE holder
         # shares it. The per-class `is_shared` marker rides in `.headers`, so a
         # dependency's SHARED CLASS (kernel Channel in a downstream module)
@@ -537,7 +543,7 @@ class TypeUniverse:
         Errors:  never.
         """
         # _ValueArray<T> vs _ObjectArray<T> backing — though V2.0 defers the
-        # split to clang's ev_is_blittable_v<T>; carried for diagnostics + Step 3
+        # split to clang's ev_is_blittable_v<T>; carried for diagnostics
         return tid in self.blittable
 
     def is_cloneable(self, tid: TypeId) -> bool:

@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/analyze/immutable_class_diagnostics.py — the five rules of an
-# IMMUTABLE CLASS (I.K.i(c), Brian 2026-11-23).
+# IMMUTABLE CLASS (I.K.i(c)).
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -29,7 +29,14 @@ from compiler.common import ces
 
 
 def _where(node, src: str) -> "tuple[str, int, int]":
-    """`(file, line, col)` of `node`, for a report; each rule names its own code."""
+    """Does:    reads a node's report location as `(file, line, col)`.
+    When:    diagnose_immutable_classes, at every report; each rule names its own code.
+    Expects: node: a class, method, field, INIT or statement node. src: the fallback file.
+    Returns: the node's `source_file` (else src), line and col; a missing line or col is 0.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         getattr(node, "source_file", "") or src,
         getattr(node, "line", 0) or 0,
@@ -38,10 +45,26 @@ def _where(node, src: str) -> "tuple[str, int, int]":
 
 
 def _data_fields(c) -> list:
+    """Does:    lists a class's data fields, leaving out its constants.
+    When:    diagnose_immutable_classes, before rules 2, 3 and 4.
+    Expects: c: a ClassDecl.
+    Returns: the fields whose `is_constant` is false; empty when there are none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return [f for f in (getattr(c, "fields", None) or []) if not getattr(f, "is_constant", False)]
 
 
 def _class_decl(program, resolved):
+    """Does:    finds the ClassDecl a resolved class type names.
+    When:    _why_mutable, to ask whether a field's class is IMMUTABLE.
+    Expects: program: the analyzed Program, carrying `symbols`. resolved: a ResolvedType.
+    Returns: the declaration from the symbol tables, or None.
+    Mutates: nothing.
+    Fails:   returns None when the program has no symbol tables or the type no `decl`.
+    Errors:  never.
+    """
     tables = getattr(program, "symbols", None)
     decl = getattr(resolved, "decl", None)
     if tables is None or decl is None:
@@ -50,6 +73,14 @@ def _class_decl(program, resolved):
 
 
 def _struct_decl(program, resolved):
+    """Does:    finds the STRUCT declaration a resolved struct type names.
+    When:    _why_mutable, to walk a STRUCT field's own fields.
+    Expects: program: the analyzed Program, carrying `symbols`. resolved: a ResolvedType.
+    Returns: the declaration from the symbol tables, or None.
+    Mutates: nothing.
+    Fails:   returns None when the program has no symbol tables or the type no `decl`.
+    Errors:  never.
+    """
     tables = getattr(program, "symbols", None)
     decl = getattr(resolved, "decl", None)
     if tables is None or decl is None:
@@ -58,8 +89,19 @@ def _struct_decl(program, resolved):
 
 
 def _why_mutable(program, resolved, seen=None) -> "str | None":
-    """None when `resolved` is a type an IMMUTABLE class may hold (rule 3), else
-    the reason it is not."""
+    """Does:    judges whether a type is one an IMMUTABLE class may hold (rule 3, E6116).
+    When:    diagnose_immutable_classes, for each data field; itself, for an array's element
+             and each of a STRUCT's fields.
+    Expects: program: the analyzed Program. resolved: the field's ResolvedType. seen: the
+             STRUCTs already entered, or None to start.
+    Returns: None when the type is allowed: a primitive, an enum, a type parameter (judged in
+             each instance), an IMMUTABLE class, or an array or STRUCT built only from these.
+             Otherwise the reason it is not, as text for the report.
+    Mutates: seen, adding each STRUCT entered.
+    Fails:   answers None (allowed) for an array with no element type, a STRUCT it cannot
+             find or has already entered, and a STRUCT field whose type does not resolve.
+    Errors:  never.
+    """
     from compiler.common.resolved_type import TypeKind
     from compiler.common.type_reading import head_name
 
@@ -105,7 +147,21 @@ def _why_mutable(program, resolved, seen=None) -> "str | None":
 
 
 def diagnose_immutable_classes(program, context) -> None:
-    """E6114–E6118 over every class the program declares or instances."""
+    """Does:    checks the five rules of an IMMUTABLE CLASS (I.K.i(c)) over every class the
+             program declares or instances.
+    When:    the analyzer pipeline's `immutable_classes` pass (pipeline_definition).
+    Expects: program: the analyzed Program. context: the pass context; its `node_index` is
+             read and may be None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing with no CES engine. A field whose type does not resolve is skipped.
+    Errors:  E6118 for a class that EXTENDS an IMMUTABLE class without being one; E6114 for a
+             MODIFY method; E6117 for a REFERENCE, MUTABLE REFERENCE or SHARED field; E6116
+             for a field of a mutable type; E6115 for data fields with no INIT, an INIT that
+             leaves a field unset, or a field set to EMPTY. Each is reported with
+             stop_compilation on, so the first ends the pass: RecoverableError below the
+             --max-errors cap, SystemExit at it.
+    """
     if not ces._ces:
         return
     from compiler.analyze.resolve_names import resolve_operand
@@ -197,8 +253,15 @@ def diagnose_immutable_classes(program, context) -> None:
 
 
 def _self_writes(index, init) -> tuple:
-    """`(names assigned, [(node, name) set to EMPTY])` for the SELF fields an INIT's
-    body writes."""
+    """Does:    collects the SELF fields an INIT's body assigns, and those it sets to EMPTY.
+    When:    diagnose_immutable_classes, checking rule 2 (E6115) for each INIT.
+    Expects: index: unused. init: an InitDecl.
+    Returns: `(names assigned, [(node, name) set to EMPTY])`; a chained SELF write
+             (`.a.b = …`) counts as neither.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     assigned: set = set()
     emptied: list = []
     from compiler.analyze.path_validity_proofs import _subtree

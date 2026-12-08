@@ -12,25 +12,26 @@
 #   prover (analyze/reference_checker.py) says it wants — "reformulated as CFG
 #   dataflow" on verify/ir_cfg.
 #
-#   ADDITIVE, no double-fire: reference_checker's Rule 3 keys only a BARE-LOCAL
-#   mutation LHS (`n = 5`) and MODIFY-method calls. This pass fires ONLY on the
-#   two LHS shapes it misses — a SELF-FIELD assignment (`.f = x`) and an INDEXED
-#   assignment (`coll[#n] = x`) — the `GAP_self_field_assign` / `GAP_index_assign`
-#   recall gaps in tests/test_safety_gates.py. Disjoint LHS ⇒ the two provers
-#   never fire on the same site.
+#   ADDITIVE, no double-fire: reference_checker's Rule 3 keys a BARE-LOCAL
+#   mutation LHS (`n = 5`) against a loan on that exact local, and MODIFY-method
+#   calls. This pass fires on the shapes Rule 3 misses: a SELF-FIELD assignment
+#   (`.f = x`) and an INDEXED assignment (`coll[#n] = x`) — the
+#   `GAP_self_field_assign` / `GAP_index_assign` recall gaps in
+#   tests/test_safety_gates.py — and a bare-local OWNER assignment (`arr := other`)
+#   against a loan on a CELL of that owner, never on the owner itself (Rule 3's).
+#   With a CallCtx it also judges borrows through a CALL and mutations BY a call.
+#   The two provers never fire on the same site.
 #
-#   CROSS-BLOCK (Part 4): a release-aware loan dataflow on the shared driver
+#   CROSS-BLOCK: a release-aware loan dataflow on the shared driver
 #   (verify/dataflow.py, run_forward, union merge). A borrow is live from its `=@`
-#   until its `IrDrop` scope-exit marker (build_ir's Part-1 pass); a self-field /
-#   indexed mutation of a source with a live loan fires E6048 even when the borrow
-#   was `=@`'d in an earlier block. Envzn's borrow is lexical-scope (a REFERENCE
-#   holds its borrow for its whole scope, not NLL — the gate cases fire even when
-#   the borrow is never read); releasing at the `IrDrop` is what makes it precise
-#   — a borrow in an inner scope is released at that scope's exit, so a mutation
-#   after it does NOT fire (kills the `IF { REFERENCE r =@ .x } .x = 9` false
-#   positive). Proven false-positive-free across the whole corpus (golden clean).
-#
-#   Design: docs/specifications-drafted/whole-program-memory-safety-design.md.
+#   until its `IrDrop` scope-exit marker (build_ir's drop pass); a mutation of a
+#   source with a live loan fires E6048 even when the borrow was `=@`'d in an
+#   earlier block. The legacy entry points keep the lexical model (a REFERENCE
+#   holds its borrow for its whole scope). The build path, `diagnose_module_full`,
+#   applies the last-use ruling: a loan ends at its last read (see
+#   "NON-LEXICAL borrows" below), with the `IrDrop` release as the upper bound —
+#   a borrow in an inner scope is released at that scope's exit, so a mutation
+#   after it does NOT fire (`IF { REFERENCE r =@ .x } .x = 9`).
 # ─────────────────────────────────────────────────────────────────────────────
 """OFA Layer 2 — borrow/loan analysis + shared-XOR-mutable gap-closer (E6048)."""
 
@@ -46,7 +47,7 @@ from compiler.common import mutation as _mutation
 from ..evir import nodes as ir
 from .dataflow import run_forward
 from .ir_cfg import IrCfg, build_module_ir_cfgs
-from compiler.evir.shape_peel import peel as _peel  # see through #48 shape transitions
+from compiler.evir.shape_peel import peel as _peel  # see through shape transitions
 
 if TYPE_CHECKING:
     from ..evir.module import IrModule
@@ -56,7 +57,7 @@ if TYPE_CHECKING:
 def _source_key(expr) -> str | None:
     """Does:    builds the string key of the source storage location an expression names.
     When:    _loan_source_key (its fallback) and _gap_mutation_key; tests/test_loan_flow.py.
-    Expects: expr: an IR expression; a guard, a proven cell and a #48 shape transition are seen
+    Expects: expr: an IR expression; a guard, a proven cell and a shape transition are seen
              through.
     Returns: `var:<n>`, `self`, `self.<f>` for a bare self-field reference, `<base>.<f>` for a
              field, `<base>[#<n>]` for a constant index. The SAME key strings as the AST prover
@@ -66,8 +67,8 @@ def _source_key(expr) -> str | None:
              C4 residual) or any other expression.
     Errors:  never.
     """
-    expr = ir.as_index(expr)  # #19: a guard or a proven cell is the subscript's place
-    expr = _peel(expr)  # see through #48 reference-source / shape transitions
+    expr = ir.as_index(expr)  # a guard or a proven cell is the subscript's place
+    expr = _peel(expr)  # see through reference-source / shape transitions
     if isinstance(expr, ir.IrVarRef):
         if expr.binding == ir.Binding.SELF_FIELD:
             return f"self.{expr.name}"  # a bare self-field ref (`other`)
@@ -91,7 +92,7 @@ def _loan_source_key(expr) -> str | None:
              None.
     When:    _borrow_binding, _retained_mutation_key and _borrow_places; verify/retention_flow.py
              reuses it verbatim.
-    Expects: expr: an IR expression; a guard, a proven cell and a #48 shape transition are seen
+    Expects: expr: an IR expression; a guard, a proven cell and a shape transition are seen
              through.
     Returns: a key: a native array cell of a store is `<store>[#*]`; an index is `[#<n>]` when
              constant and `[#*]` when not; an N-D cell `a[i, j]` is `[#i,#j]` when every coordinate
@@ -107,14 +108,14 @@ def _loan_source_key(expr) -> str | None:
     later `arr := other`, which REALLOCATES the buffer `r` points into, had nothing to invalidate,
     and the use-after-free compiled clean.
 
-    The N-D cell (#31) had no branch here, so an N-D cell borrow was invisible to the loan model,
+    The N-D cell had no branch here, so an N-D cell borrow was invisible to the loan model,
     the whole reason the object-N-D borrow rule (I.J.i(q)) went unenforced.
 
     A borrow is tracked; whether a given mutation *matches* it is decided by `_invalidates`, which
     is where the conservatism lives.
     """
-    expr = ir.as_index(expr)  # #19: a guard or a proven cell is the subscript's place
-    expr = _peel(expr)  # a borrow bound through a #48 transition keys to its source
+    expr = ir.as_index(expr)  # a guard or a proven cell is the subscript's place
+    expr = _peel(expr)  # a borrow bound through a transition keys to its source
     if (store := ir.cell_store(expr)) is not None:
         base = _loan_source_key(store)
         return None if base is None else f"{base}[#*]"  # a cell of the store, as `arr[i]`
@@ -126,9 +127,9 @@ def _loan_source_key(expr) -> str | None:
             return f"{base}[#{expr.index.value}]"
         return f"{base}[#*]"  # dynamic slot — still a cell of base
     if isinstance(expr, ir.IrMultiIndex):
-        # #31 N-D cell `a[i, j]`. This node had NO branch here, so an N-D cell
-        # borrow was invisible to the loan model — the whole reason the object-N-D
-        # borrow rule (I.J.i(q)) went unenforced.
+        # N-D cell `a[i, j]`. Without this branch an N-D cell borrow is invisible
+        # to the loan model, and the object-N-D borrow rule (I.J.i(q)) goes
+        # unenforced.
         base = _loan_source_key(expr.obj)
         if base is None:
             return None
@@ -156,19 +157,17 @@ def _gap_mutation_key(stmt):
              := other` / `arr = other`); None otherwise. A `=@` rebind is a borrow, not a mutation,
              and is excluded.
     Mutates: nothing.
-    Fails:   returns None for every other statement, including a `buffer->resize(n, live)` call: the
-             code reads the statement's expression for that case but keys nothing.
+    Fails:   returns None for every other statement.
     Errors:  never.
 
     A self-field assignment and an indexed assignment are both CELL mutations: they overwrite one
-    location and the storage stays put. A bare-local assignment is an OWNER mutation. It was
-    previously dropped as "reference_checker owns those, so this stays additive", but
-    reference_checker's Rule 3 only fires when the loan key is EXACTLY `var:arr`, and a cell
-    borrow's key is `var:arr[#0]`, so the two never met and the case fell through both. That is the
-    hole: assigning the array reallocates the buffer, and any live reference into a CELL of it
-    dangles (I.J.i(q); ASan-confirmed). The disjointness is preserved deliberately: `_invalidates`
-    fires an owner mutation only against a loan on a CELL of that owner, never against a loan on the
-    owner itself, which is still Rule 3's.
+    location and the storage stays put. A bare-local assignment is an OWNER mutation. It is not
+    left to reference_checker: its Rule 3 only fires when the loan key is EXACTLY `var:arr`, and a
+    cell borrow's key is `var:arr[#<n>]`, so the two never meet and the case would fall through
+    both. That is the hole: assigning the array reallocates the buffer, and any live reference into
+    a CELL of it dangles (I.J.i(q); ASan-confirmed). The disjointness is preserved deliberately:
+    `_invalidates` fires an owner mutation only against a loan on a CELL of that owner, never
+    against a loan on the owner itself, which is still Rule 3's.
     """
     if isinstance(stmt, ir.IrAssign) and stmt.self_root and stmt.kind != ir.AssignKind.REFBIND:
         return ("self." + ".".join([stmt.name, *stmt.chain]), _MUT_CELL)
@@ -183,21 +182,6 @@ def _gap_mutation_key(stmt):
         and stmt.kind != ir.AssignKind.REFBIND
     ):
         return (f"var:{stmt.name}", _MUT_OWNER)
-    # `buffer->resize(n, live)` — an OWNER mutation, and the sharpest one there is:
-    # the substrate REALLOCATES and memcpy's the live prefix, so every reference
-    # into a cell of that storage dangles afterwards (I.J.i(q)). Keyed here rather
-    # than left to the assignment shapes above because a resize is an EXPRESSION —
-    # it appears as a bare `IrExprStmt` or as the init of a `boolean ok := …`, and
-    # neither of those is an assignment TO the buffer, so both would otherwise slip
-    # past this classifier and the reallocation would be invisible to the loan
-    # model. This is the same hole the bare-local OWNER case above documents.
-    _rs = None
-    if isinstance(stmt, ir.IrExprStmt):
-        _rs = stmt.expr
-    elif isinstance(stmt, ir.IrLet):
-        _rs = stmt.init
-    elif isinstance(stmt, ir.IrAssign):
-        _rs = stmt.value
     return None
 
 
@@ -244,11 +228,10 @@ def _retained_mutation_key(stmt, mutators: frozenset):
     The omission is right for a `=@` loan and wrong for a retained one, and the difference is
     ownership of the case, not semantics: `reference_checker` Rule 3 already fires on a mutator call
     against a `=@` borrow, so keying it there too would DOUBLE-REPORT. It never records a retained
-    borrow, which is the whole of gh #191, so for this kind there is no twin to collide with, and
-    the call shape is the one that matters most: `a->clear()` is exactly the mutation in the issue's
-    reproducer. A structural mutator may reallocate the storage, so every borrow INTO it dies, and,
-    unlike the `=@` case, so does a borrow OF it, because that borrow is held by an object that
-    outlives the statement.
+    borrow, so for this kind there is no twin to collide with, and the call shape is the one that
+    matters most: `a->clear()` is exactly the mutation that strands a retained borrow. A structural
+    mutator may reallocate the storage, so every borrow INTO it dies, and, unlike the `=@` case, so
+    does a borrow OF it, because that borrow is held by an object that outlives the statement.
     """
     base = _gap_mutation_key(stmt)
     if base is not None:
@@ -318,28 +301,28 @@ def _invalidates(mkey: str, kind: str, loan: str) -> bool:
     return loan.startswith(mkey + "[") or loan.startswith(mkey + ".")
 
 
-# ── gh #445 Stage 3: borrows through a CALL, and mutations BY a call ──────────
+# ── borrows through a CALL, and mutations BY a call ───────────────────────────
 #
-# THE RULING (Brian): memory-safe is the floor; a borrow the checker cannot trace
+# THE RULE: memory-safe is the floor; a borrow the checker cannot trace
 # must be REFUSED, never silently passed — "if it cannot be proven to be safe,
 # reject and fail the build." Some good programs may be rejected.
 #
-# Before this stage the loan model had TWO silent passes, and the four reproducers
+# Without this half the loan model has TWO silent passes, and the four reproducers
 # in `negatives/` (refFromMethodAcrossModify, refFromIteratorAcrossNext,
 # borrowedElementAcrossClear, borrowedElementAcrossClearInLoop) each walk through
 # one of them:
 #
 #   1. A borrow whose source is a CALL RESULT or a PIPE SLOT (`=@ box->get()`,
-#      `=@ $=[0]` after `IF it->next()`) keyed to None, and `_apply_loan` records a
-#      loan only for a keyed source — so the borrow was invisible. Nothing could
+#      `=@ $=[0]` after `IF it->next()`) keys to None, and `_apply_loan` records a
+#      loan only for a keyed source — so the borrow is invisible. Nothing can
 #      ever invalidate it.
 #   2. A MUTATION performed by a CALL (`arr->clear()`, `box->refresh()`, passing
-#      `arr` to a MUTABLE REFERENCE parameter) was never keyed against a `=@` loan.
-#      `_gap_mutation_key` keys assignments only; the call shape lived on the
-#      RETAINED half alone, and its mutator set was built only from the ROOT
-#      module, so the kernel's `Array.clear` was never a mutator at all.
+#      `arr` to a MUTABLE REFERENCE parameter) is never keyed against a `=@` loan.
+#      `_gap_mutation_key` keys assignments only; the call shape lives on the
+#      RETAINED half alone, and a mutator set built only from the ROOT module
+#      misses the kernel's `Array.clear`.
 #
-# The fix is a DERIVED borrow and a CALL MUTATION, both decided from facts the
+# The answer is a DERIVED borrow and a CALL MUTATION, both decided from facts the
 # program states rather than from names:
 #
 #   • a borrow of a call result is keyed to what the callee's SUMMARY says the
@@ -356,19 +339,17 @@ def _invalidates(mkey: str, kind: str, loan: str) -> bool:
 #     is a dependency class) — or when it hands the place to a MUTABLE REFERENCE
 #     parameter. A read-only call mutates nothing and invalidates nothing.
 #   • a `=@` whose source cannot be followed to an owner is REFUSED (E3046), not
-#     recorded-as-nothing. The exceptions are the N1 shapes of the reference-walk
-#     design §1 — a type-parameter receiver and a FOREIGN call — which have no
-#     implementation to follow YET and are not defects.
+#     recorded-as-nothing. The exceptions — a type-parameter receiver and a
+#     FOREIGN call — have no implementation to follow YET and are not defects.
 #
 # KEPT DISJOINT FROM `reference_checker` Rule 3, which fires (fatally, in analyze —
 # before verify ever runs) only when a mutation's key EQUALS a borrow's key. Every
 # new firing here is a mutation of a place STRICTLY ENCLOSING, or strictly inside,
 # the borrowed one — never equal — so the two provers still cannot meet on a site.
 #
-# The pre-existing E6048 path (`_gap_mutation_key` × plain loans) is UNTOUCHED: the
-# new verdicts are computed beside it and returned separately, so the old verdicts
-# stay byte-identical and `EV_LOANFLOW_REPORT_ONLY=1` can census exactly the new
-# ones.
+# The plain E6048 path (`_gap_mutation_key` × plain loans) stays separate: the
+# call verdicts are computed beside it and returned separately, so
+# `EV_LOANFLOW_REPORT_ONLY=1` can census exactly the call verdicts.
 
 _MUT_INTO = "into"  # a call mutated SOMETHING inside `mkey` (a derived place)
 # A self FIELD a MODIFY-on-self callee's body writes (`_method_writes`). Unlike
@@ -384,7 +365,7 @@ _PLACE_DEPTH = 16
 
 @dataclass
 class CallCtx:
-    """Everything the Stage-3 half needs to read a call, gathered ONCE per build.
+    """Everything the call half needs to read a call, gathered ONCE per build.
 
     summaries / deps  — `{(class, method): Origin}` for the root module and per
                         dependency module, from `refwalk.method_summaries`.
@@ -484,8 +465,8 @@ def _borrow_places(expr, ctx: CallCtx, depth: int = 0):
     When:    _apply_derived, _stage3_check, _call_mutations, _receiver_places and
              _call_result_places; tests/test_loan_flow_stage3.py.
     Expects: expr: an IR expression. ctx: the CallCtx. depth: the chain depth so far.
-    Returns: (keys, False) when `keys` is the one exact place (`var:arr[#0]`); (keys, True) when the
-             borrow points somewhere INTO each of `keys`, the result of a call that borrows its
+    Returns: (keys, False) when `keys` is the one exact place (`var:arr[#<n>]`); (keys, True) when
+             the borrow points somewhere INTO each of `keys`, the result of a call that borrows its
              receiver or an argument; ((), False) for nothing a named path can mutate: a temporary
              (`CREATE`, a literal), an identity static, an owned call result, a `$!` or `$#` pipe
              slot, or an N1 shape (type-parameter receiver, FOREIGN call).
@@ -499,7 +480,7 @@ def _borrow_places(expr, ctx: CallCtx, depth: int = 0):
     place is exact, or the same derived bases when it is not. A `$=` slot borrows what the pipe call
     bound to its temp borrows.
     """
-    expr = ir.as_index(expr)  # #19: a guard or a proven cell is the subscript's place
+    expr = ir.as_index(expr)  # a guard or a proven cell is the subscript's place
     if depth > _PLACE_DEPTH:
         return None
     k = _loan_source_key(expr)
@@ -669,7 +650,7 @@ def _mutating_calls(stmt):
 # firing it can prove irrelevant, never adds silence where it cannot see.
 #
 # SELF ONLY, deliberately. For another receiver (`arr->clear()`) the borrow is
-# keyed through the receiver's SURFACE (`var:arr[#0]`) while a write-set is
+# keyed through the receiver's SURFACE (`var:arr[#<n>]`) while a write-set is
 # phrased in its INTERNALS (`.data`), and nothing maps one to the other — so a
 # foreign receiver stays "mutated as a whole".
 
@@ -689,7 +670,7 @@ def _self_field_root(expr, aliases: dict, pipes: dict, depth: int = 0):
     Fails:   returns `_ALL_FIELDS`, never a narrower answer, when it cannot pin the field.
     Errors:  never.
     """
-    expr = ir.as_index(expr)  # #19: a guard or a proven cell is the subscript's place
+    expr = ir.as_index(expr)  # a guard or a proven cell is the subscript's place
     if depth > _PLACE_DEPTH:
         return _ALL_FIELDS
     e = _peel(expr)
@@ -1010,9 +991,9 @@ def _borrow_binding(stmt):
 @dataclass
 class LoanState:
     """Live borrows at a CFG point: `binding_name → source_key` it borrows. A
-    borrow lives from its `=@` until its `IrDrop` scope-exit marker (Part-1).
+    borrow lives from its `=@` until its `IrDrop` scope-exit marker.
 
-    `retained` is the SECOND kind (gh #191): a borrow created by passing a named
+    `retained` is the SECOND kind: a borrow created by passing a named
     place into a parameter the callee stores into a field, keyed by the HOLDER
     that now owns it. Kept in its own dict rather than folded into `loans`, for
     two reasons that are both about not disturbing what already works:
@@ -1030,7 +1011,7 @@ class LoanState:
 
     loans: dict = field(default_factory=dict)
     retained: dict = field(default_factory=dict)
-    # gh #445 Stage 3 — `binding → (place key, …)` for a borrow whose exact cell is
+    # `binding → (place key, …)` for a borrow whose exact cell is
     # NOT known: the result of a call that borrows its receiver / an argument, an
     # alias of such a borrow, or an element of one. Populated only when a
     # `CallCtx` is supplied, so every caller that does not pass one sees the old
@@ -1092,8 +1073,8 @@ def _apply_loan(
     Fails:   does nothing for a statement that binds, drops and retains nothing.
     Errors:  none of its own; an error from _apply_derived or _retained_bindings propagates.
 
-    Passed retaining=None (the standalone path) this behaves exactly as before, which keeps the `=@`
-    model provably untouched. `ctx` (gh #445 Stage 3) additionally records DERIVED borrows; passed
+    Passed retaining=None (the standalone path) this is the plain `=@` model alone. `ctx`
+    additionally records DERIVED borrows; passed
     None, nothing below the first branch changes. ONE drop releases every kind: the holder of a
     retained borrow is an ordinary local, so its scope exit is the borrow's end just as a REFERENCE
     binding's is. That is why the retained loan is keyed by the HOLDER and not by the callee or the
@@ -1115,16 +1096,25 @@ def _apply_loan(
         st.derived.pop(stmt.var, None)
         return
     if retaining:
-        for holder, key in _retained_bindings(stmt, retaining):
+        deep: frozenset = getattr(retaining, "through_reference", frozenset())
+        for holder, key, position in _retained_bindings(stmt, retaining):
             if holder and key:
-                st.retained[holder] = key
+                # A REFERENCE local handed to a holder that keeps it in a REFERENCE field
+                # is itself a loan: the holder keeps what that local holds a REFERENCE
+                # to, for as long as the holder lives.
+                rv = _root_var(key)
+                bases = [st.loans[rv]] if position in deep and rv in st.loans else []
+                bases += list(st.derived.get(rv, ())) if position in deep else []
+                st.retained[holder] = tuple(dict.fromkeys([key, *bases])) if bases else key
 
 
 def _retained_bindings(stmt, retaining: dict) -> list:
-    """Does:    lists (holder name, source key) for every retaining call in a statement.
+    """Does:    lists (holder name, source key, (callee, index)) for every retaining call in a
+             statement.
     When:    _apply_loan, when a retaining summary is supplied.
     Expects: stmt: one CFG statement. retaining: the module's retention summary.
-    Returns: a list of pairs from retention_flow.collect_retain_sites_in; empty when there are none.
+    Returns: a list of triples from retention_flow.collect_retain_sites_in; empty when there
+             are none.
     Mutates: nothing.
     Fails:   never.
     Errors:  none of its own; an error from collect_retain_sites_in propagates.
@@ -1142,7 +1132,7 @@ def _retained_bindings(stmt, retaining: dict) -> list:
 
     out = []
     for site in collect_retain_sites_in(stmt, retaining):
-        out.append((site.holder, site.source_key))
+        out.append((site.holder, site.source_key, (site.callee, site.arg_index)))
     return out
 
 
@@ -1171,7 +1161,7 @@ def _borrow_expr(stmt):
 
 
 def _root_var(key: str) -> str | None:
-    """Does:    reads the local a `var:` key is rooted at: `var:a.f[#0]` -> `a`.
+    """Does:    reads the local a `var:` key is rooted at: `var:a.f[#<n>]` -> `a`.
     When:    _apply_derived.
     Expects: key: a place key.
     Returns: the local's name; None for a key that is not `var:` (a `self...` key).
@@ -1246,7 +1236,7 @@ def _transfer_loans(
 
 
 # ── the (cross-block) shared-XOR-mutable check ───────────────────────────────
-# ── NON-LEXICAL borrows: a loan ends at its LAST USE (Brian, 2026-10-24) ──────
+# ── NON-LEXICAL borrows: a loan ends at its LAST USE ──────
 #
 # THE RULING: a borrow is live from its `=@` up to the last READ of the borrow on
 # any path from that point — not to the end of its scope. A mutation of the
@@ -1324,7 +1314,7 @@ def borrow_liveness(cfg: IrCfg) -> dict:
     Fails:   never.
     Errors:  none of its own; an error from dataflow.run_backward propagates.
 
-    The 2026-10-24 ruling (Brian): a loan ends at its LAST USE. Backward dataflow over the borrow
+    THE RULE: a loan ends at its LAST USE. Backward dataflow over the borrow
     names; loop back-edges are ordinary edges to the fixpoint.
     """
     from .dataflow import run_backward
@@ -1386,14 +1376,14 @@ def borrow_liveness(cfg: IrCfg) -> dict:
 def find_loan_violations(
     cfg: IrCfg, retaining: dict | None = None, mutators: frozenset = frozenset()
 ) -> tuple:
-    """Does:    finds the E6048 and E6087 violations in one method's CFG, without the Stage-3
+    """Does:    finds the E6048 and E6087 violations in one method's CFG, without the call
              verdicts.
     When:    diagnose_module_all.
     Expects: cfg: a method's IR CFG. retaining: the module's retention summary, or None. mutators:
              the module's mutator names.
     Returns: (loan_violations, retained_violations): `[(mutation_node, source_key)]` for E6048,
-             unchanged; `[(mutation_node, source_key, holder)]` for E6087, the gh #191 case, empty
-             unless `retaining` is supplied.
+             unchanged; `[(mutation_node, source_key, holder)]` for E6087, the retained-borrow case,
+             empty unless `retaining` is supplied.
     Mutates: nothing.
     Fails:   never.
     Errors:  none of its own; it reports nothing itself, and an error from find_loan_violations_full
@@ -1403,7 +1393,7 @@ def find_loan_violations(
     the borrow may be `=@`'d in an earlier block; liveness flows on the release-aware loan
     dataflow (run_forward, union merge), released at the borrow's IrDrop scope-exit so a mutation
     after the scope ends does not fire (kills the `IF { REFERENCE r =@ .x } .x = 9` false
-    positive). The gh #445 Stage-3 verdicts need a CallCtx; see find_loan_violations_full.
+    positive). The call verdicts need a CallCtx; see find_loan_violations_full.
     """
     v, r, _n, _u = find_loan_violations_full(cfg, retaining, mutators, None)
     return v, r
@@ -1422,17 +1412,17 @@ def find_loan_violations_full(
              the module's mutator names. ctx: the CallCtx, or None.
     Returns: (loan_violations, retained_violations, call_violations, refusals). The first two
              are find_loan_violations'. call_violations, `[(node, source_key, reason)]` for
-             E6048 (gh #445 Stage 3): a CALL mutation (MODIFY receiver / MUTABLE REFERENCE
+             E6048: a CALL mutation (MODIFY receiver / MUTABLE REFERENCE
              argument) of a place a live borrow points into, or ANY mutation that reaches a live
              DERIVED borrow. refusals, `[(node, reason)]` for E3046: a local `=@` whose source
              could not be followed to an owner. The last two are empty when ctx is None.
     Mutates: nothing.
     Fails:   never.
     Errors:  none of its own; it reports nothing itself (verify/driver.run_verify does), and an
-             error from the dataflow or the Stage-3 readers propagates.
+             error from the dataflow or the call readers propagates.
 
-    The first two are computed exactly as before; the Stage-3 state rides beside them and never
-    feeds their checks. With a CallCtx, last-use liveness (the 2026-10-24 ruling) filters which
+    The first two are computed as find_loan_violations computes them; the call state rides
+    beside them and never feeds their checks. With a CallCtx, last-use liveness filters which
     loans a mutation is checked against. A REBIND (`a =@ ...` on an already-live `a`) is checked
     with `a`'s own old borrow EXCLUDED: the statement overwrites `a`, so the old borrow it held is
     dead at the moment the call inside the rebind runs. Without that, the ordinary iteration idiom
@@ -1454,7 +1444,7 @@ def find_loan_violations_full(
     retained_violations: list = []
     call_violations: list = []
     refusals: list = []
-    # Last-use liveness (the 2026-10-24 ruling) — real-build path only; see the
+    # Last-use liveness — real-build path only; see the
     # banner above `borrow_liveness`.
     liveness = borrow_liveness(cfg) if ctx is not None else None
     for bid in reachable:
@@ -1483,7 +1473,7 @@ def find_loan_violations_full(
                 )
                 if hit is not None:
                     violations.append((stmt, hit))
-            # gh #191 — the RETAINED half, checked against its own live set with
+            # The RETAINED half, checked against its own live set with
             # its own mutation shapes. Order-sensitivity is the whole reason this
             # rides the dataflow rather than a structural "is this key ever
             # mutated in this body" test: EIGHT kernel sites (Channel, Future,
@@ -1496,7 +1486,8 @@ def find_loan_violations_full(
                     hold = next(
                         (
                             (h, ln)
-                            for h, ln in st.retained.items()
+                            for h, lns in st.retained.items()
+                            for ln in (lns if isinstance(lns, tuple) else (lns,))
                             if _invalidates_retained(mkey, kind, ln)
                         ),
                         None,
@@ -1519,8 +1510,7 @@ def _stage3_check(
     refusals: list,
     live: "frozenset | None" = None,
 ) -> None:
-    """Does:    computes the gh #445 Stage-3 verdicts for ONE statement, against the live set BEFORE
-             it.
+    """Does:    computes the call verdicts for ONE statement, against the live set BEFORE it.
     When:    find_loan_violations_full, on each statement when a CallCtx is supplied.
     Expects: st: the loan state before the statement. stmt: the statement. gap: its
              _gap_mutation_key, or None. ctx: the CallCtx. violations: the E6048 list so far.
@@ -1611,11 +1601,10 @@ def diagnose_module_loans(module: "IrModule", cfgs: dict | None = None) -> list:
     Fails:   never.
     Errors:  none of its own; an error from diagnose_module_all propagates.
 
-    Kept at its original signature deliberately. gh #191 added a second violation kind, and the
-    reflex was to widen this to a tuple, which broke every caller for the benefit of one.
+    Kept at its original signature deliberately. Retained borrows are a second violation kind,
+    and widening this to a tuple would break every caller for the benefit of one.
     diagnose_module_all returns both; this stays the stable name that `tests/test_loan_flow.py`,
-    `tests/test_safety_gates.py` and any future E6048 caller can rely on. The `cfgs` cache is
-    item #5.
+    `tests/test_safety_gates.py` and any future E6048 caller can rely on.
     """
     return diagnose_module_all(module, cfgs)[0]
 
@@ -1628,7 +1617,7 @@ def diagnose_module_all(
     Expects: module: an IrModule. cfgs: the shared CFG cache, or None to build one. retaining: the
              module's retention summary, or None.
     Returns: (loans, retained): `[(class_id, method_name, mutation_node, source_key)]` for E6048,
-             and `[(class_id, method_name, mutation_node, source_key, holder)]` for E6087 (gh #191),
+             and `[(class_id, method_name, mutation_node, source_key, holder)]` for E6087,
              empty unless `retaining` is supplied.
     Mutates: nothing.
     Fails:   never.
@@ -1637,14 +1626,14 @@ def diagnose_module_all(
     One pass, not two: find_loan_violations walks the CFG once and checks both live sets at each
     statement. Splitting this into two entry points that each ran run_forward would double the
     dataflow over every method in the program, and compile speed is a graded axis. The cache is
-    keyed by MethodId since Phase 3 (the tuple key collapsed overloads).
+    keyed by MethodId (a name tuple would collapse overloads).
     """
     if cfgs is None:
         cfgs = build_module_ir_cfgs(module)
     mutators = module_mutator_names(module) if retaining else frozenset()
     out: list = []
     ret: list = []
-    # Keyed by `MethodId` since Phase 3 (the tuple key collapsed overloads).
+    # Keyed by `MethodId` (a name tuple would collapse overloads).
     for _mid, cfg in cfgs.items():
         cid, mname = _mid.owner, _mid.name
         loans, retained = find_loan_violations(cfg, retaining, mutators)
@@ -1656,7 +1645,7 @@ def diagnose_module_all(
 
 
 def build_call_ctx(module: "IrModule", deps=()) -> CallCtx:
-    """Does:    builds the CallCtx for a module and its dependency modules (gh #445 Stage 3).
+    """Does:    builds the CallCtx for a module and its dependency modules.
     When:    diagnose_module_full.
     Expects: module: the root IrModule. deps: the dependency IrModules in view.
     Returns: a new CallCtx: the reference walk's method summaries for the root and each dependency,
@@ -1714,7 +1703,7 @@ def diagnose_module_full(
              the module's retention summary, or None. deps: the dependency IrModules the build has
              in view (`evir.deps`).
     Returns: (loans, retained, calls, refusals): loans and retained exactly diagnose_module_all's;
-             calls `[(class_id, method_name, node, source_key, reason)]`, the gh #445 Stage-3
+             calls `[(class_id, method_name, node, source_key, reason)]`, the call
              verdicts (borrow through / mutation by a call); refusals `[(class_id, method_name,
              node, reason)]`, a `=@` the analysis could not follow to an owner.
     Mutates: ctx.pipes on the CallCtx it builds, set per member.

@@ -1,8 +1,10 @@
-# compiler/common/method_symbol.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/method_symbol.py — the method SYMBOL a method, INIT or call carries
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The method SYMBOL — the one producer of the name a method, INIT or call
 carries (constitution II.D(c); translate request method_symbol).
@@ -21,8 +23,8 @@ carries (constitution II.D(c); translate request method_symbol).
 The whole signature is in the name, so overloads (including two that differ
 only in a parameter's mode) never share a symbol, adding an overload never
 renames another, and changing a method's parameters or return type renames it
-on purpose. Types render as the §9 type symbols of the template-monomorphization
-design (`analyze/templates/names.py` names instances the same way): a declared
+on purpose. Types render as type symbols (`common/template_names.py` names template
+instances the same way): a declared
 type `module:Name`, a primitive bare, a native array by its selector
 `ENVZN:NativeArray[elem]`, an instantiation by its own symbol (its module is the
 template's home).
@@ -39,11 +41,11 @@ from __future__ import annotations
 from compiler.common.resolved_type import FOREIGN_MODULE, LANGUAGE_MODULE, RefShape, TypeKind
 
 _MARKS = {RefShape.IMMUT: "&", RefShape.MUTABLE: "*", RefShape.WEAK: "~", RefShape.SHARED: "^"}
-_ARRAY_SELECTOR = "ENVZN:EvArray"  # analyze/templates/names.ARRAY_SELECTOR
+_ARRAY_SELECTOR = "ENVZN:EvArray"  # a fixed array's head in a method symbol
 
 
 def type_owner_symbol(tid) -> str:
-    """Does:    renders the §9 symbol of a declared type from its TypeId.
+    """Does:    renders the type symbol of a declared type from its TypeId.
     When:    method_symbol and type_symbol here; and wherever a class or struct is named by
              symbol: verify/dispatch_plan, verify/value_slots, evir/flatten,
              common/dispatch_names, build_ir's stamp_symbols, cxx_emit's call_free and
@@ -74,14 +76,14 @@ def type_owner_symbol(tid) -> str:
 
 
 def type_symbol(t) -> str:
-    """Does:    renders one ResolvedType as its §9 typearg, with no mode mark.
+    """Does:    renders one ResolvedType as its symbol typearg, with no mode mark.
     When:    param_symbol and returns_symbol here; and wherever a type is keyed or compared by
              symbol: verify (dispatch_plan, closure, value_slots), evir/flatten, build_ir's
              lower_expr, cxx_emit (type_lowering, dispatch, call_free, decl_init,
              expr_index_create) and common/resolved_type.
     Expects: t: a ResolvedType, or None.
     Returns: "void" for None or VOID; "STATUS"; a REFERENCE or OPTIONAL as its inner type; a
-             runtime array as `ENVZN:NativeArray[elem]` (§19.2); a fixed array as
+             runtime array as `ENVZN:NativeArray[elem]`; a fixed array as
              `ENVZN:EvArray[elem;extents]`, each extent its value or its CONSTANT's name; a
              runtime `T[,]` as `ENVZN:NativeNdArray[elem]` whatever its rank; a fixed N-D array
              as `ENVZN:NdArray[elem;rank]`; a pipe or multi as its slots joined by commas; a
@@ -103,16 +105,14 @@ def type_symbol(t) -> str:
     if k is TypeKind.REFERENCE:
         return type_symbol(t.args[0] if t.args else None)
     if k in (TypeKind.ARRAY, TypeKind.SSO_ARRAY):
-        # DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-        #     the gate-off arm named the old selector: `_ARRAY_SELECTOR`
-        return f"ENVZN:NativeArray[{type_symbol(t.args[0] if t.args else None)}]"  # §19.2
+        return f"ENVZN:NativeArray[{type_symbol(t.args[0] if t.args else None)}]"  # a `T[]`
     if k is TypeKind.FIXED_ARRAY:
         extents = ",".join(
             str(d.value if d.value is not None else d.const_name) for d in (t.dims or ())
         )
         return f"{_ARRAY_SELECTOR}[{type_symbol(t.args[0] if t.args else None)};{extents}]"
     if k is TypeKind.NDARRAY:
-        # a runtime-extent `T[,]` IS `NativeNdArray[elem]`, whatever its rank (§19.2)
+        # a runtime-extent `T[,]` IS `NativeNdArray[elem]`, whatever its rank
         return f"ENVZN:NativeNdArray[{type_symbol(t.args[0] if t.args else None)}]"
     if k is TypeKind.FIXED_NDARRAY:
         return f"ENVZN:NdArray[{type_symbol(t.args[0] if t.args else None)};{len(t.dims or ())}]"

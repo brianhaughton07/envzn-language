@@ -1,5 +1,5 @@
 /*
- DurationText.ev — ISO-8601 duration PARSE, the inverse of TimeDuration.format.
+ DurationText.ev — the DurationText namespace, reading ISO 8601 durations.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,23 +8,28 @@
 
 MODULE ENVZN
 
-/// ISO-8601 duration PARSE, the inverse of TimeDuration.format.
+/// Reads an ISO 8601 duration, `[-]P[nD][T[nH][nM][nS]]`, as a TimeDuration: the
+/// inverse of TimeDuration.format. The last field's n may carry a fraction of up to 3
+/// digits. Malformed text fails rather than reading as zero, so it is safe on untrusted
+/// input (I.P.i).
 ///
-/// Reads `[-]P[nD]T[nH][nM][nS[.mmm]]` (millisecond precision) back into a
-/// TimeDuration. Fallible: a malformed string is a FAILURE, never a silent zero —
-/// which is exactly what serde's reconstruct needs at the untrusted document
-/// boundary (I.P.i). A NAMESPACE (not a method on TimeDuration) because it is a
-/// fallible construction with no receiver, mirroring DateTimeFactory.parseDateTime.
-///
-/// Bounds are checked explicitly before every index (the scan advances by a
-/// variable amount), so the walk never indexes past the end regardless of `AND`
-/// evaluation order.
+/// It is a namespace, like DateTimeFactory, because a fallible construction
+/// has no receiver.
 NAMESPACE DurationText {
 
-    /// Parse an ISO-8601 duration string into a TimeDuration, or FAILURE.
+    /// Reads text as a duration, to the millisecond. Fields come in the order
+    /// D, T, H, M, S, each at most once. The last field present may carry a
+    /// fraction of up to 3 digits, applied exactly: PT1.5H is 1 h 30 min, and
+    /// P1.5D is 36 h.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   STATUS FAILURE when text is empty, lacks the leading P, has a
+    ///          number with no unit, an unknown unit or a unit in the wrong
+    ///          part, a repeated or out-of-order field, a second T, a fraction
+    ///          on a field before the last or past 3 digits, or no field.
     METHOD parse(REFERENCE String text) RETURNS (TimeDuration result | STATUS status) {
         int64 n = text->length()
-        int32 i = 0
+        int64 i = 0
         boolean neg = FALSE
         IF n > 0 THEN {
             IF text[0] == '-' THEN {
@@ -45,14 +50,21 @@ NAMESPACE DurationText {
         int64 totalMs = 0
         boolean inTime = FALSE
         boolean sawField = FALSE
+        // The rank of the last field read: D 1, H 2, M 3, S 4; each field must outrank it.
+        int32 lastRank = 0
+        // Whether the last field read carried a fraction; no field may follow one.
+        boolean lastHadFraction = FALSE
 
         WHILE i < n DO {
             IF text[i] == 'T' THEN {
+                IF inTime THEN {
+                    status = FAILURE("DurationText.parse: a second 'T'")
+                    RETURN (status)
+                }
                 inTime = TRUE
                 i = i + 1
             }
             ELSE {
-                // Integer part of the field.
                 int64 num = 0
                 boolean sawDigit = FALSE
                 boolean scanning = TRUE
@@ -77,10 +89,12 @@ NAMESPACE DurationText {
                     RETURN (status)
                 }
 
-                // Optional fractional part (milliseconds, up to 3 digits).
+                // A fraction, read in thousandths: up to 3 digits.
                 int64 frac = 0
+                boolean hasFraction = FALSE
                 IF i < n THEN {
                     IF text[i] == '.' THEN {
+                        hasFraction = TRUE
                         i = i + 1
                         int32 fdig = 0
                         boolean fscan = TRUE
@@ -108,34 +122,46 @@ NAMESPACE DurationText {
                     }
                 }
 
-                // Unit character.
                 IF i >= n THEN {
                     status = FAILURE("DurationText.parse: a number with no unit")
                     RETURN (status)
                 }
                 char32 unit = text[i]
                 i = i + 1
-                boolean ok = FALSE
+                int32 rank = 0
+                int64 unitMs = 0
                 IF (unit == 'D') AND (NOT inTime) THEN {
-                    totalMs = totalMs + num * TimeConstants.MS_PER_DAY
-                    ok = TRUE
+                    rank = 1
+                    unitMs = TimeConstants.MS_PER_DAY
                 }
                 IF (unit == 'H') AND inTime THEN {
-                    totalMs = totalMs + num * TimeConstants.MS_PER_HOUR
-                    ok = TRUE
+                    rank = 2
+                    unitMs = TimeConstants.MS_PER_HOUR
                 }
                 IF (unit == 'M') AND inTime THEN {
-                    totalMs = totalMs + num * TimeConstants.MS_PER_MINUTE
-                    ok = TRUE
+                    rank = 3
+                    unitMs = TimeConstants.MS_PER_MINUTE
                 }
                 IF (unit == 'S') AND inTime THEN {
-                    totalMs = totalMs + num * TimeConstants.MS_PER_SECOND + frac
-                    ok = TRUE
+                    rank = 4
+                    unitMs = TimeConstants.MS_PER_SECOND
                 }
-                IF NOT ok THEN {
+                IF rank == 0 THEN {
                     status = FAILURE("DurationText.parse: bad or misplaced unit")
                     RETURN (status)
                 }
+                IF rank <= lastRank THEN {
+                    status = FAILURE("DurationText.parse: a field repeated or out of order")
+                    RETURN (status)
+                }
+                IF lastHadFraction THEN {
+                    status = FAILURE("DurationText.parse: a fraction on a field before the last")
+                    RETURN (status)
+                }
+                // frac is in thousandths and every unit is a whole number of seconds, so this is exact.
+                totalMs = totalMs + num * unitMs + (frac * unitMs) / 1000
+                lastRank = rank
+                lastHadFraction = hasFraction
                 sawField = TRUE
             }
         }

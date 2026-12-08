@@ -1,5 +1,5 @@
 /*
- Stack.ev — defines the Stack[T] class per ENVZN_CONSTITUTION §Stack.
+ Stack.ev — the Stack[T] class, a last-in, first-out stack.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,52 +9,33 @@
 MODULE ENVZN
 
 
-/// Defines the Stack[T] class per ENVZN_CONSTITUTION §Stack.
+/// A last-in, first-out stack: push, pop and peek at the top in O(1).
 ///
-/// Stack[T] is a LIFO collection implemented as a thin layer over
-/// Array[T] (a.k.a. T[]). All storage and per-element ownership
-/// semantics live in Array[T]; Stack contributes the LIFO discipline
-/// and the public count field.
-///
-/// Design philosophy: by building Stack on Array[T], all the
-/// FOREIGN/T-substitution/ownership questions surfaced by the original
-/// Stack.ev preview are relocated to Array[T] — exactly once, instead
-/// of once per collection. See Array.ev (forthcoming) for those
-/// questions resolved.
+/// Stack extends Array[T], so the top is the last element and every Array
+/// method is available too.
 TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
 CLASS Stack[T] EXTENDS Array[T] {
-    // Backing storage. All FOREIGN/T-substitution questions live in
-    // Array[T]'s implementation; Stack just composes on top of the
-    // Array wrapper class — `data->append(...)` / `data->popLast()`
-    // / `data->peekLast()` / `data->iterator()` dispatch through
-    // Array's named API, not the bare `T[]` storage-shorthand
-    // whitelist (which doesn't expose those methods — see Bug #46).
-    // PRIVATE Array[T] data
 
-    /// default constructor
+    /// Creates an empty stack.
     INIT() {
     }
 
-    /// for presized Stack allocation
+    /// Creates an empty stack with room for presized elements before it grows.
     INIT(int64 presized) {
         SUPER(presized)
     }
 
     CLEANUP {
-        // No-op. `_data` auto-destructs (Array[T] handles per-element
-        // teardown for class-typed T via its own CLEANUP).
+        // Nothing to do: Array drops the elements.
     }
 
-    /// Deep copy. Each element is cloned via T->clone(); T must
-    /// implement Cloneable when T is a class type.
-    /// For T IS Inoperative (`opaque` only today): returns
-    /// an empty Array — Inoperative values are opaque so we can't
-    /// preserve them on clone.
+    /// Returns a deep copy, cloning every element in order.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     OVERRIDE METHOD clone() RETURNS Stack[T] {
         Stack[T] result := CREATE Stack[T](size())
-        // Direct index walk (no heap iterator): bind each element by reference
-        // and deep-copy it in. `.data[i]` by-reference + DUPLICATE is exactly
-        // the per-element op the iterator performed, minus the allocation.
+        // An index walk: no iterator to allocate.
         int64 len = size()
         FOR i = 0 UNTIL len {
             REFERENCE T value =@ .data[i]
@@ -63,9 +44,10 @@ CLASS Stack[T] EXTENDS Array[T] {
         RETURN (result)
     }
 
-    /// Push `value` onto the top. Per §10.2 the bare-named form
-    /// **consumes** the source — `value` is moved through Array's owning
-    /// append onto the stack's backing.
+    /// Pushes value onto the top, taking ownership of it.
+    ///
+    /// Cost:    O(1) amortized.
+    /// Fails:   STATUS FAILURE when value is EMPTY.
     MODIFY METHOD push(T value) RETURNS STATUS {
         WHEN T IMPLEMENTS Cloneable {
             IF value IS NOT VALID THEN {
@@ -73,22 +55,25 @@ CLASS Stack[T] EXTENDS Array[T] {
             }
         }
         ELSE { 
-            // Primitive - nothing to do here
+            // A primitive or struct T has no EMPTY state.
         }
-        append(value)
-        RETURN (SUCCESS)
+        STATUS s = append(value)
+        RETURN (s)
     }
 
-    /// Deep-copy form of `push`. `value` stays valid for the caller;
-    /// the clone is what the backing array stores.
+    /// Pushes a deep copy of value onto the top; value stays valid.
+    ///
+    /// Cost:    O(1) amortized, plus the copy.
+    /// Fails:   never.
     MODIFY METHOD pushCopy(REFERENCE T value) RETURNS STATUS {
-        appendCopy(value)
-        RETURN (SUCCESS)
+        STATUS s = appendCopy(value)
+        RETURN (s)
     }
 
-    /// Remove and return the top element. Pipe-XOR: SUCCESS populates
-    /// `value`; FAILURE when the stack is empty. Depends on Array
-    /// providing `popLast()` with move-out semantics for class T.
+    /// Removes the top element and returns it.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the stack is empty.
     MODIFY METHOD pop() RETURNS (T value | STATUS s) {
         IF size() == 0 THEN {
             s = FAILURE("stack is empty")
@@ -104,10 +89,11 @@ CLASS Stack[T] EXTENDS Array[T] {
         }
     }
 
-    /// Return (without removing) the top element as a REFERENCE
-    /// handle. Multi-return per the kernel peek contract — STATUS ==
-    /// FAILURE when empty, SUCCESS otherwise. Delegates to
-    /// Array.peekLast.
+    /// The top element, left in place.
+    ///
+    /// Returns: a reference to the top element.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the stack is empty.
     METHOD peek() RETURNS (REFERENCE T value | STATUS s) {
         IF peekLast() THEN {
             value =@ $RETURNED
@@ -117,10 +103,10 @@ CLASS Stack[T] EXTENDS Array[T] {
         RETURN (s)
     }
 
-    /// Remove and return the last element. FAILURE if empty. Ownership
-    /// of the returned element transfers to the caller. O(1).
-    /// For T IS Inoperative (`opaque`): always returns FAILURE —
-    /// the stored payload is opaque and can't be lifted out by-value.
+    /// Removes the top element and returns it.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the stack is empty.
     MODIFY METHOD popLast() RETURNS (T value | STATUS s) {
         int64 len = size()
         IF len == 0 THEN {
@@ -137,9 +123,10 @@ CLASS Stack[T] EXTENDS Array[T] {
         RETURN (value)
     }
 
-    /// Remove and return the first element. FAILURE if empty. O(n) —
-    /// shifts every remaining element down by one.
-    /// For T IS Inoperative: always returns FAILURE (see popLast).
+    /// Removes the bottom element and returns it.
+    ///
+    /// Cost:    O(n): every other element shifts down.
+    /// Fails:   STATUS FAILURE when the stack is empty.
     MODIFY METHOD popFirst() RETURNS (T value | STATUS s) {
         IF size() == 0 THEN {
             s = FAILURE("array is empty")
@@ -156,10 +143,11 @@ CLASS Stack[T] EXTENDS Array[T] {
         RETURN (value)
     }
 
-    /// Read the last element without removing it. STATUS is FAILURE
-    /// when the array is empty (value is EMPTY); SUCCESS otherwise
-    /// with `value` referencing the element in place. The REFERENCE
-    /// handle is valid only while no mutation occurs on the Array.
+    /// The top element, left in place.
+    ///
+    /// Returns: a reference to the top element.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the stack is empty.
     METHOD peekLast() RETURNS (REFERENCE T value | STATUS s) {
         int64 len = size()
         IF len == 0 THEN {
@@ -170,8 +158,11 @@ CLASS Stack[T] EXTENDS Array[T] {
         RETURN (value)
     }
 
-    /// Read the first element without removing it. Same pipe-XOR
-    /// shape as peekLast.
+    /// The bottom element, left in place.
+    ///
+    /// Returns: a reference to the bottom element.
+    /// Cost:    O(1).
+    /// Fails:   STATUS FAILURE when the stack is empty.
     METHOD peekFirst() RETURNS (REFERENCE T value | STATUS s) {
         IF size() == 0 THEN {
             s = FAILURE("array is empty")

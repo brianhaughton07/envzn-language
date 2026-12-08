@@ -1,25 +1,24 @@
-// FloatParseConverter.ev — CONVERSIONS host for String → float32/float64.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// Split OUT of NumberConverter/FloatConverter deliberately, mirroring the
-// float→String split (see FloatConverter's header): the pure-Envzn correctly-
-// rounded parser (FloatParse) is HIGH in the emit order — it stands on a bignum
-// (FloatBigInt) and DynamicString — whereas FloatConverter must stay EARLY so the
-// many float→String users (NumberConversions, ComplexConversions, …) see it. No
-// kernel class consumes String→float, so this host is a late leaf: it orders after
-// FloatParse and nothing depends on it, keeping the reordering scoped to the parser.
-//
-// Policy (matches the strtof/strtod convention): valid finite text with optional
-// surrounding whitespace and the infinity spellings succeed; "nan" and any other
-// non-finite token fail into the STATUS arm.
+/*
+ FloatParseConverter.ev — the INTO conversions from String to a float.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
+/// The INTO conversions from String to float32 and float64, correctly rounded.
+/// Text is accepted as by FloatParse: surrounding whitespace and the infinity
+/// spellings are allowed, "nan" is not.
+///
+/// The parser stands on FloatBigInt, so this host is kept apart from
+/// FloatConverter, which many classes need early.
 CONVERSIONS FloatParseConverter {
 
+    /// Reads s as the float32 nearest its decimal value.
+    ///
+    /// Fails:   STATUS FAILURE when s is not a valid float.
     OPERATOR INTO (FROM String s) RETURNS (float32 value | STATUS st) {
         FloatParseResult r := CREATE FloatParseResult()
         r->parse(s)
@@ -31,6 +30,7 @@ CONVERSIONS FloatParseConverter {
         RETURN (st)
     }
 
+    /// As INTO float32, for float64.
     OPERATOR INTO (FROM String s) RETURNS (float64 value | STATUS st) {
         FloatParseResult r := CREATE FloatParseResult()
         r->parse(s)

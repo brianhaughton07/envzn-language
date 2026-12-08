@@ -9,8 +9,8 @@
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   WHICH TYPES DOES THE KERNEL DECLARE, AND WHICH OF THEM ARE PARAMETRIC —
-#   answered by reading `ENVZN.headers`, at the seam between the lexer and the
-#   analyzer, as a step of its own.
+#   answered from the one parse of `ENVZN.headers` (`inventory_from_program`),
+#   before the analyzer's passes run.
 #
 #   It replaces a hand-written `frozenset` of ten names that every module build
 #   consulted to decide whether `Array[T]` was a generic instantiation or a
@@ -18,11 +18,11 @@
 #   10, had never included `Array`, and drifted silently every time a parametric
 #   type was added — because nothing could tell it had.
 #
-#   NO LONGER A TOKEN SCAN (2026-11-17). The inventory is now derived from the
+#   NOT A TOKEN SCAN. The inventory is derived from the
 #   ONE parse of `ENVZN.headers` (`inventory_from_program`, below), the same
 #   function the kernel's own build uses on its sources. The reason below no
-#   longer holds: a headers parse that fails is E9024 and stops the build
-#   (2026-09-22), it is not swallowed, so there is no "lose every type at once"
+#   longer holds: a headers parse that fails is E9024 and stops the build,
+#   it is not swallowed, so there is no "lose every type at once"
 #   case left to degrade from. Kept as the record of why the scan existed.
 #
 #   WHY A TOKEN SCAN AND NOT A PARSE. `ENVZN.headers` was already being parsed
@@ -32,7 +32,7 @@
 #   headers-parser gaps), and the compiler loses EVERY kernel type at once
 #   rather than the one it tripped on. That is not hypothetical — it is what
 #   made `Array[HttpHeader]` report "fixed-array bound: int literal or
-#   CONSTANT" on 2026-09-15.
+#   CONSTANT".
 #
 #   A declaration header is a fixed, tiny shape:
 #
@@ -42,11 +42,11 @@
 #   this scanner does not understand costs exactly the declaration it sits in
 #   and nothing else. Degradation is per-type instead of total.
 # ─────────────────────────────────────────────────────────────────────────────
-"""The kernel type inventory, scanned from `ENVZN.headers`. See module banner."""
+"""The kernel type inventory, built from the parsed `ENVZN.headers`. See module banner."""
 
-# PLACEMENT: the SHARED ROOT, not `analyze/` (moved 2026-09-16).
+# PLACEMENT: the SHARED ROOT, not `analyze/`.
 #
-# This is a SEAM module — the scan runs between the lexer and the analyzer, and
+# This is a SEAM module — the inventory is built before the analyzer runs, and
 # its answers are consumed by `analyze/`, `evir/`, `cxx_emit/` AND `primitives`
 # (11 import sites across every phase). Living under `analyze/` made the EMITTER
 # import `compiler.analyze` to read a scanned FACT, which `run_emitter_purity.sh`
@@ -59,13 +59,9 @@
 # needs them and none owns them. Nothing here runs an analyzer pass.
 from __future__ import annotations
 
-# DEAD-CANDIDATE 2026-11-08 — used only by the commented-out header scan below.
-# import re as _re
-# from pathlib import Path as _Path
 
-# SPLIT (compiler stage restructure, Phase 6 of 11, experiment E26): the TOKEN
-# SCAN that builds an inventory from `ENVZN.headers` lives in
-# `parse/kernel_scan.py`, because it runs the lexer. This module keeps the
+# The TOKEN SCAN that builds an inventory from `ENVZN.headers` (tests only) lives
+# in `parse/kernel_scan.py`, because it runs the lexer. This module keeps the
 # inventory itself and the per-build active copy, and imports no phase: every
 # phase reads it, so it belongs in `common/`.
 
@@ -195,14 +191,6 @@ class KernelInventory:
         """
         return bool(self.parametric.get(name))
 
-    # DEAD-CANDIDATE 2026-10-31 — `__len__` counted only the SCANNED types, so an
-    # inventory seeded from the program's own declarations (every kernel build) was
-    # falsy, and `if _active` read it as "no inventory": a cold kernel build emitted
-    # no `_ev_lazy` read at all (Bug #293's null dereference back). No caller uses
-    # len(); "no inventory" is `None`. Remove after a clean full-suite run.
-    # def __len__(self) -> int:
-    #     return len(self.types)
-
 
 def inventory_from_program(program, source: str = "") -> KernelInventory:
     """Does:    derives the kernel inventory from a parsed kernel `Program`.
@@ -221,7 +209,7 @@ def inventory_from_program(program, source: str = "") -> KernelInventory:
              CompilerInvariantError propagates when a string edge has no matching ref.
 
     One derivation for both build kinds, so the two cannot answer a hierarchy question
-    differently (until 2026-11-17 they did: the kernel build recorded each supertype as
+    differently (when they did, the kernel build recorded each supertype as
     `Iterator<T>`, so `interfaces_under("Iterator")` found 1 of the kernel's 5 iterator
     interfaces while it compiled them).
 
@@ -290,8 +278,9 @@ def inventory_from_program(program, source: str = "") -> KernelInventory:
 
 
 # ── the active inventory ─────────────────────────────────────────────────────
-# Set once per build by `analyze/driver.analyze_program`, read by the passes that need to know
-# what the KERNEL declares but do not carry `tables` — four of them asked
+# Set once per build by `analyze/driver` (analyze_program, analyze_single_file), read
+# by the passes that need to know what the KERNEL declares but do not carry
+# `tables` — four of them asked
 # "is this one of the kernel's collections", and each answered from its own
 # hand-copied frozenset. Process-global for the same reason `ces._ces` is:
 # threading one read-only fact through four unrelated call chains is a wider
@@ -316,8 +305,8 @@ def active_group(name: str) -> frozenset:
     """Does:    lists the members of kernel `GROUP name` for THIS build.
     When:    the passes asking "is this one of the kernel's collections" without `tables`:
              primitives (always_present_type_names, borrow_param_class_names),
-             cxx_emit/blittable_traits, cxx_emit/emitter/call_core, serde_diagnostics,
-             clone_diagnostics and expr_diagnostics.
+             cxx_emit/blittable_traits, cxx_emit/emitter/call_core, clone_diagnostics and
+             expr_diagnostics.
     Expects: name: a GROUP name.
     Returns: the members as written, as a frozenset.
     Mutates: nothing.
@@ -348,150 +337,29 @@ def active_interfaces_under(root: str) -> frozenset:
 
 # ── THE ARRAY SUBSTRATE SURFACE ──────────────────────────────────────────────
 #
-# What a developer may legally call on a STORAGE SHORTHAND receiver (`T[]`,
-# `T[N]`, `T[N+]`, and the N-D forms), scanned from the substrate's own C++
-# headers at this same lexer/analyzer seam.
-#
-# WHY THE HEADERS ARE THE SOURCE OF TRUTH, and not a list in the compiler: the
-# emitter has NO lowering table for array methods. A call on a storage receiver
-# is emitted verbatim as `recv->name(args)`, so the set of names that can
-# possibly work IS the set of methods the C++ class declares. A name the
-# compiler accepts but the substrate lacks cannot be lowered to anything — it
-# reaches clang and fails there, which is how `.data->popLast()` in Stack.ev
-# became `no member named 'popLast' in '_ObjectArray<...>'`.
-#
-# The hand-written table this replaces (`expr_typing._array_method_return`)
-# claimed SIX methods that exist in no substrate at all — `append`,
-# `appendCopy`, `first`, `isEmpty`, `last`, `size` — while build_ir's separate
-# copy claimed a DIFFERENT set including `popLast`/`peekLast`. Two tables, each
-# wrong in its own direction, and nothing compared either to the C++.
-#
-# Per-class, not pooled: `_ValueArray` has `appendRange`/`reserveExact`/
-# `convertFrom` and `_ObjectArray` does not, so an object-backed array must not
-# inherit the value-backed surface.
-
-# DEAD-CANDIDATE 2026-11-08 — the C++ template headers this scanned (EV_value_array.hpp,
-# EV_object_array.hpp, EV_ndarray.hpp) are no longer included anywhere: every array is
-# NativeArray[T] / NativeNdArray[T] (native-array-primitive-design §19.12), and an array's
-# surface is read from that declaration (analyze/native_array_surface.py). The scan's one
-# reader, the fallback in callsite_conformance._array_methods, runs only when no NativeArray
-# declaration is found, which no build reaches. Remove with the three headers after a clean
-# full run. `set_active_array_substrate` / `active_array_methods` below stay live until that
-# fallback goes: with nothing scanned they answer empty, which callers read as "cannot answer".
-#     _ARRAY_CLASS_HEADERS = ("EV_value_array.hpp", "EV_object_array.hpp", "EV_ndarray.hpp")
-#
-#     # Nested helper types whose methods are NOT the array's own surface.
-#     _ARRAY_NESTED_SKIP = frozenset({"Iterator", "_Ref", "_ValueArrayConst"})
-#
-#     # C++ keywords / constructs a permissive member-declaration regex can mistake
-#     # for a method name.
-#     _CXX_NOT_A_METHOD = frozenset({
-#         "if", "for", "while", "switch", "return", "sizeof", "static_cast", "constexpr",
-#         "operator", "noexcept", "explicit", "template", "using", "typedef", "else",
-#         "catch", "throw", "new", "delete", "const_cast", "reinterpret_cast",
-#     })
-#
-#     # CAPTURE THE KEYWORD: a `struct` defaults to PUBLIC, a `class` to private.
-#     # Assuming private for both hid every member of `_NdStore` / `_NdObjectStore`
-#     # (both structs), so `dim`, `count` and `stride` were absent from the scanned
-#     # surface and E2066 rejected `a->dim(0)` — correct Envzn — across mda.
-#     _CLASS_RE = _re.compile(r'^\s*(?:template\s*<.*>\s*)?(class|struct)\s+(\w+)')
-#     _VIS_RE = _re.compile(r'^\s*(public|private|protected)\s*:')
-#     _MEMBER_RE = _re.compile(r'^\s+(?:[A-Za-z_][\w:<>,&*\s\[\]]*?[\s&*>])([a-zA-Z_]\w*)\s*\(')
-#
-#
-#     def _scan_array_header(text: str) -> dict:
-#         """{class_name: {method, ...}} for one substrate header.
-#
-#         Brace-DEPTH tracked, because these headers nest (`_ValueArray::Iterator`,
-#         `_ObjectArray::_Ref`): a flat "current class" cursor assigns every method
-#         after the first nested class to that nested class, which silently empties
-#         the outer surface — the exact failure the first draft of this produced.
-#         """
-#         methods_by_class: dict = {}
-#         open_classes: list = []          # [class_name, depth_at_open, visibility]
-#         depth = 0
-#         pending_class = None
-#         for line in text.splitlines():
-#             class_match = _CLASS_RE.match(line)
-#             if class_match and not line.rstrip().endswith(";"):      # a declaration, not a fwd-decl
-#                 pending_class = (class_match.group(2),
-#                                  "public" if class_match.group(1) == "struct" else "private")
-#             # The class body opens on the line carrying its `{`, which may follow the header line.
-#             if pending_class is not None and "{" in line:
-#                 open_classes.append([pending_class[0], depth, pending_class[1]])
-#                 methods_by_class.setdefault(pending_class[0], set())
-#                 pending_class = None
-#             visibility_match = _VIS_RE.match(line)
-#             # An access label changes the visibility of the innermost open class only.
-#             if visibility_match and open_classes:
-#                 open_classes[-1][2] = visibility_match.group(1)
-#             # Only public members are callable from Envzn, so only they join the surface.
-#             if open_classes and open_classes[-1][2] == "public":
-#                 member_match = _MEMBER_RE.match(line)
-#                 if member_match:
-#                     member_name = member_match.group(1)
-#                     # `_`-prefixed = substrate-internal; the class's own name = ctor.
-#                     if (not member_name.startswith("_") and member_name not in _CXX_NOT_A_METHOD
-#                             and member_name != open_classes[-1][0]):
-#                         methods_by_class[open_classes[-1][0]].add(member_name)
-#             depth += line.count("{") - line.count("}")
-#             while open_classes and depth <= open_classes[-1][1]:
-#                 open_classes.pop()
-#         return methods_by_class
-#
-#
-#     def scan_array_substrate(*dirs) -> dict:
-#         """{substrate_class: frozenset(methods)} scanned from the first directory
-#         that actually holds the headers.
-#
-#         Empty when none is found — which, exactly like `parse/kernel_scan.scan()`, means "the
-#         question cannot be answered", NEVER "the array has no methods". Callers
-#         guard on empty; an unguarded reader would reject every array call on a
-#         build that cannot see the headers.
-#         """
-#         for candidate_directory in dirs:
-#             # Callers pass every directory they might know, some of them unset.
-#             if candidate_directory is None:
-#                 continue
-#             header_directory = _Path(candidate_directory)
-#             found: dict = {}
-#             for header_name in _ARRAY_CLASS_HEADERS:
-#                 header_path = header_directory / header_name
-#                 # A directory may hold some substrate headers and not others.
-#                 if not header_path.is_file():
-#                     continue
-#                 try:
-#                     for class_name, method_names in _scan_array_header(header_path.read_text()).items():
-#                         # Nested helpers are not the array's surface, and a class with no
-#                         # public methods adds nothing.
-#                         if class_name in _ARRAY_NESTED_SKIP or not method_names:
-#                             continue
-#                         found.setdefault(class_name, set()).update(method_names)
-#                 except OSError:
-#                     continue
-#             # The first directory that yields anything is the answer; later ones are fallbacks.
-#             if found:
-#                 return {class_name: frozenset(method_names)
-#                         for class_name, method_names in found.items()}
-#         return {}
+# What a developer may legally call on a STORAGE SHORTHAND receiver (`T[]`, `T[N]`,
+# `T[N+]`, and the N-D forms), per substrate class. An array's surface is read from its
+# NativeArray[T] / NativeNdArray[T] declaration (analyze/native_array_surface.py); this
+# copy answers only the fallback taken when no such declaration is found. Empty means
+# "cannot answer", never "the array has no methods".
 
 
 _active_array: dict = {}
 
 
-def set_active_array_substrate(surface: dict) -> None:
-    """Does:    publishes the array substrate surface for this build.
-    When:    no live caller: its one call, in analyze/driver.analyze_program, is commented out
-             with the header scan (DEAD-CANDIDATE 2026-11-08), so the surface stays empty.
-    Expects: surface: substrate class -> its method names, or empty.
-    Returns: nothing.
-    Mutates: the module-global `_active_array`, set to `surface` or {}.
-    Fails:   never.
-    Errors:  never.
-    """
-    global _active_array
-    _active_array = surface or {}
+# DEAD-CANDIDATE 2026-12-03 — no caller in compiler/, evc or tests, so `_active_array` stays
+# empty and `active_array_methods` always answers the empty set. Remove after a clean full run:
+# def set_active_array_substrate(surface: dict) -> None:
+#     """Does:    publishes the array substrate surface for this build.
+#     When:    no live caller in compiler/ or evc, so the surface stays empty.
+#     Expects: surface: substrate class -> its method names, or empty.
+#     Returns: nothing.
+#     Mutates: the module-global `_active_array`, set to `surface` or {}.
+#     Fails:   never.
+#     Errors:  never.
+#     """
+#     global _active_array
+#     _active_array = surface or {}
 
 
 def active_array_methods() -> frozenset:

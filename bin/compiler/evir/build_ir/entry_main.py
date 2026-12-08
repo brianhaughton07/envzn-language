@@ -1,15 +1,18 @@
-# compiler/evir/build_ir/entry_main.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/evir/build_ir/entry_main.py — the program entry (`int main`) as EvIR.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
-"""The program entry as EvIR (translate request entry_main; Brian, 2026-10-14).
+"""The program entry as EvIR.
 
 `build_entry_main` builds `IrModule.main` for an executable: the stack size, then
-ordinary sentences inside one TRY — the argument array, `CREATE <entry>(argv)`,
-`start()`, STATUS to an exit code — with an Error handler and a catch-all that
-report on stderr and exit 1. Every backend lowers the entry from this node, so
+ordinary sentences inside one TRY — `CREATE <entry>()` with no arguments, then
+`start()` and STATUS to an exit code, or, for an options entry, the argument
+array and `entryRun(argv)` — with an Error handler and a catch-all that report
+on stderr and exit 1. Every backend lowers the entry from this node, so
 none of them makes one up (I.A, relocate the cost inward).
 
 The sentences carry the stamps lowering would give the same source (the shapes,
@@ -44,26 +47,39 @@ _STATUS = ResolvedType(TypeKind.STATUS, TypeId("STATUS", None, LANGUAGE_MODULE))
 
 
 def entry_class(root, entry_name: str | None):
-    """The entry class: the class the manifest names, or None when it names none
-    (gh #386 — a TaskStarter or a `start` method marks nothing)."""
+    """Does:    finds the entry class: the class the manifest names.
+    When:    build_entry_main, with the target's `entry_class`.
+    Expects: root: the IrModule. entry_name: the class name the manifest gives, or None or "".
+    Returns: the root class whose name is `entry_name`; None when no class has that name, and
+             None when the manifest names none: a TaskStarter or a
+             `start` method marks nothing.
+    Mutates: nothing.
+    Fails:   returns None, as above.
+    Errors:  never.
+    """
     classes = root.classes
     if entry_name:
         return next((c for c in classes if c.id.name == entry_name), None)
-    # The entry class is the one the manifest names, and only that (gh #386, Brian
-    # 2026-11-19); a TaskStarter or a `start` method marks nothing.
+    # The entry class is the one the manifest names, and only that; a TaskStarter or
+    # a `start` method marks nothing.
     return None
-    # DEAD-CANDIDATE 2026-11-19 — the TaskStarter / `start`-method fallback (gh #386):
-    #     cands = [c for c in classes if any(i.name == "TaskStarter" for i in c.implements)]
-    #     if not cands:
-    #         return next((c for c in classes if any(m.name == "start" for m in c.methods)), None)
-    #     return cands[0] if len(cands) == 1 else None
 
 
 def build_entry_main(root, target):
-    """`root` with `main` set when `target` is an executable with an entry class.
+    """Does:    returns `root` with `main` set when `target` is an executable with an entry class.
+    When:    build_ir, after every stamping pass and _lift_identities, and before
+             insert_module_drops, which then drops and pads the entry like any other body.
+    Expects: root: the stamped IrModule. target: the BuildTarget; its `is_executable`,
+             `entry_class` and `thread_stack_bytes` are read.
+    Returns: a copy of `root` whose `main` is an IrMain: the entry, the stack size (the
+             manifest's, else DEFAULT_STACK_BYTES), `takes_options` (True when the class has
+             `entryRun`), and one TRY body. `root` itself when the target is not an executable or
+             has no entry class.
+    Mutates: nothing.
+    Fails:   returns `root` unchanged, as above.
+    Errors:  none of its own; an error from method_id_of on the `entryRun` method propagates.
 
-    Program-entry design (docs/specifications-drafted/program-entry-design.md §7,
-    Brian 2026-10-30). The entry class declares no INIT, so it is CREATEd with no
+    The entry class declares no INIT, so it is CREATEd with no
     arguments, in one of two shapes:
 
       plain     entry := CREATE <entry>()   status = entry->start()
@@ -76,7 +92,8 @@ def build_entry_main(root, target):
     EntryOptions[T], answers 0 or 2 itself on --help or a usage error, and calls
     start(options). Its presence is what marks the options shape, so this phase reads
     no analyzer fact. Both shapes sit inside the one TRY whose handlers report an
-    escaping Error or other exception and exit 1."""
+    escaping Error or other exception and exit 1.
+    """
     if not target.is_executable:
         return root
     cls = entry_class(root, target.entry_class)
@@ -87,9 +104,27 @@ def build_entry_main(root, target):
     runner = next((m for m in cls.methods if m.name == ENTRY_RUNNER), None)
 
     def ref(name, t, shape=ValueShape.VALUE):
+        """Does:    builds a read of one of the entry body's locals.
+        When:    wherever the entry body names `entry`, `status`, `argv`, `code` or the caught
+                 `e`.
+        Expects: name: the local's name. t: its ResolvedType. shape: its value shape, VALUE
+                 unless given.
+        Returns: a new IrVarRef with LOCAL binding and the entry class's span.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrVarRef(name=name, binding=ir.Binding.LOCAL, type=t, span=sp, value_shape=shape)
 
     def exit_with(code):
+        """Does:    builds `RETURN (code)` with an int32 literal.
+        When:    the plain shape's success and failure exits, and each TRY handler's exit 1.
+        Expects: code: the exit code, an int.
+        Returns: a new IrReturn of an IrIntLit typed INT32.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return ir.IrReturn(value=ir.IrIntLit(value=code, type=INT32, span=sp), span=sp)
 
     create = ir.IrCreate(
@@ -203,10 +238,16 @@ _THREAD_ROOT = ("ThreadEntry", "run")  # the kernel's INTERNAL NAMESPACE and its
 
 
 def build_thread_entry(root):
-    """`root` with `thread_entry` set when it is the kernel and declares
-    `ThreadEntry.run(int64)` (native-array-primitive-design §12.3, as built
-    2026-11-06; Brian: "a clean solution with a straightforward sequence of
-    interactions between Envzn and the system").
+    """Does:    returns `root` with `thread_entry` set when it is the kernel and declares
+             `ThreadEntry.run(int64)`.
+    When:    build_ir, right after build_entry_main and before insert_module_drops.
+    Expects: root: the stamped IrModule.
+    Returns: a copy of `root` whose `thread_entry` is an IrThreadEntry named `ev_thread_entry`,
+             taking `id`, with one TRY around the call; `root` itself when the module has no
+             kernel ThreadEntry namespace or the namespace has no `run`.
+    Mutates: nothing.
+    Fails:   returns `root` unchanged, as above; every module but the kernel takes this path.
+    Errors:  none of its own; an error from method_id_of propagates.
 
     C's thread trampoline calls `ev_thread_entry(int64 id)`. It is built here, the way
     `main` is, so both backends lower one definition and its uncaught reports are
@@ -216,10 +257,12 @@ def build_thread_entry(root):
         RECOVER (Error e) { <IrReportUncaught ERROR_REPORT e> }    then exit 1
         catch_all         { <IrReportUncaught OTHER_REPORT> }      then exit 1
 
-    `run` holds no TRY of its own (Envzn has no catch-all, E4016), so this is the
-    one place a panic escaping a thread's root is caught, and it never unwinds into
-    C. The work's ownership never touches this node: `run` takes it out of the
-    kernel's ThreadHandoff by id."""
+    The exit is not a node here: after either report the backend exits with the
+    IrThreadEntry's exit code. `run` holds no TRY of its own (Envzn has no catch-all,
+    E4016), so this is the one place a panic escaping a thread's root is caught, and
+    it never unwinds into C. The work's ownership never touches this node: `run`
+    takes it out of the kernel's ThreadHandoff by id.
+    """
     host_name, method_name = _THREAD_ROOT
     host = next(
         (
@@ -288,92 +331,3 @@ def build_thread_entry(root):
         symbol=THREAD_ENTRY_SYMBOL, param=THREAD_ENTRY_PARAM, body=(guarded,), span=sp
     )
     return dc.replace(root, thread_entry=entry)
-
-
-# DEAD-CANDIDATE 2026-10-30 program-entry-design: the entry class took the argument
-# array through INIT(String[] argv) and the entry was `CREATE <entry>(argv)`; the entry
-# class now declares no INIT (E9069) and argv reaches only an options program, through
-# entryRun. Remove after a clean full-suite run.
-# def _entry_init(cls):
-#     """The INIT taking the argument array (one parameter), else the first INIT."""
-#     inits = [i for i in (cls.init, *cls.extra_inits) if i is not None]
-#     one = [i for i in inits if len(i.params) == 1]
-#     return one[0] if one else (inits[0] if inits else None)
-#
-#
-# def build_entry_main(root, target):
-#     """`root` with `main` set when `target` is an executable with an entry class."""
-#     if not target.is_executable:
-#         return root
-#     cls = entry_class(root, target.entry_class)
-#     if cls is None:
-#         return root
-#     sp = cls.span
-#     entry_t = ResolvedType(TypeKind.CLASS, cls.id)
-#     init = _entry_init(cls)
-#     init_mid = method_id_of(cls.id, init) if init is not None else None
-#     init_params = init_mid.params if init_mid is not None else ()
-#     borrowed = bool(init is not None and init.params
-#                     and init.params[0].ref_shape is not RefShape.NONE)
-#     # The argument array's type is the one the INIT declares, unwrapped from its
-#     # REFERENCE — so the CREATE type-checks exactly as a written one would.
-#     if init_params:
-#         argv_t = init_params[0]
-#         if argv_t.kind is TypeKind.REFERENCE and argv_t.args:
-#             argv_t = argv_t.args[0]
-#     else:
-#         argv_t = ResolvedType(TypeKind.ARRAY,
-#                               args=(ResolvedType(TypeKind.CLASS,
-#                                                  TypeId("String", None, _KERNEL)),))
-#
-#     def ref(name, t, shape=ValueShape.VALUE):
-#         return ir.IrVarRef(name=name, binding=ir.Binding.LOCAL, type=t, span=sp,
-#                            value_shape=shape)
-#
-#     argv = ir.IrLet(name="argv", type=argv_t, kind=ir.AssignKind.DEEP, span=sp,
-#                     init=ir.IrMainArgv(type=argv_t, span=sp))
-#     args: tuple = ()
-#     arg_ops: tuple = ()
-#     if init_params:
-#         if borrowed:
-#             args = (ir.IrAddressOf(inner=ref("argv", argv_t), type=argv_t, span=sp,
-#                                    value_shape=ValueShape.BORROW),)
-#             arg_ops = ("PASS_EXPR",)
-#         else:
-#             args = (ref("argv", argv_t),)
-#             arg_ops = ("PASS",)
-#     create = ir.IrCreate(
-#         cls=cls.id, type_args=(), args=args, type=entry_t, span=sp,
-#         value_shape=ValueShape.OWNING, arg_ops=arg_ops, init_params=init_params,
-#         init_symbol=(method_symbol(cls.id, "INIT", init_params, ())
-#                      if init is not None else None))
-#     entry = ir.IrLet(name="entry", type=entry_t, init=create,
-#                      kind=ir.AssignKind.DEEP, span=sp)
-#     start = ir.IrCall(
-#         recv=ref("entry", entry_t, ValueShape.OWNING),
-#         callee=MethodId(owner=cls.id, name="start", params=(), returns=(_STATUS,),
-#                         params_declared=True,
-#                         symbol=method_symbol(cls.id, "start", (), (_STATUS,))),
-#         args=(), kind=ir.CallKind.INSTANCE, type=_STATUS, span=sp)
-#     status = ir.IrLet(name="status", type=_STATUS, init=start, span=sp)
-#
-#     def exit_with(code):
-#         return ir.IrReturn(value=ir.IrIntLit(value=code, type=INT32, span=sp), span=sp)
-#
-#     succeeded = ir.IrIf(clauses=(ir.IrClause(
-#         cond=ir.IrIsStatus(subject=ref("status", _STATUS), kind=ir.StatusKind.SUCCESS,
-#                            type=BOOLEAN, span=sp),
-#         body=(exit_with(0),)),), span=sp)
-#     error_t = ResolvedType(TypeKind.CLASS, TypeId("Error", None, _KERNEL))
-#     on_error = ir.IrRecover(
-#         error_type=error_t.decl, bind_name="e", bind_read=True, span=sp,
-#         body=(ir.IrReportUncaught(text=ERROR_REPORT, error=ref("e", error_t), span=sp),
-#               exit_with(1)))
-#     guarded = ir.IrTry(
-#         body=(argv, entry, status, succeeded, exit_with(1)),
-#         catches=(on_error,), span=sp,
-#         catch_all=(ir.IrReportUncaught(text=OTHER_REPORT, span=sp), exit_with(1)))
-#     main = ir.IrMain(entry=cls.id,
-#                      stack_bytes=target.thread_stack_bytes or DEFAULT_STACK_BYTES,
-#                      argv_borrowed=borrowed, body=(guarded,), span=sp)
-#     return dc.replace(root, main=main)

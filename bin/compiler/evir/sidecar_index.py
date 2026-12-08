@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/evir/sidecar_index.py — the LAZY sidecar reader (design §3.1).
+# compiler/evir/sidecar_index.py — the LAZY sidecar reader.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,11 +8,10 @@
 # Module:   compiler.evir.sidecar_index
 #
 # WHY LAZY IS MANDATORY, NOT AN OPTIMIZATION. Every module is a SEPARATE `evc`
-# process — `epm/src/Builder.ev:128` shells out per module — so "opens once per
-# session" means once per MODULE. An eager mandatory load adds +126 s to
+# process — epm's `Builder.invokeCompiler` shells out per module — so "opens once
+# per session" means once per MODULE. An eager mandatory load adds +126 s to
 # `run_fallback_census.sh`, an ENFORCED PROMOTE GATE: 45 s -> 171 s, 3.8x. With
-# this index it is +8 s. §3.1 therefore GATES §5.2 — the mandatory load cannot
-# ship before the lazy reader, which is the order Phase 3 follows.
+# this index it is +8 s. So the mandatory load cannot ship without the lazy reader.
 #
 # HOW IT CAN BE LAZY AT ALL. A node encodes as a self-identifying positional
 # array `[kind_id, f0, f1, …]` with strings interned into an atom table, so the
@@ -43,7 +42,7 @@ from . import serialize as S
 
 _SCHEMA_CACHE: dict | None = None
 
-# ── COST COUNTERS — the deterministic half of Phase 3's build-time ceiling ────
+# ── COST COUNTERS — the deterministic half of the build-time ceiling ────────
 #
 # Wall-clock cannot be ratcheted without flaking, but the thing worth guarding is
 # not "how many milliseconds" — it is WHETHER THE LOAD IS STILL LAZY. If someone
@@ -51,8 +50,8 @@ _SCHEMA_CACHE: dict | None = None
 # an idle one, while these counters move every time and by the same amount.
 #
 # `opens` also catches the other regression this design fears: a reader that
-# re-opens a dependency per query instead of memoizing per MODULE, which P0.1
-# measured as 7 reach attempts collapsing to 4 opens.
+# re-opens a dependency per query instead of memoizing per MODULE (memoized, 7 reach
+# attempts collapse to 4 opens).
 COUNTERS = {"opens": 0, "bodies": 0, "indexes": 0, "validations": 0}
 
 
@@ -167,7 +166,7 @@ def _remember_validated(key: tuple) -> None:
 class SidecarIndex:
     """A `.evir` opened for QUERY rather than for decode.
 
-    Surface is §3.1's, verbatim:
+    The surface:
 
         open(path, schema_hash)
         contract(mid) -> MethodContract | None    # tier 1: O(1), no body decode
@@ -175,9 +174,9 @@ class SidecarIndex:
         implementers(iface_instantiation) -> tuple[Descriptor, ...]
         dense_id(descriptor) -> int
 
-    THREE COST TIERS, tried in order (§3.1): ① the contract cache — O(1), no body
+    THREE COST TIERS, tried in order: ① the contract cache — O(1), no body
     decode; ② the lazy indexed body — paid per method actually walked, memoized;
-    ③ unavailable (FOREIGN/UNSAFE, or a genuinely missing sidecar, §5.2).
+    ③ unavailable (FOREIGN/UNSAFE, or a genuinely missing sidecar).
     """
 
     __slots__ = (
@@ -220,8 +219,7 @@ class SidecarIndex:
         When:    driver/sidecars._load_dep_sidecar, once per dependency in a module build; tests.
         Expects: path: the `.evir` file. schema_hash: the schema hash the caller expects, or ""
                  to skip that comparison. sch: the schema, or None for cached_schema().
-                 compiler_fp: accepted but unused while fingerprint enforcement is disabled (the
-                 DEAD-CANDIDATE 2026-09-11 block below, until Phase 7).
+                 compiler_fp: accepted but unused: fingerprints are stamped, not enforced.
         Returns: a new SidecarIndex with no method index built and no body decoded.
         Mutates: COUNTERS["opens"] on every open, COUNTERS["validations"] when the artifact had
                  no cached PASS; the on-disk validation cache, on a PASS.
@@ -254,33 +252,8 @@ class SidecarIndex:
                 f"{p}: EvIR schema mismatch — file {hdr.schema_hash}, this "
                 f"compiler {want}. The node set changed; rebuild the dependency."
             )
-        # PROVENANCE: `ir_fp` hard-rejects; `compiler_fp` falls back.
-        #
-        # This was an INTERIM `compiler_fp` check, taken because dropping it
-        # before `ir_fp` existed would have left the reader with no provenance
-        # gate at all — a silent weakening found the hard way, when this index
-        # accepted a sidecar `read_evir` correctly refused. `ir_fp` now exists, so
-        # the interim check becomes the FALLBACK for artifacts written before it.
-        # DEAD-CANDIDATE 2026-09-11 — FINGERPRINT ENFORCEMENT DISABLED UNTIL PHASE 7
-        # (Brian). Mirrors the identical block in `serialize.read_evir`; read the
-        # full rationale there. This reader duplicates the CHECK by design (§3.1 is
-        # the lazy path), so it must duplicate the DISABLING too — leaving one of
-        # the two live would block exactly the path `_load_dep_sidecar` takes, which
-        # is the one that matters.
-        #
-        # The schema check and the seal/digest verification below are UNAFFECTED.
-        #
-        # if hdr.ir_fp:
-        #     want_ir = S.ir_fingerprint_cached()
-        #     if hdr.ir_fp != want_ir:
-        #         raise S.EvirFormatError(
-        #             f"{p}: IR-stamping mismatch — file {hdr.ir_fp}, this compiler "
-        #             f"{want_ir}. A rule that stamps the IR changed; rebuild the "
-        #             f"dependency.")
-        # elif compiler_fp and hdr.compiler_fp != compiler_fp:
-        #     raise S.EvirFormatError(
-        #         f"{p}: compiler mismatch — file {hdr.compiler_fp}, this compiler "
-        #         f"{compiler_fp}. Rebuild the dependency (pre-ir_fp artifact).")
+        # PROVENANCE: as in `serialize.read_evir`, the fingerprints are stamped but not
+        # enforced. The schema check and the seal/digest verification below stay fatal.
         if schema_hash and hdr.schema_hash != schema_hash:
             raise S.EvirFormatError(
                 f"{p}: caller expected schema {schema_hash}, file carries {hdr.schema_hash}"
@@ -295,7 +268,7 @@ class SidecarIndex:
         if (tp[1], tp[2]) != (str(hdr.body_len), hdr.digest):
             raise S.EvirFormatError(f"{p}: head and tail seals DISAGREE — spliced file")
         # The digest binds (schema_hash, compiler_fp, module name, body): a file
-        # copied under another module's name fails here (#76 Phase 4).
+        # copied under another module's name fails here.
         if S._digest(hdr.schema_hash, hdr.compiler_fp, body, hdr.module) != hdr.digest:
             raise S.EvirFormatError(f"{p}: DIGEST MISMATCH — the body was modified.")
 
@@ -305,7 +278,7 @@ class SidecarIndex:
         except Exception as exc:  # noqa: BLE001
             raise S.EvirFormatError(f"{p}: malformed .evir body: {exc}") from exc
 
-        # STRUCTURE, once per artifact (#76 Phase 4). The seals prove the bytes are
+        # STRUCTURE, once per artifact. The seals prove the bytes are
         # what a writer wrote, not that they describe a sane IR — and a forger holds
         # the same compiler. `read_evir` validates; this path did not. The verdict
         # costs a full decode, so a PASS is cached on disk under the key that names
@@ -327,8 +300,8 @@ class SidecarIndex:
         self._kinds = self._codec.kinds
         self._bodies = {}
         self._facts = None
-        # THE METHOD INDEX IS LAZY TOO. §3.1 prices `open` at 145 ms and the full
-        # MethodId index as "a FURTHER 25 ms over 895 methods" — a separate cost,
+        # THE METHOD INDEX IS LAZY TOO. `open` costs about 145 ms and the full
+        # MethodId index "a FURTHER 25 ms over 895 methods" — a separate cost,
         # because a full MethodId carries the signature and building one decodes
         # `params` and `returns`. A consumer that opens a dependency and never
         # asks it anything should pay neither.
@@ -430,7 +403,7 @@ class SidecarIndex:
         that happened; this one says what it actually is.
 
         A full MethodId index costs ~25 ms over 895 methods and showed ZERO key
-        collisions, so §4.3's full-signature key does hold in practice.
+        collisions, so the full-signature key does hold in practice.
         """
         out: dict = {}
         root_kind = self._kind_of(self._tree)
@@ -447,9 +420,9 @@ class SidecarIndex:
                     continue
                 owner_tid = self._owner_tid(host, hk)
                 # EVERY body, keyed as `verify.ir_cfg.member_keys` keys it — the one
-                # enumeration the CFG cache and the walk share (#76 Phase 4). The
-                # index used to read `methods` alone, so a dependency's INIT, extra
-                # INIT, CLEANUP and CONVERSIONS operators were never reachable.
+                # enumeration the CFG cache and the walk share. Reading `methods`
+                # alone would leave a dependency's INIT, extra INIT, CLEANUP and
+                # CONVERSIONS operators unreachable.
                 self._index_constructors_and_cleanup(host, hk, owner_tid, out)
                 members = [
                     m
@@ -474,7 +447,7 @@ class SidecarIndex:
                     # `params_declared=True`: these params ARE a declaration's,
                     # and `facts.method_id_of` — how every reader names a body it
                     # wants — sets the same. Left False, the flag alone made every
-                    # such lookup miss (2026-09-29).
+                    # such lookup miss.
                     mid = _facts.MethodId(
                         owner=owner_tid,
                         name=nm,
@@ -636,7 +609,7 @@ class SidecarIndex:
         return tuple(out)
 
     def foreign_bind(self, name: str):
-        """Does:    decodes the one `FOREIGN BIND` this module declares under `name` (plan Phase 5).
+        """Does:    decodes the one `FOREIGN BIND` this module declares under `name`.
         When:    driver/foreign_resolution.resolve_foreign, once `.headers` has no answer for a
                  bind a dependency's template body calls.
         Expects: name: the bind's name.
@@ -775,7 +748,7 @@ class SidecarIndex:
         a lookup that moves on, the other is a refusal. Collapsing them would
         make every miss look like a reason to stop.
         """
-        # BOTH SIDES OF THE SEAM READ ONE KEY (gh #486): the index is built under
+        # BOTH SIDES OF THE SEAM READ ONE KEY: the index is built under
         # `seam_key`, so the question is asked under it too. A consumer's signature
         # names its OWN instances; this sidecar's names this module's.
         mid = _facts.seam_key(mid)
@@ -813,7 +786,7 @@ class SidecarIndex:
                  body decode).
         When:    verify/escape_flow.make_returns_ref, asking whether a dependency method returns
                  a reference.
-        Expects: mid: a MethodId; both sides are compared under `seam_key` (gh #486).
+        Expects: mid: a MethodId; both sides are compared under `seam_key`.
         Returns: the contract; None when the cache is empty or has no entry for `mid`.
         Mutates: self._contracts, the re-keyed table, on the first lookup against a non-empty
                  cache; self._facts as facts().
@@ -824,7 +797,7 @@ class SidecarIndex:
         if not table:
             return None
         # The contracts were keyed by this module's own build, so they name its
-        # instances by THIS module; `seam_key` both sides (gh #486).
+        # instances by THIS module; `seam_key` both sides.
         if self._contracts is None:
             self._contracts = {_facts.seam_key(k): v for k, v in table.items()}
         return self._contracts.get(_facts.seam_key(mid))
@@ -840,7 +813,7 @@ class SidecarIndex:
         Errors:  never.
 
         Bodies only, deliberately. The method index decodes signatures to build
-        its keys (§3.1 prices that at 25 ms), so counting every constructed
+        its keys (about 25 ms), so counting every constructed
         object would conflate "indexed the file" with "decoded its contents",
         and the second is the cost this class exists to defer.
         """

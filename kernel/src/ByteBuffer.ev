@@ -1,5 +1,5 @@
 /*
- ByteBuffer.ev — immutable opaque binary data container.
+ ByteBuffer.ev — the ByteBuffer class, immutable binary data.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,48 +9,14 @@
 MODULE ENVZN
 
 
-/// Immutable opaque binary data container.
+/// Immutable binary data: bytes whose meaning the language does not
+/// interpret. Choose it for finished binary content; build or edit bytes
+/// with a DynamicByteBuffer, and keep text in a String.
 ///
-/// ByteBuffer is one of four sibling classes in the Envzn text/binary
-/// type system:
-///
-///   - String              — heap, immutable, text                (sibling)
-///   - DynamicString       — heap, mutable, text    (sibling)
-///   - ByteBuffer          — heap, immutable, opaque binary       (this file)
-///   - DynamicByteBuffer   — heap, mutable, binary  (sibling)
-///
-/// PURPOSE
-/// -------
-/// A handle to a chunk of opaque binary data — bytes whose meaning
-/// the language does not interpret. Once constructed the contents
-/// never change; transformations like subBuffer or concat return a
-/// new ByteBuffer. Display in human-readable form goes through
-/// HexCodec.toHex(...) (default separator " ", e.g. "3F 40 6A").
-///
-/// STORAGE
-/// -------
-/// A single INTERNAL `binary[]` field. This lowers
-/// to a contiguous, growable byte buffer
-/// governed by the value-array storage shorthand of
-/// ENVZN_CONSTITUTION.md §10.1. All positional accessors read via
-/// `.data[i]`; appends are high-water-mark assignments at
-/// `.data[.data.length]`.
-///
-/// INDEXING SEMANTICS — BYTES, NOT CODE POINTS
-/// -------------------------------------------
-/// Every positional method indexes in bytes. `length()` and `size()`
-/// both exist and return the same number, because a byte IS the
-/// storage unit; they differ only on the text axis. `buf[i]` returns a
-/// `binary` primitive, not a char. 'binary' is an opaque char, aka
-/// 'unsigned char'.
-///
-/// ERROR-RETURN POLICY
-/// -------------------
-/// One policy, shared with the text axis: `[]` raises a PANIC
-/// IndexOutOfBoundsError, the `find` family is pipe-XOR
-/// `(int64 index | STATUS)` with no -1 sentinel, and everything else
-/// is total.
-///
+/// Every position counts bytes, so length() and size() are the same number,
+/// and `buf[i]` is a `binary`. Transformations return a new ByteBuffer. To
+/// show the bytes, use HexCodec. The error policy matches String: `[]` and a
+/// bad range PANIC, and the find family returns STATUS FAILURE on a miss.
 FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // size()
                                   Cloneable,                    // clone()
                                   Hashable,                     // hash()
@@ -59,56 +25,42 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
                                   Searchable OF ByteBuffer,     // find()
                                   Viewable {                    // view()
 
-    // ── Storage ──────────────────────────────────────────────────────
+    // The bytes. Set once in INIT, never changed.
     PRIVATE binary[] data
 
 
-    /// CLONE — hand-written. Hands the storage straight to the copying
-    /// constructor, which reserves once and bulk-copies.
+    /// Returns a deep copy.
     ///
-    /// It used to build an intermediate `binary[]` byte by byte and hand THAT
-    /// over, which cost two full copies and an extra allocation: once into the
-    /// intermediate, once out of it. That shape made sense when the constructor
-    /// took the array by ownership and adopted the array; under `REFERENCE` the intermediate is
-    /// pure waste, because the constructor was going to copy anyway.
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS ByteBuffer {
         ByteBuffer result := CREATE ByteBuffer(.data)
         RETURN (result)
     }
 
 
-    /// CONSTRUCTORS / CLEANUP
-
+    /// Creates an empty ByteBuffer.
     INIT() {
-        // An IMMUTABLE class sets every field in every INIT (I.K.i(c)): the empty
-        // value-array, length 0.
+        // An IMMUTABLE class sets every field in every INIT (I.K.i(c)).
         .data := CREATE()
     }
 
-    /// Construct from a pre-built byte array, COPYING it. Every internal
-    /// transformation (subBuffer, concat, clone) constructs its result this
-    /// way: build a fresh `binary[]`, hand it to a new ByteBuffer.
-    ///
-    /// `REFERENCE`, not owning: the class allocates its own storage rather
-    /// than adopting the caller's. This was the last owning constructor in the
-    /// text/binary family and the only one that adopted caller memory — every
-    /// other kernel class allocates its own, so the outlier moved rather than
-    /// the pattern. It costs one copy per construction, and buys a uniform rule: 
-    /// handing an array to a constructor never takes it away from you.
-    ///
+    /// Creates a ByteBuffer holding a copy of origin. The caller keeps origin.
     INIT(REFERENCE binary[] origin) {
         .data := CREATE(origin)
     }
 
-    /// Similar to String, we have an owning binary[] for performance
-    /// `length` IS REDUNDANT AND MUST NOT BE REMOVED. 
-    INIT(binary[] origin, int64 length) {
+    /// Creates a ByteBuffer that takes ownership of origin, with no copy.
+    ///
+    /// _length repeats origin.length: it exists only to give this INIT a
+    /// different arity from INIT(REFERENCE binary[]).
+    ///
+    /// Expects: origin is not read again by the caller; it is consumed.
+    INIT(binary[] origin, int64 _length) {
         .data := origin
     }
 
-    /// Copy-construct from another ByteBuffer. One allocation, one bulk copy —
-    /// the element loop this replaced wrote at the high-water mark, so the
-    /// storage reallocated as it filled.
+    /// Creates a ByteBuffer holding a copy of other's bytes.
     INIT(REFERENCE ByteBuffer other) {
         .data := CREATE(other.data)
     }
@@ -116,67 +68,60 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
     CLEANUP { }
 
 
-    /// INSPECTION
+    // Inspection.
 
+    /// Whether the buffer holds no bytes.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (.data.length == 0)
     }
 
-    // #4: `.data.length` is int64 now (a value array's element count). This
-    // surface stays int32 because `size()`/`length()` satisfies `Countable`,
-    // whose declared return is int32 — widening it is an INTERFACE change that
-    // touches every implementer. The narrowing is stated rather than silent: a
-    // RETURN position is checked by nothing, so without the word this would be
-    // exactly the defect W10096 closes one line lower down.
+    /// The number of bytes.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         RETURN (.data.length)
     }
 
-    /// Byte count — the same number `size()` returns. On the byte axis the two
-    /// coincide, because a byte IS the storage unit; on the text axis they
-    /// differ (`String.length()` counts code points, `String.size()` counts
-    /// UTF-8 bytes). Both names exist on all six text/binary classes so a
-    /// caller never has to remember which axis they are holding.
+    /// The number of bytes, the same as size(). Both names exist on every
+    /// text and binary class; only on String and DynamicString do they differ.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64 {
         RETURN (.data.length)
     }
 
-    /// Byte at index `i` — `buf[i]` yields the raw binary. THE element
-    /// accessor: a pipe-XOR `at()` stood beside it until Phase 3, which left
-    /// the byte axis with two ways to read one byte and the text axis with one.
+    /// The byte at index i, read as `buf[i]`.
     ///
-    /// The bounds check lives in the lowered form which
-    /// raises an PANIC IndexOutOfBoundsError out of range, mirroring String's code-point
-    /// operator []. Delegating rather than range-checking here is deliberate:
-    /// the array's PANIC carries the offending index and the bound in its
-    /// message, and this class sits upstream of Formatter, so a PANIC written
-    /// here could only say "out of bounds" with no numbers in it.
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< length().
     OPERATOR [](int64 i) RETURNS binary {
         RETURN (.data[i])
     }
 
 
-    /// COMPARISON
+    // Comparison.
 
-    /// Value equality, delegated to the value array's own `equals`. That is not
-    /// merely shorter: for an element type with a unique object representation
-    /// the array compares with a single length-checked `memcmp` (one SIMD
-    /// compare) where this method used to walk element by element. Measured
-    /// 2026-08-27 at 6x faster on 64 elements and 11-14x from 1K up, with
-    /// identical results across an 8-cell differential matrix — including the
-    /// float guard, since the array deliberately does NOT memcmp an arithmetic
-    /// element type (-0.0 == +0.0, NaN != NaN would come out wrong).
+    /// Whether other holds exactly the same bytes.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD equals(REFERENCE ByteBuffer other) RETURNS boolean {
         RETURN (.data->equals(other.data))
     }
 
-    /// Use the lexicographic comparision below
+    /// Whether this buffer sorts before other, by compareTo.
+    ///
+    /// Fails:   never.
     METHOD isLessThan(REFERENCE ByteBuffer other) RETURNS boolean {
         RETURN (-1 == compareTo(other))
     }
 
-    /// Lexicographic byte comparison: shorter buffer orders before
-    /// a longer one when prefixes match. Returns -1 / 0 / 1.
+    /// Compares byte by byte, as unsigned values; a proper prefix sorts first.
+    ///
+    /// Returns: -1, 0 or 1 as this buffer sorts before, equal to, or after other.
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD compareTo(REFERENCE ByteBuffer other) RETURNS int32 {
         int64 myLen = .data.length
         int64 otherLen = other.data.length
@@ -194,7 +139,6 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
                 RETURN (1)
             }
         }
-        // Bytes match up to minLen; shorter buffer sorts before longer.
         IF myLen < otherLen THEN {
             RETURN (-1)
         }
@@ -205,10 +149,11 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
     }
 
 
-    /// Searchable — first index at which `needle`'s bytes occur in this
-    /// buffer, else FAILURE. Forwards to the one canonical binary scan in
-    /// ByteBufferView: a full-span view over this buffer searches for
-    /// `needle`'s bytes.
+    /// Finds the first occurrence of needle.
+    ///
+    /// Returns: the index where the match begins.
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   STATUS FAILURE when needle does not occur.
     METHOD find(REFERENCE ByteBuffer needle) RETURNS (int64 position | STATUS status) {
         ByteBufferView v := view(0, .data.length)
         IF v->find(needle.data) THEN {
@@ -219,9 +164,11 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (status)
     }
 
-    /// Index of the LAST occurrence of `needle`, pipe-XOR. The mirror of
-    /// `find`, forwarded through a full-span view the same way, so there is
-    /// exactly one byte scan in the kernel.
+    /// Finds the last occurrence of needle.
+    ///
+    /// Returns: the index where the match begins.
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   STATUS FAILURE when needle does not occur.
     METHOD lastIndexOf(REFERENCE ByteBuffer needle) RETURNS (int64 position | STATUS status) {
         ByteBufferView v := view(0, .data.length)
         IF v->lastIndexOf(needle.data) THEN {
@@ -232,8 +179,11 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (status)
     }
 
-    /// B1: index of the first byte that IS a member of `set` (the bytes of
-    /// `set`, treated as a set). Forwards through a full-span view.
+    /// Finds the first byte that is one of the bytes in set.
+    ///
+    /// Returns: the index of that byte.
+    /// Cost:    O(n + k), k the length of set.
+    /// Fails:   STATUS FAILURE when no byte of set occurs.
     METHOD find_first_of(REFERENCE ByteBuffer set) RETURNS (int64 position | STATUS status) {
         ByteBufferView v := view(0, .data.length)
         IF v->find_first_of(set.data) THEN {
@@ -244,7 +194,9 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (status)
     }
 
-    /// B1: index of the first byte that is NOT a member of `set`.
+    /// As find_first_of, for the first byte that is not in set.
+    ///
+    /// Fails:   STATUS FAILURE when every byte is in set.
     METHOD find_first_not_of(REFERENCE ByteBuffer set) RETURNS (int64 position | STATUS status) {
         ByteBufferView v := view(0, .data.length)
         IF v->find_first_not_of(set.data) THEN {
@@ -255,26 +207,29 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (status)
     }
 
-    /// Viewable — a non-owning, bounded window over this buffer's bytes
-    /// without copying. The byte-side analogue of `String.view`.
+    /// Returns a non-owning view of length bytes starting at start.
+    ///
+    /// Expects: the buffer outlives the view.
+    /// Fails:   PANIC IndexOutOfBoundsError when start or length is negative,
+    ///          or the range runs past the end.
     METHOD view(int64 start, int64 length) RETURNS ByteBufferView {
         checkRange(start, length)
         RETURN (CREATE ByteBufferView(.data, start, length))
     }
 
 
-    /// HASHING — same FNV-1a as String, deterministic across runs
+    // Hashing.
 
-    /// FNV-1a 64-bit hash. Matches String.hash() and DynamicString.hash()
-    /// byte-for-byte for identical content, so the three classes hash to the
-    /// same uint64 when carrying the same bytes.
+    /// Returns the 64-bit FNV-1a hash of the bytes, seeded with the standard
+    /// FNV offset basis. The same in every run.
+    ///
+    /// Fails:   never.
     METHOD hash() RETURNS uint64 {
         RETURN (hash(HashConstants.FNV_OFFSET_BASIS_64))
     }
 
-    /// Seeded FNV-1a, the peer of `String.hash(uint64 seed)`. Chaining a seed
-    /// lets a composite key hash its parts in sequence without materialising a
-    /// concatenation.
+    /// As hash(), starting from seed. Passing one part's hash as the next
+    /// part's seed hashes a composite key without joining its parts.
     METHOD hash(uint64 seed) RETURNS uint64 {
         uint64 result = seed
         uint64 prime  = HashConstants.FNV_PRIME_64
@@ -287,9 +242,12 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
 
 
 
-    /// CONTENT LOOKUP
+    // Content lookup.
 
-    /// Empty needle returns true (matches String.contains).
+    /// Whether needle occurs at least once. An empty needle always matches.
+    ///
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   never.
     METHOD contains(REFERENCE ByteBuffer needle) RETURNS boolean {
         IF find(needle, 0) THEN {
             RETURN (TRUE)
@@ -297,6 +255,10 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (FALSE)
     }
 
+    /// Whether the buffer begins with prefix. An empty prefix always matches.
+    ///
+    /// Cost:    O(m), m the prefix length.
+    /// Fails:   never.
     METHOD startsWith(REFERENCE ByteBuffer prefix) RETURNS boolean {
         IF prefix.data.length > .data.length THEN {
             RETURN (FALSE)
@@ -309,6 +271,10 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (TRUE)
     }
 
+    /// Whether the buffer ends with suffix. An empty suffix always matches.
+    ///
+    /// Cost:    O(m), m the suffix length.
+    /// Fails:   never.
     METHOD endsWith(REFERENCE ByteBuffer suffix) RETURNS boolean {
         int64 suffixLen = suffix.data.length
         int64 myLen = .data.length
@@ -324,9 +290,11 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (TRUE)
     }
 
-    /// First-occurrence index at or after `fromIndex`. Pipe-XOR:
-    /// FAILURE on out-of-range `fromIndex` or when `needle` does not
-    /// occur from that point onward.
+    /// As find, starting the search at fromIndex; a negative fromIndex counts
+    /// as 0. An empty needle matches at fromIndex.
+    ///
+    /// Fails:   STATUS FAILURE when fromIndex is above length(), or needle does
+    ///          not occur from there on.
     METHOD find(REFERENCE ByteBuffer needle, int64 fromIndex) RETURNS (int64 position | STATUS s) {
         int64 start = fromIndex
         IF start < 0 THEN {
@@ -338,8 +306,6 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
             RETURN (s)
         }
         int64 needleLen = needle.data.length
-        // Empty needle matches at the start position by convention
-        // (the text-axis peer StringView.find agrees: empty needle -> 0).
         IF needleLen == 0 THEN {
             position = start
             RETURN (position)
@@ -366,8 +332,11 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (s)
     }
 
-    /// Non-overlapping occurrence count. Empty needle returns 0
-    /// (avoids infinite-match scenario).
+    /// Counts the non-overlapping occurrences of needle. An empty needle
+    /// counts 0.
+    ///
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   never.
     METHOD count(REFERENCE ByteBuffer needle) RETURNS int64 {
         int64 result = 0
         int64 needleLen = needle.data.length
@@ -400,18 +369,14 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
     }
 
 
-    /// SLICING / CONCATENATION
+    // Slicing and joining.
 
-    /// Copy a contiguous slice into a fresh ByteBuffer. `start` is inclusive,
-    /// `length` is a byte count. TOTAL, and the exact peer of
-    /// `String.substring`: a bad range is a precondition violation — a
-    /// programming error — so it raises a PANIC, the same category as `[]`.
-    /// `length == 0` yields an empty buffer and is not an error.
+    /// Returns a new ByteBuffer of length bytes starting at start, like
+    /// String.substring. A length of 0 gives an empty buffer.
     ///
-    /// This returned pipe-XOR `(ByteBuffer | STATUS)` until Phase 3, which made
-    /// a caller slicing a buffer write an IF where the same caller slicing a
-    /// String writes none. A recoverable outcome is a search that misses; a
-    /// caller asking for bytes that were never there is a bug in the caller.
+    /// Cost:    O(length).
+    /// Fails:   PANIC IndexOutOfBoundsError when start or length is negative,
+    ///          or the range runs past the end.
     METHOD subBuffer(int64 start, int64 length) RETURNS ByteBuffer {
         checkRange(start, length)
         binary[] piece := CREATE(length)
@@ -422,8 +387,7 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (result)
     }
 
-    /// Range precondition for the slicing methods — the byte-axis twin of
-    /// `String.checkRange`, down to the accepted `length == 0`.
+    /// Panics with IndexOutOfBoundsError unless start and length name a range inside the buffer.
     PRIVATE METHOD checkRange(int64 start, int64 length) {
         int64 n = .data.length
         boolean bad = FALSE
@@ -436,8 +400,11 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         }
     }
 
-    /// Concatenation. Returns a fresh ByteBuffer; receivers
-    /// unchanged. operator + pending — see Bug #57.
+    /// Returns a new ByteBuffer of these bytes followed by other's; neither
+    /// changes.
+    ///
+    /// Cost:    O(n + m), m the length of other.
+    /// Fails:   never.
     METHOD concat(REFERENCE ByteBuffer other) RETURNS ByteBuffer {
         binary[] joined := CREATE(.data.length + other.data.length)
         int64 myLen = .data.length
@@ -451,32 +418,24 @@ FINAL IMMUTABLE CLASS ByteBuffer IMPLEMENTS Countable,                    // siz
         RETURN (result)
     }
 
-    /// Yield a value-iterator over the bytes. The iterator copies the
-    /// bytes into its own storage at construction — it is fully
-    /// independent of this buffer for its whole lifetime.
+    /// Returns an iterator over the bytes, first to last.
+    ///
+    /// Expects: the buffer outlives the iterator.
+    /// Fails:   never.
     METHOD iterator() RETURNS ByteBufferIterator {
         RETURN (CREATE ByteBufferIterator(.data, 0, .data.length))
     }
 
-    /// Non-owning REFERENCE to the underlying `binary[]` storage. The
-    /// receiver retains ownership; the returned reference is valid
-    /// for the receiver's lifetime per §11.6 lifetime elision. The
-    /// canonical use is at a FOREIGN BIND call site that needs to
-    /// expose the byte storage to a C function without copying.
+    /// The bytes themselves, without a copy, typically to pass to a FOREIGN
+    /// BIND function.
+    ///
+    /// Returns: a reference valid while the buffer lives.
+    /// Fails:   never.
     METHOD data() RETURNS REFERENCE binary[] {
         RETURN (.data)
     }
 
-    // Why no `METHOD toString() RETURNS String` here: it would add
-    // the dependency edge `ByteBuffer → String` to the kernel-class
-    // topo sort, which already carries `String → ByteBuffer /
-    // DynamicByteBuffer` (via `String.toByteBuffer()`). The two-way
-    // edge closes a structural cycle the kernel-include generator
-    // can't break cleanly. The canonical text form is still
-    // produced — `Convert->toHex(bb)` — and used by `Formatter` as
-    // its HEX_SPACED default render (stdio-spec §4.4.1). If a real
-    // `ByteBuffer.toString()` is ever needed (e.g., implementing
-    // `Printable`), the `String.toByteBuffer()` edge would have to
-    // move out to a free function on Convert first.
+    // There is no toString(): ByteBuffer does not depend on String. For
+    // text, use HexCodec, which Formatter also uses for a binary argument.
 
 }

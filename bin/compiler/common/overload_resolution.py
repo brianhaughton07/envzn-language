@@ -1,15 +1,16 @@
-# compiler/common/overload_resolution.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/overload_resolution.py — which overload a call names, by conversion cost
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """Overload resolution: which method a call with these argument types names, by the
 cost of the conversions each candidate needs. Read by the analyzer and by build_ir,
-so it lives in common/; moved out of analyze/support.py in Phase 6 of 11 of the
-compiler stage restructure (experiment E3), unchanged.
+so it lives in common/.
 
-Both sides are RESOLVED types (Phase 8 of 11, steps 11–16): an argument type is the
+Both sides are RESOLVED types: an argument type is the
 caller's resolved expression type, and a candidate's declared parameter TypeRef is
 resolved through the `resolve` the caller passes — in the callee's scope, which only
 the caller holds. The rule itself reads the same facts it read from the TypeRefs
@@ -65,10 +66,10 @@ def resolve_overload(candidates, arg_types, resolve):
              silent guess resolve_overload_strict exists to replace.
     Errors:  none of its own; an error raised by `resolve` propagates.
 
-    Bug #57 overload-by-arg-type resolution, extracted (R2, 2026-06-01) so the
-    emitter's FINAL-method inliner overload pick and its method-return-type lookup
-    shared one implementation instead of duplicating it. Head names only: it cannot
-    tell `Column[int64]` from `Column[float64]` (see _type_names_match).
+    Overload-by-arg-type resolution, in one place so the emitter's FINAL-method
+    inliner overload pick and its method-return-type lookup share one implementation
+    instead of duplicating it. Head names only: it cannot tell `Column[int64]` from
+    `Column[float64]` (see _type_names_match).
     """
     # No method of that name at all: there is nothing to pick.
     if not candidates:
@@ -142,7 +143,7 @@ def resolve_overload_strict(
     _literal_cost), an implicit primitive widening (_widening_cost), or a lens. Costs
     are (out-of-family slots, lens distance, total width), summed over the arguments
     and compared lexicographically: an exact match beats every widening, a nearer lens
-    beats a farther one, and two lenses at one distance stay AMBIGUOUS (gh #510). An
+    beats a farther one, and two lenses at one distance stay AMBIGUOUS. An
     array and a scalar whose heads agree never fit each other.
 
     A single candidate resolves WITHOUT checking argument types, because there is no
@@ -240,9 +241,9 @@ def resolve_overload_strict(
             # This is NOT sibling-mixing. A typed int64 VARIABLE still never
             # matches an int32 parameter — int32 and int64 are distinct types and
             # stay so. Only a literal moves, only within its own numeric family,
-            # and only when its value fits. Same rule as `_literal_adopts`
-            # (expr_typing.py:2038, 2026-08-24), whose own words are "a typed
-            # variable never adopts anything".
+            # and only when its value fits. Same rule as expr_typing's
+            # `_literal_adopts` (it delegates to `literal_types.adopts`): "a typed
+            # variable never adopts".
             if argument_index < len(argument_expressions) and _literal_fits(
                 argument_expressions[argument_index], parameter_type
             ):
@@ -256,7 +257,7 @@ def resolve_overload_strict(
             # lattice of I.J.iii.c, `primitives.widens_to`: same-signedness integer
             # to a wider one, any integer to a float, float32 to float64 — never a
             # sign change). When the argument widens into several overloads, the
-            # widening that changes least wins (Brian, 2026-11-13): staying in the
+            # widening that changes least wins: staying in the
             # family beats leaving it, then the narrowest target. A `uint32` into
             # `(int64 | uint64 | float32 | float64)` takes `uint64`; `int64` is not
             # in the running at all, a sign change being explicit.
@@ -271,7 +272,7 @@ def resolve_overload_strict(
                 cost[0] += widening[0]
                 cost[2] += widening[1]
                 continue
-            # A class reaching a parameter typed as one of its lenses (gh #510).
+            # A class reaching a parameter typed as one of its lenses.
             distance = (
                 lens_distance(argument_type, parameter_type) if lens_distance is not None else None
             )
@@ -294,8 +295,8 @@ def resolve_overload_strict(
         # reporting that as ambiguous would flag `abs(-5)`, which compiles and
         # runs today. The adoption rule already says which slot wins: the
         # literal's family is settled first by the decimal point, and within
-        # that family it takes the SMALLEST width that holds its value (Brian,
-        # 2026-08-27/28). Widening out of the family is what is left when the
+        # that family it takes the SMALLEST width that holds its value.
+        # Widening out of the family is what is left when the
         # family offers no slot — never something width can argue for.
         cheapest_cost = min(costs)
         # A unique cheapest slot is the adoption rule's answer; a tie stays ambiguous below.
@@ -313,7 +314,7 @@ def resolve_overload_strict(
     # "No overload takes 3 arguments" is decidable from the DECLARATION alone —
     # it needs no type reasoning, it cannot be wrong, and it is check (b).
     # "An overload takes 1 argument but not one of THAT type" needs the full
-    # assignability rule (docs/CONVERSIONS.md) and is check (c), which is not
+    # assignability rule and is check (c), which is not
     # live yet. Reporting the second as the first is how a correct call gets
     # rejected: `append((v RSHIFT 8) BAND 0xFF)` has the right arity and a
     # provably-masked argument, and only check (c) can judge it.
@@ -323,9 +324,9 @@ def resolve_overload_strict(
         return None, Resolution.WRONG_ARITY
     # A NO_MATCH is a hard error, so it may only be reported when every
     # candidate was actually COMPARABLE. If any candidate takes an unbound type
-    # parameter, this call cannot be judged until #76 monomorphization binds it
+    # parameter, this call cannot be judged until monomorphization binds it
     # — that is UNDECIDABLE, and reporting it as a mismatch would reject correct
-    # generic code (Brian, 2026-08-28: templates get their own pass, later).
+    # generic code (templates get their own pass).
     if any(
         _mentions_type_param(_parameter_type(parameter, resolve), type_params)
         for candidate in candidates
@@ -418,7 +419,7 @@ def _widening_cost(argument_type, parameter_type) -> "tuple[int, int] | None":
     Errors:  never.
 
     Same shape as _literal_cost and compared the same way, so the widening that
-    changes least wins (Brian, 2026-11-13): staying in the family beats leaving it,
+    changes least wins: staying in the family beats leaving it,
     then the narrowest target.
     """
     argument_name = _canon(head_name(argument_type) or "")
@@ -451,7 +452,7 @@ def _literal_cost(expr, param_type) -> tuple[int, int]:
     Fails:   never.
     Errors:  never.
 
-    Two decisions in order, and the ORDER is the rule (Brian, 2026-08-28):
+    Two decisions in order, and the ORDER is the rule:
 
       1. **Family is decided first, by the decimal point.** A literal written
          with one is a float, full stop; one written without is an int. The
@@ -539,7 +540,7 @@ def _literal_fits(expr, param_type) -> bool:
         and isinstance(getattr(expr, "expr", None), (*INTEGER_LITERALS, FloatLit))
     ):
         expr = expr.expr
-    # Every fixed-width integer or float widens into `number` (CONVERSIONS §2g), so
+    # Every fixed-width integer or float widens into `number`, so
     # a numeric literal fits a `number` slot whatever its value. `_literal_cost`
     # ranks it out of family, so a fixed-width slot that holds the value still wins.
     if parameter_primitive.kind == "number":

@@ -45,6 +45,7 @@ from compiler.common.ast_nodes import (
     UnsafeStmt,
     VarDecl,
     VarRef,
+    restamp_nids,
     type_by_nid,
 )
 
@@ -55,6 +56,16 @@ OPAQUE = "opaque"
 
 
 def _span_like(node, src):
+    """Does:    copies the source position (file, line, column, end line and end column) from one
+             node to another.
+    When:    _opaque_call and the nested helpers of rewrite_opaque_boundaries, for every node they
+             build.
+    Expects: node: the new node. src: the node it stands in for.
+    Returns: `node`.
+    Mutates: node: each position attribute both nodes carry.
+    Fails:   skips an attribute either node lacks.
+    Errors:  never.
+    """
     for f in ("source_file", "col", "end_line", "end_col", "line"):
         if hasattr(src, f) and hasattr(node, f):
             setattr(node, f, getattr(src, f))
@@ -62,10 +73,25 @@ def _span_like(node, src):
 
 
 def _opaque_call(method: str, handle, arg, at):
-    """`opaque[H]->method(arg)`. `handle` is H's TypeRef as the program already
-    resolved it (a FOREIGN parameter's type, a value's recorded type) — a fresh
-    bare name would carry no module, and the instancer refuses such an argument."""
-    recv = _span_like(OpaqueReceiver(type_arg=copy.deepcopy(handle)), at)
+    """Does:    builds the call `opaque[H]->method(arg)`.
+    When:    rewrite_opaque_boundaries' helpers: rewrite_args (`peek`), wrap_value and walk_list
+             (`wrap`).
+    Expects: method: `wrap` or `peek`. handle: H's TypeRef as the program already resolved it (a
+             FOREIGN parameter's type, a value's recorded type) — a fresh bare name would carry no
+             module, and the instancer refuses such an argument. arg: the argument expression. at:
+             the node whose position the call takes.
+    Returns: the new MethodCallExpr on an OpaqueReceiver holding a deep copy of handle, with
+             fresh nids; a `peek` call also carries `opaque_type_arg`.
+    Mutates: nothing outside the new nodes.
+    Fails:   never.
+    Errors:  never.
+
+    Only a marked `peek` is routed (methods._opaque_route), so the developer's surface stays `wrap`
+    / `unwrap`.
+    """
+    # A copy gets nids of its own: an inherited nid would be a second node under the
+    # same identity, which the verdict ledger refuses.
+    recv = _span_like(OpaqueReceiver(type_arg=restamp_nids(copy.deepcopy(handle))), at)
     call = _span_like(MethodCallExpr(obj=recv, method=method, args=[arg], used_arrow=True), at)
     if method == "peek":
         # Marked as the compiler's own: only a marked `peek` is routed, so the
@@ -75,7 +101,24 @@ def _opaque_call(method: str, handle, arg, at):
 
 
 def rewrite_opaque_boundaries(program: "Program") -> None:
-    """Rewrite each UNSAFE handle conversion in place (see the header)."""
+    """Does:    rewrites each UNSAFE conversion between an `opaque` and a typed C handle into an
+             `opaque[H]->wrap` / `->peek` call, and each LOAD of a C handle into an opaque through a
+             typed local (see the file header).
+    When:    analyze/driver.analyze_program and analyze_single_file, after run 1 typed the values
+             and before the method instancer.
+    Expects: program: the Program run 1 analyzed, carrying `symbols`, `expr_types` and `foreigns`.
+    Returns: nothing.
+    Mutates: program: the bodies of every class's INITs, methods and CLEANUP are rewritten in place,
+             with compiler-named `_ev_load_<n>` locals inserted around a LOAD call.
+    Fails:   does nothing when the program declares no typed C handle. A LOAD deeper than a
+             statement's own expression (an IF condition) gets no typed local or wrap back:
+             peek_everywhere discards the record, though rewrite_args still renames the argument.
+    Errors:  never.
+
+    The expression-type table read is the TypeRef one, not the resolved one (Phase 8 of 11): this is
+    a tree REWRITE, and the handle's TypeRef is copied into the node it builds — a writer's read, as
+    `expr_typing`'s are.
+    """
     tables = getattr(program, "symbols", None)
     # The TypeRef table, not the resolved one (Phase 8 of 11): this is a tree
     # REWRITE, and the handle's TypeRef is copied into the node it builds
@@ -88,10 +131,28 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
     counter = [0]
 
     def type_name(e) -> str | None:
+        """Does:    reads the name of an expression's recorded type.
+        When:    is_opaque.
+        Expects: e: an expression node.
+        Returns: the type's name; None when the expression has no recorded type.
+        Mutates: nothing.
+        Fails:   returns None for an untyped expression.
+        Errors:  never.
+        """
         t = type_by_nid(expr_types, e)
         return getattr(t, "name", None) if t is not None else None
 
     def handle_of(e):
+        """Does:    finds the typed C handle an expression's value is: its recorded type, or a
+                 FOREIGN call's BIND return type.
+        When:    wrap_value.
+        Expects: e: an expression node.
+        Returns: the handle's TypeRef; None when the value is not one of the program's typed C
+                 handles.
+        Mutates: nothing.
+        Fails:   returns None for any other value.
+        Errors:  never.
+        """
         t = type_by_nid(expr_types, e)
         fd = foreign_call(e)
         if fd is not None:
@@ -99,15 +160,45 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
         return t if getattr(t, "name", None) in handles else None
 
     def is_opaque(e) -> bool:
+        """Does:    tells whether an expression's recorded type is `opaque`.
+        When:    rewrite_args, for each argument of a FOREIGN call.
+        Expects: e: an expression node.
+        Returns: True for an opaque value.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return type_name(e) == OPAQUE
 
     def foreign_call(e):
+        """Does:    finds the BIND behind a `FOREIGN::f(...)` call.
+        When:    handle_of and rewrite_args.
+        Expects: e: any node.
+        Returns: the program's foreign declaration named by the call; None for anything else, or a
+                 name the program does not BIND.
+        Mutates: nothing.
+        Fails:   returns None for a node that is not a FOREIGN call.
+        Errors:  never.
+        """
         if isinstance(e, MethodCallExpr) and isinstance(e.obj, VarRef) and e.obj.name == "FOREIGN":
             return binds.get(e.method)
         return None
 
     def rewrite_args(call, after: list) -> None:
-        """Peek an opaque passed to a C handle; LOAD into one through a typed local."""
+        """Does:    peeks an opaque passed to a C handle parameter, and LOADs into an opaque field
+                 or local through a typed local.
+        When:    walk_list, on a statement's own call; peek_everywhere, on a call deeper in an
+                 expression.
+        Expects: call: a MethodCallExpr. after: the list the LOAD temporaries are recorded in.
+        Returns: nothing.
+        Mutates: call.args: an opaque argument becomes `opaque[H]->peek(arg)`, or for a LOAD
+                 parameter a VarRef to a new `_ev_load_<n>`; after: one ("decl", name, H, target)
+                 per LOAD; the shared counter.
+        Fails:   does nothing for a call that is not FOREIGN; skips an argument that is not opaque,
+                 a parameter that is not a handle, and a LOAD from anything but an opaque field or
+                 local.
+        Errors:  never.
+        """
         fd = foreign_call(call)
         if fd is None:
             return
@@ -131,9 +222,18 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
             call.args[i] = _span_like(VarRef(name=tmp), a)
 
     def peek_everywhere(node, after: list) -> None:
-        """Every FOREIGN call inside an expression, at any depth (`(FOREIGN::f(.db)
-        == 0)`), has its opaque arguments read for it. Statement lists are not
-        entered: walk_list reaches those with their own UNSAFE state."""
+        """Does:    gives every FOREIGN call inside an expression, at any depth (`(FOREIGN::f(.db)
+                 == 0)`), its opaque arguments read for it.
+        When:    walk_list, over each statement's fields (all but `type`) inside UNSAFE; itself,
+                 recursively.
+        Expects: node: an AST value: a node, a list, or anything else. after: the list rewrite_args
+                 records LOADs in (walk_list passes a fresh one it does not read).
+        Returns: nothing.
+        Mutates: the arguments of each FOREIGN call it reaches, through rewrite_args.
+        Fails:   stops at a statement list (walk_list reaches those with their own UNSAFE state), a
+                 TypeRef, a non-dataclass value, and a field holding a statement or clause.
+        Errors:  never.
+        """
         if isinstance(node, list):
             if is_stmt_list(node):
                 return
@@ -152,12 +252,31 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
                 peek_everywhere(v, after)
 
     def wrap_value(value, target_is_opaque: bool):
+        """Does:    wraps a typed C handle stored into an opaque.
+        When:    walk_list, for a VarDecl's initializer, a field assignment and a local assignment.
+        Expects: value: the stored expression. target_is_opaque: whether the target is declared
+                 `opaque`.
+        Returns: `opaque[H]->wrap(value)`; None when the target is not opaque or the value is not a
+                 handle.
+        Mutates: nothing.
+        Fails:   returns None when no wrap is needed.
+        Errors:  never.
+        """
         h = handle_of(value)
         if target_is_opaque and h is not None:
             return _opaque_call("wrap", h, value, value)
         return None
 
     def is_stmt_list(v) -> bool:
+        """Does:    tells whether a value is a non-empty list of statements or declarations.
+        When:    peek_everywhere and descend.
+        Expects: v: any value.
+        Returns: True for a list whose first item is a dataclass whose class name ends in Stmt or
+                 Decl.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (
             isinstance(v, list)
             and bool(v)
@@ -166,9 +285,18 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
         )
 
     def descend(node, field_types: dict, local_types: dict, in_unsafe: bool) -> None:
-        """Rewrite every statement list a statement holds — directly (a loop's
-        body, an ELSE), or inside a clause node (`IfStmt.if_clause`, the ELIF and
-        WHEN / MATCH arms, which are `…Clause` nodes holding a `body`)."""
+        """Does:    rewrites every statement list a statement holds: directly (a loop's body, an
+                 ELSE), or inside a clause node (`IfStmt.if_clause`, the ELIF and WHEN / MATCH arms,
+                 which are `…Clause` nodes holding a `body`).
+        When:    walk_list, after each statement; itself, for clause nodes.
+        Expects: node: a statement or clause. field_types: the class's field name -> type name.
+                 local_types: the method's local name -> type name. in_unsafe: whether the enclosing
+                 code is UNSAFE.
+        Returns: nothing.
+        Mutates: node: each nested statement list is replaced by its rewritten copy.
+        Fails:   does nothing for a node with no statement list.
+        Errors:  never.
+        """
         for f in dataclasses.fields(node) if dataclasses.is_dataclass(node) else ():
             v = getattr(node, f.name, None)
             if is_stmt_list(v):
@@ -185,6 +313,22 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
                     descend(cl, field_types, local_types, in_unsafe)
 
     def walk_list(stmts, field_types: dict, local_types: dict, in_unsafe: bool) -> list:
+        """Does:    rewrites one statement list: inside UNSAFE, wraps handles stored into opaques,
+                 peeks opaques passed to C handles, and surrounds a LOAD call with its typed local
+                 and the wrap back.
+        When:    rewrite_opaque_boundaries, for each body; descend, for nested lists; itself, for an
+                 UNSAFE block's body.
+        Expects: stmts: the statement list, or None. field_types: the class's field name -> type
+                 name. local_types: the method's local name -> type name. in_unsafe: whether the
+                 list sits inside UNSAFE.
+        Returns: the new statement list; a LOAD statement becomes `H _ev_load_<n>` (H a copy
+                 with fresh nids), the statement, then `target := opaque[H]->wrap(_ev_load_<n>)`.
+        Mutates: the statements in place (their values, arguments and `op`); local_types: each
+                 VarDecl's type; the shared counter.
+        Fails:   outside UNSAFE only nested lists are visited; a chained assignment is not
+                 rewritten.
+        Errors:  never.
+        """
         out: list = []
         for st in stmts or []:
             loads: list = []
@@ -236,7 +380,7 @@ def rewrite_opaque_boundaries(program: "Program") -> None:
                 out.append(
                     _span_like(
                         VarDecl(
-                            type=copy.deepcopy(h),
+                            type=restamp_nids(copy.deepcopy(h)),
                             name=tmp,
                             init=cast(Any, None),
                             op="=",

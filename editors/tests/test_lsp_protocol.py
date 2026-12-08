@@ -162,9 +162,12 @@ class TestLifecycle(unittest.TestCase):
 class TestEndToEnd(unittest.TestCase):
     """The Phase 2 acceptance criterion, driven exactly as an editor drives it."""
 
-    SRC = ('MODULE acc\n\nCLASS Main {\n    INIT() { }\n\n'
-           '    METHOD start(String[] argv) RETURNS (int32 code) {\n'
-           '        int32 x = "hi"\n        RETURN (0)\n    }\n}\n')
+    # The entry point is named in the manifest and its class IMPLEMENTS TaskStarter;
+    # the old `entrypoint.json` beside it now stops the build at E9032 before the
+    # type error this test is about.
+    SRC = ('MODULE acc\n\nCLASS Main IMPLEMENTS TaskStarter {\n'
+           '    METHOD start() RETURNS STATUS {\n'
+           '        int32 x = "hi"\n        RETURN (SUCCESS)\n    }\n}\n')
 
     def setUp(self):
         sys.path.insert(0, str(LSP))
@@ -179,8 +182,7 @@ class TestEndToEnd(unittest.TestCase):
         (self.work / "Main.ev").write_text(self.SRC)
         (self.work / "acc.json").write_text(json.dumps(
             {"name": "acc", "version": "0.1.0", "target": "executable",
-             "language_version": "2.0"}))
-        (self.work / "entrypoint.json").write_text('{"class": "Main"}')
+             "language_version": "2.0", "entrypoint": "acc::Main::start"}))
         self._shutil = shutil
         self.proc = subprocess.Popen(
             [sys.executable, str(LSP / "server.py")],

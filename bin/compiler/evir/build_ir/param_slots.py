@@ -25,8 +25,7 @@
 #                           `_resolve_varref`; this pass only brings a SYNTHESIZED
 #                           assignment (built with no resolver in hand) into line
 #
-#   WHAT COUNTS (translate REQUEST_param_reassigned.md; boundary ruled by Brian,
-#   2026-10-13). A parameter is `reassigned` when the body
+#   WHAT COUNTS. A parameter is `reassigned` when the body
 #     - assigns it: an `IrAssign` whose destination is the parameter, as a bare
 #       name or as the root of a chain (`p.x = v`), with any operator;
 #     - binds it as an existing-name slot of an `IrMultiAssign` (`p, q = f()`);
@@ -67,9 +66,18 @@ _IN_PLACE = (TypeKind.STRUCT, TypeKind.VALUE_CLASS)
 
 
 def _storage_root(e):
-    """The node whose OWN storage the lvalue `e` lies in: `e` itself, or — for a
-    field read — the object it is a field of, for as long as that object is held
-    by value. Stops at the first link that goes through a pointer or an index."""
+    """Does:    finds the node whose OWN storage the lvalue `e` lies in: `e` itself, or, for a field
+             read, the object it is a field of, for as long as that object is held by value.
+    When:    written_params, on the operand of each IrAddressOf.
+    Expects: e: an lvalue expression.
+    Returns: the innermost object reached through IrFieldRead links whose object's type is a
+             STRUCT or a VALUE CLASS; it stops at the first link that goes through a pointer or
+             an index, or whose object has no type, and returns `e` itself when it is not a field
+             read.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     while isinstance(e, ir.IrFieldRead):
         t = getattr(e.obj, "type", None)
         if t is None or t.kind not in _IN_PLACE:
@@ -79,12 +87,30 @@ def _storage_root(e):
 
 
 def _is_param_ref(e, names) -> bool:
+    """Does:    tests whether `e` is a read of one of the named parameters.
+    When:    written_params, on an address's storage root; _stamp_stmt's `read`, on each
+             expression.
+    Expects: e: an IR expression. names: a set of parameter names.
+    Returns: True for an IrVarRef bound PARAM whose name is in `names`; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return isinstance(e, ir.IrVarRef) and e.binding is ir.Binding.PARAM and e.name in names
 
 
 def written_params(body, names) -> set:
-    """The subset of `names` (a carrier's parameter names) that `body` writes or
-    takes the address of. See the module header for what counts."""
+    """Does:    finds the subset of a carrier's parameter names that `body` writes or takes the
+             address of. See the module header for what counts.
+    When:    _stamp_carrier, once per body-carrying declaration.
+    Expects: body: a tuple of IR statements, or None. names: the carrier's parameter names.
+    Returns: a set of names: each a non-self-rooted IrAssign's destination root, each
+             existing-name slot of an IrMultiAssign, and each parameter whose own storage an
+             IrAddressOf takes (through _storage_root). Empty when `names` or `body` is empty.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: set = set()
     if not names:
         return out
@@ -103,10 +129,27 @@ def written_params(body, names) -> set:
 
 
 def _stamp_stmt(s, names, written):
-    """`s` with every read of a written parameter stamped, and every assignment to
-    a parameter labelled PARAM."""
+    """Does:    returns `s` with every read of a written parameter stamped `reassigned`, and every
+             assignment to a parameter labelled PARAM.
+    When:    _stamp_carrier, on each top-level statement of a body.
+    Expects: s: an IR statement. names: all the carrier's parameter names. written: the subset
+             written_params found.
+    Returns: the stamped statement, or `s` itself when nothing changed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
 
     def read(e):
+        """Does:    stamps one read of a written parameter as `reassigned`.
+        When:    map_exprs, bottom-up on every expression of the statement.
+        Expects: e: an IR expression.
+        Returns: a copy with `reassigned=True` when `e` reads a parameter in `written` that is
+                 not yet stamped; otherwise `e` itself.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if _is_param_ref(e, written) and not e.reassigned:
             return dc.replace(e, reassigned=True)
         return e
@@ -116,9 +159,17 @@ def _stamp_stmt(s, names, written):
 
 
 def _stamp_assigns(node, names):
-    """Bring every `IrAssign` under `node` whose destination is a parameter to
-    `binding=PARAM`. Source-lowered ones arrive that way; a synthesized one was
-    built without a resolver and defaulted to LOCAL."""
+    """Does:    brings every IrAssign under `node` whose destination is a parameter to
+             `binding=PARAM`. Source-lowered ones arrive that way; a synthesized one was built
+             without a resolver and defaulted to LOCAL.
+    When:    _stamp_stmt, after the reads are stamped; itself, for each child node.
+    Expects: node: an IR node. names: the carrier's parameter names.
+    Returns: the node with its children rebuilt and, for a non-self-rooted LOCAL IrAssign to a
+             name in `names`, the PARAM binding; `node` itself when nothing changed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     changes = {}
     for field_name in child_field_names(type(node)):  # only fields that can hold a node
         v = getattr(node, field_name)
@@ -141,8 +192,17 @@ def _stamp_assigns(node, names):
 
 
 def _stamp_carrier(c):
-    """One body-carrying declaration: an `IrMethod`, an `IrInit`, or an
-    `IrConversionOp` (whose single parameter is `from_param`)."""
+    """Does:    stamps one body-carrying declaration: an IrMethod, an IrInit, or an IrConversionOp
+             (whose single parameter is `from_param`).
+    When:    _map_decls, on each node _is_carrier accepts.
+    Expects: c: the carrier.
+    Returns: a copy with its stamped body and, for each written parameter, `reassigned=True` on
+             the IrParam (on `from_param` for a conversion); `c` itself when it has no
+             parameters, no body, or nothing changed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     single = isinstance(c, ir.IrConversionOp)
     params = (c.from_param,) if single else c.params
     names = frozenset(p.name for p in params)
@@ -163,6 +223,15 @@ def _stamp_carrier(c):
 
 
 def _is_carrier(n) -> bool:
+    """Does:    tests whether a declaration node carries a body over parameters.
+    When:    _map_decls, on each declaration-layer node.
+    Expects: n: an IR node.
+    Returns: True for an IrConversionOp, and for any node with a `body` attribute whose `params`
+             is a tuple of IrParam (an empty tuple counts); False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(n, ir.IrConversionOp):
         return True
     ps = getattr(n, "params", None)
@@ -172,8 +241,18 @@ def _is_carrier(n) -> bool:
 
 
 def _map_decls(node):
-    """Walk the DECLARATION layer only — a statement or an expression is a
-    carrier's business, never a carrier itself, so the walk stops there."""
+    """Does:    walks the DECLARATION layer only and stamps each carrier it reaches: a statement or
+             an expression is a carrier's business, never a carrier itself, so the walk stops
+             there.
+    When:    stamp_param_slots, on each node of the module's tuple fields; itself, for each
+             child.
+    Expects: node: an IR node.
+    Returns: the stamped carrier, or the node with its children rebuilt; `node` itself for a
+             statement or expression, or when nothing changed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(node, (ir.IrExpr, ir.IrStmt)):
         return node
     if _is_carrier(node):
@@ -193,10 +272,18 @@ def _map_decls(node):
 
 
 def stamp_param_slots(root: "IrModule") -> "IrModule":
-    """Stamp `IrParam.reassigned`, `IrVarRef.reassigned` and the PARAM binding of
-    an assignment's destination across every body in `root`. Deps are not
-    rewritten: they are already-lowered signatures and their own build stamped
-    them."""
+    """Does:    stamps `IrParam.reassigned`, `IrVarRef.reassigned` and the PARAM binding of an
+             assignment's destination across every body in `root`.
+    When:    build_ir, right after coerce_stamp, the last pass that builds or wraps an
+             expression, so no read is minted unstamped behind it.
+    Expects: root: the IrModule.
+    Returns: a copy of the module with its tuple fields rebuilt, or `root` itself when nothing
+             changed. Deps are not rewritten: they are already-lowered signatures and their own
+             build stamped them.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     # `Any`-valued on purpose: the fields rewritten are whichever of IrModule's
     # declaration tuples hold a carrier, chosen by reflection, and mypy checks a
     # `**dict` against EVERY field of the dataclass (its `name: str` included).

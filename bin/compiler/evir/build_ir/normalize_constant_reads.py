@@ -23,26 +23,27 @@
 # move-assignment operator, and dies in CLANG — a C++ error naming a C++ type,
 # from Envzn source that reads perfectly well. Data/CsvSource.ev hit it twice.
 #
-# THE THREE OWNING EDGES (deliberately the same three normalize_reference_sources
-# walks, for the same reason — they are where a value's ownership is decided):
+# THE FOUR OWNING STATEMENT EDGES (the owning counterparts of the three
+# normalize_reference_sources walks, plus the cell store — they are where a
+# value's ownership is decided):
 #   • IrLet(DEEP).init         — `T x := someConstant`
 #   • IrAssign(DEEP).value     — `x := someConstant` / `.field := someConstant`
 #   • IrIndexAssign(DEEP).value — `arr[i] := someConstant` (the CELL store; a
 #     FieldAccess-terminated target lowers to IrAssign above, not to this node)
 #   • IrReturn.value           — returning a CONSTANT by value
 #
-# An IDENTITY STATIC (serde design §4.2 A13) is the same case: `IDENTITY(…)` lowers
+# An IDENTITY STATIC is the same case: `IDENTITY(…)` lowers
 # to an `IrStaticValue`, one read-only instance every use shares, so a read of it —
 # or of a field or element inside it — that lands on an owning edge is a copy:
 # `Identity id := IDENTITY(P)`, `String n := IDENTITY(P).name`. A move would gut the
 # instance for every later reader (and in C++ it is `std::move` of a `const&`).
 #
-# THE FOURTH EDGE — AN OWNING ARGUMENT (Phase 8c). A call or CREATE argument at a
+# THE ARGUMENT EDGE — AN OWNING ARGUMENT. A call or CREATE argument at a
 # parameter that OWNS (plain mode, I.K param modes) takes ownership exactly as the
 # statement edges do: `takeString(IDENTITY(P).name)`, `CREATE Holder(K)`,
-# `h->keep(Names.NAME)`. Before 8c nothing duplicated it, and the argument was the
-# shared instance's own handle — a copy of `_ev_unique<String>` from a `const&`,
-# which clang rejects (a CLASS constant is stopped earlier, by the analyzer's
+# `h->keep(Names.NAME)`. Left unduplicated, the argument would be the shared
+# instance's own handle — a copy of `_ev_unique<String>` from a `const&`, which
+# clang rejects (a CLASS constant is stopped earlier, by the analyzer's
 # field-move check). It needs the callee's resolved parameters, and so the
 # dependencies' lowered methods: `normalize_constant_args` runs after the deps are
 # lowered and before the shape passes, which then see its IrDuplicate as they see
@@ -84,7 +85,16 @@ _OWNING_KINDS = (
 
 
 def _is_owned_constant(e) -> bool:
-    """A bare read of a CONSTANT binding whose type is owned."""
+    """Does:    tests whether `e` is a bare read of a CONSTANT binding whose type is owned.
+    When:    _is_shared_read, for every candidate value on an owning edge.
+    Expects: e: an IR expression, or None.
+    Returns: True for an IrVarRef with binding CONSTANT whose type is a bare (not wrapper)
+             CLASS, INTERFACE, VALUE_CLASS, TYPE_PARAM or GROUP; False otherwise, including
+             for None and for a read with no type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not isinstance(e, ir.IrVarRef):
         return False
     if getattr(e, "binding", None) is not ir.Binding.CONSTANT:
@@ -99,10 +109,20 @@ _VALUE_COPY_KINDS = (TypeKind.PRIMITIVE, TypeKind.ENUM)
 
 
 def _is_static_read(e) -> bool:
-    """A read of an `IrStaticValue` (A13) — the static itself, or a field / element
-    path into it — whose value is owned, so taking it would MOVE. The static is a
-    read-only instance every later `IDENTITY(…)` shares: like a CONSTANT, the one
-    legal answer in an owning position is a copy."""
+    """Does:    tests whether `e` reads an `IrStaticValue`: the static itself, or a
+             field / element path into it, whose value is owned, so taking it would MOVE.
+    When:    _is_shared_read, for every candidate value on an owning edge.
+    Expects: e: an IR expression, or None.
+    Returns: True when `e` has a type that is not PRIMITIVE or ENUM and, after peeling any
+             IrFieldRead / IrIndex / IrProvenReadAt chain, roots at an IrStaticValue;
+             False otherwise, including for None and for a read with no type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The static is a read-only instance every later `IDENTITY(…)` shares: like a
+    CONSTANT, the one legal answer in an owning position is a copy.
+    """
     t = getattr(e, "type", None)
     if t is None or t.kind in _VALUE_COPY_KINDS:
         return False
@@ -113,13 +133,33 @@ def _is_static_read(e) -> bool:
 
 
 def _is_shared_read(e) -> bool:
+    """Does:    tests whether `e` is a read of shared, read-only storage that an owning edge
+             must copy: an owned CONSTANT or an IDENTITY static.
+    When:    _walk_body, on each owning statement edge, and _dup_args, on each argument at
+             an owning parameter.
+    Expects: e: an IR expression, or None.
+    Returns: True when _is_owned_constant or _is_static_read is True; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _is_owned_constant(e) or _is_static_read(e)
 
 
 def constant_borrow_bridge(e):
-    """The VALUE_REF->BORROW bridge for a value-stored CLASS constant, shared
-    with lower_expr's EXPLICIT `DUPLICATE` lowering so both spellings get the
-    same answer. Returns `e` unchanged when no bridge is needed."""
+    """Does:    builds the VALUE_REF->BORROW bridge for a value-stored CLASS constant: the
+             constant's address.
+    When:    _dup, for an implicit duplicate; _dup_args, for a CLASS constant at a
+             borrowing parameter; and lower_expr's EXPLICIT `DUPLICATE` lowering, so both
+             spellings get the same answer.
+    Expects: e: an IR expression, or None.
+    Returns: an IrAddressOf over `e`, with `e`'s type and span, when `e` is an IrVarRef
+             with binding CONSTANT whose type is a CLASS or INTERFACE; otherwise `e`
+             unchanged.
+    Mutates: nothing.
+    Fails:   returns `e` unchanged when no bridge is needed.
+    Errors:  never.
+    """
     t = getattr(e, "type", None)
     if (
         isinstance(e, ir.IrVarRef)
@@ -132,8 +172,17 @@ def constant_borrow_bridge(e):
 
 
 def _dup(e):
-    """Wrap the CONSTANT read in the node the explicit operator already builds —
-    plus the VALUE_REF→BORROW bridge a value-stored CLASS constant needs.
+    """Does:    wraps a shared read in the IrDuplicate the explicit `DUPLICATE` operator
+             builds, plus the VALUE_REF->BORROW bridge a value-stored CLASS constant needs.
+    When:    _walk_body, on an owning statement edge, and _dup_args, on an argument at an
+             owning parameter.
+    Expects: e: a read that _is_shared_read accepts.
+    Returns: a new IrDuplicate carrying `e`'s type and span, whose value is `e` or, for a
+             CLASS / INTERFACE constant, the address of `e` (constant_borrow_bridge). Its
+             value_shape is not stamped here.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     A class-level `CONSTANT String` is emitted as a lazy accessor returning
     `const String&` — a bare VALUE — while every other String binding is the owning handle
@@ -160,6 +209,17 @@ def _dup(e):
 
 
 def _walk_body(body):
+    """Does:    wraps each shared read on an owning statement edge of a body in an
+             IrDuplicate: a DEEP IrLet's init, a DEEP IrAssign's or IrIndexAssign's value,
+             and an IrReturn's value, then recurses into every nested body.
+    When:    normalize_constant_reads and _map_method, for every INIT, extra INIT, method
+             and cleanup body; and itself, through _rebuild_nested, for nested scopes.
+    Expects: body: a tuple of IR statements, or None / empty.
+    Returns: the rewritten body as a new tuple; `body` itself when it is None or empty.
+    Mutates: nothing; changed statements are rebuilt with dataclasses.replace.
+    Fails:   never.
+    Errors:  never.
+    """
     if not body:
         return body
     out = []
@@ -183,13 +243,32 @@ def _walk_body(body):
 
 
 def _map_method(m):
+    """Does:    runs _walk_body over one method's body.
+    When:    normalize_constant_reads, for each class and namespace method.
+    Expects: m: an IrMethod.
+    Returns: `m` unchanged when it has no body; otherwise a copy carrying the rewritten body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     body = getattr(m, "body", None)
     return m if body is None else dc.replace(m, body=_walk_body(body))
 
 
 def normalize_constant_reads(root: "IrModule") -> "IrModule":
-    """Wrap every owning-position CONSTANT read in an IrDuplicate, across every
-    class + namespace method / INIT / cleanup body."""
+    """Does:    wraps every CONSTANT or IDENTITY-static read on an owning statement edge in
+             an IrDuplicate, across every class and namespace method, INIT, extra INIT and
+             cleanup body.
+    When:    build_ir (evir/build_ir/driver.py), immediately after the root module is
+             lowered and before every stamping and normalization pass, so the IrDuplicate
+             it inserts is treated exactly like one an explicit `DUPLICATE` produced.
+    Expects: root: the lowered root IrModule.
+    Returns: a new IrModule with the rewritten classes, and the rewritten namespaces when
+             the module has any.
+    Mutates: nothing; the module is rebuilt with dataclasses.replace.
+    Fails:   never.
+    Errors:  never.
+    """
     new_classes = tuple(
         dc.replace(
             c,
@@ -216,6 +295,15 @@ def normalize_constant_reads(root: "IrModule") -> "IrModule":
 
 
 def _param_at(params, i: int):
+    """Does:    finds the declared parameter an argument at position `i` binds to.
+    When:    _dup_args, for each argument of a call or CREATE.
+    Expects: params: the callee's declared IrParams. i: the argument's index.
+    Returns: params[i] when it exists; else the last parameter when it is variadic; else
+             None.
+    Mutates: nothing.
+    Fails:   returns None for an argument past the last non-variadic parameter.
+    Errors:  never.
+    """
     if i < len(params):
         return params[i]
     if params and getattr(params[-1], "variadic", False):
@@ -224,8 +312,19 @@ def _param_at(params, i: int):
 
 
 def _dup_args(node, params, u):
-    """`node` with each shared read at an OWNING parameter duplicated, and each CLASS
-    constant at a borrowing parameter passed by address."""
+    """Does:    duplicates each shared read passed at an OWNING parameter, and passes each
+             CLASS constant at a borrowing parameter by address.
+    When:    normalize_constant_args, for each IrCall and IrCreate.
+    Expects: node: an IrCall or IrCreate. params: its callee's declared IrParams, or None
+             when unresolved. u: the TypeUniverse, for stamping the new IrDuplicate's
+             value_shape.
+    Returns: `node` itself when there are no params, no arguments, or no argument changed;
+             otherwise a copy with the new arguments.
+    Mutates: nothing.
+    Fails:   returns `node` unchanged for an unresolved callee (params None); an argument
+             with no matching parameter is left as it is.
+    Errors:  never.
+    """
     if not params or not node.args:
         return node
     new = []
@@ -246,13 +345,34 @@ def _dup_args(node, params, u):
 
 
 def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrModule":
-    """Duplicate every CONSTANT / IDENTITY-static read passed to an OWNING parameter
-    of a method call or a CREATE, across every class + namespace body. The callee's
-    parameters are resolved as `normalize_arg_ops` resolves them; an unresolved
-    callee is left as it is."""
+    """Does:    duplicates every CONSTANT / IDENTITY-static read passed to an OWNING
+             parameter of a method call or a CREATE, and passes a CLASS constant at a
+             borrowing parameter by address, across every class and namespace body.
+    When:    build_ir (evir/build_ir/driver.py), after the deps are lowered and
+             stamp_pipe_subscripts has run, before normalize_borrow_transitions and the
+             other shape passes.
+    Expects: root: the root IrModule. deps: the lowered dependency IrModules, or None.
+             u: the TypeUniverse.
+    Returns: the rewritten IrModule; an unchanged method or body keeps its identity.
+    Mutates: nothing; changed nodes are rebuilt with dataclasses.replace.
+    Fails:   an unresolved callee is left as it is.
+    Errors:  never.
+
+    The callee's parameters are resolved as `normalize_arg_ops` resolves them
+    (shape_queries.resolve_params / resolve_init_params).
+    """
     idx = sq.index_methods((root, *(deps or ())))
 
     def fn(node):
+        """Does:    rewrites the arguments of one IrCreate or IrCall against its callee's
+                 resolved parameters.
+        When:    map_exprs, bottom-up over every expression in a body walk visits.
+        Expects: node: an IR expression.
+        Returns: _dup_args's result for an IrCreate or IrCall; any other node unchanged.
+        Mutates: nothing.
+        Fails:   an unresolved callee comes back unchanged.
+        Errors:  never.
+        """
         if isinstance(node, ir.IrCreate):
             return _dup_args(node, sq.resolve_init_params(node, idx), u)
         if isinstance(node, ir.IrCall):
@@ -260,12 +380,31 @@ def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrMod
         return node
 
     def walk(body):
+        """Does:    applies fn to every expression of every statement in a body.
+        When:    method, for each body, and normalize_constant_args for each cleanup body.
+        Expects: body: a tuple of IR statements, or None / empty.
+        Returns: `body` itself when it is None, empty, or no statement changed; otherwise
+                 the new tuple.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if not body:
             return body
         out = tuple(map_exprs(s, fn) for s in body)
         return body if all(x is y for x, y in zip(out, body)) else out
 
     def method(m):
+        """Does:    runs walk over one method's (or INIT's) body.
+        When:    normalize_constant_args, for each INIT, extra INIT, class method and
+                 namespace method.
+        Expects: m: an IrMethod.
+        Returns: `m` itself when it has no body or its body is unchanged; otherwise a copy
+                 carrying the new body.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         body = getattr(m, "body", None)
         if body is None:
             return m

@@ -1,8 +1,5 @@
 /*
- FileError.ev — kernel error class. Thrown by File / Path methods on
- I/O failure. Examples: file not found, permission denied, disk full,
- directory creation failed, recursive remove encountered an
- undeletable entry.
+ FileError.ev — the FileError class, raised by File and Path on an I/O failure.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -12,11 +9,10 @@
 MODULE ENVZN
 
 
-/// Kernel error class. Thrown by File / Path methods on I/O failure. Examples: file not found, permission denied, disk full, directory creation failed, recursive remove encountered an undeletable entry.
-///
-/// Subclass of Error; adds no new fields — the type name itself is the
-/// discriminant for RECOVER dispatch.
+/// The error for an I/O failure, such as a missing file, a refused permission or a full
+/// disk. File and Path report their own failures as STATUS FAILURE instead.
 CLASS FileError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

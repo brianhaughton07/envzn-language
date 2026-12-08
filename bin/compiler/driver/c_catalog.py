@@ -4,12 +4,12 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""The driver's half of the C catalog check (c-signature-catalog-design.md §3).
+"""The driver's half of the C catalog check.
 
 `<module>/build/c-catalog.json` is made before evc runs: by epm, by `make kernel`, and
 by every harness that invokes evc on a module. evc only reads it. A module build that
-finds no catalog, one it cannot read, or one of an older schema stops with E9064
-(Brian, 2026-10-20). The analyzer compares each FOREIGN BIND with it
+finds no catalog, one it cannot read, or one of an older schema stops with E9064.
+The analyzer compares each FOREIGN BIND with it
 (`analyze/foreign_bind_diagnostics.check_against_c_catalog`).
 
 `EV_C_CATALOG=report` is the census switch: the analyzer records its findings rather
@@ -29,14 +29,34 @@ CENSUS_HEADER = ("module", "file", "line", "name", "rule", "code", "position", "
 
 
 def catalog_path(folder: Path) -> Path:
+    """Does:    names the file a module's C catalog lives in: `<folder>/build/c-catalog.json`.
+    When:    load_c_catalog, reading the catalog, and _refuse, naming it in the E9064 detail.
+    Expects: folder: the module's folder.
+    Returns: the path; whether the file exists is not checked.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return folder / "build" / "c-catalog.json"
 
 
 def _refuse(folder: Path, manifest, why: str) -> None:
+    """Does:    stops a module build whose C catalog is missing, unreadable or of another schema,
+             and tells the developer how to make it.
+    When:    load_c_catalog, on each of its three refusals.
+    Expects: folder: the module's folder. manifest: the module's manifest; its `name` names
+             the manifest file the diagnostic points at. why: what is wrong, as a clause.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E9064 inside a CES session (the evc CLI), fatal, so the build fails. Outside
+             one, a ValueError whose message starts `E9064`.
+    """
     path = catalog_path(folder)
     detail = (
-        f"{path}: {why}. It is made before evc runs (epm build, make kernel); "
-        f"make it with `python3 epm/tools/c_catalog.py {folder} --force`"
+        f"{path}: {why}. epm build and make regenerate it before every build, so evc was "
+        f"run without them; build through `epm build`, or run "
+        f"`python3 epm/tools/c_catalog.py {folder}` first"
     )
     # Reported only inside a CES session (the evc CLI), where report_fatal stops the build.
     if ces._ces:
@@ -45,7 +65,18 @@ def _refuse(folder: Path, manifest, why: str) -> None:
 
 
 def load_c_catalog(folder: Path, manifest) -> None:
-    """Load the module's catalog onto `manifest`, or stop the build with E9064."""
+    """Does:    reads the module's C catalog onto `manifest`, or stops the build with E9064.
+    When:    driver/module_build.compile_module, after the manifest is read and before any
+             file is parsed, so every FOREIGN BIND can be checked against the catalog.
+    Expects: folder: the module's folder. manifest: its loaded manifest.
+    Returns: nothing.
+    Mutates: manifest.c_catalog, set to the parsed catalog; manifest.c_catalog_report, True
+             when the environment variable EV_C_CATALOG is `report`.
+    Fails:   never; each failure is an error.
+    Errors:  E9064 (through _refuse) when the file is absent, cannot be read or parsed, is
+             not a JSON object, or carries a `schema` other than this compiler's SCHEMA; it
+             is fatal, so the build fails. Outside a CES session, a ValueError instead.
+    """
     path = catalog_path(folder)
     if not path.is_file():
         _refuse(folder, manifest, "no C catalog")
@@ -58,15 +89,29 @@ def load_c_catalog(folder: Path, manifest) -> None:
         _refuse(
             folder,
             manifest,
-            f"the C catalog is schema {found}; this compiler reads schema {SCHEMA}. "
-            f"Delete it and rebuild",
+            f"the C catalog is schema {found}; this compiler reads schema {SCHEMA}",
         )
     manifest.c_catalog = catalog
     manifest.c_catalog_report = os.environ.get("EV_C_CATALOG", "") == "report"
 
 
 def write_census(folder: Path, manifest) -> None:
-    """In report mode, write every finding as one row of the module's census."""
+    """Does:    in report mode, writes every C catalog finding as one tab-separated row of
+             `<folder>/build/c-catalog-census.tsv`, under a header row.
+    When:    driver/module_build.compile_module, after the module's source set is checked.
+    Expects: folder: the module's folder. manifest: its manifest, already through
+             load_c_catalog, with `c_catalog_findings` as (file, line, finding) rows.
+    Returns: nothing.
+    Mutates: creates `<folder>/build/` if needed and overwrites the census file.
+    Fails:   does nothing when the census switch (`EV_C_CATALOG=report`) is off. A finding
+             whose file lies outside `folder` keeps its path as given rather than a
+             relative one.
+    Errors:  none of its own; an OSError writing the file propagates.
+
+    The module column is the catalog's own `module`, falling back to the manifest name. The
+    position column is empty for no index, `return` for a negative one, else the index;
+    tabs and newlines in the detail become spaces so a row stays one line.
+    """
     if not manifest.c_catalog_report:
         return
     module = (manifest.c_catalog or {}).get("module", manifest.name)

@@ -6,8 +6,7 @@
 
 """Finding a module's `.ev` source files, in parse order, and keeping every one of them
 inside the project (E9052). A build concern rather than a parse one, so it lives in the
-driver; the parse driver receives the list. Moved out of module_driver.py in Phase 4 of
-11 of the compiler stage restructure."""
+driver; the parse driver receives the list."""
 
 from __future__ import annotations
 
@@ -17,9 +16,19 @@ from compiler.driver.dependencies import _reject_escaping_read
 
 
 def _collect_ev_files(folder: Path) -> list[Path]:
-    """Return .ev files in parse order: the three grouping files first
-    (interfaces.ev → enums.ev → structs.ev), then the per-class files
-    alphabetically.
+    """Does:    lists a module's `.ev` source files in parse order: interfaces.ev, enums.ev,
+             structs.ev first, then the rest alphabetically.
+    When:    driver/module_build.py, before parsing a module; the kernel path relies on it
+             too (driver/kernel_paths.py).
+    Expects: folder: the module folder. Its sources sit in `<folder>/src/` when that
+             directory exists, otherwise in the folder itself.
+    Returns: the files as Paths; empty when the scanned directory holds no `.ev` file. Only
+             names starting with a letter are kept.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E9052, fatal, so the build fails, when the scanned directory or any file in it
+             resolves outside `folder` (_reject_escaping_read); a ValueError instead when no
+             CES engine is live.
 
     Discovery is single-level (a flat glob, never recursive). New-layout modules
     keep their sources under `<folder>/src/`; if that directory exists the glob
@@ -30,12 +39,11 @@ def _collect_ev_files(folder: Path) -> list[Path]:
     Editor crud is filtered: Emacs lockfiles (`.#name`), Emacs autosaves
     (`#name#`), and dotfiles (`.foo`) all have `.ev` substrings or suffixes
     that would otherwise be picked up by the glob. Real source files start
-    with a letter per §17 naming rules, so a leading `[A-Za-z]` filter is
-    safe.
+    with a letter per the I.N.g naming rules, so a leading letter filter is safe.
 
-    #36a: contained against `folder`, and the DIRECTORY check is not redundant
-    with the file check — `is_dir()` returns true THROUGH a symlink, so a
-    symlinked `src/` moves the entire scan outside the module while every file
+    The scan is contained against `folder`, and the DIRECTORY check is not
+    redundant with the file check — `is_dir()` returns true THROUGH a symlink, so
+    a symlinked `src/` moves the entire scan outside the module while every file
     it yields still looks like a child of `scan_dir`. A per-file check alone
     passes all of them. Both checks run BEFORE `read_text()` at the call site,
     so an escaping file is never opened — that is the security property; the

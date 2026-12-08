@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/analyze/shared_class_diagnostics.py — SHARED CLASS monitor contract +
-# SHARED MUTABLE REFERENCE referent gate (V1 Part H, 2026-05-28)
+# SHARED MUTABLE REFERENCE referent gate (V1 Part H)
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -45,9 +45,19 @@ _EXPOSING_FIELD_MODIFIERS = {"PUBLIC", "SHARED", "PROTECTED"}
 
 
 def _base_name(name: str) -> str:
-    """Strip a generic tail: `Foo[T]` / `Foo<T>` → `Foo`."""
+    """Does:    strips a type name's generic tail: `Foo[T]` / `Foo<T>` -> `Foo`.
+    When:    diagnose_shared_classes, matching IMPLEMENTS edges and field types against class
+             names.
+    Expects: name: a type name as written, possibly "".
+    Returns: the bare name; "" for ""; a template instance's generated name unchanged, since
+             an instance keeps its whole name (declaration_key). A `ns::` prefix
+             is kept.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if template_names.is_instance_name(name):
-        return name  # M1 (§6.3.1): an instance keeps its whole name — declaration_key
+        return name  # an instance keeps its whole name — declaration_key
     if not name:
         return ""
     for sep in ("[", "<"):
@@ -57,14 +67,43 @@ def _base_name(name: str) -> str:
 
 
 def _fire(code: int, src: str, line: int, msg: str, at=None) -> None:
+    """Does:    reports a fatal diagnostic and ends the pass.
+    When:    diagnose_shared_classes, on the first broken SHARED CLASS rule.
+    Expects: code: the diagnostic number. src, line: its location. msg: the message used when
+             no CES engine is active. at: the node to span, or None.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E<code> through the CES engine, which never returns: RecoverableError below the
+             --max-errors cap, so later errors are still collected, and SystemExit at it.
+             With no engine, a ValueError carrying msg and the code.
+    """
     if ces._ces:
         ces._ces.report_fatal(code, src, line, at=at)
     raise ValueError(f"line {line}: {msg} (E{code})")
 
 
 def diagnose_shared_classes(program: "Program") -> None:
-    """Walk `program.classes` enforcing the SHARED CLASS monitor contract
-    (E2115/E2116) and the SHARED MUTABLE REFERENCE referent rule (E2117)."""
+    """Does:    enforces the SHARED CLASS monitor contract and the SHARED MUTABLE REFERENCE
+             referent rule, and vouches the proofs each positive branch earns.
+    When:    the analyzer pipeline's `shared_class_diagnostics` pass (pipeline_definition);
+             also the obligation-applicability test.
+    Expects: program: the analyzed Program; its `symbols` tables, when present, resolve a
+             dependency's class.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through _vouch: SHARED_SHAPE on a SHARED CLASS that
+             implements Shareable, keeps every data field PRIVATE and has no field needing
+             16-byte alignment (E3049's own test); SHARED_REFERENCE_TARGET on a SHARED MUTABLE
+             REFERENCE field whose referent is a SHARED CLASS.
+    Fails:   does nothing for a program with no SHARED CLASS and no SHARED MUTABLE REFERENCE.
+             A referent from a dependency is never rejected, only vouched when its `.headers`
+             entry carries the SHARED marker.
+    Errors:  E2115 for a SHARED CLASS without IMPLEMENTS Shareable; E2116 for a non-CONSTANT
+             field that is not PRIVATE (a bare field is public by default, so it counts);
+             E2117 for a SHARED MUTABLE REFERENCE
+             field whose in-program referent is not a SHARED CLASS. Each is fatal, so the build
+             fails.
+    """
     src = getattr(program, "source_file", "")
     in_program = {c.name for c in program.classes}
 
@@ -83,8 +122,8 @@ def diagnose_shared_classes(program: "Program") -> None:
                 if getattr(f, "is_constant", False):
                     continue  # CONSTANT is immutable — no mutation hazard.
                 mods = set(getattr(f, "modifiers", None) or [])
-                # A BARE field is public by default and exposed too (I.K.ii (e)); until
-                # 2026-11-30 only the named modifiers counted, so `int32 count` passed.
+                # A BARE field is public by default and exposed too (I.K.ii (e)), so
+                # `int32 count` counts as much as a field with a named modifier.
                 exposed = (
                     bool(mods & _EXPOSING_FIELD_MODIFIERS)
                     or getattr(f, "is_internal", False)
@@ -99,7 +138,7 @@ def diagnose_shared_classes(program: "Program") -> None:
                         f"PRIVATE — a monitor exposes no mutable field",
                         at=f,
                     )
-            # The positive branch (Phase 9 of 11, step 4): Shareable, every data field
+            # The positive branch: Shareable, every data field
             # PRIVATE (both checked above, fatally), and no field needing 16-byte
             # alignment (E3049's own test, read here rather than repeated).
             from compiler.analyze.shared_layout_diagnostics import _decl_index, _overaligned_field
@@ -137,7 +176,17 @@ def diagnose_shared_classes(program: "Program") -> None:
 
 
 def _vouch(program, node, claim_name: str) -> None:
-    """Vouch `claim_name` on `node` from a rule's positive branch, where it is owed."""
+    """Does:    vouches `claim_name` on `node` from a rule's positive branch, where it is owed.
+    When:    diagnose_shared_classes, for SHARED_SHAPE and SHARED_REFERENCE_TARGET.
+    Expects: program: the Program, possibly carrying a verdict_ledger. node: the ClassDecl or
+             field. claim_name: an attribute name in acceptance.obligations.
+    Returns: nothing.
+    Mutates: the verdict ledger, recording the claim against `node` with source
+             "shared_class".
+    Fails:   does nothing when there is no ledger, `node` has no entry, or the entry does not
+             owe the claim.
+    Errors:  none of its own; an error from vouch propagates.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(node) or not ledger.entry_of(node).owes(claim_name):
         return

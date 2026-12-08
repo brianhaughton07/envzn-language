@@ -1,17 +1,16 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/common/type_resolution.py — TypeRef -> ResolvedType resolution + TypeUniverse construction (the keystone flag-soup fold, IR_DESIGN §3).
-# ────────────────────────────────────────────────────────────────────────────
+# compiler/common/type_resolution.py — TypeRef -> ResolvedType resolution and
+# TypeUniverse construction (the keystone flag-soup fold).
+#
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Moved here from compiler/evir/build_ir/type_resolution.py in Phase 8 of 11 of the
-# compiler stage restructure (step 1). The analyzer resolves every type before any
-# rule reads it, and the analyzer may import nothing from a later stage, so the
-# resolver lives in `common/`, which every stage may read. It depends on nothing but
-# `common/`: the two name helpers it used to borrow from `build_ir/support.py` moved
-# with it, and `support.py` now reads them from here.
-#
+# The analyzer resolves every type before any rule reads it, and the analyzer may
+# import nothing from a later stage, so the resolver lives in `common/`, which every
+# stage may read. It depends on nothing but `common/`; `build_ir/support.py` reads
+# its two name helpers (`_bare_type_name`, `_instance_parents`) from here.
+# ────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 from compiler.common import primitives
@@ -78,8 +77,7 @@ def _bare_type_name(s):
 
 
 def _instance_parents(decl) -> set:
-    """Does:    collects the EXTENDS targets RETARGET pointed at a template instance
-             (#76 §6.4).
+    """Does:    collects the EXTENDS targets RETARGET pointed at a template instance.
     When:    no caller in the compiler. build_ir/support.py re-exports it and
              tests/test_type_resolution_home.py checks the re-export.
     Expects: decl: a declaration carrying `extends_refs` and/or `extends_ref`.
@@ -103,9 +101,9 @@ def _instance_parents(decl) -> set:
 # A class is a value-class (emits as a bare stack value, not `_ev_unique<T>`) when
 # it is declared `VALUE CLASS` (the parser sets `class_kind = VALUE_CLASS`, surfaced
 # as `decl.is_value_class`), when it IMPLEMENTS the `ValueClass` marker, or when it
-# is a value-class-backed PRIMITIVE (number/complex). No hardcoded name list — the
-# former DynamicString/DynamicByteBuffer carve-out is now their `VALUE CLASS`
-# declaration (2026-06-24).
+# is a value-class-backed PRIMITIVE (number/complex). No hardcoded name list —
+# DynamicString/DynamicByteBuffer are value classes by their own `VALUE CLASS`
+# declaration.
 
 
 # The void family + the bare `_cxx*` reserved names that classify as CXX_RESERVED.
@@ -115,7 +113,7 @@ _VOID_NAMES = frozenset({"void", "Void", "VOID"})
 _CXX_PARAMETRIC = frozenset({"_cxxsetiter", "_cxxmapiter"})
 
 
-# Derived from the kernel (2026-09-15): `Iterator` plus every INTERFACE that
+# Derived from the kernel: `Iterator` plus every INTERFACE that
 # reaches it through EXTENDS/IMPLEMENTS. The hand-written list this replaces
 # named `ReversibleIterator` and `RandomAccessIterator` — NEITHER IS DECLARED
 # ANYWHERE IN THE KERNEL — and disagreed with its own sibling copy in
@@ -141,12 +139,12 @@ def _iterator_interfaces() -> frozenset:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# resolve_typeref — THE keystone relocation (IR_DESIGN §3): the dual-purpose,
+# resolve_typeref — THE keystone relocation: the dual-purpose,
 # flag-laden `ast_nodes.TypeRef` folded ONCE into a frozen, structural
 # `ResolvedType` wrapper tree. Pure structural + a kind-classifier that delegates
 # to `primitives` + the `TypeUniverse` (never re-derives the analyzer's universe).
 #
-# Precedence mirrors emit/type_lowering.py:lower_storage + lower_reference:
+# Precedence mirrors cxx_emit/type_lowering's lower_storage + lower_reference:
 #   REFERENCE  (is_reference / is_mutable_reference — lower_reference, outermost)
 #     └─ SSO_ARRAY (is_sso+fixed_dims) | FIXED_ARRAY (fixed_dims) | ARRAY (is_array)
 #        | OPTIONAL (is_optional)        — container wrappers, mutually exclusive
@@ -161,8 +159,9 @@ _ADJECTIVE_MAP = {
 
 
 # UNSAFE.HANDLE / UNSAFE.MUTEX / UNSAFE.CONDVAR — primitive newtypes over
-# their C++ lowering (`void*` for HANDLE, `_UnsafeHandle<T>` for the typed two). Mirrors type_lowering._UNSAFE_PRIM_CPP (the lowering side);
-# keep the two in sync.
+# their C++ lowering (`void*` for HANDLE, `_UnsafeHandle<T>` for the typed two).
+# Mirrors cxx_emit/type_lowering._UNSAFE_PRIM_CPP (the lowering side); keep the
+# two in sync.
 _UNSAFE_PRIM_NAMES = frozenset({"HANDLE", "MUTEX", "CONDVAR"})
 
 
@@ -220,8 +219,7 @@ def declared_name_id(name: str, declared_in) -> TypeId:
 
 
 def reference_id(name: str, declaring_module, declared_in, names_declared_by_module) -> TypeId:
-    """Does:    mints the id a name written INSIDE a declaration refers to (Phase 8 of 11,
-             step 2).
+    """Does:    mints the id a name written INSIDE a declaration refers to.
     When:    supertype_edge_id, for an unqualified edge ref, and _build_type_universe, for
              each GROUP member.
     Expects: name: a bare type name. declaring_module: the module that declares the
@@ -243,8 +241,8 @@ def reference_id(name: str, declaring_module, declared_in, names_declared_by_mod
 
 
 def supertype_edge_id(reference, declaring_module, declared_in, names_declared_by_module) -> TypeId:
-    """Does:    mints the id an EXTENDS / IMPLEMENTS ref names: THE edge rule (Phase 8 of 11,
-             step 5), for the universe and the IR alike.
+    """Does:    mints the id an EXTENDS / IMPLEMENTS ref names: THE edge rule, for the
+             universe and the IR alike.
     When:    _build_type_universe (its _edge_id), build_ir's _Builder._edge_id, and
              supertype_edges.edge_table_key.
     Expects: reference: a supertype ref with `name`, and optionally `namespace` and
@@ -258,7 +256,7 @@ def supertype_edge_id(reference, declaring_module, declared_in, names_declared_b
     - a ref RETARGET pointed at a template instance (`origin` set) names the instance
       by its own key, which is never bare-normalised;
     - a qualified ref names the module its namespace names, as
-      `TypeUniverse.type_id(name, namespace)` mints it (Bug #315);
+      `TypeUniverse.type_id(name, namespace)` mints it;
     - an unqualified ref resolves in its declaring module first (`reference_id`).
 
     The ref's type arguments stay off the edge: a TypeId has no slot for them."""
@@ -266,9 +264,9 @@ def supertype_edge_id(reference, declaring_module, declared_in, names_declared_b
         return declared_name_id(reference.name, declared_in)
     namespace = getattr(reference, "namespace", None)
     if namespace:
-        # The namespace stays in the C++-qualifier slot, as `type_id` keeps it; it is
-        # not part of a TypeId's identity.
-        return TypeId(reference.name, namespace, namespace)
+        # A module qualifier names the declaring module: the id is the declaration's
+        # own, namespace None, as `type_id` mints it.
+        return TypeId(reference.name, None, namespace)
     return reference_id(reference.name, declaring_module, declared_in, names_declared_by_module)
 
 
@@ -285,9 +283,8 @@ def _symbol_table_declarations(sym, kind_table: str) -> list:
     Errors:  never.
 
     The bare table holds a dependency's declaration only when no local one of the
-    same name shadows it (Bug #301), and never a dependency STRUCT's nested GROUP /
-    ENUM. Until Phase 8 step 6b a joined `ns::Name` key held those too; the
-    `(module, name)` index (`declarations_by_module`) holds them now, written in the
+    same name shadows it, and never a dependency STRUCT's nested GROUP / ENUM. The
+    `(module, name)` index (`declarations_by_module`) holds those, written in the
     same order, so it is read first and the bare table supplies only what it alone
     holds."""
     seen: set[int] = set()
@@ -323,17 +320,17 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
     emitter re-derives in its __init__ today (singleton/abstract/value-class/iterator/…)
     are resolved here, ONCE, onto the *Info records.
 
-    46a scope: kind tables + flags + the three closures. `constants` is left
+    Scope: kind tables + flags + the three closures. `constants` is left
     empty — resolve_typeref records a fixed-array `Dim(const_name=…)` verbatim and
-    the const→value resolution happens at LOWERING (step 49), so the universe does
-    not need it yet. `foreign_types` IS populated (Bug #204) from
+    the const→value resolution happens at LOWERING, so the universe does not
+    need it. `foreign_types` IS populated from
     `program.foreign_type_binds` so a FOREIGN_TYPE handle classifies
     FOREIGN_CONCRETE/FOREIGN_OPAQUE and lowers to its `cpp_pointee *`."""
     sym = program.symbols
     parametric = getattr(sym, "parametric", {}) or {}
 
     # PROVENANCE. `SymbolTables.declared_in` has always recorded which module declared
-    # each type (symbols.py:309) — build_ir simply never threaded it into TypeId, so
+    # each type — build_ir simply never threaded it into TypeId, so
     # every TypeId carried `module=None` and TypeId's own promise ("two same-named
     # types from different modules never collide") was FALSE. `_tid` is now the ONE
     # place a declared type's id is minted, so a key and a node reference cannot
@@ -393,12 +390,12 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
         """
         return tuple(parametric.get(name) or getattr(decl, "type_params", None) or ())
 
-    # THE DECLARING MODULE (Phase 8 of 11, step 2). `declared` answers one module per
-    # bare name, local first, so minting every id from it gave a dependency's
-    # same-named type the LOCAL module, and the duplicate check below then dropped it
-    # (`mda::IColumn` beside Data's own `IColumn`; experiment W4-4). Each declaration's
-    # id now carries the module of the program that declares it. `declared` itself is
-    # untouched, so a bare lookup still answers local-first.
+    # THE DECLARING MODULE. `declared` answers one module per bare name, local
+    # first, so minting every id from it would give a dependency's same-named type
+    # the LOCAL module, and the duplicate check below would then drop it
+    # (`mda::IColumn` beside Data's own `IColumn`). Each declaration's id carries
+    # the module of the program that declares it. `declared` itself still answers
+    # local-first for a bare lookup.
     module_of_declaration, names_declared_by_module = _declaring_modules(
         program, dep_programs, getattr(sym, "current_module", "") or ""
     )
@@ -484,7 +481,7 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
             None,
         )
         has_op_index = _op_index_m is not None
-        # Bug #300: does __op_index__ RETURN a reference (a mirror accessor)? Captured
+        # Does __op_index__ RETURN a reference (a mirror accessor)? Captured
         # here because a generic instantiation strips the REFERENCE wrapper off the
         # call-site IrIndex type, so the emitter must key value-context deref off the
         # class, not the subscript's resolved type.
@@ -504,12 +501,12 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
             # first generic hop: an inherited FIELD two classes up was
             # unresolvable, and the failure surfaced at IR build as an
             # unlowerable construct rather than as anything nameable.
-            # (2026-09-15 — `Channel.buffer.length` through `Queue -> Stack ->
+            # (e.g. `Channel.buffer.length` through `Queue -> Stack ->
             # Array`.) Structural: it normalises whatever the parent is called.
             # An edge RETARGET pointed at an instance keeps its full name — that
-            # name is the instance's universe key. Since Phase 8 step 5 the edges are
-            # read from the structured refs, which carry the bare name, the namespace
-            # and the instance origin apart, so no string is normalised here.
+            # name is the instance's universe key. The edges are read from the
+            # structured refs, which carry the bare name, the namespace and the
+            # instance origin apart, so no string is normalised here.
             extends=(
                 _edge_id(parent, declaring_module)
                 if (parent := class_parent_ref(decl)) is not None
@@ -615,7 +612,7 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
                 _cases = tuple(getattr(_edecl, "cases", []) or [])
                 enums[tid] = EnumInfo(id=tid, cases=_cases, values=_enum_values(_edecl, _cases))
 
-    # Nested GROUPs (declared inside a STRUCT/CLASS body, Bug #61) are hoisted
+    # Nested GROUPs (declared inside a STRUCT/CLASS body) are hoisted
     # into sym.groups, but bin's `_group_names` is built from top-level
     # `program.groups` ONLY — so bin treats a nested-group field reference as an
     # unknown name and emits it BARE (`Kind kind;`, not `EvGroup_Kind`). Mirror
@@ -637,14 +634,14 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
             continue
         if tid not in groups:
             # Each member by its joined `mod::X` spelling, which `_reference_id`
-            # resolves (retires with step 3's (module, name) keys).
+            # resolves.
             members = tuple(
                 _reference_id(m, module_of_declaration.get(decl.nid))
                 for m in decl.qualified_members
             )
             groups[tid] = GroupInfo(id=tid, members=members)
 
-    # FOREIGN_TYPE BIND typed handles (Bug #204): `FOREIGN_TYPE BIND (struct X)
+    # FOREIGN_TYPE BIND typed handles: `FOREIGN_TYPE BIND (struct X)
     # Name { fields }` → a `cpp_type *` pointer handle. resolve_typeref reads this
     # to classify the head FOREIGN_CONCRETE/FOREIGN_OPAQUE; type_lowering reads
     # `cpp_pointee` to render `cpp_type *`. Keyed by bare TypeId (module-local —
@@ -655,13 +652,13 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
         if tid in foreign_types:
             continue
         _cpp = getattr(ftb, "cpp_type", None)
-        # bind-spec §4.1 option 2: a trailing `*` in the bound C type marks a
+        # A trailing `*` in the bound C type marks a
         # POINTER handle; an opaque bind (void*) is always a pointer.
         _is_ptr = (_cpp is not None and _cpp.rstrip().endswith("*")) or getattr(
             ftb, "kind", None
         ) != "concrete"
         # When the C catalog classified it, the catalog decides: a typedef hiding a pointer
-        # (`sqlite3_destructor_type`) is one, whatever its spelling (foreign-scalar-type-design §3).
+        # (`sqlite3_destructor_type`) is one, whatever its spelling.
         _category = getattr(ftb, "category", None)
         if _category in ("scalar", "aggregate", "pointer"):
             _is_ptr = _category == "pointer"
@@ -694,7 +691,7 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
         + [_tid(i.name) for i in (getattr(program, "interfaces", []) or [])]
     )
 
-    # Phase 5 — the dep-sidecar internal types. ADDITIVE ONLY: `setdefault` means a
+    # The dep-sidecar internal types. ADDITIVE ONLY: `setdefault` means a
     # name the root or a `.headers` dep already declared WINS, so this can never
     # displace a resolution that exists today. It only fills names nothing declared,
     # which is precisely the 10 kernel-internal classes `.headers` cannot publish.
@@ -726,6 +723,7 @@ def _build_type_universe(program, dep_programs) -> TypeUniverse:
         blit_verdicts=dict(getattr(sym, "blit_verdicts", {}) or {}),
         shared_eligible=_closure(getattr(program, "shared_eligible_types", frozenset())),
         root_classes=root_classes,
+        home_module=getattr(sym, "current_module", "") or "",
     )
 
 
@@ -752,7 +750,7 @@ def _resolve_dim(d, const_owner=None) -> Dim:
     Expects: d: an IntDim or a ConstDim. const_owner: the class the type is written in,
              which declares the constant, or None.
     Returns: Dim(const_name, owner) for a ConstDim, recorded verbatim; it resolves to a
-             value at lowering (step 49), not here. Dim(value) otherwise.
+             value at lowering, not here. Dim(value) otherwise.
     Mutates: nothing.
     Fails:   never.
     Errors:  never.
@@ -767,7 +765,7 @@ class TypeResolutionRefused(Exception):
 
     `name` is the name as written; `cause` says why, in words a located diagnostic
     can carry ("unbound name", "type arguments on a namespace"). Raised only in strict
-    mode (Phase 8 of 11, step 3): the analyzer turns it into a located error, so a
+    mode: the analyzer turns it into a located error, so a
     name nothing declares fails the build instead of passing as a type parameter."""
 
     def __init__(self, name: str, cause: str):
@@ -790,9 +788,9 @@ def resolve_typeref(
     tref, universe: TypeUniverse, *, type_params: tuple = (), const_owner=None, strict: bool = False
 ) -> ResolvedType:
     """Does:    folds an `ast_nodes.TypeRef` into a frozen `ResolvedType`.
-    When:    build_ir throughout (builder, lower_expr, lower_stmt, type_inference,
-             codec_synthesis, indexers); the analyzer in strict mode (resolve_names,
-             acceptance/proof); and other analyzer passes (expr_typing, operator_plans).
+    When:    build_ir throughout (builder, lower_expr, lower_stmt, type_inference, indexers);
+             the analyzer in strict mode (resolve_names, acceptance/proof); and other analyzer
+             passes (expr_typing, operator_plans).
     Expects: tref: a TypeRef, or None. universe: the TypeUniverse. type_params: the type
              parameter names in scope. const_owner: the class that declares a fixed-array
              dimension's constant, or None. strict: the analyzer's mode.
@@ -807,7 +805,7 @@ def resolve_typeref(
     a name in none of those is an unbound type-param by elimination (the analyzer
     already rejected genuine unknowns), classified TYPE_PARAM (emits as the bare name).
 
-    `strict=True` is the analyzer's mode (Phase 8 of 11, step 3): a type parameter
+    `strict=True` is the analyzer's mode: a type parameter
     must be in `type_params`, a NAMESPACE, the `?` placeholder and the
     opaque-dispatch receiver get kinds of their own, and any other unclassified
     name raises `TypeResolutionRefused`. The default stays as it was for build_ir."""
@@ -830,7 +828,7 @@ def _resolve_container(tref, universe, type_params, const_owner, strict=False) -
     Returns: in this order: an N-D array (ndarray_of) for `is_ndarray`, with its literal
              `nd_dims` or one Dim(None) per `nd_rank` axis; SSO_ARRAY for `is_sso` with
              `start_dims`; FIXED_ARRAY for `fixed_dims`; ARRAY of a whole element type
-             (#435) or of the head; OPTIONAL; else the head itself.
+             or of the head; OPTIONAL; else the head itself.
     Mutates: nothing.
     Fails:   never.
     Errors:  none of its own; TypeResolutionRefused propagates from _resolve_head.
@@ -839,7 +837,7 @@ def _resolve_container(tref, universe, type_params, const_owner, strict=False) -
     ARRAY > OPTIONAL. The element/inner is the nominal head (the wrapper flags peeled).
     An array-of-arrays element is resolved through resolve_typeref without `strict`.
     """
-    # #31 dense N-D array — checked before the 1-D array/fixed-dim forms; the
+    # Dense N-D array — checked before the 1-D array/fixed-dim forms; the
     # comma-in-brackets parse already split ND off, so this is the only arm that
     # consumes `is_ndarray`. The fixed form `T[3,4]` carries literal `nd_dims`;
     # the type spine `T[,]` carries only `nd_rank` (one Dim(None) per axis).
@@ -869,7 +867,7 @@ def _resolve_container(tref, universe, type_params, const_owner, strict=False) -
             dims=tuple(_resolve_dim(d, const_owner) for d in fixed),
         )
     if getattr(tref, "is_array", False) and getattr(tref, "element", None) is not None:
-        # An array of arrays (#435): the element is a whole type, shape and all.
+        # An array of arrays: the element is a whole type, shape and all.
         return ResolvedType(
             TypeKind.ARRAY,
             args=(
@@ -926,7 +924,7 @@ def _resolve_head(tref, universe, type_params, strict=False) -> ResolvedType:
             TypeKind.STATUS, TypeId("STATUS", None, LANGUAGE_MODULE), adjectives=adj
         )
     if name == "LAMBDA":
-        # Bug #59 / I.F.v — the higher-order-function pseudo-type. Without this
+        # I.F.v — the higher-order-function pseudo-type. Without this
         # arm the unknown-head catch-all (bottom) coerces LAMBDA → TYPE_PARAM, so a
         # LAMBDA param would lower as a bare-name type rather than the C++20 `auto`.
         # Keeping the kind lets cxx_emit/type_lowering.lower_param emit `auto func`.
@@ -966,7 +964,7 @@ def _resolve_head(tref, universe, type_params, strict=False) -> ResolvedType:
     # A QUALIFIED name resolves only in the module it names (I.N (d.iii)): no
     # fallback to a local or kernel type of the same bare name. Classification
     # below is by bare name, so `mda::Widget` was answered by a local `Widget` and
-    # reached clang as a type mda never declared (2026-11-30). Strict mode refuses
+    # reached clang as a type mda never declared. Strict mode refuses
     # it here; the analyzer reports the refusal as E2103.
     _ns = getattr(tref, "namespace", None)
     if (
@@ -1086,13 +1084,13 @@ def sidecar_class_infos(sidecars) -> dict:
     an INTERNAL class is not on it. Ten kernel classes are declared only in
     `ENVZN.evir` — `LinkedListNode`, `RBNode`, `OwnedListNode`, `ThreadCondition`,
     `Xoshiro256`, `WorkerJobNode`, `DataValueFrame`, `StringIterator`, `RawThread`,
-    `WorkerBody` — and kernel bodies reference them **1,789 times**. That was
-    harmless while nothing read a kernel body; since Phase 3B/5 the walk reads 1,053
-    dep CFGs, so it meets a type its universe does not hold, constantly.
+    `WorkerBody` — and kernel bodies reference them **1,789 times**. The walk
+    reads every dependency's CFGs, kernel bodies included, so it meets a type its
+    universe does not hold, constantly.
 
     WHY A MISSING TYPE IS WORSE THAN IT LOOKS. `value_shape` answers `VALUE_REF` for
     a type it cannot discriminate, and that is the CORRECT answer for a `REFERENCE K`
-    type-param whose form is undecided until instantiation (gh #151) — `VALUE_REF`
+    type-param whose form is undecided until instantiation — `VALUE_REF`
     accepts every producer shape. An UNRESOLVED type reaches the same stamp. So
     "unknown because generic" and "unknown because we failed to resolve it" become one
     answer, and the shape-match invariant accepts everything at those sites instead of

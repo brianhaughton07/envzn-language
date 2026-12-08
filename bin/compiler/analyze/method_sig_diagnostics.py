@@ -35,7 +35,7 @@
 #   walks every method on every class. The ancestor-method lookup
 #   uses an EXTENDS-chain walk with a visited-set (cycle-safe).
 #
-#   Per-method recovery (Bug #98 follow-up): each method walk is
+#   Per-method recovery: each method walk is
 #   wrapped in try/except RecoverableError so one bad method
 #   doesn't hide errors in sibling methods.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -56,15 +56,29 @@ if TYPE_CHECKING:
 
 
 def diagnose_method_sigs(program: "Program", index=None) -> None:
-    """Public entry for cohort C4 method-signature diagnostics. No-op
-    when the symbol table is missing."""
+    """Does:    runs the cohort C4 method-signature diagnostics: per class METHOD, a parameter that
+             shadows an inherited field (E7011), a local that shadows a parameter (E7015) and an
+             OVERRIDE whose signature does not match its ancestor's (E7007, E7008); then LAMBDA's
+             legal positions (E7031) and parameter modes (E7033), and the parameter proofs.
+    When:    the analyzer pipeline's method-signature pass (pipeline_definition);
+             tests/test_cohort_c4_method_sig.py and the proof tests.
+    Expects: program: the analyzed Program, with its symbol tables. index: the shared node index, or
+             None to build one.
+    Returns: nothing.
+    Mutates: records OVERRIDE_SIGNATURE_MATCHES per method whose signature matched or that has no
+             OVERRIDE, and PARAM_NAME_FRESH / PARAM_TYPE_LEGAL through _prove_parameters.
+    Fails:   does nothing when the symbol tables are missing or hold no class. A
+             RecoverableError from one method's checks is caught and the next method is checked.
+    Errors:  E7011, E7015, E7007, E7008, E7031, E7033, each fatal, so the build fails. With no CES
+             engine, the first finding raises ValueError naming its code.
+    """
     tables = getattr(program, "symbols", None)
     if tables is None:
         return
     classes_by_name = tables.classes
     if not classes_by_name:
         return
-    h = tables.hierarchy or build_type_hierarchy(tables)  # L1 hierarchy (Phase 2b)
+    h = tables.hierarchy or build_type_hierarchy(tables)  # L1 hierarchy
     from compiler.common.ces import RecoverableError
 
     index = index_for(program, index, getattr(program, "source_file", "") or "")
@@ -91,7 +105,16 @@ def diagnose_method_sigs(program: "Program", index=None) -> None:
 
 
 def _prove_parameters(program, index, h) -> None:
-    """The parameter claims, proven where they hold (Phase 9 of 11, step 4).
+    """Does:    proves the parameter claims where they hold.
+    When:    diagnose_method_sigs, last.
+    Expects: program: the analyzed Program. index: the node index. h: the type hierarchy, or None.
+    Returns: nothing.
+    Mutates: records PARAM_NAME_FRESH and PARAM_TYPE_LEGAL proofs on Param nodes.
+    Fails:   does nothing when the program has no verdict ledger. Withholds PARAM_TYPE_LEGAL from a
+             parameter with no written type, an unresolved type, a C-ABI type outside a FOREIGN
+             declaration (unless inside a native array), a `_cxx*` type in a disallowed shape, or a
+             REFERENCE / MUTABLE REFERENCE LAMBDA.
+    Errors:  never.
 
     PARAM_NAME_FRESH: the name is no field the enclosing class inherits (E7011 —
     its own fields are the idiomatic `.count = count`) and does not take the
@@ -99,7 +122,8 @@ def _prove_parameters(program, index, h) -> None:
     type is proven resolved, and it is neither a C-ABI type outside a FOREIGN
     declaration (E2143) nor a `_cxx*` type in a shape C++ cannot hold (E2054). A
     fixed-size array parameter never gets this far (E2040 is the parser's), and a
-    parameter is exactly where LAMBDA belongs (E7031)."""
+    parameter is exactly where LAMBDA belongs (E7031).
+    """
     from compiler.analyze.acceptance.obligations import (
         PARAM_NAME_FRESH,
         PARAM_TYPE_LEGAL,
@@ -158,15 +182,26 @@ def _prove_parameters(program, index, h) -> None:
 
 
 def _check_lambda_param_modes(program, index=None) -> None:
-    """E7033 (param-modes G5, Constitution I.I.vi(a.iv)) — a `LAMBDA`-typed
-    parameter is always plain: the callee owns the closure it is handed.
+    """Does:    rejects a `REFERENCE LAMBDA` or `MUTABLE REFERENCE LAMBDA` parameter (param-modes
+             G5, Constitution I.I.vi(a.iv)): a `LAMBDA`-typed parameter is always plain, since the
+             callee owns the closure it is handed.
+    When:    diagnose_method_sigs; tests/test_lambda_param_mode.py.
+    Expects: program: the analyzed Program. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no such parameter exists; parameters inside a FOREIGN declaration are
+             not checked.
+    Errors:  E7033 per offending parameter, fatal, so the build fails; each RecoverableError is
+             caught so every site is reported. With no CES engine, a ValueError for the first site.
+
     `REFERENCE LAMBDA` / `MUTABLE REFERENCE LAMBDA` parsed and meant nothing —
     a closure is invoked, never read through or written through its caller —
     so they are rejected rather than silently accepted as a second spelling.
 
-    Every parameter in the program, read off the node index (Phase 7 step 5):
+    Every parameter in the program, read off the node index:
     the scan this replaces visited class METHOD/INIT and interface signatures,
-    and missed a lambda's own parameters."""
+    and missed a lambda's own parameters.
+    """
     from compiler.common.ces import RecoverableError
 
     src = getattr(program, "source_file", "") or ""
@@ -215,15 +250,22 @@ def _check_lambda_param_modes(program, index=None) -> None:
 
 
 def _check_lambda_positions(program, index=None) -> None:
-    """E7031 (Bug #59 / I.F.v) — `LAMBDA` is valid ONLY as a parameter type of a
-    METHOD, an INIT or an interface METHOD signature. Every other LAMBDA TypeRef
-    fires — a return type or return slot, a field, a local declaration, an
-    array element, a lambda's own parameter.
+    """Does:    rejects `LAMBDA` anywhere but as a parameter type of a METHOD, an INIT or an
+             interface METHOD signature (I.F.v): a return type or return slot, a field, a
+             local declaration, an array element, a lambda's own parameter.
+    When:    diagnose_method_sigs.
+    Expects: program: the analyzed Program. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   reports nothing when no CES engine is active.
+    Errors:  E7031 per misplaced LAMBDA TypeRef, fatal, so the build fails; each RecoverableError is
+             caught so every site is reported.
 
-    Read off the node index (Phase 7 step 5). The legal set used to hold class
+    Read off the node index. The legal set used to hold class
     METHOD and INIT parameters only, so a LAMBDA parameter on an INTERFACE
     method signature was rejected, and every report named the program's first
-    file at line 0 whichever file held the type."""
+    file at line 0 whichever file held the type.
+    """
     from compiler.common.ces import RecoverableError
 
     src = getattr(program, "source_file", "") or ""
@@ -260,13 +302,18 @@ _LAMBDA_PARAM_HOLDERS = ("MethodDecl", "InitDecl", "MethodSig")
 
 
 def _return_is_covariant(own: "str | None", parent: "str | None", h) -> bool:
-    """Is `own` a legal COVARIANT stand-in for `parent` as a return type?
-
-    True when `own` is the same type, a descendant class of `parent`, or a
-    class that implements `parent` when `parent` is an interface — the three
-    shapes under which a caller holding the parent's contract can still use the
-    value. Cross-module / unresolved names answer False and the caller falls
-    back to the exact-name comparison, which is the pre-existing behaviour.
+    """Does:    tests whether one return type is a legal COVARIANT stand-in for another.
+    When:    _check_override_signature, before E7008.
+    Expects: own: the override's return type name, or None. parent: the ancestor's, or None. h: the
+             type hierarchy.
+    Returns: True when `own` is a descendant class of `parent`, a class that implements the
+             interface `parent`, or an interface that extends it: the shapes under which a caller
+             holding the parent's contract can still use the value.
+    Mutates: nothing.
+    Fails:   returns False for a missing name, and for a cross-module or unresolved name (a
+             hierarchy lookup that raises), so the caller keeps the exact-name comparison.
+    Errors:  CompilerInvariantError from the hierarchy propagates: a compiler defect (a joined name)
+             is never a verdict.
     """
     if not own or not parent:
         return False
@@ -278,13 +325,22 @@ def _return_is_covariant(own: "str | None", parent: "str | None", h) -> bool:
         if h.interface_is_or_extends(own, parent):
             return True
     except CompilerInvariantError:
-        raise  # a compiler defect (a joined name, Phase 8 step 6b) is never a verdict
+        raise  # a compiler defect (a joined name) is never a verdict
     except Exception:  # noqa: BLE001 — a hierarchy gap is not a verdict
         return False
     return False
 
 
 def _vouch_override_signature(program, method) -> None:
+    """Does:    records OVERRIDE_SIGNATURE_MATCHES for a method.
+    When:    diagnose_method_sigs, for a method with no OVERRIDE or one whose signature matched.
+    Expects: program: the analyzed Program. method: the MethodDecl.
+    Returns: nothing.
+    Mutates: the program's proofs.
+    Fails:   does nothing when the program has no verdict ledger or the ledger has no entry for the
+             method.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.obligations import OVERRIDE_SIGNATURE_MATCHES
     from compiler.analyze.acceptance.proof import vouch
 
@@ -294,13 +350,22 @@ def _vouch_override_signature(program, method) -> None:
 
 
 def _check_override_signature(c: "ClassDecl", m: "MethodDecl", h) -> bool:
-    """E7007 + E7008: an OVERRIDE method must match the ancestor's
-    signature on parameter count + types (E7007) and on return type
-    (E7008). Cross-module ancestor / unresolved parent passes
-    through (no symbol-table entry to compare against).
-
-    True when the signature was judged whole and matched (the positive branch,
-    Phase 9 of 11, step 4); False when something passed through unjudged."""
+    """Does:    checks an OVERRIDE method against its ancestor's: the same parameter count and types
+             (E7007), and a return type that is the same or a covariant descendant (E7008).
+    When:    diagnose_method_sigs, for each method marked OVERRIDE.
+    Expects: c: the ClassDecl. m: its OVERRIDE MethodDecl. h: the type hierarchy.
+    Returns: True when the signature was judged whole and matched (the positive branch);
+             False when something passed through unjudged.
+    Mutates: nothing.
+    Fails:   returns False when no ancestor declares the method (a cross-module or unresolved
+             parent: no symbol-table entry to compare against), when a parameter or return type name
+             is missing or `?`, and when exactly one of the two declares a return type: no E7008
+             fires for that.
+    Errors:  E7007 for a parameter count or type that differs; E7008 for a return type that is
+             neither the parent's nor a descendant of it. Each is fatal, so the build fails. With no
+             CES engine, a ValueError naming the code. CompilerInvariantError from
+             _return_is_covariant propagates.
+    """
     parent_m = h.first_ancestor_with_method(c.name, m.name)
     if parent_m is None:
         return False
@@ -344,7 +409,7 @@ def _check_override_signature(c: "ClassDecl", m: "MethodDecl", h) -> bool:
     if own_name in (None, "?") or parent_name in (None, "?"):
         return False
     # A COVARIANT RETURN IS LEGAL, and requiring exact equality rejected the
-    # kernel's own idiom (2026-09-15). `Cloneable` is defined in terms of it —
+    # kernel's own idiom. `Cloneable` is defined in terms of it —
     # "covariant return; an impl returns its own concrete type" — so
     # `OrderedArray[T] EXTENDS Array[T]` overriding `clone() RETURNS Array[T]`
     # with `clone() RETURNS OrderedArray[T]` is not merely allowed, it is the
@@ -384,8 +449,14 @@ def _check_override_signature(c: "ClassDecl", m: "MethodDecl", h) -> bool:
 
 
 def _check_param_shadows_field(c: "ClassDecl", m: "MethodDecl", h) -> None:
-    """E7011: a method parameter whose name collides with an
-    **inherited** field name.
+    """Does:    rejects a method parameter whose name collides with an **inherited** field name.
+    When:    diagnose_method_sigs, once per class METHOD.
+    Expects: c: the ClassDecl. m: the MethodDecl. h: the type hierarchy.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the class inherits no field it does not also declare itself.
+    Errors:  E7011 at the first such parameter, fatal, so the build fails. With no CES engine, a
+             ValueError naming the parameter.
 
     The class's own fields are explicitly *not* a shadow — the
     canonical Envzn pattern `INIT(int32 count) { .count = count }`
@@ -397,7 +468,7 @@ def _check_param_shadows_field(c: "ClassDecl", m: "MethodDecl", h) -> None:
     that's the only case E7011 fires on.
     """
     own_field_names: set[str] = {f.name for f in (c.fields or [])}
-    # Phase 2b: ancestor fields via the owned hierarchy. `inherited_fields`
+    # Ancestor fields via the owned hierarchy. `inherited_fields`
     # returns ancestors + own; subtracting own_field_names leaves the inherited
     # names not shadowed by an own field — exactly the old chain-walk's result.
     inherited_field_names: set[str] = {f.name for f in h.inherited_fields(c.name)} - own_field_names
@@ -420,13 +491,19 @@ def _check_param_shadows_field(c: "ClassDecl", m: "MethodDecl", h) -> None:
 
 
 def _check_local_shadows_param(m: "MethodDecl", local_rows: list, source_file: str = "") -> None:
-    """E7015: a local VarDecl whose name collides with a method
-    parameter name. Reading `<name>` inside the method body would be
-    ambiguous between the local and the param.
-
-    `local_rows` is every local of the method, off the node index (Phase 7
-    step 5) — the walk this replaces missed VALUE MATCH arms and every block
-    statement it did not name."""
+    """Does:    rejects a local VarDecl whose name collides with a method parameter: reading
+             `<name>` in the body would be ambiguous between the local and the parameter.
+    When:    diagnose_method_sigs, once per class METHOD.
+    Expects: m: the MethodDecl. local_rows: every local of the method as `(entry, owner, class)`,
+             off the node index (so VALUE MATCH arms and every block statement are
+             reached). source_file: the class's source file, the
+             fallback location.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the method has no parameters.
+    Errors:  E7015 at the first such local, fatal, so the build fails. With no CES engine, a
+             ValueError naming the local.
+    """
     param_names = {p.name for p in (getattr(m, "params", []) or [])}
     if not param_names:
         return
@@ -442,119 +519,3 @@ def _check_local_shadows_param(m: "MethodDecl", local_rows: list, source_file: s
                 f"`{m.name}` shadows a method parameter — rename "
                 f"the local."
             )
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the hand-rolled walkers E7015 / E7031 / E7033 used before
-# the node index (Phase 7 step 5); remove after a clean full-suite run.
-# def _check_lambda_param_modes(program) -> None:
-#     """E7033 (param-modes G5, Constitution I.I.vi(a.iv)) — a `LAMBDA`-typed
-#     parameter is always plain: the callee owns the closure it is handed.
-#     `REFERENCE LAMBDA` / `MUTABLE REFERENCE LAMBDA` parsed and meant nothing —
-#     a closure is invoked, never read through or written through its caller —
-#     so they are rejected rather than silently accepted as a second spelling."""
-#     from compiler.analyze.support import _all_inits
-#     from compiler.common.ces import RecoverableError
-#     src = getattr(program, "source_file", "") or ""
-#     sites: list = []
-#
-#     def _scan(owner, decl) -> None:
-#         for p in (getattr(decl, "params", []) or []):
-#             t = getattr(p, "type", None)
-#             if getattr(t, "name", None) != "LAMBDA":
-#                 continue
-#             mode = ("MUTABLE REFERENCE" if getattr(p, "is_mutable_reference", False)
-#                     else "REFERENCE" if getattr(p, "is_reference", False) else None)
-#             if mode is not None:
-#                 sites.append((getattr(owner, "source_file", "") or src, p, mode,
-#                               getattr(decl, "name", "INIT")))
-#
-#     for c in program.classes:
-#         for ii in _all_inits(c):
-#             _scan(c, ii)
-#         for m in (c.methods or []):
-#             _scan(c, m)
-#     for i in (getattr(program, "interfaces", None) or []):
-#         for m in (getattr(i, "methods", None) or []):
-#             _scan(i, m)
-#     if not sites:
-#         return
-#     if not ces._ces:
-#         _f, p, mode, mname = sites[0]
-#         raise ValueError(f"[E7033] `{mode} LAMBDA {p.name}` in {mname} — a LAMBDA "
-#                          f"parameter is always plain")
-#     for f, p, mode, mname in sites:
-#         try:
-#             ces._ces.report_fatal(
-#                 7033, f, getattr(p, "line", 0) or 0, getattr(p, "col", 0) or 0, at=p,
-#                 detail=(f"`{p.name}` in `{mname}` is declared `{mode} LAMBDA` — a lambda "
-#                         f"parameter is always plain (the callee owns the closure); "
-#                         f"write `LAMBDA {p.name}`"))
-#         except RecoverableError:
-#             pass
-#
-# def _check_lambda_positions(program) -> None:
-#     """E7031 (Bug #59 / I.F.v) — `LAMBDA` is valid ONLY as a method/INIT parameter
-#     type. Collect every parameter-position LAMBDA TypeRef by identity (the legal
-#     sites), then fire on any other LAMBDA TypeRef — return type, field, local
-#     declaration, or array-element position."""
-#     from compiler.analyze.support import _iter_type_refs, _all_inits
-#     from compiler.common.ces import RecoverableError
-#     legal = set()
-#     for c in program.classes:
-#         for ii in _all_inits(c):
-#             for p in (getattr(ii, "params", []) or []):
-#                 if getattr(p, "type", None) is not None:
-#                     legal.add(id(p.type))
-#         for m in (c.methods or []):
-#             for p in (getattr(m, "params", []) or []):
-#                 if getattr(p, "type", None) is not None:
-#                     legal.add(id(p.type))
-#     src = getattr(program, "source_file", "") or ""
-#     for tr in _iter_type_refs(program):
-#         if getattr(tr, "name", None) == "LAMBDA" and id(tr) not in legal:
-#             if ces._ces:
-#                 try:
-#                     ces._ces.report_fatal(7031, src, 0, 0, at=tr)
-#                 except RecoverableError:
-#                     pass
-#
-# def _check_local_shadows_param(m: "MethodDecl", source_file: str = "") -> None:
-#     """E7015: a local VarDecl whose name collides with a method
-#     parameter name. Reading `<name>` inside the method body would be
-#     ambiguous between the local and the param."""
-#     param_names = {p.name for p in (getattr(m, "params", []) or [])}
-#     if not param_names:
-#         return
-#     _walk_for_local_shadow(getattr(m, "body", []) or [], m,
-#                              param_names, source_file)
-#
-#
-# def _walk_for_local_shadow(stmts: list, m: "MethodDecl",
-#                               param_names: set, source_file: str = "") -> None:
-#     for s in stmts:
-#         if isinstance(s, VarDecl) and s.name in param_names:
-#             if ces._ces:
-#                 ces._ces.report_fatal(7015, source_file,
-#                                         getattr(s, "line", 0) or 0, 0)
-#             raise ValueError(
-#                 f"[E7015] Local variable `{s.name}` in method "
-#                 f"`{m.name}` shadows a method parameter — rename "
-#                 f"the local."
-#             )
-#         # Recurse into nested blocks.
-#         for attr in ("body", "else_body", "none_body", "finally_body"):
-#             block = getattr(s, attr, None)
-#             if isinstance(block, list):
-#                 _walk_for_local_shadow(block, m, param_names, source_file)
-#         for attr in ("elif_clauses", "when_clauses", "catch_clauses"):
-#             clauses = getattr(s, attr, None)
-#             if clauses:
-#                 for cl in clauses:
-#                     inner = getattr(cl, "body", None)
-#                     if inner:
-#                         _walk_for_local_shadow(inner, m, param_names, source_file)
-#         if_clause = getattr(s, "if_clause", None)
-#         if if_clause is not None:
-#             inner = getattr(if_clause, "body", None)
-#             if inner:
-#                 _walk_for_local_shadow(inner, m, param_names, source_file)

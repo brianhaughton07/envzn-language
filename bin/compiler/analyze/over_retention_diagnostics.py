@@ -1,13 +1,12 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/analyze/over_retention_diagnostics.py — ARC over-retention advisory
-# (V1 ARC, 2026-05-29)
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Best-effort, advisory liveness check (ENVZN_CONSTITUTION.md §9.1 / §9.5):
+#   Best-effort, advisory liveness check (ENVZN_CONSTITUTION.md I.I.i):
 #
 #       W10091  memory:over-retention
 #
@@ -41,9 +40,17 @@ if TYPE_CHECKING:
 
 
 def _warn(code: int, src: str, line: int, msg: str) -> None:
-    """Dual-mode advisory: report through CES when live (non-blocking, then
-    RETURN so compilation continues), and raise ValueError only in the
-    pass-unit harness (ces._ces is None) so `run_pass` can capture the code."""
+    """Does:    reports an advisory warning and lets compilation continue.
+    When:    _check_body, for each `=@` reference local never read.
+    Expects: code: the warning number. src, line: its location. msg: the message used when no CES
+             engine is active.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  W<code> through CES, a warning, then it returns. With no CES engine (the pass-unit
+             harness) it raises a ValueError carrying msg and the code, so `run_pass` can capture
+             it.
+    """
     if ces._ces:
         ces._ces.report_warning(code, src, line, 0)
         return
@@ -51,6 +58,17 @@ def _warn(code: int, src: str, line: int, msg: str) -> None:
 
 
 def _check_body(body, src: str, also_read=frozenset()) -> None:
+    """Does:    warns on every `=@`-bound reference local in a body that is never read.
+    When:    diagnose_over_retention, once per executable body.
+    Expects: body: a statement list, or None. src: the file to report against. also_read: names the
+             dropped arm of a compile-time `WHEN T IS` reads, which count as read.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the body binds no `=@` local. A rebind of the local is not a read:
+             only VarRef nodes count.
+    Errors:  W10091 for each unread reference local, through _warn; a warning. With no CES engine
+             the first one raises ValueError.
+    """
     body = body or []
     # Every `=@`-bound reference local declared anywhere in this body.
     ref_decls = [
@@ -82,15 +100,25 @@ def _check_body(body, src: str, also_read=frozenset()) -> None:
 
 
 def diagnose_over_retention(program: "Program", src: str = "", index=None) -> None:
-    """Walk every executable body — METHOD, INIT, extra INIT, CONVERSIONS
-    operator, CLEANUP — flagging `=@` reference locals that are never read
-    (W10091, advisory). CLEANUP was read as `cleanup.body` on what is a
-    statement list, so it was never checked; operators were never walked; and
-    every warning named the program's file, not the class's (Phase 7 of 11,
-    step 11)."""
+    """Does:    walks every executable body (METHOD, INIT, extra INIT, CONVERSIONS operator,
+             CLEANUP) for `=@` reference locals that are never read.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers with
+             ctx.node_index; tests/test_over_retention.py, tests/test_templates_style_filter.py.
+    Expects: program: the analyzed Program. src: the fallback source path, used when a class carries
+             none. index: the node index, or None to build one through index_for.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   skips archetype classes, which are stand-ins, not code. An instance is checked in full;
+             CES reports a finding once per place.
+    Errors:  W10091 for each unread reference local; a warning, never blocking. With no CES engine
+             the first one raises ValueError.
+
+    Every executable body is walked — METHOD, INIT, CONVERSIONS operator and CLEANUP — and
+    every warning names its class's file, not the program's.
+    """
     index = index_for(program, index, src)
     for _owner, cls, body in executable_bodies(index):
-        # An instance is checked in full (Brian, 2026-10-15); CES reports a finding
+        # An instance is checked in full; CES reports a finding
         # once per place. An archetype is a stand-in, not code.
         if getattr(cls, "is_archetype", False):
             continue
@@ -98,20 +126,3 @@ def diagnose_over_retention(program: "Program", src: str = "", index=None) -> No
             _owner, "dropped_arm_reads", frozenset()
         )
         _check_body(body, getattr(cls, "source_file", "") or src, also_read)
-
-
-# DEAD-CANDIDATE 2026-10-08 — the class-by-class loop replaced above.
-#     for c in program.classes:
-#         # BIND then test. `getattr(c, "init", None) is not None` does not
-#         # narrow `c.init` for mypy — it narrows the temporary the getattr
-#         # produced, which is then thrown away.
-#         _init = getattr(c, "init", None)
-#         if _init is not None:
-#             _check_body(_init.body, src)
-#         for ii in (getattr(c, "extra_inits", None) or []):
-#             _check_body(getattr(ii, "body", None), src)
-#         for m in (getattr(c, "methods", None) or []):
-#             _check_body(getattr(m, "body", None), src)
-#         cleanup = getattr(c, "cleanup", None)
-#         if cleanup is not None:
-#             _check_body(getattr(cleanup, "body", None), src)

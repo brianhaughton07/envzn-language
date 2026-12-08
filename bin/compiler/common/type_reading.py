@@ -10,11 +10,10 @@
 # (tests/test_resolved_type_readers.py pins each against the field), so a
 # migrated reader decides as before.
 #
-# Written for the analyzer's family migrations (Phase 8 of 11, steps 9–10, in
-# analyze/resolve_names.py) and moved here at steps 11–16, when the conversion
-# algebra — the overload matcher in common/ among it — began reading resolved
-# types too, and build_ir after it (step 18). analyze/resolve_names re-exports
-# every name, so a reader imports from either.
+# The analyzer (analyze/resolve_names.py), the conversion algebra — the overload
+# matcher in common/ among it — and build_ir all read resolved types through
+# these, so they live in the shared root. analyze/resolve_names re-exports
+# every name but `with_head` and `is_bare`, so a reader imports those from here.
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.common.type_reading — the reading vocabulary over ResolvedType."""
 
@@ -100,7 +99,7 @@ def head_name(resolved: "ResolvedType | None") -> "str | None":
 
 def head_module(resolved: "ResolvedType | None") -> "str | None":
     """Does:    names the module that declares the nominal head: the fact a bare `TypeRef.name`
-             could not carry (Phase 8 of 11, step 6b's `(name, module)`).
+             could not carry.
     When:    receiver_diagnostics and resolve_names, telling a dependency's type from a local
              one that shadows it (shadowing_module).
     Expects: resolved: a ResolvedType, or None.
@@ -113,18 +112,35 @@ def head_module(resolved: "ResolvedType | None") -> "str | None":
     return head.decl.module if head is not None and head.decl is not None else None
 
 
-def head_namespace(resolved: "ResolvedType | None") -> "str | None":
-    """Does:    names the module qualifier the head was WRITTEN with (`mda::TextColumn` ->
-             `mda`), what `TypeRef.namespace` held.
-    When:    support, operator_plans, qualifier_licence and param_modes.
-    Expects: resolved: a ResolvedType, or None.
-    Returns: the head's `decl.namespace`; None for an unqualified name.
+# Modules a type is never keyed by: the kernel (its types resolve everywhere by their
+# bare name), the language and template markers, and FOREIGN handles; "" and None mean
+# no module was recorded.
+_LOCAL_LIKE_MODULES = frozenset({None, "", "ENVZN", "<language>", "<template>", "FOREIGN"})
+
+
+def head_namespace(resolved: "ResolvedType | None", home: "str | None") -> "str | None":
+    """Does:    names the DEPENDENCY module that declares the head (`mda::TextColumn` -> `mda`),
+             or None for a local type.
+    When:    support (receiver_type_name, receiver_type_key, _type_key), operator_plans,
+             qualifier_licence and param_modes, keying a type as `(name, module)` for a
+             dependency's declaration and by bare name for a local one.
+    Expects: resolved: a ResolvedType, or None. home: the module being compiled (the
+             SymbolTables' `current_module`).
+    Returns: the head's declaring module when it is another, non-kernel module than `home`;
+             None for a type of `home`, a kernel type, a primitive, a type parameter or a
+             FOREIGN handle.
     Mutates: nothing.
     Fails:   answers None when there is no type, or when the head carries no declaration.
     Errors:  never.
+
+    Read from the declaration's own module: a TypeId's `namespace` is never a copy of the
+    module, so a module-qualified reference and an unqualified one key alike.
     """
     head = head_of(resolved)
-    return head.decl.namespace if head is not None and head.decl is not None else None
+    if head is None or head.decl is None:
+        return None
+    module = head.decl.module
+    return None if module in _LOCAL_LIKE_MODULES or module == (home or "") else module
 
 
 def head_args(resolved: "ResolvedType | None") -> tuple:
@@ -202,7 +218,7 @@ def is_dynamic_array(resolved: "ResolvedType | None") -> bool:
              pre-sized `T[N+]`. What a TypeRef's `is_array` flag answered (the SSO form sets it
              too).
     When:    expr_diagnostics above all; format_calls, loop_elision, arg_ownership_diagnostics,
-             pipe_caller_diagnostics, serde_diagnostics, overload_resolution and lower_expr.
+             pipe_caller_diagnostics, overload_resolution and lower_expr.
     Expects: resolved: a ResolvedType, or None.
     Returns: True for ARRAY and SSO_ARRAY; False for a fixed `T[N]`, the N-D forms, any other
              type and None.
@@ -234,7 +250,7 @@ def is_fixed_array(resolved: "ResolvedType | None") -> bool:
     """Does:    tests whether the type, behind any REFERENCE, is a 1-D fixed array `T[N]`: what
              a TypeRef's `fixed_dims` flagged.
     When:    expr_diagnostics, move_rhs_diagnostics, loop_elision, format_calls,
-             overload_resolution, serde_diagnostics and rebind_source_diagnostics.
+             overload_resolution and rebind_source_diagnostics.
     Expects: resolved: a ResolvedType, or None.
     Returns: True only for FIXED_ARRAY; False for a fixed N-D `T[R,C]`, any other type and None.
     Mutates: nothing.

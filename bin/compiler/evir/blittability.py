@@ -14,13 +14,13 @@
 #   decisions all live in `analyze/blittability_diagnostics.py`.
 #
 #   That split is deliberate and load-bearing. The ANALYZER ITSELF consults
-#   blittability — `template_qualifier_diagnostics.py:513` enforces the
-#   `IS BLITTABLE` template constraint against it, and `identity_facts.py:183`
-#   reads it. If this module computed its own answer, `TEMPLATE T IS BLITTABLE`
-#   could ACCEPT an instantiation that the emitter then treated as non-blittable
-#   — two authorities disagreeing, with the divergence surfacing far away as a
-#   `static_assert` failure or a silently wrong array backing. One computation,
-#   consumed downstream.
+#   blittability — `template_qualifier_diagnostics._type_satisfies_atom` enforces
+#   the `IS BLITTABLE` template constraint against it, and
+#   `common/identity_facts.compute_fields` reads it. If this module computed its
+#   own answer, `TEMPLATE T IS BLITTABLE` could ACCEPT an instantiation that the
+#   emitter then treated as non-blittable — two authorities disagreeing, with the
+#   divergence surfacing far away as a `static_assert` failure or a silently
+#   wrong array backing. One computation, consumed downstream.
 #
 # ── The two axes ─────────────────────────────────────────────────────────────
 #     copyable    — a flat byte-copy yields a second, equally valid value; both
@@ -37,7 +37,8 @@
 #   parameter). NOT "false". `Array[T]` is undecidable — the TEMPLATE qualifier
 #   names `T`, so there is nothing to instantiate and the compiler must not
 #   guess; `Array[String]` is decidable. Stand-ins are recognized by KIND
-#   (`TypeKind.TYPE_PARAM`, resolved by elimination at type_resolution.py:415),
+#   (`TypeKind.TYPE_PARAM`, resolved by elimination in
+#   `common/type_resolution.resolve_typeref`),
 #   never by spelling, so `K`/`V`/`H`/`HASH`/`Payload` behave identically.
 #
 # ── Storage vs element ───────────────────────────────────────────────────────

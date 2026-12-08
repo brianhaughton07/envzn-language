@@ -1,8 +1,10 @@
-# compiler/common/fixits.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/fixits.py — machine-applicable edits
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """Machine-applicable edits.
 
@@ -14,8 +16,8 @@ A NEUTRAL home, and the neutrality is the whole reason this module exists.
 reach into the IR package to describe a text edit would invert the pipeline
 layering (parse runs *before* evir) for a type that has nothing to do with the
 IR. So the class lives here, in a module that depends on nothing, and
-`evir/nodes.py` re-exports it — one class, no inversion, and the Phase 1 import
-still resolves.
+`evir/nodes.py` re-exports it — one class, no inversion, and an import from
+`evir.nodes` still resolves.
 
 `FixSpan` exists for the same reason. A producer in `parse/` holds a TOKEN, not
 an `Ir*` node, and should not have to build an IR `Span` to say "delete these
@@ -171,7 +173,7 @@ def delete_through(start, end_node, title: str):
 def replace_token(tok, text: str, what: str) -> FixIt:
     """Does:    builds the fix that swaps one token's text for `text`.
     When:    no caller in the compiler today. The E6090 site in decl_toplevel once offered
-             `IMPLEMENTS -> EXTENDS` through it, and dropped it (Brian, 2026-09-15).
+             `IMPLEMENTS -> EXTENDS` through it, and dropped it.
     Expects: tok: the token to replace. text: its replacement. what: the token's name in
              words, spliced into the title.
     Returns: a FixIt over the token's extent, titled `replace the <what> with`.

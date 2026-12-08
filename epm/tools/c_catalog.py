@@ -11,7 +11,12 @@ Design: docs/specifications-drafted/c-signature-catalog-design.md. The catalog r
 module binds -- every `FOREIGN BIND` function and `FOREIGN BIND CONSTANT` its .ev sources name --
 resolved by clang against the system headers and the module's own C (native/*.c, native/*.h).
 
-    python3 epm/tools/c_catalog.py <module-dir> [--force] [-- <flag> ...]
+    python3 epm/tools/c_catalog.py <module-dir> [-- <flag> ...]
+
+Every run regenerates the catalog, so it always matches the module's bindings and this schema; a
+developer never deletes it by hand. The file is replaced only when its bytes change, because the
+catalog is an input to emit: an unchanged catalog keeps its timestamp, and its module is not
+re-emitted. `--force` is accepted and ignored, since every run already regenerates.
 
 Everything after the first `--` is extra compile flags, appended to every clang call. The headers
 are HEADERS plus the module manifest's declared C headers (foreign.headers, then each
@@ -376,6 +381,12 @@ def _external_includes(mdir):
         plats = e.get("platforms")
         if isinstance(plats, dict) and isinstance(plats.get(plat), dict):
             e = {**e, **plats[plat]}
+        # A header that will not compile without a macro (pcre2.h refuses unless
+        # PCRE2_CODE_UNIT_WIDTH is set) declares it in the external's `defines`, and epm
+        # passes each one as `-D` to every compile (Externals.compilerFlags). The probe
+        # passes the same ones, so it compiles the header the way the build does.
+        defines = e.get("defines") or []
+        out += [f"-D{d}" for d in defines if isinstance(d, str) and d]
         if e.get("form") == "source" or not isinstance(e.get("package"), str):
             continue
         prefix = evbuild.resolve_native_dep(e["package"], cfg)
@@ -870,17 +881,13 @@ def main(argv):
         i = argv.index("--")
         argv, extra = argv[:i], argv[i + 1:]
     args = [a for a in argv if a != "--force"]
-    force = "--force" in argv
     if len(args) != 1:
-        die("usage: c_catalog.py <module-dir> [--force] [-- <flag> ...]")
+        die("usage: c_catalog.py <module-dir> [-- <flag> ...]")
     mdir = Path(args[0]).resolve()
     if not mdir.is_dir():
         die(f"c_catalog: {args[0]}: not a directory")
     module = rel(mdir)
     out = mdir / "build" / "c-catalog.json"
-    if out.exists() and not force:
-        print(f"  [catalog] {module}: present, reused")
-        return 0
     try:
         first = run([CC, "--version"]).stdout.splitlines()
     except (Fail, OSError) as e:
@@ -892,14 +899,24 @@ def main(argv):
         cat = generate(mdir, module, extra)
     except Fail as e:
         die(str(e))
+    text = json.dumps(cat, indent=1) + "\n"
+    counts = (f"{len(cat['functions'])} functions, {len(cat['constants'])} constants, "
+              f"{len(cat['unresolved'])} unresolved")
+    try:
+        unchanged = out.read_text(encoding="utf-8") == text
+    except OSError:
+        unchanged = False
+    if unchanged:
+        # Left in place, timestamp and all, so nothing that reads it is rebuilt.
+        print(f"  [catalog] {module}: unchanged ({counts})")
+        return 0
     out.parent.mkdir(parents=True, exist_ok=True)
     fd, tmpname = tempfile.mkstemp(dir=out.parent, prefix=".c-catalog.", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(cat, indent=1) + "\n")
+        fh.write(text)
     os.chmod(tmpname, 0o644)  # mkstemp makes 0600; a build artifact is world-readable
     os.replace(tmpname, out)
-    print(f"  [catalog] {module}: generated {len(cat['functions'])} functions, "
-          f"{len(cat['constants'])} constants, {len(cat['unresolved'])} unresolved")
+    print(f"  [catalog] {module}: generated {counts}")
     return 0
 
 

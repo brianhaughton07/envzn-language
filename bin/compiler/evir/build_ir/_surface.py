@@ -34,15 +34,15 @@ if TYPE_CHECKING:
         """Type-only view of the combined `_Builder` surface the lowering mixins
         reach through `self`. Not a runtime base — see module docstring."""
 
-        # ── core handle + per-construction state (builder.py:35-46 __init__) ──
+        # ── core handle + per-construction state (builder.py, _Builder.__init__) ─
         u: TypeUniverse
         _type_params: tuple[str, ...]
         _scope: dict
         _scope_frames: list[list[str]]
         _params: set[str]  # membership only — NEVER iterate (non-deterministic)
         _param_order: tuple[str, ...]  # declaration order — iterate THIS
-        _param_by_name: dict  # #48: name -> lowered IrParam (value_shape ctx)
-        _ref_locals: set  # #48: `=@` REFBIND local names (BORROW subjects)
+        _param_by_name: dict  # name -> lowered IrParam (value_shape ctx)
+        _ref_locals: set  # `=@` REFBIND local names (BORROW subjects)
         _flipped_locals: set  # L-8 mode flip: locals now read as a borrowed handle
         _const_owner: Any  # the TypeId of the class a type is written in, or None
         _union_owning_arms: dict[str, set]  # {union: {owning arm}} — a write constructs in place
@@ -51,22 +51,20 @@ if TYPE_CHECKING:
         _class_decls: dict
         _method_overloads: dict  # {class: {name: [MethodDecl,…]}} — resolve_overload
         _tp_implements: dict[str, str]
-        _op_overloads: dict  # set on the builder in driver.py:46
-        _snap_return_names: set[str]  # builder.py:242 (per-method)
-        _foreign_binds: dict  # {name: ForeignDecl} — builder.py:97, set in driver.py:78
-        _lambda_param_types: (
-            dict  # Phase 4d.1: {param name: declared LAMBDA arg types} — builder.py:_enter
-        )
-        _const_field_names: set[str]  # builder.py:252 (per-class)
+        _op_overloads: dict  # set on the builder in driver.build_ir
+        _snap_return_names: set[str]  # builder._enter (per-method)
+        _foreign_binds: dict  # {name: ForeignDecl} — _Builder.__init__, set in driver.build_ir
+        _lambda_param_types: dict  # {param name: declared LAMBDA arg types} — builder.py:_enter
+        _const_field_names: set[str]  # builder._enter (per-class)
 
         # ── cross-mixin methods (copied from their defining site) ─────────────
-        def lower_stmt(self, s) -> IrStmt: ...  # builder.py:449
+        def lower_stmt(self, s) -> IrStmt: ...  # builder.py
         def lower_expr(
             self, e, ctx_type: ResolvedType | None = None
-        ) -> IrExpr: ...  # builder.py:524
-        def _lit(self, name) -> ResolvedType: ...  # lower_expr.py:53
-        def recorded_call(self, call) -> Any: ...  # builder.py (Phase 8 step 18)
+        ) -> IrExpr: ...  # builder.py, _Builder.lower_expr
+        def _lit(self, name) -> ResolvedType: ...  # lower_expr.py
+        def recorded_call(self, call) -> Any: ...  # builder.py
         # type_inference.py — read by debug_dump.py, which names each callee by its declaration
-        def resolve_typeref(self, tref) -> ResolvedType: ...  # type_inference.py:426
+        def resolve_typeref(self, tref) -> ResolvedType: ...  # type_inference.py
         def _decl_param_types(self, decl) -> tuple: ...  # type_inference.py
         def _decl_return_types(self, decl) -> tuple: ...  # type_inference.py

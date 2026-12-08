@@ -20,16 +20,15 @@
 #   analysis has no AST origin and so no analyzer answer to transport.
 #
 # ── Why the rule lives in the SHARED ROOT ────────────────────────────────────
-#   Until 2026-09-08 the two phases each carried their own copy of this rule,
-#   and the copies had drifted: the analyzer typed a context-free decimal
-#   literal `int64` (the language default since 2026-08-25) while `build_ir`
-#   re-derived `int32` from the value's magnitude — and `build_ir`'s answer is
-#   the one that lands in the IR and the `.evir` sidecar. Clang re-derives the
-#   type from the literal token and quietly produces the right code, which is
-#   why 2,518 mis-stamped literals were never visible. Under LLVM there is no
-#   clang, and whatever the IR says IS the answer. gh #268 was one symptom
-#   (`HexCodec.toHex(0xAB)` recording `toHex(ByteBuffer)` for a `binary`
-#   argument); the disease was the second authority.
+#   Two copies of this rule, one per phase, drift: the analyzer types a
+#   context-free decimal literal `int64` (the language default) while a second
+#   copy in `build_ir` re-derives `int32` from the value's magnitude — and
+#   `build_ir`'s answer is the one that lands in the IR and the `.evir` sidecar.
+#   Clang re-derives the type from the literal token and quietly produces the
+#   right code, so a mis-stamped literal stays invisible. Under LLVM there is no
+#   clang, and whatever the IR says IS the answer: a second authority shows up
+#   as `HexCodec.toHex(0xAB)` recording `toHex(ByteBuffer)` for a `binary`
+#   argument.
 #
 #   Same shape as `compiler/common/retention.py`: one rule, in the root, that both
 #   phases consult; each keeps a thin extractor for its own node vocabulary.
@@ -38,7 +37,7 @@
 #   call it without opening an edge between them. `tests/test_literal_types.py`
 #   pins that as a test.
 #
-# ── The rule (Brian's rulings, 2026-09-07 / 2026-09-08) ──────────────────────
+# ── The rule ─────────────────────────────────────────────────────────────────
 #   Everything here traffics in primitive NAMES, not `TypeRef` or
 #   `ResolvedType`: the two phases carry different type objects and the rule
 #   must depend on neither. Callers convert at their own boundary.
@@ -69,8 +68,7 @@
 #   `negated` (ctx_type, adopts): the literal sits under a unary minus. The
 #   parser gives `-128` as UnaryExpr('-', IntLit(128)), and 128 does not fit
 #   int8 while -128 does, so the fit is tested on the value the developer
-#   wrote, not on the magnitude the parser happened to keep. (Phase 4,
-#   2026-09-08.)
+#   wrote, not on the magnitude the parser happened to keep.
 # ─────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
@@ -88,9 +86,9 @@ from compiler.common.ast_nodes import (
 OCTET_MAX = 255
 
 # The bit-spellings. Envzn has no octal (E1034 — a leading zero does not change
-# the base), so these two are the whole set. Since Phase 4b (2026-09-08) the
-# PARSER routes them to `BinaryLit`, and that node — not the `fmt` field — is
-# what the rule reads; the tuple stays as the one place the spellings are named.
+# the base), so these two are the whole set. The PARSER
+# routes them to `BinaryLit`, and that node — not the `fmt` field — is what the
+# rule reads; the tuple stays as the one place the spellings are named.
 BIT_SPELLINGS = ("hex", "bin")
 
 _INT_KINDS = ("signed_int", "unsigned_int", "binary")
@@ -198,8 +196,8 @@ def fits(value: int, type_name: str | None) -> bool:
 
 def default_type(literal) -> str:
     """Does:    names the type a literal takes with NO context.
-    When:    analyze/expr_typing._literal_default_type; build_ir's lower_expr._literal_type, for a
-             literal the analyzer never stamped; ctx_type and adopts here, as their fallback.
+    When:    build_ir's lower_expr._literal_type, for a literal the analyzer never stamped;
+             ctx_type and adopts here, as their fallback.
     Expects: literal: a CharLit, FloatLit, BoolLit, StringLit, StatusLit or integer literal node.
     Returns: a primitive name: "char" (char32), "float64", "boolean", "String", "STATUS"; for an
              integer, _bit_spelling_default's answer when it is bit-spelled, else
@@ -211,15 +209,14 @@ def default_type(literal) -> str:
     No context means char32 for a char literal. The ladder narrows from a SLOT or an
     OPERAND only (ctx_type / adopts), never here. Narrowing the default instead
     re-points overload resolution: `r->append('0')` moves off `append(char32)`, the
-    only char overload DynamicString has, onto `append(String)`. (2026-08-26,
-    measured on kernel/src/DateTime.ev:271.)
+    only char overload DynamicString has, onto `append(String)` (kernel/src/DateTime.ev:271).
     """
     if isinstance(literal, CharLit):
         # No context: char32. The ladder narrows from a SLOT or an OPERAND only
         # (`ctx_type` / `adopts`), never here. Narrowing the default instead
         # re-points overload resolution — `r->append('0')` moves off
         # `append(char32)`, the only char overload DynamicString has, onto
-        # `append(String)`. (2026-08-26, measured on kernel/src/DateTime.ev:271.)
+        # `append(String)` (kernel/src/DateTime.ev:271).
         return "char"
     if isinstance(literal, FloatLit):
         return "float64"
@@ -249,13 +246,13 @@ def _bit_spelling_default(value: int, written_bits: int) -> str:
     Fails:   never.
     Errors:  never.
 
-    BINARY FIRST, THEN THE WIDTH LADDER (Brian, 2026-09-07). I.D(c.i) says a
+    BINARY FIRST, THEN THE WIDTH LADDER. I.D(c.i) says a
     `binary` literal "is written in hexadecimal or binary (`0xC3`, `0b11000011`),
     never in decimal (W2136)". So a bit-spelled literal that fits an octet reads as a
     bit pattern, not as a small number; typing it `uint8` says the opposite of what
     the developer wrote, the very distinction I.D(b) draws when it keeps `binary` and
     `uint8` as separate types "because an octet and a small number are different
-    things and the compiler is expected to say so". This is what gh #268 needed.
+    things and the compiler is expected to say so".
 
     Wider than an octet, the WRITTEN width decides (`0xFFFF` says "sixteen bits"),
     unsigned because a bit pattern is never a signed quantity: `0xFF` is 255, never
@@ -282,10 +279,9 @@ def _decimal_default(value: int) -> str:
 
     A decimal spelling says nothing about width, so it takes the language's default
     integer rather than a width inferred from magnitude: typing `1` by magnitude would
-    make `count - 1` a sign-mix in every loop in the repo (I.F(a), corrected
-    2026-09-07). The tail exists only for a value the default cannot hold: a literal
-    must never be stamped a type narrower than itself (the 2026-08-25
-    `_ev_checksub<int32_t>` PANIC).
+    make `count - 1` a sign-mix in every loop in the repo (I.F(a)). The tail exists only
+    for a value the default cannot hold: a literal must never be stamped a type narrower
+    than itself (an `_ev_checksub<int32_t>` PANIC).
     """
     for candidate in ("int64", "int128", "uint128"):
         if fits(value, candidate):
@@ -326,9 +322,9 @@ def _value_class_arm(value: int, type_name: str | None) -> str | None:
     Writing the value in plain digits rather than scientific notation must not change
     the answer.
 
-    Until 2026-09-24 such a literal took its magnitude default (int128 or uint128),
-    which the widen into `number` then cast to int64_t: `number n =
-    18446744073709551615` held -1, and 2^64 held 0, with no diagnostic. A `complex`
+    Typed by its magnitude default (int128 or uint128) instead, such a literal would be
+    cast to int64_t by the widen into `number`: `number n = 18446744073709551615` would
+    hold -1, and 2^64 would hold 0, with no diagnostic. A `complex`
     takes its real part through `number`, so it shares the ladder.
     """
     target = _primitive(type_name)
@@ -399,12 +395,12 @@ def adopts(literal, operand_type_name: str | None, *, negated: bool = False) -> 
     Errors:  never.
 
     An integer literal has no inherent width: `0x41` is a VALUE. Giving it one by
-    default is what made `0x41 + v` on a `binary` an int32 expression that could not
-    be returned as `binary`: the compiler created the narrowing it then complained
-    about. So a literal meeting a typed operand takes that operand's type when its
+    default would make `0x41 + v` on a `binary` an int32 expression that could not
+    be returned as `binary`: the compiler would create the narrowing it then
+    complains about. So a literal meeting a typed operand takes that operand's type when its
     value fits, the same treatment a constant INITIALIZER has always had. Fit is
     checked BY VALUE, so nothing unsound is admitted: `0x1FF + v` on a `binary` still
-    types by itself and still reports. (2026-08-24.)
+    types by itself and still reports.
     """
     operand = _primitive(operand_type_name)
     if operand is None:

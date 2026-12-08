@@ -8,9 +8,9 @@
 # Module:   compiler.analyze.param_modes
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   param-modes-design.md §4 (LOCKED 2026-09-26): plain = OWN, `REFERENCE` =
+#   Parameter modes: plain = OWN, `REFERENCE` =
 #   READ, `MUTABLE REFERENCE` = WRITE. A mode matters only where the three
-#   differ, which is a NON-BLITTABLE type (§4.1): a heap class, an interface, an
+#   differ, which is a NON-BLITTABLE type: a heap class, an interface, an
 #   array, the text family, a non-blittable value class or struct, and a type
 #   parameter. For those, plain means the callee takes ownership and the caller's
 #   argument is consumed (E3010 on a later read). A blittable plain parameter is a
@@ -23,22 +23,32 @@
 #
 #   `param_kind` is the ONE classifier of which parameter kinds own.
 # ─────────────────────────────────────────────────────────────────────────────
-"""Which plain parameters own their argument (param-modes Phase 2)."""
+"""Which plain parameters own their argument."""
 
 from __future__ import annotations
 
-# The kinds whose plain parameter OWNS (§4.2's non-blittable rows). `blittable`
+# The kinds whose plain parameter OWNS (the non-blittable kinds). `blittable`
 # is a copy; `skip:*` and `unknown` keep today's borrow and are never guessed.
 OWNING_KINDS = frozenset(
     {"array", "class", "interface", "struct", "value-class", "type-param", "move-only", "group"}
 )
 
 
-def _type_facts(t) -> tuple:
-    """(name, is an array, written qualifier, has type arguments) of the type
-    `param_kind` classifies: a parameter's DECLARED TypeRef (the stamping, which
-    runs before names resolve) or an expression's RESOLVED type (move_rhs asks of
-    a value it is about to move)."""
+def _type_facts(t, home: str) -> tuple:
+    """Does:    reads the four facts param_kind classifies on: the type's name, whether it is an
+             array, its written namespace, and whether it has type arguments.
+    When:    param_kind, first thing.
+    Expects: t: a parameter's DECLARED TypeRef (the stamping, which runs before names
+             resolve) or an expression's RESOLVED type (move_rhs asks of a value it is about
+             to move). home: the module being compiled, against which a resolved type's
+             declaring module is a dependency or not.
+    Returns: (name, is an array, the namespace written or the dependency module, has type
+             arguments); the name is "" when there is
+             none. A dynamic array or an ndarray counts as an array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.resolved_type import ResolvedType
 
     if isinstance(t, ResolvedType):
@@ -53,7 +63,7 @@ def _type_facts(t) -> tuple:
         return (
             head_name(t) or "",
             is_dynamic_array(t) or is_ndarray(t),
-            head_namespace(t),
+            head_namespace(t, home),
             bool(head_args(t)),
         )
     return (
@@ -65,15 +75,29 @@ def _type_facts(t) -> tuple:
 
 
 def param_kind(t, tparams, tables, quals=()) -> str:
-    """Classify one parameter type. Returns a kind; `blittable` / `skip:*` are left plain."""
-    name, is_array, ns, has_args = _type_facts(t)
+    """Does:    classifies one parameter type into the kind that decides whether a plain
+             parameter of it owns: the ONE classifier of which parameter kinds own.
+    When:    param_owns, for every plain parameter; move_rhs_diagnostics, of a value about to
+             be moved.
+    Expects: t: a TypeRef or a ResolvedType. tparams: the type-parameter names in scope.
+             tables: the SymbolTables. quals: the owner's and the declaration's qualifiers
+             (either may be None), read for a type parameter's constraint.
+    Returns: one of "array", "class", "interface", "struct", "value-class", "type-param",
+             "move-only", "group" (the OWNING_KINDS), "blittable", "skip:lambda" or "unknown".
+             A type parameter whose constraint admits only blittables is "blittable"; a
+             parametric value class or struct takes the non-blittable row, since its
+             declaration cannot see the instantiation.
+    Mutates: nothing.
+    Fails:   returns "unknown" for a name no table knows; never guessed into an owning kind.
+    Errors:  none of its own; an error from a table lookup propagates.
+    """
+    name, is_array, ns, has_args = _type_facts(t, getattr(tables, "current_module", "") or "")
     if name == "LAMBDA":
         return "skip:lambda"
     if is_array:
         return "array"
     # The type's `(name, module)` key when qualified, else its bare name — what the
-    # tables' lookups accept (Phase 8 of 11, step 6b; the joined `ns::name` key is
-    # retired).
+    # tables' lookups accept (the joined `ns::name` key is retired).
     qual = (name, ns) if ns else name
     if name in tparams:
         # A type parameter whose constraint admits only primitives / BLITTABLE
@@ -102,7 +126,7 @@ def param_kind(t, tparams, tables, quals=()) -> str:
         return "interface"
     # A PARAMETRIC value class or struct is judged on its declaration, where the
     # verdict cannot see the instantiation (`CollisionNode[K,V,H]` lists as
-    # blittable and holds a String at K = String). §4.1: it takes the
+    # blittable and holds a String at K = String), so it takes the
     # non-blittable row.
     parametric = tables.is_parametric(qual) or tables.is_parametric(name) or has_args
     if tables.is_struct(qual) or tables.is_struct(name):
@@ -125,11 +149,17 @@ def param_kind(t, tparams, tables, quals=()) -> str:
 
 
 def _group_holds_owner(group, tables) -> bool:
-    """Can a value of `group` (a bare name or a `(name, module)` key) hold an
-    owning handle? True unless every transitive member is plain data — a
-    primitive other than a move-only one, an enum, or a blittable struct. The
-    closure is already transitive, so a nested group's members are listed too;
-    the nested group's own name is skipped."""
+    """Does:    tests whether a value of a GROUP can hold an owning handle.
+    When:    param_kind, for a group-typed parameter; move_analysis._is_move_only_value, so the
+             two rules agree on which groups move.
+    Expects: group: a bare name or a `(name, module)` key. tables: the SymbolTables.
+    Returns: True unless every transitive member is plain data: a primitive other than a
+             move-only one, an enum, or a blittable struct. A nested group's own name is
+             skipped, since the closure already lists its members.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from group_members propagates.
+    """
     from compiler.analyze.group_diagnostics import group_members
     from compiler.common import primitives
 
@@ -149,10 +179,24 @@ def _group_holds_owner(group, tables) -> bool:
 
 
 def _walk(program):
-    """(owner, declaration, owner type params) for every declaration whose
-    parameters carry a mode — the same set Phase 1's rewriter migrated: class
-    INITs, methods and operators, interface methods, primitive methods. A
-    FOREIGN declaration is skipped (C ABI; `LOAD` is its own modifier)."""
+    """Does:    yields every declaration whose parameters carry a mode, with its owner: class
+             INITs, methods and operators, interface methods, primitive methods: every
+             declaration a mode can be written on.
+    When:    stamp_param_ownership.
+    Expects: program: the Program, with its symbols tables.
+    Returns: a generator of (owner, declaration, owner type params). Dependency classes and
+             interfaces from `symbols` come too, each declaration object visited once, by
+             identity; a primitive's owner has no type params.
+    Mutates: nothing.
+    Fails:   yields nothing for a program with no declarations.
+    Errors:  never.
+
+    DEPENDENCY declarations matter: a consumer's call into the kernel's `append(T value)`
+    must see that `value` owns, or the consumer stops poisoning its argument. Identity is
+    tested with `is`, since the compiler keeps `id()` off AST nodes (test_nid_grep_zero); a
+    handful of hosts makes the linear scan cheap. A FOREIGN declaration is never yielded
+    (C ABI; `LOAD` is its own modifier).
+    """
     from compiler.analyze.support import _all_inits
 
     # DEPENDENCY declarations too (`symbols.classes` / `.interfaces`, lowered from
@@ -193,8 +237,22 @@ def _walk(program):
 
 
 def param_owns(p, owner, decl, owner_tparams, tables) -> bool:
-    """Does plain parameter `p` own its argument? Marked parameters answer for
-    themselves: an owning param owns, a reference mode and `LOAD` do not."""
+    """Does:    decides whether plain parameter `p` owns its argument.
+    When:    stamp_param_ownership, for each parameter not yet marked.
+    Expects: p: a Param. owner: its class, interface or primitive. decl: the declaring
+             method, INIT or operator. owner_tparams: the owner's type parameters. tables:
+             the SymbolTables.
+    Returns: True when `p` is already marked `owns`, or is a plain type parameter (by value,
+             whatever its constraint), or its kind is one of OWNING_KINDS. False
+             for a REFERENCE, MUTABLE REFERENCE, `LOAD` or variadic parameter.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from param_kind propagates.
+
+    A type parameter that admits only blittables (IntKeyedDictionary's integer `K`) is
+    classified blittable, but owning a value is a copy, so the flag costs nothing at the call
+    (a primitive is never poisoned) and gives the by-value lowering instead of a borrow.
+    """
     if getattr(p, "owns", False):
         return True
     if (
@@ -205,9 +263,9 @@ def param_owns(p, owner, decl, owner_tparams, tables) -> bool:
     ):
         return False
     tparams = set(owner_tparams) | set(getattr(decl, "type_params", None) or [])
-    # A plain TYPE PARAMETER is `T` by value (§4.2 row 5) whatever its constraint.
+    # A plain TYPE PARAMETER is `T` by value whatever its constraint.
     # One that admits only blittables (IntKeyedDictionary's integer `K`) is
-    # classified blittable — Phase 1 rightly left it plain — but owning a value is
+    # classified blittable — rightly written plain — but owning a value is
     # a copy, so the flag costs nothing at the call (a primitive is never poisoned)
     # and gives the by-value lowering instead of a borrow.
     if getattr(p.type, "name", None) in tparams and not getattr(p.type, "is_array", False):
@@ -217,15 +275,21 @@ def param_owns(p, owner, decl, owner_tparams, tables) -> bool:
 
 
 def stamp_param_ownership(program, ctx) -> None:
-    """Pass entry point: stamp every plain non-blittable parameter as owning."""
+    """Does:    marks every plain non-blittable parameter as owning its argument, once, so every
+             downstream consumer follows the flag.
+    When:    the analyzer pipeline's param_ownership pass (pipeline_definition), right after
+             the blittability pass; also tests/harness.py and tests/test_param_ownership.py.
+    Expects: program: the Program, carrying symbols. ctx: the pass context (unused).
+    Returns: nothing.
+    Mutates: sets `owns = True` on each parameter that param_owns says owns, in this
+             program's declarations and in the dependency declarations its tables hold.
+    Fails:   does nothing when the program has no symbol tables.
+    Errors:  none of its own; an error from param_owns propagates.
+    """
     tables = getattr(program, "symbols", None)
     if tables is None:
         return
     for owner, decl, tp in _walk(program):
-        # DEAD-CANDIDATE 2026-10-10 — dropped names no AST node declares (Phase 7 of 11, step 16): `is_foreign` — `_walk` yields
-        # no FOREIGN declaration, so the skip could never fire.
-        # if getattr(decl, "is_foreign", False):
-        #     continue
         for p in getattr(decl, "params", None) or []:
             if not getattr(p, "owns", False) and param_owns(p, owner, decl, tp, tables):
                 p.owns = True

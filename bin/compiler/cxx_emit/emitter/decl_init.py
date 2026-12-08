@@ -27,28 +27,63 @@ else:
 
 
 def cleanup_name(cls, owner) -> str:
-    """`_EV_X<class>_<owner>_CLEANUP` — `owner`'s CLEANUP, one level of `cls`'s
-    teardown chain, run on a `cls` object (Phase 3, §2.4)."""
+    """Does:    names the function that runs `owner`'s CLEANUP on a `cls` object, one level of
+             `cls`'s teardown chain: `_EV_X<class>_<owner>_CLEANUP`.
+    When:    emit_cleanup_chain, defining each level; _emit_init_link, undoing the built
+             levels when an INIT body panics; decl_class.emit_class, calling the levels from
+             the destructor.
+    Expects: cls: the concrete IrClass. owner: the IrClass of `cls`'s chain whose CLEANUP
+             the level runs.
+    Returns: the function name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an exception from dispatch.owner_symbol propagates.
+    """
     from compiler.cxx_emit.names import instance_identifier
     from compiler.cxx_emit.emitter import dispatch
 
     def ident(node):
+        """Does:    gives a class's instance identifier without its `_EV_I` prefix.
+        When:    cleanup_name, for `cls` and `owner`.
+        Expects: node: an IrClass.
+        Returns: the identifier's tail.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from dispatch.owner_symbol propagates.
+        """
         return instance_identifier(dispatch.owner_symbol(node))[len("_EV_I") :]
 
     return f"_EV_X{ident(cls)}_{ident(owner)}_CLEANUP"
 
 
 def init_helper_name(cls, owner, init) -> str:
-    """`_EV_N<class>_<owner>_INIT_<hash>` — one link of `cls`'s INIT chain: the INIT
-    `owner` declares (or the no-INIT link of an owner that declares none), run on a
-    `cls` object (Phase 3, LENS_LOWERING_DESIGN §2.4). The hash is of the INIT's
-    parameter types, which separates the overloads."""
+    """Does:    names one link of `cls`'s INIT chain, run on a `cls` object:
+             `_EV_N<class>_<owner>_INIT_<hash>`.
+    When:    emit_init_chain, for the call `_ev_init` makes; _emit_init_link, for the link
+             it defines and for the parent link it calls.
+    Expects: cls: the concrete IrClass. owner: the IrClass of the chain whose INIT the link
+             runs. init: that INIT, or None for the link of an owner that declares none.
+    Returns: the function name. The hash is a 64-bit FNV of the INIT's parameter type
+             symbols, which separates the overloads; a None `init` hashes differently from
+             a zero-parameter INIT.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an exception from dispatch.owner_symbol propagates.
+    """
     import re as _re
     from compiler.common.method_symbol import type_symbol
     from compiler.cxx_emit.names import instance_identifier
     from compiler.cxx_emit.emitter import dispatch
 
     def ident(node):
+        """Does:    gives a class's instance identifier without its `_EV_I` prefix.
+        When:    init_helper_name, for `cls` and `owner`.
+        Expects: node: an IrClass.
+        Returns: the identifier's tail.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from dispatch.owner_symbol propagates.
+        """
         return instance_identifier(dispatch.owner_symbol(node))[len("_EV_I") :]
 
     sig = ",".join(type_symbol(p.type) for p in (init.params if init is not None else ()))
@@ -64,12 +99,32 @@ class _FlatWorld(Mapping):
     carries signatures only, and a re-emitted parent body needs the body."""
 
     def __init__(self, by_symbol: dict, root_ids: set, evir) -> None:
+        """Does:    builds the world `flat_plan` walks.
+        When:    DeclInitMixin._flat_world, once per emitter.
+        Expects: by_symbol: every class of the root and its dependencies, by symbol (the
+                 emitter's `_class_by_symbol`). root_ids: the TypeIds of the root module's
+                 classes. evir: the EvIR whose `dep_body` reads a dependency's sidecar.
+        Returns: nothing.
+        Mutates: self: stores the three and starts an empty cache of hydrated classes.
+        Fails:   never.
+        Errors:  never.
+        """
         self._by_symbol = by_symbol
         self._root_ids = root_ids  # the root module's classes, by TypeId
         self._evir = evir
         self._done: dict = {}  # hydrated dependency classes, by TypeId
 
     def __getitem__(self, sym):
+        """Does:    looks a class up by symbol: a root-module class as it is, a dependency's with
+                 its bodies read from the sidecar.
+        When:    flatten.flat_plan through the Mapping protocol; emit_init_chain and
+                 _emit_init_link; call_core and decl_class, reading a link's owner.
+        Expects: sym: a class's symbol.
+        Returns: the IrClass; a dependency's is the hydrated copy, built on the first lookup.
+        Mutates: self: caches a dependency class's hydrated copy, by TypeId.
+        Fails:   never.
+        Errors:  KeyError when `sym` names no class of the build.
+        """
         c = self._by_symbol[sym]
         if c.id in self._root_ids:
             return c
@@ -78,16 +133,52 @@ class _FlatWorld(Mapping):
         return self._done[c.id]
 
     def __iter__(self):
+        """Does:    iterates the world's class symbols.
+        When:    the Mapping protocol (`keys()`, `items()`, a for-loop over the world).
+        Expects: nothing.
+        Returns: an iterator over the symbols.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return iter(self._by_symbol)
 
     def __len__(self) -> int:
+        """Does:    counts the world's class symbols.
+        When:    the Mapping protocol (`len`).
+        Expects: nothing.
+        Returns: the number of symbols, aliases included.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return len(self._by_symbol)
 
     def _hydrate(self, c):
+        """Does:    fills a dependency class's INIT, method and CLEANUP bodies from its sidecar
+                 (`EvIR.dep_body`, X22): the `.headers` lowering carries signatures only, and a
+                 re-emitted parent body needs the body.
+        When:    __getitem__, on the first lookup of a dependency class.
+        Expects: c: a dependency's IrClass.
+        Returns: a copy of `c` with each body-less INIT, each body-less non-abstract method and
+                 an empty CLEANUP replaced by the sidecar's.
+        Mutates: nothing.
+        Fails:   a member the sidecar does not hold keeps its signature-only form.
+        Errors:  none of its own; an exception from the sidecar decode propagates.
+        """
         import dataclasses as _dc
         from compiler.evir.facts import MethodId
 
         def init_of(i):
+            """Does:    reads one INIT's body from the sidecar.
+            When:    _hydrate, for the class's `init` and each of its `extra_inits`.
+            Expects: i: an IrInit, or None.
+            Returns: the sidecar's INIT, keyed by owner and parameter types; `i` itself when it is
+                     None, already has a body, or the sidecar holds none.
+            Mutates: nothing.
+            Fails:   `i` unchanged when the sidecar has no body for it.
+            Errors:  none of its own; an exception from the sidecar decode propagates.
+            """
             if i is None or i.body:
                 return i
             got = self._evir.dep_body(
@@ -101,6 +192,15 @@ class _FlatWorld(Mapping):
             return got if got is not None else i
 
         def method_of(m):
+            """Does:    reads one method's body from the sidecar.
+            When:    _hydrate, for each of the class's methods.
+            Expects: m: an IrMethod.
+            Returns: the sidecar's method, keyed by owner, name, parameter types and return types;
+                     `m` itself when it already has a body, is abstract, or the sidecar holds none.
+            Mutates: nothing.
+            Fails:   `m` unchanged when the sidecar has no body for it.
+            Errors:  none of its own; an exception from the sidecar decode propagates.
+            """
             if m.body or m.is_abstract:
                 return m
             returns = tuple([m.return_type, *(p.type for p in (m.extra_returns or ()))])
@@ -130,6 +230,15 @@ class _FlatWorld(Mapping):
 
 class DeclInitMixin(_MixinBase):
     def _flat_world(self) -> "_FlatWorld":
+        """Does:    gives the emitter's one _FlatWorld, building it on first use.
+        When:    _chain_index, emit_init_chain, cleanup_levels and _emit_init_link; call_core
+                 and decl_class, which call flat_plan or look up a link's owner.
+        Expects: nothing.
+        Returns: the _FlatWorld over `_class_by_symbol`, with this module's classes as roots.
+        Mutates: self: caches the world in `_flat_world_cache` on the first call.
+        Fails:   never.
+        Errors:  never.
+        """
         w = getattr(self, "_flat_world_cache", None)
         if w is None:
             w = _FlatWorld(self._class_by_symbol, {c.id for c in self.ir.root.classes}, self.ir)
@@ -137,6 +246,18 @@ class DeclInitMixin(_MixinBase):
         return w
 
     def _init_context(self, init: "ir.IrInit | None", owner: ir.IrClass) -> None:
+        """Does:    resets the per-body emit state for an INIT or CLEANUP body.
+        When:    emit_init_chain, emit_cleanup_chain, _emit_init_link and emit_init, before a
+                 body; decl_class.emit_class, before a value class's constructor forwarder.
+        Expects: init: the IrInit whose parameters the body sees, or None (a CLEANUP, or an
+                 owner with no INIT). owner: the IrClass whose body is emitted.
+        Returns: nothing.
+        Mutates: self: sets `_cur_owner` (so implicit-self and shared-field lookups resolve) and
+                 `_cur_move_params` from the parameters; clears `_cur_ret_reference` and the
+                 ref-var, constant-table, ref-local, const-ref and borrowed-parameter sets.
+        Fails:   never.
+        Errors:  never.
+        """
         self._cur_owner = owner  # so _self_field_is_shared / implicit-self resolve
         self._cur_move_params = self._move_param_names(init.params if init is not None else ())
         self._cur_ret_reference = False
@@ -149,19 +270,42 @@ class DeclInitMixin(_MixinBase):
         self._cur_borrowed_class_params = set()
 
     def _chain_index(self, c: ir.IrClass, k: ir.IrClass) -> int:
+        """Does:    finds a class's position in `c`'s flat chain, root first.
+        When:    _emit_init_link, to find the levels built before the one whose body panics.
+        Expects: c: the concrete IrClass. k: a class of its chain.
+        Returns: the 0-based index; the root is 0.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  StopIteration when `k` is not in the chain: a compiler bug, never a user
+                 error.
+        """
         from compiler.evir.flatten import flat_plan
 
         chain = flat_plan(c, self._flat_world()).chain
         return next(i for i, x in enumerate(chain) if x.id == k.id)
 
     def emit_init_chain(self, c: ir.IrClass, defs: list) -> None:
-        """Phase 3, step 5c: CREATE is allocation and then the INIT chain, root
-        first (§2.4, `evir/flatten.flat_plan(...).init_chain`). For each INIT of a
-        concrete class `c`, every link of its chain is a helper on a `c` object —
-        it calls its parent's link first (the SUPER arguments, or the implicit
-        `SUPER()`), then runs its own body — and `_ev_init(c*, params)` starts the
-        chain: what `make_ev_unique` calls (EV_handles.hpp). Prototypes go with the
-        class's (`_pending_fn_protos`); definitions with its bodies (`defs`)."""
+        """Does:    emits CREATE's INIT chain for a concrete class `c`: each
+                 link a helper on a `c` object that calls its parent's link first (the SUPER
+                 arguments, or the implicit `SUPER()`) and then runs its own body, plus one
+                 `_ev_init(c*, params)` per INIT of `c` that starts the chain, which
+                 `make_ev_unique` calls (EV_handles.hpp).
+        When:    decl_class.emit_class, for an object class with no constructor and for a
+                 non-generic VALUE CLASS emitted out of line.
+        Expects: c: the IrClass. defs: the list that collects the class's out-of-line
+                 definitions.
+        Returns: nothing.
+        Mutates: defs: appends each link's and each `_ev_init`'s definition, a link shared by
+                 two INITs once. self: appends their prototypes to `_pending_fn_protos`; resets
+                 the per-body state for each; restores `_cur_class` and `_cur_field_renames`
+                 and clears `_free_self` at the end, also on an exception.
+        Fails:   does nothing for an abstract class.
+        Errors:  none of its own; an exception from flat_plan or a body's lowering propagates.
+
+        CREATE is allocation and then the INIT chain, root first
+        (`evir/flatten.flat_plan(...).init_chain`). A class with no INIT gets one `_ev_init` with
+        no parameters.
+        """
         from compiler.evir.flatten import flat_plan
 
         if c.is_abstract:
@@ -206,8 +350,16 @@ class DeclInitMixin(_MixinBase):
             self._free_self = False
 
     def cleanup_levels(self, c: ir.IrClass) -> list:
-        """The classes of `c`'s chain that declare a CLEANUP, most-derived first:
-        the order its teardown runs them (§2.4)."""
+        """Does:    lists the classes of `c`'s chain that declare a CLEANUP, most-derived first:
+                 the order its teardown runs them.
+        When:    emit_cleanup_chain; _emit_init_link, for the levels to undo; decl_class.
+                 emit_class, for the destructor's calls.
+        Expects: c: the concrete IrClass.
+        Returns: the IrClasses, empty when no level has a CLEANUP.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from flat_plan propagates.
+        """
         from compiler.evir.flatten import flat_plan
 
         world = self._flat_world()
@@ -215,9 +367,20 @@ class DeclInitMixin(_MixinBase):
         return [k for k in reversed(plan.chain) if k.cleanup]
 
     def emit_cleanup_chain(self, c: ir.IrClass, defs: list) -> None:
-        """Phase 3 (C7): each CLEANUP of `c`'s chain is a function on a `c` object;
-        the destructor, `c`'s one member, runs them most-derived first. Prototypes
-        with the class's (`_pending_fn_protos`), definitions with its bodies."""
+        """Does:    emits each CLEANUP of `c`'s chain as a function on a `c` object;
+                 the destructor, `c`'s one member, runs them most-derived first.
+        When:    decl_class.emit_class, for an object class with no constructor.
+        Expects: c: the concrete IrClass. defs: the list that collects the class's out-of-line
+                 definitions.
+        Returns: nothing.
+        Mutates: defs: appends one definition per level, each opening with the `-debug` frame
+                 guard when it is active. self: appends the prototypes to
+                 `_pending_fn_protos`; resets the per-body state for each level; restores
+                 `_cur_class` and `_cur_field_renames` and clears `_free_self` at the end, also
+                 on an exception.
+        Fails:   never; a chain with no CLEANUP appends nothing.
+        Errors:  none of its own; an exception from a body's lowering propagates.
+        """
         q = self._outofline_qual(c)
         saved = (self._cur_class, self._cur_field_renames)
         try:
@@ -248,6 +411,27 @@ class DeclInitMixin(_MixinBase):
             self._free_self = False
 
     def _emit_init_link(self, c, q: str, owner: ir.IrClass, link, parent, defs: list) -> None:
+        """Does:    emits one link of `c`'s INIT chain: the helper that calls the parent's link,
+                 defaults each non-constant `T[,]` field of the level to the empty array of its
+                 rank, then runs the level's own INIT body.
+        When:    emit_init_chain, once per distinct link.
+        Expects: c: the concrete IrClass. q: its out-of-line qualifier. owner: the IrClass whose
+                 INIT this link runs. link: the flat plan's InitLink. parent: the previous link,
+                 or None for the root. defs: the list that collects the definitions.
+        Returns: nothing.
+        Mutates: defs: appends the definition. self: appends its prototype to
+                 `_pending_fn_protos`; resets the per-body state; sets `_cur_class` to `c` and
+                 clears `_cur_field_renames` (SELF is a `c` object, 5d); sets `_free_self` for
+                 the body and clears it afterwards.
+        Fails:   never; an owner with no INIT gets a link with no body of its own.
+        Errors:  none of its own; an exception from a body's lowering propagates.
+
+        The parent's link takes the arguments of the body's explicit SUPER, or none for an
+        implicit SUPER. A PANIC in this level's own body leaves the levels below it built, so the
+        body runs in a try whose handler calls their CLEANUPs, most-derived first, and rethrows;
+        this level never finished, so its own CLEANUP does not run (what C++ did for a
+        constructor that threw after its bases).
+        """
         init = link.init
         self._init_context(init, owner)
         self._cur_class = c  # SELF is a `c` object (5d)
@@ -312,6 +496,27 @@ class DeclInitMixin(_MixinBase):
         decl_only: bool = False,
         out_of_line: bool = False,
     ) -> str:
+        """Does:    emits an INIT as a C++ constructor: SUPER(args) lifted to the base initializer
+                 at the head of the init-list, then every field's default init, then the body.
+        When:    decl_class.emit_class, for a class that keeps its constructors: once with
+                 `decl_only` and once with `out_of_line` when bodies go out of line, once
+                 plainly otherwise.
+        Expects: init: the IrInit. owner: its IrClass. decl_only: emit only the in-class
+                 declaration. out_of_line: emit the namespace-scope definition.
+        Returns: the declaration `Class(params);` (keeping `explicit`); the out-of-line
+                 definition `<inline> Class::Class(params) : init {...}` (`explicit` dropped, it
+                 is illegal there); or the in-class constructor. The body opens with the
+                 `-debug` frame guard when it is active.
+        Mutates: self: resets the per-body state; registers the parameters' borrow and const-ref
+                 forms.
+        Fails:   never.
+        Errors:  AssertionError when an explicit SUPER appears in a class with no EXTENDS: a
+                 compiler bug, never a user error. An exception from a body's lowering
+                 propagates.
+
+        An IMPLICIT SUPER (an INIT that wrote none) is C++'s own default base construction, so
+        it is lifted out of the body and not spelled.
+        """
         self._init_context(init, owner)
         params = ", ".join(self._init_param(p) for p in init.params)
         explicit_kw = self._init_explicit_kw(init, owner)
@@ -320,7 +525,7 @@ class DeclInitMixin(_MixinBase):
         if decl_only:
             return f"    {explicit_kw}{owner.id.name}({params});"
         # SUPER(args) → base init at the head of the init-list, lifted out of the
-        # body; then field default-init. emit/emitter.py:8116.
+        # body; then field default-init.
         # An IMPLICIT SUPER (an INIT that wrote none) is C++'s own default base
         # construction, so it is lifted out of the body and not spelled.
         super_stmts = [s for s in init.body if isinstance(s, ir.IrSuperInit) and not s.implicit]
@@ -349,10 +554,21 @@ class DeclInitMixin(_MixinBase):
         return head + ("\n" + body_str if body_str else "") + "\n    }"
 
     def _ctor_field_inits(self, c: ir.IrClass) -> list:
-        """Field default-init parts for a ctor init-list: `a{}, b{}` in field
-        order. Mirrors emit/emitter.py:8123. The Bug #164 fixed-array `(N, true)`
-        carve-out is deferred — a FIXED_ARRAY field raises rather than silently
-        emit `{}` (which would build an N-element array)."""
+        """Does:    builds the field default-init parts of a constructor's init-list: `a{}, b{}`,
+                 in member-declaration order.
+        When:    emit_init and _synthetic_default_ctor.
+        Expects: c: the IrClass.
+        Returns: one part per non-constant field, public and internal fields first and private
+                 last (the order emit_class declares them, so clang -Wreorder stays quiet and the
+                 bytes match); a `T[,]` field starts as the empty array of its rank, never rank 0;
+                 every other field, a FIXED_ARRAY included, gets `{}`. A field renamed for a
+                 field/method collision uses its renamed spelling.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from type lowering propagates.
+
+        The fixed-array `(N, true)` carve-out is not built yet.
+        """
         # The init-list must follow MEMBER-DECLARATION order, which is the bucketed
         # order (public/internal fields first, private last — same as emit_class),
         # NOT raw source order, or clang -Wreorder fires and the bytes differ.
@@ -372,6 +588,17 @@ class DeclInitMixin(_MixinBase):
         return out
 
     def _synthetic_default_ctor(self, c: ir.IrClass) -> str:
+        """Does:    emits the zero-argument constructor a class needs beside INITs that all take
+                 parameters: the base's default init when the class EXTENDS one, then every
+                 field's default init, and an empty body.
+        When:    decl_class.emit_class, for a class with non-constant fields and no
+                 zero-parameter INIT.
+        Expects: c: the IrClass.
+        Returns: the in-class constructor line.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; an exception from type lowering propagates.
+        """
         parts = []
         if c.extends:
             parts.append(f"{self.base_init_name(c)}()")
@@ -379,35 +606,56 @@ class DeclInitMixin(_MixinBase):
         return f"    {c.id.name}() : {', '.join(parts)} {{}}"
 
     def _init_explicit_kw(self, init: ir.IrInit, owner: ir.IrClass) -> str:
-        """`explicit ` for a single-param ctor whose sole param is a DIFFERENT
-        declared class (no implicit cross-class conversion). emit/emitter.py:8107."""
+        """Does:    decides whether a constructor is `explicit`: one parameter whose type is a
+                 DIFFERENT class declared in this module, so no implicit cross-class conversion
+                 exists.
+        When:    emit_init, and decl_class.emit_class for a value class's constructors.
+        Expects: init: the IrInit. owner: its IrClass.
+        Returns: "explicit " or "". A wrapper type (array, OPTIONAL, REFERENCE and the rest) or a
+                 type with no declaration is never explicit, and neither is a kernel or
+                 dependency class parameter such as String, which keeps the legitimate String
+                 literal to class conversion.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         if len(init.params) != 1:
             return ""
         pt = init.params[0].type
-        # bin checks `not is_array and not is_optional` — only a bare nominal type
+        # Only a bare nominal type
         # can be `explicit`. Wrapper kinds (ARRAY/OPTIONAL/REFERENCE/…) bail.
         if pt.is_wrapper or pt.decl is None:
             return ""
         nm = pt.decl.name
-        # bin gates `explicit` on `_ptn in self._field_types` — a dict keyed by
-        # MODULE class name (`{c.name: …}` over program.classes) — so a kernel/dep
+        # `explicit` is gated on the MODULE's class names, so a kernel/dep
         # class param (String, …) is NOT explicit (allows the legitimate String-
-        # literal→class implicit conversion). emit/emitter.py:8495. Use the
+        # literal→class implicit conversion). Use the
         # root-module class set, NOT u.classes (which includes kernel String).
         if nm != owner.id.name and nm in self._module_class_names():
             return "explicit "
         return ""
 
     def _init_param(self, p: ir.IrParam) -> str:
-        """INIT/ctor param lowering — differs from a METHOD param in ONE branch:
-        a heap-class INIT param is ALWAYS const-ref (or `&` under MODIFY); it
-        IGNORES ownership (no by-value owning handle). emit/emitter.py:_emit_init_param
-        — "every heap-class INIT param (T or T?, including String/String?) lowers
-        to `const _ev_unique<T>&`" (LOCKED 2026-05-12 §17). The ownership contract is
-        still honoured, but at the body consume site: an owning param lowered
-        const-ref is moved via a const_cast (see _s_IrAssign). All other kinds
-        (value-class / array / `_cxx*` / scalar / brace / REFERENCE / variadic /
-        force-const-ref) lower identically to a method param → delegate."""
+        """Does:    lowers one INIT parameter: a heap-class INIT parameter is ALWAYS const-ref (or
+                 `&` under MODIFY) and ignores ownership; every other kind lowers as a METHOD
+                 parameter does.
+        When:    emit_init_chain, _emit_init_link and emit_init; decl_class.emit_class for a
+                 value class's constructors.
+        Expects: p: the IrParam.
+        Returns: the parameter's C++ declaration.
+        Mutates: self: adds the name to `_cur_borrowed_class_params` for a borrowed form (the
+                 body passes it on as a pointer, never `.get()`) or to `_cur_const_ref_params`
+                 for a const-ref form (a body move goes through const_cast); the METHOD path
+                 registers through _param.
+        Fails:   never.
+        Errors:  none of its own; an exception from type lowering propagates.
+
+        "every heap-class INIT param (T or T?, including String/String?) lowers to
+        `const _ev_unique<T>&`" (a locked rule). The ownership contract is still
+        honoured, at the body consume site: an owning parameter lowered const-ref is moved through
+        a const_cast (see _s_IrAssign). The lowering table decides the INIT-specific shape; this
+        site keeps only the bookkeeping that shape implies.
+        """
         # The INIT-specific shape is decided by the lowering table; this site owns
         # only the caller-side bookkeeping the shape implies. None ⇒ no INIT-
         # specific form, so use the METHOD form (and its registrations) via _param.
@@ -424,14 +672,27 @@ class DeclInitMixin(_MixinBase):
         return decl
 
     def _init_params(self, e):
-        """The resolved INIT params for a CREATE, or None (struct / dep without an
-        indexed INIT / no arity match). Among the same-arity inits, resolve by
-        ARG TYPE — mirroring the arg-type-aware METHOD resolution. (Wart sweep:
-        this was arity-only first-match, mirroring a frozen-`bin` wart for the
-        byte-match metric — it picked the FIRST same-arity init for ANY arg, so a
-        primitive arg to a multi-arity-1-overload class like `Logger::LogValue`
-        — whose first init is `INIT(String value)` — got a cosmetic no-op
-        `std::move`. With byte-matching retired, evir resolves correctly.)"""
+        """Does:    resolves the INIT a CREATE calls and gives its parameters, by argument type
+                 among the same-arity INITs, as METHOD resolution does.
+        When:    expr_index_create._e_IrCreate, shaping the CREATE's arguments.
+        Expects: e: an IrCreate.
+        Returns: the upstream decision (IrCreate.init_params, read through chosen_init) when one
+                 was made; else the only same-arity INIT, or among several the first viable one
+                 whose parameter keys all match the arguments exactly, else the first viable (or
+                 first) candidate. OCTET type arguments are substituted into the parameters.
+        Mutates: nothing.
+        Fails:   None for a class with no indexed INIT (a struct, a dependency without one) or no
+                 INIT of the call's arity.
+        Errors:  none of its own; an exception from type lowering propagates.
+
+        INITs that are NOT VIABLE for the arguments are dropped before any exact-match or
+        first-match fallback; otherwise `CREATE Thing(1)` against `INIT(boolean)` +
+        `INIT(number)` matched neither key exactly and fell back to the FIRST, so declaration order
+        decided which constructor ran. Arguments are peeled of IrCoerce first:
+        resolution is about the source argument's own type. (An arity-only first match would
+        give a primitive argument to `Logger::LogValue`, whose first INIT is
+        `INIT(String value)`, a no-op `std::move`.)
+        """
         inits = self._class_inits.get(e.cls)  # #4b: keyed by TypeId (name, module)
         if not inits:
             return None
@@ -445,11 +706,11 @@ class DeclInitMixin(_MixinBase):
         if not candidates:
             return None
         if len(candidates) > 1:
-            # Phase 4d.1: `e.args` may carry IrCoerce-wrapped scalar crossings —
+            # `e.args` may carry IrCoerce-wrapped scalar crossings —
             # overload resolution is about the SOURCE arg's own type, not
             # whatever a slot it might already be pinned to, so peel first.
             arg_keys = [self._ovl_key(getattr(self._peel_coerce(a), "type", None)) for a in e.args]
-            # Bug #85: drop inits that are NOT VIABLE for these args before any
+            # Drop inits that are NOT VIABLE for these args before any
             # exact-match or first-match fallback. Without this, `CREATE Thing(1)`
             # against `INIT(boolean)` + `INIT(number)` matched neither key exactly
             # and fell back to the FIRST init — declaration order deciding which
@@ -468,13 +729,21 @@ class DeclInitMixin(_MixinBase):
         return self._subst_octet_params(candidates[0].params, getattr(e, "type", None))
 
     def _init_needs_pin(self, e) -> bool:
-        """True when C++ overload resolution could pick a DIFFERENT init than Envzn did,
-        and the args must therefore be pinned (Bug #85).
+        """Does:    tests whether C++ overload resolution could pick a DIFFERENT INIT than Envzn
+                 did for a CREATE, so its arguments must be pinned.
+        When:    expr_index_create._e_IrCreate.
+        Expects: e: an IrCreate.
+        Returns: True when a NUMERIC argument sits in a slot where some same-arity INIT
+                 declares a `boolean` parameter; False otherwise, and when the class has no
+                 indexed INIT or fewer than two of the call's arity.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
 
-        Narrowed to the one conflict that actually diverges: a NUMERIC argument in a slot
-        where some same-arity init declares a `boolean` param. C++ ranks int->bool (a
-        standard conversion) above int->Number (user-defined), so it silently prefers the
-        boolean constructor. Every other CREATE keeps its existing emit byte-for-byte.
+        Narrowed to the one conflict that actually diverges: C++ ranks int->bool (a standard
+        conversion) above int->Number (user-defined), so it silently prefers the boolean
+        constructor. Every other CREATE keeps its existing emit byte-for-byte. Arguments are
+        peeled of IrCoerce first.
         """
         inits = self._class_inits.get(e.cls)  # #4b: keyed by TypeId (name, module)
         if not inits:
@@ -483,7 +752,7 @@ class DeclInitMixin(_MixinBase):
         cands = [ini for ini in inits if len(ini.params) == n]
         if len(cands) < 2:
             return False
-        # Phase 4d.1: `e.args` may carry IrCoerce-wrapped scalar crossings —
+        # `e.args` may carry IrCoerce-wrapped scalar crossings —
         # overload resolution is about the SOURCE arg's own type, not
         # whatever a slot it might already be pinned to, so peel first.
         arg_keys = [self._ovl_key(getattr(self._peel_coerce(a), "type", None)) for a in e.args]

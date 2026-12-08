@@ -9,7 +9,7 @@
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   `binary` is an 8-bit OPAQUE OCTET — a bit pattern, not a number (I.D.i).
-#   What is defined on it (Brian, 2026-08-29 and 2026-09-08):
+#   What is defined on it:
 #
 #       assignment  `=`                      from another octet
 #       offset      `+` `-` `&+` `&-`        with an octet OR an integer — the
@@ -35,7 +35,7 @@
 #   E2147  a literal outside 0x00..0xFF beside or inside an octet
 #   E2149  an octet has no TRUTH value — IF/WHILE condition, NOT, AND/OR
 #
-#   And, since Phase 8 (2026-09-19), the BOOLEAN's own rules too — I.D.i(b.iii):
+#   And the BOOLEAN's own rules too — I.D.i(b.iii):
 #   a boolean carries assignment from a boolean, AND/OR/XOR, NOT, and equality
 #   against another boolean. Nothing else.
 #
@@ -50,9 +50,8 @@
 #
 #   ** The MODULE NAME is now a misnomer ** — this pass owns the operand-legality
 #   rules of three primitives (`binary`, `char`, `boolean`), not one. It is left
-#   named `octet_diagnostics` deliberately: a rename moves the pass registry,
-#   `docs/ANALYZER_PIPELINE.md`, COMPILER_INDEX.md and every test that names the
-#   module, none of which is this ruling's subject.
+#   named `octet_diagnostics` deliberately: a rename moves the pass registry, the
+#   compiler's index and pipeline listing, and every test that names the module.
 #
 # ── Why this is one pass ─────────────────────────────────────────────────────
 #   Every rule here needs the operand TYPES and nothing else, and every rule is
@@ -73,8 +72,6 @@
 
 from __future__ import annotations
 
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired `_walk` below:
-# from dataclasses import fields as dc_fields, is_dataclass
 
 from compiler.common import ces
 from compiler.common import primitives
@@ -88,8 +85,6 @@ from compiler.analyze.resolve_names import (
     resolved_of,
 )
 
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired loop below:
-# from compiler.analyze.support import _iter_method_stmts_in_order, _operator_scopes
 from compiler.common.ast_nodes import (
     INTEGER_LITERALS,
     ArrayLit,
@@ -109,7 +104,7 @@ from compiler.common.ast_nodes import (
 )
 
 # I.F.ii — the SCALING operators, which an octet does not carry. `+` and `-`
-# are deliberately NOT here (Brian, 2026-08-30): offsetting within the octet
+# are deliberately NOT here: offsetting within the octet
 # space is meaningful and idiomatic — `c - 0x30` decodes an ASCII digit, and
 # every codec in the kernel is written that way. What an octet does not admit
 # is being treated as a MAGNITUDE: multiplying, dividing, taking a remainder or
@@ -117,7 +112,7 @@ from compiler.common.ast_nodes import (
 # pattern does not. The wrapping product `&*` is still a product.
 _SCALING = frozenset({"*", "/", "~/", "%", "^", "&*"})
 _OFFSET = frozenset({"+", "-", "&+", "&-"})
-_SHIFT = frozenset({"RSHIFT", "LSHIFT", "ASHIFT", "LROTATE", "RROTATE"})  # gh #554
+_SHIFT = frozenset({"RSHIFT", "LSHIFT", "ASHIFT", "LROTATE", "RROTATE"})
 _MASK = frozenset({"BAND", "BOR", "BXOR"})
 _COMPARE = frozenset({"==", "!=", "<", ">", "<=", ">="})
 _LOGICAL = frozenset({"AND", "OR", "XOR", "&&", "||", "and", "or"})
@@ -129,7 +124,15 @@ _PRESENCE_DETAIL = "to test whether it holds a value, write `x IS VALID` or `x I
 
 
 def _not_operand_detail(t) -> str:
-    """A number's NOT meant BNOT or `== 0`; anything else's meant a presence test."""
+    """Does:    picks the detail line for a NOT on a value with no truth value.
+    When:    diagnose_octets.visit, for E2149 on a NOT operand.
+    Expects: t: the operand's resolved type.
+    Returns: for a number, the hint that the bit complement is BNOT and a zero test is `n == 0`; for
+             anything else, the hint to test presence with `IS VALID` / `IS NOT VALID`.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _NOT_OPERAND_DETAIL if _prim(t) is not None else _PRESENCE_DETAIL
 
 
@@ -139,21 +142,36 @@ def _not_operand_detail(t) -> str:
 #
 # `complex` WAS listed here as "E2120's". It is not: E2120 is the
 # unparenthesized-complex-LITERAL rule and never judges an octet partner, so
-# `c + b` passed every check and reached clang (primitive matrix, class B,
-# 2026-09-24). A complex is a number like any other to this pass — E2139.
+# `c + b` would pass every check and reach clang. A complex is a number like
+# any other to this pass — E2139.
 _OWNED_ELSEWHERE = frozenset({"String", "DynamicString"})
 
 
 def _prim(t):
-    """The primitive behind a resolved expression type, or None (a class, an
-    array, UNKNOWN). Phase 8 of 11, step 10: every type these rules judge is an
-    expression's, read from `expr_resolved_types`."""
+    """Does:    finds the primitive behind a resolved expression type.
+    When:    every type test in this module (_kind, _prim_name, _char_ceiling, the E2149 details,
+             …).
+    Expects: t: a resolved type from `expr_resolved_types`, or None.
+    Returns: the primitive's record, through its canonical name, so an alias spelling resolves too.
+    Mutates: nothing.
+    Fails:   returns None for None, an array, a class, UNKNOWN, or any name that is no primitive.
+    Errors:  never.
+    """
     if t is None or is_array_like(t):
         return None
     return primitives.get(primitives.canonical(head_name(t) or "") or "")
 
 
 def _kind(t) -> str | None:
+    """Does:    classifies a resolved type for these rules.
+    When:    the _is_* predicates, partner_check, and the ArrayLit and mask checks.
+    Expects: t: a resolved type, or None.
+    Returns: "owned" for `String` / `DynamicString` (owned by other rules); otherwise the
+             primitive's kind ("binary", "char", "boolean", "signed_int", …).
+    Mutates: nothing.
+    Fails:   returns None for None and for a type that is no primitive.
+    Errors:  never.
+    """
     if t is None:
         return None
     if head_name(t) in _OWNED_ELSEWHERE:
@@ -163,28 +181,56 @@ def _kind(t) -> str | None:
 
 
 def _prim_name(t) -> "str | None":
-    """The canonical primitive name of a resolved type (its referent's), or None."""
+    """Does:    gives the canonical primitive name of a resolved type (its referent's).
+    When:    diagnose_octets.partner_check, before the BXOR width rule.
+    Expects: t: a resolved type, or None.
+    Returns: the canonical name.
+    Mutates: nothing.
+    Fails:   returns None when the type is no primitive.
+    Errors:  never.
+    """
     p = _prim(t)
     return getattr(p, "name", None) if p is not None else None
 
 
 def _is_octet(t) -> bool:
-    """Does this TypeRef name the octet? Reads the canonical name, so an alias
-    spelling cannot slip past — and an ARRAY of octets is not itself one."""
+    """Does:    tests whether a type names the octet, `binary`, by its canonical name, so an alias
+             spelling cannot slip past.
+    When:    throughout diagnose_octets; _is_octet_value.
+    Expects: t: a resolved type, or None.
+    Returns: True for `binary`; False otherwise, including an ARRAY of octets, which is not itself
+             one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _kind(t) == "binary"
 
 
 def _is_char(t) -> bool:
-    """Does this TypeRef name a CODE POINT (`char8`/`char16`/`char32`)? Reads
-    the canonical name, so an alias spelling cannot slip past — and an ARRAY
-    of chars is not itself one."""
+    """Does:    tests whether a type names a CODE POINT (`char8`/`char16`/`char32`), by its
+             canonical name, so an alias spelling cannot slip past.
+    When:    diagnose_octets.visit.
+    Expects: t: a resolved type, or None.
+    Returns: True for a char; False otherwise, including an ARRAY of chars, which is not itself one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _kind(t) == "char"
 
 
 def _is_boolean(t) -> bool:
-    """Does this TypeRef name `boolean`? Reads the canonical name, so an alias
-    spelling cannot slip past — and an ARRAY of booleans is not itself one
-    (`boolean[] flags` is a perfectly ordinary array, I.D.i(b.iii))."""
+    """Does:    tests whether a type names `boolean`, by its canonical name, so an alias spelling
+             cannot slip past.
+    When:    _has_no_truth_value and diagnose_octets.visit.
+    Expects: t: a resolved type, or None.
+    Returns: True for `boolean`; False otherwise, including an ARRAY of booleans, which is not
+             itself one (`boolean[] flags` is a perfectly ordinary array, I.D.i(b.iii)).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _kind(t) == "boolean"
 
 
@@ -197,12 +243,20 @@ _NO_TRUTH_JUDGMENT = frozenset(
 
 
 def _has_no_truth_value(t) -> bool:
-    """Is this a resolved VALUE that is not a `boolean`? Only a boolean has a
-    truth value (I.D.i(b.iii)); every other value — a number, a code point, a
-    String, an enum, a struct, an array, and an owning or REFERENCE handle — is
-    refused in a condition and as an operand of NOT/AND/OR/XOR (E2149). For a
-    handle the question C++ would answer, "is it non-null", is spelled `IS VALID`
-    (2026-11-30: `IF w`, `NOT w`, `w AND TRUE` all compiled to a silent null test)."""
+    """Does:    tests whether a type is a resolved VALUE that is not a `boolean`: only a boolean has
+             a truth value (I.D.i(b.iii)).
+    When:    diagnose_octets.visit, for a condition and for an operand of NOT/AND/OR/XOR (E2149).
+    Expects: t: a resolved type, or None.
+    Returns: True for every other resolved value — a number, a code point, a String, an enum, a
+             struct, an array, and an owning or REFERENCE handle; False for a boolean.
+    Mutates: nothing.
+    Fails:   returns False for None and for a kind it makes no judgment on (UNKNOWN, a type
+             parameter, STATUS, VOID, a NAMESPACE, opaque dispatch, a reserved `_cxx*` type).
+    Errors:  never.
+
+    For a handle the question C++ would answer, "is it non-null", is spelled `IS VALID`
+    (in C++, `IF w`, `NOT w` and `w AND TRUE` would each compile to a silent null test).
+    """
     if t is None or _is_boolean(t):
         return False
     kind = getattr(getattr(t, "kind", None), "name", None)
@@ -210,24 +264,39 @@ def _has_no_truth_value(t) -> bool:
 
 
 def _is_float(t) -> bool:
-    """Does this TypeRef name `float32`/`float64`? Reads the canonical name, so
-    an alias spelling cannot slip past — and an ARRAY of floats is not itself
-    one. Used ONLY for the INDEX position (Phase 8 family #3, ruling R7a): a
-    float is a perfectly ordinary number everywhere else, and it is E4014 rather
-    than E2144 in a FOR bound, where the loop-bounds sentence already owns it."""
+    """Does:    tests whether a type names `float32`/`float64`, by its canonical name, so an alias
+             spelling cannot slip past.
+    When:    diagnose_octets.visit, ONLY for the INDEX position.
+    Expects: t: a resolved type, or None.
+    Returns: True for a float; False otherwise, including an ARRAY of floats, which is not itself
+             one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A float is a perfectly ordinary number everywhere else, and it is E4014 rather than E2144 in a
+    FOR bound, where the loop-bounds sentence already owns it.
+    """
     return _kind(t) == "float"
 
 
 # The value-class-backed numbers (I.D.i): `number`, `complex` and `decimal128`.
 # None of them is a counter, an index or a truth value, and C++ has no answer
-# for any of the three questions — clang refused `xs[m]` and `NOT m` on all
-# three (the primitive matrix's last BROKEN rows, 2026-10-27).
+# for any of the three questions — clang refuses `xs[m]` and `NOT m` on all
+# three.
 _VALUE_CLASS_NUMBER_KINDS = frozenset({"number", "complex", "decimal"})
 
 
 def _is_value_class_number(t) -> bool:
-    """Does this type name `number`, `complex` or `decimal128`? Reads the
-    canonical name's primitive kind, so an alias spelling cannot slip past."""
+    """Does:    tests whether a type names `number`, `complex` or `decimal128`, by its canonical
+             name's primitive kind, so an alias spelling cannot slip past.
+    When:    diagnose_octets.visit, for the INDEX position.
+    Expects: t: a resolved type, or None.
+    Returns: True for those kinds; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _kind(t) in _VALUE_CLASS_NUMBER_KINDS
 
 
@@ -243,27 +312,51 @@ _CHAR_CEILINGS = {8: 0xFF, 16: 0xFFFF, 32: 0x10FFFF}
 
 
 def _char_ceiling(t) -> "int | None":
-    """The largest code unit a char TypeRef can hold — 0xFF / 0xFFFF /
-    0x10FFFF. Not `primitives.int_range`'s answer: a char32 is 32 bits wide
-    but stops at U+10FFFF, and it is the CODE-UNIT range, not the storage
-    width, that the offset owes."""
+    """Does:    gives the largest code unit a char type can hold: 0xFF / 0xFFFF / 0x10FFFF.
+    When:    diagnose_octets.visit, checking a folded char offset (E2151).
+    Expects: t: a resolved type.
+    Returns: the ceiling for a char8, char16 or char32.
+    Mutates: nothing.
+    Fails:   returns None for a type that is not a char.
+    Errors:  never.
+
+    Not `primitives.int_range`'s answer: a char32 is 32 bits wide but stops at U+10FFFF, and it is
+    the CODE-UNIT range, not the storage width, that the offset owes.
+    """
     p = _prim(t)
     return _CHAR_CEILINGS.get(p.bit_width) if p is not None and p.kind == "char" else None
 
 
 def _literal_fits_char(literal, t) -> bool:
-    """A one-character char literal holds as ONE code unit of the char type `t`
-    (`primitives.smallest_char_for`'s ladder: char8 stops at 0x7F, not 0xFF)."""
+    """Does:    tests whether a one-character char literal holds as ONE code unit of a char type
+             (`primitives.smallest_char_for`'s ladder: char8 stops at 0x7F, not 0xFF).
+    When:    _compare_code_points.
+    Expects: literal: a one-character CharLit. t: the partner's resolved char type.
+    Returns: True when the narrowest char holding the literal is no wider than `t`.
+    Mutates: nothing.
+    Fails:   returns False when either width is unknown.
+    Errors:  never.
+    """
     narrowest, slot = primitives.get(primitives.smallest_char_for(ord(literal.value))), _prim(t)
     return narrowest is not None and slot is not None and narrowest.bit_width <= slot.bit_width
 
 
 def _compare_code_points(left, right, lt, rt, s_src, line, node, fire) -> None:
-    """I.D.i(b.ii): a code point compares against another of the SAME width. A char
-    literal beside one adopts its width, as any literal adopts its partner's type,
-    so `c8 == 'é'` is a literal that does not fit (E2151); two typed code points of
-    different widths compare only through the INTO/AS door (E10096). Both were
-    admitted, and lowered to a comparison of a UTF-8 code unit with a code point."""
+    """Does:    judges a comparison between two code points (I.D.i(b.ii)): a code point compares
+             against another of the SAME width.
+    When:    diagnose_octets.visit, for a comparison whose operands are both chars.
+    Expects: left, right: the operands. lt, rt: their resolved types. s_src, line: the location.
+             node: the comparison. fire: diagnose_octets's finding collector.
+    Returns: nothing.
+    Mutates: adds a finding through `fire`.
+    Fails:   does nothing when both sides are char literals.
+    Errors:  none directly; it collects E2151 for a char literal beside a typed code point that it
+             does not fit (`c8 == 'é'`), and E10096 for two typed code points of different widths,
+             which compare only through the INTO/AS door.
+
+    A char literal beside a code point adopts its width, as any literal adopts its partner's type.
+    Both shapes were admitted, and lowered to a comparison of a UTF-8 code unit with a code point.
+    """
     l_lit = isinstance(left, CharLit) and len(left.value) == 1
     r_lit = isinstance(right, CharLit) and len(right.value) == 1
     if l_lit and r_lit:
@@ -285,10 +378,18 @@ def _compare_code_points(left, right, lt, rt, s_src, line, node, fire) -> None:
 
 
 def _fold_char_offset(node) -> "int | None":
-    """The exact code point `<char literal> +/- <integer literal>` names, or
-    None when either side is not a literal. Deliberately narrow: this proves a
-    known-at-compile-time result, and a variable operand is W10097's job (the
-    range prover) or the runtime shim's."""
+    """Does:    folds `<char literal> +/- <integer literal>` to the exact code point it names.
+    When:    diagnose_octets.visit, checking a char offset against its type's ceiling (E2151).
+    Expects: node: an expression.
+    Returns: the code point; it may be negative or past any ceiling.
+    Mutates: nothing.
+    Fails:   returns None when the node is not a `+`/`-` with exactly one one-character char literal
+             and an integer literal on the other side.
+    Errors:  never.
+
+    Deliberately narrow: this proves a known-at-compile-time result, and a variable operand is
+    W10097's job (the range prover) or the runtime shim's.
+    """
     if not isinstance(node, BinaryExpr) or node.op not in ("+", "-"):
         return None
     left_char = isinstance(node.left, CharLit) and len(node.left.value) == 1
@@ -296,7 +397,7 @@ def _fold_char_offset(node) -> "int | None":
     # EXACTLY one char side: two char literals are the DISTANCE (`'a' - 'z'`
     # is int32 -25, legal and signed by I.D.i(b.ii)), not an offset, and the
     # first draft of this fold folded it and reported E2151 on the smoke's own
-    # distance case (2026-09-10).
+    # distance case.
     if left_char == right_char:
         return None
     char_side, int_side = (node.left, node.right) if left_char else (node.right, node.left)
@@ -315,13 +416,28 @@ _CHAR_ARITH = _SCALING | _OFFSET
 
 
 def _literal(node):
-    """The integer literal under `node` (through a unary sign), or None."""
+    """Does:    finds the integer literal under a node, through a unary sign.
+    When:    _literal_value, _is_octet_value, _vouch_written_in_hex and diagnose_octets.
+    Expects: node: an expression.
+    Returns: the integer literal node.
+    Mutates: nothing.
+    Fails:   returns None when there is none.
+    Errors:  never.
+    """
     if isinstance(node, UnaryExpr) and node.op in ("-", "+"):
         node = node.expr
     return node if isinstance(node, INTEGER_LITERALS) else None
 
 
 def _literal_value(node) -> int | None:
+    """Does:    reads the signed value of an integer literal, through a unary sign.
+    When:    _fold_char_offset and diagnose_octets (partner_check, the ArrayLit check).
+    Expects: node: an expression.
+    Returns: the value, negated under a unary minus.
+    Mutates: nothing.
+    Fails:   returns None when the node is not an integer literal.
+    Errors:  never.
+    """
     lit = _literal(node)
     if lit is None:
         return None
@@ -330,13 +446,21 @@ def _literal_value(node) -> int | None:
 
 
 def _is_octet_value(node, t, resolved_types) -> bool:
-    """A typed octet VALUE — the thing these rules are about. Two octet-typed
-    shapes are NOT one: a LITERAL (`c == 0x0B` is a literal adopting the char
-    beside it), and an INTEGER MASKED BY A LITERAL (`(bits RSHIFT 63) BAND
-    0x1` is typed `binary` because the mask fits an octet, but nothing in it
-    was ever a bit pattern the developer stored; it is a number, and `== 1`
-    on it is a number comparison). The slot-side twin of the second exemption
-    is `coercion.py`'s literal-mask admission."""
+    """Does:    tests whether an expression is a typed octet VALUE, the thing these rules are about.
+    When:    octet_shift_count_legal and diagnose_octets.visit.
+    Expects: node: the expression. t: its resolved type. resolved_types: the expression type table.
+    Returns: True for an octet-typed expression that is neither a LITERAL nor an INTEGER MASKED BY A
+             LITERAL.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Two octet-typed shapes are NOT one: a LITERAL (`c == 0x0B` is a literal adopting the char beside
+    it), and an INTEGER MASKED BY A LITERAL (`(bits RSHIFT 63) BAND 0x1` is typed `binary` because
+    the mask fits an octet, but nothing in it was ever a bit pattern the developer stored; it is a
+    number, and `== 1` on it is a number comparison). The slot-side twin of the second exemption is
+    `coercion.py`'s literal-mask admission.
+    """
     if not _is_octet(t) or _literal(node) is not None:
         return False
     if isinstance(node, BinaryExpr) and node.op in _MASK:
@@ -349,15 +473,30 @@ def _is_octet_value(node, t, resolved_types) -> bool:
 
 
 def _count_is_uint8(right, rt) -> bool:
-    """An octet's shift count is a uint8 quantity, or a literal adopting it (E2137)."""
+    """Does:    tests whether an octet's shift count is a uint8 quantity, or a literal adopting it
+             (E2137).
+    When:    octet_shift_count_legal and diagnose_octets.visit.
+    Expects: right: the count expression. rt: its resolved type.
+    Returns: True for an integer literal or a uint8-typed count; False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         isinstance(right, INTEGER_LITERALS) or primitives.canonical(head_name(rt) or "") == "uint8"
     )
 
 
 def octet_shift_count_legal(shift, resolved_types) -> bool:
-    """True when E2137 has nothing to say of `shift`: its left operand is not a typed
-    octet value, or its count is a uint8 whose type is known (Phase 9 of 11, step 4)."""
+    """Does:    tests whether E2137 has nothing to say of a shift: its left operand is not a typed
+             octet value, or its count is a uint8 whose type is known.
+    When:    shift_diagnostics, before vouching a shift's claim.
+    Expects: shift: the shift BinaryExpr. resolved_types: the expression type table.
+    Returns: True in those cases; False when the count of an octet shift is unknown or not uint8.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     left, right = shift.left, shift.right
     if not _is_octet_value(left, resolved_of(resolved_types, left), resolved_types):
         return True
@@ -380,14 +519,30 @@ _JUDGED_KINDS = (
 
 
 def _line(node, fallback: int) -> int:
-    """The expression's OWN line, falling back to the enclosing statement's."""
+    """Does:    picks an expression's OWN line, falling back to the enclosing statement's.
+    When:    diagnose_octets, at each finding.
+    Expects: node: the expression. fallback: the enclosing statement's line.
+    Returns: the line.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return getattr(node, "line", 0) or fallback
 
 
 def _vouch_written_in_hex(program, literals, findings) -> None:
-    """The positive branch of E2136: an integer literal the octet rules judged and
-    did not refuse is written as an octet must be — a bit pattern, a bare 0, or a
-    number's literal beside a literal-masked integer, which no octet slot holds."""
+    """Does:    proves OCTET_WRITTEN_IN_HEX (the positive branch of E2136): an integer literal the
+             octet rules judged and did not refuse is written as an octet must be — a bit pattern, a
+             bare 0, or a number's literal beside a literal-masked integer, which no octet slot
+             holds.
+    When:    diagnose_octets, after the walk.
+    Expects: program: the analyzed Program. literals: every IntLit the walk reached. findings: the
+             collected findings.
+    Returns: nothing.
+    Mutates: records OCTET_WRITTEN_IN_HEX where the verdict ledger owes it.
+    Fails:   does nothing when the program has no verdict ledger.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
         return
@@ -409,11 +564,23 @@ def _vouch_written_in_hex(program, literals, findings) -> None:
 
 
 def diagnose_octets(program: "object", src: str = "", index=None) -> None:
-    """Fire the octet family over every method body.
-
-    Two run contexts, following the analyzer convention: a real compile routes
-    each finding through `ces._ces.report_error`; the pass-unit harness runs
-    with `ces._ces is None` and RAISES a ValueError naming the fired codes.
+    """Does:    enforces the `binary`, `char` and `boolean` operand-legality rules (E2135..E2152) on
+             every expression in an executable body or a CONSTANT's value: an octet is a bit
+             pattern, a code point is not a magnitude, and only a boolean has a truth value.
+    When:    the analyzer pipeline's octet pass (pipeline_definition); tests/test_binary_lit.py and
+             the family-reach tests.
+    Expects: program: the analyzed Program, its expression types computed. src: the source file, or
+             "" for the program's own. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: may resolve and cache the program's expression types; records OCTET_WRITTEN_IN_HEX
+             proofs.
+    Fails:   does nothing when the program has no expression types. A node outside every executable
+             body and CONSTANT is not judged.
+    Errors:  E2135, E2136, E2137, E2139, E2144, E2145, E2147, E2149, E2150, E2151, E2152 and E10096,
+             each an error that fails the build; every finding is reported, each RecoverableError
+             caught. With no CES engine (the pass-unit harness), one ValueError naming every code
+             found. AssertionError for a collected code with no report arm: a compiler
+             bug, never a user error.
     """
     expr_types = getattr(program, "expr_types", None)
     if not expr_types:
@@ -434,10 +601,34 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
     judged_literals: set = set()  # literal operands `partner_check` already ruled on
 
     def fire(code: int, s_src, line: int, at, situation=None, detail=None) -> None:
+        """Does:    collects one finding for reporting after the walk.
+        When:    the rule checks inside diagnose_octets, and _compare_code_points.
+        Expects: code: the diagnostic number. s_src, line: the location. at: the node to point at.
+                 situation: the message variant, or None. detail: the per-site context, or None.
+        Returns: nothing.
+        Mutates: appends to the enclosing `findings`.
+        Fails:   never.
+        Errors:  never.
+        """
         findings.append((code, s_src, line, at, situation, detail))
 
     def partner_check(op: str, partner, partner_type, s_src, line) -> None:
-        """One octet operand is established; judge the OTHER side."""
+        """Does:    judges the OTHER operand of an operator once one side is established as an octet
+                 value.
+        When:    diagnose_octets.visit, for an offset, mask or comparison with exactly one octet
+                 side.
+        Expects: op: the operator. partner: the other operand. partner_type: its resolved type.
+                 s_src, line: the location.
+        Returns: nothing.
+        Mutates: findings (through fire); judged_literals, recording a literal partner so its IntLit
+                 visit does not judge it again.
+        Fails:   an octet or integer partner is legal, as is one whose type is unknown, no
+                 primitive, or `String`/`DynamicString`; a float, boolean or decimal mask is left to
+                 E2031.
+        Errors:  none directly; it collects E2147 for a literal outside 0..0xFF, E2136 for a nonzero
+                 decimal literal, and E2139 for a BXOR with an integer narrower or other than
+                 uint64, or any other partner (a char mask included).
+        """
         value = _literal_value(partner)
         if value is not None:
             judged_literals.add(getattr(_literal(partner), "nid", None))
@@ -445,13 +636,13 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
                 fire(2147, s_src, _line(partner, line), partner)
             elif isinstance(_literal(partner), IntLit) and value != 0:
                 # written in DECIMAL (a BinaryLit is the bit spelling); a
-                # bare 0 is allowed — 0 == 0x0 (Brian, 2026-09-08)
+                # bare 0 is allowed — 0 == 0x0
                 fire(2136, s_src, _line(partner, line), partner)
             return
         kind = _kind(partner_type)
         if op == "BXOR" and kind in _INTEGER_KINDS and _prim_name(partner_type) != "uint64":
             # An integer meets an octet in BXOR only as a uint64 — the hash
-            # accumulator's word (Brian, 2026-11-21, gh #581); any other width
+            # accumulator's word; any other width
             # converts first.
             fire(2139, s_src, _line(partner, line), partner)
             return
@@ -462,8 +653,16 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
         fire(2139, s_src, _line(partner, line), partner)
 
     def _may_be_pipe(expr) -> bool:
-        """A pipe-shaped leaf tests its STATUS, not a truth value: a conversion, a
-        subscript, or a call not KNOWN to return a plain value."""
+        """Does:    tests whether a condition's leaf may be pipe-shaped, testing its STATUS rather
+                 than a truth value: a conversion, a subscript, or a call not KNOWN to return a
+                 plain value.
+        When:    diagnose_octets.visit, before E2149 on a logical or NOT operand.
+        Expects: expr: the operand.
+        Returns: True in those cases; False otherwise.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         leaf = _pipe_leaf(expr)
         return isinstance(leaf, (ConvertExpr, IndexExpr, MultiIndexExpr)) or (
             isinstance(leaf, MethodCallExpr)
@@ -473,6 +672,19 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
         )
 
     def visit(node, stmt, line, s_src):
+        """Does:    applies every rule that fits one node: a binary or unary operator, an integer
+                 literal, an array literal of octets, an IF / WHILE condition, a FOR bound, a REPEAT
+                 count, or a subscript.
+        When:    diagnose_octets, for each node of a judged kind.
+        Expects: node: the node. stmt: unused (always None). line: the enclosing statement's or
+                 CONSTANT's line. s_src: the source file.
+        Returns: nothing.
+        Mutates: findings (through fire), judged_literals, and the `seen` / `seen_stmts` dedupe
+                 sets: a node is judged once.
+        Fails:   does nothing for a node already judged. An operator pair with no octet value, a
+                 literal operand, and a pipe-shaped condition leaf are passed over.
+        Errors:  none directly; it collects the family's findings for diagnose_octets to report.
+        """
         nid = getattr(node, "nid", None)
         if nid is not None:
             if nid in seen:
@@ -514,7 +726,7 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
             # ── I.D.i(b.iii): AND / OR / XOR join TRUTH VALUES ─────────────
             # Each side must be a boolean. A number, a String or a handle has no
             # truth value, and C++'s `&&` would read a handle as "non-null" and
-            # a number as "non-zero" without a word (2026-11-30). An octet side
+            # a number as "non-zero" without a word. An octet side
             # answers in the octet arm below with the same code; a side that may
             # be a pipe tests its STATUS, as in a condition.
             if op in _LOGICAL:
@@ -541,7 +753,7 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
 
                 # The typer's own rule, which reads each operand's NAME only: it
                 # gets the resolved heads' names as the TypeRefs it reads during
-                # typing (Phase 8 of 11, step 10).
+                # typing.
                 if (
                     lt is None
                     or rt is None
@@ -559,9 +771,8 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
                 # 1`); the code point says it with E2151. The ceiling is the
                 # CHAR operand's own width, which is what makes `char8
                 # '\U000000FF' + 1` an error while `char16` of the same sum is
-                # not. (2026-09-10, Brian's follow-up: he proved both of these
-                # as runtime panics, and a panic a compiler could have
-                # prevented is a diagnostic it owes.)
+                # not. Both are runtime panics otherwise, and a panic a compiler
+                # could have prevented is a diagnostic it owes.
                 folded = _fold_char_offset(node)
                 if folded is not None:
                     ceiling = _char_ceiling(lt if _is_char(lt) else rt)
@@ -594,7 +805,7 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
                 if not l_oct:
                     return  # an octet COUNT on a number's shift is W2137 below
                 # The COUNT is a quantity, not a bit pattern — you shift BY an
-                # amount. `uint8` is its type (Brian, 2026-08-29): the operand
+                # amount. `uint8` is its type: the operand
                 # is 8 bits wide, so no wider count can mean anything, and a
                 # signed one cannot mean anything at all. A LITERAL count
                 # ADOPTS `uint8` — `b RSHIFT 4` is the form every codec is
@@ -614,8 +825,8 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
             operand_type = resolved_of(resolved_types, operand)
             # `NOT x` — only a boolean has a truth value to invert. It began with
             # the code point (B3), took the three value classes when the matrix
-            # found `NOT m` reaching clang (2026-10-27), and is now every
-            # primitive (Brian, 2026-10-30): `NOT n` on an integer and `NOT f`
+            # found `NOT m` reaching clang, and is now every
+            # primitive: `NOT n` on an integer and `NOT f`
             # on a float compiled to C++'s `!`, which answers "is it zero" in
             # silence — no matrix could see it, because clang accepts `!`. The
             # bit complement is `BNOT`; a test against zero is `n == 0`. The
@@ -671,7 +882,7 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
         if isinstance(node, IntLit):
             # An octet is WRITTEN as a bit pattern. `0xC3` and `0b11000011` say
             # what the value is; `195` says how much it is, which is the one
-            # thing an octet does not mean. Since Phase 4b (2026-09-08) a bit
+            # thing an octet does not mean. A bit
             # pattern is a BinaryLit, a SIBLING node — so a bare IntLit IS the
             # decimal spelling. A bare `0` is allowed: 0 == 0x0.
             if node.nid in judged_literals:
@@ -703,23 +914,22 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
             # which may well be an octet. Only a VALUE in condition position
             # is the refusal — `IF b THEN`.
             leaf = _pipe_leaf(cond)
-            # `MultiIndexExpr` JOINED this list 2026-09-20 with the widened rule
-            # below. An N-D subscript `IF walk[i, j] THEN` is the same
-            # fallible-leaf idiom as the 1-D `IF xs[i] THEN` — a STATUS being
-            # tested, not a value — but it is a DIFFERENT node class, so the 1-D
-            # exemption never covered it. It did not matter while this rule only
-            # refused octet and code-point CONDITIONS (an N-D element is rarely
-            # either); the moment the rule became "the condition must be a
-            # boolean", the omission turned every N-D subscript test into a false
-            # refusal. `smokes/ndObjectArraySmoke:166` was the one site in the
-            # whole corpus that caught it.
-            # A METHOD CALL is exempt only when it may really be a pipe. A call
-            # KNOWN to return a plain value is a value condition like any other
-            # (2026-09-23): `IF arr->remove(0) THEN` on a native `String[]` —
-            # whose `remove` returns the element, not `(T | STATUS)` — was waved
-            # through as a pipe and reached clang. Only `boolean` and `STATUS`
-            # (which converts, as a pipe's status half does) answer an IF; a
-            # class or any other value does not.
+            # `MultiIndexExpr` is on this list because of the widened rule below.
+            # An N-D subscript `IF walk[i, j] THEN` is the same fallible-leaf
+            # idiom as the 1-D `IF xs[i] THEN` — a STATUS being tested, not a
+            # value — but it is a DIFFERENT node class, so the 1-D exemption
+            # never covered it. It did not matter while this rule only refused
+            # octet and code-point CONDITIONS (an N-D element is rarely either);
+            # the moment the rule became "the condition must be a boolean", the
+            # omission turned every N-D subscript test into a false refusal.
+            # `smokes/ndObjectArraySmoke:166` was the one site in the whole
+            # corpus that caught it. A METHOD CALL is exempt only when it may
+            # really be a pipe. A call KNOWN to return a plain value is a value
+            # condition like any other: `IF arr->remove(0) THEN` on a native
+            # `String[]` — whose `remove` returns the element, not `(T | STATUS)`
+            # — was waved through as a pipe and reached clang. Only `boolean` and
+            # `STATUS` (which converts, as a pipe's status half does) answer an
+            # IF; a class or any other value does not.
             if isinstance(leaf, MethodCallExpr) and _returns_plain_value(
                 leaf, getattr(program, "symbols", None), expr_types, resolved_types
             ):
@@ -746,21 +956,20 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
             if isinstance(leaf, (ConvertExpr, MethodCallExpr, IndexExpr, MultiIndexExpr)):
                 return
             _ct = resolved_of(resolved_types, cond)
-            # WIDENED 2026-09-20 to the whole rule Brian stated: "the expression
-            # between the IF and the THEN must evaluate into a boolean value."
-            # E2149 began as the octet's alone, gained the code point with the
-            # char ruling (B3), and is now the general condition rule — so the
-            # test is no longer a list of refused types but the one type that IS
-            # allowed. `IF f`, `IF count`, `IF n` each ask a question with no
-            # answer in the language: which float, which integer, which `number`
-            # counts as true. Only `boolean` answers it.
+            # WIDENED to the whole rule: "the expression between the IF and the
+            # THEN must evaluate into a boolean value." E2149 began as the
+            # octet's alone, gained the code point, and is now the general
+            # condition rule — so the test is no longer a list of refused types
+            # but the one type that IS allowed. `IF f`, `IF count`, `IF n` each
+            # ask a question with no answer in the language: which float, which
+            # integer, which `number` counts as true. Only `boolean` answers it.
             #
             # Restricted to PRIMITIVES. A class-typed or unresolved condition is
             # a different rule with its own codes, and silently widening into it
             # here would refuse shapes nobody has ruled on. The fallible-leaf
             # idiom (`IF arr[i] THEN`, `IF x INTO T THEN`) already returned above
             # — that is a STATUS being tested, not a value.
-            # WIDENED 2026-11-30 past the primitives: a handle, a String, an enum,
+            # WIDENED past the primitives: a handle, a String, an enum,
             # a struct or an array in condition position compiled to C++'s
             # truthiness (`if (w)` — a silent null test). No other rule claimed
             # them, so the restriction above protected nothing; presence is
@@ -777,7 +986,7 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
 
         if isinstance(node, ForStmt):
             # E2144 is now "an octet OR A CODE POINT is neither counter nor
-            # index" (Phase 8, ruling B3): counting asks what a value is WORTH,
+            # index": counting asks what a value is WORTH,
             # and a code point is not worth anything any more than a bit
             # pattern is. The DISTANCE `c1 - c2` is an int32 and unaffected.
             for bound in (node.from_expr, node.to_expr, node.step):
@@ -798,11 +1007,11 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
         if isinstance(node, IndexExpr):
             index = getattr(node, "index", None)
             # An INDEX is a counter position, so E2144's generalized rule
-            # (Phase 8, ruling B3) covers a code point here too: `xs[c]` asks
+            # covers a code point here too: `xs[c]` asks
             # a code point how far into the array it points. A BOOLEAN joins
-            # the same sentence (Phase 8 family #4, 2026-09-19): `xs[ok]` asks
-            # which of two positions TRUE names. So does a FLOAT (Phase 8 family
-            # #3, ruling R7a, 2026-09-19): `xs[f]` asks what is 2.5 elements
+            # the same sentence: `xs[ok]` asks
+            # which of two positions TRUE names. So does a FLOAT:
+            # `xs[f]` asks what is 2.5 elements
             # into an array, and C++ answers by truncating toward zero in
             # silence — a float is no more an index than a boolean is. The
             # `FOR` bound position is deliberately NOT extended to either:
@@ -819,16 +1028,16 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
                 fire(2144, s_src, _line(index, line), index)
             return
 
-    # Every node the octet rules judge, off the shared node index (Phase 7 step
-    # 6): inside every executable body — METHOD, INIT, CONVERSIONS operator and,
-    # new here, CLEANUP — and the value of every CONSTANT, which an octet literal
-    # rule holds for as much as a local's initialiser (`CONSTANT binary MARK =
-    # 195` is the decimal spelling E2136 refuses). The walk this replaces visited
-    # the class bodies through `_iter_method_stmts_in_order` (no WHEN IMPLEMENTS
-    # arm) and reached every nested expression twice. The line reported is the
-    # enclosing statement's, or the CONSTANT's own.
+    # Every node the octet rules judge, off the shared node index: inside every
+    # executable body — METHOD, INIT, CONVERSIONS operator and, new here, CLEANUP
+    # — and the value of every CONSTANT, which an octet literal rule holds for as
+    # much as a local's initialiser (`CONSTANT binary MARK = 195` is the decimal
+    # spelling E2136 refuses). The walk this replaces visited the class bodies
+    # through `_iter_method_stmts_in_order` (no WHEN IMPLEMENTS arm) and reached
+    # every nested expression twice. The line reported is the enclosing
+    # statement's, or the CONSTANT's own.
     index = index_for(program, index, source)
-    # Each expression's resolved type (Phase 8 of 11, step 10); the closures above
+    # Each expression's resolved type; the closures above
     # read it.
     resolved_types = ensure_expression_types_resolved(program, index)
     reached_literals: list = []  # every IntLit the octet rules judged
@@ -860,9 +1069,9 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
     # LITERAL codes, one call each. A `report_*` taking a variable code cannot
     # be validated by run_diagnostic_protocol.sh CHECK B — it can no longer tell
     # whether the code is even in the catalog — so CHECK E ratchets those sites
-    # downward and refuses new ones. `at=` is mandatory (Step 5 of
-    # adding-a-diagnostic.md): the caret must sit on the offending expression,
-    # which is what makes the remedy legible in a dense codec line.
+    # downward and refuses new ones. `at=` is mandatory: the caret must sit on
+    # the offending expression, which is what makes the remedy legible in a
+    # dense codec line.
     from compiler.common.ces import RecoverableError
 
     for code, f, line, at, situation, detail in findings:
@@ -892,8 +1101,8 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
             elif code == 2149:
                 ces._ces.report_error(2149, f, line, 0, at=at, situation=situation, detail=detail)
             else:
-                # gh #288: this used to be `else: report_error(2149, …)`, so the
-                # first firing of a NEW code (E2150, 2026-09-10) printed E2149's
+                # this used to be `else: report_error(2149, …)`, so the
+                # first firing of a NEW code (E2150) printed E2149's
                 # text under E2150's condition — a wrong diagnostic under the
                 # right condition, invisible to the battery (which matches the
                 # code STRING). A code this pass collects but does not list is a
@@ -908,12 +1117,18 @@ def diagnose_octets(program: "object", src: str = "", index=None) -> None:
 
 
 def _returns_plain_value(call, tables, expr_types, resolved_types) -> bool:
-    """True only when `call` is KNOWN not to return a pipe — a DON'T-KNOW is
-    False, so an unresolvable call keeps the pipe exemption and never fires.
-
-    A native array's methods (`remove`, `swap`, `equals`, …) are hand-written
-    substrate calls and none of them is a pipe, so an array receiver answers
-    directly; `_call_pipe_candidates` deliberately declines those receivers."""
+    """Does:    tests whether a call is KNOWN not to return a pipe; a DON'T-KNOW answers False, so
+             an unresolvable call keeps the pipe exemption and never fires.
+    When:    diagnose_octets._may_be_pipe and diagnose_octets.visit, for an IF / WHILE condition.
+    Expects: call: the MethodCallExpr. tables: the symbol tables, or None. expr_types: unused.
+             resolved_types: the expression type table.
+    Returns: True for a native array receiver (its hand-written substrate methods, `remove`, `swap`,
+             `equals`, …, are never pipes, and `_call_pipe_candidates` deliberately declines those
+             receivers), or when every candidate method is known and none returns a pipe.
+    Mutates: nothing.
+    Fails:   returns False when no candidate is known.
+    Errors:  never.
+    """
     obj = getattr(call, "obj", None)
     receiver = resolved_of(resolved_types, obj)
     if is_array_like(receiver):
@@ -925,60 +1140,15 @@ def _returns_plain_value(call, tables, expr_types, resolved_types) -> bool:
 
 
 def _pipe_leaf(cond):
-    """`analyzer_support.pipe_cond_leaf` — imported lazily: this module is
-    imported by the pass registry before the support module's late names bind."""
+    """Does:    finds the leaf a pipe condition tests (common/pipe_shapes.pipe_cond_leaf), imported
+             lazily.
+    When:    diagnose_octets._may_be_pipe and diagnose_octets.visit.
+    Expects: cond: a condition expression.
+    Returns: what pipe_cond_leaf returns for it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.pipe_shapes import pipe_cond_leaf
 
     return pipe_cond_leaf(cond)
-
-
-# DEAD-CANDIDATE 2026-10-27 (Phase 8 step 10) — the element is read from the
-# resolved array type (`element_of`); nothing rebuilds a TypeRef for it.
-# def _element_ref(array_type):
-#     """The element TypeRef of an array TypeRef, for `_kind`."""
-#     from compiler.common.ast_nodes import TypeRef
-#     return TypeRef(array_type.name, params=array_type.params,
-#                    namespace=array_type.namespace)
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the per-class body loop the octet family used before the
-# node index (Phase 7 step 6). Replaced by `nodes_of_kind(_JUDGED_KINDS)`; remove after a
-# clean full-suite run.
-# for c in getattr(program, "classes", None) or []:
-#     c_src = getattr(c, "source_file", "") or source
-#     bodies = list(getattr(c, "methods", None) or [])
-#     init = getattr(c, "init", None)
-#     if init is not None:
-#         bodies.append(init)
-#     bodies.extend(getattr(c, "extra_inits", None) or [])
-#     # Phase 4d.3 — the OPERATOR bodies of a CONVERSIONS host. `c.methods`
-#     # holds only the host's PRIVATE helpers, so every octet rule was blind
-#     # inside the very operators that exist to cross into and out of the
-#     # octet. The declared-target admission these bodies rely on lives in the
-#     # expr/assign arms (`report_refused_conversion` is what emits E2139 /
-#     # E2145 there); nothing in THIS pass is a conversion rule — 2135/2136/
-#     # 2137/2144/2147 are the octet's own arithmetic, indexing and range
-#     # sentences, which hold inside an operator exactly as they do outside.
-#     bodies.extend(m for m, _target in _operator_scopes(c))
-#     for m in bodies:
-#         # `_iter_method_stmts_in_order` walks a STATEMENT LIST, not a decl.
-#         for stmt in _iter_method_stmts_in_order(getattr(m, "body", None) or []):
-#             line = getattr(stmt, "line", 0) or 0
-#             s_src = getattr(stmt, "source_file", "") or c_src
-#             _walk(stmt, lambda n, st=stmt, ln=line, sf=s_src: visit(n, st, ln, sf))
-#
-# def _walk(node, fn):
-#     """Every dataclass node in a subtree, pre-order. Small and local by design:
-#     the shared walkers all carry a purpose of their own, and this pass needs
-#     nothing but 'visit everything once'."""
-#     if node is None or isinstance(node, (str, int, float, bool)):
-#         return
-#     if isinstance(node, (list, tuple)):
-#         for it in node:
-#             _walk(it, fn)
-#         return
-#     if not is_dataclass(node):
-#         return
-#     fn(node)
-#     for f in dc_fields(node):
-#         _walk(getattr(node, f.name, None), fn)

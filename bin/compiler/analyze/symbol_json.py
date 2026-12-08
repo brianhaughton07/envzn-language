@@ -4,7 +4,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""Symbol export for `--symbols-out` — DESIGN_QUEUE #30 Phase 4 (§6.2).
+"""Symbol export for `--symbols-out`.
 
 The editor half of the toolchain needs to answer "where is this declared?" and
 "what is in this file?". Every declaration already carries `name`, `line`, `col`
@@ -46,17 +46,32 @@ _TABLES = (
 
 
 def _pos(path: str, line: int, col: int) -> dict:
-    """One LSP Position, through the diagnostic path's tested converter."""
+    """Does:    converts an internal location to one LSP Position, through the diagnostic path's
+             tested converter (diagnostic_json._pos).
+    When:    _member and _declaration, for every exported position.
+    Expects: path: the source file. line: the 1-based line. col: the 1-based code-point
+             column.
+    Returns: `{"line": ..., "character": ...}`, 0-based, the character in UTF-16 units.
+    Mutates: nothing here; the shared source provider may cache the file it reads.
+    Fails:   as diagnostic_json._pos: an unreadable line leaves the character unconverted.
+    Errors:  never.
+    """
     from compiler.common.diagnostic_json import _pos as diagnostic_pos
 
     return diagnostic_pos(path, line, col)
 
 
 def _type_name(tref: Any) -> str | None:
-    """The bare name of a declared type, or None.
-
-    Only the NAME travels: a full type rendering is the emitter's job, and a
-    consumer looking up `Dictionary` does not want `Dictionary[String, int32]`.
+    """Does:    reads the bare name of a declared type. Only the NAME travels: a full type
+             rendering is the emitter's job, and a consumer looking up `Dictionary` does not
+             want `Dictionary[String, int32]`.
+    When:    _member, for a member's type; _declaration, for EXTENDS and IMPLEMENTS names.
+    Expects: tref: a TypeRef or similar, or None.
+    Returns: the first non-empty string among its `name`, `base` and `base_name` attributes;
+             None for None or when none is set.
+    Mutates: nothing.
+    Fails:   returns None when no name can be read.
+    Errors:  never.
     """
     if tref is None:
         return None
@@ -68,6 +83,17 @@ def _type_name(tref: Any) -> str | None:
 
 
 def _member(decl: Any, kind: str, file: str) -> dict | None:
+    """Does:    builds the export record of one member of a declaration: its name, kind,
+             position and, when it has one, its type's bare name.
+    When:    _members, for each method, field, enum case and union member.
+    Expects: decl: the member's AST node. kind: the kind it exports as. file: the file its
+             position is converted against.
+    Returns: `{"name", "kind", "position"}` plus `"type"` when a type or return type names
+             one; None for a member with no name or no line. A missing column becomes 1.
+    Mutates: nothing.
+    Fails:   returns None for an unlocatable member: exporting it helps nobody.
+    Errors:  never.
+    """
     name = getattr(decl, "name", None)
     line = int(getattr(decl, "line", 0) or 0)
     if not name or not line:
@@ -85,6 +111,16 @@ def _member(decl: Any, kind: str, file: str) -> dict | None:
 
 
 def _members(decl: Any, file: str) -> list[dict]:
+    """Does:    lists the export records of a declaration's methods, fields, enum cases and
+             union members, in source order.
+    When:    _declaration, for its `members` list.
+    Expects: decl: a class, interface, struct, enum, group or union declaration. file: the
+             file the positions are converted against.
+    Returns: the records sorted by line then character; empty when it has none.
+    Mutates: nothing.
+    Fails:   leaves out a member _member cannot locate.
+    Errors:  never.
+    """
     out: list[dict] = []
     for attr, kind in (
         ("methods", "method"),
@@ -103,6 +139,25 @@ def _members(decl: Any, file: str) -> list[dict]:
 def _declaration(
     name: str, decl: Any, kind: str, symbols: Any, dep_files: dict[str, str] | None = None
 ) -> dict | None:
+    """Does:    builds the export record of one top-level declaration: name, kind, file,
+             position, module, members, and the EXTENDS and IMPLEMENTS names.
+    When:    build, for each declaration in the symbol tables.
+    Expects: name: the bare name to export. decl: the declaration. kind: the kind it exports
+             as. symbols: the SymbolTables (`declared_in`, `current_module` are read).
+             dep_files: each dependency module -> its `.headers` file, or None.
+    Returns: the record; `extends` is a single string for a class and a comma list for an
+             interface, matching how the .headers file spells it, and is left
+             out when empty, as is `implements`. None when no file or no line is known.
+    Mutates: nothing.
+    Fails:   returns None for a declaration that cannot be located.
+    Errors:  none of its own; an error from parent_refs or class_interface_refs propagates.
+
+    A DEP declaration has a line but no `source_file`: `parse_headers_file` gives it a line
+    relative to the `.headers` file it was parsed from, so that is the file, and the position
+    is already right. Without this, 173 of the 177 declarations visible to a Json build
+    (every kernel type) would be dropped and go-to-definition would only ever reach the
+    module you are standing in.
+    """
     file = getattr(decl, "source_file", "") or ""
     line = int(getattr(decl, "line", 0) or 0)
     module = (getattr(symbols, "declared_in", {}) or {}).get(
@@ -128,7 +183,7 @@ def _declaration(
         "members": _members(decl, file),
     }
     # The EXTENDS parents by name, read from the edge refs: a single string for a
-    # class and a comma list for an interface (2026-09-14), matching how the
+    # class and a comma list for an interface, matching how the
     # .headers file spells it. A STRUCT or a UNION has none.
     extends = ", ".join(n for n in (_type_name(e) for e in parent_refs(decl)) if n)
     if extends:
@@ -140,12 +195,20 @@ def _declaration(
 
 
 def build(symbols: Any, dep_files: dict[str, str] | None = None) -> dict:
-    """The document written by `--symbols-out`.
+    """Does:    builds the document written by `--symbols-out`: every declaration the symbol
+             tables hold, this module's and its dependencies' (go-to-definition into the
+             kernel is the whole point of having them).
+    When:    dump; the editor tools (editors/lsp) read the file it writes.
+    Expects: symbols: the SymbolTables. dep_files: each dependency module -> its `.headers`
+             file, or None.
+    Returns: `{"version", "module", "declarations"}`, the declarations sorted by file, line
+             and name.
+    Mutates: nothing.
+    Fails:   leaves out a declaration that cannot be located.
+    Errors:  none of its own; an error from _declaration propagates.
 
-    Keyed by QUALIFIED name where the table has one, so `Json::Writer` and a
-    local `Writer` do not collide; `name` carries the bare name a consumer
-    matches against source text. Dep-module declarations travel too — go-to-def
-    into the kernel is the whole point of having them.
+    A declaration is indexed under both its bare and qualified names; it is exported once,
+    by (kind, file, line, name), under the bare name a consumer matches against source text.
     """
     seen: set[tuple] = set()
     out: list[dict] = []
@@ -176,10 +239,21 @@ def build(symbols: Any, dep_files: dict[str, str] | None = None) -> dict:
 
 
 def dump(symbols: Any, path: str, dep_files: dict[str, str] | None = None) -> None:
-    """Write the document, never failing the build over it.
+    """Does:    writes the `--symbols-out` document to `path` as indented JSON, never failing the
+             build over it.
+    When:    analyze/driver, right after the symbol tables are complete and before the
+             analyzer pipeline, when `--symbols-out` was passed, so a module that fails
+             analysis still exports what it declared.
+    Expects: symbols: the SymbolTables. path: the file to write. dep_files: each dependency
+             module -> its `.headers` file, or None.
+    Returns: nothing.
+    Mutates: writes the file at `path`.
+    Fails:   swallows every exception, so a failed export writes nothing (or part of the
+             file) and the build goes on.
+    Errors:  never.
 
-    A build that succeeds and an export that fails must not become a build that
-    fails — the export is a convenience for tooling, not a compilation step.
+    A build that succeeds and an export that fails must not become a build that fails: the
+    export is a convenience for tooling, not a compilation step.
     """
     try:
         with open(path, "w", encoding="utf-8") as fh:

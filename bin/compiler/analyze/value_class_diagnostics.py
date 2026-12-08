@@ -8,7 +8,7 @@
 # Module:   compiler.analyze.value_class_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   A `VALUE CLASS` (the third type-kind, 2026-06-24) is a value-semantics class:
+#   A `VALUE CLASS` (the third type-kind) is a value-semantics class:
 #   methods + generics + IMPLEMENTS, but value identity + inline storage. Like a
 #   STRUCT/primitive it is an *inheritance leaf* — value layout has no vtable and
 #   no base-slicing model — so it may neither `EXTENDS` nor be extended. The
@@ -34,10 +34,21 @@ if TYPE_CHECKING:
 
 
 def _owning_interface_hold_of_value(program, st, interface_names, index) -> bool:
-    """`Equatable[Vec3] e := v` — an OWNING interface-typed local bound from any
-    expression whose type is a VALUE CLASS, not only a CREATE of one (I.K (c)).
-    A borrow (`REFERENCE Equatable[Vec3] b =@ v`) reaches the value's own methods
-    through its tag and stays legal; an owning hold would box it, which is V2."""
+    """Does:    tests whether a local is an OWNING interface-typed hold of a VALUE CLASS value
+             (`Equatable[Vec3] e := v`), from any expression, not only a CREATE (I.K (c)).
+    When:    diagnose_value_class, for each local in an executable body (E1133).
+    Expects: program: the analyzed Program, with `symbols`. st: a VarDecl. interface_names: the
+             known interface names. index: the node index.
+    Returns: True when the written type is a plain interface type and the initializer's resolved
+             type is a VALUE CLASS; False for a borrow (`=@`, REFERENCE), an array, a fixed array,
+             no initializer, an unresolved or array-like value, or no symbol tables.
+    Mutates: nothing.
+    Fails:   returns False whenever the value's class cannot be found.
+    Errors:  never.
+
+    A borrow (`REFERENCE Equatable[Vec3] b =@ v`) reaches the value's own methods through its tag
+    and stays legal; an owning hold would box it, which is V2.
+    """
     written = st.type
     if (
         written is None
@@ -63,11 +74,26 @@ def _owning_interface_hold_of_value(program, st, interface_names, index) -> bool
 
 
 def diagnose_value_class(program: "Program", src: str = "", index=None) -> None:
-    """Enforce the VALUE CLASS structural rules: the inheritance-leaf rule (E1132 —
-    a value class may not `EXTENDS` nor be extended), and the V1 no-boxing rule
-    (E1133 — a value class may not be stored behind a polymorphic interface-typed
-    handle; existential boxing is V2). `IMPLEMENTS` for generic constraints is
-    allowed and verified by the normal conformance pass."""
+    """Does:    enforces the VALUE CLASS structural rules: the inheritance-leaf rule (a value class
+             may not EXTENDS nor be extended) and the V1 no-boxing rule (a value class may not be
+             held behind a polymorphic interface-typed handle; existential boxing is V2), then
+             vouches VALUE_CLASS_NOT_INHERITED for each class that passes.
+    When:    the analyzer pipeline, through the pass pipeline_definition registers with
+             ctx.node_index; tests/test_object_shape_proofs.py.
+    Expects: program: the analyzed Program. src: the source path. index: the node index, or None to
+             build one through index_for.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch, for a class with no parent or a parent
+             that is no VALUE CLASS.
+    Fails:   the boxing check is skipped when the module has no VALUE CLASS or no interface is
+             known; vouching does nothing when no ledger is open or the class has no entry.
+    Errors:  E1133 for the first interface-typed local holding a VALUE CLASS; E1132 (situation
+             `declares_extends`) for a VALUE CLASS with EXTENDS; E1132 (situation `is_extended`) for
+             a class whose parent is a VALUE CLASS, this module's or another's. Each is fatal, so
+             the build fails; with no CES engine each is a ValueError instead.
+
+    `IMPLEMENTS` for generic constraints is allowed and verified by the normal conformance pass.
+    """
     classes = getattr(program, "classes", []) or []
     by_name = {c.name: c for c in classes}
     value_class_names = {c.name for c in classes if getattr(c, "is_value_class", False)}
@@ -90,9 +116,9 @@ def diagnose_value_class(program: "Program", src: str = "", index=None) -> None:
     if value_class_names and interface_names:
         from compiler.common.ast_nodes import CreateExpr
 
-        # Every local in every executable body, read off the shared node index
-        # (Phase 7 step 5). `_iter_stmts` named its block fields and missed IF
-        # arms, RECOVER and MATCH arms, CONVERSIONS operators and CLEANUP.
+        # Every local in every executable body, read off the shared node index,
+        # so IF arms, RECOVER and MATCH arms, CONVERSIONS operators and CLEANUP
+        # are all reached.
         node_index = index_for(program, index, src)
         for st_entry, _owner, _cls in owned(node_index, "VarDecl"):
             st = st_entry.node
@@ -104,7 +130,7 @@ def diagnose_value_class(program: "Program", src: str = "", index=None) -> None:
                 and init.class_name in value_class_names
                 # `value_class_names` holds THIS module's classes, so a target
                 # qualified by this module's own name is one of them (the
-                # qualifier is stored apart, Phase 8 step 4); another
+                # qualifier is stored apart); another
                 # module's same-named class is not.
                 and init.class_namespace in (None, this_module)
             ) or _owning_interface_hold_of_value(program, st, interface_names, node_index):
@@ -148,7 +174,7 @@ def diagnose_value_class(program: "Program", src: str = "", index=None) -> None:
                     f"leaves and may not be inherited. "
                     f"See ENVZN_CONSTITUTION.md §VALUE CLASS."
                 )
-        # The positive branch (Phase 9 of 11, step 4): no parent, or one this module
+        # The positive branch: no parent, or one this module
         # declares and that is no VALUE CLASS (the leaf case raised above).
         if (
             parent_ref is None
@@ -163,38 +189,17 @@ def diagnose_value_class(program: "Program", src: str = "", index=None) -> None:
                 vouch(program, cls, VALUE_CLASS_NOT_INHERITED, "value_class")
 
 
-# ── DEAD-CANDIDATE 2026-10-07 — the hand-rolled walker E1133 used before the node index
-# (Phase 7 step 5). Replaced by `control_flow_scope.owned`; remove after a clean full-suite run.
-# def _iter_stmts(stmts):
-#     """Yield every statement in a body, recursing into the common block-bearing
-#     attributes so a boxing attempt inside an IF/WHILE/loop/MATCH/TRY is caught."""
-#     for s in stmts or []:
-#         yield s
-#         for attr in ("body", "then_body", "else_body", "finally_body",
-#                      "try_body", "do_body", "arms", "cases", "catches"):
-#             sub = getattr(s, attr, None)
-#             if isinstance(sub, list):
-#                 # An arm/case/catch may itself be a node with a `.body`.
-#                 if sub and not isinstance(sub[0], str) and hasattr(sub[0], "__dict__") \
-#                         and not hasattr(sub[0], "type"):
-#                     for arm in sub:
-#                         yield from _iter_stmts(getattr(arm, "body", None))
-#                 else:
-#                     yield from _iter_stmts(sub)
-#
-# for cls in classes:
-#     bodies = [ii.body for ii in
-#               (([cls.init] if cls.init is not None else []) + list(getattr(cls, "extra_inits", []) or []))
-#               if ii is not None]
-#     bodies += [m.body for m in (getattr(cls, "methods", []) or []) if getattr(m, "body", None)]
-#     for body in bodies:
-#         for st in _iter_stmts(body):
-#             if not isinstance(st, VarDecl):
-#                 continue
-
-
 def _tables_parent(program, cls):
-    """The class `cls` EXTENDS, found through the symbol tables (any module)."""
+    """Does:    finds the class `cls` EXTENDS through the symbol tables, in any module.
+    When:    diagnose_value_class, when the parent is not one of this program's classes;
+             _foreign_parent_is_not.
+    Expects: program: the analyzed Program. cls: a ClassDecl.
+    Returns: the parent's declaration, or None when there are no symbol tables or no parent is
+             found.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     from compiler.common.supertype_edges import parent_declaration
 
     tables = getattr(program, "symbols", None)
@@ -202,7 +207,14 @@ def _tables_parent(program, cls):
 
 
 def _foreign_parent_is_not(program, cls, flag: str) -> bool:
-    """A parent another module declares, found through the symbol tables, that is not
-    `is_value_class` — the positive branch for a parent this module does not hold."""
+    """Does:    tests whether `cls` has a parent, found through the symbol tables, that does not
+             carry `flag`: the positive branch for a parent this module does not hold.
+    When:    diagnose_value_class's vouching step, with flag `is_value_class`.
+    Expects: program: the analyzed Program. cls: a ClassDecl. flag: the attribute to test.
+    Returns: True when a parent is found and its `flag` is false; False otherwise.
+    Mutates: nothing.
+    Fails:   returns False when no parent is found.
+    Errors:  never.
+    """
     parent = _tables_parent(program, cls)
     return parent is not None and not getattr(parent, flag, False)

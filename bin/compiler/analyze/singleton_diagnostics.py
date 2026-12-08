@@ -16,7 +16,7 @@
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   Rule (a) — "SINGLETON applies only to CLASS, not ABSTRACT CLASS / ENUM /
 #   INTERFACE / STRUCT" — is enforced at parse time as E1099 in
-#   `compiler.parser`. The remaining four rules fire here:
+#   the parser (parse/parser/decl_class.py). The remaining four rules fire here:
 #
 #     (b) E1100 — any data field declared in a SINGLETON CLASS (no fields v1)
 #     (c) E1101 — METHOD in a SINGLETON CLASS uses MODIFY
@@ -62,15 +62,24 @@ if TYPE_CHECKING:
 
 
 def kernel_state_singleton(cls, module_name: str) -> bool:
-    """A singleton that holds the kernel's runtime state (Brian, 2026-11-06): an
-    `INTERNAL SINGLETON CLASS` of module ENVZN whose every data field is `PRIVATE`.
-    It may declare fields, an INIT and MODIFY methods (E1100 / E1103 / E1101 do not
-    apply). The rule is structural, never a list of names: INTERNAL keeps the state
-    out of every developer's sight, the kernel is the only module (as UNION's E6062),
-    and all-PRIVATE is the SHARED CLASS monitor's shape (E2116), whose locking is
-    likewise the author's in V1 (I.H(e)). First user: ThreadHandoff, the raw thread's
-    registry (native-array-primitive-design §12.3). Developer singletons stay
-    stateless until V2."""
+    """Does:    tests whether a class is a kernel-state singleton: one that holds the kernel's
+             runtime state and so may declare fields, an INIT and MODIFY methods.
+    When:    diagnose_singleton, before checking a SINGLETON; object_shape_proofs; and
+             test_raw_thread.
+    Expects: cls: a ClassDecl. module_name: the module being built.
+    Returns: True when the module is ENVZN, the class is INTERNAL, and every data field is
+             PRIVATE and not CONSTANT (so a class with no fields qualifies); False otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    E1100 / E1103 / E1101 do not apply to such a class. The rule is
+    structural, never a list of names: INTERNAL keeps the state out of every developer's
+    sight, the kernel is the only module (as UNION's E6062), and all-PRIVATE is the SHARED
+    CLASS monitor's shape (E2116), whose locking is likewise the author's in V1 (I.H(e)).
+    First user: ThreadHandoff, the raw thread's registry. Developer singletons stay stateless
+    until V2.
+    """
     return (
         module_name == "ENVZN"
         and getattr(cls, "is_internal", False)
@@ -79,10 +88,24 @@ def kernel_state_singleton(cls, module_name: str) -> bool:
 
 
 def diagnose_singleton(program: "Program", src: str = "", module_name: str = "") -> None:
-    """Walk every class declaration. For each class with `is_singleton`
-    set, enforce the four structural rules listed above. For any class
-    with `extends` set, also check whether the parent is a SINGLETON
-    (rule (d) — no class may inherit a SINGLETON)."""
+    """Does:    enforces the SINGLETON CLASS structural rules on every SINGLETON, rejects any
+             class that EXTENDS a SINGLETON, and vouches SINGLETON_NOT_INHERITED where that
+             holds.
+    When:    the analyzer pipeline's singleton pass (pipeline_definition); also
+             test_object_shape_proofs, test_oop_family_reach and the obligation-applicability
+             test.
+    Expects: program: the parsed Program; its `symbols` tables, when present, resolve a parent
+             another module declares. src: the source file for diagnostics. module_name: the
+             module being built, for kernel_state_singleton.
+    Returns: nothing.
+    Mutates: the verdict ledger: SINGLETON_NOT_INHERITED on a class with an entry that has no
+             parent, a parent this module declares, or a parent found through the tables that
+             is no SINGLETON.
+    Fails:   does nothing for a program with no SINGLETON and no EXTENDS.
+    Errors:  E1102 for a non-SINGLETON class whose parent (local, or found through the tables)
+             is a SINGLETON; fatal, so the build fails. The per-class rules' errors come from
+             _check_singleton_class. With no CES engine, a ValueError.
+    """
     classes = getattr(program, "classes", []) or []
 
     # Build a quick name → ClassDecl map to resolve `extends` targets.
@@ -110,7 +133,7 @@ def diagnose_singleton(program: "Program", src: str = "", module_name: str = "")
                     f"be inherited (and may not inherit). "
                     f"See ENVZN_CONSTITUTION.md §Singleton Classes."
                 )
-        # The positive branch (Phase 9 of 11, step 4): no parent, or one this module
+        # The positive branch: no parent, or one this module
         # declares and that is no SINGLETON. A parent from another module is not
         # judged here, so it proves nothing.
         if (
@@ -127,8 +150,18 @@ def diagnose_singleton(program: "Program", src: str = "", module_name: str = "")
 
 
 def _check_singleton_class(cls, src: str, holds_kernel_state: bool = False) -> None:
-    """Enforce rules (b), (c), (d-part-1), (e) on a single SINGLETON class. A kernel
-    state singleton (`kernel_state_singleton`) is held to (d) only."""
+    """Does:    enforces the rules on one SINGLETON CLASS: no EXTENDS (d, part 1), no data
+             field (b), no MODIFY method (c), no INIT (e).
+    When:    diagnose_singleton, for each class with is_singleton set.
+    Expects: cls: a SINGLETON ClassDecl. src: the source file. holds_kernel_state: True for a
+             kernel-state singleton (kernel_state_singleton), which is held to (d) only.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  E1102 for an EXTENDS, E1100 for the first field (CONSTANT or not), E1101 for the
+             first MODIFY method, E1103 for an INIT (the caret on that INIT); each is fatal, so
+             the build fails. With no CES engine, a ValueError.
+    """
     # Rule (d) part 1: SINGLETON CLASS may not declare EXTENDS.
     parent_ref = class_parent_ref(cls)
     if parent_ref is not None:
@@ -189,7 +222,16 @@ def _check_singleton_class(cls, src: str, holds_kernel_state: bool = False) -> N
 
 
 def _tables_parent(program, cls):
-    """The class `cls` EXTENDS, found through the symbol tables (any module)."""
+    """Does:    finds the class `cls` EXTENDS through the symbol tables, in any module.
+    When:    diagnose_singleton, for a parent this module does not declare; and
+             _foreign_parent_is_not.
+    Expects: program: the Program, possibly carrying `symbols`. cls: a ClassDecl.
+    Returns: the parent's declaration; None when the program has no tables or the tables do
+             not resolve it.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     from compiler.common.supertype_edges import parent_declaration
 
     tables = getattr(program, "symbols", None)
@@ -197,7 +239,16 @@ def _tables_parent(program, cls):
 
 
 def _foreign_parent_is_not(program, cls, flag: str) -> bool:
-    """A parent another module declares, found through the symbol tables, that is not
-    `is_singleton` — the positive branch for a parent this module does not hold."""
+    """Does:    tests whether the parent found through the symbol tables lacks a flag: the
+             positive branch for a parent this module does not hold.
+    When:    diagnose_singleton, deciding whether to vouch SINGLETON_NOT_INHERITED, with flag
+             "is_singleton".
+    Expects: program: the Program. cls: a ClassDecl. flag: the attribute to test.
+    Returns: True when a parent is found and its `flag` is false or missing; False when no
+             parent is found or the flag is set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     parent = _tables_parent(program, cls)
     return parent is not None and not getattr(parent, flag, False)

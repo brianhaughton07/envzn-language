@@ -30,22 +30,35 @@ _W_CONST_IF = 10068
 
 
 def _is_bool_lit(expr) -> bool:
-    """True when `expr` is a literal boolean (`TRUE`/`FALSE`) — the only
-    constant form flagged (no folding of comparisons / arithmetic)."""
+    """Does:    tests whether an expression is a literal boolean, `TRUE` or `FALSE`.
+    When:    diagnose_const_condition, on each IF and ELSE-IF condition.
+    Expects: expr: a condition expression, or None.
+    Returns: True for a BoolLit; False for anything else, None included. It is the only constant
+             form flagged: comparisons and arithmetic are never folded.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return expr is not None and type(expr).__name__ == "BoolLit"
 
 
 def diagnose_const_condition(program: "object", src: str = "", index=None) -> None:
-    """Fire W10068 on every IF / ELSE-IF with a literal boolean condition, in
-    every executable body (METHODs, INITs, CONVERSIONS operators, CLEANUP).
+    """Does:    warns on every IF / ELSE-IF whose condition is a literal boolean, in every
+             executable body (METHODs, INITs, CONVERSIONS operators, CLEANUP).
+    When:    the analyzer pipeline's lint stage (pipeline_definition, with ctx.node_index);
+             tests/test_lint_detectors.py.
+    Expects: program: the analyzed Program. src: the source path, or "" to use the program's. index:
+             the node index, or None to build one through index_for.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no literal-boolean condition is found.
+    Errors:  W10068 for each IF whose IF or ELSE-IF condition is a literal; a warning. With no CES
+             engine (the pass-unit harness) it raises one ValueError naming every fired code.
 
-    Two run contexts (analyzer convention): a real compile routes each finding
-    through `ces._ces.report_warning`; the pass-unit harness runs with
-    `ces._ces is None` and RAISES a `ValueError` naming the fired codes.
-
-    Phase 7 of 11, step 3: the IFs come from the node index. Each finding keeps
-    its own statement: every warning used to be reported `at=` whichever IF the
-    collecting loop had seen LAST, so the caret pointed at the wrong code."""
+    Phase 7 of 11, step 3: the IFs come from the node index. Each finding keeps its own statement:
+    every warning used to be reported `at=` whichever IF the collecting loop had seen LAST, so the
+    caret pointed at the wrong code.
+    """
     source = src or getattr(program, "source_file", "") or ""
     index = index_for(program, index, source)
     findings: list = []
@@ -70,20 +83,3 @@ def diagnose_const_condition(program: "object", src: str = "", index=None) -> No
         raise ValueError(f"const-condition [{codes}]")
     for f, line, stmt in findings:
         ces._ces.report_warning(_W_CONST_IF, f, line, 0, at=stmt)
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walker this pass used before
-# the node index (compiler stage restructure, Phase 7 of 11, step 3). Replaced,
-# not merely unused: the pass now reads its statements from `ctx.node_index`
-# (common/ast_node_index) scoped by `analyze/control_flow_scope`. Kept, commented
-# out, until a clean full-suite run — then removed on Brian's call
-# (comment-out-before-delete).
-#
-#     def _bodies(cls):
-#         init = getattr(cls, "init", None)
-#         if init is not None:
-#             yield getattr(init, "body", None) or []
-#         for ei in getattr(cls, "extra_inits", None) or []:
-#             yield getattr(ei, "body", None) or []
-#         for m in getattr(cls, "methods", None) or []:
-#             yield getattr(m, "body", None) or []

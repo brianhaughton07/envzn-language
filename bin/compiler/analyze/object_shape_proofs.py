@@ -4,7 +4,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 
-"""Declaration shapes, proven (Phase 9 of 11, step 4, object-oriented).
+"""Declaration shapes, proven.
 
 Each claim here is a fact about a declaration's own shape — a SINGLETON with no
 data field, a NAMESPACE of constants, fields that are never declared twice — and
@@ -24,7 +24,25 @@ _RULE = "object_shape_proofs"
 
 
 def prove_object_shapes(program, context) -> None:
-    """Vouch for every declaration whose shape holds."""
+    """Does:    vouches for every class, enum, INIT, method and SELF whose declaration shape holds.
+    When:    the analyzer pipeline's `object_shape_proofs` pass (pipeline_definition);
+             tests/test_object_shape_proofs.py.
+    Expects: program: the analyzed Program, its verdict ledger open. context: the analysis context,
+             carrying `node_index`, `dep_programs` and `module_name`.
+    Returns: nothing.
+    Mutates: the verdict ledger: ITERATOR_SHAPE, FIELDS_UNIQUE, SINGLETON_SHAPE, NAMESPACE_SHAPE and
+             HIDDEN_SHAPE (ClassDecl); SUPER_CALLED_WHEN_REQUIRED (an INIT of a class with no
+             EXTENDS that calls no SUPER); ABSTRACT_PLACEMENT and, with no supertype declaring the
+             name and no OVERRIDE, the four override claims (MethodDecl); ENUM_WELLFORMED
+             (EnumDecl); SELF_IN_INSTANCE_CONTEXT (SelfRef).
+    Fails:   leaves a claim owed when the shape does not hold, or reaches past this module (a parent
+             the tables do not hold).
+    Errors:  none of its own; the ledger's CompilerInvariantError propagates on a misuse (a compiler
+             bug).
+
+    The kernel's state singleton — INTERNAL, of ENVZN, every field PRIVATE — is
+    held to rule (d) alone: it proves SINGLETON_SHAPE with no EXTENDS.
+    """
     node_index = context.node_index
     classes = {entry.node.name: entry.node for entry in node_index.nodes_of_kind("ClassDecl")}
     from compiler.analyze.iterator_diagnostics import iterator_classes
@@ -49,7 +67,7 @@ def prove_object_shapes(program, context) -> None:
         ):
             vouch(program, declaration, owed.SINGLETON_SHAPE, _RULE)
         elif declaration.is_singleton and _kernel_state_singleton(declaration, context):
-            # The kernel's state singleton (Brian, 2026-11-06): INTERNAL, of ENVZN,
+            # The kernel's state singleton: INTERNAL, of ENVZN,
             # every field PRIVATE, so it is held to rule (d) alone — no EXTENDS.
             from compiler.common.supertype_edges import class_parent_ref
 
@@ -95,9 +113,16 @@ def prove_object_shapes(program, context) -> None:
 
 
 def _fields_unique(declaration, classes) -> bool:
-    """No field named twice in the class, nor again along its EXTENDS line, read
-    through the symbol tables so a parent another module declares is read too. A
-    parent they do not hold leaves the claim owed."""
+    """Does:    tells whether no field is named twice in the class, nor again along its EXTENDS
+             line.
+    When:    prove_object_shapes, judging FIELDS_UNIQUE.
+    Expects: declaration: a ClassDecl. classes: the symbol tables, so a parent another module
+             declares is read too, or this module's classes by name when there are none.
+    Returns: True when every field name is unique along the line.
+    Mutates: nothing.
+    Fails:   returns False when a parent cannot be found, which leaves the claim owed.
+    Errors:  never.
+    """
     names = [f.name for f in declaration.fields]
     if len(set(names)) != len(names):
         return False
@@ -113,16 +138,40 @@ def _fields_unique(declaration, classes) -> bool:
 
 
 def _declares_parent(declaration) -> bool:
+    """Does:    tells whether a declaration names an EXTENDS parent.
+    When:    _fields_unique, walking the EXTENDS line.
+    Expects: declaration: a ClassDecl.
+    Returns: True when parent_name finds one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return parent_name(declaration) is not None
 
 
 def _extends_abstract(declaration, classes) -> bool:
+    """Does:    tells whether a class's parent is an ABSTRACT class.
+    When:    prove_object_shapes, judging HIDDEN_SHAPE.
+    Expects: declaration: a ClassDecl. classes: this module's classes by name.
+    Returns: True when the parent resolves and is abstract.
+    Mutates: nothing.
+    Fails:   returns False when there is no parent or it cannot be found.
+    Errors:  never.
+    """
     base = parent_declaration(declaration, classes)
     return base is not None and bool(base.is_abstract)
 
 
 def _in_instance_context(entry) -> bool:
-    """SELF inside an INIT or a method of a class that has instances."""
+    """Does:    tells whether a SELF sits inside an INIT or a method of a class that has instances.
+    When:    prove_object_shapes, judging SELF_IN_INSTANCE_CONTEXT.
+    Expects: entry: the SelfRef's node index entry.
+    Returns: True when the nearest enclosing ClassDecl is not a NAMESPACE and a MethodDecl or
+             InitDecl encloses the SELF.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     chain = entry.declaration_chain
     owner = next((d for d in reversed(chain) if type(d).__name__ == "ClassDecl"), None)
     member = any(type(d).__name__ in ("MethodDecl", "InitDecl") for d in chain)
@@ -130,8 +179,16 @@ def _in_instance_context(entry) -> bool:
 
 
 def _supertype_method_names(declaration, tables) -> "set[str] | None":
-    """Every method name a supertype declares — the EXTENDS line and every interface
-    it and they name, transitively — or None when one cannot be read."""
+    """Does:    collects every method name a supertype declares: the EXTENDS line and every
+             interface it and they name, transitively.
+    When:    prove_object_shapes, before judging the override claims.
+    Expects: declaration: a ClassDecl. tables: the symbol tables, or None.
+    Returns: the set of names, not counting the class's own methods; None when tables is None or a
+             parent or interface cannot be read.
+    Mutates: nothing.
+    Fails:   returns None when a supertype cannot be read, which leaves the override claims owed.
+    Errors:  never.
+    """
     from compiler.common.supertype_edges import interface_names
 
     if tables is None:
@@ -160,6 +217,14 @@ def _supertype_method_names(declaration, tables) -> "set[str] | None":
 
 
 def _calls_super(init) -> bool:
+    """Does:    tells whether an INIT's body holds a SUPER call anywhere.
+    When:    prove_object_shapes, for a class with no EXTENDS.
+    Expects: init: an InitDecl.
+    Returns: True when any node in the body has `Super` in its class name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     stack = [getattr(init, "body", None)]
@@ -175,30 +240,52 @@ def _calls_super(init) -> bool:
 
 
 def _prove_standalone_class(program, declaration, classes) -> None:
-    """A class that EXTENDS nothing and IMPLEMENTS nothing. Its inheritance rules
-    have no edge to judge — except the ones that look at the class from the other
-    side (E1102/E1132/E6007: a SINGLETON, VALUE or FINAL class someone EXTENDS) or
-    at the class alone (E6075 an ABSTRACT generic; E6073 an ABSTRACT class with no
-    ABSTRACT METHOD), which are checked here. It implements no interface, so the
-    completeness rules (E6020/E7010/E6094/E6006/E6097) and the iterator shape
-    (E1113/E1112) do not apply; and with no `clone` method and no Cloneable, none
-    of the clone rules can fire."""
+    """Does:    vouches ITERATOR_SHAPE for a class that EXTENDS nothing and IMPLEMENTS nothing, when
+             its entry owes it.
+    When:    prove_object_shapes, for each class.
+    Expects: program: the Program. declaration: a ClassDecl the ledger opened. classes: unused.
+    Returns: nothing.
+    Mutates: the verdict ledger: one ITERATOR_SHAPE discharge.
+    Fails:   does nothing for a class with a parent or an interface, or when no ledger is open.
+    Errors:  none of its own; the ledger's CompilerInvariantError propagates on a misuse (a compiler
+             bug).
+
+    Such a class's inheritance rules have no edge to judge — except the ones that look at the
+    class from the other side (E1102/E1132/E6007: a SINGLETON, VALUE or FINAL class someone EXTENDS)
+    or at the class alone (E6075 an ABSTRACT generic; E6073 an ABSTRACT class with no ABSTRACT
+    METHOD). It implements no interface, so the completeness rules (E6020/E7010/E6094/E6006/E6097)
+    and the iterator shape (E1113/E1112) do not apply; and with no `clone` method and no Cloneable,
+    none of the clone rules can fire. INHERITANCE_LEGAL, INTERFACES_COMPLETE and CLONE_CONSISTENT
+    are split per rule, and each rule vouches its own claim, so
+    only the iterator shape is vouched here.
+    """
     if parent_name(declaration) is not None or interface_names(declaration):
         return
-    # INHERITANCE_LEGAL / INTERFACES_COMPLETE were split per rule (Brian, option A,
-    # 2026-11-18); each rule now vouches its own claim, standalone classes included.
+    # INHERITANCE_LEGAL / INTERFACES_COMPLETE are split per rule; each rule vouches
+    # its own claim, standalone classes included.
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is not None and ledger.entry_of(declaration).owes(owed.ITERATOR_SHAPE.name):
         vouch(program, declaration, owed.ITERATOR_SHAPE, _RULE)
-    # CLONE_CONSISTENT was split per rule (2026-11-18); each rule vouches its own.
+    # CLONE_CONSISTENT was split per rule; each rule vouches its own.
 
 
 def prove_interface_signatures(program, context) -> None:
-    """INTERFACE_SIGNATURE_LEGAL, derived per interface method: every type its
-    signature writes has proven its own claims (resolved, visible, legal shape and
-    placement), and the signature rules (E7031, the multi-return and pipe-return
-    shapes) are fatal and have run. Runs after every TypeRef proof (Phase 9 of 11,
-    step 4)."""
+    """Does:    derives INTERFACE_SIGNATURE_LEGAL per interface method: every type its signature
+             writes has proven its own claims (resolved, visible, legal shape and placement).
+    When:    the analyzer pipeline's `interface_signature_proofs` pass, after every TypeRef proof.
+    Expects: program: the analyzed Program. context: the analysis context, carrying `node_index`.
+    Returns: nothing.
+    Mutates: the verdict ledger: one discharge per MethodSig whose every TypeRef has an entry with
+             nothing outstanding.
+    Fails:   does nothing when no ledger is open; skips a signature that does not owe the claim or
+             has a type still owing something.
+    Errors:  none of its own; the ledger's CompilerInvariantError propagates on a misuse (a compiler
+             bug).
+
+    The signature rules (E7031, the multi-return and pipe-return shapes) are fatal and have already
+    run. MethodSig is not a declaration kind of the node index, so its types are found by walking
+    it, not by their chain.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
         return
@@ -227,10 +314,19 @@ def prove_interface_signatures(program, context) -> None:
 
 
 def prove_super_calls(program, context) -> None:
-    """SUPER_CALLED_WHEN_REQUIRED, derived per INIT of a class that EXTENDS one: the
-    parent resolves; when every parent INIT takes arguments the INIT begins with
-    SUPER (E6011); and every SUPER in it picked exactly one parent INIT that fits
-    (SUPER_INIT_RESOLVED, E6098). Runs after both rules (Phase 9 of 11, step 4)."""
+    """Does:    derives SUPER_CALLED_WHEN_REQUIRED per INIT of a class that EXTENDS one.
+    When:    the analyzer pipeline's `super_call_proofs` pass, after both rules it rests on.
+    Expects: program: the analyzed Program, carrying `symbols`. context: the analysis context,
+             carrying `node_index`.
+    Returns: nothing.
+    Mutates: the verdict ledger: one discharge per INIT whose parent resolves, which begins with
+             SUPER when every parent INIT takes arguments (E6011), and whose every SUPER picked one
+             parent INIT that fits (SUPER_INIT_RESOLVED, E6098).
+    Fails:   does nothing with no ledger or no symbol tables; skips an INIT that does not owe the
+             claim, whose parent does not resolve, or that fails either condition.
+    Errors:  none of its own; the ledger's CompilerInvariantError propagates on a misuse (a compiler
+             bug).
+    """
     ledger = getattr(program, "verdict_ledger", None)
     tables = getattr(program, "symbols", None)
     if ledger is None or tables is None:
@@ -270,6 +366,14 @@ def prove_super_calls(program, context) -> None:
 
 
 def _kernel_state_singleton(declaration, context) -> bool:
+    """Does:    tells whether a SINGLETON is the kernel's state singleton.
+    When:    prove_object_shapes, for a SINGLETON that fails the plain shape.
+    Expects: declaration: a ClassDecl. context: the analysis context, carrying `module_name` or not.
+    Returns: singleton_diagnostics.kernel_state_singleton's answer.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.analyze.singleton_diagnostics import kernel_state_singleton
 
     return kernel_state_singleton(declaration, getattr(context, "module_name", "") or "")

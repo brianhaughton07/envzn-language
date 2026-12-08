@@ -1,5 +1,5 @@
 /*
- EntryOptions.ev — fills a program's options object from its command line.
+ EntryOptions.ev — the EntryOptions[T] class, fills a program's options from its command line.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -8,23 +8,23 @@
 
 MODULE ENVZN
 
-/// Fills a program's options object from the command line, for a program whose
-/// entry class implements `TaskStarterWithOptions OF T`
-/// (docs/specifications-drafted/program-entry-design.md §7). It is written once,
-/// here, so neither backend renders the parsing, `--help` or the usage error: the
-/// entry the compiler generates creates the options object, calls `fill`, and
-/// passes the object to `start` only when `fill` says to go on.
+/// Fills a program's options object from its command line, for a program whose entry class
+/// implements `TaskStarterWithOptions OF T`. The program's generated entry calls it before start.
 ///
-/// The answer is the exit code the program should end with, or -1 to go on:
-///   -1  the options are loaded; call `start(options)`
-///    0  `--help` or `-h`: the usage was printed
-///    2  the command line was wrong: the problem and the usage went to stderr
+/// It owns parsing, `--help` and the usage error, so every program behaves the same way.
 TEMPLATE: GIVEN TYPE T IS TaskStarterOptions:
 FINAL CLASS EntryOptions[T] {
 
+    /// Creates the filler.
     INIT() { }
 
-    MODIFY METHOD fill(REFERENCE String[] argv, MUTABLE REFERENCE T options) RETURNS int32 {
+    /// Lets options declare its arguments, parses argv, and loads the values into options.
+    ///
+    /// Returns: -1 when options is loaded and the program should start; 0 after `--help` or
+    ///          `-h` printed the usage; 2 when the command line was wrong and the problem and
+    ///          the usage went to standard error.
+    /// Fails:   never.
+    METHOD fill(REFERENCE String[] argv, MUTABLE REFERENCE T options) RETURNS int32 {
         CommandLineArguments args := CREATE CommandLineArguments(argv)
         options->describe(args)
         IF args->parse() THEN {
@@ -49,7 +49,7 @@ FINAL CLASS EntryOptions[T] {
         RETURN (-1)
     }
 
-    // The problem, then the usage, both on stderr: a script reading stdout sees nothing.
+    /// Writes the problem, then the usage, to standard error, so a script reading standard output sees nothing.
     PRIVATE METHOD usageError(REFERENCE String message, REFERENCE CommandLineArguments args) {
         $? := Stdio->printlineErr(("error: $1")->format(message))
         $? := Stdio->printErr(args->usage())

@@ -1,5 +1,7 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/indexers.py — Pre-pass catalog builders: class constants/fields/methods, operator overloads, override sets, conversion registry, foreign binds/constants.
+# compiler/evir/build_ir/indexers.py — pre-pass catalog builders: class
+# constants/fields/methods, operator overloads, override sets, conversion registry,
+# foreign binds/constants.
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -20,9 +22,21 @@ from compiler.common.supertype_edges import (
 
 
 def _index_class_constants(program, dep_programs, universe) -> dict:
-    """{class_name: {const_name: ResolvedType}} for every CONSTANT field (this
-    program + deps). The universe leaves ClassInfo.constants empty (46a scope),
-    so the `Class.CONST` → `Class::CONST` desugar reads this index instead."""
+    """Does:    indexes the declared type of every CONSTANT field, by class, over this program
+             and its deps: {class_name: {const_name: ResolvedType}}.
+    When:    build_ir's driver, filling builder._class_constants before lowering.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None. universe: the TypeUniverse the
+             types resolve through.
+    Returns: the dict. A class with no typed CONSTANT has no entry; same-named classes merge,
+             a later program's constant replacing an earlier one's.
+    Mutates: nothing.
+    Fails:   leaves out a CONSTANT with no declared type.
+    Errors:  none of its own; an error from resolve_typeref propagates.
+
+    The universe leaves ClassInfo.constants empty (46a scope), so the `Class.CONST` ->
+    `Class::CONST` desugar reads this index instead.
+    """
     idx: dict = {}
     progs = [program]
     progs += list(dep_programs.values() if isinstance(dep_programs, dict) else (dep_programs or ()))
@@ -38,9 +52,21 @@ def _index_class_constants(program, dep_programs, universe) -> dict:
 
 
 def _index_class_foreign_constants(program, dep_programs) -> dict:
-    """{class_name: {const_name}} for every FOREIGN BIND CONSTANT declared
-    INSIDE a NAMESPACE body (program + deps). A `Namespace.NAME` read of one
-    lowers to the bare `_ev_fbc_<NAME>` symbol, never `Namespace::NAME`."""
+    """Does:    indexes every FOREIGN BIND CONSTANT declared INSIDE a NAMESPACE body (a field
+             marked `is_foreign_bind` on a declaration in a program's `classes`), over this
+             program and its deps: {class_name: {const_name}}.
+    When:    build_ir's driver, filling builder._class_foreign_constants before lowering.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict of name sets. A declaration with none has no entry; same-named
+             declarations union their sets.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A `Namespace.NAME` read of one lowers to the bare `_ev_fbc_<NAME>` symbol, never
+    `Namespace::NAME`.
+    """
     index: dict = {}
     programs = [program]
     programs += list(
@@ -59,14 +85,34 @@ def _index_class_foreign_constants(program, dep_programs) -> dict:
 
 
 def _index_class_fields(program, dep_programs, universe) -> dict:
-    """{class_name: {field_name: ResolvedType}} for every (non-constant) field,
-    program + deps — build_ir's fallback for a FieldAccess the analyzer left
-    untyped (`recv.field` → the field's declared type)."""
+    """Does:    indexes the declared type of every non-constant field of every class, struct,
+             union and class-nested struct, over this program and its deps: {class_name:
+             {field_name: ResolvedType}}.
+    When:    build_ir's driver, filling builder._class_fields before lowering; also
+             tests/test_ir_instance_inheritance.py. It is build_ir's fallback for a
+             FieldAccess the analyzer left untyped (`recv.field` -> the field's declared type).
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None. universe: the TypeUniverse the
+             types resolve through.
+    Returns: the dict. A declaration with no typed field has no entry; same-named
+             declarations merge, a later one's field replacing an earlier one's.
+    Mutates: nothing.
+    Fails:   leaves out a field with no declared type.
+    Errors:  none of its own; an error from resolve_typeref propagates.
+    """
     idx: dict = {}
     progs = [program]
     progs += list(dep_programs.values() if isinstance(dep_programs, dict) else (dep_programs or ()))
 
     def _add(name, decl):
+        """Does:    adds one declaration's typed, non-constant fields to the index under `name`.
+        When:    _index_class_fields, for each class, struct, union and class-nested struct.
+        Expects: name: the index key. decl: a declaration with `fields`.
+        Returns: nothing.
+        Mutates: `idx` of the enclosing _index_class_fields, merging into an existing entry.
+        Fails:   does nothing when the declaration has no typed, non-constant field.
+        Errors:  none of its own; an error from resolve_typeref propagates.
+        """
         fields = {}
         for f in getattr(decl, "fields", None) or []:
             if not getattr(f, "is_constant", False) and getattr(f, "type", None) is not None:
@@ -95,15 +141,25 @@ def _index_class_fields(program, dep_programs, universe) -> dict:
 
 
 def _index_foreign_type_fields(program, dep_programs, universe) -> dict:
-    """{foreign_handle_name: {field_name: ResolvedType}} for every
-    `FOREIGN_TYPE BIND (struct X) Name { fields }` typed handle (Bug #204).
+    """Does:    indexes the fields of every `FOREIGN_TYPE BIND (struct X) Name { fields }` typed
+             handle, over this program and its deps: {foreign_handle_name:
+             {field_name: ResolvedType}}.
+    When:    build_ir's driver, filling builder._foreign_type_fields before lowering.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None. universe: the TypeUniverse the
+             types resolve through.
+    Returns: the dict. A handle with no typed field has no entry; same-named handles merge.
+    Mutates: nothing.
+    Fails:   leaves out a field with no declared type.
+    Errors:  none of its own; an error from resolve_typeref propagates.
 
     build_ir's structural fallback for a `handle.field` read the analyzer never
     typed — notably a node SYNTHESIZED by FINAL-method inlining (a copied,
     restamped FieldAccess whose nid is absent from the analyzer's type stash).
     The Envzn field name IS the bound C member; its declared type is resolved
     through the universe, so a field that is itself a foreign handle
-    (`AddrInfo.ai_next: AddrInfo`) resolves FOREIGN_CONCRETE."""
+    (`AddrInfo.ai_next: AddrInfo`) resolves FOREIGN_CONCRETE.
+    """
     idx: dict = {}
     progs = [program]
     progs += list(dep_programs.values() if isinstance(dep_programs, dict) else (dep_programs or ()))
@@ -120,9 +176,23 @@ def _index_foreign_type_fields(program, dep_programs, universe) -> dict:
 
 
 def _build_conv_registry(program, dep_programs, universe=None) -> dict:
-    """{(src_token, tgt_token): {ns, fn, module, fallible}} for every declared AS/INTO
-    conversion operator (this program + deps). Port of bin's
-    _build_conversion_registry (emit/emitter.py:8471)."""
+    """Does:    registers every declared AS/INTO conversion operator, over this program and its
+             deps: {(src_token, tgt_token): {ns, fn, module, fallible}}.
+    When:    build_ir's driver, filling builder._conv_registry before lowering.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None. universe: the TypeUniverse, to read
+             each host's declaring module from its minted TypeId, or None.
+    Returns: the dict. `ns` is the host's name, `fn` the operator's free-function name
+             (_conv_fn_name), `module` the host's declaring module (else the program's
+             `module_name`, else ""), `fallible` True for a pipe-returning operator. Deps are
+             read after the program, so a later operator for the same pair replaces an
+             earlier one.
+    Mutates: nothing.
+    Fails:   leaves out an operator whose source or target type has no conversion token.
+    Errors:  none of its own; an error from the universe's type_id propagates.
+
+    A port of bin's _build_conversion_registry, from the first-gen emitter since retired.
+    """
     from compiler.common.conversions import conversion_type_token
 
     reg: dict = {}
@@ -159,34 +229,43 @@ def _build_conv_registry(program, dep_programs, universe=None) -> dict:
     return reg
 
 
-# DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a) — `_parent_of` reads the parent's
-# name from its edge ref, so nothing strips a fused EXTENDS spelling any more;
-# remove after a clean full-suite run.
-# def _bare_parent(n) -> str:
-#     """`Array<T>` / `Array[T]` -> `Array`, `None` -> `""`.
-#
-#     The parser keeps a generic parent's argument list attached; every class table
-#     in this module is keyed on the bare declared name.
-#     """
-#     return str(n).split("<", 1)[0].split("[", 1)[0].strip() if n else ""
-
-
 def _parent_of(decl) -> str:
-    """`decl`'s EXTENDS target as a class-table key, read from its edge ref: the
-    name without arguments, except an edge RETARGET pointed at a template instance,
-    whose full name IS its key (#76 §6.4); `""` when it declares none."""
+    """Does:    names `decl`'s EXTENDS target as a class-table key, read from its edge ref: the
+             name without arguments, except an edge RETARGET pointed at a template instance,
+             whose full name IS its key.
+    When:    _compute_override_sets and _compute_virtual_sets, walking to a parent class.
+    Expects: decl: a class declaration.
+    Returns: the key; "" when it declares no EXTENDS.
+    Mutates: nothing.
+    Fails:   returns "" as above.
+    Errors:  none of its own; an error from class_parent_ref or qualified_edge_name
+             propagates.
+    """
     parent = class_parent_ref(decl)
     return qualified_edge_name(parent) if parent is not None else ""
 
 
 def _compute_override_sets(program, dep_programs) -> dict:
-    """{class_name: set_of_signature_keys} — the methods that override an
-    interface (walking its EXTENDS chain with type-param substitution) or the
-    EXTENDS parent. Faithful port of emit/emitter.py:772-851. NOTE: the sibling
+    """Does:    collects, for each class of this program, the signature keys of the methods
+             that override an interface (walking its EXTENDS chain with type-param
+             substitution) or the EXTENDS parent: {class_name: set_of_signature_keys}.
+    When:    build_ir's driver, filling builder._override_sets before lowering.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict, with an entry (possibly an empty set) for every class of the program;
+             the deps only supply interfaces and parents. Every method of an implemented
+             interface is in the set; from the parent, only the class's own methods whose
+             signature the parent also declares.
+    Mutates: nothing.
+    Fails:   an interface or parent found in neither the program nor its deps adds nothing.
+    Errors:  none of its own; an error from _ev_method_sig or an edge helper propagates.
+
+    A port of the first-gen emitter's override walk (since retired). NOTE: the sibling
     `_iface_override_const_ref_params` (generic-interface params that must emit
     `const T&` at the class-side override) is deferred — it rides with param
-    lowering (gap #2); a class implementing a *generic* interface surfaces there
-    first."""
+    lowering; a class implementing a *generic* interface surfaces there
+    first.
+    """
     iface_by_name: dict = {}
     classes_by_name: dict = {}
     for i in getattr(program, "interfaces", None) or []:
@@ -201,10 +280,19 @@ def _compute_override_sets(program, dep_programs) -> dict:
             classes_by_name.setdefault(c.name, c)
 
     def _iface_chain_with_subst(reference) -> list:
-        """Every interface reachable from the edge ref `reference` through EXTENDS,
-        each paired with the type-param substitution that applies ON ITS OWN BRANCH.
+        """Does:    lists every interface reachable from the edge ref `reference` through EXTENDS,
+                 each paired with the type-param substitution that applies ON ITS OWN BRANCH.
+        When:    _compute_override_sets, for each interface a class implements.
+        Expects: reference: an interface edge ref (its arguments in `.params`).
+        Returns: a list of (interface declaration, {type param: argument head}), breadth-first,
+                 each interface once (a diamond is one contract, indexed once). The map is empty
+                 when the interface takes no type parameters or the edge passes no arguments.
+        Mutates: nothing.
+        Fails:   skips an edge that names no known interface, and that interface's parents.
+        Errors:  none of its own; an error from qualified_edge_name or interface_parent_refs
+                 propagates.
 
-        A WORKLIST of `(cursor, incoming)` pairs since 2026-09-14, not a single
+        A WORKLIST of `(cursor, incoming)` pairs, not a single
         cursor: an interface may EXTENDS several parents (I.K.ii(a)), and the
         substitution map is per-branch — `Tagged EXTENDS Countable OF int32,
         Named OF String` threads a different map down each. Carrying one
@@ -277,10 +365,19 @@ def _compute_override_sets(program, dep_programs) -> dict:
 
 
 def _compute_virtual_sets(program, dep_programs) -> dict:
-    """{class_name: set_of_signature_keys} — the BASE side of _compute_override_sets:
-    for each concrete class method that some descendant overrides, the OWNER whose
-    method must emit `virtual` so the descendant's `override` is legal C++ (clang
-    rejects `override` on a non-virtual base — E9028).
+    """Does:    collects the BASE side of _compute_override_sets: for each concrete class
+             method that some descendant overrides, the OWNER whose method must emit
+             `virtual` so the descendant's `override` is legal C++ (clang rejects `override`
+             on a non-virtual base — E9028): {class_name: set_of_signature_keys}.
+    When:    build_ir's driver, filling builder._virtual_sets before lowering; also
+             tests/test_ir_instance_inheritance.py.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict, with an entry only for an ancestor that roots at least one override
+             chain.
+    Mutates: nothing.
+    Fails:   a walk stops at a parent it cannot find and at a cycle.
+    Errors:  none of its own; an error from _ev_method_sig or _parent_of propagates.
 
     For each class C, every method C declares is matched up C's EXTENDS chain; the
     nearest ancestor that DECLARES the same signature roots the override chain and is
@@ -289,7 +386,8 @@ def _compute_virtual_sets(program, dep_programs) -> dict:
     (is_override wins). Intra-program only: a subclass in a DEP module can't
     retroactively virtualize a root-module parent — but the INTERFACE path already
     virtualizes cross-module (the interface method is pure-virtual), so this covers
-    plain concrete-class inheritance within one program."""
+    plain concrete-class inheritance within one program.
+    """
     classes_by_name: dict = {}
     for c in getattr(program, "classes", None) or []:
         classes_by_name.setdefault(c.name, c)
@@ -323,13 +421,31 @@ def _compute_virtual_sets(program, dep_programs) -> dict:
 
 
 def _index_foreign_binds(program, dep_programs) -> dict:
-    """{name: ForeignDecl} over the program + deps for `is_bind` FOREIGN BIND
-    declarations — mirrors emitter._foreign_bind_by_name. Used to resolve the
-    return type of a `FOREIGN::name(...)` call (the receiver is the FOREIGN
-    pseudo-namespace, not a value)."""
+    """Does:    indexes the `is_bind` FOREIGN BIND declarations by name, over this program and
+             its deps: {name: ForeignDecl}.
+    When:    build_ir's driver, filling builder._foreign_binds before lowering. It resolves
+             the return type of a `FOREIGN::name(...)` call (the receiver is the FOREIGN
+             pseudo-namespace, not a value).
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict; the first declaration of a name wins, the program's before a dep's.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Mirrors the retired emitter's _foreign_bind_by_name.
+    """
     idx: dict = {}
 
     def add(prog):
+        """Does:    adds one program's FOREIGN BIND declarations to the index.
+        When:    _index_foreign_binds, for the program, then each dep.
+        Expects: prog: a Program.
+        Returns: nothing.
+        Mutates: `idx` of the enclosing _index_foreign_binds; a name already there is kept.
+        Fails:   skips a FOREIGN declaration that is not a bind.
+        Errors:  never.
+        """
         for fd in getattr(prog, "foreigns", []) or []:
             if getattr(fd, "is_bind", False):
                 idx.setdefault(fd.name, fd)
@@ -342,13 +458,33 @@ def _index_foreign_binds(program, dep_programs) -> dict:
 
 
 def _index_foreign_constants(program, dep_programs, universe) -> dict:
-    """{name: ResolvedType} over the program + deps for FOREIGN BIND CONSTANT
-    declarations (e.g. `FOREIGN BIND CONSTANT int64 INT64_MIN`). A bare VarRef
-    naming one resolves to the declared integer type — mirrors emitter's
-    _foreign_constant_names (which only needs the name set; build_ir needs the type)."""
+    """Does:    indexes each FOREIGN BIND CONSTANT declaration (e.g. `FOREIGN BIND CONSTANT
+             int64 INT64_MIN`) by name to its declared type, over this program and its deps:
+             {name: ResolvedType}.
+    When:    build_ir's driver, filling builder._foreign_constants before lowering. A bare
+             VarRef naming one resolves to the declared integer type.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None. universe: the TypeUniverse the
+             types resolve through.
+    Returns: the dict; the first declaration of a name wins, the program's before a dep's.
+    Mutates: nothing.
+    Fails:   leaves out a constant with no name or no declared type.
+    Errors:  none of its own; an error from resolve_typeref propagates.
+
+    Mirrors the retired emitter's _foreign_constant_names (which only needed the name
+    set; build_ir needs the type).
+    """
     idx: dict = {}
 
     def add(prog):
+        """Does:    adds one program's typed FOREIGN BIND CONSTANTs to the index.
+        When:    _index_foreign_constants, for the program, then each dep.
+        Expects: prog: a Program.
+        Returns: nothing.
+        Mutates: `idx` of the enclosing _index_foreign_constants; a name already there is kept.
+        Fails:   skips a constant with no name or no declared type.
+        Errors:  none of its own; an error from resolve_typeref propagates.
+        """
         for fc in getattr(prog, "foreign_constants", []) or []:
             nm = getattr(fc, "name", None)
             if nm and nm not in idx and getattr(fc, "type", None) is not None:
@@ -362,13 +498,32 @@ def _index_foreign_constants(program, dep_programs, universe) -> dict:
 
 
 def _index_foreign_constant_modules(program, dep_programs, root_module=None) -> dict:
-    """{name: declaring module} for every file-scope FOREIGN BIND CONSTANT, in the
-    precedence `_index_foreign_constants` uses (this program first, then deps), so
-    a reference's `module` names the bind its type came from. `root_module` is the
-    build target's name: a kernel build's Program carries no `module_name`."""
+    """Does:    maps every file-scope FOREIGN BIND CONSTANT to its declaring module, in the
+             precedence `_index_foreign_constants` uses (this program first, then deps), so a
+             reference's `module` names the bind its type came from: {name: module}.
+    When:    build_ir's driver, filling builder._foreign_constant_modules before lowering,
+             with the target's module name.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs: a {name:
+             Program} dict, whose key names each dep's module, an iterable, or None.
+             root_module: the build target's name, since a kernel build's Program carries no
+             `module_name`; or None.
+    Returns: the dict; a module is None when neither the caller nor the Program names one.
+    Mutates: nothing.
+    Fails:   leaves out a constant with no name.
+    Errors:  never.
+    """
     idx: dict = {}
 
     def add(prog, module):
+        """Does:    records the declaring module of each of one program's FOREIGN BIND CONSTANTs.
+        When:    _index_foreign_constant_modules, for the program, then each dep.
+        Expects: prog: a Program. module: its module name, or None to use `prog.module_name`.
+        Returns: nothing.
+        Mutates: `idx` of the enclosing _index_foreign_constant_modules; a name already there is
+                 kept.
+        Fails:   skips a constant with no name.
+        Errors:  never.
+        """
         for fc in getattr(prog, "foreign_constants", []) or []:
             nm = getattr(fc, "name", None)
             if nm and nm not in idx:
@@ -386,10 +541,19 @@ def _index_foreign_constant_modules(program, dep_programs, root_module=None) -> 
 
 
 def _index_class_decls(program, dep_programs) -> dict:
-    """{class_name: ClassDecl} over the program + deps. build_ir's handle on a
-    class's raw `implements`/`extends`/`type_params` — used to derive a class's
-    FOR-IN element type from the iterator interface its `iterator()` returns
-    (Bug #331). Own class wins the bare slot over a same-named dep."""
+    """Does:    indexes class declarations by name, over this program and its deps:
+             {class_name: ClassDecl}.
+    When:    build_ir's driver, filling builder._class_decls before lowering; also
+             tests/test_ir_instance_inheritance.py. It is build_ir's handle on a class's raw
+             `implements`/`extends`/`type_params`, used to derive a class's FOR-IN element
+             type from the iterator interface its `iterator()` returns.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict; the own class wins the bare slot over a same-named dep.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     idx: dict = {}
     progs = [program]
     progs += list(dep_programs.values() if isinstance(dep_programs, dict) else (dep_programs or ()))
@@ -400,15 +564,36 @@ def _index_class_decls(program, dep_programs) -> dict:
 
 
 def _index_class_methods(program, dep_programs) -> dict:
-    """{class_name: {method_name: MethodDecl}} over the program + deps (classes
-    and interfaces), INCLUDING methods inherited up the EXTENDS chain. Used by
-    the step-48 pipe-IF/WHILE desugar to find a called method's return_is_pipe
-    flag + slot signature — so e.g. `iter->next()` on a BidirectionalIterator
-    resolves `next` declared on the parent ReferenceIterator. Own methods win
-    over inherited; this mirrors how the first-gen emitter walks the chain."""
+    """Does:    indexes methods by class and name, INCLUDING methods inherited up the EXTENDS
+             chain, over this program and its deps (classes and interfaces): {class_name:
+             {method_name: MethodDecl}}.
+    When:    build_ir's driver, filling builder._class_methods before lowering; also
+             tests/test_build_ir_expr.py. Used by the step-48 pipe-IF/WHILE desugar to find a
+             called method's return_is_pipe flag + slot signature — so e.g. `iter->next()` on
+             a BidirectionalIterator resolves `next` declared on the parent
+             ReferenceIterator.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict, one declaration per method name: own methods win over inherited, and
+             the first of several overloads wins. A declaration first seen in the program wins
+             over a same-named dep.
+    Mutates: nothing.
+    Fails:   a parent it cannot find adds nothing.
+    Errors:  none of its own; an error from _extends_parents propagates.
+
+    This mirrors how the first-gen emitter walked the chain.
+    """
     by_name: dict = {}  # bare name -> decl (own-method source of truth)
 
     def register(decl):
+        """Does:    records a class or interface under its name, the first one seen winning.
+        When:    _index_class_methods, over the program's classes and interfaces, then each dep's.
+        Expects: decl: a class or interface declaration.
+        Returns: nothing.
+        Mutates: `by_name` of the enclosing _index_class_methods.
+        Fails:   keeps the earlier declaration when the name is already there.
+        Errors:  never.
+        """
         by_name.setdefault(getattr(decl, "name", None), decl)
 
     for c in getattr(program, "classes", []) or []:
@@ -425,6 +610,17 @@ def _index_class_methods(program, dep_programs) -> dict:
     idx: dict = {}
 
     def collect(decl, bucket, seen):
+        """Does:    adds a declaration's methods to `bucket`, its own first, then recurses into
+                 each EXTENDS parent.
+        When:    _index_class_methods, for each indexed declaration; itself, for each parent.
+        Expects: decl: a class or interface declaration. bucket: the class's {method_name:
+                 MethodDecl}. seen: the names already walked, starting with the class's own.
+        Returns: nothing.
+        Mutates: `bucket` (the first declaration of a name wins, so a child override shadows the
+                 parent's) and `seen`.
+        Fails:   skips a parent already seen or not indexed.
+        Errors:  none of its own; an error from _extends_parents propagates.
+        """
         # Own methods first (so a child override shadows the parent's), then
         # recurse into each EXTENDS parent.
         for m in getattr(decl, "methods", []) or []:
@@ -443,8 +639,17 @@ def _index_class_methods(program, dep_programs) -> dict:
 
 
 def _index_class_method_overloads(program, dep_programs) -> dict:
-    """{class_name: {method_name: [MethodDecl, ...]}} — EVERY overload, own +
-    EXTENDS chain, own-first (so a child override shadows the parent's).
+    """Does:    indexes EVERY overload of each method by class and name, own + EXTENDS chain,
+             own-first (so a child override shadows the parent's), over this program and its
+             deps: {class_name: {method_name: [MethodDecl, ...]}}.
+    When:    build_ir's driver, filling builder._method_overloads before lowering; also
+             tests/test_build_ir_expr.py.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict. A declaration first seen in the program wins over a same-named dep.
+    Mutates: nothing.
+    Fails:   a parent it cannot find adds nothing.
+    Errors:  none of its own; an error from _extends_parents propagates.
 
     The sibling `_index_class_methods` above collapses a name to ONE decl
     (`bucket.setdefault(name, m)`), silently dropping every overload. That is fine
@@ -453,14 +658,24 @@ def _index_class_method_overloads(program, dep_programs) -> dict:
     by-arity) key collides — `DynamicString.equals/1`, `DynamicString.find/1`,
     `Convert.toString/1`, and 9 more across the tree.
 
-    This index is what `type_inference.resolve_overload` picks from, so a `MethodId`
+    This index is what `type_inference.method_id` picks from, so a `MethodId`
     can carry the RESOLVED callee's declared signature instead of a bare arity.
     Mirrors `_index_operator_overloads` below, which already had to keep every
     overload for exactly this reason (`DateTime - DateTime` vs `DateTime -
-    TimeDuration`)."""
+    TimeDuration`).
+    """
     by_name: dict = {}
 
     def register(decl):
+        """Does:    records a class or interface under its name, the first one seen winning.
+        When:    _index_class_method_overloads, over the program's classes and interfaces, then
+                 each dep's.
+        Expects: decl: a class or interface declaration.
+        Returns: nothing.
+        Mutates: `by_name` of the enclosing _index_class_method_overloads.
+        Fails:   keeps the earlier declaration when the name is already there.
+        Errors:  never.
+        """
         by_name.setdefault(getattr(decl, "name", None), decl)
 
     for c in getattr(program, "classes", []) or []:
@@ -477,6 +692,18 @@ def _index_class_method_overloads(program, dep_programs) -> dict:
     idx: dict = {}
 
     def collect(decl, bucket, seen):
+        """Does:    appends every method of a declaration to `bucket`, its own first, then recurses
+                 into each EXTENDS parent.
+        When:    _index_class_method_overloads, for each indexed declaration; itself, for each
+                 parent.
+        Expects: decl: a class or interface declaration. bucket: the class's {method_name:
+                 [MethodDecl, ...]}. seen: the names already walked, starting with the class's
+                 own.
+        Returns: nothing.
+        Mutates: `bucket` and `seen`.
+        Fails:   skips a parent already seen or not indexed.
+        Errors:  none of its own; an error from _extends_parents propagates.
+        """
         for m in getattr(decl, "methods", []) or []:
             bucket.setdefault(getattr(m, "name", None), []).append(m)
         for pname in _extends_parents(decl):
@@ -493,12 +720,23 @@ def _index_class_method_overloads(program, dep_programs) -> dict:
 
 
 def _index_operator_overloads(program, dep_programs) -> dict:
-    """{(class_name, op_method): [MethodDecl, ...]} — ALL overloads of the
-    arithmetic operator methods, own + EXTENDS chain. Operators overload by
-    arg type (`DateTime - DateTime → TimeDuration` vs `DateTime - TimeDuration
-    → DateTime`), which the by-name `_class_methods` index collapses to one
-    decl. This keeps every overload so `_lower_BinaryExpr` can pick the one
-    matching the right operand's type."""
+    """Does:    indexes ALL overloads of the arithmetic operator methods (_OP_METHOD_NAMES), own
+             + EXTENDS chain, over the classes of this program and its deps:
+             {(class_name, op_method): [MethodDecl, ...]}.
+    When:    build_ir's driver, filling builder._op_overloads before lowering.
+    Expects: program: the analyzed Program. dep_programs: the dependency Programs, as a
+             {name: Program} dict, an iterable, or None.
+    Returns: the dict; a class with no operator method has no entry. A class first seen in
+             the program wins over a same-named dep.
+    Mutates: nothing.
+    Fails:   a parent it cannot find adds nothing.
+    Errors:  none of its own; an error from _extends_parents propagates.
+
+    Operators overload by arg type (`DateTime - DateTime → TimeDuration` vs `DateTime -
+    TimeDuration → DateTime`), which the by-name `_class_methods` index collapses to one
+    decl. This keeps every overload so `_lower_BinaryExpr` can pick the one matching the
+    right operand's type.
+    """
     by_name: dict = {}
     srcs = [program]
     srcs.extend(dep_programs.values() if isinstance(dep_programs, dict) else (dep_programs or ()))
@@ -508,6 +746,16 @@ def _index_operator_overloads(program, dep_programs) -> dict:
     out: dict = {}
 
     def collect(cls_name, decl, seen):
+        """Does:    appends a declaration's operator methods to `cls_name`'s lists, its own first,
+                 then recurses into each EXTENDS parent.
+        When:    _index_operator_overloads, for each indexed class; itself, for each parent.
+        Expects: cls_name: the class the overloads are filed under. decl: that class or one of
+                 its ancestors. seen: the names already walked, starting with the class's own.
+        Returns: nothing.
+        Mutates: `out` of the enclosing _index_operator_overloads, and `seen`.
+        Fails:   skips a parent already seen or not indexed.
+        Errors:  none of its own; an error from _extends_parents propagates.
+        """
         for m in getattr(decl, "methods", []) or []:
             nm = getattr(m, "name", None)
             if nm in _OP_METHOD_NAMES:

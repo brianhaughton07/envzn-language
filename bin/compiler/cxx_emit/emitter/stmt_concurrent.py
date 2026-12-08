@@ -20,13 +20,27 @@ else:
 
 class StmtConcurrentMixin(_MixinBase):
     def _s_IrConcurrent(self, s, indent):
+        """Does:    emits a CONCURRENT block: a C++ block holding a stack `_ev_task_scope`,
+                 the body (whose PARALLELs spawn on that scope), then
+                 `join_and_propagate()`, which joins every task and rethrows the first
+                 task exception on this thread.
+        When:    lower_stmt's IrConcurrent entry, through emit_stmt.
+        Expects: s: the IrConcurrent. indent: the block's indentation in spaces.
+        Returns: the block's C++ text; the body line is left out when the body emits
+                 nothing.
+        Mutates: self._scope_n, advanced to name the scope `__ev_scope_<n>`; pushes that
+                 name on self._scope_stack for the body and pops it afterwards, even when
+                 the body raises.
+        Fails:   never.
+        Errors:  none of its own; an error emitting the body propagates.
+        """
         # CONCURRENT { … } → a block with a stack `_ev_task_scope` guard. Nested
         # PARALLELs spawn on it. At the end of the body we emit
         # `scope.join_and_propagate()`, which joins every spawned task and then
         # rethrows the first task exception (if any) on this thread — so a PANIC
         # inside a PARALLEL propagates OUT of the CONCURRENT scope like a normal
         # throw. The guard's dtor is a noexcept join-only safety net for the
-        # exceptional exit path (it cannot rethrow). emit/emitter.py:6159.
+        # exceptional exit path (it cannot rethrow).
         pad = " " * indent
         i1 = " " * (indent + 4)
         scope_var = f"__ev_scope_{self._scope_n}"
@@ -44,13 +58,27 @@ class StmtConcurrentMixin(_MixinBase):
             self._scope_stack.pop()
 
     def _s_IrParallel(self, s, indent):
+        """Does:    emits a PARALLEL block as a task spawned on the innermost CONCURRENT
+                 scope: it names a Task `task-<n>`, points `_ev_current_task` at it, binds
+                 `currentTask`, runs the body inside try/catch (a caught exception goes to
+                 the scope's `capture_failure`), then clears `_ev_current_task`.
+        When:    lower_stmt's IrParallel entry, through emit_stmt.
+        Expects: s: the IrParallel. indent: the statement's indentation in spaces. An
+                 enclosing CONCURRENT is being emitted, so self._scope_stack is not empty.
+        Returns: the `<scope>.spawn([&]() { ... });` C++ text.
+        Mutates: self._task_n, advanced once. Adds `currentTask` to
+                 self._cur_ref_var_names while the body is emitted, so the body reads it
+                 with value-dot, and removes it afterwards unless it was already there.
+        Fails:   never.
+        Errors:  IndexError when no CONCURRENT encloses the PARALLEL: a compiler bug,
+                 never a user error. An error emitting the body propagates.
+        """
         # PARALLEL { … } → a task spawned on the innermost CONCURRENT scope: build
         # a named Task, set the `_ev_current_task` TLS slot, bind `currentTask`,
         # run the body in try/catch (an escaping exception → scope.capture_failure(
         # std::current_exception()); the enclosing CONCURRENT's join_and_propagate()
-        # rethrows it after join), clear the slot. emit/emitter.py:6181
-        # (parallel-spawn). `currentTask` is a value reference (Task&) — register
-        # it as a ref_var so the body uses value-dot.
+        # rethrows it after join), clear the slot. `currentTask` is a value reference
+        # (Task&) — register it as a ref_var so the body uses value-dot.
         pad = " " * indent
         i1 = " " * (indent + 4)
         scope_var = self._scope_stack[-1]
@@ -68,7 +96,7 @@ class StmtConcurrentMixin(_MixinBase):
             # the flip (it clones the name via `:=`, so the borrow is read-only and
             # the named local outlives the ctor call). Pass the handle's pointer,
             # not a move of the handle.
-            f"{i1}ENVZN::Task __ev_task = ENVZN::_ev_build_value<ENVZN::Task>(__ev_task_name.get());",  # Phase 3: built by its INIT
+            f"{i1}ENVZN::Task __ev_task = ENVZN::_ev_build_value<ENVZN::Task>(__ev_task_name.get());",  # built by its INIT
             f"{i1}ENVZN::_ev_current_task = &__ev_task;",
             f"{i1}ENVZN::Task& currentTask = *ENVZN::_ev_current_task;",
             f"{i1}(void)currentTask;  // suppress unused-warning if body doesn't reference it",
@@ -84,11 +112,22 @@ class StmtConcurrentMixin(_MixinBase):
         return "\n".join(out)
 
     def _s_IrSynchronized(self, s, indent):
+        """Does:    emits a SYNCHRONIZED block: a C++ block holding an `_ev_lock_guard` over
+                 the target Mutex's `native` field, which releases the lock on every exit
+                 path, then the body.
+        When:    lower_stmt's IrSynchronized entry, through emit_stmt.
+        Expects: s: the IrSynchronized; `s.mutex` is the target expression. indent: the
+                 block's indentation in spaces.
+        Returns: the block's C++ text. The receiver is spelled by _recv_form (`m->native`,
+                 `m.native`, or a self-field chain).
+        Mutates: self._sync_n, advanced to name the guard `__ev_sync_<n>`.
+        Fails:   never.
+        Errors:  none of its own; an error from _recv_form or the body propagates.
+        """
         # SYNCHRONIZED(target) { … } → a block holding an `_ev_lock_guard` over the
         # target Mutex's `native` field; the guard releases on every exit path.
         # The target's receiver shape (owning local `m->native`, param `m.native`,
         # self-field chain `this->a->b->native`) comes from _recv_form.
-        # emit/emitter.py:6228 (synchronized-block / sync-target-*).
         pad = " " * indent
         i1 = " " * (indent + 4)
         guard = f"__ev_sync_{self._sync_n}"

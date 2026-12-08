@@ -30,7 +30,7 @@
 #
 #   The pipeline itself — the concrete `Pass` list — is built by
 #   `analyze/pipeline_definition.build_pipeline()`, where every pass function is in
-#   scope. See `docs/ANALYZER_PIPELINE.md` for the full pass map.
+#   scope.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
 #   `requires` / `produces` are free-form string tokens (e.g.
@@ -46,10 +46,12 @@
 #   BASE_TABLES                              — side-tables present at start
 #   class AnalysisCtx                        — non-program inputs bundle
 #   class Pass                               — one analyzer-pipeline pass
+#   PASS_STAGES / PASS_FAMILIES              — the stage and family vocabularies
+#   COLLECT_REQUIRES / resolution_prefix(pipeline) — run 1, the passes COLLECT needs
 #   validate_pipeline(pipeline)              — ordering / duplicate check
 #   run_pipeline(pipeline, program, ctx)     — validate then run
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.pass_registry — declarative analyzer-pipeline machinery.
+"""compiler.analyze.pass_registry — declarative analyzer-pipeline machinery.
 
 The analyzer pipeline — every diagnostic / analysis pass that runs
 between symbol-table construction and emit — is expressed as an ordered
@@ -65,7 +67,7 @@ located error. `run_pipeline` validates then runs.
 This module is pure machinery: it imports no compiler passes, so it
 stays a dependency leaf. The `Pass` list itself is built by
 `analyze/pipeline_definition.build_pipeline()`, where every pass function is in
-scope. See `docs/ANALYZER_PIPELINE.md`.
+scope.
 """
 
 from __future__ import annotations
@@ -97,41 +99,41 @@ class AnalysisCtx:
     kernel_surface: object = None
     # The program's node index (common/ast_node_index.NodeIndex), built ONCE by
     # the `node_index` prepare after every pass that reshapes the tree, and read
-    # by every check that asks for nodes of a kind (Phase 7 of 11, step 2). One
+    # by every check that asks for nodes of a kind. One
     # per pipeline run, so the template instantiation round gets its own.
     node_index: object = None
     # The verdict ledger (analyze/acceptance/verdict_ledger.VerdictLedger): one
     # entry per indexed node, owing what its kind declares, opened by the
-    # `verdict_ledger` prepare straight after the node index (Phase 7 of 11,
-    # step 18). Report-only: no build fails on it before Phase 10 of 11.
+    # `verdict_ledger` prepare straight after the node index. Report-only: no
+    # build fails on it.
     verdict_ledger: object = None
     # The type universe the `resolve_names` prepare builds once per pipeline run
-    # (common/type_universe.TypeUniverse; Phase 8 of 11, step 7) and resolves every
+    # (common/type_universe.TypeUniverse) and resolves every
     # declaration-position name against. Built before the closures are computed,
     # so it answers what a name MEANS, not whether its type is cloneable.
     type_universe: object = None
     # `(module, name) -> ForeignDecl | None`: a dependency's `FOREIGN BIND`,
-    # `.headers` first then `.evir` (driver/foreign_resolution.py; plan Phase 5).
+    # `.headers` first then `.evir` (driver/foreign_resolution.py).
     # A dependency's template body calls substrate binds `.headers` never publishes.
     foreign_resolver: object = None
     # `(module, relative_path, name) -> declaration | None | str`: the producer's
-    # source for the §6-vs-§7 oracle (driver/mono_oracle.py). None unless
-    # `EV_MONO_ORACLE` names the producers' source directories.
+    # source for the oracle that diffs a dependency's template instantiated from its
+    # publication against one instantiated from that source (driver/mono_oracle.py).
+    # None unless `EV_MONO_ORACLE` names the producers' source directories.
     producer_source: object = None
     # `(text, file) -> Program`: the parser, for analysis that synthesizes source
-    # (the §6.7 archetypes). Handed in by the driver, since `analyze/` may not
+    # (the archetypes). Handed in by the driver, since `analyze/` may not
     # import `parse/`. None where nothing synthesizes.
     parse_source: object = None
 
-    # #76 §6.4 — TRUE while the pipeline is re-run over SUBSTITUTED code.
+    # TRUE while the pipeline is re-run over SUBSTITUTED code.
     #
     # Run 2 exists because 30 of 94 passes `require` side tables that only 10
     # `produce`, so a hand-picked subset would re-derive by hand an ordering
     # `validate_pipeline` already checks — and because the diagnostics are the
     # safety win: the concrete form catches what the template hides.
     #
-    # No pass gates off (design §6.4, LOCKED 2026-09-14), and no pass skips an
-    # instance (Brian, 2026-10-15): every instance is checked in full, and CES
+    # No pass gates off, and no pass skips an instance: every instance is checked in full, and CES
     # reports a finding once per place, so a template line all instances share is
     # reported once.
     instantiation_round: bool = False
@@ -157,8 +159,7 @@ class Pass:
     `stage` is one of PASS_STAGES (what kind of work the pass does) and
     `family` one of PASS_FAMILIES (which language construct it is about). The
     pipeline is ordered by them: stage first, then — among the checks —
-    family, in the order the two tuples list them (Phase 7 of 11 of the
-    compiler stage restructure, step 1). `analyze/pipeline_definition` sets
+    family, in the order the two tuples list them. `analyze/pipeline_definition` sets
     both on every pass, refuses an untagged one, and refuses a list that is
     not in that order.
     """
@@ -210,7 +211,7 @@ PASS_FAMILIES = (
 # fmt: on
 
 
-# What COLLECT reads (design §6.0.8 #1): the typed program, and the closures the
+# What COLLECT reads: the typed program, and the closures the
 # qualifier skip consults (`_type_satisfies_constraint`: groups, BLITTABLE,
 # Serializable). The resolution prefix is derived from this, never listed by name.
 COLLECT_REQUIRES = frozenset(
@@ -219,11 +220,23 @@ COLLECT_REQUIRES = frozenset(
 
 
 def resolution_prefix(pipeline: list[Pass], requires: frozenset = COLLECT_REQUIRES) -> list[Pass]:
-    """The passes run 1 runs (design §6.0.8: "run 1 is resolution-only"): every
-    pass that produces, directly or through what IT requires, something in
-    `requires` — in pipeline order. Declared by `requires`/`produces`, so adding a
-    side table COLLECT needs pulls its producer in, and `validate_pipeline`
-    already enforces the order."""
+    """Does:    picks the passes run 1 runs (run 1 is resolution-only):
+             every pass that produces, directly or through what IT requires, something
+             in `requires`.
+    When:    analyze/driver.analyze_program and analyze_single_file, for run 1;
+             tests/test_templates_prefix.py.
+    Expects: pipeline: the ordered Pass list (build_pipeline()). requires: the side
+             tables wanted, by default COLLECT_REQUIRES, what COLLECT reads.
+    Returns: a new list of the chosen passes, in pipeline order; empty when nothing
+             produces a wanted table. A pass that produces nothing is never chosen.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Declared by `requires`/`produces`, so adding a side table COLLECT needs pulls its
+    producer in, and `validate_pipeline` already enforces the order. The walk runs
+    backwards over the list; a pass's `after` and `gate` are not followed.
+    """
     needed = set(requires)
     chosen: list[Pass] = []
     for p in reversed(pipeline):
@@ -234,12 +247,18 @@ def resolution_prefix(pipeline: list[Pass], requires: frozenset = COLLECT_REQUIR
 
 
 def validate_pipeline(pipeline: list[Pass]) -> None:
-    """Raise ValueError if a pass requires a side-table that no earlier
-    pass (nor `BASE_TABLES`) produces, names in `after` a pass that does not
-    run earlier, or if a pass name repeats.
-
-    Pure ordering check — cheap, side-effect free; `run_pipeline` calls
-    it and the pass-unit tests call it directly with crafted lists.
+    """Does:    checks a pass list's order before any pass runs: every table a pass
+             requires is produced earlier (or is in BASE_TABLES), every name in its
+             `after` runs earlier, and no pass name repeats.
+    When:    run_pipeline, first; the pass-unit tests call it directly with crafted
+             lists (tests/test_passes.py, tests/test_pass_tags.py).
+    Expects: pipeline: the ordered Pass list.
+    Returns: nothing.
+    Mutates: nothing; a pure ordering check, cheap and side-effect free.
+    Fails:   never.
+    Errors:  CompilerInvariantError at the first duplicate pass name, `after` name that
+             does not run earlier, or required table no earlier pass produces; the
+             message names the pass and, for a missing table, what is available there.
     """
     available = set(BASE_TABLES)
     seen: set[str] = set()
@@ -264,23 +283,29 @@ def validate_pipeline(pipeline: list[Pass]) -> None:
 
 
 def run_pipeline(pipeline: list[Pass], program, ctx: AnalysisCtx) -> None:
-    """Validate ordering, then run every gated-in pass in list order.
+    """Does:    validates the pass order, then runs every gated-in pass in list order.
+    When:    analyze/driver.analyze_program (the lint run, run 1's resolution prefix and
+             run 2) and analyze_single_file; templates/shadow.run_second_analysis;
+             tests.
+    Expects: pipeline: the ordered Pass list. program: the Program every pass reads
+             and annotates. ctx: the AnalysisCtx handed to each pass and to its gate.
+    Returns: nothing.
+    Mutates: whatever each pass changes on `program` and `ctx`; nothing of its own.
+    Fails:   a pass whose gate returns False is skipped. A pass that raises
+             RecoverableError is cut short at that error and the next pass runs.
+    Errors:  CompilerInvariantError from validate_pipeline. Any other exception a pass
+             raises propagates, including SystemExit at the --max-errors cap.
 
-    Multi-error gate (Bug #98 follow-up): each pass invocation is
-    wrapped in `try/except RecoverableError` so a pass that fires a
-    single error doesn't halt the entire pipeline. The next pass runs
-    on the same (possibly partial) `program` and `ctx.dep_programs`
-    state. This is coarser than method-level recovery (a pass aborts
-    on its FIRST error, losing any further errors that pass would have
-    found) but provides a safety net for passes whose walkers don't
-    yet have per-method recovery. The high-volume passes
-    (expr_diagnostics, clone_diagnostics, receiver_diagnostics,
-    lifetime_analysis) wrap their per-method walks for finer
-    granularity; everything else falls back to this pass-level catch.
-
-    The per-pass try/except matches the entry-script safety net: the
-    error was already printed at its origin, so we just absorb the
-    sentinel and move on.
+    Multi-error gate: each pass invocation is wrapped in
+    `try/except RecoverableError` so a pass that fires a single error doesn't halt the
+    entire pipeline. The next pass runs on the same (possibly partial) `program` and
+    `ctx.dep_programs` state. This is coarser than method-level recovery (a pass stops
+    at its FIRST error, losing any further errors that pass would have found) but
+    provides a safety net for passes whose walkers don't yet have per-method recovery.
+    The high-volume passes (expr_diagnostics, clone_diagnostics, receiver_diagnostics,
+    lifetime_analysis) wrap their per-method walks for finer granularity; everything
+    else falls back to this pass-level catch. The error was already printed at its
+    origin, so the sentinel is absorbed and the run moves on.
     """
     # Local import — pass_registry is loaded very early in compiler
     # startup and ces.py is loaded after, so a top-of-file import

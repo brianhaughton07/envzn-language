@@ -5,10 +5,10 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Phase 8 of 11, step 17: the analyzer records, per call node, the overload it
+# The analyzer records, per call node, the overload it
 # chose, the class that declares that overload (an ancestor, for an inherited
 # member) and a static call's owner, so build_ir reads the decision instead of
-# making it a second time (step 18). Published on the program as
+# making it a second time. Published on the program as
 # `program.call_resolutions` (call nid -> CallResolution) by
 # `analyze/call_resolutions.record_call_resolutions`. A call the analyzer could
 # not resolve has no entry: nothing is guessed.
@@ -35,8 +35,8 @@ class CallResolution:
     name (`Json::Codec.parse(x)`), that owner's id; None for a call on a value.
     `callee_kind` — what `decl` is: a class or interface "method" (a MethodDecl,
     which build_ir reads as the overload), a "foreign" bind (a ForeignDecl), or a
-    "lambda" parameter of the enclosing method (a ParamDecl) — Phase 9 of 11, the
-    call-site coverage that leaves no call without a record."""
+    "lambda" parameter of the enclosing method (a ParamDecl), so no call is left
+    without a record."""
 
     decl: Any = None
     declaring_owner: TypeId | None = None

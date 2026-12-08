@@ -1,10 +1,5 @@
 /*
- ByteBufferView.ev — a non-owning, bounded window over a ByteBuffer's
- `binary[]` storage. The byte-side mirror of StringView: it holds the one
- canonical binary scan (find / contains / count) that ByteBuffer — and, via
- a ByteBuffer snapshot, DynamicByteBuffer — forward into. Like StringView it
- is ByteBuffer-free: it knows only `binary[]`, so it introduces no dependency
- cycle with the owning buffer types.
+ ByteBufferView.ev — the ByteBufferView class, a read-only window on bytes.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -13,20 +8,17 @@
 
 MODULE ENVZN
 
-/// A non-owning, bounded window over a ByteBuffer's `binary[]` storage. 
-/// The byte-side mirror of StringView: it holds the one canonical binary 
-/// scan (find / contains / count) that ByteBuffer — and, via a ByteBuffer 
-/// snapshot, DynamicByteBuffer — forward into. Like StringView it is 
-/// ByteBuffer-free: it knows only `binary[]`, so it introduces no 
-/// dependency cycle with the owning buffer types.
+/// A non-owning, read-only window on part of a byte array, the byte
+/// counterpart of StringView. Choose it to search or scan a ByteBuffer, or
+/// part of one, without copying.
 ///
-/// Bytes carry no case, so there is no case-fold variant — the scans are
-/// exact-byte only (the one structural difference from StringView).
+/// A view refers to only `binary[]`, never ByteBuffer, so ByteBuffer can
+/// return one from view(). Bytes have no case, so every match is exact. The
+/// source must outlive the view and must not change while the view is live.
 FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
 
-    /// One slot per possible byte value — the Boyer-Moore-Horspool skip table
-    /// is indexed BY the byte, so its size is the byte's range, not a tuning
-    /// choice.
+    // One slot per possible byte value: the skip and membership tables are
+    // indexed by the byte itself.
     PRIVATE CONSTANT int64 SKIP_TABLE_SIZE = 256
 
     PRIVATE REFERENCE binary[] source
@@ -34,9 +26,10 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     PRIVATE int64 length
 
 
-    /// Construct a bounded view over `[start, start+length)` in `source`.
-    /// Raises a PANIC (via the C-string helper) if `start < 0` or `length < 0` or
-    /// `start + length > source.length()`. A zero length is allowed.
+    /// Creates a view of the length bytes of source starting at start.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when start or length is negative,
+    ///          or the range runs past the end of source.
     INIT(REFERENCE binary[] source, int64 start, int64 length) {
         boolean bad = FALSE
         IF start < 0 THEN { bad = TRUE }
@@ -53,23 +46,29 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     CLEANUP { }
 
 
-    /// Byte count of this view.
+    /// The number of bytes in the view.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64 {
         RETURN (.length)
     }
-    /// Countable — `View EXTENDS Countable`, so the view owes `size()` and
-    /// `isEmpty()` as well as its own `length()`. All three are the same
-    /// number here: the count of octets the window spans.
+    /// The number of bytes in the view, the same as length().
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         RETURN (length())
     }
 
+    /// Whether the view holds no bytes.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (length() == 0)
     }
 
-    /// Byte at index `i` within this view. `bv[i]` is the only read syntax.
-    /// Raises a PANIC (C-string helper) if `i` is out of `[0, view.length)`.
+    /// The byte at index i of the view, read as `v[i]`.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< length().
     OPERATOR [](int64 i) RETURNS binary {
         IF (i < 0) OR (i >= .length) THEN {
             PANIC IndexOutOfBoundsError("ByteBufferView: index out of bounds")
@@ -79,10 +78,12 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     }
 
 
-    /// First occurrence of `needle`'s bytes within this view's whole range.
-    /// Pipe-XOR: SUCCESS yields the view-relative index of the match;
-    /// FAILURE means no match. To search a sub-range, narrow with
-    /// `view(start, length)` first.
+    /// Finds the first occurrence of needle in the view. An empty needle
+    /// matches at 0.
+    ///
+    /// Returns: the view-relative index where the match begins.
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   STATUS FAILURE when needle does not occur.
     METHOD find(REFERENCE binary[] needle) RETURNS (int64 index | STATUS s) {
         int64 nN = needle.length
         IF nN == 0 THEN {
@@ -93,11 +94,9 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
             s = FAILURE("ByteBufferView.find: needle longer than view")
             RETURN (s)
         }
-        // A5 Boyer-Moore-Horspool fast path: a 256-entry bad-character skip
-        // table lets a mismatch jump up to nN positions (~O(n/m) typical).
-        // Bytes are 0..255 so the table is always valid (no ASCII/case gate —
-        // the simpler native form). Gated to nN>=4, buffer >=64 (conservative
-        // perf gates, timer-tunable); correctness holds at any threshold.
+        // Boyer-Moore-Horspool: a 256-entry bad-character table lets a mismatch
+        // skip up to nN positions. It pays off only for a needle of 4 or more in
+        // a view of 64 or more; the result is the same either way.
         IF (nN >= 4) AND (.length >= 64) THEN {
             int64[] skip
             FOR c = 0 UNTIL SKIP_TABLE_SIZE { skip[c] = nN }
@@ -131,10 +130,8 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
             s = FAILURE("ByteBufferView.find: needle not found")
             RETURN (s)
         }
-        // A1 anchor pre-filter: reject a candidate window on its first, last,
-        // and (for nN>=3) middle byte before the full compare — collapses the
-        // repetitive-prefix O(n*m) pathology. Bytes carry no case, so the
-        // anchors compare directly.
+        // Reject each candidate on its first, last and middle byte before the
+        // full compare, which defeats the repeated-prefix worst case.
         int64 lastIdx = nN - 1
         int64 midIdx = nN / 2
         binary firstC = needle[0]
@@ -160,8 +157,10 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (s)
     }
 
-    /// True iff this view begins with `needle`. An empty needle returns TRUE;
-    /// a needle longer than the view returns FALSE.
+    /// Whether the view begins with needle. An empty needle always matches.
+    ///
+    /// Cost:    O(m), m the needle length.
+    /// Fails:   never.
     METHOD startsWith(REFERENCE binary[] needle) RETURNS boolean {
         int64 nN = needle.length
         IF nN == 0 THEN { RETURN (TRUE) }
@@ -169,8 +168,10 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (matchesAt(0, needle))
     }
 
-    /// True iff this view ends with `needle`. An empty needle returns TRUE;
-    /// a needle longer than the view returns FALSE.
+    /// Whether the view ends with needle. An empty needle always matches.
+    ///
+    /// Cost:    O(m), m the needle length.
+    /// Fails:   never.
     METHOD endsWith(REFERENCE binary[] needle) RETURNS boolean {
         int64 nN = needle.length
         IF nN == 0 THEN { RETURN (TRUE) }
@@ -178,10 +179,12 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (matchesAt(.length - nN, needle))
     }
 
-    /// Last occurrence of `needle` within this view. Pipe-XOR: SUCCESS yields
-    /// the view-relative index of the final match; FAILURE means no match. An
-    /// empty needle yields the view length. Scans backward from the last
-    /// candidate window, so the first hit found is the last occurrence.
+    /// Finds the last occurrence of needle in the view. An empty needle
+    /// matches at length().
+    ///
+    /// Returns: the view-relative index where the match begins.
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   STATUS FAILURE when needle does not occur.
     METHOD lastIndexOf(REFERENCE binary[] needle) RETURNS (int64 index | STATUS s) {
         int64 nN = needle.length
         IF nN == 0 THEN {
@@ -205,7 +208,10 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     }
 
 
-    /// True iff `needle` occurs at least once in this view.
+    /// Whether needle occurs in the view.
+    ///
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   never.
     METHOD contains(REFERENCE binary[] needle) RETURNS boolean {
         IF find(needle) THEN {
             RETURN (TRUE)
@@ -213,7 +219,11 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (FALSE)
     }
 
-    /// Non-overlapping occurrence count of `needle`. Empty needle returns 0.
+    /// Counts the non-overlapping occurrences of needle in the view. An empty
+    /// needle counts 0.
+    ///
+    /// Cost:    O(n·m) worst case, m the needle length.
+    /// Fails:   never.
     METHOD count(REFERENCE binary[] needle) RETURNS int64 {
         int64 nN = needle.length
         IF nN == 0 THEN { RETURN (0) }
@@ -233,8 +243,11 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     }
 
 
-    /// B1: index of the first byte that IS a member of `set`. Pipe-XOR:
-    /// SUCCESS = the index; FAILURE = no byte in this view is in `set`.
+    /// Finds the first byte in the view that is one of the bytes in set.
+    ///
+    /// Returns: the view-relative index of that byte.
+    /// Cost:    O(n + k), k the length of set.
+    /// Fails:   STATUS FAILURE when no byte of set occurs.
     METHOD find_first_of(REFERENCE binary[] set) RETURNS (int64 index | STATUS s) {
         IF firstMatch(set, TRUE) THEN {
             index = $RETURNED
@@ -244,7 +257,9 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (s)
     }
 
-    /// B1: index of the first byte that is NOT a member of `set`.
+    /// As find_first_of, for the first byte that is not in set.
+    ///
+    /// Fails:   STATUS FAILURE when every byte is in set.
     METHOD find_first_not_of(REFERENCE binary[] set) RETURNS (int64 index | STATUS s) {
         IF firstMatch(set, FALSE) THEN {
             index = $RETURNED
@@ -255,10 +270,11 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     }
 
 
-    /// Narrow to a sub-window `[start, start+length)` relative to THIS view
-    /// (composition — a sub-window of a window is a window). Bounds are
-    /// checked against this view's length, so a sub-view can never escape
-    /// its parent. Satisfies Viewable.
+    /// Returns a view of length bytes starting at start, both relative to this
+    /// view, so a sub-view never reaches outside its parent.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when start or length is negative,
+    ///          or the range runs past the end of this view.
     METHOD view(int64 start, int64 length) RETURNS ByteBufferView {
         boolean bad = FALSE
         IF start < 0 THEN { bad = TRUE }
@@ -272,9 +288,11 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (v)
     }
 
-    /// Materialise this window's bytes into a fresh `binary[]` (the "keep this
-    /// slice" escape hatch — the view itself never escapes). Wrap with
-    /// `CREATE ByteBuffer(view->copy())` for an owned ByteBuffer.
+    /// Copies the view's bytes into a new array. Wrap it as
+    /// `CREATE ByteBuffer(v->copy())` to keep the bytes as a ByteBuffer.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD copy() RETURNS (binary[] piece) {
         piece := CREATE(.length)
         FOR i = 0 UNTIL .length {
@@ -283,15 +301,11 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (piece)
     }
 
-    /// Walk this window's bytes in order. Mirrors `StringView.iterator()`,
-    /// which the byte axis had no counterpart to until now.
+    /// Returns an iterator over a snapshot of the view's bytes, first to last.
+    /// The iterator owns its snapshot, so it stays valid after the view and
+    /// its source are gone.
     ///
-    /// The window is materialised and GIVEN to the iterator. It cannot be
-    /// lent: `.source` is a REFERENCE field — a pointer — and does not bind to
-    /// a `REFERENCE binary[]` parameter, so the only array this view can offer
-    /// is a local snapshot, and lending a local returns an iterator over freed
-    /// storage. The owning constructor takes the array, so the
-    /// referent lives exactly as long as the iterator does.
+    /// Fails:   never.
     METHOD iterator() RETURNS ValueIterator OF binary {
         binary[] snapshot := CREATE(.length)
         FOR i = 0 UNTIL .length {
@@ -302,9 +316,7 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
     }
 
 
-    /// B1 core: first index whose set-membership equals `wantMember`. Bytes
-    /// are 0..255, so a flat int32[256] membership flag (0/1, indexed by the
-    /// byte directly) covers the whole set — no overflow, no gate.
+    /// Finds the first index whose membership in set equals wantMember, using a 256-entry table.
     PRIVATE METHOD firstMatch(REFERENCE binary[] set, boolean wantMember) RETURNS (int64 index | STATUS s) {
         int64[] inSet
         FOR c = 0 UNTIL SKIP_TABLE_SIZE { 
@@ -326,7 +338,7 @@ FINAL CLASS ByteBufferView IMPLEMENTS View, Viewable {
         RETURN (s)
     }
 
-    /// Exact-byte match of `needle` at view-relative offset `at`.
+    /// Whether needle matches at view-relative index at; the caller guarantees it fits.
     PRIVATE METHOD matchesAt(int64 at, REFERENCE binary[] needle) RETURNS boolean {
         int64 nN = needle.length
         FOR j = 0 UNTIL nN {

@@ -14,10 +14,9 @@
 #
 # Layering: the structural fast-path stays in analyze/ (pre-build_ir) and guards
 # build_ir's precondition; this phase hosts ONLY the deep escalation walk over the
-# escape-site residue. First-party only for now (walks evir.root); the whole-
-# program tier (deps overlaid from the .evir sidecar) is freeze-gated.
-#
-# Design: docs/specifications-drafted/whole-program-memory-safety-design.md.
+# escape-site residue. The flow passes walk evir.root; dependency bodies are
+# reached through the whole-program call graph, the reference walk and the loan
+# walk's `evir.deps`.
 # ─────────────────────────────────────────────────────────────────────────────
 """verify phase driver — the memory-safety walk over a constructed EvIR."""
 
@@ -53,20 +52,20 @@ def _fire_escape(code: int, span, detail: str | None = None) -> None:
              harness (ces._ces is None) captures it.
 
     Mirrors the dual-mode `_fire` helper in the analyze/*_diagnostics.py family (e.g.
-    reference_field's E3034). `at=span` carries the END of the range (#15 spans protocol), so
+    reference_field's E3034). `at=span` carries the END of the range, so
     the source frame underlines the whole construct.
     """
     from compiler.common import ces
 
     if ces._ces:
-        # `at=span` carries the END of the range (#15 spans protocol), so the
+        # `at=span` carries the END of the range, so the
         # source frame underlines the whole construct instead of one column.
         ces._ces.report_fatal(code, span.file, span.line, span.col, detail=detail, at=span)
     raise ValueError(f"{span.file}:{span.line}: escaping-local reference (E{code})")
 
 
 class ShapeMismatchError(Exception):
-    """#48 #1b-C shape-match invariant violation — an unbridgeable arg→param edge.
+    """A shape-match invariant violation — an unbridgeable arg→param edge.
     Raised (not ces-fired) so the SINGLE catch-all in driver/stage_guard
     (E9039 `emit:unlowerable-construct`) locates + reports it: an unbridgeable shape
     IS an unlowerable construct, so it reuses that already-covered code rather than
@@ -90,7 +89,7 @@ class ShapeMismatchError(Exception):
 
 
 def _fire_shape(node, detail: str) -> None:
-    """Does:    raises the #48 #1b-C shape-match violation as a ShapeMismatchError.
+    """Does:    raises the shape-match violation as a ShapeMismatchError.
     When:    run_verify, for each edge shape_flow.check_module_shapes finds unbridgeable in
              the root module.
     Expects: node: the IR call site. detail: the message naming the shapes.
@@ -138,21 +137,18 @@ def run_verify(evir: "EvIR") -> "EvIR":
         indexed mutation-while-borrowed shapes reference_checker's Rule 3 misses (no
         double-fire — disjoint LHS shapes).
 
-    Layer 3 (the strong-DAG leak proof / E5 resolution) is a later increment. The flow
-    passes walk `evir.root`. This docstring used to call the phase first-party only, with the
-    whole-program tier over `evir.deps` freeze-gated on the .evir sidecar; that gate has
-    opened, and dependency bodies are now reached through the whole-program call graph, the
-    reference walk and the loan walk's `evir.deps`.
+    Layer 3 (the strong-DAG leak proof) is not built yet. The flow passes walk `evir.root`;
+    dependency bodies are reached through the whole-program call graph, the reference walk and
+    the loan walk's `evir.deps`.
     """
     from compiler.common import ces
     from .ir_cfg import build_module_ir_cfgs
 
-    # #5 — build the per-method CFG cache ONCE and thread it into every flow pass.
-    # Before this each pass rebuilt `{(class,method): IrCfg}` itself (moves / escapes
-    # / loans / recovery = 3-4× the same construction per module); one shared cache is
-    # now the SOLE substrate for all present + future flow diagnostics. Pure structure
-    # (no diagnostics, no mutation — the passes only READ it), so results — and golden
-    # — are unchanged; the win is the eliminated rebuilds.
+    # Build the per-method CFG cache ONCE and thread it into every flow pass, rather
+    # than each pass rebuilding `{(class,method): IrCfg}` itself (moves / escapes /
+    # loans / recovery = 3-4× the same construction per module); one shared cache is
+    # the SOLE substrate for all present + future flow diagnostics. Pure structure
+    # (no diagnostics, no mutation — the passes only READ it).
     cfgs = build_module_ir_cfgs(evir.root)
 
     # THE WHOLE-PROGRAM VIEW. Root bodies plus whatever dependency bodies the walk
@@ -165,21 +161,21 @@ def run_verify(evir: "EvIR") -> "EvIR":
     _graph, _summaries = build_whole_program(evir, cfgs)
 
     # Drop-placement audit — env-gated (`EV_DROP_AUDIT`), records only, never
-    # raises. Runs HERE because this is the last point the module still CARRIES its
-    # IrDrops: `IrEmitter.__init__` strips them on the way into emit. No other gate
-    # in the repo can see a drop defect for exactly that reason.
+    # raises. The C++ emitter renders each IrDrop as a comment and leans on clang's
+    # RAII, so a drop defect leaves the build green; this ledger is the one place
+    # that sees one.
     from .drop_audit import audit_module
 
     audit_module(evir.root)
 
-    # The reference walk — ALWAYS ON since gh #445 (Brian: "if it cannot be proven
-    # to be safe, reject and fail the build"). Runs HERE because this is the point
+    # The reference walk — ALWAYS ON ("if it cannot be proven to be safe, reject and
+    # fail the build"). Runs HERE because this is the point
     # the whole-program view exists: `cfgs` for the root and `_graph` over whatever
     # dependency bodies the overlay has made visible. It is DECIDED here and FIRED
     # below, after the holder walk (`reference_flow`): both walks can refuse the same
     # reference, and the holder walk's report — the older, narrower one — is the one
     # a developer should meet. A walk that falls over is captured, not swallowed: it
-    # fires as E3046 at the same point (R2, "lost mid-walk").
+    # fires as E3046 at the same point ("lost mid-walk").
     from .refwalk import WalkLost as _WalkLost
     from .refwalk_shadow import fire_refusals as _fire_refwalk, run_walk as _refwalk
 
@@ -192,13 +188,13 @@ def run_verify(evir: "EvIR") -> "EvIR":
     _moves = analyze_module_moves(evir.root, cfgs)  # noqa: F841 — inert (V3/whole-prog consumer)
 
     # Escape / outlives classification (field-store `.field =@ src`), OFA Layer 2.
-    # Part C (REJECT): a field-store whose source is a METHOD_LOCAL — a reference
+    # REJECT: a field-store whose source is a METHOD_LOCAL — a reference
     # to a local that is NOT moved into self — is a definite intra-method dangle
     # (the local is freed at method exit, the field outlives it). Fire E3040. This
     # is the flow fact the structural prover cannot decide (it permissively accepts
     # the bare-local field-store via the splice relaxation, assuming a move into
     # self this walk proves absent). Additive: fires only on the residue structural
-    # downgrades to W10086/runtime, never revokes a structural accept. Part A proved
+    # downgrades to W10086/runtime, never revokes a structural accept. The census found
     # 0 METHOD_LOCAL across the whole corpus, so this fires 0 times on clean code
     # (golden stays byte-identical). PARAM (inter-procedural) / UNKNOWN (unresolved)
     # are undecidable first-party → NOT rejected (left to the structural verdict).
@@ -216,7 +212,7 @@ def run_verify(evir: "EvIR") -> "EvIR":
 
     _dump = os.environ.get("EV_ESCAPE_DUMP")
 
-    # #48 #1b-C SHAPE-MATCH invariant — RECORD-ONLY first (EV_SHAPE_VERIFY), the
+    # SHAPE-MATCH invariant — RECORD-ONLY first (EV_SHAPE_VERIFY), the
     # same de-risking discipline as the EV_*_ASSERT instruments: observe the
     # producer→consumer distribution over the whole corpus + list any unbridgeable
     # edge, WITHOUT firing, to validate the bridge relation before enforcement.
@@ -227,7 +223,7 @@ def run_verify(evir: "EvIR") -> "EvIR":
         _pairs: Counter = Counter()
         # EV_SHAPE_DEPS re-runs the census WITH dependency modules indexed, which
         # is the measurement that must precede the fix: `driver.py` justifies
-        # enforcing E9043 on a corpus validated over ROOT-ONLY edges, so the ~499
+        # enforcing E9039 on a corpus validated over ROOT-ONLY edges, so the ~499
         # edges deps would newly check were never in the validated set.
         _deps = tuple(getattr(evir, "deps", ()) or ()) if os.environ.get("EV_SHAPE_DEPS") else ()
         for _site, _arg, _i, _prod, _cons, _br in iter_shape_edges(evir.root, evir.types, _deps):
@@ -242,11 +238,11 @@ def run_verify(evir: "EvIR") -> "EvIR":
                 flush=True,
             )
 
-    # #48 #1b-C ENFORCE the shape-match invariant. Additive + golden-neutral: the
+    # ENFORCE the shape-match invariant. Additive + golden-neutral: the
     # bridge relation was validated 0-unbridgeable over the whole corpus, so this
-    # fires 0× on clean code; it stops the build (E9043, located) only if a future
+    # fires 0× on clean code; it stops the build (E9039, located) only if a future
     # regression makes an arg→param edge unbridgeable — instead of emitting C++ that
-    # clang then rejects (the #302/#305/#304 defect class).
+    # clang then rejects.
     # DEPS ARE INDEXED HERE TOO. Without them an unresolved cross-module callee
     # made `resolve_params` return None and the edge was SKIPPED — never checked —
     # so the shape-match invariant was effectively inert for anything calling into
@@ -255,7 +251,7 @@ def run_verify(evir: "EvIR") -> "EvIR":
     # nearly every call a smoke makes is into the kernel.
     #
     # SAFE TO ENFORCE, measured before enabling: UNBRIDGED stayed 0 -> 0 across
-    # all 10. That matters because the justification for firing E9043 at all —
+    # all 10. That matters because the justification for firing E9039 at all —
     # "the bridge relation was validated 0-unbridgeable over the whole corpus" —
     # had been established on ROOT-ONLY edges, so the ~580 newly-checked ones
     # were never in the validated set. Now they are.
@@ -359,13 +355,13 @@ def run_verify(evir: "EvIR") -> "EvIR":
                 )
             )
             _fire_escape(
-                3040 if _v.verdict == _RF_UNSAFE else _v.code,
+                (_v.code or 3040) if _v.verdict == _RF_UNSAFE else _v.code,
                 _v.span,
                 detail=f"`{_v.holder_class}` holds a reference (`{_v.field}`): {_v.reason}",
             )
 
     # The reference walk's refusals (decided above) — same reporter, same codes
-    # (§10: UNSAFE -> E3040; CANNOT_DECIDE -> E3045 callee / E3046 owner), and never
+    # (UNSAFE -> E3040; CANNOT_DECIDE -> E3045 callee / E3046 owner), and never
     # a second report at a location the holder walk already refused. Under
     # `EV_REFWALK_REPORT_ONLY` (census only) each prints as a `REFWALK_WOULD_FIRE`
     # line instead of stopping the build.
@@ -375,7 +371,7 @@ def run_verify(evir: "EvIR") -> "EvIR":
 
     # The marked-holder walk (`residence`): a value carrying a borrow that is stored in
     # a holder — a collection, a field — must leave the holder before the storage it
-    # borrows dies (docs/specifications-drafted/marked-holder-reference-walk-plan.md).
+    # borrows dies.
     # Proven or not proven, a refusal is E3040; the message says which, and names the
     # referent, the holder and the referer. Never a second report where the holder
     # walk already refused. `EV_RESIDENCE_REPORT_ONLY` is the census hatch (the
@@ -404,23 +400,33 @@ def run_verify(evir: "EvIR") -> "EvIR":
             continue
         _fire_escape(3040, _sp, detail=_f.message)
 
-    # gh #191 Phase 0 — RETAINED-BORROW provenance, INERT. Records the call sites
-    # that hand a NAMED place into a parameter the callee stores into a field —
-    # the borrow `loan_flow` structurally cannot see, because it is created by an
-    # ARGUMENT rather than by a `=@` statement. Fires nothing; `EV_RETAIN_DUMP`
-    # prints it. Same de-risking order escape_flow's Part A used: prove the
-    # classifier over the whole corpus, and measure the tripping set, BEFORE any
-    # phase rejects on it (design §G's scoping guardrail).
+    # RETAINED-BORROW provenance. Records the call sites that hand a
+    # NAMED place into a parameter the callee stores into a field — the borrow a
+    # `=@` statement never creates, because an ARGUMENT creates it. The
+    # observation fires nothing (`EV_RETAIN_DUMP` prints it); the summary feeds
+    # diagnose_module_full below, whose retained verdicts fire as E6087.
     from .retention_flow import module_retaining_summary, observe_module_retention
 
     observe_module_retention(evir.root)  # EV_RETAIN_DUMP observation
-    _retaining = module_retaining_summary(evir.root)
+    # The reference walk's summary adds what reaches a REFERENCE field through SUPER, a
+    # held holder, a chained `=@`, and every dependency: the loan a holder keeps lasts as
+    # long as the holder, whichever route kept it.
+    from .reference_flow import reference_summary as _reference_summary
+    from .retention_flow import RetentionSummary
 
-    # gh #445 Stage 3 — `diagnose_module_full` is `diagnose_module_all` plus the
-    # two new verdict kinds (a borrow through a call / a mutation by a call, and a
-    # `=@` that cannot be followed to its owner). The first two lists are computed
-    # exactly as before. `evir.deps` is passed so a dependency's MODIFY methods
-    # (the kernel's `Array.clear`) are mutators and its callees have summaries.
+    _entries = dict(module_retaining_summary(evir.root))
+    _through: set = set()
+    for (_c, _m), _got in _reference_summary(evir).items():
+        _entries[(_c, _m)] = frozenset(_entries.get((_c, _m), frozenset())) | frozenset(_got)
+        _callee = f"{_c}.INIT" if _m.startswith("INIT") else f"{_c}.{_m}"
+        _through.update((_callee, _i) for _i in _got)
+    _retaining = RetentionSummary(_entries, _through)
+
+    # `diagnose_module_full` is `diagnose_module_all` plus the two call verdict kinds (a
+    # borrow through a call / a mutation by a call, and a `=@` that cannot be followed
+    # to its owner). The first two lists are diagnose_module_all's. `evir.deps` is
+    # passed so a dependency's MODIFY methods (the kernel's `Array.clear`) are mutators
+    # and its callees have summaries.
     _loans, _retained, _calls, _untraced = diagnose_module_full(
         evir.root, cfgs, _retaining, tuple(getattr(evir, "deps", ()) or ())
     )
@@ -486,7 +492,7 @@ def run_verify(evir: "EvIR") -> "EvIR":
         # reporter and code the reference walk uses for "owner not named".
         _fire_escape(3046, span, detail=_why)
 
-    # gh #191 — E6087. The borrow the mutation invalidates was created by an
+    # E6087. The borrow the mutation invalidates was created by an
     # ARGUMENT, not by a `=@` statement, so nothing at the mutation site names it.
     # The detail therefore has to: it carries the HOLDER, which is the only thing
     # the reader can act on (narrow it, drop it, or hand it a copy).
@@ -494,7 +500,7 @@ def run_verify(evir: "EvIR") -> "EvIR":
         span = node.span
         if ces._ces is not None:
             # `at=node` so `ces.span_of` derives the RANGE from the node's own
-            # Span (#15) — it reads `.span.end_line`/`.end_col`, which the IR
+            # Span — it reads `.span.end_line`/`.end_col`, which the IR
             # carries, so the mutation is underlined rather than pointed at.
             # Both ends come from the SAME node: taking the start from one and
             # the end from another inverts the range, and a backwards range
@@ -509,19 +515,17 @@ def run_verify(evir: "EvIR") -> "EvIR":
                 at=node,
             )
 
-    # Flow-sensitive concrete-type recovery (the "identity" model, DESIGN_QUEUE
-    # #12), Phase 3a/3b. The analyze straight-line fast-path fires the locally-
-    # provable-wrong recovery (E2126); this decides the residue it deferred —
-    # a control-flow join, a reassignment, an opaque source — with proper branch
-    # joins. E2126 (flow proves a non-subtype) / E2127 (not statically known →
-    # use `WHEN … IS`) are hard errors: report_fatal stops the build before emit,
-    # so the `static_cast` build_ir marked on a recovery IrLet is only emitted for
-    # a recovery proven sound here. 0 recovery sites in the corpus → 0 fires →
-    # golden byte-identical.
-    # Checked narrowing (LENS_LOWERING_DESIGN.md Q15–Q19, 2026-11-09): an unproven
-    # recovery is no longer E2127. It is legal and checked at run time, and this is
-    # the one stage that knows which recoveries flow left unproven, so it stamps
-    # them (`checked`) on the EvIR it returns; a proven recovery stays free.
+    # Flow-sensitive concrete-type recovery (the "identity" model). The analyze
+    # straight-line fast-path fires the locally-provable-wrong recovery (E2126); this
+    # decides the residue it deferred — a control-flow join, a reassignment, an opaque
+    # source — with proper branch joins. E2126 (flow proves a non-subtype) is a hard
+    # error: report_fatal stops the build before emit, so the `static_cast` build_ir
+    # marked on a recovery IrLet is only emitted for a recovery proven sound here. 0
+    # recovery sites in the corpus → 0 fires → golden byte-identical.
+    # Checked narrowing: an unproven recovery is not E2127. It is legal and checked at
+    # run time, and this is the one stage that knows which recoveries flow left
+    # unproven, so it stamps them (`checked`) on the EvIR it returns; a proven recovery
+    # stays free.
     checked: set = set()
     for _cid, _mname, node, code, target, proven in diagnose_module_recovery(evir, cfgs):
         sp = node.span

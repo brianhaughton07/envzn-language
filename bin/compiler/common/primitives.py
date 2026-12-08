@@ -10,10 +10,9 @@
 # ── Purpose ──────────────────────────────────────────────────────────────────
 #   Single source of truth for every Envzn primitive type — canonical name,
 #   C++ lowering, kind, bit width, accepted aliases, induced C++ headers,
-#   and active-vs-reserved state. Replaces the scattered `_type_aliases`,
-#   `_ARITHMETIC_PRIMITIVE_NAMES`, and `BAKED_GROUP_MEMBERS` fragments that
-#   previously had to be kept in lockstep across emitter / parser /
-#   analyzer / module driver.
+#   and active-vs-reserved state — plus the conversion lattice
+#   (`widens_to`, `admission_kind`), the baked GROUPs, and the language-level
+#   type-name sets every stage reads.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
 #   The table is a tuple of `Primitive` dataclasses (`PRIMITIVES`). Active
@@ -24,22 +23,19 @@
 #   Two index tables (`_BY_NAME`, `_BY_CPP`) and the frozenset
 #   `_RESERVED_NAMES` are built once at module load after a `_validate()`
 #   self-consistency sweep. Consumers reach the table only through the
-#   public-API helpers at the bottom of the file — never by touching the
-#   dicts directly.
+#   public API below — never by touching the dicts directly.
 #
 #   Adding a new primitive is a one-row append to `PRIMITIVES`. No edit to
 #   `ENVZN.hpp` is required; the compiler is the sole authority. `opaque`
-#   (V1 Part G) is the lone exception — it requires a kernel-side
+#   is the lone exception — it requires a kernel-side
 #   companion struct in `EV_opaque.hpp`. `void` / `Void` / `VOID` are
 #   intentionally NOT in this table — they are return-shape syntax
 #   (`RETURNS VOID`), not declarable type primitives.
 #
 # ── Conventions ──────────────────────────────────────────────────────────────
-#   Active kinds: signed_int, unsigned_int, float, boolean, char, byte,
-#   binary, opaque. Reserved kinds: complex_int, complex_float, decimal,
-#   arbitrary_int, rational, bit, reserved_marker. `signed_int` /
-#   `unsigned_int` are reused for the reserved 128-bit variants so future
-#   activation slots cleanly into the same kind.
+#   Active kinds: signed_int, unsigned_int, float, boolean, char, binary,
+#   decimal, number, complex, opaque, c_abi. Reserved kinds: complex_int,
+#   complex_float, arbitrary_int, rational, bit.
 #
 #   `_ACTIVE_ARITHMETIC_KINDS` enumerates the kinds eligible for operator
 #   dispatch through the direct-C++-operator emit path (vs. operator-
@@ -57,36 +53,43 @@
 #     _RESERVED_NAMES                 — frozenset of every name owned by
 #                                       the table (canonicals + aliases)
 #
-#   Public API
-#     is_primitive(name)              — any state, canonical or alias
-#     is_active(name)                 — active (lowerable) only
-#     is_reserved(name)               — reserved state only
-#     is_arithmetic(name)             — active + arithmetic-eligible kind
-#     canonical(name)                 — alias → canonical name
-#     get(name)                       — name → Primitive entry
-#     lower(name)                     — name → C++ type string
-#     from_cpp(cpp)                   — reverse lookup, C++ → Primitive
-#     headers_for(name)               — C++ headers induced by `name`
-#     all_active()                    — every active primitive, table order
-#     all_reserved()                  — every reserved primitive
-#     all_active_cpp_headers()        — union of headers from active set
-#     reserved_names()                — frozenset of every owned name
+#   Public API (file order)
+#     is_primitive / is_active / is_reserved(name)  — table membership by state
+#     names_of_kind(*kinds), INT_KINDS              — canonical names by kind
+#     pod_primitive_names()                         — the POD scalar names
+#     is_value_class_backed / backing_class(name)   — number, complex, decimal128
+#     ARRAY_BACKING_CLASSES, value_class_backing_names()
+#     is_arithmetic(name)                           — active + arithmetic kind
+#     smallest_unsigned_for(bits), smallest_char_for(codepoint)
+#     ENUM_BACKINGS, enum_backing(values)           — an ENUM's backing integer
+#     widens_to(src, dst)                           — the widening lattice
+#     admission_kind / assignment_admits(src, dst)  — implicit admission
+#     int_range(prim)                               — an integer's min / max
+#     mixed_sign_compare_mode / mixed_sign_arith_mode
+#     common_numeric(a, b)                          — the shared numeric type
+#     is_move_only(name)
+#     canonical / get / lower(name)                 — alias, entry, C++ type
+#     ffi_c_pointee(element_name), FFI_BUFFER_ELEMS — FOREIGN BIND buffers
+#     from_cpp(cpp)                                 — reverse lookup
+#     headers_for(name), all_active_cpp_headers()   — induced C++ headers
+#     all_active() / all_reserved()                 — table order
+#     BAKED_GROUP_MEMBERS, BAKED_GROUP_NAMES        — Numeric, Foreign_*
+#     VALUE_CLASS_IFACE_IMPLEMENTERS, when_primitive_candidates()
+#     CXX_RESERVED_TYPES, reserved_names()
+#     UNSAFE_PRIMITIVE_TYPES / _ABI, unsafe_lowers_to_raw_pointer(name)
+#     BUILTIN_TYPE_NAMES, is_builtin_type_name(name)
+#     always_present_type_names(), borrow_param_class_names()  — GROUP Text
+#     C_ABI_ENVZN_TYPE                              — C.* -> fixed-width int
 # ─────────────────────────────────────────────────────────────────────────────
 """
 Canonical primitive type table for the Envzn compiler.
 
 Single source of truth for every Envzn primitive: canonical name, C++
 lowering, kind, bit width, accepted aliases, induced C++ headers, and
-state (active vs reserved). Replaces the scattered `_type_aliases`,
-`_ARITHMETIC_PRIMITIVE_NAMES`, and `BAKED_GROUP_MEMBERS` fragments that
-previously had to be kept in lockstep across emitter / parser / analyzer
-/ module driver.
+state (active vs reserved).
 
-Consumers reach the table only through the public API at the bottom of
-this file (`is_primitive`, `canonical`, `lower`, `get`, `from_cpp`,
-`is_arithmetic`, `is_active`, `is_reserved`, `headers_for`,
-`all_active`, `all_reserved`, `all_active_cpp_headers`,
-`reserved_names`).
+Consumers reach the table only through the public API listed in the
+header's table of contents.
 
 Design notes:
 
@@ -112,23 +115,23 @@ from dataclasses import dataclass
 #     unsigned_int      uint8 / uint16 / uint32 / uint64
 #     float             float32 / float64
 #     boolean           boolean
-#     char              char
-#     byte              byte         (8-bit unsigned, distinct from uint8 only by intent)
-#     binary            binary       (Bug #56 — opaque-byte sibling of char)
-#     c_abi             C.size_t / C.ssize_t / C.long / C.unsignedLong
+#     char              char8 / char16 / char32
+#     binary            binary       (opaque-byte sibling of char)
+#     decimal           decimal128   (value-class-backed)
+#     number            number       (value-class-backed)
+#     complex           complex      (value-class-backed)
+#     opaque            opaque
+#     c_abi             C.size_t / C.ssize_t / C.long / C.unsignedLong / C.mode_t
 #                       (boundary-only; verbatim C spellings — FOREIGN decls only)
 #
 #   reserved kinds (no lowering yet):
 #     complex_int       complex_int32
 #     complex_float     complex_float32 / complex_float64
-#     decimal           decimal128
 #     arbitrary_int     bigint
 #     rational          rational
 #     bit               bit
-#     reserved_marker   complex                  (bare placeholder; not a usable type)
 #
-#   `signed_int` / `unsigned_int` are reused for the reserved 128-bit
-#   variants so that future activation slots cleanly into the same kind.
+#   `signed_int` / `unsigned_int` also hold int128 / uint128.
 
 
 _ACTIVE_ARITHMETIC_KINDS: frozenset[str] = frozenset(
@@ -157,8 +160,7 @@ class Primitive:
     # The kernel value class that backs a value-class-backed primitive (`number`
     # -> `Number`), by its Envzn name. Stated, not read off `cpp`: that column is
     # the C++ lowering, and the class sharing its spelling is a coincidence no
-    # reader should lean on (translate request primitive_backing, Brian's ruling
-    # 2026-10-21). None for every other primitive.
+    # reader should lean on. None for every other primitive.
     backing_class: str | None = None
 
 
@@ -168,11 +170,11 @@ PRIMITIVES: tuple[Primitive, ...] = (
     # ── Active integer primitives ────────────────────────────────────────
     Primitive("int8", "int8_t", "signed_int", 8, ("i8",), ("<cstdint>",)),
     Primitive("int16", "int16_t", "signed_int", 16, ("i16",), ("<cstdint>",)),
-    # `int` / `integer` name the DEFAULT integer, and the default is 64-bit as of
-    # 2026-08-25 (Brian). They aliased int32 until then, which made the friendliest
-    # spelling in the language the one that could not hold a `.length` — the
-    # opposite of what an unqualified name should mean. A narrower width is still
-    # available, but it must now be asked for: `int32` names itself.
+    # `int` / `integer` name the DEFAULT integer, and the default is 64-bit. As
+    # aliases of int32 they would make the friendliest spelling in the language the
+    # one that could not hold a `.length` — the opposite of what an unqualified name
+    # should mean. A narrower width is still available, but it must be asked for:
+    # `int32` names itself.
     Primitive("int32", "int32_t", "signed_int", 32, ("i32",), ("<cstdint>",)),
     Primitive("int64", "int64_t", "signed_int", 64, ("integer", "int", "i64"), ("<cstdint>",)),
     Primitive("uint8", "uint8_t", "unsigned_int", 8, ("u8",), ("<cstdint>",)),
@@ -197,34 +199,33 @@ PRIMITIVES: tuple[Primitive, ...] = (
     Primitive("char8", "char8_t", "char", 8, ("c8",), ()),
     Primitive("char16", "char16_t", "char", 16, ("c16",), ()),
     Primitive("char32", "char32_t", "char", 32, ("char", "character", "c32"), ()),
-    # bit_width 8, not None (2026-08-24). Both lower to `uint8_t` and both have
-    # always been 8-bit unsigned — `int_range` returns 0..255 for them. The `None`
-    # made every width-based rule silently skip them: `widens_to` bails at its
+    # bit_width 8, not None. Both lower to `uint8_t` and both are 8-bit unsigned —
+    # `int_range` returns 0..255 for them. A `None` would make every width-based rule
+    # silently skip them: `widens_to` bails at its
     # width guard, so a `binary` out of `ByteBuffer.at()` could not reach a
     # `uint32` even though nothing is lost, and `_narrowing_is_provably_safe`
     # refused to reason about a masked value landing in one. Their `kind` still
     # keeps them distinct where that matters (they are not `unsigned_int`, so the
     # decimal-approx set and the sign-family rules are unaffected).
     Primitive("binary", "binary", "binary", 8, (), ("<cstdint>",)),
-    # ── Active type-erasure primitive (V1 Part G) ────────────────────────
+    # ── Active type-erasure primitive ────────────────────────────────────
     # `opaque` is backed by the kernel `PRIMITIVE Opaque` (opaque.ev: a kind and
     # a union), as `number` is by `Number` — but it stays MOVE-ONLY (is_move_only),
     # so it is not among the copy-by-value backings (value_class_backing_names).
-    # Formatter/opaque plan Phase 5; the hand-written `_Opaque` of EV_opaque.hpp
-    # is retired.
+    # There is no hand-written `_Opaque` in EV_opaque.hpp.
     Primitive("opaque", "Opaque", "opaque", None, (), (), backing_class="Opaque"),
-    # ── Active value-class-backed numeric (V1 Part D — number/complex) ────
+    # ── Active value-class-backed numeric (number/complex) ───────────────
     # `number` is a primitive in the type system backed by the compiler-known
-    # `Number` value-class (a pure-Envzn PRIMITIVE block over the Stage-0
+    # `Number` value-class (a pure-Envzn PRIMITIVE block over a
     # UNION; emitted, never dev-instantiated). The constitution naming split
-    # is kept (2026-06-23): lowercase surface name `number`, value-class
+    # holds: lowercase surface name `number`, value-class
     # `Number`; `number` lowers to `Number`. Its own `kind="number"` keeps it
     # OUT of the shared int/float kinds — so it does not silently inherit
-    # built-in Comparable/Hashable (it is Equatable-only; see the design doc).
+    # built-in Comparable/Hashable (it is Equatable-only).
     # Copy-by-value `value-class` semantics — NOT added to `is_move_only()`.
     Primitive("number", "Number", "number", None, (), (), backing_class="Number"),
-    # ── Reserved (V1 Part D / Ring 1 — semantics TBD) ────────────────────
-    # `complex` (V1 Part D, Stage 2) — a pair of `number`s, backed by the kernel
+    # ── Reserved (semantics TBD) ─────────────────────────────────────────
+    # `complex` — a pair of `number`s, backed by the kernel
     # value-class `Complex` (Complex.ev). Copy-by-value; never dev-instantiated.
     Primitive(
         "complex", "Complex", "complex", None, (), (), state="active", backing_class="Complex"
@@ -236,13 +237,12 @@ PRIMITIVES: tuple[Primitive, ...] = (
     Primitive("complex_int32", None, "complex_int", 32, (), ("<complex>",), state="reserved"),
     Primitive("complex_float32", None, "complex_float", 32, (), ("<complex>",), state="reserved"),
     Primitive("complex_float64", None, "complex_float", 64, (), ("<complex>",), state="reserved"),
-    # `decimal128` (V1 — promoted from reserved 2026-06-28, DESIGN_QUEUE #40) — an
+    # `decimal128` (V1) — an
     # IEEE 754-2008 exact base-10 primitive backed by the kernel value-class
     # `Decimal128` (Decimal128.ev): {int128 coefficient; int32 exponent}, value =
     # coefficient × 10^exponent. Value-class-backed (carries methods) like number,
     # but — unlike number — exact & cohort-normalized, so it IS Comparable+Hashable
-    # (a valid Dictionary/Set key + SortedList element). See decimal128-design.md.
-    # decimal alias added 9-10-26
+    # (a valid Dictionary/Set key + SortedList element). `decimal` is its alias.
     Primitive(
         "decimal128",
         "Decimal128",
@@ -253,14 +253,14 @@ PRIMITIVES: tuple[Primitive, ...] = (
         state="active",
         backing_class="Decimal128",
     ),
-    # ── Active 128-bit integers (V1 — promoted from reserved 2026-06-02) ──
+    # ── Active 128-bit integers (V1) ─────────────────────────────────────
     # No `headers`: `__int128` / `unsigned __int128` are clang/gcc built-ins
     # (gated on __SIZEOF_INT128__), NOT declared in <cstdint>.
     Primitive("int128", "__int128", "signed_int", 128, ("i128",), (), state="active"),
     Primitive("uint128", "unsigned __int128", "unsigned_int", 128, ("u128",), (), state="active"),
     # ── Active C-ABI boundary types (FOREIGN declarations ONLY) ──────────
     # Four ATOMIC reserved words that happen to contain a dot. `C` is NOT a
-    # namespace (Brian, 2026-08-06) — the lexer fuses `C` + `.` + an exact tail
+    # namespace — the lexer fuses `C` + `.` + an exact tail
     # into ONE keyword token, and any other `C.<word>` falls through untouched
     # (so `CLASS C` keeps working).
     #
@@ -281,9 +281,9 @@ PRIMITIVES: tuple[Primitive, ...] = (
     Primitive("C.ssize_t", "ssize_t", "c_abi", None, (), ("<sys/types.h>",)),
     Primitive("C.long", "long", "c_abi", None, (), ()),
     Primitive("C.unsignedLong", "unsigned long", "c_abi", None, (), ()),
-    # `mode_t` (Brian, 2026-10-20, for chmod): `unsigned short` on Darwin, `unsigned
+    # `mode_t` (for chmod): `unsigned short` on Darwin, `unsigned
     # int` on Linux, so no fixed-width primitive matches it on both targets. A FOREIGN
-    # BIND names the type its C declaration names (c-signature-catalog-design.md §5).
+    # BIND names the type its C declaration names.
     Primitive("C.mode_t", "mode_t", "c_abi", None, (), ("<sys/types.h>",)),
     # ── Reserved (speculative — easier to drop later than add later) ─────
     Primitive("bigint", None, "arbitrary_int", None, (), (), state="reserved"),
@@ -353,10 +353,9 @@ for _p in PRIMITIVES:
     for _a in _p.aliases:
         _BY_NAME[_a] = _p
 
-# Reverse-lookup uses first-wins: when several Envzn primitives share a
-# C++ lowering (e.g. `uint8`, `byte`, and `binary` all lower to `uint8_t`),
-# the entry earliest in `PRIMITIVES` is the "primary" interpretation
-# returned by `from_cpp` — typically the most general numeric reading.
+# Reverse-lookup uses first-wins: if several Envzn primitives shared a C++
+# lowering, the entry earliest in `PRIMITIVES` would be the one `from_cpp`
+# returns. No two active primitives share a lowering today.
 _BY_CPP: dict[str, Primitive] = {}
 for _p in PRIMITIVES:
     if _p.cpp is not None and _p.cpp not in _BY_CPP:
@@ -387,7 +386,7 @@ def is_primitive(name: str) -> bool:
 def is_active(name: "str | None") -> bool:
     """Does:    tests whether `name` resolves to an active (lowerable) primitive.
     When:    analyzer checks that treat a primitive differently from a class: expr_diagnostics,
-             analyze/support, serde_diagnostics, multi_return_diagnostics.
+             analyze/support, multi_return_diagnostics.
     Expects: name: an Envzn type spelling, canonical or alias, or None.
     Returns: True for an active primitive; False for a reserved one, for a name that is not a
              primitive, and for None.
@@ -424,8 +423,7 @@ def names_of_kind(*kinds: str) -> frozenset:
     """Does:    lists every active primitive whose `kind` is one of `kinds`.
     When:    wherever the compiler asks which primitives are integers, floats or chars:
              analyze/expr_typing, expr_diagnostics, foreign_bind_diagnostics, serde_diagnostics,
-             evir/build_ir/codec_synthesis, cxx_emit/emitter/support, and pod_primitive_names and
-             _ffi_buffer_elems here.
+             cxx_emit/emitter/support, and pod_primitive_names and _ffi_buffer_elems here.
     Expects: kinds: registry kind strings: `signed_int`, `unsigned_int`, `float`, `char`, `binary`,
              `boolean`, `decimal`, `complex`, `number`, `opaque`, `c_abi`.
     Returns: a frozenset of canonical names; empty when no active primitive has any of the kinds.
@@ -434,11 +432,9 @@ def names_of_kind(*kinds: str) -> frozenset:
     Errors:  never.
 
     THE ONE PLACE a "which primitives are integers / floats / chars" question is
-    answered. Six compiler sites hand-listed these instead, and one had drifted:
-    `foreign_bind_diagnostics._INT_TYPES` still named eight integers on
-    2026-09-15, three months after `int128`/`uint128` graduated to V1
-    (2026-06-02), so an FFI bind over a 128-bit integer was not recognised as an
-    integer at all.
+    answered. A site that hand-lists them drifts: a list of eight integers that
+    misses `int128`/`uint128` leaves an FFI bind over a 128-bit integer
+    unrecognised as an integer at all.
 
     Deriving means the next primitive to arrive is picked up by every caller on
     the day it is declared, which is the property a list cannot have.
@@ -515,7 +511,7 @@ def backing_class(name: "str | None") -> "str | None":
     return p.backing_class if p is not None and p.state == "active" else None
 
 
-# The backing classes of the native arrays (native-array-primitive-design §19):
+# The backing classes of the native arrays:
 # `T[]` is `NativeArray[T]` and `T[,]` is `NativeNdArray[T]`, by-value move-only
 # value classes. A method returning one returns it BY VALUE, as `complex` is, not
 # through the class-shaped `T*` convention (evir/shape_queries.is_class_shaped).
@@ -573,7 +569,7 @@ def smallest_unsigned_for(bits: int) -> str:
     Fails:   a count over 128 still answers "uint128", which cannot hold it.
     Errors:  never.
 
-    Backs smallest-fit typing of a HEX or BINARY literal (2026-08-25). Those two
+    Backs smallest-fit typing of a HEX or BINARY literal. Those two
     spellings ARE a statement about width: `0x3F` says "six bits", `0x0A` says
     "one byte", so forcing them into int32 is the compiler overriding the thing
     the developer wrote. A DECIMAL literal makes no such claim and keeps the
@@ -594,7 +590,7 @@ ENUM_BACKINGS = ("int8", "int16", "int32", "int64")
 
 def enum_backing(values) -> "str | None":
     """Does:    picks the integer an enum is backed by: the narrowest SIGNED width that holds every
-             case's value (I.K.viii(b), Brian 2026-11-29).
+             case's value (I.K.viii(b)).
     When:    analyze/expr_typing, typing an enum value, and evir/build_ir/builder, lowering an enum.
     Expects: values: the cases' integer values, any iterable, or None.
     Returns: "int8", "int16", "int32" or "int64"; "int8" for an enum with no cases.
@@ -633,7 +629,7 @@ def smallest_char_for(codepoint: int) -> str:
     not 0xFF.
 
     The ranges are the ones `char32 AS char8` / `char32 AS char16` already
-    enforce at conversion (docs/CONVERSIONS.md):
+    enforce at conversion:
 
         cp <= 0x7F                          -> char8    ('a')
         cp <= 0xFFFF, excluding surrogates  -> char16    (U+00E7)
@@ -650,7 +646,7 @@ def smallest_char_for(codepoint: int) -> str:
 
 
 def widens_to(src: str, dst: str) -> bool:
-    """Does:    tests whether `src` widens implicitly to `dst` on the Part F numeric widening
+    """Does:    tests whether `src` widens implicitly to `dst` on the numeric widening
              lattice: no information is lost in the value model.
     When:    common_numeric and admission_kind here; common/overload_resolution and
              analyze/expr_diagnostics.
@@ -681,27 +677,23 @@ def widens_to(src: str, dst: str) -> bool:
     # `number` has no fixed bit_width, so this precedes the bit-width guard.
     # Narrowing OUT of `number` stays explicit (no `number`-as-source edge).
     if dp.kind == "number":
-        # ...except a 128-bit integer (2026-11-06; docs/CONVERSIONS.md §2g row 412,
-        # Brian's ruling (b) of 2026-11-02): a `number` holds an integer only up to
+        # ...except a 128-bit integer: a `number` holds an integer only up to
         # uint64 (its INTEGER and UNSIGNED arms), so `int128` / `uint128` reach it
         # through the fallible `w AS number` (NumberConversions). Admitting the edge
-        # here made `number n = w` compile to `Number(static_cast<int64_t>(w))`, a
-        # silent truncation, and made E2105 refuse the documented `AS`.
+        # here would make `number n = w` compile to `Number(static_cast<int64_t>(w))`,
+        # a silent truncation, and make E2105 refuse the documented `AS`.
         if sp.kind in ("signed_int", "unsigned_int") and (sp.bit_width or 0) > 64:
             return False
         return sp.kind in ("signed_int", "unsigned_int", "float")
     # Widening INTO `complex` mirrors `number` above, one rung further out:
     # any int*/float*/number source widens implicitly and lands on the real
-    # axis with a synthesized zero imaginary part. This is the edge
-    # `docs/CONVERSIONS.md` §2g already documents as implicit/total, and the
-    # lowering has been in `cxx_emit` all along -- `complex c = i` emits
-    # `Complex(Number(i), Number(0))` and prints `7 + 0i`. What was missing was
-    # only the ANALYZER knowing the edge exists, which is why the two arms
-    # disagreed: a DECLARATION admitted it (the destination-kind whitelist in
-    # `_check_numeric_coercion` skipped the check entirely, so it passed by
-    # omission) while an ASSIGNMENT one line later reported E10096. Same
-    # conversion, two answers, decided by which side of the `=` the variable
-    # was born. Like `number`, `complex` has no fixed bit_width, so this
+    # axis with a synthesized zero imaginary part. The conversion rules document
+    # this edge as implicit/total, and `cxx_emit` lowers it -- `complex c = i`
+    # emits `Complex(Number(i), Number(0))` and prints `7 + 0i`. The ANALYZER must
+    # know the edge too, or the two arms disagree: a DECLARATION admits it (the
+    # destination-kind whitelist in `_check_numeric_coercion` skips the check
+    # entirely) while an ASSIGNMENT one line later reports E10096 — one
+    # conversion, two answers. Like `number`, `complex` has no fixed bit_width, so this
     # precedes the bit-width guard. Narrowing OUT stays explicit.
     if dp.kind == "complex":
         return sp.kind in ("signed_int", "unsigned_int", "float", "number")
@@ -746,23 +738,21 @@ def widens_to(src: str, dst: str) -> bool:
     return False
 
 
-# ── conversion admissibility (I.F / §28.3) ──────────────────────────────────
+# ── conversion admissibility (I.F / I.D.viii) ───────────────────────────────
 # DISTINCT FROM `widens_to`, and deliberately NOT folded into it. `widens_to` is
 # the ARITHMETIC lattice: `common_numeric` above asks it what type `a + b` yields,
 # so an edge added there changes how binary-op result types are inferred and moves
 # emitted code. This asks a different question — "may this value cross into that
 # slot with no explicit conversion?" — and the answers differ on purpose.
 #
-# It CONSUMES `widens_to` rather than restating it, then adds the edges ruled on
-# 2026-08-23:
+# It CONSUMES `widens_to` rather than restating it, then adds these edges:
 #
-#   * OCTETS ARE 8-BIT UNSIGNED. `byte`/`binary` carry `bit_width = None`, which
-#     makes `widens_to` bail at its width guard, so an octet cannot currently
-#     widen into anything at all. They widen like `uint8`.
+#   * OCTETS ARE 8-BIT UNSIGNED. `binary` (bit_width 8, kind `binary`) widens
+#     like `uint8`.
 #   * SAME WIDTH IS A REINTERPRET. `char32 <-> uint32`, `char8 <-> int8` and kin
 #     move no bits; cross-width does (`int32 -> char8` truncates), so that stays
 #     explicit.
-#   * INTEGER -> decimal128 is total and implicit (docs/CONVERSIONS.md §2h);
+#   * INTEGER -> decimal128 is total and implicit;
 #     float -> decimal128 stays FALLIBLE and is NOT admitted here. IEEE 754 makes
 #     binary->decimal a rounding conversion that signals `inexact` — only ~5.7% of
 #     binary64 values land exactly in decimal128's 34 significant digits.
@@ -793,7 +783,7 @@ def admission_kind(src: str, dst: str) -> "str | None":
     """Does:    names WHICH clause of the default-deny conversion check admits `src` -> `dst` with
              no explicit conversion.
     When:    assignment_admits here, and common/coercion, which reports the clause that fired
-             instead of collapsing it to a bool (Phase 4d.1).
+             instead of collapsing it to a bool.
     Expects: src, dst: primitive spellings, canonical or alias.
     Returns: "identity" when the two spellings are equal; "widen" for a `widens_to` edge or an
              integer of at most 64 bits into `decimal128`; "reinterpret" for a same-width
@@ -811,25 +801,24 @@ def admission_kind(src: str, dst: str) -> "str | None":
     """
     if src == dst:
         return "identity"
-    # THE OCTET CROSSES NOTHING IMPLICITLY, in either direction (Brian,
-    # 2026-09-08: "no implicit widening out"; "a number is not a binary —
-    # requires AS/INTO"). I.D.i(b.i) keeps `binary`, `uint8` and `char8` apart
-    # "because an octet and a small number are different things and the
-    # compiler is expected to say so" — and until this gate it said so only
-    # on the way IN. `binary -> uint32`/`float64`/`char` was admitted as a
-    # widening, which is a WIDTH answer to a KIND question: reading the bits as
+    # THE OCTET CROSSES NOTHING IMPLICITLY, in either direction ("no implicit
+    # widening out"; "a number is not a binary — requires AS/INTO"). I.D.i(b.i)
+    # keeps `binary`, `uint8` and `char8` apart "because an octet and a small
+    # number are different things and the compiler is expected to say so" — on
+    # the way OUT as well as IN. Admitting `binary -> uint32`/`float64`/`char` as a
+    # widening would be a WIDTH answer to a KIND question: reading the bits as
     # a number is a decision, and `INTO` is where it is written. Sits ahead of
     # `widens_to` on purpose — that lattice still knows the octet's width for
     # the TYPER (a mixed `b + n` computes at the number's width), but the
     # typer's join and this admission are two different questions.
     if (canonical(src) in _OCTETS) != (canonical(dst) in _OCTETS):
         return None
-    # A FIXED-WIDTH REAL INTO A `complex` SLOT IS A DOOR, NOT A WIDENING (Brian,
-    # 2026-11-01; translate/REQUEST_real_into_complex). I.D.i(b.iv): a crossing into
+    # A FIXED-WIDTH REAL INTO A `complex` SLOT IS A DOOR, NOT A WIDENING.
+    # I.D.i(b.iv): a crossing into
     # a value class is E10096 at every position, and `complex` is not on the
     # implicit list for an `int*`/`uint*`/`float*` source, so it is written
-    # `x INTO complex` (ComplexConversions). `number` -> `complex` stays implicit
-    # (ruling (a), 2026-11-02): a complex's real part IS a `number`, so no
+    # `x INTO complex` (ComplexConversions). `number` -> `complex` stays implicit:
+    # a complex's real part IS a `number`, so no
     # information moves between models. `widens_to` keeps the edge, because it is
     # the ARITHMETIC lattice: a real OPERAND still computes in the complex domain
     # (`z + 1`, `f * c`), which is an operand, not a slot.
@@ -852,37 +841,35 @@ def admission_kind(src: str, dst: str) -> "str | None":
     # Same width, char on one side. Admitted ONLY when neither side is SIGNED —
     # `char32 <-> uint32` moves no bits and changes no value, so it stays implicit.
     # `char32 <-> int32` is a SIGN CROSS wearing a char costume and now needs an
-    # explicit AS/INTO, exactly as `uint32 <-> int32` does.
-    # (2026-08-25, Brian: sign changes "should be required to be explicitly chosen
-    # by the dev … and the same for the parallel char types".)
+    # explicit AS/INTO, exactly as `uint32 <-> int32` does: sign changes "should be
+    # required to be explicitly chosen by the dev … and the same for the parallel
+    # char types".
     if sw and dw and sw == dw and "char" in (sk, dk) and {sk, dk} <= {"char", "unsigned_int"}:
         return "reinterpret"
-    # RETIRED 2026-09-18 (Phase 8, Brian's char ruling B1) — a char used to
-    # WIDEN into any strictly wider integer, which is why `int64 n = c` and
-    # `int64 n = c + p` were both implicit. I.D.i(b.ii) types the offset's
+    # A char does NOT WIDEN into a strictly wider integer, so neither `int64 n = c`
+    # nor `int64 n = c + p` is implicit (the clause below stays commented out).
+    # I.D.i(b.ii) types the offset's
     # result as the CODE POINT'S OWN type ("a code point moved by an integer is
     # still a code point"), so an integer slot receiving one is a crossing like
     # any other and owes an `INTO`/`AS`; and a bare `int64 n = c` is the same
     # crossing with the offset left out. The DISTANCE `c1 - c2` is unaffected —
     # `expr_typing._char_arith_type` types it `int32` outright, so it never
     # asks this question. The same-width char/unsigned REINTERPRET above stays:
-    # that is the 2026-08-25 ruling on relabelled bits, a different question
+    # that is the rule on relabelled bits, a different question
     # from reading a code point as a number.
     # if sk == "char" and dk in ints and sw and dw and dw > sw:
     #     return "widen"
     # integer -> decimal128 is total; float -> decimal128 is NOT (fallible)
     #
     # ...but only up to 64 BITS. decimal128 carries 34 significant digits and
-    # int128/uint128 need 39, so that widen is FALLIBLE (Bug #269) and owes an
-    # explicit `AS`. This clause did not test the width, so `decimal128 d := v`
-    # on an `int128` was admitted here, sailed through the default-deny check,
-    # and reached clang as `static_cast<Decimal128>((__int128)v)` — "no matching
-    # conversion". Two other places in the compiler already drew this exact line
-    # (`build_ir._widen_into_decimal` returns None above 64 bits, and
-    # `expr_diagnostics._DECIMAL_APPROX_WIDEN` is built with the same predicate);
-    # the admission lattice was the one that did not, so it admitted a crossing
-    # the lowering then refused to build. (Phase 8 family #2's full matrix,
-    # 2026-09-21: 18 of the 86 BROKEN rows, nine slot positions x two members.)
+    # int128/uint128 need 39, so that widen is FALLIBLE and owes an explicit
+    # `AS`. Without the width test, `decimal128 d := v` on an `int128` would be
+    # admitted here, sail through the default-deny check, and reach clang as
+    # `static_cast<Decimal128>((__int128)v)` — "no matching conversion". Two other
+    # places in the compiler draw this exact line (`build_ir._widen_into_decimal`
+    # returns None above 64 bits, and `expr_diagnostics._DECIMAL_APPROX_WIDEN` is
+    # built with the same predicate); the admission lattice must agree, or it
+    # admits a crossing the lowering then refuses to build.
     if sk in ints and dk == "decimal":
         return "widen" if (sw is None or sw <= 64) else None
     return None
@@ -920,7 +907,7 @@ def int_range(prim) -> "tuple[int, int] | tuple[None, None]":
     constant fit its declared type?) and the TYPER (does this literal fit the
     operand it sits beside?) need the same answer, and `analyze/expr_typing` may not
     reach into `analyze/expr_diagnostics`: that edge runs the other way. A second
-    copy is how one range comes to have two answers. (Moved 2026-08-24.)
+    copy is how one range comes to have two answers.
     """
     if prim.kind in ("binary",):
         return 0, 255
@@ -934,7 +921,7 @@ def int_range(prim) -> "tuple[int, int] | tuple[None, None]":
     return None, None
 
 
-# ── MIXED-SIGN INTEGER OPERANDS (Phase 8 family #2, Brian's rulings 1 and 2) ──
+# ── MIXED-SIGN INTEGER OPERANDS ─────────────────────────────────────────────
 # C converts the signed operand to unsigned before a mixed-sign comparison, so a
 # negative value becomes enormous and the comparison silently INVERTS: `-1 < 1u`
 # is false. Envzn answers the arithmetic question instead. These two functions
@@ -992,7 +979,7 @@ def mixed_sign_compare_mode(left: str, right: str) -> str:
     signed values and no negative is harmed. It gets it WRONG exactly when the
     unsigned operand survives promotion at a width at least the signed operand's:
     then the common type is unsigned and every negative inverts. Hence the
-    condition in the body, which is Brian's ruling stated as a predicate.
+    condition in the body, which is the rule stated as a predicate.
 
     The MODE is then a width question: every pair whose unsigned side is not
     `uint128` fits `__int128` exactly, so promoting both is exact and needs NO
@@ -1098,7 +1085,7 @@ def is_move_only(name: "str | None") -> bool:
     plain parameter of the type owns its argument, every transfer is `:=` and
     moves it, and the source is consumed (param_modes, move_analysis, the
     `=`/`:=` rule in expr_diagnostics; `resolved_type.is_move_only_value` for
-    the IR and the backend). translate/REQUEST_opaque_move-DELIVERED.md.
+    the IR and the backend).
 
     Move-only primitives do NOT satisfy the value-semantics interfaces
     (Hashable / Equatable / Comparable / Cloneable) and so are not valid
@@ -1154,7 +1141,7 @@ def lower(name: str) -> str | None:
     return p.cpp if (p and p.state == "active") else None
 
 
-# gh #412: a native array crosses a FOREIGN BIND as a pointer to its element's
+# A native array crosses a FOREIGN BIND as a pointer to its element's
 # C type, for EVERY element type: `const T*` for a read parameter, `T*` under
 # LOAD. The element's C type is its primitive lowering (`int32_t`, `double`,
 # `char32_t`, …) except where that lowering is an Envzn-only C++ type with no C
@@ -1177,8 +1164,7 @@ def _ffi_buffer_elems() -> frozenset:
     Fails:   never.
     Errors:  never.
     """
-    # `C.*` and `UNSAFE.HANDLE` arrays cross as `size_t *` / `void **` (Brian,
-    # 2026-11-02, native-array-primitive-design §14.3).
+    # `C.*` and `UNSAFE.HANDLE` arrays cross as `size_t *` / `void **`.
     return frozenset(
         names_of_kind("char", "binary")
         | names_of_kind(*INT_KINDS)
@@ -1189,8 +1175,7 @@ def _ffi_buffer_elems() -> frozenset:
 
 
 def ffi_c_pointee(element_name: str) -> str | None:
-    """Does:    names the C type a native array of `element_name` points at across a FOREIGN BIND
-             (gh #412).
+    """Does:    names the C type a native array of `element_name` points at across a FOREIGN BIND.
     When:    evir/build_ir/normalize_foreign_ops; cxx_emit/emitter call_core and call_args;
              cxx_emit/kernel_headers; common/c_catalog._element_c.
     Expects: element_name: the array's element type spelling.
@@ -1275,9 +1260,8 @@ def all_active_cpp_headers() -> frozenset[str]:
 
 
 # Compiler-baked GROUPs (`Numeric`, `Foreign_Parameters`, `Foreign_Array_Elements`),
-# derived from the active primitive set. Relocated here from emitter.py (audit R1,
-# 2026-06-01) so the parser can validate GROUP-typed `CREATE` without importing the
-# emitter; emitter.py re-exports these for back-compat.
+# derived from the active primitive set. They live here so the parser can validate
+# GROUP-typed `CREATE` without importing a backend.
 # `binary` is NOT here. `GROUP Numeric` is DECLARED in the kernel
 # (`kernel/src/interfaces.ev`) and that declaration is the authority;
 # this table only bakes the same set in for the compiler's own use, so it must
@@ -1286,13 +1270,9 @@ def all_active_cpp_headers() -> frozenset[str]:
 # `WHEN T IS Numeric` admitted a `binary` that `GIVEN TYPE T IS Numeric`
 # rejected — the same question answered two ways depending on which path asked.
 #
-# The correction is behaviour-neutral, which is why it can be made at all:
-# `binary`, `byte` and `uint8` all lower to `uint8_t`, so the emitted
-# `is_same_v` chain carried THREE identical terms and a `binary` subject still
-# matches through `byte`. Dropping it removes a duplicate, not a case.
 # Pinned by tests/test_group_closure.py::test_baked_numeric_matches_the_kernel.
 # NO OCTET KIND IS NUMERIC. `binary` was already excluded ("a bit pattern is not
-# a number", CONVERSIONS.md 2e.i) while `byte` was admitted — the same
+# a number") while `byte` was admitted — the same
 # asymmetry that let an octet be used interchangeably with a number. With `byte`
 # retired, the octet is uniformly outside `GROUP Numeric`, which is what the
 # kernel declaration in interfaces.ev now says and what this bakes.
@@ -1328,8 +1308,8 @@ BAKED_GROUP_NAMES: frozenset[str] = frozenset(BAKED_GROUP_MEMBERS)
 
 # ── the static `WHEN` predicate's primitive facts — ONE authority, two readers ──
 # A `WHEN` over a template's type parameter is decided in two places: the C++
-# emitter's `if constexpr` (`cxx_emit/emitter/when.py:_when_cond`) and the
-# monomorphizer's arm selection (`analyze/templates/substitute.py`, #76). The
+# emitter's `if constexpr` (`cxx_emit/emitter/when._when_cond`) and the
+# monomorphizer's arm selection (`analyze/templates/substitute.py`). The
 # analyzer may not import the emitter, so the facts both read live here, and the
 # two cannot disagree about them.
 
@@ -1349,7 +1329,7 @@ VALUE_CLASS_IFACE_IMPLEMENTERS: dict[str, tuple[str, ...]] = {
 def when_primitive_candidates() -> tuple[str, ...]:
     """Does:    lists the C++ types `WHEN T IS PRIMITIVE` tests against.
     When:    cxx_emit/emitter/when, building the `if constexpr` chain; analyze/templates/substitute,
-             selecting the arm (#76); analyze/qualifier_licence.
+             selecting the arm; analyze/qualifier_licence.
     Expects: nothing.
     Returns: a tuple of C++ spellings of every active primitive except `opaque` and the C-ABI types,
              in table order, each spelling once.
@@ -1358,7 +1338,7 @@ def when_primitive_candidates() -> tuple[str, ...]:
     Errors:  never.
 
     `opaque` is excluded (move-only; no value semantics). So are the C-ABI
-    boundary types (#5): they are FOREIGN-declaration-only (I.D.x), a local of
+    boundary types: they are FOREIGN-declaration-only (I.D.x), a local of
     one cannot even be declared, so no instantiation can ever supply one, and
     including them would emit redundant arms that differ by platform (`size_t` IS
     `unsigned long` on Darwin and `uint64_t` on Linux).
@@ -1378,35 +1358,25 @@ def when_primitive_candidates() -> tuple[str, ...]:
 # cxx_wrapper diagnostics); the VALUES are the emit-time lowering targets used
 # by `type_lowering`. Shared here in `primitives` (rather than `type_lowering`)
 # so the analyzer never has to import the emitter for it — the same reasoning
-# that moved BAKED_GROUP_* here (phase-separation R1). The `_cxx*` family is a
+# that keeps BAKED_GROUP_* here. The `_cxx*` family is a
 # fixed, language-level reserved set, so this is a primitives fact, not an
 # emitter detail.
 CXX_RESERVED_TYPES: dict[str, str] = {
     "_cxxmutex": "ENVZN::_cxx_mutex",
     "_cxxcondvar": "ENVZN::_cxx_condvar",
-    # DEAD-CANDIDATE 2026-11-06 — `_cxxrawthread` retired (RawThread holds an UNSAFE.HANDLE to a
-    # C thread box; native-array-primitive-design §12.3, as built). Remove after a clean full run.
-    # "_cxxrawthread":   "ENVZN::_cxx_rawthread",
-    # `_cxxatomic` retired in Phase 8.4 — replaced by the AtomicX
+    # No `_cxxatomic`: the AtomicX
     # concrete-types-per-T family (AtomicBool / AtomicInt8..64 /
     # AtomicUint8..64 / AtomicChar / AtomicByte), each a thin Envzn
     # class wrapping UNSAFE.HANDLE + C11 stdatomic shims via FOREIGN
     # BIND. See kernel/src/AtomicBool.ev for the pattern.
-    "_cxxsetiter": "ENVZN::_cxx_setiter",  # parametric — Bug #51
-    "_cxxmapiter": "ENVZN::_cxx_mapiter",  # parametric — Bug #52
-    # Phase 8.10 P6 (2026-05-26): `_cxxstring` / `_cxx_string` retired.
-    # `_EvStatus.message` migrated to `_ValueArray<char8_t>` (Phase 8.10);
-    # `_emit_string_arg`'s `_cxxstring` branch retired; the EV_cxxtext.hpp
-    # struct + file deleted. The reserved-type name is no longer recognised.
-    # Phase 8.6 (2026-05-26): `_cxxbytes` / `_cxx_bytes` retired with the
-    # ByteBuffer storage migration. Mapping retired; no live consumer.
-    # Phase 8.7 (2026-05-26): `_cxxsmallstring` / `_cxxsmallbytes` retired.
-    # SSO storage now spelled `T[N+]` in Envzn and lowered via the
-    # `is_sso` intercept in `lower_storage`.
-    # Phase 8.8 (2026-05-26): `_cxxexception` retired. The kernel
-    # `Error` class is now magic-by-name in the emitter; `std::exception`
-    # is injected as its C++ base in `emit_class` without a surface
-    # EXTENDS clause.
+    "_cxxsetiter": "ENVZN::_cxx_setiter",  # parametric
+    "_cxxmapiter": "ENVZN::_cxx_mapiter",  # parametric
+    # Not reserved: `_cxxstring` (`_EvStatus.message` is a `_ValueArray<char8_t>`),
+    # `_cxxbytes` (ByteBuffer has its own storage), `_cxxsmallstring` /
+    # `_cxxsmallbytes` (SSO storage is spelled `T[N+]` in Envzn and lowered via the
+    # `is_sso` intercept in `lower_storage`), and `_cxxexception` (the kernel `Error`
+    # class is magic-by-name in the emitter; `std::exception` is injected as its C++
+    # base in `emit_class` without a surface EXTENDS clause).
 }
 
 
@@ -1424,10 +1394,9 @@ def reserved_names() -> frozenset[str]:
     return _RESERVED_NAMES
 
 
-# UNSAFE.X primitive -> its C++ lowering. Relocated from
-# emit/type_lowering.py (2026-06-17, Phase 3 Step A) -- shared by both emit paths.
-# HANDLE is the untyped C pointer, so it lowers to `void*` in C and C++ alike
-# (Brian, 2026-11-02, native-array-primitive-design §14.3): it has no pointee to
+# UNSAFE.X primitive -> its C++ lowering, shared by the analyzer and cxx_emit.
+# HANDLE is the untyped C pointer, so it lowers to `void*` in C and C++ alike:
+# it has no pointee to
 # null-check on a dereference, which is all `_UnsafeHandle<void>` added. A raw
 # pointer has no constructor either, so a HANDLE field carries its own `= nullptr`
 # (cxx_emit decl_class `_field_line`) and a local its `= {}`. The typed pointees
@@ -1440,8 +1409,7 @@ UNSAFE_PRIMITIVE_TYPES: dict[str, str] = {
 
 # How each UNSAFE.X primitive crosses the C ABI — a FACT, not C++ text, so a
 # backend that never sees the C++ spelling (translate's LLVM dictionary, via
-# compiler_facts) reads it from here (translate/REQUEST_foreign_marshal_ops-DELIVERED.md
-# item 3). Every one is a C pointer today.
+# compiler_facts) reads it from here. Every one is a C pointer today.
 UNSAFE_PRIMITIVE_ABI: dict[str, str] = {
     "HANDLE": "pointer",
     "MUTEX": "pointer",
@@ -1466,12 +1434,8 @@ def unsafe_lowers_to_raw_pointer(name: str) -> bool:
 
 # Type names that are legal in type position but have NO declaration to resolve
 # against — not in this table, and not in any `.ev`. Every pass that answers
-# "is this a known type name?" needs them, and they lived in two places before:
-# `analyze/undefined_type_diagnostics._SPECIAL_TYPE_NAMES` and, by omission,
-# `kernel_glue._PRIMITIVE_TYPE_NAMES` (which got the text builtins only because
-# they happen to appear in the kernel's own symbol table, and would have missed
-# any builtin the kernel does not itself declare). One list, here, beside the
-# other name-sets the same passes already read from this module.
+# "is this a known type name?" needs them. One list, here, beside the other
+# name-sets the same passes already read from this module.
 #
 #   void/Void/VOID  — deliberately absent from the primitive table (see header)
 #   STATUS          — the status type, not a primitive
@@ -1501,24 +1465,21 @@ BUILTIN_TYPE_NAMES: frozenset[str] = frozenset(
 # can be read while non-POPULATED (E2080), and `IS VALID` on one is itself an error
 # (E6068) because the test could never be false.
 #
-# ONE HOME, because the fact had four and they disagreed. The emitter had both
-# names (`_ALWAYS_PRESENT` in cxx_emit/type_lowering.py) and `IS VALID`
-# applicability had both, while the E2079 and E2080 filters hard-coded a bare
-# `t.name == "String"` and omitted ByteBuffer — so a `ByteBuffer` field was
-# rejected by the analyzer with a remedy (`use IS VALID`) that is E6068, and the
-# only way out was the INIT assignment I.E(e.ii) exists to avoid. gh #209.
+# ONE HOME, because four copies of the fact disagree. A filter that hard-codes a
+# bare `t.name == "String"` omits ByteBuffer — so a `ByteBuffer` field is rejected
+# by the analyzer with a remedy (`use IS VALID`) that is E6068, and the only way
+# out is the INIT assignment I.E(e.ii) exists to avoid.
 #
 # Lives here rather than in either phase: `analyze/` must not import from
 # `cxx_emit/`, so a fact both phases need belongs in the shared root — the same
 # reasoning BUILTIN_TYPE_NAMES above is written down for.
-# The dynamic pair joined 2026-08-24, when `DynamicString`/`DynamicByteBuffer`
-# stopped being VALUE CLASSes. Value semantics had been supplying this property
-# implicitly — a value is always there — so the set never needed to name them.
-# As heap classes they need it stated, or the Constitution's own I.D.vi.c example
+# The dynamic pair are members too: `DynamicString`/`DynamicByteBuffer` are heap
+# classes, not VALUE CLASSes, so no value semantics supplies this property
+# implicitly. As heap classes they need it stated, or the Constitution's own I.D.vi.c example
 # (`DynamicString db` then `db->append(...)`, smokes/a1_I_D_vi_c_dynamicString)
 # stops compiling with E2080. The fact itself is unchanged and always was true of
 # all four: a text buffer cannot be absent, only empty.
-# Derived from `GROUP Text` (2026-09-15). Types always in scope without an import — `GROUP Text`, read from the kernel.
+# Derived from `GROUP Text`, read from the kernel.
 def always_present_type_names() -> frozenset:
     """Does:    lists the ALWAYS-PRESENT text types: the members of the kernel's `GROUP Text`.
     When:    analyze/init_field_diagnostics and field_validity_diagnostics (E2079, E2080),
@@ -1548,13 +1509,11 @@ def always_present_type_names() -> frozenset:
 # (`memory:borrow-into-owning-param`) must not fire on it. That is I.I(c.i) —
 # "a by-value `String` parameter binds a read-only borrow of the referent".
 #
-# ONE HOME, and the reason is a bug we already paid for. The analyzer kept its own
-# list (`_NON_OWNING_CLASS_NAMES`) holding only the DYNAMIC pair, because when it
-# was written `String` still lowered to the owning handle `const _ev_unique<T>&`.
-# The 2026-08-10 borrow-ABI unification (#292) flipped String/ByteBuffer to
-# `const T*` and nothing told the analyzer, so for a month E3038 rejected the
-# constitution's own example — the one whose comment reads "no copy, no E3038"
-# (gh #207). A name list encoding an ABI fact goes stale silently the moment the
+# ONE HOME, and the reason is a bug already paid for. An analyzer-side list
+# holding only the DYNAMIC pair goes stale the moment String/ByteBuffer lower to
+# `const T*` rather than the owning handle `const _ev_unique<T>&`: E3038 then
+# rejects the constitution's own example — the one whose comment reads "no copy,
+# no E3038". A name list encoding an ABI fact goes stale silently the moment the
 # ABI moves; keeping the fact in one place, next to the reason, is what stops the
 # next ABI change from doing it again.
 #
@@ -1568,7 +1527,8 @@ def always_present_type_names() -> frozenset:
 # that table exists and must not import `cxx_emit`. It is already planned as
 # "Sub-step B" in `evir/value_shape.py`; when it lands, this set is what
 # it replaces.
-# Derived from `GROUP Text` (2026-09-15). Class params passed as a BORROW (`const T*`) — `GROUP Text`, read from the kernel.
+# Derived from `GROUP Text`, read from the kernel: the class params
+# passed as a BORROW (`const T*`).
 def borrow_param_class_names() -> frozenset:
     """Does:    lists the text-family classes whose by-value parameter binds a read-only BORROW: the
              members of the kernel's `GROUP Text`.
@@ -1615,8 +1575,7 @@ def is_builtin_type_name(name: str) -> bool:
 # its elements (I.N(h.vi)): the char family, `binary`, every integer and every float,
 # the `C.*` widths and `UNSAFE.HANDLE`.
 # One registry for both ends: the EvIR's crossing ops (`evir/build_ir/
-# normalize_foreign_ops.py`) and the C++ emitter read it (moved here from
-# `cxx_emit/emitter/call_args.py`, 2026-11-02).
+# normalize_foreign_ops.py`) and the C++ emitter read it.
 FFI_BUFFER_ELEMS: frozenset = _ffi_buffer_elems()
 
 
@@ -1624,8 +1583,8 @@ FFI_BUFFER_ELEMS: frozenset = _ffi_buffer_elems()
 # (I.D.x): the widest of the C type's own signedness, so the entry can never narrow.
 # The same rule as the C++ emitter's `_c_abi_canon` (std::is_signed_v), written out
 # per name because the analyzer types the value before any C++ exists. Read for a
-# `C.*` FOREIGN return and for an element read of a `C.*` native array (Brian,
-# 2026-11-02: "an element read into Envzn yields a fixed-width value").
+# `C.*` FOREIGN return and for an element read of a `C.*` native array: "an
+# element read into Envzn yields a fixed-width value".
 # An aligned table: its columns are how it reads, so the formatter leaves it alone.
 # fmt: off
 C_ABI_ENVZN_TYPE: dict[str, str] = {

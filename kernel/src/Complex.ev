@@ -1,5 +1,5 @@
 /*
- Complex.ev — the `complex` primitive's backing value-class.
+ Complex.ev — the Complex primitive, the value behind `complex`.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,100 +9,91 @@
 MODULE ENVZN
 
 
-// magnitude()/phase() need real-valued √(x²+y²) and atan2 from <math.h>. FOREIGN
-// scope is per-file (§17), so these standard binds are re-declared here (same
-// symbols Math.ev binds). Calling them directly — rather than the Math namespace —
-// keeps the kernel dependency one-way: Math.squareRoot RETURNS complex (Math →
-// Complex), and Complex never points back at Math, so there is no cycle.
+// The C math library's real functions. Complex binds them itself rather than calling
+// Math, because Math.squareRoot returns complex and the dependency stays one-way.
 FOREIGN BIND hypot(float64 x, float64 y) RETURNS float64
 FOREIGN BIND atan2(float64 y, float64 x) RETURNS float64
-// `^`'s principal value exp(w·ln z) needs the real log, exp, cos and sin.
 FOREIGN BIND log(float64 x) RETURNS float64
 FOREIGN BIND exp(float64 x) RETURNS float64
 FOREIGN BIND cos(float64 x) RETURNS float64
 FOREIGN BIND sin(float64 x) RETURNS float64
 
 
-/// The `complex` primitive's backing value-class.
+/// A complex number, written `3 + 4im`: the value behind the `complex` primitive.
+/// Each component is a number, so `3 + 4im` stays a Gaussian integer and `3.0 + 4.0im` is a float complex.
 ///
-/// `complex` is one complex-number type, backed by this compiler-known value-class
-/// and NEVER dev-instantiated (no `CREATE Complex`); it is driven entirely by the
-/// `complex` primitive surface and the `real + coeff im` literal form. Copy-by-value.
-///
-/// Internally it is a pair of `number`s — the real and imaginary components — each
-/// keeping its own int/float subtype, so a single `complex` spans both Gaussian-
-/// integer complexes (`3 + 4im`, integer components) and float complexes
-/// (`3.0 + 4.0im`), and even mixed ones (`3 + 4.0im`). Per-component arithmetic is
-/// just `number` arithmetic, which is why complex is built ON number.
-///
-/// The field is named `imag` (not `im`) because `im` is the reserved imaginary-unit
-/// token; the public accessors are `.real` / `.imaginary` (each a `number`), added
-/// in a later cycle alongside `.conjugate` / `.magnitude` / `.phase`.
-///
-/// See number-and-complex-design.md Part 2 and ENVZN_CONSTITUTION.md I.D.i(g).
+/// It is never created with CREATE; the `real + coeff im` literal builds it, and it
+/// copies by value. The imaginary field is `imag` because `im` is the reserved
+/// imaginary-unit token. Complex has no ordering: `<` and `>` are compile errors.
 PRIMITIVE Complex {
     number re
     number imag
 
+    /// Creates re + imag im.
     INIT(number re, number imag) {
         .re = re
         .imag = imag
     }
 
-    /// Component-wise value-equality (the Equatable surface `a == b` lowers to).
-    /// Two complexes are equal iff both components are equal as `number`s — so
-    /// `(3 + 4im) == (3 + 4im)`. There is NO ordering on complex (`<`/`>` are a
-    /// compile error): the complex field is not ordered.
+    /// Whether both components equal other's as numbers; `a == b` calls it.
+    ///
+    /// Fails:   never.
     METHOD equals(complex other) RETURNS boolean {
         RETURN (.re == other.re AND .imag == other.imag)
     }
 
-    /// Addition / subtraction — component-wise, the reals with the reals and the
-    /// imaginaries with the imaginaries: `(8 + 6im) = (3 + 4im) + (5 + 2im)`.
-    /// Each component op is ordinary `number` arithmetic; the result reassembles
-    /// through the `rp + ip im` literal form (fused at parse time, so this does
-    /// not recurse into the very operator being defined).
+    /// Adds component by component: `(3 + 4im) + (5 + 2im)` is `8 + 6im`.
+    ///
+    /// Fails:   never.
     OPERATOR +(complex other) RETURNS complex {
         number rp = .re + other.re
         number ip = .imag + other.imag
+        // `rp + ip im` is one literal, not a call back into this operator.
         RETURN (rp + ip im)
     }
 
+    /// As +, subtracting.
     OPERATOR -(complex other) RETURNS complex {
         number rp = .re - other.re
         number ip = .imag - other.imag
         RETURN (rp + ip im)
     }
 
-    /// Multiplication: (a + bi)(c + di) = (ac − bd) + (ad + bc)i. The cross terms
-    /// are what make `im² = −1` fall out — `(0 + 1im) * (0 + 1im)` = `(−1 + 0im)`.
+    /// Multiplies: (a + bi)(c + di) = (ac − bd) + (ad + bc)i, so `(0 + 1im) * (0 + 1im)` is `-1 + 0im`.
+    ///
+    /// Fails:   never.
     OPERATOR *(complex other) RETURNS complex {
         number rp = .re * other.re - .imag * other.imag
         number ip = .re * other.imag + .imag * other.re
         RETURN (rp + ip im)
     }
 
-    /// The real component (a in a + bi), as a `number`.
+    /// The real component, a in a + bi.
+    ///
+    /// Fails:   never.
     METHOD real() RETURNS number {
         RETURN (.re)
     }
 
-    /// The imaginary component (b in a + bi), as a `number`.
+    /// The imaginary component, b in a + bi.
+    ///
+    /// Fails:   never.
     METHOD imaginary() RETURNS number {
         RETURN (.imag)
     }
 
-    /// The complex conjugate — flips the sign of the imaginary part:
-    /// conjugate(a + bi) = a − bi. Multiplying a value by its conjugate gives a
-    /// real (`(a+bi)(a−bi) = a² + b²`), which is why division scales by it.
+    /// The complex conjugate, a − bi.
+    ///
+    /// Fails:   never.
     METHOD conjugate() RETURNS complex {
         number ip = 0 - .imag
         RETURN (.re + ip im)
     }
 
-    /// Magnitude (modulus) |a + bi| = √(a² + b²) — the distance from the origin,
-    /// always a non-negative real. Computed in float64 via Math.sqrt, so the
-    /// result is a float-subtype `number`. (Complex depends on Math here.)
+    /// The magnitude |a + bi| = √(a² + b²), the distance from the origin.
+    ///
+    /// Returns: a non-negative float number, computed in float64.
+    /// Fails:   never.
     METHOD magnitude() RETURNS number {
         float64 a = .re INTO float64
         float64 b = .imag INTO float64
@@ -110,8 +101,10 @@ PRIMITIVE Complex {
         RETURN (m)
     }
 
-    /// Phase (argument) of a + bi = atan2(b, a) — the angle in radians from the
-    /// positive real axis, in (−π, π]. A float-subtype `number`.
+    /// The phase of a + bi, atan2(b, a): the angle from the positive real axis.
+    ///
+    /// Returns: a float number in radians, in (−π, π].
+    /// Fails:   never.
     METHOD phase() RETURNS number {
         float64 a = .re INTO float64
         float64 b = .imag INTO float64
@@ -119,18 +112,20 @@ PRIMITIVE Complex {
         RETURN (p)
     }
 
-    /// Negation — `-c` lowers to this: −(a + bi) = (−a) + (−b)i. (Unary minus on
-    /// a complex routes here; complex has no C++ unary `operator-`.)
+    /// Returns −(a + bi); unary `-c` calls it.
+    ///
+    /// Fails:   never.
     METHOD negate() RETURNS complex {
         number rp = 0 - .re
         number ip = 0 - .imag
         RETURN (rp + ip im)
     }
 
-    /// Division: (a + bi)/(c + di) = [(ac + bd) + (bc − ad)i] / (c² + d²).
-    /// Both components are scaled by the real denominator |other|². With integer
-    /// components this follows `number`'s truncating integer `/`; float-component
-    /// complexes divide exactly — use those when an exact quotient is wanted.
+    /// Divides: (a + bi)/(c + di) = [(ac + bd) + (bc − ad)i] / (c² + d²).
+    ///
+    /// Returns: with integer components, number's truncating `/`; use float components
+    ///          for an exact quotient.
+    /// Fails:   PANIC MathError when other is zero and every component is an integer.
     OPERATOR /(complex other) RETURNS complex {
         number denom = other.re * other.re + other.imag * other.imag
         number rp = (.re * other.re + .imag * other.imag) / denom
@@ -138,11 +133,12 @@ PRIMITIVE Complex {
         RETURN (rp + ip im)
     }
 
-    /// Power (`^`). An exponent that is a non-negative whole number with no
-    /// imaginary part multiplies exactly, by squaring, so a Gaussian integer stays
-    /// one: `(3 + 4im)^2` is `(-7 + 24im)`. Any other exponent w takes the principal
-    /// value exp(w · ln z), computed in float64. Zero to a power that is not a
-    /// positive real has no value, and PANICs MathError, as `^`'s overflow does.
+    /// Raises this value to the power other.
+    ///
+    /// Returns: for a non-negative whole exponent, the exact product by repeated squaring,
+    ///          so `(3 + 4im)^2` is `-7 + 24im`; otherwise the principal value exp(w · ln z)
+    ///          in float64.
+    /// Fails:   PANIC MathError when this is zero and other is not a positive real or zero.
     OPERATOR ^(complex other) RETURNS complex {
         IF (other.imag == 0) AND (other.re->kind() != NumberKind.FLOAT) THEN {
             IF other.re AS int64 THEN {

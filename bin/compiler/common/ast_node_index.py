@@ -1,14 +1,15 @@
-# compiler/common/ast_node_index.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/ast_node_index.py — one reflective walk over a program, queried by every pass
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The node index: ONE reflective walk over a program, queried by every pass.
 
-Each analyzer pass used to walk the AST itself, and each walker decided for itself
-which bodies to descend into — which is where the omissions came from (Phase 7 of
-11 of the compiler stage restructure; experiments E25b and W4-1). The index walks
+A pass that walks the AST itself decides for itself which bodies to descend into,
+and that is where omissions come from. The index walks
 once and records, for every reachable node: its kind, its parent, the parent's
 field that holds it, its position in that field's list, its enclosing declaration
 chain, and its source file. A pass asks for the nodes of a kind and DECLARES where
@@ -54,7 +55,7 @@ EXCLUDED_FIELDS = frozenset(
         ("Program", "module_rules_held"),
         ("VarDecl", "name_ref"),  # a lexer Token (a dataclass leaf), not an AST child
         # The chosen INIT's own parameter TypeRefs, stamped on the call by a check: they
-        # belong to the callee's declaration, not the caller's (Phase 8 of 11, step 3).
+        # belong to the callee's declaration, not the caller's.
         ("CreateExpr", "resolved_init_params"),
         ("SuperInitStmt", "resolved_init_params"),
         ("PanicStmt", "resolved_init_params"),

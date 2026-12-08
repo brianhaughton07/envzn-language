@@ -1,10 +1,12 @@
-# compiler/common/diagnostic_json.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/diagnostic_json.py — LSP-shaped JSON for `--diagnostics=json`
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
-"""LSP-`Diagnostic`-shaped JSON for `--diagnostics=json` — #15 Phase 4 (S3).
+"""LSP-`Diagnostic`-shaped JSON for `--diagnostics=json`.
 
 The oracle/LSP boundary. An LSP `Diagnostic` and a rustc-class terminal
 diagnostic are the same richer shape, so this serializes the record the
@@ -23,7 +25,7 @@ TWO UTF-16 units, so any line containing one shifts every column after it.
 Converting needs the source LINE, not just the number — which is why the source
 provider is a dependency of the JSON path and not only of the pretty renderer.
 
-Measured on a real line (spike 6): code-point 30 · UTF-16 31 · display 39.
+Measured on a real line: code-point 30 · UTF-16 31 · display 39.
 """
 
 from __future__ import annotations
@@ -96,7 +98,7 @@ def record(
 
     The core keys are exactly the LSP ones so an editor needs no translation;
     everything Envzn-specific is namespaced under `evzn.` in `data`, which LSP
-    defines as opaque passthrough. That split is what lets the #30 LSP be a thin
+    defines as opaque passthrough. That split is what lets the LSP be a thin
     adapter rather than a mapping layer.
     """
     start = _pos(path, line, col)

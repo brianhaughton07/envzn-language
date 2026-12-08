@@ -1,6 +1,6 @@
 {
   "name": "ENVZN",
-  "version": "8.1.5+264",
+  "version": "9.2.1+272",
   "target": "shared_library",
   "allows-foreign": true,
   "foreign": {

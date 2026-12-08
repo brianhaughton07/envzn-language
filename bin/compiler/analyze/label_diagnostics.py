@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/label_diagnostics.py — #69 LABEL: the rules that keep it structured.
+# compiler/analyze/label_diagnostics.py — LABEL: the rules that keep it structured.
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
@@ -19,7 +19,7 @@
 #             collide with an in-scope variable or parameter          -> E4038
 #
 #   Rule 8 is deliberately STRICTER than the block scoping rule 1 gives the
-#   label itself (Brian, 2026-08-18). A label's EXTENT is still just the block it
+#   label itself. A label's EXTENT is still just the block it
 #   prefixes, and a jump still reaches only a lexically enclosing label — a
 #   BREAK can never land in another method. But the NAME is claimed for the whole
 #   class file, so `scan` may not appear on two loops even in different methods.
@@ -29,7 +29,7 @@
 #   Rule 3 (unwinding runs every destructor and every CLEANUP) is NOT enforced
 #   here: it is discharged by the lowering. `CLEANUP` compiles to a real C++
 #   destructor, and a `goto` out of a scope runs destructors in reverse
-#   declaration order — measured in Phase 0 rather than assumed.
+#   declaration order — measured rather than assumed.
 #
 #   Rule 5 exists BECAUSE Envzn's concurrency is block-structured. In Go, Java,
 #   Rust and Swift the concurrent body is a function literal, so an outer label
@@ -37,7 +37,7 @@
 #   `PARALLEL { … }` is a block nested in the enclosing method, so the label IS
 #   in scope and the prohibition has to be explicit.
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.analyze.label_diagnostics — enforce the #69 LABEL rules."""
+"""compiler.analyze.label_diagnostics — enforce the LABEL rules."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ from compiler.common.ast_node_index import group_by_node
 from compiler.analyze.control_flow_scope import body_owner, index_for, owner_class
 
 # Statement types that OPEN a boundary a labelled jump may not cross (rule 5).
-_BOUNDARY = {"ConcurrentStmt": "concurrent", "ParallelStmt": "parallel"}
+_BOUNDARY = {"ConcurrentStmt": "concurrent", "ParallelStmt": "parallel", "LambdaExpr": "lambda"}
 # Nodes carrying a label, by construction of parse_label_stmt.
 _LOOPY = {
     "ForStmt",
@@ -63,11 +63,20 @@ _LOOPY = {
 
 
 def _loc(node, src):
-    """The location triple every report here shares. Deliberately does NOT take
-    the code: run_diagnostic_protocol CHECK E counts `report_*` calls whose code
-    is a VARIABLE, because CHECK B can only validate literals against the
-    catalog. A helper that forwarded the code would hide all five of this pass's
-    diagnostics from that check at once."""
+    """Does:    builds the location triple every report in this pass shares.
+    When:    diagnose_labels, before each report.
+    Expects: node: the AST node reported. src: the fallback source file.
+    Returns: `(file, line, col)`: the node's own source file, else `src`; its line and column, 0
+             when it has none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Deliberately does NOT take the code: run_diagnostic_protocol CHECK E counts
+    `report_*` calls whose code is a VARIABLE, because CHECK B can only validate
+    literals against the catalog. A helper that forwarded the code would hide all
+    five of this pass's diagnostics from that check at once.
+    """
     return (
         (getattr(node, "source_file", "") or src),
         getattr(node, "line", 0),
@@ -93,8 +102,15 @@ _LABEL_DECLARERS = tuple(
 
 
 def _path_to_member(index, entry, member):
-    """(entry, parent_entry) links from `entry` up to (not past) `member`,
-    innermost first."""
+    """Does:    lists the (entry, parent entry) links from a node up to, not past, the body that
+             owns it.
+    When:    _lexical_state.
+    Expects: index: the node index. entry: the starting node's entry. member: the owning body node.
+    Returns: the links, innermost first; a link's parent entry is None at the index root.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     links = []
     cur = entry
     while cur is not None and cur.node is not member:
@@ -105,10 +121,21 @@ def _path_to_member(index, entry, member):
 
 
 def _lexical_state(index, entry, member):
-    """What the old recursive walk carried down to `entry`: the live labels
-    (name -> names-a-LOOP, innermost wins), whether a FINALLY body encloses it,
-    the innermost crossing-forbidden boundary, and the in-scope ordinary names
-    (parameters + VarDecls that precede the path in each enclosing block)."""
+    """Does:    reads off the parent chain what the old recursive walk carried down to a node: the
+             live labels, whether a FINALLY body encloses it, the innermost crossing-forbidden
+             boundary, and the in-scope ordinary names.
+    When:    diagnose_labels, judging a labelled jump and a label declaration.
+    Expects: index: the node index. entry: the jump's or declarer's entry. member: the owning body
+             node.
+    Returns: `(live, in_finally, boundary, names)`. live: label name -> True when it names a LOOP,
+             the innermost winning, the entry's own label left out. in_finally: True inside a
+             FINALLY body. boundary: "concurrent", "parallel" or "lambda" for the innermost
+             CONCURRENT/PARALLEL block or LAMBDA, else None. names: the member's parameters plus the VarDecls
+             that precede the path in each enclosing block.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     links = _path_to_member(index, entry, member)
     live: dict = {}
     in_finally = False
@@ -151,8 +178,33 @@ _LOOP_KINDS = frozenset(
 )
 
 
+def _labels_nd_for(index, entry, label: str) -> bool:
+    """Does:    tests whether the nearest enclosing statement carrying `label` is an N-D FOR
+             (`FOR (i, j) IN grid`).
+    When:    diagnose_labels, before refusing a `CONTINUE <label>` whose label is no loop.
+    Expects: index: the node index. entry: the CONTINUE's entry. label: its label.
+    Returns: True when that statement is an NdForEachStmt; False otherwise, or when no
+             enclosing statement carries the label.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
+    for anc in index.ancestors(entry):
+        if getattr(anc.node, "label", None) == label:
+            return type(anc.node).__name__ == "NdForEachStmt"
+    return False
+
+
 def _in_a_loop(index, entry, member) -> bool:
-    """Is there a loop between `entry` and its body's owner (no LAMBDA between)?"""
+    """Does:    tests whether a loop encloses a node within its own body, with no LAMBDA between.
+    When:    diagnose_labels, for an unlabelled CONTINUE.
+    Expects: index: the node index. entry: the node's entry. member: the owning body node.
+    Returns: True when a loop is reached first; False when the owner or a LAMBDA is reached first,
+             or there is no such ancestor.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for anc in index.ancestors(entry):
         if anc.node is member or type(anc.node).__name__ == "LambdaExpr":
             return False
@@ -162,7 +214,17 @@ def _in_a_loop(index, entry, member) -> bool:
 
 
 def _vouch(program, node, claim_name: str) -> None:
-    """The positive branch (Phase 9 of 11, step 4), where the claim is owed."""
+    """Does:    records a label proof (the positive branch), only where the
+             verdict ledger owes it.
+    When:    diagnose_labels, for LABEL_NAMES_LOOP and LABEL_WELLFORMED.
+    Expects: program: the analyzed Program. node: the jump or declarer. claim_name: an obligation's
+             name in acceptance.obligations.
+    Returns: nothing.
+    Mutates: the program's proofs (acceptance.proof.vouch).
+    Fails:   does nothing when the program has no ledger or the ledger does not owe that claim for
+             that node.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(node) or not ledger.entry_of(node).owes(claim_name):
         return
@@ -173,16 +235,29 @@ def _vouch(program, node, claim_name: str) -> None:
 
 
 def diagnose_labels(program, src: str = "", index=None) -> None:
-    """Entry point. Two passes per class, because the two halves of rule 8 have
-    different extents: name uniqueness is CLASS-WIDE, jump resolution is LEXICAL.
+    """Does:    enforces the LABEL rules: a label name is unique in its class and clashes with
+             no in-scope variable or parameter (E4038); a labelled BREAK/CONTINUE names an enclosing
+             label (E4023), crosses no CONCURRENT/PARALLEL boundary (E4036) and leaves no FINALLY
+             body (E4037); a labelled CONTINUE names a loop (E4035).
+    When:    the analyzer pipeline's labels pass (pipeline_definition).
+    Expects: program: the analyzed Program. src: the source file, or "". index: the shared node
+             index, or None to build one.
+    Returns: nothing.
+    Mutates: records LABEL_NAMES_LOOP and LABEL_WELLFORMED proofs the verdict ledger owes.
+    Fails:   reports nothing when no CES engine is active; a label or jump outside any executable
+             body is not checked.
+    Errors:  E4038, E4023, E4036, E4037, E4035, each an error that fails the build. report_error
+             stops the pass, so the first finding ends it (RecoverableError below the --max-errors
+             cap, SystemExit at it).
 
-    Phase 7 of 11, step 3: the label declarations and the jumps come from the
-    node index — every executable body (METHODs, INITs, CONVERSIONS operators,
-    CLEANUP), every block within it. The lexical state each rule needs is read
-    off the parent chain instead of being threaded down a walk. The old walker
-    named six block fields that no AST node has and missed the four that hold
-    IF/ELSE-IF/MATCH/RECOVER bodies, so a label or a jump inside any of them was
-    never checked."""
+    Two passes per class, because the two halves of rule 8 have different extents: name
+    uniqueness is CLASS-WIDE, jump resolution is LEXICAL.
+
+    The label declarations and the jumps come from the node index — every executable body
+    (METHODs, INITs, CONVERSIONS operators, CLEANUP), every block within it, IF/ELSE-IF/MATCH/
+    RECOVER bodies included. The lexical state each rule needs is read off the parent chain
+    instead of being threaded down a walk.
+    """
     index = index_for(program, index, src)
     events = index.nodes_of_kind((*_JUMPS, *_LABEL_DECLARERS))
     class_events_all = []
@@ -240,6 +315,18 @@ def diagnose_labels(program, src: str = "", index=None) -> None:
                 elif boundary is not None:
                     _f, _l, _c = _loc(st, src)
                     ces._ces.report_error(4036, _f, _l, _c, at=st, situation=boundary)
+                elif kind == "ContStmt" and not live[lbl] and _labels_nd_for(index, e, lbl):
+                    # The label does name a loop; continuing one is not built yet.
+                    _f, _l, _c = _loc(st, src)
+                    ces._ces.report_error(
+                        4035,
+                        _f,
+                        _l,
+                        _c,
+                        at=st,
+                        situation="nd_for",
+                        detail=f"`{lbl}` is an N-D FOR; `BREAK {lbl}` works, CONTINUE does not yet",
+                    )
                 elif kind == "ContStmt" and not live[lbl]:
                     _f, _l, _c = _loc(st, src)
                     ces._ces.report_error(4035, _f, _l, _c, at=st)
@@ -268,103 +355,3 @@ def diagnose_labels(program, src: str = "", index=None) -> None:
                 ces._ces.report_error(
                     4038, _f, _l, _c, at=st, detail=f"`{own}` is already an in-scope name"
                 )
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walker this pass used before
-# the node index (compiler stage restructure, Phase 7 of 11, step 3). Replaced,
-# not merely unused: the pass now reads its statements from `ctx.node_index`
-# (common/ast_node_index) scoped by `analyze/control_flow_scope`. Kept, commented
-# out, until a clean full-suite run — then removed on Brian's call
-# (comment-out-before-delete).
-#
-#     def _child_blocks(st):
-#         """Every statement list this node owns, whatever kind it is."""
-#         for attr in ("body", "else_body", "then_body", "finally_body",
-#                      "recover_body", "catch_body"):
-#             v = getattr(st, attr, None)
-#             if isinstance(v, list):
-#                 yield attr, v
-#         for attr in ("arms", "cases", "recovers", "catches", "branches"):
-#             for arm in (getattr(st, attr, None) or ()):
-#                 b = getattr(arm, "body", None)
-#                 if isinstance(b, list):
-#                     yield attr, b
-#
-#     def _walk(stmts, live, src, in_finally=False, boundary=None, names=None):
-#         """`live` maps an enclosing label name -> True when it names a LOOP.
-#         `boundary` is the innermost crossing-forbidden construct, or None.
-#         `names` is the set of ordinary in-scope names, for the collision rule."""
-#         names = names if names is not None else set()
-#         for st in stmts or ():
-#             if st is None:
-#                 continue
-#             kind = type(st).__name__
-#
-#             if kind == "VarDecl" and getattr(st, "name", None):
-#                 names.add(st.name)
-#
-#             if kind in ("BreakStmt", "ContStmt"):
-#                 lbl = getattr(st, "label", None)
-#                 if lbl is not None and ces._ces:
-#                     if in_finally:
-#                         _f, _l, _c = _loc(st, src)
-#                         ces._ces.report_error(4037, _f, _l, _c, at=st)
-#                     elif lbl not in live:
-#                         # Not lexically enclosing. A label that exists elsewhere in
-#                         # the method is the same error as one that does not exist at
-#                         # all — enclosure is the property, not existence.
-#                         _f, _l, _c = _loc(st, src)
-#                         ces._ces.report_error(4023, _f, _l, _c, at=st)
-#                     elif boundary is not None:
-#                         _f, _l, _c = _loc(st, src)
-#                         ces._ces.report_error(4036, _f, _l, _c, at=st,
-#                                               situation=boundary)
-#                     elif kind == "ContStmt" and not live[lbl]:
-#                         _f, _l, _c = _loc(st, src)
-#                         ces._ces.report_error(4035, _f, _l, _c, at=st)
-#
-#             # A node's `label` means two different things depending on the node:
-#             # on a loop or block it DECLARES the label; on BREAK/CONTINUE it NAMES a
-#             # target. Only the first opens a scope — reading a jump as a declaration
-#             # made every `BREAK scan` collide with the `LABEL scan` enclosing it.
-#             own = None if kind in ("BreakStmt", "ContStmt") else getattr(st, "label", None)
-#             inner_live = live
-#             if own is not None:
-#                 # label-vs-VARIABLE/PARAMETER only. Label-vs-label duplicates are
-#                 # class-wide and reported in pass (1), so checking `live` here too
-#                 # would double-report every nested reuse.
-#                 if own in names and ces._ces:
-#                     _f, _l, _c = _loc(st, src)
-#                     ces._ces.report_error(4038, _f, _l, _c, at=st,
-#                                           detail=f"`{own}` is already an in-scope name")
-#                 inner_live = dict(live)
-#                 inner_live[own] = kind in _LOOPY
-#
-#             inner_boundary = _BOUNDARY.get(kind, boundary)
-#             for attr, block in _child_blocks(st):
-#                 _walk(block, inner_live, src,
-#                       in_finally=(in_finally or attr == "finally_body"),
-#                       boundary=inner_boundary, names=set(names))
-#
-#     def _bodies(cls):
-#         init = getattr(cls, "init", None)
-#         if init is not None:
-#             yield init, getattr(init, "body", None)
-#         for m in (getattr(cls, "methods", None) or ()):
-#             yield m, getattr(m, "body", None)
-#         for extra in (getattr(cls, "extra_inits", None) or ()):
-#             yield extra, getattr(extra, "body", None)
-#
-#     def _collect_labels(stmts, out):
-#         """Every label DECLARED in this subtree, in source order. A BREAK/CONTINUE
-#         `label` names a target and is not a declaration, so it is skipped."""
-#         for st in stmts or ():
-#             if st is None:
-#                 continue
-#             kind = type(st).__name__
-#             if kind not in ("BreakStmt", "ContStmt"):
-#                 own = getattr(st, "label", None)
-#                 if own is not None:
-#                     out.append((own, st))
-#             for _attr, block in _child_blocks(st):
-#                 _collect_labels(block, out)

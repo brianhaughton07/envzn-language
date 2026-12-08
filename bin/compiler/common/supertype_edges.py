@@ -6,19 +6,18 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Phase 8 of 11 of the compiler stage restructure, step 5. Every ClassDecl carries
-# its supertype edges twice: as strings (`extends`, `implements`) and as TypeRefs
-# (`extends_ref`, `implements_refs`); an InterfaceDecl carries `extends` and
-# `extends_refs`. The strings fuse what the refs keep apart — a templated parent is
-# `Holder<T>`, a qualified one `columns::IColumn` — so an edge minted from a string
-# named no declared type and carried no module (1,508 of them corpus-wide,
-# experiment W4-5). The universe, the analyzer's hierarchy and the IR builder read
-# the edges through this module instead.
+# Every ClassDecl carries its supertype edges twice: as strings (`extends`,
+# `implements`) and as TypeRefs (`extends_ref`, `implements_refs`); an InterfaceDecl
+# carries `extends` and `extends_refs`. The strings fuse what the refs keep apart — a
+# templated parent is `Holder<T>`, a qualified one `columns::IColumn` — so an edge
+# minted from a string names no declared type and carries no module. The universe,
+# the analyzer's hierarchy and the IR builder read the edges through this module
+# instead.
 #
-# No string fallback. W4-5 measured zero declarations whose string edge lacked a
-# matching ref, so a missing ref is a compiler defect: it is raised, naming the
-# declaration and its place, rather than answered from the string.
-#
+# No string fallback. Every declaration's string edge has a matching ref, so a
+# missing ref is a compiler defect: it is raised, naming the declaration and its
+# place, rather than answered from the string.
+# ────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -30,9 +29,9 @@ if TYPE_CHECKING:
     from compiler.common.ast_nodes import ClassDecl, InterfaceDecl, TypeRef
 
 
-# A type's identity in the analyzer (Phase 8 of 11, step 6b): its bare name and the
-# module that declares it, or None when no module is known (an unresolved or
-# forward-declared name). It replaces the joined `ns::Name` spelling as a key.
+# A type's identity in the analyzer: its bare name and the module that declares it,
+# or None when no module is known (an unresolved or forward-declared name). It is the
+# key, never the joined `ns::Name` spelling.
 TypeKey = tuple[str, "str | None"]
 
 
@@ -161,9 +160,9 @@ def qualified_edge_name(reference: "TypeRef") -> str:
     return f"{namespace}::{reference.name}" if namespace else reference.name
 
 
-# ── Phase 8 of 11, step 6a: the readers every other module uses ──────────────
-# Step 6a moved every remaining reader of the fused strings onto the refs; these
-# are the shared shapes those readers needed, one definition each.
+# ── the readers every other module uses ──────────────────────────────────────
+# Every reader of supertype edges reads the refs, never the fused strings; these
+# are the shared shapes those readers need, one definition each.
 
 
 def render_edge(reference: "TypeRef", brackets: str = "<>") -> str:
@@ -171,8 +170,8 @@ def render_edge(reference: "TypeRef", brackets: str = "<>") -> str:
              depth.
     When:    driver/headers_writer (`.headers`), support._iter_class_name_refs,
              receiver_diagnostics, value_class_diagnostics, singleton_diagnostics,
-             oop_diagnostics._render_ref, expr_diagnostics._resolve_super_init and
-             templates/substitute._edge_str; itself, for each argument.
+             oop_diagnostics._render_ref and expr_diagnostics._resolve_super_init; itself, for
+             each argument.
     Expects: reference: a TypeRef. brackets: the opening and closing characters, "<>" by
              default or "[]".
     Returns: by default the parser's fused spelling (`decl_method._consume_parent_generic_args`),
@@ -284,8 +283,6 @@ def edge_table_key(declaration, reference: "TypeRef", tables) -> TypeKey:
     Fails:   answers a module of None when the tables carry no declaring-module facts and
              `declared_in` does not know the name.
     Errors:  none of its own; an error in supertype_edge_id propagates.
-
-    Before Phase 8 step 6b this returned a joined `ns::Name` table key.
     """
     # Imported here: type_resolution imports this module at its top.
     from compiler.common.type_resolution import supertype_edge_id

@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/templates/substitute.py — template -> concrete AST (#76 §6.3).
+# compiler/analyze/templates/substitute.py — template -> concrete AST.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,9 +8,9 @@
 # Module:   compiler.analyze.templates.substitute
 #
 # WHY THIS RUNS ON THE AST, PRE-build_ir. A template body does not merely LACK
-# ownership information — it carries WRONG information. §6.5 diffed a substituted
-# template against a hand-written concrete twin and the substantive differences
-# are exactly the memory-safety facts:
+# ownership information — it carries WRONG information. Diffing a substituted
+# template against a hand-written concrete twin shows that the substantive
+# differences are exactly the memory-safety facts:
 #
 #     value_shape   VALUE -> BORROW      a representation stamp
 #     is_move       False -> True        an OWNERSHIP verdict
@@ -26,7 +26,7 @@
 # all three right BY CONSTRUCTION. The memory-safety walk then needs no generic
 # handling at all: an instantiated class is an ordinary class.
 #
-# And note the trap §6.5 names: for `T := int32` all three methods AGREE. The
+# And note the trap: for `T := int32` all three methods AGREE. The
 # easy configuration hides the bug, which is why the fixtures must include a heap
 # class and not only a primitive.
 #
@@ -48,23 +48,33 @@ import copy as _copy
 from compiler.common import ast_nodes as ast
 from compiler.common import primitives
 from compiler.common.ast_nodes import restamp_nids as _restamp
-from compiler.common.supertype_edges import render_edge
+# DEAD-CANDIDATE 2026-12-03 — imported only by _edge_str, retired below:
+# from compiler.common.supertype_edges import render_edge
 
 
 def _replace(node, **changes):
-    """`dataclasses.replace` that keeps a node's NON-FIELD attributes. Passes mark
-    declarations with plain attributes — serde's `SERDE_SYNTH` on an injected
-    `toJson()` (empty body, `build_ir` supplies it) — and `replace` rebuilds through
-    `__init__`, which drops them: the instance's `toJson` lost its marker and
-    definite-return reported E1119 (genericCloneInheritanceSmoke, flag-on).
+    """Does:    `dataclasses.replace` that keeps a node's NON-FIELD attributes and its `nid`.
+    When:    every rebuild in this file (substitute_typeref, _subst_tree, _resolve_when_arms,
+             instantiate).
+    Expects: node: a dataclass AST node. changes: the fields to replace.
+    Returns: the rebuilt node.
+    Mutates: nothing outside the new node.
+    Fails:   never.
+    Errors:  none of its own; a TypeError from dataclasses.replace for an unknown field
+             propagates.
 
-    It also keeps the node's `nid`. An expression's nid is a FIELD, which `replace`
-    copies; every other node's nid is an ATTRIBUTE stamped by `__init__` (Phase 7
-    of 11, step 17), so `replace` gave the rebuilt node a fresh one. The rebuilt
-    node stands for the same template node, and `restamp_nids` records whatever nid
-    it holds as its origin — so a fresh nid cut a declaration or statement off from
-    the template, and the verdict ledger counted it once per instance (step 20).
-    The node it replaces is discarded, so the nid stays unique."""
+    Passes mark declarations with plain attributes (serde's `SERDE_SYNTH` on an injected
+    `toJson()`: empty body, `build_ir` supplies it), and `replace` rebuilds through
+    `__init__`, which drops them: the instance's `toJson` lost its marker and definite-return
+    reported E1119 (genericCloneInheritanceSmoke, flag-on).
+
+    It also keeps the node's `nid`. An expression's nid is a FIELD, which `replace` copies;
+    every other node's nid is an ATTRIBUTE stamped by `__init__`, so
+    `replace` gave the rebuilt node a fresh one. The rebuilt node stands for the same template
+    node, and `restamp_nids` records whatever nid it holds as its origin, so a fresh nid cut a
+    declaration or statement off from the template, and the verdict ledger counted it once
+    per instance. The node it replaces is discarded, so the nid stays unique.
+    """
     out = dataclasses.replace(node, **changes)
     names = {f.name for f in dataclasses.fields(node)}
     for k, v in vars(node).items():
@@ -74,6 +84,14 @@ def _replace(node, **changes):
 
 
 def _deepcopy(node):
+    """Does:    deep-copies a node.
+    When:    instantiate, substitute_typeref, _qualified_from; templates/methods.
+    Expects: node: any AST value.
+    Returns: an independent deep copy; nids are copied, not restamped.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return _copy.deepcopy(node)
 
 
@@ -98,18 +116,29 @@ _STRUCTURAL_FIELDS = (
 # binding. Copying them from the binding turned `REFERENCE T` under `T := int32`
 # into a plain `int32`: `is_reference` was overwritten with the binding's False.
 # That is a borrow silently demoted to a value — the exact VALUE-where-the-truth-
-# is-BORROW error §6.5 measures, manufactured by the substituter itself. Caught
+# is-BORROW error, manufactured by the substituter itself. Caught
 # by testing `REFERENCE T` rather than only `T` and `T[]`.
 _BINDING_SITE_FIELDS = (
     "is_reference",
     "is_mutable_reference",
     "is_optional",
     "is_storage",
-    "is_brace",
-)  # is_brace: DEAD-CANDIDATE 2026-10-13, never set (see ast_nodes)
+    # DEAD-CANDIDATE 2026-12-03 — TypeRef.is_brace is retired: no node ever set it, so this
+    # entry copied nothing. Remove after a clean full run:
+    # "is_brace",
+)
 
 
 def _has_shape(t) -> bool:
+    """Does:    tests whether a TypeRef carries an array shape: `T[]`, a fixed `T[N]`, an N-D
+             array or a pre-sized `T[N+]`.
+    When:    substitute_typeref, _underlying_name, _select_when_arm; templates/diagnostics.
+    Expects: t: a TypeRef or similar.
+    Returns: True when any shape modifier is set.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return bool(
         getattr(t, "is_array", False)
         or getattr(t, "fixed_dims", None)
@@ -135,24 +164,17 @@ class SubstResult:
     undecided: tuple[str, ...] = ()  # WHEN arms / shapes left unresolved
 
 
-# DEAD-CANDIDATE 2026-10-14 — the `ENVZN$Array[int32]` name, replaced by the §9 type
-# symbol (`analyze/templates/names.mangled_name`, Phase 2 of the template-monomorphization
-# plan). Its last caller was `instantiate` above. Remove after a clean full-suite run.
-# def mangled_name(module: str | None, template: str, args) -> str:
-#     """`ENVZN$Array[int32]` — the mangled form used AS the in-memory name (§6.3).
-#
-#     Nothing lexes an in-memory name, so the mangled form can be the name itself.
-#     E1033 is a LEXER rule and does not apply here, and because no user identifier
-#     can contain `$` or `[`, the name is collision-proof BY CONSTRUCTION against
-#     E9010 (duplicate type names) and E9040 (unshadowable kernel names).
-#     Diagnostics then print `Array[int32]` — readable for free.
-#     """
-#     head = f"{module}${template}" if module else template
-#     return f"{head}[{','.join(args)}]"
-
-
 def render_arg(t) -> str:
-    """A readable rendering of one type argument, for the name and diagnostics."""
+    """Does:    renders one type argument readably, for the instance's recorded arguments and
+             diagnostics: its name, its type arguments, and its shape (`[_,_]`, `[3]`, `[]`).
+    When:    instantiate, substitute_typeref's undecided notes, fixpoint's skipped record;
+             tests/test_templates_substitute.py.
+    Expects: t: a TypeRef or similar.
+    Returns: the rendering; "?" for a value with no name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     base = getattr(t, "name", "?")
     if getattr(t, "params", None):
         base += "[" + ",".join(render_arg(p) for p in t.params) + "]"
@@ -166,7 +188,15 @@ def render_arg(t) -> str:
 
 
 def _is_plain_array(t) -> bool:
-    """A growable 1-D `T[]` (an `EvArray`) — not fixed, pre-sized, N-D or optional."""
+    """Does:    tests whether a TypeRef is a growable 1-D `T[]` (an `EvArray`): not fixed,
+             pre-sized, N-D or optional.
+    When:    substitute_typeref, for an array of arrays.
+    Expects: t: a TypeRef or similar.
+    Returns: True for such an array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         bool(getattr(t, "is_array", False))
         and not getattr(t, "fixed_dims", None)
@@ -177,11 +207,27 @@ def _is_plain_array(t) -> bool:
 
 
 def substitute_typeref(t, binding: dict, undecided: list):
-    """Return `t` with any bound type parameter replaced, SHAPE PRESERVED.
+    """Does:    replaces a bound type parameter in `t`, SHAPE PRESERVED: the occurrence keeps
+             every shape modifier and binding-site flag it had; only the nominal identity
+             (`name`, `namespace`, `params`) comes from the binding.
+    When:    _subst_tree, for every TypeRef; tests/test_templates_substitute.py,
+             tests/test_templates_nested_array.py.
+    Expects: t: any value; only a TypeRef is changed. binding: type-parameter name -> bound
+             TypeRef. undecided: the list to note what cannot be composed.
+    Returns: the substituted TypeRef (a new node), or `t` itself when nothing changed. A bare
+             `T` takes the binding's structural shape too; a `T[]` bound to a growable `int32[]`
+             becomes an array of arrays. The result records the type parameter it was
+             written as (`_type_parameter`), for EMPTY as that type's default (I.D.iv).
+    Mutates: `undecided`.
+    Fails:   leaves `t` unchanged, noted in `undecided`, when two shapes would compose
+             (`T[N]` with `T := int32[]`) or a bracket on `T` meets a binding with type
+             arguments: recorded rather than guessed.
+    Errors:  never.
 
-    The occurrence keeps every shape modifier it had; only the nominal identity
-    (`name`, `namespace`, `params`) comes from the binding. That asymmetry is the
-    whole of the 24-field trap: `T[]` under `T:=int32` must become `int32[]`.
+    That asymmetry is the whole of the 24-field trap (see the header): `T[]` under
+    `T:=int32` must become `int32[]`. A runtime adjective that is part of the bound type's
+    NAME travels with it: `T := UNSAFE.HANDLE` is the name `HANDLE` carrying UNSAFE
+    (I.I.viii(b)).
     """
     if not isinstance(t, ast.TypeRef):
         return t
@@ -200,7 +246,7 @@ def substitute_typeref(t, binding: dict, undecided: list):
         return t
 
     if _is_plain_array(t) and _is_plain_array(bound):
-        # `T[]` where `T := int32[]` — an array whose element is `int32[]` (#435).
+        # `T[]` where `T := int32[]` — an array whose element is `int32[]`.
         # The one composition with a meaning today: both are the growable 1-D
         # `EvArray`, so the result is `EvArray` of `EvArray`. The occurrence keeps
         # its binding-site flags (REFERENCE, …); the head mirrors the element's.
@@ -256,17 +302,27 @@ def substitute_typeref(t, binding: dict, undecided: list):
     # Provenance, as `_nid_provenance` is: the type parameter this occurrence was
     # written as (`V`, `K[]`'s `K`). An attribute, never a field — it changes no
     # equality and no emit. `EMPTY` into a slot written as a type parameter is that
-    # type's default (I.D.iv, gh #423), so the proof of an instance reads it here.
+    # type's default (I.D.iv), so the proof of an instance reads it here.
     vars(out)["_type_parameter"] = t.name
     return out
 
 
 def _subst_tree(node, binding: dict, undecided: list, depth: int = 0):
-    """Rebuild `node` with every `TypeRef` substituted. Reflective, bottom-up.
+    """Does:    rebuilds `node` with every TypeRef substituted, bottom-up, and points a WHEN
+             whose target is a type parameter (`WHEN held IS T`) at the type the instance
+             bound (before this it stayed `T`, and run 2 refused it, E1104).
+    When:    instantiate; templates/methods, for generic-method instances.
+    Expects: node: an AST value. binding: type-parameter name -> bound TypeRef. undecided:
+             the list for substitute_typeref's notes. depth: the recursion depth.
+    Returns: the rebuilt node; the same object where nothing changed; scalars and None as
+             they are.
+    Mutates: `undecided`.
+    Fails:   stops descending past depth 90, returning the node unchanged.
+    Errors:  never.
 
-    Reflective over `dataclasses.fields` for the same reason the site stamper is:
-    a node type added later is traversed with nobody editing this file. A
-    hand-written visitor here would silently skip whatever it had not been taught.
+    Reflective over `dataclasses.fields` for the same reason the site stamper is: a node type
+    added later is traversed with nobody editing this file. A hand-written visitor here would
+    silently skip whatever it had not been taught.
     """
     if node is None or isinstance(node, (str, bytes, int, float, bool)) or depth > 90:
         return node
@@ -314,11 +370,17 @@ def _subst_tree(node, binding: dict, undecided: list, depth: int = 0):
 
 
 def _underlying_name(t) -> str | None:
-    """What `_ev_underlying_t<T>` names for a bound argument, in the vocabulary the
-    predicates compare: a primitive's C++ type — so aliases compare equal, as
-    `std::is_same_v` does — or a class / interface's own name. None for a shaped
-    bound: an array lowers to a hand-written array template that no WHEN
-    predicate matches."""
+    """Does:    names what `_ev_underlying_t<T>` names for a bound argument, in the vocabulary
+             the WHEN predicates compare: a primitive's C++ type (so aliases compare equal, as
+             `std::is_same_v` does) or a class / interface's own name.
+    When:    _select_when_arm.
+    Expects: t: the bound TypeRef.
+    Returns: the name; None for a shaped bound (an array lowers to a hand-written array
+             template that no WHEN predicate matches) or one with no name.
+    Mutates: nothing.
+    Fails:   returns None in those cases.
+    Errors:  never.
+    """
     if _has_shape(t):
         return None
     name = getattr(t, "name", "") or ""
@@ -328,11 +390,19 @@ def _underlying_name(t) -> str | None:
 
 
 def _is_base_of(hierarchy, base: str, x: str) -> bool:
-    """`std::is_base_of_v<base, x>` over the declared edges: `x` is `base`; a class
-    whose EXTENDS chain reaches it; a class (or ancestor) implementing `base` or an
-    interface that extends it; or an interface extending it. The hierarchy's
-    `class_implements_interface` alone is not this — it deliberately skips
-    interface-EXTENDS, which C++ inheritance does not."""
+    """Does:    `std::is_base_of_v<base, x>` over the declared edges: `x` is `base`; a class whose
+             EXTENDS chain reaches it; a class (or ancestor) implementing `base` or an
+             interface that extends it; or an interface extending it.
+    When:    _select_when_arm; qualifier_licence._reaches_cloneable.
+    Expects: hierarchy: the type hierarchy. base: the base's name. x: the tested name.
+    Returns: True in any of those cases.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The hierarchy's `class_implements_interface` alone is not this: it deliberately skips
+    interface-EXTENDS, which C++ inheritance does not.
+    """
     if hierarchy.class_is_or_extends(x, base):
         return True
     for c in (x, *hierarchy.class_ancestors(x)):
@@ -342,10 +412,16 @@ def _is_base_of(hierarchy, base: str, x: str) -> bool:
 
 
 def _group_direct_members(name: str, symbols) -> list | None:
-    """A GROUP's DIRECT members, or None if `name` is not a group — the list the
-    emitter tests member by member (`when.py:_group_member_names`: baked groups
-    first, then declared ones). Not the transitive closure: there, a member that
-    is itself a group matches nothing."""
+    """Does:    lists a GROUP's DIRECT members, as written: the list the emitter tests member by
+             member (`when.py:_group_member_names`: baked groups first, then declared ones).
+    When:    _select_when_arm, for `WHEN T IS <group>`.
+    Expects: name: the tested name. symbols: the SymbolTables, or None.
+    Returns: the members; None when `name` is no group. Not the transitive closure: there, a
+             member that is itself a group matches nothing.
+    Mutates: nothing.
+    Fails:   returns None for a name that is not a group.
+    Errors:  never.
+    """
     if name in primitives.BAKED_GROUP_MEMBERS:
         return list(primitives.BAKED_GROUP_MEMBERS[name])
     decl = (getattr(symbols, "groups", None) or {}).get(name)
@@ -357,13 +433,28 @@ def _group_direct_members(name: str, symbols) -> list | None:
 def _select_when_arm(
     node, binding: dict, hierarchy, symbols, undecided: list, dropped: set | None = None
 ):
-    """The live arm of one `WHEN` as a statement list, or None to leave the node.
+    """Does:    decides the live arm of one compile-time `WHEN` on a class type parameter,
+             against the predicate the emitter would emit: IS ARRAY / FOREIGN_TYPE /
+             PRIMITIVE / CLASS / VALUE CLASS, IS a group or a primitive, IS or IMPLEMENTS a
+             class or interface.
+    When:    _resolve_when_arms, for each WhenImplementsStmt in a statement list.
+    Expects: node: the WhenImplementsStmt. binding: type-parameter name -> bound TypeRef.
+             hierarchy: the type hierarchy, or None. symbols: the SymbolTables, or None.
+             undecided: the list for undecidable tests. dropped: a set to collect the names
+             the dead arm reads (W10091 asks this), or None.
+    Returns: the live arm's statements as a list; None to leave the node.
+    Mutates: `undecided`; `dropped`.
+    Fails:   returns None, noted in `undecided`, when a decidable test lacks the symbol tables
+             or the hierarchy (BOTH arms kept). None is no failure when the subject is not one
+             of this class's type parameters: a VALUE subject is a runtime narrowing, and a
+             generic method's own type parameter is bound per call.
+    Errors:  never.
 
-    None is not a failure when the subject is not one of this class's type
-    parameters: a VALUE subject is a runtime narrowing, and a generic method's own
-    type parameter is bound per call (§11), not per class — both correctly stay.
-    It is recorded as undecided only when a decidable test lacks the tables to
-    decide it."""
+    ARRAY and FOREIGN_TYPE are the two shape categories beside PRIMITIVE:
+    `opaque`'s one `wrap[T]` / `unwrap[T]` dispatches on them. VALUE CLASS never
+    holds for a primitive's backing class. `IS NOT` negates an IS test only, as the emitter
+    does. IMPLEMENTS also holds for a primitive in VALUE_CLASS_IFACE_IMPLEMENTERS.
+    """
     param = getattr(node, "type_param_name", None)
     if param not in binding:
         return None
@@ -373,7 +464,7 @@ def _select_when_arm(
     x = _underlying_name(binding[param])
 
     if getattr(node, "predicate", "IMPLEMENTS") == "IS":
-        # Two shape categories beside PRIMITIVE (Brian, 2026-10-29): ARRAY — any
+        # Two shape categories beside PRIMITIVE: ARRAY — any
         # array argument, whatever its element (an array matches no element arm:
         # `_underlying_name` is None for it) — and FOREIGN_TYPE, a typed C handle.
         # `opaque`'s one `wrap[T]` / `unwrap[T]` dispatches on them.
@@ -398,7 +489,7 @@ def _select_when_arm(
                 and (symbols.lookup_class(x) is not None or symbols.lookup_interface(x) is not None)
             )
         elif iface == "VALUE CLASS":
-            # A value class (2026-11-10), never a primitive's backing class.
+            # A value class, never a primitive's backing class.
             if symbols is None:
                 undecided.append(f"WHEN {param} IS VALUE CLASS: no symbol tables — BOTH arms kept")
                 return None
@@ -444,7 +535,14 @@ def _select_when_arm(
 
 
 def _names_read(node, depth: int = 0) -> set:
-    """Every name a VarRef in `node` reads."""
+    """Does:    collects every name a VarRef in `node` reads.
+    When:    _select_when_arm, for the dead arm.
+    Expects: node: an AST value. depth: the recursion depth.
+    Returns: the names as a set; empty for scalars and None.
+    Mutates: nothing.
+    Fails:   stops descending past depth 90.
+    Errors:  never.
+    """
     out: set = set()
     if node is None or isinstance(node, (str, bytes, int, float, bool)) or depth > 90:
         return out
@@ -468,23 +566,30 @@ def _resolve_when_arms(
     symbols=None,
     dropped: set | None = None,
 ):
-    """Select the live arm of every decidable `WHEN` and SPLICE it into the
-    statement list that held it; the dead arm is dropped.
+    """Does:    selects the live arm of every decidable `WHEN` and SPLICES it into the statement
+             list that held it; the dead arm is dropped.
+    When:    instantiate; templates/methods, for generic-method instances.
+    Expects: node: an AST value. binding: type-parameter name -> bound TypeRef. hierarchy:
+             the type hierarchy, or None. undecided: the list for undecidable tests. depth:
+             the recursion depth. symbols: the SymbolTables, or None. dropped: a set for the
+             names dead arms read, or None.
+    Returns: the rebuilt node; the same object where nothing changed.
+    Mutates: `undecided` and `dropped`.
+    Fails:   leaves an undecidable WHEN in place; stops descending past depth 90.
+    Errors:  never.
 
-    §6.3: all 33 kernel WHEN sites are inside templated classes and all resolve
-    statically. There is no `dead_arm` field to set — it is only a CFG edge label,
-    and `verify/ir_cfg.py` deliberately walks BOTH arms — so selection is this
-    pass's job and nothing downstream will do it. Which arm is live is decided by
-    `_select_when_arm`, against the predicate the emitter would emit.
+    All 33 kernel WHEN sites are inside templated classes and all resolve statically.
+    There is no `dead_arm` field to set (it is only a CFG edge label, and `verify/ir_cfg.py`
+    deliberately walks BOTH arms), so selection is this pass's job and nothing downstream will
+    do it.
 
-    SPLICED, NOT NESTED. A `WHEN` is a statement, so the live arm's statements take
-    its place in the enclosing list — the shape `analyze/build_conditionals.py:
-    _resolve_stmts` already uses for `WHEN Build IS …`. An arm returned as a list
-    nested INSIDE the statement list is not a statement at all, and every pass that
-    walks a body by node kind reads straight past it. The kernel shadow run found
-    exactly that (2026-09-14): four E1119 fall-throughs — `Array[DataValue].contains`
-    and `DefaultHasher[String].hash` among them — whose only defect was a trailing
-    `WHEN` turned into a nested list.
+    SPLICED, NOT NESTED. A `WHEN` is a statement, so the live arm's statements take its place
+    in the enclosing list, the shape `analyze/build_conditionals.py:_resolve_stmts` already
+    uses for `WHEN Build IS ...`. An arm returned as a list nested INSIDE the statement list
+    is not a statement at all, and every pass that walks a body by node kind reads straight
+    past it. The kernel shadow run found exactly that: four E1119 fall-throughs
+    (`Array[DataValue].contains` and `DefaultHasher[String].hash` among them) whose only
+    defect was a trailing `WHEN` turned into a nested list.
     """
     if node is None or isinstance(node, (str, bytes, int, float, bool)) or depth > 90:
         return node
@@ -522,9 +627,16 @@ def _resolve_when_arms(
 
 
 def templates_of(program) -> dict:
-    """Every template the program declares, by bare name: the parametric classes
-    AND the parametric interfaces (§6.6, R9 — an interface is instantiated by the
-    same pipeline, one more declaration kind)."""
+    """Does:    collects every template the program declares, by bare name: the parametric
+             classes AND the parametric interfaces (an interface is instantiated by
+             the same pipeline, one more declaration kind).
+    When:    templates/shadow and template_expansion_diagnostics, before the fixpoint; tests.
+    Expects: program: the Program.
+    Returns: {bare name: declaration}; a later declaration of a name replaces an earlier one.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     out: dict = {}
     for d in list(getattr(program, "classes", ()) or ()) + list(
         getattr(program, "interfaces", ()) or ()
@@ -534,54 +646,60 @@ def templates_of(program) -> dict:
     return out
 
 
-def _edge_str(t) -> str:
-    """A parent edge in the parser's own spelling (`Base<arg, arg>`, `ns::Name`) —
-    `render_edge`, the one renderer (Phase 8 of 11, step 6a)."""
-    return render_edge(t)
-
-
-# DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a) — the edge STRING mirrors are no longer
-# read outside the parser: every reader (conformance included) takes the substituted
-# edge REFS through compiler/common/supertype_edges.py, so re-rendering the strings
-# is dead work. Remove after a clean full-suite run.
-# def _rewrite_edge_mirrors(decl):
-#     """M4 (§6.3.1 item 5): after substitution the edge REFS hold the arguments
-#     (`Ranked[Box[int32]]`), so the string mirrors are re-rendered from them —
-#     otherwise conformance compares the instance against the template's `T`
-#     (E7010 ×4 on the kernel). The refs are the source of truth (#220)."""
-#     changes: dict = {}
-#     if isinstance(decl, ast.ClassDecl):
-#         refs = list(decl.implements_refs or ())
-#         if refs and len(refs) == len(decl.implements or ()):
-#             changes["implements"] = [_edge_str(r) for r in refs]
-#             changes["implements_args"] = [[_edge_str(p) for p in (r.params or ())] for r in refs]
-#         ext = decl.extends_ref
-#         if ext is not None and decl.extends:
-#             changes["extends"] = _edge_str(ext)
-#             changes["extends_args"] = [_edge_str(p) for p in (ext.params or ())]
-#     elif isinstance(decl, ast.InterfaceDecl):
-#         refs = list(decl.extends_refs or ())
-#         if refs and len(refs) == len(decl.extends or ()):
-#             changes["extends"] = [_edge_str(r) for r in refs]
-#             changes["extends_args"] = [[_edge_str(p) for p in (r.params or ())] for r in refs]
-#     return _replace(decl, **changes) if changes else decl
+# DEAD-CANDIDATE 2026-12-03 — no caller in compiler/ or tests/: the edge string mirrors it
+# rendered for are no longer re-rendered. Remove after a clean full run:
+# def _edge_str(t) -> str:
+#     """Does:    renders a parent edge in the parser's own spelling (`Base<arg, arg>`,
+#              `ns::Name`) through `render_edge`, the one renderer.
+#     When:    no caller: the edge string mirrors it rendered for are no longer re-rendered.
+#     Expects: t: an edge TypeRef.
+#     Returns: the rendering.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  none of its own; an error from render_edge propagates.
+#     """
+#     return render_edge(t)
 
 
 def _home(name: str, symbols, module: str | None) -> str | None:
-    """The module a template is DECLARED in — its home, which names the instance
-    (§9), never the consuming module."""
+    """Does:    names the module a template is DECLARED in: its home, which names the instance,
+             never the consuming module.
+    When:    instantiate; templates/methods.
+    Expects: name: the template's bare name. symbols: the SymbolTables, or None. module: the
+             current module, or None.
+    Returns: the declaring module recorded in the tables, else `module`.
+    Mutates: nothing.
+    Fails:   falls back to `module` when the tables record none.
+    Errors:  never.
+    """
     declared_in = symbols.declared_in if symbols is not None else {}
     return declared_in.get(name) or module
 
 
 def _span_of(use) -> tuple | None:
+    """Does:    reads a use site's location, for an instance's `instantiated_from`.
+    When:    instantiate.
+    Expects: use: the node that required the instance, or None.
+    Returns: (file, line, col); None for no use or one with no line.
+    Mutates: nothing.
+    Fails:   returns None in those cases.
+    Errors:  never.
+    """
     if use is None or not getattr(use, "line", 0):
         return None
     return (getattr(use, "source_file", "") or "", use.line, getattr(use, "col", 0) or 0)
 
 
 def _bare_param(t, binding) -> str | None:
-    """The type parameter a TypeRef names bare (`T`, not `T[]` or `Box[T]`), or None."""
+    """Does:    names the type parameter a TypeRef names bare (`T`, not `T[]`, `T[N]` or
+             `Box[T]`).
+    When:    _stamp_presence_tests.
+    Expects: t: a TypeRef, or None. binding: type-parameter name -> bound TypeRef.
+    Returns: the parameter's name; None otherwise.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if t is None or getattr(t, "name", None) not in binding:
         return None
     if (
@@ -594,11 +712,21 @@ def _bare_param(t, binding) -> str | None:
 
 
 def _stamp_presence_tests(decl, binding: dict) -> None:
-    """R24 (§6.4.2): stamp every `IS VALID` / `IS NOT VALID` whose subject was
-    declared with a type parameter — a parameter, a local or a field typed `T` —
-    with `(T, the name T binds)`. Run before substitution, while the declared
-    types still say `T`. Run 2 reads the stamp: a primitive binding answers the
-    question (R25), so the applicability check does not report it."""
+    """Does:    stamps every `IS VALID` / `IS NOT VALID` whose subject was declared
+             with a type parameter (a parameter, a local or a field typed `T`, or a field of a
+             peer value of this very template) with `(T, the name T binds)`.
+    When:    instantiate and templates/methods, before substitution, while the declared types
+             still say `T`; tests/test_census_drive_2026_11_29.py.
+    Expects: decl: the copied template declaration. binding: type-parameter name -> bound
+             TypeRef.
+    Returns: nothing.
+    Mutates: `template_param` on each matching IsValidExpr in the methods and INITs.
+    Fails:   leaves a test whose subject is not so declared unstamped.
+    Errors:  never.
+
+    Run 2 reads the stamp: a primitive binding answers the question, so the
+    applicability check does not report it.
+    """
     fields = {
         f.name: p
         for f in (getattr(decl, "fields", None) or [])
@@ -615,6 +743,16 @@ def _stamp_presence_tests(decl, binding: dict) -> None:
     def _same_template(t) -> bool:
         # A value of this very template (`REFERENCE CollisionNode[K, V, HASH] other`):
         # its fields are declared as this class's are, `other.key` a `K` like `.key`.
+        """Does:    tests whether a parameter's type is a value of this very template
+                 (`REFERENCE CollisionNode[K, V, HASH] other`): its fields are declared as this
+                 class's are, so `other.key` is a `K` like `.key`.
+        When:    _stamp_presence_tests, collecting peer parameters.
+        Expects: t: a parameter's TypeRef, or None.
+        Returns: True for a non-array TypeRef named as the template.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return (
             t is not None
             and getattr(t, "name", None) == own_name
@@ -665,12 +803,20 @@ def _stamp_presence_tests(decl, binding: dict) -> None:
 
 
 def _stamp_type_param_ownership(decl, tparams: set) -> None:
-    """A plain `T` parameter OWNS its argument, whatever `T` is bound to (§4.2 row 5;
-    `param_modes.param_owns`). Decided here, while `T` is still a type parameter:
-    after substitution the parameter reads `Money` or `int32`, a blittable that the
-    same pass leaves a borrow, and the instance's `append(T value)` lowered to
-    `Money&` where the generic took `T` by value (money, flag-on). The instance
-    keeps the generic's answer."""
+    """Does:    marks every plain `T` parameter as owning its argument, whatever `T` is bound to
+             (`param_modes.param_owns`), while `T` is still a type parameter.
+    When:    instantiate and templates/methods, before substitution.
+    Expects: decl: the copied template declaration. tparams: its type-parameter names.
+    Returns: nothing.
+    Mutates: `owns = True` on each such parameter of its methods, operators and INITs.
+    Fails:   leaves arrays and REFERENCE, MUTABLE REFERENCE, LOAD and variadic parameters
+             alone.
+    Errors:  never.
+
+    After substitution the parameter reads `Money` or `int32`, a blittable that the same pass
+    leaves a borrow, and the instance's `append(T value)` lowered to `Money&` where the
+    generic took `T` by value (money, flag-on). The instance keeps the generic's answer.
+    """
     owners = list(getattr(decl, "methods", None) or ())
     owners += list(getattr(decl, "operators", None) or ())
     if getattr(decl, "init", None) is not None:
@@ -697,7 +843,35 @@ def _stamp_type_param_ownership(decl, tparams: set) -> None:
 def instantiate(
     template_decl, args, *, module: str | None = None, hierarchy=None, symbols=None, use=None
 ) -> SubstResult:
-    """One instantiation: clone, substitute, resolve WHEN, clear params, name it."""
+    """Does:    builds one instantiation: clone the template, stamp presence tests and parameter
+             ownership, substitute, resolve WHEN arms, restamp nids, clear the parameters, and
+             name it with its type symbol (`ENVZN:Array[ENVZN:String]`).
+    When:    fixpoint, per worklist item; templates/crossmodule, for a dependency's template;
+             tests.
+    Expects: template_decl: the template's ClassDecl or InterfaceDecl. args: the type-argument
+             TypeRefs, often the real program's own. module: the current module, or None.
+             hierarchy: the type hierarchy, or None. symbols: the SymbolTables, or None. use:
+             the node that required the instance, or None.
+    Returns: a SubstResult: the instance (template_id, template_args copies of their own,
+             instantiated_from, dropped_arm_reads set), its name, template, rendered
+             arguments, and what stayed undecided.
+    Mutates: nothing outside the new declaration; the arguments are deep-copied first.
+    Fails:   records undecidable WHEN arms and shapes in the result's `undecided`.
+    Errors:  ValueError from template_names.mangled_name for an argument it cannot name (a
+             missing module is refused there, never invented).
+
+    The arguments are copied because an instance holding the caller's originals lets a later
+    in-place rewrite (RETARGET) reach the real program: found on the kernel, where
+    `DataValue`'s real field was renamed and emit failed (E9061).
+
+    DEEP COPY FIRST, THEN RE-STAMP ("re-stamp, never inherit"). `dataclasses.replace` copies
+    every field including `nid` and returns an untouched subtree by identity, so an instance
+    built by replace alone would read the TEMPLATE's types through `program.expr_types`, and
+    restamping in place would corrupt the template through the shared nodes. The shadow run
+    found this on the first module it was pointed at ("nid collision (m2partial)").
+    `restamp_nids` also records `_nid_provenance`, the map back to the original that the "in
+    instantiation of / required from" report needs.
+    """
     # The arguments are the CALLER's TypeRefs — often the real program's own (the
     # collector hands over the use site's nodes). Substitution splices them into the
     # body and `template_args` keeps them, so an instance holding the originals lets
@@ -724,7 +898,7 @@ def instantiate(
     # aborted with "nid collision (m2partial): 2 duplicated nid(s) across 23
     # nodes". `ast_nodes` already warns of exactly this shape for deepcopy sites
     # and supplies `restamp_nids`, which also records `_nid_provenance` — the
-    # map from a fabricated node back to its original that §8's "in instantiation
+    # map from a fabricated node back to its original that the "in instantiation
     # of / required from" report needs.
     decl = _deepcopy(template_decl)
     _stamp_presence_tests(decl, binding)
@@ -738,17 +912,14 @@ def instantiate(
     _restamp(decl)
 
     rendered = tuple(render_arg(a) for a in args)
-    # The §9 type symbol (names.py): `ENVZN:Array[ENVZN:String]` — template and
-    # every declared-type argument module-qualified, primitives bare. It replaced
-    # the `ENVZN$Array[String]` form in Phase 2 (2026-10-14); a missing module is
-    # refused there, never invented.
+    # The type symbol (names.py): `ENVZN:Array[ENVZN:String]` — template and
+    # every declared-type argument module-qualified, primitives bare. A missing
+    # module is refused there, never invented.
     declared_in = symbols.declared_in if symbols is not None else {}
     template_name = getattr(template_decl, "name", "?")
     home = _home(template_name, symbols, module)
     name = template_names.mangled_name(home, template_name, args, declared_in)
-    # DEAD-CANDIDATE 2026-10-26 (Phase 8 step 6a) — see `_rewrite_edge_mirrors`.
-    # decl = _rewrite_edge_mirrors(decl)
-    # The origin, as data (§6.3.1 item 2) — read by every later phase instead of the name.
+    # The origin, as data — read by every later phase instead of the name.
     decl = _replace(
         decl,
         name=name,
@@ -775,11 +946,25 @@ class FixpointResult:
     items: tuple[SubstResult, ...]
     rounds: int
     undecided: tuple[str, ...]
-    # (template, rendered args) the qualifier rejected — never instantiated (§6.0.8 #3).
+    # (template, rendered args) the qualifier rejected — never instantiated.
     skipped: tuple = ()
 
 
 def _parametric_refs(node, out: list, depth: int = 0) -> None:
+    """Does:    collects every TypeRef with type arguments in `node`, plus the uses nothing wrote
+             down: a native array's backing instance (`NativeArray[elem]` /
+             `NativeNdArray[elem]`) and a CREATE that names a template by string with
+             TypeRef arguments (`CREATE ChainedHashDictionary[V, int64, H]()` in `Set`'s INIT).
+    When:    fixpoint, on each new instance, for what substituting required.
+    Expects: node: an AST value. out: the list to append to. depth: the recursion depth.
+    Returns: nothing.
+    Mutates: `out`.
+    Fails:   stops descending past depth 90.
+    Errors:  never.
+
+    Without the CREATE case the fixpoint never generated the dictionary a Set instance
+    constructs (a RETARGET miss).
+    """
     if node is None or isinstance(node, (str, bytes, int, float, bool)) or depth > 90:
         return
     if isinstance(node, ast.TypeRef):
@@ -790,7 +975,7 @@ def _parametric_refs(node, out: list, depth: int = 0) -> None:
         _nb = _native_backing(node)
         if _nb is not None:
             # A native array IS its backing instance (`NativeArray[elem]` /
-            # `NativeNdArray[elem]`), so naming one uses the template (§19.2).
+            # `NativeNdArray[elem]`), so naming one uses the template.
             _tname, _elem = _nb
             out.append(
                 ast.TypeRef(
@@ -809,7 +994,7 @@ def _parametric_refs(node, out: list, depth: int = 0) -> None:
         # `CREATE ChainedHashDictionary[V, int64, H]()` in `Set`'s INIT names a
         # template by STRING, with its arguments as TypeRefs: as a use it is a
         # TypeRef nothing wrote down. Without it the fixpoint never generated the
-        # dictionary a Set instance constructs (RETARGET misses, Phase 5 census).
+        # dictionary a Set instance would construct (a RETARGET miss).
         out.append(
             ast.TypeRef(
                 name=node.class_name,
@@ -825,10 +1010,17 @@ def _parametric_refs(node, out: list, depth: int = 0) -> None:
 
 
 def _array_element(t):
-    """The element of a 1-D array occurrence: its NAME without its SHAPE (the 24-field
-    trap above), keeping the adjective that is part of the name (`UNSAFE.HANDLE[]`
-    names `UNSAFE.HANDLE`, I.I.viii(b)). An array of arrays carries its element
-    whole (`element`)."""
+    """Does:    builds the element of a 1-D array occurrence: its NAME without its SHAPE (the
+             24-field trap), keeping the adjective that is part of the name
+             (`UNSAFE.HANDLE[]` names `UNSAFE.HANDLE`, I.I.viii(b)).
+    When:    _native_backing.
+    Expects: t: an array TypeRef.
+    Returns: an array of arrays' own `element`, whole; otherwise a new TypeRef with t's name,
+             type arguments, namespace and runtime adjectives.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if getattr(t, "element", None) is not None:
         return t.element
     return ast.TypeRef(
@@ -840,11 +1032,19 @@ def _array_element(t):
 
 
 def _native_backing(t):
-    """(the backing template's name, the element) when `t` IS a native array's
-    backing instance (native-array-primitive-design §19.2): `NativeArray[elem]` for a
-    one-axis array, `NativeNdArray[elem]` for an N-D one of any rank. A fixed `T[N]` /
-    `T[M,N]` stores C's own cells, and its methods are that same instance's, reached
-    through a view of the cells (§3; the view switch, 2026-11-05). None otherwise."""
+    """Does:    names the backing template of a native array:
+             `NativeArray[elem]` for a one-axis array, `NativeNdArray[elem]` for an
+             N-D one of any rank.
+    When:    _parametric_refs; templates/collect and templates/methods; common/template_names.
+    Expects: t: a TypeRef.
+    Returns: (the template's name, the element TypeRef); None for any other type.
+    Mutates: nothing.
+    Fails:   returns None for a non-array.
+    Errors:  never.
+
+    A fixed `T[N]` / `T[M,N]` stores C's own cells, and its methods are that same instance's,
+    reached through a view of the cells.
+    """
     if _is_one_d_array(t):
         return "NativeArray", _array_element(t)
     if getattr(t, "is_ndarray", False):
@@ -853,19 +1053,21 @@ def _native_backing(t):
 
 
 def _is_one_d_array(t) -> bool:
-    """`T[]`, `T[N+]` or a fixed `T[N]`: a one-axis native array (never N-D)."""
+    """Does:    tests whether a TypeRef is a one-axis native array: `T[]`, `T[N+]` or a fixed
+             `T[N]` (never N-D).
+    When:    _native_backing.
+    Expects: t: a TypeRef.
+    Returns: True for such an array.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if getattr(t, "is_ndarray", False):
         return False
     fixed = getattr(t, "fixed_dims", None)
     return bool(
         getattr(t, "is_array", False) or getattr(t, "is_sso", False) or (fixed and len(fixed) == 1)
     )
-
-
-# DEAD-CANDIDATE 2026-11-04 — the native-array switch retired the gate (native-array-primitive §19.3); remove after a clean full run:
-# def _native_arrays_on() -> bool:
-#     from compiler.common.native_gate import native_arrays_on
-#     return native_arrays_on()
 
 
 def fixpoint(
@@ -877,24 +1079,35 @@ def fixpoint(
     symbols=None,
     max_rounds: int = 12,
 ) -> FixpointResult:
-    """Instantiate `seeds`, then whatever THOSE instantiations require, until closed.
+    """Does:    instantiates `seeds`, then whatever THOSE instantiations require, until closed.
+    When:    templates/shadow (the instantiation and reach runs); tests.
+    Expects: seeds: (template, args) or (template, args, use) items. templates: bare name ->
+             template declaration. module: the current module, or None. hierarchy: the type
+             hierarchy, or None. symbols: the SymbolTables, or None. max_rounds: the
+             non-termination backstop.
+    Returns: a FixpointResult: the instances, the rounds taken, everything undecided, and the
+             (template, rendered args) never instantiated.
+    Mutates: `qualifier_admitted = True` on each instance's declaration.
+    Fails:   skips, and records, an item with the wrong number of type arguments (here or
+             nested), one the qualifier rejects, or one no type symbol can name (a
+             fixed/N-D array); the use site's E2133 / E6092 / qualifier error is
+             reported once, by run 2. Skips a template with no declaration (a dependency that
+             did not publish it: crossmodule.unavailable reports E9062). Notes non-convergence
+             in `undecided`.
+    Errors:  none of its own; an error from instantiate other than ValueError propagates.
 
-    MANDATORY, NOT AN OPTIMIZATION (§6.3). In `m2partial` the whole program's
-    ground set is `HalfBound[int32]` — `Pair[int32,int64]` appears NOWHERE in the
-    source and exists only as a consequence of substituting `X:=int32` into
-    `HalfBound`'s field type `Pair[X, int64]`. A single pass over what the
-    program mentions therefore misses a class the program genuinely needs, and
-    the miss is invisible: nothing in the source is wrong, the type simply never
-    gets generated.
+    MANDATORY, NOT AN OPTIMIZATION. In `m2partial` the whole program's ground set is
+    `HalfBound[int32]`: `Pair[int32,int64]` appears NOWHERE in the source and exists only as a
+    consequence of substituting `X:=int32` into `HalfBound`'s field type `Pair[X, int64]`. A
+    single pass over what the program mentions therefore misses a class the program genuinely
+    needs, and the miss is invisible.
 
-    Measured closures: `Array[int32]` -> 4 items in 2 rounds, `Array[String]` ->
-    6, `ChainedHashDictionary[String,int32,DefaultHasher[String]]` -> 11 items in
-    3 rounds, spanning CLASS, VALUE_CLASS and INTERFACE (so instantiated
-    INTERFACES are worklist members too). Real modules: 8 items each.
-
-    `max_rounds` is a non-termination backstop, not a policy. Hitting it means
-    the closure is not converging, which is a defect to surface rather than a
-    limit to quietly accept — so it is reported in `undecided`.
+    Measured closures: `Array[int32]` -> 4 items in 2 rounds, `Array[String]` -> 6,
+    `ChainedHashDictionary[String,int32,DefaultHasher[String]]` -> 11 items in 3 rounds,
+    spanning CLASS, VALUE_CLASS and INTERFACE (so instantiated INTERFACES are worklist members
+    too). Real modules: 8 items each. Items are keyed on the structured instance key, so one type
+    spelled two ways (`m::Widget`, `Widget`) is one instance. Hitting `max_rounds` means
+    the closure is not converging, a defect to surface rather than a limit to quietly accept.
     """
     from .key import ast_key
 
@@ -911,8 +1124,8 @@ def fixpoint(
         rounds += 1
         nxt: list = []
         for tname, args, use in work:
-            # Keyed on the STRUCTURED §6.1 key — the key `collect` uses — so one
-            # type spelled two ways (`m::Widget`, `Widget`) is one instance (#426).
+            # Keyed on the STRUCTURED instance key — the key `collect` uses — so one
+            # type spelled two ways (`m::Widget`, `Widget`) is one instance.
             key = (tname, tuple(ast_key(a, declared_in) for a in args))
             if key in done or key in skipped:
                 continue
@@ -932,7 +1145,7 @@ def fixpoint(
                 skipped_record.append((tname, tuple(render_arg(a) for a in args)))
                 continue
             if not _qualifier_admits(tdecl, args, symbols):
-                # §6.0.8 #3: never analyze a body over an argument the qualifier
+                # Never analyze a body over an argument the qualifier
                 # rejects; the use-site diagnostic is reported once, by run 2.
                 skipped.add(key)
                 skipped_record.append((tname, tuple(render_arg(a) for a in args)))
@@ -942,7 +1155,7 @@ def fixpoint(
                     tdecl, args, module=module, hierarchy=hierarchy, symbols=symbols, use=use
                 )
             except ValueError as refused:
-                # An argument §9 cannot name (a fixed/N-D array, #435): recorded,
+                # An argument no type symbol can name (a fixed/N-D array): recorded,
                 # never named after its element — two instances under one name.
                 undecided.append(f"{tname}: {refused}")
                 skipped.add(key)
@@ -976,8 +1189,15 @@ def fixpoint(
 
 
 def _misapplied(arg, templates: dict) -> bool:
-    """Does `arg`, or any argument nested in it, name a template with the wrong
-    number of type arguments — a parametric template spelled bare included?"""
+    """Does:    tests whether `arg`, or any argument nested in it, names a template with the
+             wrong number of type arguments, a parametric template spelled bare included.
+    When:    fixpoint, before instantiating; tests/test_templates_substitute.py.
+    Expects: arg: a type-argument TypeRef. templates: bare name -> template declaration.
+    Returns: True when one does.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     name = getattr(arg, "name", None)
     params = list(getattr(arg, "params", None) or ())
     decl = templates.get(name) if name else None
@@ -987,13 +1207,27 @@ def _misapplied(arg, templates: dict) -> bool:
 
 
 def _qualifier_admits(tdecl, args, symbols, home: "str | None" = None) -> bool:
-    """The one authority on whether an argument satisfies a template's qualifier:
-    `template_qualifier_diagnostics._type_satisfies_constraint` (§6.0.8 #3). A
-    template without a qualifier, or a parameter it does not constrain, admits.
+    """Does:    the one authority on whether arguments satisfy a template's qualifier:
+             `template_qualifier_diagnostics._type_satisfies_constraint` per constrained
+             parameter.
+    When:    fixpoint, before instantiating; templates/methods, for a generic method.
+    Expects: tdecl: the template declaration. args: the type-argument TypeRefs. symbols: the
+             SymbolTables, or None. home: the template's module when it is a DEPENDENCY's, or
+             None.
+    Returns: True when every constrained parameter's argument satisfies its constraint; True
+             for no qualifier, an unconstrained parameter, an argument that still holds a type
+             parameter (the qualifier is asked of the binding, later), and an `UNSAFE` handle
+             element of an array backing class.
+    Mutates: nothing.
+    Fails:   returns False on the first argument that does not satisfy.
+    Errors:  none of its own; an error from _type_satisfies_constraint propagates.
 
-    `home` is the template's module when it is a DEPENDENCY's: its qualifier was
-    written in that module, so a bare atom (`IS Fillable`) names the home's type,
-    which the caller's tables key as `home::Fillable` (#468)."""
+    With `home`, the qualifier was written in that module, so a bare atom (`IS Fillable`)
+    names the home's type, which the caller's tables key as `home::Fillable`.
+    `UNSAFE.HANDLE[]` is legal (I.I.viii(b), I.K.ii(h.vi)), and behind the switch gate it IS
+    `NativeArray[UNSAFE.HANDLE]`: the array templates admit every element an array may
+    hold. The PRIMITIVE atom itself is unchanged.
+    """
     qual = getattr(tdecl, "qualifier", None)
     if qual is None:
         return True
@@ -1020,7 +1254,7 @@ def _qualifier_admits(tdecl, args, symbols, home: "str | None" = None) -> bool:
             and getattr(arg, "name", None) in primitives.UNSAFE_PRIMITIVE_TYPES
         ):
             # `UNSAFE.HANDLE[]` is legal (I.I.viii(b), I.K.ii(h.vi)), and behind the switch
-            # gate it IS `NativeArray[UNSAFE.HANDLE]` (§19.2): the array templates admit
+            # gate it IS `NativeArray[UNSAFE.HANDLE]`: the array templates admit
             # every element an array may hold. The PRIMITIVE atom itself is unchanged.
             continue
         if not _type_satisfies_constraint(arg, tc, symbols):
@@ -1029,17 +1263,36 @@ def _qualifier_admits(tdecl, args, symbols, home: "str | None" = None) -> bool:
 
 
 def _qualified_from(qual, home: str, symbols):
-    """A copy of `qual` whose atoms name the home module's interfaces and groups by
-    the caller's key for them (`Fillable` → `liba::Fillable`). The caller's tables
-    may hold the bare name too, but its own types implement the qualified one.
-    The home is stored on the atom apart from its bare name (Phase 8 step 4)."""
+    """Does:    copies `qual` so its atoms name the home module's interfaces and groups by the
+             caller's key for them (`Fillable` -> `liba::Fillable`).
+    When:    _qualifier_admits, for a dependency's template; tests/test_qualified_name_storage.py.
+    Expects: qual: the template's qualifier. home: the template's module. symbols: the
+             caller's SymbolTables.
+    Returns: the copy; an atom the home declares, with no namespace, gets the home as its
+             `name_namespace` (stored apart from its bare name).
+    Mutates: nothing outside the copy.
+    Fails:   leaves an atom unqualified when the home does not declare it, or is the
+             caller's own module.
+    Errors:  never.
+
+    The caller's tables may hold the bare name too, but its own types implement the qualified
+    one.
+    """
     q = _deepcopy(qual)
     local_module = getattr(symbols, "current_module", None)
 
     def home_declares(name: str) -> bool:
-        """Does the home module — a dependency of the caller — declare an interface
-        or group named `name`? (Phase 8 of 11, step 6b: by module, not by a joined
-        `home::name` key.)"""
+        """Does:    tests whether the home module, a dependency of the caller, declares an interface
+                 or group named `name` (by module, not by a joined `home::name`
+                 key).
+        When:    _qualified_from, per atom.
+        Expects: name: the atom's bare name.
+        Returns: True when it does; False when the home is the caller's own module or the tables
+                 cannot answer by module.
+        Mutates: nothing.
+        Fails:   returns False in those cases.
+        Errors:  never.
+        """
         if home == local_module or not hasattr(symbols, "declaration"):
             return False
         return (
@@ -1057,6 +1310,14 @@ def _qualified_from(qual, home: str, symbols):
 
 
 def _has_type_param(t, tparams: set) -> bool:
+    """Does:    tests whether a TypeRef names a type parameter, at any depth of its arguments.
+    When:    _qualifier_admits.
+    Expects: t: a TypeRef. tparams: the type-parameter names.
+    Returns: True when it or a nested argument does.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return getattr(t, "name", None) in tparams or any(
         _has_type_param(p, tparams) for p in (getattr(t, "params", None) or ())
     )

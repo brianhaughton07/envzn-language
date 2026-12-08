@@ -8,9 +8,9 @@
 # Module:   compiler.analyze.blittability_diagnostics
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Compute the blittability closure per ENVZN_CONSTITUTION.md §10.1 and
-#   the Appendix "Blittable types" catalog, and enforce the value-array
-#   (`T[]` / `T[N]`) element-type rule (E2098). A type is *blittable*
+#   Compute the blittability closure per ENVZN_CONSTITUTION.md I.J.i.b and
+#   the Appendix "Blittable types" catalog, and require a VALUE CLASS to be
+#   copyable (E1134). A type is *blittable*
 #   when its value can be copied by a flat byte-copy without aliasing,
 #   ownership transfer, or other lifetime concerns.
 #
@@ -20,35 +20,31 @@
 #   and the String family, then fixed-point through every program STRUCT
 #   and CLASS — a type joins the closure when every field is already in
 #   it. Parametric type variables of the enclosing class are deferred to
-#   instantiation time (handled by `type_lowering.lower_storage`).
+#   instantiation time (handled by `cxx_emit/type_lowering.lower_storage`).
 #   Known-not-blittable containers (Array, Box, Dictionary, Set, …)
 #   short-circuit the recursion. The final set lands on
 #   `program.symbols.blittable_types`.
 #
-#   `validate_value_array_element_types` is the E2098 enforcement pass:
-#   for every value-array TypeRef (`is_array=True`) it confirms the
-#   element type is in the closure. The `opaque[]` shape is permitted as
-#   a legacy carve-out for the format/variadic-arg machinery. Class-form
-#   `Array[T]` (with `params=[T]`, `is_array=False`) is NOT subject to
-#   the rule — only the storage-shorthand form is checked.
+#   `validate_value_class_copyability` is the E1134 pass: a VALUE CLASS
+#   field may not have a type that can be neither copied nor cloned. It
+#   reports through CES, or raises ValueError in the pass-unit harness.
 #
-#   No diagnostic codes are raised by `populate_blittable_types`; the
-#   E2098 fire goes through `ces._ces.report_fatal` when CES is live and
-#   raises ValueError in the pass-unit harness, with a detail line
-#   identifying which `<owner>.<field>` had the non-blittable element.
+#   No diagnostic codes are raised by `populate_blittable_types`. The
+#   E2098 value-array element-type check is RETIRED (object-array
+#   migration); the code stays reserved.
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   ─ Closure-builder pass
 #       populate_blittable_types(program, ctx)       — public entry; fixed-point
+#       _conjoin, _lookup_decl, _legacy_shape_eligible, _aggregate_blit,
+#       _type_blit                                   — the two-axis verdict
 #
-#   ─ E2098 element-type check
-#       validate_value_array_element_types(program, ctx)  — public entry
-#       _check_array_field(t, …)                     — per-field E2098 fire
-#       _check_method_array_types(m, …)              — param + return-type walk
+#   ─ E1134 VALUE CLASS copyability
+#       validate_value_class_copyability(program, ctx)  — public entry
 # ─────────────────────────────────────────────────────────────────────────────
 """Blittability analyzer pass — populates `program.symbols.blittable_types`.
 
-Per ENVZN_CONSTITUTION.md §10.1 and the Appendix's "Blittable types"
+Per ENVZN_CONSTITUTION.md I.J.i.b and the Appendix's "Blittable types"
 catalog, a type T is *blittable* when its value can be copied by a
 flat byte-copy without aliasing, ownership transfer, or other lifetime
 concerns. The set is closed under seven rules:
@@ -74,11 +70,10 @@ The closure is computed as a fixed-point walk: seed with the primitives,
 then iterate STRUCTs and CLASSes, adding any whose fields are all in the
 current closure. Repeat until no change.
 
-The single function this module exposes is `populate_blittable_types`,
-registered as a pipeline pass in `analyze/pipeline_definition.build_pipeline()`. A
-second function — `_validate_value_array_element_types` — implements
-the E2098 element-type check (Phase 4 of the value-array plan); it
-reads the closure populated by the first function.
+`populate_blittable_types` is registered as a pipeline pass in
+`analyze/pipeline_definition.build_pipeline()`. A second pass,
+`validate_value_class_copyability`, fires E1134. The E2098 element-type
+check is retired.
 """
 
 from __future__ import annotations
@@ -95,7 +90,7 @@ if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program, TypeRef
 
 
-# NO String-family type is blittable — EMPTY BY DESIGN (2026-07-14).
+# NO String-family type is blittable — EMPTY BY DESIGN.
 #
 # This set used to seed the closure with {String, DynamicString, ByteBuffer,
 # DynamicByteBuffer}, on the claim that "the kernel guarantees their copy
@@ -125,7 +120,7 @@ if TYPE_CHECKING:
 _STRING_FAMILY: frozenset[str] = frozenset()
 
 
-# ── the container name list is GONE (2026-07-29) ─────────────────────────────
+# ── the container name list is GONE ─────────────────────────────
 #
 # It used to read:
 #   _NEVER_BLITTABLE_CONTAINERS = {"Array", "Box", "Dictionary", "Set", "Queue",
@@ -138,7 +133,7 @@ _STRING_FAMILY: frozenset[str] = frozenset()
 # 11th container and it is absent from the list, so the closure would call it
 # blittable and route it through `_ValueArray`, whose `static_assert(
 # is_trivially_copyable_v<T>)` fails — the same shape of bug as the String-family
-# seed removed in 2026-07-14 (see the note above).
+# seed removed earlier (see the note above).
 #
 # The two-axis walk below subsumes it. Nothing is vetoed by name any more.
 
@@ -147,8 +142,8 @@ _STRING_FAMILY: frozenset[str] = frozenset()
 #
 # THE single authority on blittability for the whole compiler. Computed here, in
 # the analyzer, because the analyzer itself consults the answer — the `IS
-# BLITTABLE` template constraint (template_qualifier_diagnostics.py:513) and
-# `identity_facts.py:183` both read it. A second, independently-computed authority
+# BLITTABLE` template constraint (template_qualifier_diagnostics._validate_atom)
+# and `identity_facts.compute_fields` both read it. A second, independently-computed authority
 # downstream could ACCEPT `TEMPLATE T IS BLITTABLE` for a type the emitter then
 # treats as non-blittable; the verdict is carried forward to the EvIR
 # (`ResolvedType.blit`, stamped in build_ir) as a LOOKUP, never a recomputation.
@@ -187,9 +182,6 @@ _UNKNOWN = (None, None)  # mentions an unbound type parameter
 # Neither copyable nor relocatable: a mutex/condvar may be registered with the
 # kernel BY ADDRESS, a thread handle owns an OS resource, and `opaque` is
 # type-ERASED storage for which no copy semantics can be honoured.
-# DEAD-CANDIDATE 2026-11-06 — `_cxxrawthread` retired (RawThread holds an UNSAFE.HANDLE to a
-# C thread box; native-array-primitive-design §12.3, as built). Remove after a clean full run.
-#     "_cxxmutex", "_cxxcondvar", "_cxxrawthread", "opaque",
 _PINNED_NAMES: frozenset[str] = frozenset(
     {
         "_cxxmutex",
@@ -200,8 +192,17 @@ _PINNED_NAMES: frozenset[str] = frozenset(
 
 
 def _conjoin(parts) -> tuple:
-    """Conjoin per-field verdicts. FALSE dominates (one bad field spoils the
-    aggregate), then UNKNOWN (one undecidable field makes it undecidable)."""
+    """Does:    conjoins per-field (copyable, relocatable) verdicts into one aggregate verdict, axis
+             by axis.
+    When:    _aggregate_blit.
+    Expects: parts: an iterable of two-axis verdicts, each axis True, False or None (unknown).
+    Returns: the conjoined pair: on each axis FALSE dominates (one bad field spoils the aggregate),
+             then UNKNOWN (one undecidable field makes it undecidable), else True; (True, True) for
+             no parts.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     cop: bool | None = True
     rel: bool | None = True
     for c, r in parts:
@@ -217,20 +218,28 @@ def _conjoin(parts) -> tuple:
 
 
 def populate_blittable_types(program: "Program", ctx) -> None:
-    """Pass entry point. Computes the blittability closure over the
-    types declared in `program` (primitives + String family seed, plus
-    the program's STRUCTs and CLASSes) and writes the result to
-    `program.symbols.blittable_types`.
+    """Does:    computes the blittability verdict of every declared STRUCT, CLASS, VALUE CLASS and
+             UNION, and derives from it the legacy single-bit blittable set.
+    When:    the analyzer pipeline's `blittability` pass (pipeline_definition), which produces
+             `blittable_types`; tests/harness.py and several tests call it directly.
+    Expects: program: the analyzed Program, its symbol tables built and its dependencies' symbols
+             merged in (the same model `populate_cloneable` follows). ctx: the pipeline context;
+             unused.
+    Returns: nothing.
+    Mutates: on program.symbols: sets `blit_verdicts` (name -> (copyable, relocatable)),
+             `blittable_types` (the primitives but `opaque`, every enum, and each declaration whose
+             copyable axis is not False and that passes _legacy_shape_eligible; never a UNION), and
+             three callables, `blit_named`, `blit_is_heap_class` and `blit_of_typeref`, for later
+             consumers. Prints the set (EV_DUMP_BLITSET) or every verdict (EV_DUMP_BLIT2) when those
+             environment variables are set.
+    Fails:   does nothing when program.symbols is missing; the symbol-table pass must run first, an
+             order the pipeline's `requires` / `produces` token check enforces.
+    Errors:  never.
 
-    Cross-module: the seed includes the String family by name and the
-    primitive set from `primitives.all_active()`, so a downstream
-    module that imports a kernel STRUCT can see it as blittable
-    provided the dep's symbols are merged into `program` before this
-    pass runs (the same model `populate_cloneable` follows).
-
-    No-op when `program.symbols` is missing — the symbol-table
-    construction pass must run first; ordering is enforced by the
-    pipeline's `requires` / `produces` token check.
+    The seed is the primitive set from `primitives.all_active()` plus `_STRING_FAMILY`, which is
+    empty: no String-family type is blittable (module docstring, rule 2). A downstream module that
+    imports a kernel STRUCT sees it as blittable because the dep's declarations are in the symbol
+    tables this pass reads.
     """
     tables = getattr(program, "symbols", None)
     if tables is None:
@@ -251,9 +260,8 @@ def populate_blittable_types(program: "Program", ctx) -> None:
     # ENUMs are int32-shaped at the C++ level (`enum class Foo : int32_t`),
     # so they're definitively blittable — admit every enum name into the
     # seed up-front. Covers top-level ENUMs, class-nested PRIVATE ENUMs
-    # (the 2026-05-25 feature), and any STRUCT-nested ENUM hoisted via
-    # Bug #61. Names from dep programs are picked up because
-    # `tables.enums` already includes them (bare + qualified).
+    # and any STRUCT-nested ENUM hoisted into the bare tables. Names from
+    # dep programs are picked up because `tables.enums` already includes them (bare + qualified).
     for e in getattr(program, "enums", []) or []:
         blittable.add(e.name)
     for e_name in (getattr(tables, "enums", {}) or {}).keys():
@@ -266,8 +274,8 @@ def populate_blittable_types(program: "Program", ctx) -> None:
     # The closure walk needs every STRUCT and every CLASS in scope.
     # Pull from `program.structs`, `program.classes`, and from any
     # dep-program symbols that were merged into `tables.classes` /
-    # `tables.structs` upstream. Class-nested PRIVATE STRUCTs (the
-    # 2026-05-25 feature) live on `class.nested_decls` rather than in
+    # `tables.structs` upstream. Class-nested PRIVATE STRUCTs
+    # live on `class.nested_decls` rather than in
     # `program.structs`; include them so they participate in the
     # fixed-point walk.
     all_structs = (
@@ -311,14 +319,13 @@ def populate_blittable_types(program: "Program", ctx) -> None:
         decls.setdefault(un.name, un)
     for un in (getattr(tables, "unions", None) or {}).values():
         decls.setdefault(getattr(un, "name", ""), un)
-    # The QUALIFIED index beside the bare one (Phase 8c). `decls` is keyed by bare
-    # name with the local declaration winning (#301), so `idDep::Badge` — a
+    # The QUALIFIED index beside the bare one. `decls` is keyed by bare
+    # name with the local declaration winning, so `idDep::Badge` — a
     # dependency class — was "unseen" (UNKNOWN) from every consumer, and
     # `IDENTITY(idDep::Badge).relocatable` read false there while its home module
     # read true. The SymbolTables already index every dependency declaration
     # under `ns::Name`; a qualified reference resolves through those.
-    # Keyed `(name, module)` from the tables' by-module index (Phase 8 of 11,
-    # step 6b; it was every joined `ns::Name` table key).
+    # Keyed `(name, module)` from the tables' by-module index.
     qdecls: dict = {}
     by_module = getattr(tables, "declarations_by_module", None) or {}
     for table in ("structs", "classes"):
@@ -355,6 +362,18 @@ def populate_blittable_types(program: "Program", ctx) -> None:
     _memo: dict = {}
 
     def blit_named(name: str, arg_verdicts: tuple = ()) -> tuple:
+        """Does:    evaluates a named type's two-axis verdict with the given type arguments bound.
+        When:    published as `program.symbols.blit_named`; type_resolution hands it to the
+                 TypeUniverse, and evir/blittability.py and build_ir's normalize_shapes call it.
+        Expects: name: a type name. arg_verdicts: the type arguments' verdicts, in order.
+        Returns: the (copyable, relocatable) pair: (True, True) for a primitive or enum, (False,
+                 False) for a pinned name, the declaration's aggregate with the arguments bound
+                 otherwise.
+        Mutates: the enclosing memo, keyed by (name, arg_verdicts).
+        Fails:   returns (None, None) for a name with no declaration that is no primitive, enum or
+                 pinned name.
+        Errors:  never.
+        """
         key = (name, tuple(arg_verdicts))
         hit = _memo.get(key)
         if hit is not None:
@@ -372,9 +391,17 @@ def populate_blittable_types(program: "Program", ctx) -> None:
         return v
 
     def is_heap_class(name: str) -> bool:
-        """A heap CLASS field is stored as an owning handle whatever it contains —
-        the EvIR side needs this to answer the STORAGE question without
-        re-deriving the class/value-class split."""
+        """Does:    tests whether a name declares a plain heap CLASS, stored as an owning handle
+                 whatever it contains; the EvIR side needs this to answer the STORAGE question
+                 without re-deriving the class/value-class split.
+        When:    published as `program.symbols.blit_is_heap_class`; type_resolution hands it to the
+                 TypeUniverse, and evir/blittability.py calls it.
+        Expects: name: a type name.
+        Returns: True for a CLASS that is not a VALUE CLASS; False for anything else.
+        Mutates: nothing.
+        Fails:   returns False for a name with no declaration.
+        Errors:  never.
+        """
         d = _lookup_decl(name, None, cx)
         return bool(
             d is not None
@@ -383,15 +410,22 @@ def populate_blittable_types(program: "Program", ctx) -> None:
         )
 
     def blit_of_typeref(tref) -> tuple:
-        """Evaluate ANY TypeRef — including a generic INSTANTIATION such as
-        `CollisionNode[int32,int64,uint64]` — through the same field walk.
+        """Does:    evaluates ANY TypeRef, including a generic INSTANTIATION such as
+                 `CollisionNode[int32,int64,uint64]`, through the same field walk.
+        When:    published as `program.symbols.blit_of_typeref`; identity_facts.compute_fields is
+                 the caller that matters.
+        Expects: tref: a TypeRef in field position.
+        Returns: its (copyable, relocatable) pair.
+        Mutates: nothing.
+        Fails:   returns (None, None) for an undecidable type.
+        Errors:  never.
 
         Exported for consumers that hold a TypeRef and need the real answer for
         the instantiation in front of them rather than the declaration-level one.
-        `identity_facts` is the caller that matters: the dev-visible
-        `IDENTITY ... blittable` attribute was keyed on the BARE name, so every
+        The dev-visible `IDENTITY ... blittable` attribute was keyed on the BARE name, so every
         generic instantiation reported the declaration's UNKNOWN (rendered as
-        false) no matter what it was instantiated with."""
+        false) no matter what it was instantiated with.
+        """
         return _type_blit(tref, cx, tparams=set(), subst={}, seen=frozenset())
 
     tables.blit_named = blit_named
@@ -405,7 +439,7 @@ def populate_blittable_types(program: "Program", ctx) -> None:
     #   • UNKNOWN counts as eligible — the old walk treated a stand-in field as
     #     blittable and deferred the real check to instantiation
     #     (`lower_storage`). `cop is not False` reproduces that.
-    #   • the plain-CLASS shape gate (§10.1 rule 4: no parent, no interfaces, no
+    #   • the plain-CLASS shape gate (module docstring rule 4: no parent, no interfaces, no
     #     methods) is retained. It is not a copyability fact — methods do not
     #     affect C++ trivial-copyability — but relaxing it would ADMIT new types
     #     to the trait emission, a behaviour change this port does not make.
@@ -442,16 +476,33 @@ class _Ctx:
     __slots__ = ("decls", "enums", "interfaces", "primitives", "qdecls")
 
     def __init__(self, decls, enums, primitives, qdecls=None, interfaces=None):
+        """Does:    builds the declaration index the blittability walk reads.
+        When:    populate_blittable_types, once.
+        Expects: decls: bare name -> declaration. enums: the primitive and enum seed names.
+                 primitives: the same seed. qdecls: (name, module) -> declaration, or None.
+                 interfaces: interface names, or None.
+        Returns: nothing.
+        Mutates: sets the five slots; None becomes an empty dict or set.
+        Fails:   never.
+        Errors:  never.
+        """
         self.decls, self.enums, self.primitives = decls, enums, primitives
         self.qdecls = qdecls or {}
         self.interfaces = interfaces or set()
 
 
 def _lookup_decl(name, namespace, cx: "_Ctx"):
-    """The declaration a type name resolves to. A QUALIFIED name (`ns::Name`, or a
-    bare name carrying a namespace) resolves through the qualified index first, so
-    it reaches the dependency's declaration and never a same-named local one; a
-    bare name keeps the bare index."""
+    """Does:    resolves a type name to its declaration.
+    When:    _type_blit, and populate_blittable_types's blit_named and is_heap_class.
+    Expects: name: a type name, bare or `ns::Name`, or "". namespace: the TypeRef's namespace, or
+             None. cx: the walk's _Ctx.
+    Returns: the declaration. A QUALIFIED name (`ns::Name`, or a bare name carrying a namespace)
+             resolves through the qualified index first, so it reaches the dependency's declaration
+             and never a same-named local one; otherwise, or when that misses, the bare index.
+    Mutates: nothing.
+    Fails:   returns None for an empty name or one neither index holds.
+    Errors:  never.
+    """
     if not name:
         return None
     if "::" in name:
@@ -470,10 +521,20 @@ def _lookup_decl(name, namespace, cx: "_Ctx"):
 
 
 def _legacy_shape_eligible(d) -> bool:
-    """The §10.1 shape gate for admission to `blittable_types`, preserved
-    verbatim from the pre-port rules so the derived set does not shift:
-    never walk up a hierarchy; a VALUE CLASS may have methods + IMPLEMENTS
-    ("a value that also behaves"); a plain heap CLASS may not."""
+    """Does:    applies the plain-CLASS shape gate for admission to `blittable_types`, preserved
+             verbatim from the pre-port rules so the derived set does not shift.
+    When:    populate_blittable_types, deriving the legacy set.
+    Expects: d: a STRUCT, CLASS, VALUE CLASS or other declaration.
+    Returns: False for anything with a parent class; True for a non-aggregate, a STRUCT, a VALUE
+             CLASS or a primitive class (their fields decide); for a plain heap CLASS, True only
+             with no IMPLEMENTS and no methods.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Never walk up a hierarchy; a VALUE CLASS may have methods + IMPLEMENTS
+    ("a value that also behaves"); a plain heap CLASS may not.
+    """
     if class_parent_ref(d) is not None:
         return False
     if getattr(d, "fields", None) is None:  # not an aggregate
@@ -501,9 +562,22 @@ def _legacy_shape_eligible(d) -> bool:
 
 
 def _aggregate_blit(d, cx: "_Ctx", subst: dict, seen: frozenset) -> tuple:
-    """The conjunction over a STRUCT / CLASS / VALUE CLASS's DATA FIELDS, with
-    this instantiation's type args bound. Blittability is a property of the data
-    members alone — methods and IMPLEMENTS do not affect C++ trivial-copyability."""
+    """Does:    conjoins the verdicts of a STRUCT / CLASS / VALUE CLASS's DATA FIELDS, with this
+             instantiation's type arguments bound.
+    When:    populate_blittable_types and its blit_named, per declaration; _type_blit, for a
+             value-type field.
+    Expects: d: the declaration. cx: the walk's _Ctx. subst: type parameter -> verdict for this
+             instantiation. seen: the names already on the walk's path.
+    Returns: the (copyable, relocatable) pair; (True, True) for an aggregate with no data field. A
+             CONSTANT is not storage and is skipped.
+    Mutates: nothing.
+    Fails:   returns (None, None) for a recursive value type (it has its own error); a field with no
+             resolved type counts as (None, None), never guessed.
+    Errors:  never.
+
+    Blittability is a property of the data members alone — methods and IMPLEMENTS do not affect C++
+    trivial-copyability.
+    """
     name = getattr(d, "name", None)
     if name is not None and name in seen:
         return _UNKNOWN  # recursive value type: own error
@@ -524,9 +598,21 @@ def _aggregate_blit(d, cx: "_Ctx", subst: dict, seen: frozenset) -> tuple:
 
 
 def _type_blit(t: "TypeRef", cx: "_Ctx", tparams: set, subst: dict, seen: frozenset) -> tuple:
-    """The two-axis verdict for one TypeRef in FIELD position — i.e. "may this
-    field be byte-copied / byte-moved", which is the question the enclosing
-    aggregate's verdict is built from."""
+    """Does:    gives the two-axis verdict for one TypeRef in FIELD position: may this field be
+             byte-copied / byte-moved, the question the enclosing aggregate's verdict is built from.
+    When:    _aggregate_blit, per field; recursively on itself for type arguments; blit_of_typeref.
+    Expects: t: the field's TypeRef, or None. cx: the walk's _Ctx. tparams: the enclosing
+             declaration's type parameters. subst: type parameter -> verdict. seen: the names on the
+             walk's path.
+    Returns: (False, True), owning, for a REFERENCE, an array or fixed-dim array, an interface or a
+             plain heap CLASS; (False, False), pinned, for an SSO type or a pinned name
+             (`_cxxmutex`, `_cxxcondvar`, `opaque`); (True, True) for a primitive or enum; a bound
+             parameter's verdict; otherwise the declaration's aggregate with its arguments bound.
+    Mutates: nothing.
+    Fails:   returns (None, None) for None, an unbound type parameter, or a type with no declaration
+             (an unseen dependency type is never guessed).
+    Errors:  never.
+    """
     if t is None:
         return _UNKNOWN
     name = getattr(t, "name", None)
@@ -592,7 +678,7 @@ def _type_blit(t: "TypeRef", cx: "_Ctx", tparams: set, subst: dict, seen: frozen
 
 
 # The pre-port single-bit walk (`_struct_is_blittable` / `_class_is_blittable` /
-# `_type_is_blittable`) was DELETED here (2026-07-29). The two-axis walk above
+# `_type_is_blittable`) was DELETED here. The two-axis walk above
 # subsumes it and `blittable_types` is now DERIVED from the copyable axis, so
 # the old functions were unreachable — and they still referenced the removed
 # `_NEVER_BLITTABLE_CONTAINERS`, which mypy caught as an undefined name.
@@ -602,9 +688,6 @@ def _type_blit(t: "TypeRef", cx: "_Ctx", tparams: set, subst: dict, seen: frozen
 # Types that can be NEITHER copied nor cloned. A mutex/condvar may be registered
 # with the kernel by address and a thread handle owns an OS resource; `opaque` is
 # type-ERASED storage, so no copy semantics can be honoured for it.
-# DEAD-CANDIDATE 2026-11-06 — `_cxxrawthread` retired (RawThread holds an UNSAFE.HANDLE to a
-# C thread box; native-array-primitive-design §12.3, as built). Remove after a clean full run.
-#     "_cxxmutex", "_cxxcondvar", "_cxxrawthread", "opaque",
 _UNCOPYABLE_FIELD_TYPES: frozenset[str] = frozenset(
     {
         "_cxxmutex",
@@ -615,8 +698,16 @@ _UNCOPYABLE_FIELD_TYPES: frozenset[str] = frozenset(
 
 
 def validate_value_class_copyability(program: "Program", ctx) -> None:
-    """E1134 — a declared VALUE CLASS must be able to keep its copy-by-value
-    promise. Fires ONLY when a field's type can be neither copied nor cloned.
+    """Does:    requires a declared VALUE CLASS to be able to keep its copy-by-value promise: no
+             field may have a type that can be neither copied nor cloned (`_cxxmutex`,
+             `_cxxcondvar`, `opaque`).
+    When:    the analyzer pipeline's `value_class_copyability` pass (pipeline_definition).
+    Expects: program: the analyzed Program. ctx: the pipeline context; unused.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a class that is not a VALUE CLASS, or a field that is a CONSTANT.
+    Errors:  E1134 at the first such field, fatal, so the build fails. With no CES engine, a
+             ValueError naming the class, field and type.
 
     Deliberately NARROW. It does NOT fire on mere non-blittability: a VALUE CLASS
     that is not memcpy-safe is legitimate, and the kernel has three intentional
@@ -626,7 +717,8 @@ def validate_value_class_copyability(program: "Program", ctx) -> None:
     semantics and memcpy-safety are different properties; VALUE CLASS promises
     only the first.
 
-    The compiler does not silently reclassify — the dev is told to retype."""
+    The compiler does not silently reclassify — the dev is told to retype.
+    """
     for c in getattr(program, "classes", None) or []:
         if not getattr(c, "is_value_class", False):
             continue
@@ -650,8 +742,8 @@ def validate_value_class_copyability(program: "Program", ctx) -> None:
                 raise ValueError(f"E1134: {detail}")
 
 
-# E2098 element-type enforcement RETIRED with the object-array migration
-# (2026-06-08): a non-blittable `T[]` now lowers to `_ObjectArray<T>`
+# E2098 element-type enforcement RETIRED with the object-array migration:
+# a non-blittable `T[]` now lowers to `_ObjectArray<T>`
 # (clone-on-copy), so `T[]` is universal for every T and is no longer an
 # error. `populate_blittable_types` above stays — the emitter and the
 # kernel-header `ev_is_blittable<S>` trait emission still read the closure.

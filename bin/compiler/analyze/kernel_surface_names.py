@@ -5,8 +5,7 @@
 # SPDX-License-Identifier: MIT
 
 """`_declared_type_names` — the bare type names a Program declares, read from
-its symbol tables. Split out of `compiler/kernel_glue.py` in Phase 6 of 11 of the
-compiler stage restructure (experiment E26); unchanged."""
+its symbol tables."""
 
 from __future__ import annotations
 
@@ -19,14 +18,24 @@ if TYPE_CHECKING:
 
 
 def _declared_type_names(p: "Program | None") -> set[str]:
-    """Return the set of declared type names (classes, structs, interfaces,
-    enums, groups) in a Program. Empty for None.
+    """Does:    collects the bare type names a Program declares: classes, structs, interfaces,
+             enums, groups, plus every class-nested ENUM and STRUCT name.
+    When:    the driver's kernel and header code (driver/kernel_paths.py,
+             driver/headers_writer.py) and analyze/cross_module_diagnostics.py, comparing
+             dependency, current-module and ENVZN names; also tests/test_staged_kernel.py.
+    Expects: p: the Program to read, or None.
+    Returns: the set of bare names; an empty set for None. A name holding `::` is left out.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from build_symbol_tables propagates.
 
-    Phase 0: thin wrapper over `SymbolTables` so all callers eventually
-    consume the same source of truth. The set built here is bare-name-
-    only — it predates the qualified-name machinery in SymbolTables and
-    callers (e.g. namespace validation) want a flat set of bare names
-    for the dep-vs-current-vs-ENVZN comparison.
+    Phase 0: thin wrapper over `SymbolTables` so all callers eventually consume the same
+    source of truth. The set built here is bare-name-only: it predates the qualified-name
+    machinery in SymbolTables, and callers (e.g. namespace validation) want a flat set of
+    bare names for the dep-vs-current-vs-ENVZN comparison. The class-nested names are
+    included because the namespace validator (I.N.d) must accept them as bare
+    references; privacy enforcement is a follow-up, so for now they are visible
+    module-wide.
     """
     # No program (e.g. no dependency loaded) declares nothing.
     if p is None:
@@ -39,7 +48,7 @@ def _declared_type_names(p: "Program | None") -> set[str]:
     }
     # PRIVATE class-nested ENUM / STRUCT names. They are not declared at
     # the module level, but consumers within the owning class reference
-    # them by bare name; the namespace validator (§17 4B.3) needs to
+    # them by bare name; the namespace validator (I.N.d) needs to
     # recognise them as legal bare references. Privacy enforcement is a
     # follow-up — for now, the names are visible module-wide.
     for _owning_class, nested in tables.class_nested_enums.items():

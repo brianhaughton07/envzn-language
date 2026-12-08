@@ -809,33 +809,34 @@ CLASS NumberColumn IMPLEMENTS IColumn {
         }
     }
 
-    /// An mda text store from per-row strings + presence: a null row is a
-    /// zero-length slice with its validity bit clear.
-    PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
-        int64 n = vals.length
-        int64[] offsets
-        offsets[0] = 0
-        binary[] bytes
-        int64 i = 0
-        WHILE i < n DO {
-            boolean here = present[i]
-            IF here THEN {
-                REFERENCE String cell =@ vals[i]
-                ByteBuffer bb := cell INTO ByteBuffer
-                int64 blen = bb->size()
-                REFERENCE binary[] bdata =@ bb->data()
-                int64 k = 0
-                WHILE k < blen DO {
-                    bytes[bytes.length] = bdata[k]
-                    k = k + 1
-                }
-            }
-            offsets[i + 1] = bytes.length
-            i = i + 1
-        }
-        mda::TextColumn store := CREATE mda::TextColumn(offsets, bytes, packMask(present))
-        RETURN (store)
-    }
+    // DEAD-CANDIDATE 2026-12-07 — nothing calls it; remove after a clean full run.
+    // /// An mda text store from per-row strings + presence: a null row is a
+    // /// zero-length slice with its validity bit clear.
+    // PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
+    //     int64 n = vals.length
+    //     int64[] offsets
+    //     offsets[0] = 0
+    //     binary[] bytes
+    //     int64 i = 0
+    //     WHILE i < n DO {
+    //         boolean here = present[i]
+    //         IF here THEN {
+    //             REFERENCE String cell =@ vals[i]
+    //             ByteBuffer bb := cell INTO ByteBuffer
+    //             int64 blen = bb->size()
+    //             REFERENCE binary[] bdata =@ bb->data()
+    //             int64 k = 0
+    //             WHILE k < blen DO {
+    //                 bytes[bytes.length] = bdata[k]
+    //                 k = k + 1
+    //             }
+    //         }
+    //         offsets[i + 1] = bytes.length
+    //         i = i + 1
+    //     }
+    //     mda::TextColumn store := CREATE mda::TextColumn(offsets, bytes, packMask(present))
+    //     RETURN (store)
+    // }
 
     // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
 

@@ -1,7 +1,6 @@
 /*
- ShallowDictionary.ev — a Dictionary[K,V,H] with a WHOLE-KEY-SET-AWARE multiply-shift
- index and a prime-modulus fallback tier: linear-probe open-addressing over a
- STRUCT-OF-ARRAYS. Pure Envzn, zero-dep.
+ ShallowDictionary.ev — the ShallowDictionary[K, V, H] class, a hash dictionary
+ that adapts its index to its keys.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,63 +10,15 @@
 MODULE ENVZN
 
 
-/// A Dictionary[K,V,H] with a WHOLE-KEY-SET-AWARE multiply-shift index and a prime-modulus fallback tier: linear-probe open-addressing over a STRUCT-OF-ARRAYS. Pure Envzn, zero-dep.
+/// A hash dictionary that picks its index for the keys it holds: at each
+/// rehash it tries a few multiply-shift multipliers and keeps the one that
+/// leaves the live keys shallowest, falling back to a prime-sized table when
+/// none does. Choose it for keys whose bit patterns collide under a mask, such
+/// as multiples of a power of two.
 ///
-/// STATUS — PARKED as a narrow, documented option, NOT the default. A measurement-driven
-/// finding (2026-07-13) settled its role: a dictionary lookup is memory-bound, and
-/// cache-fast access requires either an IDENTITY hash on dense keys (IntKeyedDictionary's
-/// `key & mask`, ~1.1x C) or INLINE byte-dense slots (StringKeyedDictionary). A MIXING
-/// index — FNV, SipHash, OR this class's multiply-shift — scatters adjacent keys to
-/// random slots by design, eating a cache miss per probe, which floors any such dict at
-/// ~3-4x C. Measured here: ~4.6x C for int keys, SLOWER than ChainedHashDictionary
-/// (~3.3x). So multiply-shift is robust-but-slow; it does NOT unify "fast + robust" (the
-/// two are physically opposed). Its one distinct property — structural (bit-pattern)
-/// attack resistance without a keyed hasher — is better served by ProHashDictionary
-/// (SipHasher, which also stops hash-collision attacks). Kept correct + tested as an
-/// explicit option; use IntKeyedDictionary / StringKeyedDictionary for speed,
-/// ChainedHashDictionary as the general default, ProHashDictionary for DoS.
-///
-/// WHY "SHALLOW": at each rehash it holds the whole live key set, SEARCHES a few
-/// candidate 64-bit multipliers, and adopts the one that keeps home-slot depth
-/// shallowest for THIS key set — a hash chosen for the actual keys, not blind. If no
-/// pow2 multiplier can tame a pathological set (keys whose entropy is trapped in a few
-/// low bits — e.g. all multiples of a power of two), it falls back to a PRIME-sized
-/// table with `mod`-prime indexing, which is coprime to any 2^k stride and breaks those
-/// structural collisions. This is the robustness IntKeyedDictionary's `hash & mask`
-/// deliberately trades away for cache speed — ShallowDictionary is the safe default;
-/// IntKeyedDictionary is the trusted-key fast tier.
-///
-/// INDEX — two composed layers (`slotFor`):
-///   - pow2 (common): `slot = (mult * hash) >> shift`, probe `(s+1) & mask`.
-///   - prime (fallback): `slot = (mult * hash) % p`, probe `s+1` wrap-at-p.
-/// The multiply-shift mixes ALL bits of the hasher output, so it *rescues* a weak/cheap
-/// hasher (FastIntHasher's identity) and is *harmless* for a strong one (FNV/SipHash is
-/// already uniform → the search converges on the first candidate). Full hasher
-/// pluggability AND a whole-key-set-aware low-collision index, together.
-///
-/// STORAGE — four parallel value-arrays (SoA, blittable → flat `_ValueArray`; the hot
-/// probe touches only the dense `slotState`/`slotHash`, then one `keys[s]`):
-///   - `slotState : int8[]`  — 0 empty / 1 full / 2 tombstone. Liveness lives here, so
-///     ANY key value is valid (no reserved sentinels — unlike IntKeyedDictionary).
-///   - `slotHash  : uint64[]` — cached full hash per slot; the `slotHash[s]==h`
-///     fast-reject skips the key compare on almost all non-matches (crucial once String
-///     keys land — a mismatched hash never calls `equals`).
-///   - `keys : K[]`, `vals : V[]` — parallel per-slot key/value.
-///
-/// DoS: hash-flooding resistance comes from the pluggable hasher H — construct as
-/// `ShallowDictionary[K,V,SipHasher[K]]` for a keyed, attacker-proof hash; the prime
-/// fallback additionally bounds *structural* (bit-pattern) attacks. Default
-/// (DefaultHasher / FNV) is the fast general-purpose choice.
-///
-/// V1 SCOPE: primitive K/V (the blittable fast path — SoA `_ValueArray`). String keys
-/// (the design's 5x-over-chained headline) are the next step; they need object-array
-/// slot handling (empty-slot placeholders + the cached-hash reject to gate `equals`),
-/// which the cached-hash column above is already laid out for.
-///
-/// IMPLEMENTS Dictionary[K, V, H] — Cloneable comes transitively (Dictionary EXTENDS
-/// Cloneable). H is the interface hasher slot; the stored hasher is the `Hasher OF K`
-/// interface (no-arg INIT CREATEs DefaultHasher). Plus the non-pipe-XOR fast path
-/// (`operator[]` / `lookupFast`) for callers holding the concrete type.
+/// Open addressing with linear probing over parallel arrays. The multiply
+/// mixes every bit of the hasher's output, so even an identity hasher spreads
+/// well. Pass a SipHasher for keys an attacker controls.
 TEMPLATE: GIVEN TYPES K, V, H;
     K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]), 
           PRIMITIVE(EXCEPT opaque,boolean,complex);
@@ -75,11 +26,7 @@ TEMPLATE: GIVEN TYPES K, V, H;
     H IS Hasher[K]:
 HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
 
-    // ── multiply-shift multipliers ────────────────────────────────
-    // Three well-studied odd 64-bit constants, tried in order by
-    // `candidateMult` when a distribution turns out poor. Each is odd (so the
-    // multiply is invertible mod 2^64, losing no entropy) and each has its
-    // high bits well mixed, which is what multiply-shift reads.
+    // Odd 64-bit multipliers; each rehash tries all three and keeps the shallowest.
 
     /// 2^64 / φ — the golden-ratio multiplier of Fibonacci hashing (Knuth
     /// 6.4). The default, and the best general-purpose choice.
@@ -91,11 +38,12 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
     /// splitmix64's mixing multiplier (Steele/Lea/Flood).
     PRIVATE CONSTANT uint64 MULT_SPLITMIX64 = 0xD1B54A32D192ED03
 
-    /// Sentinel for the "fewest collisions so far" search in `rehash`: start
-    /// above any reachable home-depth so the first candidate always wins.
-    /// INT32_MAX rather than INT64_MAX because a depth is bounded by the live
-    /// count, which is an int64 but never approaches either.
+    // Start of the fewest-collisions search: above any reachable depth.
     PRIVATE CONSTANT int64 DEPTH_SENTINEL = 2147483647
+
+    // Parallel slot arrays. slotState is 0 empty, 1 full, 2 tombstone, so no
+    // key value is reserved; slotHash caches each hash and rejects most
+    // mismatches before a key compare.
 
     INTERNAL int8[] slotState
     INTERNAL uint64[] slotHash
@@ -107,25 +55,28 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
     int64 cap
     int64 shiftAmt
     uint64 mult
+    // In prime mode the index is `(mult * hash) % primeP`; otherwise
+    // `(mult * hash) >> shiftAmt`, probing under mask.
     int64 mask
     boolean primeMode
     uint64 primeP
 
-    // ── INIT overloads ────────────────────────────────────────────
 
+    /// Creates an empty dictionary with a DefaultHasher[K].
     INIT() {
         .hasher := CREATE DefaultHasher[K]()
         initState()
     }
 
+    /// Creates an empty dictionary that hashes with h.
     INIT(Hasher OF K h) {
         .hasher := h
         initState()
     }
 
-    // ── private helpers ───────────────────────────────────────────
 
-    /// One of a few good odd 64-bit multipliers (golden ratio / murmur / splitmix).
+    /// The multiplier to try at search step which: golden ratio, then
+    /// MurmurHash3, then splitmix64.
     PRIVATE METHOD candidateMult(int64 which) RETURNS uint64 {
         IF which == 0 THEN {
             RETURN (MULT_GOLDEN_RATIO)
@@ -136,7 +87,7 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (MULT_SPLITMIX64)
     }
 
-    /// Reset to an empty 16-slot pow2 table.
+    /// Resets to an empty 16-slot power-of-two table.
     PRIVATE MODIFY METHOD initState() {
         .count = 0
         .tombstones = 0
@@ -149,31 +100,20 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         allocEmpty(16)
     }
 
-    /// Fresh empty parallel arrays of `n` slots (state 0 = empty).
+    /// Replaces the four arrays with n empty slots.
     PRIVATE MODIFY METHOD allocEmpty(int64 n) {
         int8[] fs = CREATE(n)
         uint64[] fh = CREATE(n)
         K[] fk := CREATE(n)
         V[] fv := CREATE(n)
 
-        // gh #242: pre-size to the EXACT slot count. Appending n times into an
-        // empty array grows on the 79% schedule and overshoots to ~1.5n. The
-        // result is DISCARDED deliberately — the reservation is an optimization,
-        // the loop below is correct either way, and checking it would turn a
-        // recoverable OOM into an abort.
-        // NOTE: the type-parameter arrays are NOT pre-sized. `K[]`/`V[]` become
-        // `_ObjectArray` when instantiated with a heap class, and that backing has
-        // no `reserveExact` (gh #251). The kernel alone cannot see this — it
-        // DECLARES the generic without instantiating it with a heap type, so the
-        // break only appears in a smoke that does. Unblocked by #251's kernel half.
-        //fs->reserveExact(n)
-        //fh->reserveExact(n)
+        // Every slot starts empty, holding its type's default.
         int64 i = 0
         WHILE i < n DO {
             fs[fs.length] = 0
             fh[fh.length] = 0
-            fk[fk.length] := EMPTY          // gh #423: each slot's type default,
-            fv[fv.length] := EMPTY          // not `0` (an octet / class / decimal K or V)
+            fk[fk.length] := EMPTY
+            fv[fv.length] := EMPTY
             i = i + 1
         }
         .slotState := fs
@@ -182,7 +122,7 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         .vals := fv
     }
 
-    /// Home slot for a hash under the current mode.
+    /// The home slot for hash h in the current mode.
     PRIVATE METHOD slotFor(uint64 h) RETURNS int64 {
         IF .primeMode THEN {
             RETURN (HashConstants.primeModIndex(h, .mult, .primeP))
@@ -190,7 +130,7 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (HashConstants.mulShiftIndex(h, .mult, .shiftAmt))
     }
 
-    /// Next probe slot (wrap), respecting the current mode.
+    /// The next probe slot after s, wrapping, in the current mode.
     PRIVATE METHOD nextSlot(int64 s) RETURNS int64 {
         IF .primeMode THEN {
             int64 t = s + 1
@@ -202,8 +142,7 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN ((s + 1) BAND .mask)
     }
 
-    /// Max home-slot depth over the given hashes for (cap, shift, mult) — the
-    /// key-set-aware clustering metric the rehash search minimizes.
+    /// The deepest home-slot cluster the given hashes form under (cap, sh, mlt).
     PRIVATE METHOD maxHomeDepth(int64 cap, int64 sh, uint64 mlt, REFERENCE uint64[] hashes, int64 nh) RETURNS int64 {
         int64[] cnt = CREATE(cap)
         int64 f = 0
@@ -225,22 +164,27 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (md)
     }
 
-    /// KEY-SET-AWARE rehash: size for ~0.75 load, pick the multiplier that keeps home
-    /// slots shallowest across the whole live key set; if none tames the depth below
-    /// ~cap/2, drop to the prime fallback tier. Build fresh tables, migrate live
-    /// entries by cached hash (no re-hash), drop tombstones.
+    /// Rebuilds the table for about 75% load, choosing the multiplier that
+    /// keeps the live keys' home slots shallowest; if none keeps the depth
+    /// under about cap/2, it switches to a prime-sized table. Entries move by
+    /// cached hash, nothing is copied, and tombstones are dropped.
     PRIVATE MODIFY METHOD rehash() {
+        // Empty the old arrays from the back, keeping the live entries: removing
+        // the last element shifts and copies nothing.
         uint64[] lh = CREATE()
         K[] lk := CREATE()
         V[] lv := CREATE()
-        int64 s0 = 0
-        WHILE s0 < .cap DO {
-            IF .slotState[s0] == 1 THEN {
-                lh[lh.length] = .slotHash[s0]
-                lk[lk.length] := DUPLICATE .keys[s0]
-                lv[lv.length] := DUPLICATE .vals[s0]
+        WHILE .slotState.length > 0 DO {
+            int64 s0 = .slotState.length - 1
+            int8 st = .slotState->remove(s0)
+            uint64 h0 = .slotHash->remove(s0)
+            K k := .keys->remove(s0)
+            V v := .vals->remove(s0)
+            IF st == 1 THEN {
+                lh[lh.length] = h0
+                lk[lk.length] := k
+                lv[lv.length] := v
             }
-            s0 = s0 + 1
         }
         int64 live = lh.length
 
@@ -269,8 +213,8 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         uint64 pP = 0
         int64 pCap = newCap
         IF (bestMax * 2) > newCap THEN {
-            // Pow2 multiply-shift can't keep this key set shallow — fall to a prime
-            // table (coprime to any 2^k stride) sized just above the live count.
+            // No multiplier keeps this key set shallow: use a prime-sized
+            // table, which no power-of-two stride can defeat.
             int64 pr = HashConstants.primeAtLeast(need)
             pP = NumericUtilities.toUint64(pr)
             pCap = pr
@@ -293,8 +237,7 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         }
         allocEmpty(.cap)
 
-        // From the TAIL, taking each entry with `remove(t)` — O(1), no clone
-        // (see IntKeyedDictionary.rehash; `:= lk[t]` is E6040).
+        // Take entries from the tail of the scratch arrays, the same way.
         int64 t = live - 1
         WHILE t >= 0 DO {
             uint64 hh = lh[t]
@@ -312,10 +255,7 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         .tombstones = 0
     }
 
-    /// Probe for `key`; returns the slot index (>=0) or -1 if absent.
-    /// REFERENCE, not bare `K`: a bare type-parameter param makes every caller
-    /// materialise an owned K (`_ev_duplicate`), and all seven callers below
-    /// are on the hot path.
+    /// The slot holding key, or -1 when it is absent.
     PRIVATE METHOD findSlot(REFERENCE K key) RETURNS int64 {
         uint64 h = .hasher->hash(key)
         int64 s = slotFor(h)
@@ -329,13 +269,13 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
                 IF st == 1 THEN {
                     IF .slotHash[s] == h THEN {
                         WHEN K IMPLEMENTS Equatable[K] {
-                            // K is an object
+                            // K is a class.
                             IF key->equals(.keys[s]) THEN {
                                 RETURN (s)
                             }
                         }
                         ELSE {
-                            // K is a primitive
+                            // K is a primitive.
                             IF .keys[s] == key THEN {
                                 RETURN (s)
                             }
@@ -348,8 +288,13 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (-1)
     }
 
-    // ── Dictionary interface surface ──────────────────────────────
 
+    /// Stores value under key, taking ownership of both; an existing key's
+    /// value is replaced. Past 75% load, counting tombstones, the table
+    /// rehashes and picks a new index for the keys it then holds.
+    ///
+    /// Cost:    O(1) amortized average; a rehash is O(n).
+    /// Fails:   never.
     MODIFY METHOD insert(K key, V value) RETURNS STATUS {
         uint64 h = .hasher->hash(key)
         int64 s = slotFor(h)
@@ -369,14 +314,14 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
                 ELSE {
                     IF .slotHash[s] == h THEN {
                         WHEN K IMPLEMENTS Equatable[K] {
-                            // K is an object
+                            // K is a class.
                             IF key->equals(.keys[s]) THEN {
                                 .vals[s] := value
                                 RETURN (SUCCESS)
                             }
                         }
                         ELSE {
-                            // K is a primitive
+                            // K is a primitive.
                             IF .keys[s] == key THEN {
                                 .vals[s] := value
                                 RETURN (SUCCESS)
@@ -403,12 +348,21 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (SUCCESS)
     }
 
+    /// As insert, with deep copies of key and value; both stay valid.
+    ///
+    /// Cost:    O(1) amortized average, plus the copies.
+    /// Fails:   never.
     MODIFY METHOD insertCopy(REFERENCE K key, REFERENCE V value) RETURNS STATUS {
         K keyCopy := DUPLICATE key
         V copied := DUPLICATE value
         RETURN (insert(keyCopy, copied))
     }
 
+    /// The value stored under key, by reference; mutable when the dictionary is.
+    ///
+    /// Expects: the dictionary is not changed while the reference is held.
+    /// Cost:    O(1) average.
+    /// Fails:   STATUS FAILURE when key is absent.
     METHOD lookup(REFERENCE K key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
         int64 idx = findSlot(key)
         IF idx >= 0 THEN {
@@ -419,8 +373,11 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (status)
     }
 
-    /// Direct value read — `d[key]`. Returns the stored value on a hit, or the V
-    /// default (0) on a miss. No pipe-XOR (V | STATUS) tuple on the hot path.
+    /// A copy of the value under key, `d[key]`, or the type's default on a miss.
+    /// No STATUS is built.
+    ///
+    /// Cost:    O(1) average, plus the copy.
+    /// Fails:   never.
     OPERATOR [](REFERENCE K key) RETURNS V {
         int64 s = findSlot(key)
         IF s >= 0 THEN {
@@ -431,8 +388,12 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (zero)
     }
 
-    /// Comma-return lookup — `boolean f, V v := d->lookupFast(key)`. No pipe-XOR;
-    /// `found` distinguishes a miss from a stored default.
+    /// Looks up key without building a STATUS: `boolean f, V v := d->lookupFast(key)`.
+    ///
+    /// Returns: found, and a copy of the value; on a miss the value is the type's
+    ///          default.
+    /// Cost:    O(1) average, plus the copy.
+    /// Fails:   never.
     METHOD lookupFast(REFERENCE K key) RETURNS (boolean found, V value) {
         int64 s = findSlot(key)
         IF s >= 0 THEN {
@@ -440,29 +401,31 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
             value := DUPLICATE .vals[s]
             RETURN (found, value)
         }
-        // gh #423: the type's default, not the literal `0` — an octet, a class and a
-        // decimal V take no integer (`V zero` is `operator []`'s miss value too).
+        // The type's default, which suits every V.
         found = FALSE
         V zero
         RETURN (found, zero)
     }
 
+    /// Whether key is present.
+    ///
+    /// Cost:    O(1) average.
+    /// Fails:   never.
     METHOD contains(REFERENCE K key) RETURNS boolean {
         RETURN (findSlot(key) >= 0)
     }
 
-    /// Remove — hands back the stored key and value. Like IntKeyedDictionary
-    /// and unlike ChainedHashDictionary, an SoA open-addressed table has no
-    /// move-out-at-index primitive, so a subscript read clones rather than
-    /// moves (stmt_assign.py:149). Census pins this at one DUPLICATE per half.
+    /// Removes key's entry and returns copies of its key and value; the slot
+    /// becomes a tombstone.
+    ///
+    /// Cost:    O(1) average, plus the copies.
+    /// Fails:   STATUS FAILURE when key is absent.
     MODIFY METHOD remove(REFERENCE K key) RETURNS (K removedKey, V removedValue | STATUS status) {
         int64 s = findSlot(key)
         IF s >= 0 THEN {
             removedKey := DUPLICATE .keys[s]
             removedValue := DUPLICATE .vals[s]
-            // The caller has its copies; the slot's own key and value are dropped now,
-            // not at the next rehash (I.I.v(e): a removed entry that borrows must not
-            // stay behind).
+            // Drop the slot's key and value now, not at the next rehash.
             .keys[s] := EMPTY
             .vals[s] := EMPTY
             .slotState[s] = 2
@@ -474,44 +437,61 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (status)
     }
 
+    /// Whether the dictionary holds no entries.
+    ///
+    /// Fails:   never.
     METHOD isEmpty() RETURNS boolean {
         RETURN (.count == 0)
     }
 
+    /// The number of entries.
+    ///
+    /// Fails:   never.
     METHOD size() RETURNS int64 {
         RETURN (.count)
     }
 
+    /// Removes every entry and shrinks the table to 16 slots.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD clear() {
         initState()
     }
 
+    /// Returns an iterator over the keys, in slot order.
+    ///
+    /// Expects: the dictionary is not changed while the iterator is in use.
+    /// Fails:   never.
     METHOD iterator() RETURNS ReferenceIterator OF K {
         ShallowDictionaryIterator[K, V] result := CREATE ShallowDictionaryIterator[K, V](.keys, .slotState, .cap)
         RETURN (result)
     }
 
+    /// Returns a new list holding a copy of every key.
+    ///
+    /// Cost:    O(n): the walk runs backward and each key is prepended.
+    /// Fails:   never.
     METHOD keys() RETURNS LinkedList[K] {
         LinkedList[K] result := CREATE LinkedList[K]()
-        int64 s = 0
-        WHILE s < .cap DO {
+        // Backward with prepend: the list comes out in slot order.
+        int64 s = .cap - 1
+        WHILE s >= 0 DO {
             IF .slotState[s] == 1 THEN {
-                // appendCopy, not append: `append` owns its argument, and moving a
-                // key OUT of the dictionary's own storage to build a key LIST
-                // would gut the dictionary. It compiled only because the
-                // emitter passed the subscript by value and K is blittable in
-                // the instantiations that exist — a class-typed K would have
-                // hit a clang error about copying `_ev_unique` (#259). E3043
-                // now rejects the shape outright.
-               $? := result->appendCopy(.keys[s])
+                // prependCopy: prepend would move the key out of the dictionary.
+                $? := result->prependCopy(.keys[s])
             }
-            s = s + 1
+            s = s - 1
         }
         RETURN (result)
     }
 
+    /// Returns a deep copy of every key and value, with a copy of the hasher.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD clone() RETURNS Dictionary[K, V, H] {
-        // The copy hashes with a copy of this hasher, never a fresh default (gh #505).
+        // The copy hashes with a copy of this hasher, not a fresh default.
         Dictionary[K, V, H] result := CREATE ShallowDictionary[K, V, H](DUPLICATE .hasher)
         int64 s = 0
         WHILE s < .cap DO {
@@ -525,30 +505,14 @@ HIDDEN CLASS ShallowDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
         RETURN (result)
     }
 
-    /// for Equatable Interface
-    /// Dictionary is equal if all keys between the two dictionaries are equal
-    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
-    /// keys, each mapping to an EQUAL VALUE.
+    /// Whether other holds the same keys, each mapped to an equal value.
     ///
-    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
-    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
-    /// could stand in for the other — which is the whole point of an equivalence.
-    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
-    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
-    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
-    /// and it deserves its own name (`hasSameKeys`) rather than this one.
-    ///
-    /// Equal sizes plus a one-way walk is sufficient: with the counts already
-    /// equal, `other` cannot carry a key this one lacks unless this one also
-    /// carries a key `other` lacks — and the walk would have found that.
+    /// Cost:    O(n) average.
+    /// Fails:   never.
     METHOD equals(REFERENCE Dictionary[K, V, H] other) RETURNS boolean {
         IF .size() != other->size() THEN {
             RETURN (FALSE)
         }
-        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
-        // previous form seeded `result = FALSE` and only ever set it TRUE from
-        // inside the loop, so an empty pair passed the size test, never entered
-        // the loop, and was reported UNEQUAL.
         boolean result = TRUE
         ReferenceIterator[K] iter := other->iterator()
         WHILE (iter->next()) DO {

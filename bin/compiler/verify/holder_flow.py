@@ -7,7 +7,7 @@
 #
 # Module:   compiler.verify.holder_flow
 #
-# NO CLASS IS SPECIAL (Brian, 2026-09-13). An earlier sketch keyed the lifetime walk
+# NO CLASS IS SPECIAL. An earlier sketch keyed the lifetime walk
 # to "view classes" — a list of 15 names. That is a hack: the names were only ever a
 # SYMPTOM of a structural property, and a list rots the moment someone writes the
 # sixteenth class.
@@ -174,7 +174,7 @@ def field_borrow_origins(cfg, params: tuple = ()) -> dict:
              not read it as safety.
     Errors:  never.
 
-    THE `=@` IS THE EVIDENCE (Brian, 2026-09-13). `param_escapes` says only THAT some
+    THE `=@` IS THE EVIDENCE. `param_escapes` says only THAT some
     parameter is stored; the rebind statement says WHICH field takes WHICH source, and that is
     what the walk has to back up from. `ArrayIterator.INIT` is the shape:
 
@@ -329,18 +329,17 @@ def _roots_at_self(expr) -> bool:
             return False
 
 
-# ── borrow-carrying types (marked-holder walk, Phase 1) ─────────────────────────────
+# ── borrow-carrying types (the marked-holder walk) ─────────────────────────────────
 #
 # THE QUESTION the marked-holder walk asks of every value: can it carry a borrow of
-# storage that lives OUTSIDE the object? (docs/specifications-drafted/
-# marked-holder-reference-walk-plan.md §3.) `reference_field_classes` answers a
+# storage that lives OUTSIDE the object? `reference_field_classes` answers a
 # narrower one — "does the class DECLARE a REFERENCE field" — and is kept as is.
 #
-# Three corrections to that narrower answer, each measured (Phase 0, X6):
+# Three corrections to that narrower answer, each measured:
 #   * a REFERENCE field bound only from the object's own storage (`.data =@ .owned`)
 #     borrows nothing from outside; the field-drop-order check owns that case;
 #   * a SHARED reference is co-owned and proven by E3048 on its own entry
-#     (`shared_ref_flow`, the 2026-09-29 ruling) — counting it here made the whole
+#     (`shared_ref_flow`) — counting it here would make the whole
 #     concurrency stack (Channel, Future, WorkerPool, MessageBroker) look like views;
 #   * a type that HOLDS such a type carries it too — a field, an array element, a type
 #     argument — unless every construction of that field is built from the holder's
@@ -410,7 +409,7 @@ def borrow_carrying_types(modules, body_of=None) -> frozenset:
              dependency read through its `.evir` sidecar), or None to use `member.body`.
     Returns: a frozenset of class names (`TypeId.name`): the directly carrying classes plus
              every class with a field, element or type argument of a carrying type that is
-             not built from its own storage.
+             not built from its own storage, and every class that extends a carrying class.
     Mutates: nothing.
     Fails:   a body the walk cannot read is not evidence of safety: a REFERENCE field with no
              visible `=@`, or a held field with no visible construction, counts as carrying.
@@ -418,7 +417,7 @@ def borrow_carrying_types(modules, body_of=None) -> frozenset:
 
     Direct: a non-SHARED REFERENCE field whose rebinds are not all SELF, or any field of a
     union with a REFERENCE arm. A SHARED reference is co-owned and proven by E3048 on its own
-    (shared_ref_flow, the 2026-09-29 ruling). Transitive: iterated to a fixpoint.
+    (shared_ref_flow). Transitive: iterated to a fixpoint.
     """
     from .ir_cfg import build_ir_cfg
 
@@ -534,6 +533,11 @@ def borrow_carrying_types(modules, body_of=None) -> frozenset:
         changed = False
         for n, c in classes.items():
             if n in carrying:
+                continue
+            # a child carries whatever its parent's fields carry: it holds them too
+            if getattr(getattr(c, "extends", None), "name", None) in carrying:
+                carrying.add(n)
+                changed = True
                 continue
             for f in c.fields or ():
                 if getattr(f.type, "kind", None) is TypeKind.REFERENCE:

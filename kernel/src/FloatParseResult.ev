@@ -1,87 +1,93 @@
-// FloatParseResult.ev — L2 of the exact decimal→float64
-// parser: scan a decimal String into the (significand, base-10 exponent, sign,
-// truncated) shape the exact arithmetic core consumes. A faithful port of the
-// validated Python prototype's parse(), minus its trailing-zero trim — trimming
-// would need a bigint÷10 and is only a size optimization; sig × 10^exp10 is the
-// same exact value with or without trailing zeros.
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
-//
-// This layer is FINITE-number only. Special-value spellings (NaN / infinity),
-// whitespace, and any leading/trailing slack are L5's job; here anything outside
-// the strict grammar  [sign] digits [ '.' digits ] [ ('e'|'E') [sign] digits ]
-// sets valid = FALSE.
-//
-// Significand digits past MAX_DIGITS (768) are dropped; a dropped NON-zero digit
-// sets truncated (the sticky bit the round-to-nearest-even tie-break needs).
+/*
+ FloatParseResult.ev — the FloatParseResult class, decimal text to a correctly rounded float.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
-// IEEE-754 bit-pattern reinterpret (the shim's bitcast half; FOREIGN scope is
-// per-file, CONSTITUTION §17, so these are redeclared here rather than shared).
+// Reinterpret an IEEE-754 bit pattern as a float. A FOREIGN declaration is
+// file-scoped, so each file that needs these declares them.
 FOREIGN BIND ev_convert_bits_to_f32(uint32 bits) RETURNS float32
 FOREIGN BIND ev_convert_bits_to_f64(uint64 bits) RETURNS float64
 
+/// A parsed decimal number: parse() scans the text into a significand and a
+/// power of ten, and toFloat64() or toFloat32() rounds it to the nearest float.
+///
+/// Rounding is tiered: Clinger's exact multiply when the significand and power
+/// are both exact floats, then Eisel-Lemire (float64 only), then exact
+/// big-integer division, which always decides. A value whose magnitude is past
+/// the width's range is decided as inf or 0 before the big-integer path, so its
+/// cost stays bounded.
 FINAL CLASS FloatParseResult {
 
-    // ── IEEE-754 binary64 parameters ─────────────────────────────────
-    /// Exponent bias: a stored exponent `e` means 2^(e - 1023).
+    // IEEE-754 binary64 parameters.
+    // Exponent bias: a stored exponent e means 2^(e - 1023).
     PRIVATE CONSTANT int32 F64_EXP_BIAS = 1023
-    /// All-ones biased exponent (2^11 - 1) — the Inf/NaN pattern.
+    // The all-ones biased exponent, 2^11 - 1: the infinity and NaN pattern.
     PRIVATE CONSTANT int32 F64_EXP_ALL_ONES = 2047
-    /// Most negative binary exponent, reached by the smallest subnormal.
+    // The smallest subnormal is 2^-1074.
     PRIVATE CONSTANT int32 F64_MIN_EXP2 = 1074
-    /// `1074 + 1` — the subnormal cutoff the bit assembly compares against.
-    PRIVATE CONSTANT int32 F64_SUBNORMAL_CUTOFF = 1075
-    /// 2^53 — the largest integer binary64 represents exactly.
+    // 52 mantissa bits + bias 1023: added to a binary exponent to bias it.
+    PRIVATE CONSTANT int32 F64_BIAS_ADD = 1075
+    // 2^53: binary64 holds every integer up to it exactly.
     PRIVATE CONSTANT uint64 F64_EXACT_INT_LIMIT = 9007199254740992
 
-    // ── IEEE-754 binary32 parameters (the same four, one width down) ──
+    // IEEE-754 binary32 parameters, the same set one width down.
     PRIVATE CONSTANT int32 F32_EXP_BIAS = 127
-    /// All-ones biased exponent (2^8 - 1).
     PRIVATE CONSTANT int32 F32_EXP_ALL_ONES = 255
     PRIVATE CONSTANT int32 F32_MIN_EXP2 = 149
-    PRIVATE CONSTANT int32 F32_SUBNORMAL_CUTOFF = 150
-    /// 2^24 — binary32's exact-integer limit.
+    PRIVATE CONSTANT int32 F32_BIAS_ADD = 150
     PRIVATE CONSTANT uint64 F32_EXACT_INT_LIMIT = 16777216
 
-    // ── decimal exponent range ───────────────────────────────────────
-    /// Largest decimal exponent binary64 can hold (~1.8e308); above it, +inf.
+    // Decimal exponent range.
+    // The largest decimal exponent binary64 holds (about 1.8e308); above it, +inf.
     PRIVATE CONSTANT int32 DECIMAL_EXP_MAX = 308
-    /// Magnitude of the smallest decimal exponent worth a power table entry;
-    /// below it the result underflows to +0. Also the table's zero OFFSET, which
-    /// is why the same number indexes `POW10` at `q + 342`.
+    // Below 10^-342 the result is +0. Also the zero offset of the POW5 tables,
+    // which index power q at q + 342.
     PRIVATE CONSTANT int32 DECIMAL_EXP_OFFSET = 342
 
-    // ── accumulation overflow guards ─────────────────────────────────
-    /// UINT64_MAX / 10 — one more decimal digit past this overflows uint64.
+    // Accumulator overflow guards.
+    // The largest uint64 that survives * 10 + 9.
     PRIVATE CONSTANT uint64 SIG_ACC_LIMIT = 1844674407370955160
-    /// INT32_MAX / 10 — the same guard for the int32 exponent accumulator.
+    // The largest int32 that survives * 10 + 9.
     PRIVATE CONSTANT int32 EXP_ACC_LIMIT = 214748363
+    // The bound on the decimal point's position once the exponent is added. The value
+    // lies in [10^(dp-1), 10^dp), so any |dp| past about 330 already rounds to inf or 0
+    // in both widths; this keeps that result and keeps dp inside int32.
+    PRIVATE CONSTANT int32 DP_CLAMP = 10000
 
-    /// log10(2) x 2^16, rounded — Lemire's fixed-point multiplier for
-    /// approximating the binary exponent of 10^q.
-    PRIVATE CONSTANT int32 LOG10_2_Q16 = 217706
+    // log2(10) * 2^16, rounded: Lemire's fixed-point multiplier for the binary
+    // exponent of 10^q.
+    PRIVATE CONSTANT int32 LOG2_10_Q16 = 217706
 
+    /// The most significant digits kept; later digits only set truncated.
     CONSTANT int32 MAX_DIGITS = 768
 
+    // The value is sig * 10^exp10, negated when negative is TRUE.
     INTERNAL FloatBigInt sig
     INTERNAL int32   exp10
+    // The digits stored in sig, the first nonzero; 0 for a zero value.
+    INTERNAL int32   digitCount
     INTERNAL boolean negative
+    // A nonzero digit past MAX_DIGITS was dropped: the sticky bit that breaks
+    // round-to-nearest-even ties upward.
     INTERNAL boolean truncated
     INTERNAL boolean valid
-    INTERNAL boolean isInfinity      // "inf"/"infinity" text → ±inf (L5 policy)
-    // Fast-path (L8, Clinger) significand: the digits as a uint64, tracked
-    // alongside the bignum. `sig64Ovf` is set once the digits exceed uint64,
-    // which forces the exact path. Value = sig64 · 10^exp10 when not overflowed.
+    // The text spelled "inf" or "infinity".
+    INTERNAL boolean isInfinity
+    // The significand as a uint64, for the fast paths. sig64Ovf is set once the
+    // digits exceed uint64, which forces the exact path.
     INTERNAL uint64  sig64
     INTERNAL boolean sig64Ovf
 
+    /// Creates an empty, invalid result.
     INIT() {
         .sig := CREATE FloatBigInt()
         .exp10 = 0
+        .digitCount = 0
         .negative = FALSE
         .truncated = FALSE
         .valid = FALSE
@@ -90,11 +96,11 @@ FINAL CLASS FloatParseResult {
         .sig64Ovf = FALSE
     }
 
-    /// Accumulate one decimal digit into the uint64 fast-path significand,
-    /// flipping sig64Ovf the moment sig64·10+d would exceed uint64.
+    /// Appends digit d to sig64, setting sig64Ovf instead when it would overflow.
+    ///
+    /// Fails:   never.
     MODIFY METHOD pushDigit64(uint32 d) {
         IF (.sig64Ovf) THEN { RETURN }
-        // (2^64 - 9) / 10 = 1844674407370955160 — the last value that survives ·10+9.
         IF (.sig64 > SIG_ACC_LIMIT) THEN {
             .sig64Ovf = TRUE
             RETURN
@@ -103,18 +109,24 @@ FINAL CLASS FloatParseResult {
         .sig64 = (.sig64 * 10) + dv
     }
 
-    /// Whether the last parse() produced a well-formed value (the FloatParse
-    /// surface reads this to choose the success vs FAILURE arm).
+    /// Whether the last parse() read a well-formed number.
+    ///
+    /// Fails:   never.
     METHOD isValid() RETURNS boolean { RETURN (.valid) }
 
-    /// ASCII case-insensitive char compare (`lower` is the lowercase letter).
+    /// Whether c is the given lowercase ASCII letter, in either case.
+    ///
+    /// Expects: lower is a lowercase ASCII letter.
+    /// Fails:   never.
     METHOD charEqCI(char32 c, char32 lower) RETURNS boolean {
         IF (c == lower) THEN { RETURN (TRUE) }
         char32 upper = lower - 0x20
         RETURN (c == upper)
     }
 
-    /// TRUE iff s[start, endp) spells "inf" or "infinity" (case-insensitive).
+    /// Whether s[start ..< endp] spells "inf" or "infinity", ignoring case.
+    ///
+    /// Fails:   never.
     METHOD isInfinityWord(REFERENCE String s, int64 start, int64 endp) RETURNS boolean {
         int64 len = endp - start
         IF (len != 3) AND (len != 8) THEN { RETURN (FALSE) }
@@ -131,15 +143,16 @@ FINAL CLASS FloatParseResult {
     }
 
 
-    /// L4 — the exact float driver, generalized over target width. Produce the
-    /// correctly-rounded IEEE-754 bit pattern for the parsed (significand, exp10,
-    /// sign) via big-integer AlgorithmM: form V = sig·10^exp10 = N/D, scale to
-    /// [2^mantBits, 2^(mantBits+1)) tracking the binary exponent e2 (subnormal
-    /// floor at eMin), extract the mantissa by binary long-division, round-to-
-    /// nearest-even (with the `truncated` sticky bit), then handle rounding
-    /// overflow and the subnormal/normal/inf encodings. Parameters:
-    ///   float64 → (52, -1074, 1075, 2047, 63)   float32 → (23, -149, 150, 255, 31)
-    /// where biasAdd = mantBits + exponent-bias, maxBiased = 2^expBits − 1.
+    /// Returns the correctly rounded IEEE-754 bit pattern of the value, by exact
+    /// big-integer division (Clinger's AlgorithmM).
+    ///
+    /// Writes the value as N/D, scales it into [2^mantBits, 2^(mantBits+1))
+    /// while tracking the binary exponent e2 (never below eMin), divides out the
+    /// mantissa, and rounds to nearest even. biasAdd is mantBits plus the exponent
+    /// bias; maxBiased is the all-ones exponent. float64 passes
+    /// (52, -1074, 1075, 2047, 63); float32 passes (23, -149, 150, 255, 31).
+    ///
+    /// Fails:   never.
     METHOD computeBitsN(int32 mantBits, int32 eMin, int32 biasAdd,
                         int32 maxBiased, int32 signPos) RETURNS uint64 {
         uint64 one = 1
@@ -161,7 +174,8 @@ FINAL CLASS FloatParseResult {
         IF (e10 > 0) THEN { N->mulPow10(e10) }
         ELSE IF (e10 < 0) THEN { D->mulPow10(0 - e10) }
 
-        // Scale so 2^mantBits <= N/D < 2^(mantBits+1). Jump, then fine-tune <=1.
+        // Scale so 2^mantBits <= N/D < 2^(mantBits+1): jump by the bit-length
+        // estimate, then adjust a bit at a time.
         int32 e2 = 0
         int32 guess = (N->bitLength() - D->bitLength()) - mantBits
         IF (guess > 0) THEN {
@@ -191,7 +205,7 @@ FINAL CLASS FloatParseResult {
             e2 = e2 - 1
         }
 
-        // m = floor(N/D), R = remainder — binary long-division.
+        // m = floor(N/D) and R the remainder, by binary long division.
         uint64 m = 0
         FloatBigInt R := N->cloneBig()
         int32 bit = mantBits + 1
@@ -205,7 +219,8 @@ FINAL CLASS FloatParseResult {
             bit = bit - 1
         }
 
-        // round-to-nearest-even: 2R vs D, breaking exact ties with the sticky bit.
+        // Round to nearest even: compare 2R with D; an exact tie rounds up when
+        // a dropped digit was nonzero.
         FloatBigInt R2 := R->cloneBig()
         R2->shiftLeftBits(1)
         int32 c = R2->cmp(D)
@@ -237,23 +252,22 @@ FINAL CLASS FloatParseResult {
             uint64 mant = m BAND maskM
             RETURN ((signBit LSHIFT signPos) BOR (be LSHIFT mantBits) BOR mant)
         }
-        // subnormal: exponent field 0, mantissa = m (< 2^mantBits)
+        // Subnormal: exponent field 0, mantissa m (< 2^mantBits).
         RETURN ((signBit LSHIFT signPos) BOR (m BAND maskM))
     }
 
-    // Exactly-representable powers of ten: 10^k for k in 0..22 has ≤53 significant
-    // bits (10^22 = 5^22·2^22, 5^22 < 2^52), so each is an EXACT float64. The
-    // Clinger fast path leans on that: sig·10^k with sig ≤ 2^53 and |k| ≤ 22 is one
-    // correctly-rounded IEEE multiply/divide.
+    // 10^k for k in 0..22, each an exact float64 (5^22 < 2^53). With sig <= 2^53
+    // and |k| <= 22, sig * 10^k is one correctly rounded multiply or divide.
     PRIVATE CONSTANT float64[] POW10_F64 = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
         1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
     ]
-    // 10^k for k in 0..10 is an exact float32 (10^10 = 5^10·2^10, 5^10 < 2^24).
+    // 10^k for k in 0..10, each an exact float32 (5^10 < 2^24).
     PRIVATE CONSTANT float32[] POW10_F32 = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10
     ]
-    // Eisel-Lemire 128-bit powers of five for q in [-342, 308] (651 entries).
+    // Eisel-Lemire 128-bit powers of five for q in -342 ... 308 (651 entries),
+    // indexed at q + DECIMAL_EXP_OFFSET.
     PRIVATE CONSTANT uint64[] POW5_LO = [
         1242899115359157056, 5388497965526861064, 6735622456908576330, 17642900107990496221,
         8720969558280366186, 10901211947850457733, 18238200953240460070, 18316404623416369400,
@@ -580,14 +594,15 @@ FINAL CLASS FloatParseResult {
     ]
 
 
-    /// Correctly-rounded IEEE-754 binary64 / binary32 bit patterns (exact path).
-    METHOD computeBits()   RETURNS uint64 { RETURN (computeBitsN(52, 0 - F64_MIN_EXP2, F64_SUBNORMAL_CUTOFF, F64_EXP_ALL_ONES, 63)) }
-    METHOD computeBits32() RETURNS uint64 { RETURN (computeBitsN(23, 0 - F32_MIN_EXP2, F32_SUBNORMAL_CUTOFF, F32_EXP_ALL_ONES, 31)) }
+    /// Returns the correctly rounded float64 bit pattern, by the exact path.
+    ///
+    /// Fails:   never.
+    METHOD computeBits()   RETURNS uint64 { RETURN (computeBitsN(52, 0 - F64_MIN_EXP2, F64_BIAS_ADD, F64_EXP_ALL_ONES, 63)) }
+    /// As computeBits, for float32 (the pattern is in the low 32 bits).
+    METHOD computeBits32() RETURNS uint64 { RETURN (computeBitsN(23, 0 - F32_MIN_EXP2, F32_BIAS_ADD, F32_EXP_ALL_ONES, 31)) }
 
-    /// Encode a nonzero integer m (1 ≤ m ≤ 2^53, exactly representable) as float64
-    /// WITHOUT an INTO conversion — `m INTO float64` would edge to every float64-
-    /// producing host (the over-approx bug #138) and re-close the emit-order cycle.
-    /// Bit-length normalize, assemble the IEEE pattern, reinterpret.
+    /// Returns m as a float64, assembling the IEEE bit pattern directly.
+    /// Expects 1 <= m <= 2^53.
     PRIVATE METHOD intToFloat64(uint64 m) RETURNS float64 {
         int32 bl = 0
         uint64 t = m
@@ -610,7 +625,10 @@ FINAL CLASS FloatParseResult {
         RETURN (d)
     }
 
-    /// TRUE iff the Clinger fast path applies to the parsed value at float64.
+    /// Whether Clinger's fast path applies at float64: 1 <= sig64 <= 2^53 and
+    /// |exp10| <= 22.
+    ///
+    /// Fails:   never.
     METHOD clingerEligible() RETURNS boolean {
         IF (.isInfinity) THEN { RETURN (FALSE) }
         IF (.sig64Ovf) THEN { RETURN (FALSE) }
@@ -620,18 +638,17 @@ FINAL CLASS FloatParseResult {
         RETURN (TRUE)
     }
 
-    /// Lemire's binary-exponent approximation of 10^q (arithmetic >> keeps the
-    /// sign for q < 0).
+    /// Lemire's estimate of the binary exponent of 10^q, plus 63.
     PRIVATE METHOD elPower(int32 q) RETURNS int32 {
-        RETURN (((q * LOG10_2_Q16) ASHIFT 16) + 63)
+        RETURN (((q * LOG2_10_Q16) ASHIFT 16) + 63)
     }
 
-    /// Eisel-Lemire tier-2 fast path — value = sig64 · 10^exp10 with sig64 known
-    /// exact (fits uint64). Returns the float64 MAGNITUDE bit pattern on a
-    /// confidently-correct rounding, or FAILURE to fall back to the exact path.
-    /// A faithful port of Rust dec2flt lemire.rs, validated in Python (0 mismatches
-    /// over ~200k cases). It NEVER commits a wrong result — the only outcomes are
-    /// the correctly-rounded value or a fall-back signal.
+    /// Rounds sig64 * 10^exp10 to float64 by the Eisel-Lemire algorithm.
+    ///
+    /// Expects: sig64 >= 1 and sig64Ovf is FALSE.
+    /// Returns: the float64 bit pattern of the magnitude, without the sign.
+    /// Fails:   STATUS FAILURE when the rounding cannot be decided this way; the
+    ///          caller then uses computeBits.
     METHOD eiselLemire64() RETURNS (uint64 bits | STATUS status) {
         uint64 w = .sig64
         int32 q = .exp10
@@ -720,9 +737,29 @@ FINAL CLASS FloatParseResult {
         RETURN (bits)
     }
 
-    /// The parsed value as a real float64. Tiered: (L8) Clinger for the common
-    /// exactly-representable case; then Eisel-Lemire for the wider fits-in-uint64
-    /// case; then the exact bignum computeBits() for everything else / EL fall-back.
+    /// Whether the value is too far from 1 for the exact path to matter: at least
+    /// 10^infAt, which rounds to inf, or below 10^zeroAt, which rounds to 0.
+    /// With nd digits and exponent e the value lies in [10^(e+nd-1), 10^(e+nd)).
+    PRIVATE METHOD outOfRange(int32 infAt, int32 zeroAt) RETURNS boolean {
+        IF (.isInfinity) OR (.digitCount == 0) THEN { RETURN (FALSE) }
+        int32 point = .exp10 + .digitCount
+        RETURN (((point - 1) >= infAt) OR (point <= zeroAt))
+    }
+
+    /// The signed pattern outOfRange decided: infBits, with the sign at signPos,
+    /// when the value is large, or a signed 0.
+    PRIVATE METHOD farBits(uint64 infBits, int32 signPos) RETURNS uint64 {
+        uint64 one = 1
+        uint64 signBit = 0
+        IF (.negative) THEN { signBit = one LSHIFT signPos }
+        IF ((.exp10 + .digitCount) > 0) THEN { RETURN (signBit BOR infBits) }
+        RETURN (signBit)
+    }
+
+    /// The value rounded to the nearest float64.
+    ///
+    /// Expects: the last parse() succeeded.
+    /// Fails:   never.
     METHOD toFloat64() RETURNS float64 {
         IF (clingerEligible()) THEN {
             float64 d = intToFloat64(.sig64)
@@ -743,12 +780,17 @@ FINAL CLASS FloatParseResult {
                 RETURN (ev)
             }
         }
-        uint64 bits = computeBits()
+        uint64 bits = 0
+        IF (outOfRange(309, 0 - 324)) THEN {
+            bits = farBits(0x7FF0000000000000, 63)
+        }
+        ELSE {
+            bits = computeBits()
+        }
         float64 v = FOREIGN::ev_convert_bits_to_f64(bits)
         RETURN (v)
     }
-    /// Encode a nonzero integer m (1 ≤ m ≤ 2^24) as float32 — the f32 analogue of
-    /// intToFloat64 (23-bit mantissa, bias 127), no INTO.
+    /// As intToFloat64, for float32. Expects 1 <= m <= 2^24.
     PRIVATE METHOD intToFloat32(uint64 m) RETURNS float32 {
         int32 bl = 0
         uint64 t = m
@@ -772,8 +814,7 @@ FINAL CLASS FloatParseResult {
         RETURN (f)
     }
 
-    /// Clinger applies at float32 when sig ≤ 2^24 and |exp10| ≤ 10 (10^10 = 5^10·
-    /// 2^10, 5^10 < 2^24, so it is an exact float32).
+    /// As clingerEligible, for float32: 1 <= sig64 <= 2^24 and |exp10| <= 10.
     METHOD clingerEligible32() RETURNS boolean {
         IF (.isInfinity) THEN { RETURN (FALSE) }
         IF (.sig64Ovf) THEN { RETURN (FALSE) }
@@ -783,6 +824,11 @@ FINAL CLASS FloatParseResult {
         RETURN (TRUE)
     }
 
+    /// The value rounded to the nearest float32, by Clinger's fast path or the
+    /// exact path.
+    ///
+    /// Expects: the last parse() succeeded.
+    /// Fails:   never.
     METHOD toFloat32() RETURNS float32 {
         IF (clingerEligible32()) THEN {
             float32 f = intToFloat32(.sig64)
@@ -795,23 +841,33 @@ FINAL CLASS FloatParseResult {
             IF (.negative) THEN { f = 0.0 - f }
             RETURN (f)
         }
-        uint64 b = computeBits32()
+        uint64 b = 0
+        IF (outOfRange(39, 0 - 46)) THEN {
+            b = farBits(0x7F800000, 31)
+        }
+        ELSE {
+            b = computeBits32()
+        }
         uint32 bits = b BAND 0xFFFFFFFF
         float32 v = FOREIGN::ev_convert_bits_to_f32(bits)
         RETURN (v)
     }
 
-    /// Parse `s` into this result's fields. Sets valid = FALSE (and stops) on any
-    /// character outside the strict finite-number grammar or on non-consumption.
+    /// Reads s into this result. Accepts surrounding whitespace around
+    /// [sign] digits [. digits] [(e|E) [sign] digits], with digits on at least
+    /// one side of the point, or [sign] "inf" / "infinity" in any case.
+    /// isValid() then reports whether s was well formed; "nan" is not. An
+    /// exponent too large for int32 reads as inf or 0.
+    ///
+    /// Expects: a freshly created result.
+    /// Fails:   never.
     MODIFY METHOD parse(REFERENCE String s) {
         int64 fullLen = s->length()
-        int32 i = 0
-        // trim leading whitespace
+        int64 i = 0
         WHILE (i < fullLen) AND (CharClassifier.isSpace(s[i])) DO {
             i = i + 1
         }
-        // trim trailing whitespace: `n` becomes the effective end, so the finite
-        // grammar below (which scans to `n`) sees a whitespace-free window.
+        // Scan only up to n, the end before any trailing whitespace.
         int64 n = fullLen
         WHILE (n > i) AND (CharClassifier.isSpace(s[n - 1])) DO {
             n = n - 1
@@ -827,10 +883,7 @@ FINAL CLASS FloatParseResult {
             i = i + 1
         }
 
-        // Infinity text (case-insensitive "inf"/"infinity") is accepted → ±inf
-        // (L5 policy: match the current shim). "nan" is NOT special-cased — it
-        // falls through the finite grammar to valid = FALSE, matching the shim's
-        // nan→FAILURE sentinel behaviour.
+        // "nan" is not special: it fails the grammar below.
         IF (isInfinityWord(s, i, n)) THEN {
             .isInfinity = TRUE
             .valid = TRUE
@@ -838,16 +891,15 @@ FINAL CLASS FloatParseResult {
         }
 
         boolean sawDigit = FALSE
-        int32 dp  = 0     // power-of-ten position just past the last integer digit
-        int32 num = 0     // significant digits actually stored in sig
+        int32 dp  = 0     // the decimal point's position, in digits
+        int32 num = 0     // the digits stored in sig
 
-        // leading integer zeros — counted as seen, not stored, no effect on scale
+        // Leading zeros are seen but not stored.
         WHILE (i < n) AND (s[i] == '0') DO {
             sawDigit = TRUE
             i = i + 1
         }
 
-        // integer digits
         WHILE (i < n) AND (s[i] >= '0') AND (s[i] <= '9') DO {
             char32 c = s[i]
             int32 dch = c - '0'
@@ -868,7 +920,7 @@ FINAL CLASS FloatParseResult {
         IF (i < n) AND (s[i] == '.') THEN {
             i = i + 1
             IF (num == 0) THEN {
-                // fraction leading zeros — each pushes the scale down one
+                // Leading fraction zeros only move the point.
                 WHILE (i < n) AND (s[i] == '0') DO {
                     sawDigit = TRUE
                     dp = dp - 1
@@ -881,7 +933,7 @@ FINAL CLASS FloatParseResult {
                 uint32 d = dch BAND 0xFF
                 IF (num < MAX_DIGITS) THEN {
                     .sig->mulAddSmall(10, d)
-                pushDigit64(d)
+                    pushDigit64(d)
                     num = num + 1
                 }
                 ELSE IF (d != 0) THEN {
@@ -892,7 +944,6 @@ FINAL CLASS FloatParseResult {
             }
         }
 
-        // exponent
         IF (i < n) AND ((s[i] == 'e') OR (s[i] == 'E')) THEN {
             i = i + 1
             boolean expNeg = FALSE
@@ -904,29 +955,40 @@ FINAL CLASS FloatParseResult {
                 i = i + 1
             }
             int32 expAcc = 0
+            boolean expHuge = FALSE
             boolean sawExp = FALSE
             WHILE (i < n) AND (s[i] >= '0') AND (s[i] <= '9') DO {
-                IF (expAcc > EXP_ACC_LIMIT) THEN {
-                    // exponent overflow — not a well-formed finite value here
-                    RETURN
-                }
                 char32 ec = s[i]
                 int32 edch = ec - '0'
                 int32 ed = edch BAND 0xFF
-                expAcc = (expAcc * 10) + ed
+                IF (expAcc > EXP_ACC_LIMIT) THEN {
+                    // Past int32 the value is inf or 0, so the rest of the digits are only read.
+                    expHuge = TRUE
+                }
+                ELSE {
+                    expAcc = (expAcc * 10) + ed
+                }
                 sawExp = TRUE
                 i = i + 1
             }
-            IF (NOT sawExp) THEN { RETURN }        // dangling 'e'
+            IF (NOT sawExp) THEN { RETURN }
             IF (expNeg) THEN { expAcc = 0 - expAcc }
-            dp = dp + expAcc
+            // The sum runs in int64, since both terms can be near the int32 limit.
+            int64 point = dp
+            point = point + expAcc
+            IF (expHuge AND expNeg) THEN { dp = 0 - DP_CLAMP }
+            ELSE IF (expHuge) THEN { dp = DP_CLAMP }
+            ELSE IF (point > DP_CLAMP) THEN { dp = DP_CLAMP }
+            ELSE IF (point < (0 - DP_CLAMP)) THEN { dp = 0 - DP_CLAMP }
+            ELSE { dp = dp + expAcc }
         }
 
-        // strict: every character consumed, at least one digit seen
+        // Every character must be consumed, and at least one digit seen.
         IF (i != n) THEN { RETURN }
         IF (NOT sawDigit) THEN { RETURN }
 
         .exp10 = dp - num
+        .digitCount = num
         .valid = TRUE
     }
 }

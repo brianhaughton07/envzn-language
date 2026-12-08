@@ -1,5 +1,6 @@
 # ────────────────────────────────────────────────────────────────────────────
-# compiler/evir/build_ir/driver.py — build_ir() — the one construction entry point: build universe + facts, run the indexers, lower every module, freeze into EvIR.
+# compiler/evir/build_ir/driver.py — build_ir(), the one construction entry point:
+# build universe + facts, run the indexers, lower every module, freeze into EvIR.
 # ────────────────────────────────────────────────────────────────────────────
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -17,9 +18,6 @@ from .. import nodes as ir
 
 from .builder import _Builder
 
-# DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): its call is commented out
-# (AUTO bodies are written in Envzn before run 1); remove after a clean full run.
-# from .codec_synthesis import synthesize_codecs
 from compiler.evir.value_shape import stamp_synth_shapes
 from .normalize_constant_reads import normalize_constant_args, normalize_constant_reads
 from .normalize_shapes import normalize_borrow_transitions
@@ -62,18 +60,38 @@ from compiler.common.type_resolution import _build_type_universe, _declaring_mod
 # Public entry point.
 # ─────────────────────────────────────────────────────────────────────────────
 def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiations=None) -> EvIR:
-    """Project the fully-analyzed `program` (+ resolved `dep_programs`) into a
-    frozen EvIR. This is the ONE construction entry point both compile_module and
-    compile_file route through (IR_DESIGN §4) — because it REQUIRES the facts (no
-    getattr default), a path that doesn't produce them fails loudly.
+    """Does:    projects the fully-analyzed `program` (plus its resolved `dep_programs`) into a
+             frozen EvIR: builds the universe and the facts, runs the indexers, lowers the module
+             and its dependencies, runs every build_ir pass in order, and freezes the result.
+    When:    evir/driver.py's lower_program, once per module build, right after analysis; it is
+             the ONE construction entry point both compile_module and compile_file route through.
+    Expects: program: the analyzed Program; because build_ir REQUIRES its facts (no getattr
+             default), a path that does not produce them fails loudly. dep_programs: a
+             dependency's name mapped to its analyzed Program, or an iterable of Programs, or
+             empty. target: the BuildTarget (keyword-only). template_instantiations: the
+             analyzer's template collection, handed to the facts as data, or None.
+    Returns: the EvIR: the root module, the lowered dependencies, the type universe, the facts
+             (with their contract cache), the target, the blittability table and the dependency
+             sidecars (None when there are none).
+    Mutates: the process-wide instance tables in shape_queries, through
+             _record_instance_templates. Under EV_DUMP_BLIT, EV_OVERLAY_DEBUG or
+             EV_MONO_PRUNE_REPORT it prints to stdout.
+    Fails:   never.
+    Errors:  none of its own; IrBuildError from a pass or from verify_call_kinds /
+             verify_site_marks propagates (the stage guard reports it as E9039, so the build
+             fails), and so does a diagnostic a lowering step reports.
 
-    Steps (mirrors STEP_BY_STEP_PATH.md 45-48):
+    Steps:
       1. build TypeUniverse  — promote program.symbols + the closures (frozen)
       2. build AnalysisFacts — narrowing(_emit/_strong), moves, guarantors,
                                cross-module instantiation catalog
       3. lower every decl    — walk bodies, attach ResolvedType to every node,
-                               applying the desugars (step 48)
+                               applying the desugars
       4. freeze + return EvIR
+
+    When the build is monomorphized, an instance method no reachable code calls
+    keeps its declaration and loses its body;
+    `EV_MONO_PRUNE=0` turns that off for measurement.
     """
     _record_instance_templates(program, dep_programs)
     universe = _build_type_universe(program, dep_programs)
@@ -86,7 +104,7 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
         getattr(program, "call_resolutions", None) or {},
         getattr(program, "operator_plans", None) or {},
     )
-    # The universe's declaring-module map, for the IR's supertype edges (Phase 8 step 5).
+    # The universe's declaring-module map, for the IR's supertype edges.
     builder._module_of_declaration, builder._names_declared_by_module = _declaring_modules(
         program, dep_programs, getattr(program.symbols, "current_module", "") or ""
     )
@@ -109,10 +127,10 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
         program, dep_programs, target.module_name
     )
     root = builder.lower_module(program, is_dep=False)
-    # Each object class's IDENTITY record (Q20) rides a method body through the
+    # Each object class's IDENTITY record rides a method body through the
     # stamping passes below; `_lift_identities` sets it back on the class.
     root = _carry_identities(root)
-    # A CONSTANT read in an OWNING position duplicates implicitly (2026-09-16).
+    # A CONSTANT read in an OWNING position duplicates implicitly.
     # Runs IMMEDIATELY after lowering, before every stamping/normalization pass,
     # so the IrDuplicate it inserts is indistinguishable from one an explicit
     # `DUPLICATE` produced: it gets the same value_shape stamp and the same
@@ -120,43 +138,29 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
     # shape passes never saw, and `_ev_duplicate` would lower to a VALUE where
     # the destination wants an owning handle.
     root = normalize_constant_reads(root)
-    # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the derive-by-use synthesizer; AUTO bodies are
-    # written before analysis (analyze/auto_codec.py). Remove after a clean full run.
-    # root = synthesize_codecs(root, universe, builder._conv_registry,
-    #                          resolve=builder.method_id)   # 3D/3E
-    root = stamp_synth_shapes(root, universe)  # #48 #1a: value_shape on synth nodes
+    root = stamp_synth_shapes(root, universe)  # value_shape on synth nodes
     # deps lowered BEFORE the borrow-transition pass, which indexes their methods so
-    # a call to a dep method resolves its params (#48 #1b-B opt i coverage).
+    # a call to a dep method resolves its params.
     dep_iter = dep_programs.values() if isinstance(dep_programs, dict) else (dep_programs or ())
     deps = tuple(builder.lower_module(dp, is_dep=True) for dp in dep_iter)
     # …and at an OWNING call / CREATE argument, which needs the deps' parameters
-    # to resolve (Phase 8c). Before the shape passes, for the reason above.
-    root = stamp_pipe_subscripts(
-        root
-    )  # gh #487: which `arr[i]` a pipe consumes — before every shape pass
+    # to resolve. Before the shape passes, for the reason above.
+    root = stamp_pipe_subscripts(root)  # which `arr[i]` a pipe consumes — before every shape pass
     root = normalize_constant_args(root, deps, universe)
-    root = normalize_borrow_transitions(
-        root, deps, universe
-    )  # #48 #1b-B opt(i): insert borrow transitions
-    root = normalize_reference_sources(
-        root, universe
-    )  # #48 cluster 5: insert `=@` reference-source transitions
+    root = normalize_borrow_transitions(root, deps, universe)  # insert borrow transitions
+    root = normalize_reference_sources(root, universe)  # insert `=@` reference-source transitions
     root = normalize_value_derefs(
         root, universe, deps
-    )  # #48 cluster 6: insert BORROW→VALUE derefs at value edges (incl. call args)
-    root = normalize_receivers(
-        root, universe
-    )  # #48 cluster 7 (slice 1): insert receiver shape transitions at call sites
+    )  # insert BORROW→VALUE derefs at value edges (incl. call args)
+    root = normalize_receivers(root, universe)  # insert receiver shape transitions at call sites
     root = normalize_storage_cells(
         root
     )  # TYPE_PARAM storage-cell reads → IrElementRef (never the write proxy)
-    root = normalize_arg_ops(
-        root, deps, universe
-    )  # #48 cluster 8 (step 2): stamp portable arg ownership ops
-    # Phase 4d.1: stamp every scalar crossing with the CoerceKind that admits
-    # it. MUST run here — after every #48 shape-transition pass above has
-    # already pattern-matched the un-wrapped tree (the risk-3 audit found four
-    # deref edges in normalize_value_derefs.py that go blind if IrCoerce sits
+    root = normalize_arg_ops(root, deps, universe)  # stamp portable arg ownership ops
+    # Stamp every scalar crossing with the CoerceKind that admits
+    # it. MUST run here — after every shape-transition pass above has
+    # already pattern-matched the un-wrapped tree (four deref edges in
+    # normalize_value_derefs.py go blind if IrCoerce sits
     # under them at an earlier stamp point) and before insert_module_drops.
     root = coerce_stamp(root, universe, deps)
     # Which parameters a body writes (or takes the address of), stated on the
@@ -167,12 +171,12 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
     # every pass that builds a call or settles a callee, so none is minted unstamped.
     root = stamp_symbols(root, deps)
     deps = stamp_dep_lens_closures(root, deps)  # the flat base list reads a dep parent's lens list
-    root = normalize_foreign_ops(root)  # every FOREIGN crossing, decided once (Phase 1, 2026-11-02)
+    root = normalize_foreign_ops(root)  # every FOREIGN crossing, decided once
     root = _lift_identities(root)  # after the last stamping pass, before the entry and the drops
     # The program entry (executables only). Built stamped, after every stamping
     # pass, and before the drops — which it gets like any body.
     root = build_entry_main(root, target)
-    root = build_thread_entry(root)  # the kernel's raw-thread C entry (§12.3)
+    root = build_thread_entry(root)  # the kernel's raw-thread C entry
     root = insert_module_drops(root, deps)  # Part 1: IrDrop scope-exit markers (inert)
     # Two-axis blittability: stamp trivially-COPYABLE + trivially-RELOCATABLE onto
     # every ResolvedType reachable from the IR, so a downstream verify pass or
@@ -197,13 +201,13 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
     for _d in deps:
         verify_site_marks(_d)
 
-    # The module-level index (S0 D11), built AFTER verification so it can only
+    # The module-level index, built AFTER verification so it can only
     # ever summarise a tree whose stamps are known total — an index over an
     # unstamped tree would silently under-report, which is the failure mode the
     # whole mechanism exists to remove.
     root = _dc.replace(root, site_index=build_site_index(root))
     deps = tuple(_dc.replace(_d, site_index=build_site_index(_d)) for _d in deps)
-    # The §3.1 contract CACHE, derived from that index — after it, never beside it.
+    # The sidecar's contract CACHE, derived from that index — after it, never beside it.
     # Deriving escape verdicts at `_build_facts` time (:64, before lowering) would
     # need a second walk of the tree and stand a second escape-site authority next
     # to `site_marks`. See `build_contracts`.
@@ -211,13 +215,12 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
     blit = stamp_module(root, deps, universe)
     if _os.environ.get("EV_DUMP_BLIT"):
         _dump_blit(root, blit)
-    # Phase 3B — the dep BODIES. `deps` above carries structure and signatures
-    # lowered from `.headers`, which has never held a body (841 dep methods, 0
-    # bodies, measured). The sidecars are where the bodies are, and they ride as
-    # INDEXES so nothing is decoded until `EvIR.dep_body` is asked for one.
+    # The dep BODIES. `deps` above carries structure and signatures lowered from
+    # `.headers`, which holds no body. The sidecars are where the bodies are, and they
+    # ride as INDEXES so nothing is decoded until `EvIR.dep_body` is asked for one.
     _sc = getattr(program, "dep_sidecars", None) or None
     if _os.environ.get("EV_OVERLAY_DEBUG") and _sc:
-        # The 3B census. Counts what is REACHABLE, not what is decoded — asking for
+        # The overlay census. Counts what is REACHABLE, not what is decoded — asking for
         # the count must not itself materialize anything, or the instrument becomes
         # the eager decode it exists to guard against.
         _n = sum(len(ix.method_ids()) for ix in _sc.values())
@@ -227,7 +230,7 @@ def build_ir(program, dep_programs, *, target: BuildTarget, template_instantiati
             f"{_m} body/bodies materialized",
             flush=True,
         )
-    # #76 Phase 7 (Brian, 2026-10-15): an instance method no reachable code in this
+    # An instance method no reachable code in this
     # image calls keeps its declaration and loses its weak body — a third to a half
     # of instance bodies per module, up to 62% of a library's size. On whenever the
     # build is monomorphized; `EV_MONO_PRUNE=0` turns it off for measurement.
@@ -255,15 +258,24 @@ _IDENTITY_CARRIER = "_ev_identity_record"
 
 
 def _carry_identities(root):
-    """Move each class's IDENTITY record (Q20, LENS_LOWERING_DESIGN.md) into a
-    carrier method whose body is the record as one expression statement.
+    """Does:    moves each class's IDENTITY record into a carrier
+             method, `_ev_identity_record`, whose body is the record as one expression statement.
+    When:    build_ir, right after the root module is lowered and before every stamping pass;
+             _lift_identities undoes it.
+    Expects: root: the lowered IrModule.
+    Returns: a copy of the module in which each class with an identity record has `identity=None`
+             and the carrier appended to its methods; a class with no record is kept as it is.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     The record is built of Identity STRUCT CREATEs, and every stamping pass
     (arg ops, borrow transitions, coercions, symbols, …) walks method bodies, not
     `IrClass.identity`. Left on the class, its arguments reached the emitter
     unstamped and the emitter re-derived each one (fallback census `argop`).
     Carried this way, the record is stamped exactly as an `IDENTITY(T)` written
-    in a body is."""
+    in a body is.
+    """
     from compiler.common.resolved_type import VOID
 
     classes = []
@@ -284,8 +296,18 @@ def _carry_identities(root):
 
 
 def _lift_identities(root):
-    """Undo `_carry_identities`: the stamped record goes back on the class and the
-    carrier method leaves the tree, before any pass that would treat it as code."""
+    """Does:    undoes _carry_identities: the stamped record goes back on the class and the carrier
+             method leaves the tree, before any pass that would treat it as code.
+    When:    build_ir, after normalize_foreign_ops (the last stamping pass) and before the entry
+             main and the drops.
+    Expects: root: the IrModule after the stamping passes.
+    Returns: a copy of the module with each carrier's stamped record set as its class's
+             `identity` and the carrier removed; a class with no carrier is kept as it is.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  AssertionError when a carrier's first statement is not an IrExprStmt holding an
+             IrStaticValue: a compiler bug, never a user error.
+    """
     classes = []
     for c in root.classes:
         carrier = next((m for m in c.methods if m.name == _IDENTITY_CARRIER), None)
@@ -303,9 +325,17 @@ def _lift_identities(root):
 
 
 def _dump_blit(root, table) -> None:
-    """`EV_DUMP_BLIT=1` — print the two-axis verdict for every class in the module.
-    A read-only inspection aid: this is how you check what the compiler actually
-    concluded about a type instead of reasoning about what it ought to conclude."""
+    """Does:    prints the two-axis blittability verdict (copyable, relocatable) for every class in
+             the module, sorted by name.
+    When:    build_ir, under `EV_DUMP_BLIT=1`, after stamp_module. A read-only inspection aid:
+             this is how you check what the compiler actually concluded about a type instead of
+             reasoning about what it ought to conclude.
+    Expects: root: the IrModule. table: the blittability table stamp_module returned.
+    Returns: nothing.
+    Mutates: stdout.
+    Fails:   never.
+    Errors:  none of its own; an error in table.classify propagates.
+    """
     from compiler.common.resolved_type import ResolvedType, TypeKind
 
     m = {True: "yes", False: "no ", None: " ? "}
@@ -337,8 +367,18 @@ def _dump_blit(root, table) -> None:
 
 
 def _record_instance_templates(program, dep_programs) -> None:
-    """Every instance's template (`ClassDecl.template_id` is `home:Name`), so the
-    class-shape predicates in `shape_queries` see `Array[X]` as an Array."""
+    """Does:    records every template instance's template (`ClassDecl.template_id` is `home:Name`)
+             and its template arguments, so the class-shape predicates in `shape_queries` see
+             `Array[X]` as an Array.
+    When:    build_ir, first, before the universe is built.
+    Expects: program: the analyzed Program. dep_programs: a name-to-Program mapping, an iterable
+             of Programs, or None.
+    Returns: nothing.
+    Mutates: shape_queries' process-wide tables, through record_instance_templates and
+             record_instance_args: an entry per class or interface that carries a template_id.
+    Fails:   never; a declaration with no template_id is skipped.
+    Errors:  never.
+    """
     from compiler.evir import shape_queries
 
     progs = [program] + list(

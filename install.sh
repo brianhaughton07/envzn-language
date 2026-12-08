@@ -5,7 +5,9 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-#   curl -fsSL https://raw.githubusercontent.com/brianhaughton07/envzn-language/main/install.sh | sh
+#   curl -fsSL https://envzn-lang.org/download -o envzn-language.tar.gz
+#   tar xzf envzn-language.tar.gz && cd envzn-language-*
+#   sh install.sh && sh install2.sh
 #
 # Builds the compiler, kernel, and package manager from source and installs them
 # into a prefix (default ~/.envzn). Build-from-source is the coherent default:

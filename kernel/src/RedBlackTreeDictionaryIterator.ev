@@ -1,7 +1,6 @@
 /*
- RedBlackTreeDictionaryIterator.ev — forward, in-order key iterator for
- RedBlackTreeDictionary (ARENA form). Yields keys in Comparable order (the
- tree's natural order), each as a non-owning REFERENCE into the live arena.
+ RedBlackTreeDictionaryIterator.ev — the RedBlackTreeDictionaryIterator[K, V] class,
+ the key iterator of RedBlackTreeDictionary.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -11,41 +10,34 @@
 MODULE ENVZN
 
 
-/// Forward, in-order key iterator for RedBlackTreeDictionary (ARENA form). Yields keys in Comparable order (the tree's natural order), each as a non-owning REFERENCE into the live arena.
+/// The key iterator of RedBlackTreeDictionary: walks the keys in ascending
+/// order.
 ///
-/// This holds an
-/// explicit index stack of the un-visited left spine and advances ONE step per
-/// next(): pop the top (the next in-order node), then push the left spine of its
-/// right child. O(n) total, O(h) space.
-///
-/// Per the iterator rules it holds NEITHER an iterator-typed field (Rule A /
-/// E1112) NOR an owning class field (Rule B / E1113); a mutation-locked REFERENCE
-/// to the arena array plus primitive cursors and an `int64[]` stack (a value-typed
-/// storage shorthand — exempt from Rule B) are all permitted. The per-node key is
-/// bound DIRECTLY to the node's INTERNAL `key` field (`value =@ nd.key`), never via
-/// an accessor (whose inlining into a `=@` bind would copy the move-only key —
-/// the key-bind gotcha shared with HashBucketIterator).
-///
-/// Parameterised over [K, V] (V needed to name RBNode[K, V]); H is irrelevant.
+/// A stack holds the unvisited left spine; each step pops the next node and
+/// pushes the left spine of its right child, O(n) in all. Keys are bound
+/// straight from their nodes, never copied. It borrows the arena, so the
+/// dictionary cannot change while it is held.
 TEMPLATE: GIVEN TYPES K, V;
             K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]),
                   PRIMITIVE(EXCEPT opaque,boolean,complex);
             V IS Cloneable, PRIMITIVE (EXCEPT boolean):
 FINAL CLASS RedBlackTreeDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
 
-    // Mutation-locked REFERENCE to the source dictionary's arena array.
+    // The dictionary's arena, borrowed for the iterator's life.
     PRIVATE REFERENCE RBNode[K, V][] arena_ref
     // The un-visited left spine: indices whose key is still pending, deepest last.
     PRIVATE int64[] stack
     PRIVATE int64 sp
 
-    INIT(REFERENCE RBNode[K, V][] arena, int64 root, int64 count) {
+    /// Creates an iterator at the smallest key of the tree rooted at root,
+    /// borrowing arena; _count is unused.
+    INIT(REFERENCE RBNode[K, V][] arena, int64 root, int64 _count) {
         .arena_ref =@ arena
         .sp = 0
         pushLeftSpine(root)
     }
 
-    // Push idx and all its left descendants onto the stack (deepest on top).
+    /// Pushes idx and its left descendants, deepest on top.
     PRIVATE MODIFY METHOD pushLeftSpine(int64 idx) {
         int64 cur = idx
         WHILE cur != -1 DO {
@@ -56,10 +48,18 @@ FINAL CLASS RedBlackTreeDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF
         }
     }
 
+    /// Whether a key remains ahead of the cursor.
+    ///
+    /// Fails:   never.
     METHOD hasNext() RETURNS boolean {
         RETURN (.sp > 0)
     }
 
+    /// Returns the next key in ascending order and advances past it.
+    ///
+    /// Returns: a reference to the key.
+    /// Cost:    O(1) amortized.
+    /// Fails:   STATUS FAILURE at the end.
     MODIFY METHOD next() RETURNS (REFERENCE K value | STATUS s) {
         IF .sp <= 0 THEN {
             s = FAILURE("end of iteration")
@@ -74,6 +74,10 @@ FINAL CLASS RedBlackTreeDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF
         RETURN (value)
     }
 
+    /// The next key, without advancing.
+    ///
+    /// Returns: a reference to the key.
+    /// Fails:   STATUS FAILURE at the end.
     METHOD peek() RETURNS (REFERENCE K value | STATUS s) {
         IF .sp <= 0 THEN {
             s = FAILURE("end of iteration")
@@ -85,10 +89,22 @@ FINAL CLASS RedBlackTreeDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF
         RETURN (value)
     }
 
+    /// Moves the cursor forward n keys and returns the key there, without
+    /// stepping past it. skip(0) is the same as peek().
+    ///
+    /// Returns: a reference to the key at the new position.
+    /// Cost:    O(n) amortized.
+    /// Fails:   STATUS FAILURE when the new position is past the end; the cursor
+    ///          is then unchanged.
     MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K value | STATUS s) {
-        uint32 taken = 0
+        // Each step rewrites the stack, so a copy of it is what a failure restores.
+        int64[] startStack := DUPLICATE .stack
+        int64 startSp = .sp
+        uint64 taken = 0
         WHILE taken < n DO {
             IF .sp <= 0 THEN {
+                .stack := startStack
+                .sp = startSp
                 s = FAILURE("skip past end")
                 RETURN (s)
             }
@@ -100,6 +116,8 @@ FINAL CLASS RedBlackTreeDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF
             taken = taken + 1
         }
         IF .sp <= 0 THEN {
+            .stack := startStack
+            .sp = startSp
             s = FAILURE("skip landed past end")
             RETURN (s)
         }

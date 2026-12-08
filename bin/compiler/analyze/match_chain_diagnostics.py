@@ -32,14 +32,22 @@ _ELIF_THRESHOLD = 3
 
 
 def diagnose_match_chain(program: "object", src: str = "", index=None) -> None:
-    """Fire W10069 on every IF whose ELSE-IF chain reaches the threshold, in
-    every executable body (METHODs, INITs, CONVERSIONS operators, CLEANUP).
+    """Does:    warns W10069 on every IF whose ELSE-IF chain reaches the threshold, advising a
+             condition-role MATCH.
+    When:    the `match_chain` lint pass, only under `envzn lint` (pipeline_definition);
+             tests/test_lint_detectors.py.
+    Expects: program: the analyzed Program. src: its source file, or "". index: the
+             pipeline's node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no IF has _ELIF_THRESHOLD or more ELSE-IF clauses; skips an IF
+             outside an executable body.
+    Errors:  W10069 per finding, a warning. With no CES engine (the pass-unit harness), a
+             ValueError naming every fired code.
 
-    Two run contexts (analyzer convention): a real compile routes each finding
-    through `ces._ces.report_warning`; the pass-unit harness runs with
-    `ces._ces is None` and RAISES a `ValueError` naming the fired codes.
-
-    Phase 7 of 11, step 3: the IFs come from the node index."""
+    Every executable body is covered: METHODs, INITs, CONVERSIONS operators, CLEANUP. Phase 7
+    of 11, step 3: the IFs come from the node index.
+    """
     source = src or getattr(program, "source_file", "") or ""
     index = index_for(program, index, source)
     findings: list = []
@@ -60,20 +68,3 @@ def diagnose_match_chain(program: "object", src: str = "", index=None) -> None:
         raise ValueError(f"match-chain [{codes}]")
     for f, line in findings:
         ces._ces.report_warning(_W_MATCH_CHAIN, f, line, 0)
-
-
-# ── DEAD-CANDIDATE 2026-10-06 — the hand-rolled walker this pass used before
-# the node index (compiler stage restructure, Phase 7 of 11, step 3). Replaced,
-# not merely unused: the pass now reads its statements from `ctx.node_index`
-# (common/ast_node_index) scoped by `analyze/control_flow_scope`. Kept, commented
-# out, until a clean full-suite run — then removed on Brian's call
-# (comment-out-before-delete).
-#
-#     def _bodies(cls):
-#         init = getattr(cls, "init", None)
-#         if init is not None:
-#             yield getattr(init, "body", None) or []
-#         for ei in getattr(cls, "extra_inits", None) or []:
-#             yield getattr(ei, "body", None) or []
-#         for m in getattr(cls, "methods", None) or []:
-#             yield getattr(m, "body", None) or []

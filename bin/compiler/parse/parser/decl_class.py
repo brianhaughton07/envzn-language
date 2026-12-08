@@ -1,147 +1,31 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/parse/parser/decl_class.py — recursive-descent parser
+# compiler/parse/parser/decl_class.py — TEMPLATE blocks, classes, PRIMITIVE declarations, fields
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# Module:   compiler.parse.parser
-#
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Recursive-descent parser. Consumes a Token stream from `compiler.tokens`
-#   and produces an AST rooted at a `Program` node (`compiler.common.ast_nodes`).
-#   Sole source of truth for Envzn syntax acceptance.
-#
-# ── Overview ─────────────────────────────────────────────────────────────────
-#   `parse(tokens, headers_mode=, source_file=, single_file_mode=,
-#   language_version=)` is the module-level public entry. It constructs a
-#   `Parser`, runs `parse_program`, and returns the resulting `Program`.
-#
-#   The `Parser` class carries one-per-compile state: the token stream and
-#   cursor; user-declared GROUP names (`_user_group_names`, used together
-#   with `emitter.BAKED_GROUP_NAMES` for in-parse GROUP-typed `CREATE`
-#   validation); depth counters used to gate diagnostics (`_loop_depth`,
-#   `_method_depth`, `_cleanup_depth`, `_open_scopes`); and a
-#   `_file_rule` classification driving §17 file-placement diagnostics.
-#
-#   Four free-function helpers above the class are reused by call sites that
-#   need to lint format-template literals without a Parser instance:
-#   `_count_bool_clauses` (W10011 style), `_scan_format_placeholders` +
-#   `_lint_format_template` (E8005 / E8011 / E8017), and `_file_rule`.
-#
-# ── Conventions ──────────────────────────────────────────────────────────────
-#   `parse_X`   — top-level grammar productions (parse_program, parse_class,
-#                 parse_method, parse_expr, parse_stmt, …).
-#   `_parse_X`  — internal helpers (typerefs, lookaheads, dispatchers).
-#   `_consume_X` / `_expect_X` — token-stream navigation primitives.
+#   DeclClassMixin: TEMPLATE qualifier blocks and their constraints, CLASS
+#   modifiers, headers and bodies, PRIMITIVE declarations, and field
+#   declarations.
+#   One of the seven mixins that `shell.Parser` composes. It reads and writes the shared
+#   parser state through `self` (typed for mypy by `_surface.ParserSurface`).
 #
 # ── Table of contents ────────────────────────────────────────────────────────
-#   Module-level free functions
-#     _count_bool_clauses(expr)                — boolean-clause leaf count
-#     _scan_format_placeholders(template)      — extract `$N` nums; `$$` literal
-#     _lint_format_template(...)               — E8005 / E8011 / E8017
-#     _file_rule(source_file, ...)             — §17 placement classification
-#     parse(tokens, ...)                       — public entry (defined at file end)
-#
-#   class Parser
-#     ─ Cursor primitives
-#       __init__(...)
-#       peek() / peek_ahead(offset) / advance() / expect(kind, value)
-#
-#     ─ Program + top-level declarations
-#       parse_program()                        — module-level walker
-#       parse_version()                        — `language_version "X.Y"` clause
-#       parse_enum() / parse_interface() / parse_group() / parse_struct()
-#       parse_class() / parse_primitive_decl()
-#       _parse_deprecated_msg()                — `DEPRECATED("...")` tail
-#
-#     ─ REFERENCE prefix / returns / params
-#       _consume_reference_prefix(...)
-#       _check_reference_optionality(...)
-#       _parse_returns(...)
-#
-#     ─ Methods, INIT, fields, locals
-#       parse_method_sig() / parse_method() / parse_init() / parse_param()
-#       parse_field_decl()
-#       _is_constant_legal_type(t)
-#       parse_local_constant()
-#       _parse_constant_literal(field_name)
-#       _validate_constant_type_compat(type_ref, lit_value, ...)
-#       _check_constant_literal_trailer(field_name)
-#
-#     ─ FOREIGN / FOREIGN BIND (V1 Part E)
-#       parse_foreign_decl() / _parse_foreign_sentinel()
-#       parse_foreign_constant_decl() / parse_foreign_type_bind_decl()
-#
-#     ─ Type references
-#       _consume_opt_q() / _expect_type_name() / _parse_qualified_name()
-#       _consume_parent_generic_args(base_name)
-#       _consume_optional_generic_tail()
-#       _parse_member_name()
-#       _parse_typeref_inner() / parse_typeref()
-#       _parse_more_fixed_dims()
-#       _reject_fixed_dims_at_position(tr, position, ...)
-#       _typeref_to_const_dim(tr)
-#
-#     ─ Statements — dispatch
-#       parse_stmt() / _parse_stmt_dispatch()
-#       parse_return() / parse_call()
-#
-#     ─ Statements — locals, assignment forms
-#       _lookahead_is_typeref_start()
-#       _parse_local_typeref_with_reference()
-#       parse_vardecl(_reference_consumed)
-#       _peek_past_chained_brackets(start)
-#       parse_indexed_assign()
-#       _scan_existing_multi_assign_lookahead()
-#       _parse_discard_leading_multi_assign()
-#       _parse_existing_multi_assign(names)
-#       parse_assign() / parse_compound_assign() / parse_self_assign()
-#
-#     ─ Statements — control flow
-#       parse_if()
-#       _check_decl_placement(decl_kind, t)
-#       _enter_loop() / _exit_loop()
-#       _render_tokens_verbatim(toks)
-#       _capture_balanced(open_kind, close_kind)
-#       _consume_open_paren()
-#       _validate_compound_paren_rule(cond)
-#       _parse_control_flow_cond(marker_keyword)
-#       parse_while() / parse_synchronized()
-#       parse_for() / _parse_cstyle_for(for_tok, had_paren)
-#       parse_assert()
-#       parse_loop_stmt() / parse_foreach()
-#       parse_super_stmt()
-#       parse_until_loop() / parse_do_while() / parse_repeat()
-#       parse_match() / _parse_when_pattern(subject) / _parse_implicit_dot(subject)
-#       parse_throw()
-#       parse_when_implements() / _parse_when_do_else_tail(when_tok, cond)
-#       parse_try()
-#       _sync_to_class_member_or_end()
-#       parse_block(scope_kind)
-#
-#     ─ Expression — precedence chain (high → low)
-#       parse_expr()                            — parse_or, then E1164 on a `??` (not Envzn)
-#       parse_or() / parse_and()                — `||`, `&&`
-#       _check_bitwise_comparison_mix(op)
-#       parse_bor() / parse_bxor() / parse_band() — bitwise `|`, `^`, `&`
-#       parse_not()                             — `!`
-#       parse_comparison()                      — `==`, `!=`, `<`, `<=`, `>`, `>=`
-#       parse_shift()                           — `<<`, `>>`
-#       parse_additive()                        — `+`, `-`, `++`, `--`
-#       parse_multiplicative()                  — `*`, `/`, `%`
-#       parse_hash()                            — `#` (size-of)
-#       parse_unary()                           — unary `-`, `!`
-#       parse_primary()                         — literals, names, parens, CREATE
-#       _parse_postfix(expr)                    — `.field`, `->method()`, `[i]`, `()`
-#       parse_lambda()
+#   _supertype_ref(name, params)         — TypeRef for an EXTENDS / IMPLEMENTS
+#   class DeclClassMixin
+#     parse_template_block() / _expect_qualifier_type_param()
+#     _skip_optional_article()
+#     _parse_constraint_alternatives() / _parse_constraint_conjunction()
+#     _parse_constraint_atom_bare() / _consume_atom_type_args()
+#     _parse_constraint_atom_with_except() / _expect_except_member()
+#     _parse_class_modifiers()
+#     parse_class() / _parse_class_body()
+#     parse_primitive_decl()
+#     parse_field_decl()
 # ─────────────────────────────────────────────────────────────────────────────
-"""compiler.parser — recursive-descent parser.
-Public entries: `parse(tokens, headers_mode=, source_file=)` and
-the underlying `Parser` class. Parser tracks user-declared GROUPs in
-`self._user_group_names` for in-parse type-validity checks; combined with
-`emitter.BAKED_GROUP_NAMES` for the full set.
-"""
+"""compiler.parse.parser.decl_class — TEMPLATE blocks, classes, PRIMITIVEs and fields."""
 
 from __future__ import annotations
 
@@ -181,7 +65,7 @@ def _supertype_ref(name: str, params: list) -> TypeRef:
 
 
 class DeclClassMixin(_MixinBase):
-    # ── V1 Part I (language_version 2.0): template qualifier preamble ──────────
+    # ── Template qualifier preamble ─────────────────────────────────────────────
     #
     # `TEMPLATE: GIVEN TYPE T IS <atoms>:` (single) or
     # `TEMPLATE: GIVEN TYPES K, V; K IS <atoms>; V IS <atoms>:` (multi).
@@ -192,7 +76,7 @@ class DeclClassMixin(_MixinBase):
     # `(X AND Y AND Z)` AND-group. Comma at top level = OR.
 
     def parse_template_block(self) -> Qualifier:
-        """Does:    parses a TEMPLATE qualifier line (V1 Part I): `TEMPLATE: GIVEN TYPE T IS
+        """Does:    parses a TEMPLATE qualifier line: `TEMPLATE: GIVEN TYPE T IS
                  <atoms>:` or `TEMPLATE: GIVEN TYPES K, V; K IS <atoms>; V IS <atoms>:`, where the
                  atoms are a comma-separated OR list of alternatives.
         When:    parse_program, above a CLASS, INTERFACE, PRIMITIVE or generic FOREIGN BIND;
@@ -798,7 +682,7 @@ class DeclClassMixin(_MixinBase):
                 f"— SINGLETON applies only to CLASS (not ABSTRACT CLASS, ENUM, INTERFACE, or STRUCT). "
                 f"See ENVZN_CONSTITUTION.md §Singleton Classes."
             )
-        # V1 #16: if HIDDEN was set, the next token MUST be CLASS (after any
+        # If HIDDEN was set, the next token MUST be CLASS (after any
         # other modifiers). Catches `HIDDEN ENUM`, `HIDDEN INTERFACE`, etc.
         # The non-empty IMPLEMENTS/EXTENDS requirement is enforced later by
         # hidden_class_diagnostics (E1130), not here.
@@ -818,7 +702,7 @@ class DeclClassMixin(_MixinBase):
                 )
             raise SyntaxError(
                 f"Line {self.peek().line}: HIDDEN may not be applied to {actual} "
-                f"— HIDDEN applies only to CLASS. See ENVZN_CONSTITUTION.md §11.10."
+                f"— HIDDEN applies only to CLASS. See ENVZN_CONSTITUTION.md §I.K.ii."
             )
         # VALUE CLASS constraints (order-independent): a value class is a concrete
         # inheritance leaf, so VALUE may not combine with ABSTRACT or SINGLETON, and
@@ -871,7 +755,7 @@ class DeclClassMixin(_MixinBase):
 
     def parse_class(self):
         """Does:    parses a CLASS through _parse_class_unspanned and spans the result from its
-                 first token: the span-stamping wrapper (#15 Phase 2).
+                 first token: the span-stamping wrapper.
         When:    parse_program, for a CLASS (with or without modifiers, INTERNAL, or a TEMPLATE line
                  above it).
         Expects: nothing; the cursor is at the first modifier or at CLASS.
@@ -897,7 +781,7 @@ class DeclClassMixin(_MixinBase):
         Expects: nothing; the cursor is at the first modifier or at CLASS.
         Returns: the ClassDecl: the modifiers, with class_kind SINGLETON, VALUE_CLASS or REGULAR;
                  the parent and interfaces as fused strings (`Foo<T>`), their arguments, and spanned
-                 TypeRefs carrying the base name with the arguments in `params` (gh #220); every
+                 TypeRefs carrying the base name with the arguments in `params`; every
                  member _parse_class_body collected; the line of the first modifier and the doc
                  comment.
         Mutates: self: consumes the declaration.
@@ -913,7 +797,7 @@ class DeclClassMixin(_MixinBase):
         OF T`. The span still runs to the last consumed token, so the caret covers the whole
         `Shuffleable OF T`.
         """
-        # P1a: source line of the class declaration (for #line injection
+        # Source line of the class declaration (for #line injection
         # in the emitted .cpp). Captured at the head of the modifier
         # sequence so the line points at the first keyword.
         _class_decl_line = self.peek().line
@@ -933,14 +817,14 @@ class DeclClassMixin(_MixinBase):
         ) = self._parse_class_modifiers()
         self.expect(TK.KEYWORD, "CLASS")
         name = self._expect_type_name()
-        # DEMAGIC C1: parametric class declaration. `CLASS Foo[T]` /
-        # `CLASS Foo[K, V]` (or legacy `CLASS Foo[K: V]` from ENVZN.headers).
+        # Parametric class declaration. `CLASS Foo[T]` /
+        # `CLASS Foo[K, V]`, the comma form only.
         type_params = self._consume_optional_generic_tail()
         extends: str | None = None
         extends_args: list[str] = []
         implements: list[str] = []
         implements_args: list[list[str]] = []  # index-aligned with `implements`
-        # #15 — each supertype NAME gets its own span, recorded alongside the
+        # Each supertype NAME gets its own span, recorded alongside the
         # plain string. `self.spanned(node, start_tok)` stamps start_tok through
         # the last consumed token, so it covers a qualified `ns::Name` and any
         # `<T>` tail exactly. Without this the only position available for an
@@ -963,7 +847,7 @@ class DeclClassMixin(_MixinBase):
             # The SPAN still runs to the last consumed token, so the caret
             # covers the whole `Shuffleable OF T`.
             #
-            # The ARGUMENTS go in `params` (gh #220) — the field that exists for
+            # The ARGUMENTS go in `params` — the field that exists for
             # them — never back into `name`, so the validator failure recorded
             # above cannot recur while the edge stops losing its arguments.
             extends_ref = self.spanned(_supertype_ref(_base, _ext_arg_refs), _sup_tok)
@@ -1055,8 +939,8 @@ class DeclClassMixin(_MixinBase):
         )
 
     def _parse_class_body(self, extends):
-        """Does:    parses `{ members }`, the one member grammar of a CLASS and a PRIMITIVE (Brian,
-                 2026-11-04: a PRIMITIVE body is a CLASS body; only its header differs): methods and
+        """Does:    parses `{ members }`, the one member grammar of a CLASS and a PRIMITIVE (a
+                 PRIMITIVE body is a CLASS body; only its header differs): methods and
                  OPERATOR members, INITs, a CLEANUP, TEMPLATE-led generic methods, conversion
                  operators, fields (DERIVED, CONSTANT, REFERENCE and modifier-led too), and PRIVATE
                  nested ENUMs and STRUCTs.
@@ -1071,7 +955,7 @@ class DeclClassMixin(_MixinBase):
                  after.
         Fails:   a member whose parse raises RecoverableError (a fatal below the --max-errors cap)
                  is skipped through _sync_to_class_member_or_end, and parsing resumes at the next
-                 member, so later errors are still collected (Bug #98 follow-up).
+                 member, so later errors are still collected.
         Errors:  E6039 for a nested ENUM or STRUCT that is not exactly PRIVATE; E1024 for a
                  duplicate field name; E1141 for INTERNAL on INIT or CLEANUP; E6028 for a nested
                  CLASS, INTERFACE or GROUP; E1008 for any other token (reported with
@@ -1093,13 +977,13 @@ class DeclClassMixin(_MixinBase):
         # Conversion operators hosted on the class (`OPERATOR AS|INTO (FROM <src>)
         # RETURNS <tgt>`, I.K…(d)): the receiver-class half of conversion lookup.
         operators: list = []
-        # Subgroup 9 (4026): record this class's parent for SUPER() gating.
+        # Record this class's parent for SUPER() gating (4026).
         # Restored on exit so nested/sibling classes don't inherit each other.
         _saved_class_extends = self._class_extends
         self._class_extends = extends
         try:
             while self.peek().kind != TK.RBRACE:
-                # Multi-error recovery catch boundary (Bug #98 follow-up).
+                # Multi-error recovery catch boundary.
                 # A `RecoverableError` raised by any class-member parse
                 # path unwinds here. We advance past the broken site to
                 # the next member leader (or the class's closing `}`)
@@ -1137,10 +1021,10 @@ class DeclClassMixin(_MixinBase):
                     elif t.kind == TK.KEYWORD and t.value == "CLEANUP":
                         self.advance()
                         # `.headers` carries a CLEANUP body only for a template
-                        # published whole (D-b, #76 §7.4).
+                        # published whole.
                         if not self.headers_mode or self.peek().kind == TK.LBRACE:
-                            # Subgroup 9 (1029): CLEANUP is method-like context.
-                            # S18 (3022): track cleanup depth for RETURN-in-CLEANUP detection.
+                            # CLEANUP is method-like context (1029).
+                            # Track cleanup depth for RETURN-in-CLEANUP detection (3022).
                             self._method_depth += 1
                             self._cleanup_depth += 1
                             try:
@@ -1149,7 +1033,7 @@ class DeclClassMixin(_MixinBase):
                                 self._method_depth -= 1
                                 self._cleanup_depth -= 1
                     elif t.kind == TK.KEYWORD and t.value == "TEMPLATE":
-                        # 3C.0 (#84): a generic METHOD — `TEMPLATE: GIVEN ...:` above it.
+                        # A generic METHOD — `TEMPLATE: GIVEN ...:` above it.
                         methods.append(self._parse_generic_method(t))
                     elif t.kind == TK.KEYWORD and t.value == "DERIVED":
                         # I.P.d — `DERIVED <type> <name>`: a computed field. Skipped on
@@ -1164,13 +1048,13 @@ class DeclClassMixin(_MixinBase):
                         "MUTABLE",
                         "CONSTANT",
                     ):
-                        # Bug #29: bare `REFERENCE T x` field decl routes here too;
+                        # A bare `REFERENCE T x` field decl routes here too;
                         # parse_field_decl picks up REFERENCE in its modifier loop.
-                        # 2.0 reference checker: `MUTABLE REFERENCE T x` follows the
-                        # same path — MUTABLE only valid as the prefix to REFERENCE.
-                        # CONSTANT (2026-04-30 plan): same dispatch — parse_field_decl
-                        # detects CONSTANT first and follows the constant-field path.
-                        # §17 Visibility: PRIVATE / PROTECTED may also prefix a
+                        # `MUTABLE REFERENCE T x` follows the same path — MUTABLE is
+                        # only valid as the prefix to REFERENCE. CONSTANT: same
+                        # dispatch — parse_field_decl detects CONSTANT first and
+                        # follows the constant-field path.
+                        # I.N.f Visibility: PRIVATE / PROTECTED may also prefix a
                         # METHOD. Peek past the modifier chain to dispatch field
                         # vs method, mirroring the INTERNAL branch below.
                         look_i = 1
@@ -1244,20 +1128,10 @@ class DeclClassMixin(_MixinBase):
                                 )
                             _seen_field_names.add(_f.name)
                             fields.append(_f)
-                    # DEAD-CANDIDATE 2026-10-13 a `{T}` set field: `{` has not been a type since
-                    # #16 (typeref.py rejects it), so this branch could only reach E1032 inside
-                    # parse_field_decl. A `{` in a class body now falls to the class-body error:
-                    # elif t.kind == TK.LBRACE:
-                    #     # {Token} field — Set type
-                    #     _f = self.parse_field_decl()
-                    #     if ces._ces and _f.name in _seen_field_names:
-                    #         ces._ces.report_fatal(1024, self.source_file, t.line, getattr(t, 'col', 0), at=t)
-                    #     _seen_field_names.add(_f.name)
-                    #     fields.append(_f)
                     elif t.kind == TK.IDENT:
                         nxt = self.peek_ahead(1)
                         # DOUBLE_COLON permits qualified field types like
-                        # `Networking::HttpClient client` (§17 name resolution).
+                        # `Networking::HttpClient client` (I.N.d name resolution).
                         if nxt.kind in (
                             TK.IDENT,
                             TK.LBRACKET,
@@ -1286,7 +1160,7 @@ class DeclClassMixin(_MixinBase):
                                 )
                             raise SyntaxError(f"Line {t.line}: unexpected class member {t.value!r}")
                     elif t.kind == TK.KEYWORD and t.value == "INTERNAL":
-                        # Bug #24 / §17 Visibility: INTERNAL is now legal on fields and
+                        # I.N.f Visibility: INTERNAL is legal on fields and
                         # methods. Peek past INTERNAL and any other prefix modifiers to
                         # decide which parser routine to dispatch to. INIT and CLEANUP
                         # remain ineligible — INTERNAL on them is rejected below.
@@ -1300,8 +1174,8 @@ class DeclClassMixin(_MixinBase):
                                 "OVERRIDE",
                                 "FINAL",
                                 "DEPRECATED",
-                                "REFERENCE",  # Bug #29: REFERENCE composes with INTERNAL
-                                "MUTABLE",  # 2.0: MUTABLE REFERENCE composes with INTERNAL
+                                "REFERENCE",  # REFERENCE composes with INTERNAL
+                                "MUTABLE",  # MUTABLE REFERENCE composes with INTERNAL
                                 "MODIFY",
                             ):  # MODIFY composes with INTERNAL on methods
                                 look_i += 1
@@ -1323,7 +1197,7 @@ class DeclClassMixin(_MixinBase):
                                 f"Line {t.line}: `INTERNAL` may not be applied to "
                                 f"{nxt.value} — INIT and CLEANUP are class-lifecycle "
                                 f"members, not part of the per-member visibility surface. "
-                                f"See ENVZN_CONSTITUTION.md §17 Visibility."
+                                f"See ENVZN_CONSTITUTION.md §I.N.f."
                             )
                         else:
                             # Field declaration — covers INTERNAL FOREIGN_TYPE,
@@ -1375,14 +1249,14 @@ class DeclClassMixin(_MixinBase):
         return fields, init, extra_inits, methods, cleanup, nested_decls, operators, _close
 
     def parse_primitive_decl(self) -> "PrimitiveDecl | ClassDecl":
-        """Does:    parses `PRIMITIVE Name[T...] { body }` (V1 Part G), whose body is a CLASS body;
+        """Does:    parses `PRIMITIVE Name[T...] { body }`, whose body is a CLASS body;
                  the pre-name `METHOD [T] name(...)` form is accepted only here, through
                  `_in_primitive_decl`.
         When:    parse_program, for a PRIMITIVE, with or without a TEMPLATE line above it.
         Expects: nothing; the cursor is at PRIMITIVE.
         Returns: a ClassDecl with is_primitive and is_final set and its end line (for the `.headers`
                  writer) when the primitive has fields, a method body, an INIT, a CLEANUP or type
-                 parameters (Approach (a2): a pure-Envzn primitive such as number / complex /
+                 parameters (a pure-Envzn primitive such as number / complex /
                  decimal128 runs the whole class pipeline); otherwise a PrimitiveDecl,
                  signature-only and backed by a hand-written C++ shim, which is never lowered or
                  emitted.
@@ -1390,22 +1264,22 @@ class DeclClassMixin(_MixinBase):
                  restored after, also on an error.
         Fails:   never quietly; a signature-only PrimitiveDecl drops any nested declarations and
                  operators the body held.
-        Errors:  E1008 for EXTENDS or IMPLEMENTS (a PRIMITIVE neither inherits nor implements;
-                 Brian, 2026-11-04), reported with stop_compilation set, so fatal (a SyntaxError
-                 with no CES engine). SyntaxError from expect when the name is missing.
-                 _parse_class_body's diagnostics propagate.
+        Errors:  E1008 for EXTENDS or IMPLEMENTS (a PRIMITIVE neither inherits nor implements),
+                 reported with stop_compilation set, so fatal (a SyntaxError with no CES engine).
+                 SyntaxError from expect when the name is missing. _parse_class_body's diagnostics
+                 propagate.
         """
         _decl_line = self.peek().line
         _decl_doc = getattr(self.peek(), "doc_comment", "")
         self.expect(TK.KEYWORD, "PRIMITIVE")
         name = self.expect(TK.IDENT).value
-        # A generic PRIMITIVE, `PRIMITIVE NativeArray[T]` (native-array-primitive-
-        # design §19.2): the `[T]` tail a CLASS takes, qualified by the TEMPLATE
+        # A generic PRIMITIVE, `PRIMITIVE NativeArray[T]`: the `[T]` tail a CLASS
+        # takes, qualified by the TEMPLATE
         # line above it (decl_toplevel binds it), monomorphized like a class.
         type_params = self._consume_optional_generic_tail()
         if self.peek().kind == TK.KEYWORD and self.peek().value in ("EXTENDS", "IMPLEMENTS"):
             # A PRIMITIVE is a value the language names: it neither inherits a class
-            # nor implements an interface (Brian, 2026-11-04).
+            # nor implements an interface.
             t = self.peek()
             if ces._ces:
                 ces._ces.report_error(
@@ -1426,7 +1300,7 @@ class DeclClassMixin(_MixinBase):
             )
         finally:
             self._in_primitive_decl = _saved_flag
-        # Approach (a2): a body-bearing PRIMITIVE (fields and/or method bodies —
+        # A body-bearing PRIMITIVE (fields and/or method bodies —
         # a pure-Envzn primitive like number/complex/decimal128) becomes a
         # ClassDecl(is_primitive=True) so the whole class pipeline (analyzer
         # typing, symbols, build_ir, emit) applies. A signature-only PRIMITIVE
@@ -1465,7 +1339,7 @@ class DeclClassMixin(_MixinBase):
 
     def parse_field_decl(self):
         """Does:    parses a field through _parse_field_decl_unspanned and spans the result from its
-                 first token: the span-stamping wrapper (#15 Phase 2).
+                 first token: the span-stamping wrapper.
         When:    _parse_class_body; parse_struct, parse_union, parse_namespace_decl,
                  parse_conversions_decl and parse_foreign_type_bind_decl (decl_toplevel.py).
         Expects: nothing; the cursor is at the field's first modifier or its type.
@@ -1487,13 +1361,13 @@ class DeclClassMixin(_MixinBase):
     def _parse_field_decl_unspanned(self) -> FieldDecl:
         """Does:    parses a field: its modifiers (PRIVATE, INTERNAL, SHARED, PROTECTED, REFERENCE,
                  MUTABLE REFERENCE, CONSTANT, DERIVED, in any order), then either an inline
-                 `FOREIGN_TYPE (<c++ type>) name` (Bug #22, kernel-only) or `<type> name`, with `=
+                 `FOREIGN_TYPE (<c++ type>) name` (kernel-only) or `<type> name`, with `=
                  <literal>` for a CONSTANT.
         When:    parse_field_decl.
         Expects: nothing; the cursor is at the first modifier or the type.
         Returns: the FieldDecl: the access modifiers, DERIVED included, on `modifiers`; the
                  reference flags, mirrored onto the TypeRef; a dynamic `T[]`, also an optional one
-                 under a reference prefix, marked is_storage (the storage shorthand of Bug #46); a
+                 under a reference prefix, marked is_storage (the storage shorthand); a
                  FOREIGN_TYPE field typed `__foreign__` with the C++ text verbatim; a CONSTANT with
                  its literal on constant_value, or with none in headers mode, where the declaring
                  module already checked it.
@@ -1503,14 +1377,14 @@ class DeclClassMixin(_MixinBase):
                  FOREIGN_TYPE, each reported with stop_compilation set, so fatal. E1142 for MUTABLE
                  without REFERENCE; E1144 for REFERENCE with MUTABLE REFERENCE, or a reference with
                  FOREIGN_TYPE; E1115 for MUTABLE REFERENCE without SHARED; E1182 for SHARED in any
-                 other form (gh #313); E1080 for CONSTANT with PROTECTED, a reference or
+                 other form; E1080 for CONSTANT with PROTECTED, a reference or
                  FOREIGN_TYPE; E1141 for INTERNAL with PRIVATE or SHARED; E1083 for a type a
                  CONSTANT may not have; E1081 for a CONSTANT without `=`, naming `:=` or `=@` when
-                 one of those was written instead (2026-09-16). Each is fatal, so the build fails (a
+                 one of those was written instead. Each is fatal, so the build fails (a
                  SyntaxError with no CES engine). The literal helpers' E1082 / E1084 / E1086 and
                  _check_reference_optionality's E1114 propagate.
 
-        SHARED MUTABLE REFERENCE is the one SHARED field form (V1 Part H, 2026-05-28): SHARED waives
+        SHARED MUTABLE REFERENCE is the one SHARED field form: SHARED waives
         the exclusivity guarantee, which is sound because the analyzer requires the referent to be a
         SHARED CLASS monitor.
         """
@@ -1521,11 +1395,10 @@ class DeclClassMixin(_MixinBase):
         is_mutable_reference = False
         is_constant = False
         shared_tok = None
-        # CONSTANT (2026-04-30 plan, composition rule confirmed 2026-05-04) —
-        # class-level compile-time constant. May compose with PRIVATE, SHARED,
-        # or INTERNAL (or no access modifier). Combining with VOLATILE,
-        # PROTECTED, REFERENCE, or FOREIGN_TYPE is a compile error. Restricted
-        # to primitive and String types with a literal RHS.
+        # CONSTANT — class-level compile-time constant. May compose with PRIVATE or
+        # INTERNAL (or no access modifier); SHARED CONSTANT is refused by E1182
+        # below. Combining with PROTECTED or REFERENCE is a compile error.
+        # Restricted to primitive and String types with a literal RHS.
         constant_start_tok = self.peek()
         # Modifier loop. CONSTANT is recognised here alongside the other field
         # modifiers, so order with PRIVATE/SHARED/INTERNAL is unconstrained.
@@ -1607,7 +1480,7 @@ class DeclClassMixin(_MixinBase):
         # the reference checker's shared-XOR-mutable guarantee. MUTABLE
         # REFERENCE is legal only on method parameters, returns, and locals.
         #
-        # Carve-out (V1 Part H, 2026-05-28): `SHARED MUTABLE REFERENCE`
+        # Carve-out: `SHARED MUTABLE REFERENCE`
         # IS permitted on a field. SHARED waives the exclusivity guarantee
         # (multiple holders may alias) — sound because the referent must be
         # a `SHARED CLASS` monitor that serialises its own access. Lifetime
@@ -1626,9 +1499,9 @@ class DeclClassMixin(_MixinBase):
                 f"Line {modifier_start_tok.line}: MUTABLE REFERENCE may not "
                 f"appear on a class instance field."
             )
-        # E1182 (gh #313): SHARED is a CLASS modifier (I.K.ii), not a field
-        # modifier. Its one field form is `SHARED MUTABLE REFERENCE` (the V1
-        # Part H carve-out above); anything else — including SHARED CONSTANT —
+        # E1182: SHARED is a CLASS modifier (I.K.ii), not a field
+        # modifier. Its one field form is `SHARED MUTABLE REFERENCE` (the
+        # carve-out above); anything else — including SHARED CONSTANT —
         # is rejected. A developer writing `SHARED int32 n` is almost always
         # reaching for class-level storage, which Envzn does not have.
         if shared_tok is not None and not is_mutable_reference:
@@ -1645,11 +1518,11 @@ class DeclClassMixin(_MixinBase):
                 f"SHARED MUTABLE REFERENCE — SHARED is a CLASS modifier (I.K.ii)."
             )
         # CONSTANT composition check: per §Classes, CONSTANT composes only with
-        # PRIVATE, SHARED, or INTERNAL. VOLATILE / PROTECTED / REFERENCE /
-        # FOREIGN_TYPE conflict semantically with compile-time-fixed.
+        # PRIVATE or INTERNAL (SHARED was refused by E1182 above). PROTECTED /
+        # REFERENCE conflict semantically with compile-time-fixed.
         if is_constant:
             illegal = []
-            # VOLATILE retired 2026-05-13 — can no longer reach `modifiers`.
+            # VOLATILE is retired — it cannot reach `modifiers`.
             if "PROTECTED" in modifiers:
                 illegal.append("PROTECTED")
             if is_reference:
@@ -1679,7 +1552,7 @@ class DeclClassMixin(_MixinBase):
             raise SyntaxError(
                 f"Line {modifier_start_tok.line}: INTERNAL and PRIVATE are mutually "
                 f"exclusive — pick one. PRIVATE is class-private; INTERNAL is "
-                f"module-private. See ENVZN_CONSTITUTION.md §17 Visibility."
+                f"module-private. See ENVZN_CONSTITUTION.md §I.N.f."
             )
         if is_internal and "SHARED" in modifiers:
             if ces._ces:
@@ -1694,9 +1567,9 @@ class DeclClassMixin(_MixinBase):
             raise SyntaxError(
                 f"Line {modifier_start_tok.line}: INTERNAL and SHARED are mutually "
                 f"exclusive — pick one. "
-                f"See ENVZN_CONSTITUTION.md §17 Visibility."
+                f"See ENVZN_CONSTITUTION.md §I.N.f."
             )
-        # Bug #22: FOREIGN_TYPE (cpp-text) <field-name> — kernel-only inline
+        # FOREIGN_TYPE (cpp-text) <field-name> — kernel-only inline
         # binding to a native C++ type. Captures C++ text verbatim and stamps
         # a sentinel TypeRef so downstream code can recognize and skip it.
         if self.peek().kind == TK.KEYWORD and self.peek().value == "FOREIGN_TYPE":
@@ -1769,10 +1642,8 @@ class DeclClassMixin(_MixinBase):
                 doc_comment=_field_doc,
             )
         type_ref = self.parse_typeref()
-        # Phase 1f: version-gated REFERENCE optionality on field decls.
-        # 1.x: REFERENCE field must be optional (E1110). 2.0: REFERENCE
-        # field must NOT be optional — reference checker proves validity at
-        # every read (E1114).
+        # A REFERENCE field must NOT be optional — the reference checker
+        # proves validity at every read (E1114).
         self._check_reference_optionality(
             is_reference, is_mutable_reference, type_ref, modifier_start_tok
         )
@@ -1782,33 +1653,27 @@ class DeclClassMixin(_MixinBase):
             type_ref.is_reference = True
         if is_mutable_reference:
             type_ref.is_mutable_reference = True
-        # Bug #46 Phase 1 / Phase 2 / Phase 3: storage shorthand markers
-        # at field-decl position. Three shapes get is_storage=True:
-        #   - T[]  (opaque, non-fixed)                          — Phase 1
-        #   - {T}  (brace-set)                                   — Phase 2
-        #   - {K: V} (brace-map)                                 — Phase 3
+        # Storage shorthand markers at field-decl position. Three shapes get is_storage=True:
+        #   - T[]  (opaque, non-fixed)
+        #   - {T}  (brace-set)
+        #   - {K: V} (brace-map)
         # Each emits the corresponding raw container (std::vector,
         # std::unordered_set, std::unordered_map) and dispatches a
         # storage-specific method API; the wrapper-class equivalents
         # (Array[T], Set[T], Dictionary[K: V]) at param/return/local
         # positions keep the existing wrapper semantics.
         #
-        # Path-1A allows `?` on REFERENCE storage fields
+        # A `?` is allowed on REFERENCE storage fields
         # (`REFERENCE T[]? source`) — the optional marker indicates
         # "REFERENCE may be EMPTY," not that the storage itself is
         # optional. is_storage applies to the underlying shape and
         # is independent of is_optional when is_reference is set.
         _allow_optional_storage = is_reference or is_mutable_reference
-        # DEAD-CANDIDATE 2026-10-13 `is_brace` is never set — the `{T}`/`{K: V}` shorthands left in #16:
-        # is_brace_storage = (getattr(type_ref, "is_brace", False)
-        #                       and (not type_ref.is_optional
-        #                            or _allow_optional_storage))
         if (
             type_ref.is_array
             and not type_ref.fixed_dims
             and (not type_ref.is_optional or _allow_optional_storage)
         ):
-            #   or is_brace_storage):
             type_ref.is_storage = True
         name = self.expect(TK.IDENT).value
         # CONSTANT post-type validation:
@@ -1816,8 +1681,8 @@ class DeclClassMixin(_MixinBase):
         #   - `=` initializer required (E1081).
         #   - RHS must be a literal: INT_LIT (with optional leading `-`),
         #     STRING_LIT, CHAR_LIT, or BOOL_LIT keyword (TRUE/FALSE) (E1082).
-        # Phase 3 of the plan adds FloatLit support and the literal-vs-LHS
-        # type-compatibility check (E1084).
+        # The literal helpers also admit a FloatLit and check the literal
+        # against the declared type (E1084).
         if is_constant:
             # A CONSTANT in a .headers forward declaration carries no initializer
             # (its value lives in the declaring module's compiled artifact). Accept
@@ -1852,14 +1717,11 @@ class DeclClassMixin(_MixinBase):
             if self.peek().kind != TK.ASSIGN:
                 tok = self.peek()
                 # AN INITIALIZER THAT IS PRESENT BUT BOUND WITH THE WRONG OPERATOR
-                # IS NOT A MISSING ONE (2026-09-16). `:=` / `=@` after the field
-                # name used to report "CONSTANT field requires an initializer",
-                # which is false on its face — the initializer is right there —
-                # and sent the reader looking for a missing value instead of a
-                # one-character operator. It cost Brian a detour on
-                # `epm/src/Fetcher.ev:11`, reading the message as "CONSTANT String
-                # is not supported" when `String` is explicitly permitted by
-                # I.K(f).
+                # IS NOT A MISSING ONE. For `:=` / `=@` after the field name,
+                # "CONSTANT field requires an initializer" would be false on its
+                # face — the initializer is right there — and would send the
+                # reader looking for a missing value instead of a one-character
+                # operator.
                 #
                 # `=` is the right operator BECAUSE of what a CONSTANT is: I.K(f)
                 # binds it to a LITERAL at its declaration, and `:=` means

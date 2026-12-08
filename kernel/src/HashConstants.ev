@@ -1,5 +1,5 @@
 /*
- HashConstants.ev — FNV-1a hash-algorithm constants.
+ HashConstants.ev — the HashConstants namespace, FNV-1a constants and bucket helpers.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,83 +9,61 @@
 MODULE ENVZN
 
 
-/// A stateless utility namespace (like Math) holding the
-/// FNV-1a magic numbers that the Hashable kernel types reach into when
-/// building their `hash()` implementations.
+/// Hashing constants: the FNV-1a offset bases and primes, in 64-bit and 32-bit
+/// forms, that the kernel's hash() methods use, and the bucket-count helpers
+/// the hash dictionaries index and grow with.
 ///
-/// Lives in its own file because `interfaces.ev` may only hold INTERFACE
-/// / GROUP / STRUCT declarations (E9003), and a SINGLETON CLASS is
-/// neither — so it cannot be co-located with the Hashable / Hasher
-/// contracts it serves.
-///
-/// CONSUMERS
-/// ---------
-/// String, ByteBuffer, DynamicString, DynamicByteBuffer, DateTime,
-/// TimeDuration — all reference these from their own `hash()` /
-/// the 32-bit hash bodies that use them.
-///
-/// The 32-bit offset basis is stored in signed form because Envzn
-/// `int64` cannot hold the unsigned `0x811C9DC5`. Callers BXOR with
-/// byte values, so the bit pattern is what matters; the signed
-/// interpretation is incidental.
-///
-/// See: http://www.isthe.com/chongo/tech/comp/fnv/
-///
-
-/// HashConstants — a NAMESPACE holding the FNV-1a hash-algorithm
-/// constants (offset basis + prime, in 64-bit and 32-bit forms) and the
-/// prime bucket-count ladder the chained hash dictionary grows through.
-/// Merged from the former HashConstants (FNV) + HashPrimes (ladder).
+/// FNV-1a: http://www.isthe.com/chongo/tech/comp/fnv/
 NAMESPACE HashConstants {
 
-    // ── FNV-1a 64-bit constants ──────────────────────────────────────
-    // Per http://www.isthe.com/chongo/tech/comp/fnv/
+    // FNV-1a 64-bit constants.
     CONSTANT uint64 FNV_OFFSET_BASIS_64 = 14695981039346656037   // 0xCBF29CE484222325
     CONSTANT uint64 FNV_PRIME_64        = 1099511628211          // 0x100000001B3
 
-    // ── FNV-1a 32-bit constants ──────────────────────────────────────
-    // Offset basis carried in signed form because `int64` cannot hold
-    // the unsigned `0x811C9DC5`. Callers BXOR with bytes; the bit
-    // pattern is what matters.
+    // FNV-1a 32-bit constants. The offset basis is stored as the signed
+    // int32 with the same bits; callers XOR it with bytes, so only the bits matter.
     CONSTANT int32  FNV_OFFSET_BASIS_32 = -2128831035            // signed form of 0x811C9DC5
     CONSTANT int32  FNV_PRIME_32        = 16777619               // 0x01000193
 
-    // ── Prime bucket-count ladder (merged from the former HashPrimes) ──
-    // The chained hash dictionary grows its bucket array through this
-    // prime sequence, indexed by a growth level.
-    CONSTANT int64 SIZES_LEN = 15
-    CONSTANT int64[15] SIZES = [11, 23, 47, 97, 193, 389, 769, 1543, 3079, 6151, 12289, 24593, 49157, 98317, 196613]
+    // DEAD-CANDIDATE 2026-12-04 — no caller in the kernel or any module. Remove after a clean full run.
+    // // A prime bucket-count ladder, indexed by growth level.
+    // CONSTANT int64 SIZES_LEN = 15
+    // CONSTANT int64[15] SIZES = [11, 23, 47, 97, 193, 389, 769, 1543, 3079, 6151, 12289, 24593, 49157, 98317, 196613]
+    //
+    // /// The SIZES bucket count at level 0.
+    // ///
+    // /// Fails:   never.
+    // METHOD initialBucketCount() RETURNS int64 {
+    //     RETURN (.SIZES[0])
+    // }
+    //
+    // /// The SIZES bucket count at level, clamped to the ends of the ladder.
+    // ///
+    // /// Fails:   never.
+    // METHOD bucketCountAtLevel(int64 level) RETURNS int64 {
+    //     IF level <= 0 THEN {
+    //         RETURN (.SIZES[0])
+    //     }
+    //     IF level >= .SIZES_LEN THEN {
+    //         RETURN (.SIZES[.SIZES_LEN - 1])
+    //     }
+    //     RETURN (.SIZES[level])
+    // }
+    //
+    // /// Whether a larger prime remains in SIZES.
+    // ///
+    // /// Fails:   never.
+    // METHOD canGrow(int64 level) RETURNS boolean {
+    //     RETURN (level < (.SIZES_LEN - 1))
+    // }
 
-    /// Bucket count for growth level 0 (the initial table size).
-    METHOD initialBucketCount() RETURNS int64 {
-        RETURN (.SIZES[0])
-    }
-
-    /// Bucket count at `level`, clamped to the ends of the ladder. Past
-    /// the top prime the table stops growing (V1 cap ~196k buckets).
-    METHOD bucketCountAtLevel(int64 level) RETURNS int64 {
-        IF level <= 0 THEN {
-            RETURN (.SIZES[0])
-        }
-        IF level >= .SIZES_LEN THEN {
-            RETURN (.SIZES[.SIZES_LEN - 1])
-        }
-        RETURN (.SIZES[level])
-    }
-
-    /// TRUE while there is a larger prime to grow into.
-    METHOD canGrow(int64 level) RETURNS boolean {
-        RETURN (level < (.SIZES_LEN - 1))
-    }
-
-    // ── Power-of-2 + mask bucketing (Phase-1 dict rebuild) ────────────────────
-    // The rebuilt dictionaries index with `hash & (count - 1)` over a power-of-two
-    // bucket count instead of the prime `% ` ladder above (which the un-migrated
-    // dict still uses). 16 buckets at level 0, doubling each level, capped so
-    // `16 << level` stays inside int64.
+    // Power-of-two bucketing: 16 buckets at level 0, doubling each level.
     CONSTANT int64 POW2_MAX_LEVEL = 24       // 16 << 24 = 256M buckets (fits int64)
 
-    /// Power-of-two bucket count at `level` — `16 << level`, clamped to the cap.
+    /// The power-of-two bucket count at level: `16 << level`, clamped to
+    /// 0 ... POW2_MAX_LEVEL.
+    ///
+    /// Fails:   never.
     METHOD pow2CountAtLevel(int64 level) RETURNS int64 {
         int64 lvl = level
         IF lvl < 0 THEN {
@@ -98,36 +76,35 @@ NAMESPACE HashConstants {
         RETURN (base LSHIFT lvl)
     }
 
-    /// Bucket index for `hash` given a power-of-two `count`: `hash & (count - 1)`.
-    /// The low bits carry the masked index, so truncating the uint64 hash to int64
-    /// first (the mask < 2^31 keeps the result in `[0, count)`) avoids an int→uint
-    /// sign-cross while preserving every bit the mask reads.
+    /// The bucket index `hash & (count - 1)` for a power-of-two count. Only
+    /// the low bits matter, so the hash is truncated before masking.
+    ///
+    /// Fails:   never.
     METHOD indexForHash(uint64 hash, int64 count) RETURNS int64 {
         int64 low = NumericUtilities.truncateToInt32(hash)
         RETURN (low BAND (count - 1))
     }
 
-    // ── Multiply-shift index (ShallowDictionary pow2 mode) ────────────────────
-    /// `(mult * hash) >> shift` — the top `64-shift` bits of the product mix ALL
-    /// input bits (unlike the low-bit mask above), so it distributes a
-    /// well-mixed hash without a `mod`. `mult` is an odd 64-bit constant chosen
-    /// key-set-aware; `shift = 64 - log2(capacity)`.
+    /// The multiply-shift index `(mult * hash) >> shift`, with wrapping
+    /// multiply. The top bits of the product mix every input bit, so a
+    /// well-mixed hash spreads without a modulus. mult is odd; shift is
+    /// 64 - log2(capacity).
+    ///
+    /// Fails:   never.
     METHOD mulShiftIndex(uint64 hash, uint64 mult, int64 shift) RETURNS int64 {
         uint64 prod = mult &* hash
         RETURN (NumericUtilities.truncateToInt32(prod RSHIFT shift))
     }
 
-    // ── Prime ladder + mod index (ShallowDictionary fallback tier) ────────────
-    // A roughly-doubling prime ladder (11 → ~4.2e8, covering the pow2 range).
-    // ShallowDictionary falls back to `(mult*hash) % p` when the pow2
-    // multiply-shift can't keep buckets shallow (pathological keys whose entropy
-    // is trapped in high bits): a prime is coprime to any 2^k stride, so it
-    // breaks the structural collisions multiply-shift cannot. Distinct from the
-    // legacy `SIZES` ladder above (which the un-migrated chained dict still uses).
+    // A roughly doubling prime ladder, 11 to about 4.2e8. ShallowDictionary
+    // falls back to `(mult * hash) % p` when multiply-shift cannot keep buckets
+    // shallow: a prime shares no factor with a power-of-two stride.
     CONSTANT int64 SHALLOW_PRIMES_LEN = 26
     CONSTANT int64[26] SHALLOW_PRIMES = [11, 23, 47, 97, 197, 397, 797, 1597, 3203, 6421, 12853, 25717, 51437, 102877, 205759, 411527, 823117, 1646237, 3292489, 6584983, 13169977, 26339969, 52679969, 105359939, 210719881, 421439783]
 
-    /// Smallest ladder prime `>= target` (clamped to the top prime).
+    /// The smallest ladder prime at least target, or the top prime.
+    ///
+    /// Fails:   never.
     METHOD primeAtLeast(int64 target) RETURNS int64 {
         int64 i = 0
         WHILE i < .SHALLOW_PRIMES_LEN DO {
@@ -139,7 +116,9 @@ NAMESPACE HashConstants {
         RETURN (.SHALLOW_PRIMES[.SHALLOW_PRIMES_LEN - 1])
     }
 
-    /// `(mult * hash) % p` — the prime-mode index (fallback tier).
+    /// The prime-mode index `(mult * hash) % p`, with wrapping multiply.
+    ///
+    /// Fails:   never.
     METHOD primeModIndex(uint64 hash, uint64 mult, uint64 p) RETURNS int64 {
         uint64 prod = mult &* hash
         RETURN (NumericUtilities.truncateToInt32(prod % p))

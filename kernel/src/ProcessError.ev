@@ -1,6 +1,5 @@
 /*
- ProcessError.ev — kernel error class. Raised by Process when a child
- process cannot be started.
+ ProcessError.ev — the ProcessError class, raised when a child process cannot start.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -10,11 +9,9 @@
 MODULE ENVZN
 
 
-/// Kernel error class. Raised by Process when a child process cannot be started.
-///
-/// Subclass of Error; adds no new fields — the type name itself is the
-/// discriminant for RECOVER dispatch.
+/// Raised by Process when a child process cannot be started.
 CLASS ProcessError EXTENDS Error {
+    /// Creates the error with message.
     INIT(REFERENCE String message) {
         SUPER(message)
     }

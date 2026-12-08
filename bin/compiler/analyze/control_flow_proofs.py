@@ -19,9 +19,6 @@ from __future__ import annotations
 from compiler.analyze.acceptance import obligations as owed
 from compiler.analyze.acceptance.proof import is_proven, proven_type, vouch
 from compiler.analyze.operator_proofs import category
-# DEAD-CANDIDATE 2026-11-21 — used only by the STATUS_EXHAUSTIVE block moved to E4040's
-# rule; each remaining reader imports it locally.
-# from compiler.common.resolved_type import TypeKind
 
 _RULE = "control_flow_proofs"
 _CONDITIONED = ("IfClause", "WhileStmt", "AssertStmt", "DoWhileStmt", "UntilStmt")
@@ -29,13 +26,53 @@ _MATCHES = ("MatchStmt", "ValueMatchStmt")
 
 
 def prove_control_flow(program, context) -> None:
-    """Vouch for every statement whose parts are typed as the statement requires."""
+    """Does:    vouches every control-flow statement whose parts are typed as the statement
+             requires: a boolean condition, integer FOR bounds and REPEAT count, a typed
+             UNREACHABLE!/PANIC message, a well-formed C-style FOR, a STATUS operand of `IS
+             SUCCESS`/`IS FAILURE`, a BREAK with its target around it, a TRY with a handler, a typed
+             MATCH subject, WHEN pattern and FOR-IN collection, and a method with no statement after
+             one that leaves its block.
+    When:    the analyzer pipeline's control_flow_proofs pass (pipeline_definition), once the
+             verdict ledger is open; tests/test_control_flow_proofs.py.
+    Expects: program: the analyzed Program, carrying its verdict ledger, proven types,
+             resolved_declared_types, call_resolutions and symbols. context: the analysis context,
+             whose node_index lists the statements.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: CONDITION_IS_BOOLEAN, BOUNDS_ARE_INTEGERS,
+             COUNT_IS_INTEGER, MESSAGE_TYPED, PARTS_WELLFORMED, STATUS_OPERAND, INSIDE_LOOP,
+             TRY_HAS_HANDLER, SUBJECT_IS_VALUE, PATTERN_TYPED, LOOP_ITERABLE_TYPED and
+             NO_UNREACHABLE_CODE where they hold; also LITERAL_TYPED on an UNREACHABLE! string
+             message or a STATUS pattern the typer did not walk, and NAME_TYPED, NAME_IS_VALUE and
+             REFERENCE_BOUND_BEFORE_READ on a bare enum case pattern.
+    Fails:   leaves owed every part it cannot prove: a pipe-call condition (legal, not boolean), and
+             the reachability, label and exhaustiveness claims, which are the walkers'.
+    Errors:  AttributeError when an UNREACHABLE! string message or a WHEN pattern needs the ledger
+             and none is open (it reads `program.verdict_ledger` directly): the pipeline always
+             opens one first.
+    """
     node_index = context.node_index
 
     def typed(expr) -> bool:
+        """Does:    tests whether an expression has a proven type.
+        When:    prove_control_flow, for messages, PANIC arguments, C-style steps, MATCH subjects,
+                 WHEN patterns and FOR-IN collections.
+        Expects: expr: an expression, or None.
+        Returns: True when it is present and its type is proven; False for None.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return expr is not None and is_proven(proven_type(program, expr))
 
     def is_kind(expr, wanted: str) -> bool:
+        """Does:    tests whether an expression's proven type falls in one operator category.
+        When:    prove_control_flow, for conditions (`boolean`) and bounds and counts (`integer`).
+        Expects: expr: an expression, or None. wanted: an operator_proofs.category name.
+        Returns: True when its type's category is `wanted`; False for None or another category.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return expr is not None and category(proven_type(program, expr)) == wanted
 
     for kind in _CONDITIONED:
@@ -98,25 +135,14 @@ def prove_control_flow(program, context) -> None:
             vouch(program, entry.node, owed.TRY_HAS_HANDLER, _RULE)
     for kind in _MATCHES:
         for entry in node_index.nodes_of_kind(kind):
-            if typed(entry.node.expr):
+            # A `void` call is typed too, and produces no value (E4012).
+            subject = entry.node.expr
+            subject_type = proven_type(program, subject) if subject is not None else None
+            if (
+                typed(subject)
+                and getattr(getattr(subject_type, "kind", None), "name", "") != "VOID"
+            ):
                 vouch(program, entry.node, owed.SUBJECT_IS_VALUE, _RULE)
-    # DEAD-CANDIDATE 2026-11-21 — STATUS_EXHAUSTIVE moved into its rule's positive
-    # branch, E4040 (status_exhaustiveness_diagnostics.diagnose_match_exhaustive,
-    # gh #567); remove after a clean full-suite run.
-    # for entry in node_index.nodes_of_kind("ValueMatchStmt"):
-    #     match = entry.node
-    #     kinds = {c.pattern.kind for c in (match.when_clauses or [])
-    #              if type(c.pattern).__name__ == "StatusLit"}
-    #     subject = proven_type(program, match.expr)
-    #     covered = (is_proven(subject) and (
-    #         (subject.kind is TypeKind.STATUS and {"SUCCESS", "FAILURE", "PARTIAL_SUCCESS"} <= kinds)
-    #         or (subject.kind is TypeKind.ENUM and _covers_every_case(program, match, subject))))
-    #     if (covered
-    #             and program.verdict_ledger.has_entry(match)
-    #             and owed.STATUS_EXHAUSTIVE.name in program.verdict_ledger.entry_of(match).outstanding):
-    #         # Every STATUS kind has its arm (I.H(a)); the refusal of a partial MATCH
-    #         # is gh #567.
-    #         vouch(program, match, owed.STATUS_EXHAUSTIVE, _RULE)
     for entry in node_index.nodes_of_kind("WhenValueClause"):
         pattern = entry.node.pattern
         if typed(pattern):
@@ -156,6 +182,17 @@ _LEAVES = frozenset(
 
 
 def _terminal_last(block) -> bool:
+    """Does:    tests that a statement which leaves the block (RETURN, PANIC, UNREACHABLE!, BREAK,
+             CONTINUE) is the block's last statement.
+    When:    prove_control_flow, for every statement list of a method, before vouching
+             NO_UNREACHABLE_CODE.
+    Expects: block: a statement list.
+    Returns: False when such a statement has a statement after it; True otherwise, including for an
+             empty block.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     for position, statement in enumerate(block):
         if type(statement).__name__ in _LEAVES and position != len(block) - 1:
             return False
@@ -163,7 +200,14 @@ def _terminal_last(block) -> bool:
 
 
 def _blocks(body):
-    """Every statement list in a body, the body included, at any depth."""
+    """Does:    yields every statement list in a body, the body included, at any depth.
+    When:    prove_control_flow, for NO_UNREACHABLE_CODE.
+    Expects: body: a method body: a list, tuple or AST node.
+    Returns: a generator of the lists that hold at least one `*Stmt` node; nothing for None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     import dataclasses
 
     stack = [body]
@@ -180,8 +224,19 @@ def _blocks(body):
 
 
 def prove_if_chains(program, context) -> None:
-    """IF_CHAIN_PROVEN, derived: every clause of the chain owes nothing more. Runs
-    after every other proof, just before the census reads the ledger."""
+    """Does:    vouches IF_CHAIN_PROVEN, derived: every clause of the IF chain owes nothing more.
+    When:    the analyzer pipeline's if_chain_proofs pass (pipeline_definition), after every other
+             proof, just before the census reads the ledger; tests/test_control_flow_proofs.py.
+    Expects: program: the analyzed Program, carrying its verdict ledger. context: the analysis
+             context, whose node_index lists every IfStmt.
+    Returns: nothing.
+    Mutates: the program's verdict ledger: IF_CHAIN_PROVEN on each chain whose IF and ELIF clauses
+             are all clear.
+    Fails:   does nothing when no ledger is open; a chain with a missing or still-owing clause stays
+             owed.
+    Errors:  none of its own; the ledger's CompilerInvariantError for a clause it never opened
+             propagates: a compiler bug.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
         return
@@ -209,9 +264,16 @@ _LOOPS = frozenset(
 
 
 def _break_target_encloses(node_index, entry) -> bool:
-    """A bare BREAK has a loop around it, and a `BREAK <label>` a statement carrying
-    that label — found by walking up the tree, never out of the enclosing method or
-    LAMBDA (a BREAK cannot leave either)."""
+    """Does:    tests that a bare BREAK has a loop around it, and a `BREAK <label>` a statement
+             carrying that label.
+    When:    prove_control_flow, before vouching INSIDE_LOOP.
+    Expects: node_index: the program's node index. entry: the BreakStmt's node-index entry.
+    Returns: True when the target is found walking up the tree; False otherwise.
+    Mutates: nothing.
+    Fails:   answers False at the enclosing method or LAMBDA (any DECLARATION_KINDS node): a BREAK
+             cannot leave either.
+    Errors:  never.
+    """
     from compiler.common.ast_node_index import DECLARATION_KINDS
 
     label = entry.node.label
@@ -228,8 +290,17 @@ def _break_target_encloses(node_index, entry) -> bool:
 
 
 def _names_a_case_of_subject(program, entry) -> bool:
-    """The clause's pattern is a bare name that is a case of its MATCH subject's
-    proven ENUM type."""
+    """Does:    tests whether a WHEN clause's pattern is a bare name that is a case of its MATCH
+             subject's proven ENUM type.
+    When:    prove_control_flow, for a WHEN pattern with no proven type.
+    Expects: program: the analyzed Program, with proven types and symbols. entry: the
+             WhenValueClause's node-index entry.
+    Returns: True when the pattern is an unqualified VarRef naming one of the enum's cases.
+    Mutates: nothing.
+    Fails:   answers False for any other pattern, no parent MATCH, an unproven or non-ENUM subject,
+             or an enum the tables do not hold.
+    Errors:  never.
+    """
     from compiler.common.resolved_type import TypeKind
 
     pattern = entry.node.pattern
@@ -249,8 +320,16 @@ def _names_a_case_of_subject(program, entry) -> bool:
 
 
 def _status_operand(program, operand) -> bool:
-    """The operand of `IS SUCCESS` / `IS FAILURE` produces a STATUS: it is typed
-    STATUS, or it calls a method or BIND whose result carries a STATUS slot (a pipe)."""
+    """Does:    tests whether the operand of `IS SUCCESS` / `IS FAILURE` produces a STATUS: it is
+             typed STATUS, or it calls a method or BIND whose result carries a STATUS slot (a pipe).
+    When:    prove_control_flow, before vouching STATUS_OPERAND.
+    Expects: program: the analyzed Program, with proven types and call_resolutions. operand: the
+             IsStatusExpr's operand.
+    Returns: True in either case; False otherwise.
+    Mutates: nothing.
+    Fails:   answers False for an unresolved call.
+    Errors:  never.
+    """
     from compiler.common.resolved_type import TypeKind
 
     t = proven_type(program, operand)
@@ -267,28 +346,17 @@ def _status_operand(program, operand) -> bool:
 
 
 def _subject_is_status(program, entry) -> bool:
+    """Does:    tests whether a WHEN clause's MATCH subject has a proven STATUS type.
+    When:    prove_control_flow, for a StatusLit pattern (`WHEN FAILURE(msg):`).
+    Expects: program: the analyzed Program. entry: the WhenValueClause's node-index entry.
+    Returns: True when the subject's type is proven and STATUS; False otherwise, including with no
+             parent.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.common.resolved_type import TypeKind
 
     match = entry.parent
     subject = proven_type(program, getattr(match, "expr", None)) if match is not None else None
     return is_proven(subject) and subject.kind is TypeKind.STATUS
-
-
-# DEAD-CANDIDATE 2026-11-21 — its one caller moved into E4040's rule
-# (status_exhaustiveness_diagnostics.match_coverage, gh #567); remove after a clean
-# full-suite run.
-# def _covers_every_case(program, match, subject) -> bool:
-#     """An ENUM MATCH names every case of its subject's enum (bare or qualified)."""
-#     tables = getattr(program, "symbols", None)
-#     enum = (tables.declaration("enums", subject.decl.name, subject.decl.module)
-#             if tables is not None and subject.decl is not None else None)
-#     if enum is None:
-#         return False
-#     named = set()
-#     for clause in match.when_clauses or []:
-#         pattern = clause.pattern
-#         if type(pattern).__name__ == "VarRef":
-#             named.add(pattern.name)
-#         elif type(pattern).__name__ == "FieldAccess":
-#             named.add(pattern.field)
-#     return set(enum.cases) <= named

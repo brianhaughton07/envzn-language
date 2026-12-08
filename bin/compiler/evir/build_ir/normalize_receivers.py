@@ -20,7 +20,7 @@
 # The bare-receiver cases (SINGLETON scope `::`, value-ref `.`, class/reference-
 # class/foreign `->`/`.`) are C++ member-access SYNTAX — the LLVM backend never
 # rebuilds `.` vs `->` (member access is a GEP on a pointer) — so they STAY in the
-# emitter, exactly as the value-array `_Ref` static_cast stayed (#48 cluster 6).
+# emitter, exactly as the value-array `_Ref` static_cast does.
 #
 # Two `_recv_form` guards read emit-time state and are SKIPPED here (left to the
 # emitter): `IrSelf` (its receiver depends on the FINAL-inline splice `_inline_recv`,
@@ -60,8 +60,26 @@ _SHAPE_WRAPPERS = (ir.IrDeref, ir.IrRefOf, ir.IrPipeSlotRef, ir.IrGetPointee, ir
 
 
 def _wrap_receiver(recv, u, method_call=False):
-    """Wrap a receiver in its shape-transition node (the 3 `_recv_form` wraps), or
-    return it unchanged for every bare-receiver / emit-time case."""
+    """Does:    wraps a receiver in its shape-transition node (the three `_recv_form` wraps, plus
+             the element cell), or returns it unchanged for every bare-receiver or emit-time
+             case.
+    When:    _fn, on a call's receiver and a field read's base; _walk_body, on a FOR-IN iterable
+             and a SYNCHRONIZED mutex.
+    Expects: recv: the receiver expression. u: the TypeUniverse (passed through, not read).
+             method_call: True when `recv` is a method call's receiver.
+    Returns: in order of the tests: `recv` itself when it is already a shape wrapper, an IrSelf,
+             a SINGLETON var, or a VALUE_REF that is neither a type parameter nor a parametric
+             value-class parameter; an IrPipeSlotRef for an Array-wrapper subscript; an IrDeref
+             for a REFERENCE to an array; an IrRefOf for a VALUE_REF REFERENCE to a type
+             parameter; for a TYPE_PARAM receiver, an IrElementRef when it is a native-array
+             element, else an IrRefOf; an IrRefOf for a parametric VALUE CLASS parameter; an
+             IrElementRef for an inline-stored, non-STRUCT element on a method call. Every
+             wrapper carries the receiver's own type. Otherwise `recv` itself (class, foreign,
+             value: bare).
+    Mutates: nothing.
+    Fails:   returns `recv` unchanged, as above.
+    Errors:  never.
+    """
     # Already a shape wrapper (a prior pass, or re-entry) — never double-wrap.
     if isinstance(recv, _SHAPE_WRAPPERS):
         return recv
@@ -156,8 +174,8 @@ def _wrap_receiver(recv, u, method_call=False):
     # `number`) is stored inline, so the non-const subscript yields the write
     # PROXY (`_ValueArray<T>::_Ref`), which has none of the element's members.
     # Take the element itself, as the TYPE_PARAM case does — reached by
-    # `OrderedArray[VPt]`'s `.data[j]->isLessThan(…)` once T is concrete (#76,
-    # flag-on). A METHOD CALL only, and not on a STRUCT: a field read already
+    # `OrderedArray[VPt]`'s `.data[j]->isLessThan(…)` once T is concrete. A METHOD
+    # CALL only, and not on a STRUCT: a field read already
     # works through the proxy (`pts[1].a`), and the cell route would trade that
     # for a checked `.at()`.
     from .normalize_storage_cells import stored_inline
@@ -173,6 +191,15 @@ def _wrap_receiver(recv, u, method_call=False):
 
 # ── expr-position receivers (call, field access) — reachable anywhere ─────────
 def _fn(node, u):
+    """Does:    wraps the receiver of a method call or the base of a field read.
+    When:    map_exprs, bottom-up on every expression, from normalize_receivers.
+    Expects: node: an IR expression. u: the TypeUniverse, handed on to _wrap_receiver.
+    Returns: a copy of the IrCall with a wrapped `recv` (as a method call), or of the IrFieldRead
+             with a wrapped `obj`; `node` itself when it is neither or nothing changed.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if isinstance(node, ir.IrCall) and node.recv is not None:
         w = _wrap_receiver(node.recv, u, method_call=True)
         if w is not node.recv:
@@ -186,6 +213,16 @@ def _fn(node, u):
 
 # ── statement-position receivers (FOR-IN iterable, SYNCHRONIZED mutex) ────────
 def _walk_body(body, u):
+    """Does:    wraps the statement-position receivers in one body and every body nested in it: a
+             FOR-IN loop's iterable and a SYNCHRONIZED block's mutex.
+    When:    normalize_receivers, on each INIT, extra INIT, method and CLEANUP body; _map_method;
+             itself, through _rebuild_nested.
+    Expects: body: a tuple of IR statements, or None or empty. u: the TypeUniverse.
+    Returns: the rebuilt body as a tuple; a None or empty body as given.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     if not body:
         return body
     out = []
@@ -203,14 +240,34 @@ def _walk_body(body, u):
 
 
 def _map_method(m, u):
+    """Does:    walks one method's body for statement-position receivers.
+    When:    normalize_receivers, on each class and namespace method.
+    Expects: m: an IR method. u: the TypeUniverse.
+    Returns: a copy with the walked body; `m` itself when it has no body.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     body = getattr(m, "body", None)
     return m if body is None else dc.replace(m, body=_walk_body(body, u))
 
 
 def normalize_receivers(root: "IrModule", u: "TypeUniverse") -> "IrModule":
-    """Insert the receiver shape-transition at every receiver position (call, field,
-    for-in iterable, synchronized mutex). A no-op walk returns the module by
-    identity, so golden stays byte-identical where no receiver needed a wrap."""
+    """Does:    inserts the receiver shape-transition at every receiver position: call, field,
+             FOR-IN iterable and SYNCHRONIZED mutex.
+    When:    build_ir, after normalize_value_derefs and before normalize_storage_cells.
+    Expects: root: the IrModule. u: the TypeUniverse.
+    Returns: a new module: map_exprs' result with every class, and every namespace when there are
+             any, rebuilt with walked bodies. It is a new object even when no receiver needed a
+             wrap; no wrapper is added there, so golden stays byte-identical.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The statement-position walk covers class INITs, extra INITs, methods and
+    CLEANUP, and namespace methods; operators, helpers, structs and conversions are
+    reached only by the expression-position walk.
+    """
     root = map_exprs(root, lambda n: _fn(n, u))  # call + field receivers
     new_classes = []  # for-in / synchronized
     for c in root.classes:

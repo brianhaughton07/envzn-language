@@ -10,7 +10,7 @@
 #   Ports analyze/move_analysis.py's lattice (MoveState + the branch-merge:
 #   definitely-moved = intersection, possibly-moved = union − intersection) OFF
 #   the surface AST and ONTO the IR-keyed control-flow graph (verify/ir_cfg.py).
-#   The D1 `is_move` flags on IrLet/IrAssign/IrIndexAssign (already shipped) are
+#   The `is_move` flags on IrLet/IrAssign/IrIndexAssign are
 #   the INPUT; the per-block (var → definitely/possibly-moved) lattice is the
 #   OUTPUT. This is the opening increment of the Ownership-Flow Analyzer — the
 #   substrate Layers 2/3 (loans/escape, strong-DAG) build on.
@@ -19,11 +19,11 @@
 #   inserter and the whole-program walk (once dep bodies overlay from the .evir
 #   sidecar) will consume. It is NOT stored in the frozen AnalysisFacts.moves
 #   (that is built pre-lowering, before block ids exist) — it is verify's own
-#   result. See docs/specifications-drafted/whole-program-memory-safety-design.md
-#   (AMENDMENT §D) and docs/c-backend-sketch/EVIR_SIDECAR_DESIGN.md (§C.0/C.7).
+#   result.
 #
 #   Timing. Runs POST-build_ir over a constructed IrModule (Ir* nodes exist only
-#   then). Not on the production emit path today — no consumer wired in yet.
+#   then). verify/driver.run_verify calls analyze_module_moves on every build;
+#   nothing reads the result yet.
 # ─────────────────────────────────────────────────────────────────────────────
 """OFA Layer 2 opener — move/consume lattice over ir_cfg (memory-safety design)."""
 
@@ -106,11 +106,11 @@ def merge_states(preds: list[MoveState]) -> MoveState:
 
 
 # ── extracting the consumed var from a move node ─────────────────────────────
-# The predicate itself moved to `evir/shape_queries.py` on 2026-08-24 so that
+# The predicate itself lives in `evir/shape_queries.py` so that
 # `evir/build_ir/drop_insertion` can ask the same question — `build_ir` may not
 # import `verify/`, and a second copy of an ownership predicate is the exact
-# drift shape shape_queries exists to prevent. Behaviour is unchanged; this is a
-# re-export so the local call sites below read as before.
+# drift shape shape_queries exists to prevent. This is a re-export, so the local
+# call sites below read it by its local name.
 _moved_source_name = moved_source_name
 
 
@@ -172,7 +172,7 @@ def analyze_module_moves(module: "IrModule", cfgs: dict | None = None) -> dict:
     When:    verify/driver.py run_verify (the result is inert: no consumer yet);
              tests/test_ownership_flow.py.
     Expects: module: a built IrModule. cfgs: the shared `{MethodId: IrCfg}` cache the verify
-             driver builds ONCE and threads into every flow pass (#5), or None (the
+             driver builds ONCE and threads into every flow pass, or None (the
              standalone test path), in which case it builds its own.
     Returns: `{MethodId: {(block_id, var): verdict}}` — nested per method so per-method CFG
              block ids (each restarts at 0) never collide. This is verify's result;

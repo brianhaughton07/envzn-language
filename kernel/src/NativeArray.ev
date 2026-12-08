@@ -1,31 +1,29 @@
-// NativeArray.ev
-//
-// The Data Science Group, LLC (c) 2026
-// Designed and Authored by Brian Haughton
-// SPDX-License-Identifier: MIT
+/*
+ NativeArray.ev — the NativeArray[T] primitive, the class behind every T[].
 
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
 
 MODULE ENVZN
 
-// The C array floor (native/EV_arr.h): allocating, freeing and moving slots, and
-// finding one. C moves an element's bytes and never runs its code, so a value is
-// dropped, cloned and compared here, in Envzn. Each binding is its C prototype,
-// parameter for parameter; the element's size and alignment are passed as
-// `SIZE OF T` and `ALIGNMENT OF T` (native-array-primitive-design §2, §5).
+// The C array floor: allocating, freeing and moving slots. C moves an
+// element's bytes and never runs its code, so a value is dropped, cloned and
+// compared here. Each binding matches its C prototype; the element's size and
+// alignment pass as SIZE OF T and ALIGNMENT OF T.
 FOREIGN BIND ev_arr_reserve(MUTABLE REFERENCE EvArr a, int64 n, C.size_t esz, C.size_t ealign) RETURNS int32
 FOREIGN BIND ev_arr_reserve_exact(MUTABLE REFERENCE EvArr a, int64 n, C.size_t esz, C.size_t ealign) RETURNS int32
-//FOREIGN BIND ev_arr_remove_bytes(MUTABLE REFERENCE EvArr a, int64 i, C.size_t esz) RETURNS int32
 FOREIGN BIND ev_arr_swap_bytes(MUTABLE REFERENCE EvArr a, int64 i, int64 j, C.size_t esz) RETURNS int32
 FOREIGN BIND ev_arr_free(MUTABLE REFERENCE EvArr a)
-// 1 when cell i holds a value, 0 when it is EMPTY — asked BEFORE a cell is borrowed,
-// because a REFERENCE is never EMPTY.
+// 1 when cell i holds a value, 0 when it is EMPTY. Asked before a cell is
+// borrowed, because a REFERENCE is never EMPTY.
 FOREIGN BIND ev_arr_present(REFERENCE EvArr a, int64 i, C.size_t esz) RETURNS int32
 FOREIGN BIND ev_arr_zero_live(MUTABLE REFERENCE EvArr a, C.size_t esz)
 FOREIGN BIND ev_arr_copy_to_bytes(REFERENCE EvArr src, MUTABLE REFERENCE EvArr dst, int64 n, C.size_t esz, C.size_t ealign) RETURNS int32
 FOREIGN BIND ev_arr_append_range_bytes(MUTABLE REFERENCE EvArr dst, REFERENCE EvArr src, C.size_t esz, C.size_t ealign) RETURNS int32
 
-// The cell at index i, borrowed: the read operator [] and every element read. C
-// returns the cell's address; the borrow mirrors the array's mutability.
+// The cell at index i, borrowed; the borrow mirrors the array's mutability.
 TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
 FOREIGN BIND ev_arr_at[T](REFERENCE EvArr a, int64 i, C.size_t esz, C.size_t ealign) RETURNS MUTABLE REFERENCE T
 
@@ -42,41 +40,36 @@ FOREIGN BIND ev_arr_take_remove[T](MUTABLE REFERENCE EvArr a, int64 i, C.size_t 
 TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
 FOREIGN BIND ev_arr_take[T](MUTABLE REFERENCE EvArr a, int64 i, C.size_t esz, C.size_t ealign) RETURNS T
 
-/// NativeArray — what `T[]` and `T[N+]` are.
+/// The class behind every `T[]`: a growable array that owns its elements.
+/// Developers write `T[]`, never NativeArray, as they write `number`, not Number.
 ///
-/// A developer writes `T[]`, never `NativeArray`: this is the primitive's backing
-/// class, as `Number` is `number`'s. Its store is the floor's `EvArr`.
-///
-/// Every element is reached through the floor: `ev_arr_at` (a borrow of a cell),
-/// `ev_arr_put` (moves a value into a cell) and `ev_arr_take` (moves a cell out).
-/// C moves bytes; what a value means — its drop, its clone, its equality — is
-/// written here, so the loops below are ordinary Envzn.
-///
-/// The array owns its block and its elements. INIT allocates, CLEANUP is the one
-/// place either is released, and the array is moved, never byte-copied: a copy
-/// is `clone()`.
+/// C moves the bytes; what a value means (its drop, clone and equality) is
+/// written here in Envzn. CLEANUP is the one place the block and the elements
+/// are released, and a copy is always clone(), never a byte copy.
 TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
 PRIMITIVE NativeArray[T] {
     PRIVATE EvArr store
 
-    /// `CREATE()`: room for four elements.
+    /// Creates an empty array with room for four elements.
     INIT() {
         IF NOT reserveExact(4) THEN {
             PANIC MathError("a native array of 4 elements cannot be allocated")
         }
     }
 
-    /// `CREATE(n)`: room for `n` elements, with `length` 0.
+    /// Creates an empty array with room for n elements.
+    ///
+    /// Fails:   PANIC MathError when the block cannot be allocated.
     INIT(int64 n) {
         IF NOT reserveExact(n) THEN {
             PANIC MathError(("a native array of $1 elements cannot be allocated")->format(n))
         }
     }
 
-    /// `CREATE(source)`: a copy of `source`, each element DUPLICATEd — a value
-    /// copied, a Cloneable object cloned. This is how a native array is copied
-    /// (gh #529, Brian 2026-11-21): `DUPLICATE` is the element's operator, and the
-    /// array's copy is a constructor that says so.
+    /// Creates a copy of source, each element DUPLICATEd: a value copied, a
+    /// Cloneable object cloned.
+    ///
+    /// Fails:   PANIC MathError when the block cannot be allocated.
     INIT(REFERENCE NativeArray[T] source) {
         IF NOT reserveExact(source.store.length) THEN {
             PANIC MathError(("a native array of $1 elements cannot be allocated")->format(source.store.length))
@@ -84,18 +77,25 @@ PRIMITIVE NativeArray[T] {
         appendRange(source)
     }
 
-    /// The live elements.
+    /// The number of elements.
+    ///
+    /// Fails:   never.
     METHOD length() RETURNS int64 {
         RETURN (.store.length)
     }
 
-    /// The allocated slots.
+    /// The number of allocated slots.
+    ///
+    /// Fails:   never.
     METHOD capacity() RETURNS int64 {
         RETURN (.store.capacity)
     }
 
-    /// Room for at least `n` elements, keeping the 79% growth trigger: the
-    /// incremental hint a caller appending in a loop gives.
+    /// Ensures room for at least n elements, keeping the 79% growth trigger:
+    /// the hint for a caller appending in a loop.
+    ///
+    /// Cost:    O(n) when it reallocates, else O(1).
+    /// Fails:   PANIC MathError when the block cannot be allocated.
     MODIFY METHOD reserve(int64 n) {
         int32 rc = 0
         UNSAFE {
@@ -106,8 +106,12 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// Room for exactly the `n` elements the caller names: no growth heuristic.
-    /// FALSE, with the array unchanged, when the block cannot be allocated.
+    /// Ensures room for exactly n elements, with no growth heuristic: for a
+    /// caller that knows the final length.
+    ///
+    /// Returns: FALSE, with the array unchanged, when the block cannot be allocated.
+    /// Cost:    O(n) when it reallocates, else O(1).
+    /// Fails:   never.
     MODIFY METHOD reserveExact(int64 n) RETURNS boolean {
         // Already room for n and the spare slot the floor keeps (capacity n + 1): no
         // resize, only the stated-size trigger, as ev_arr_reserve_exact sets it.
@@ -122,10 +126,13 @@ PRIMITIVE NativeArray[T] {
         RETURN (rc >= 0)
     }
 
-    /// Drop every element; `length` becomes 0 and the block is kept.
+    /// Drops every element; length() becomes 0 and the block is kept.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     MODIFY METHOD clear() {
-        // A ValuePrimitive element has nothing to drop, so the
-        // per-element take loop runs zero times and one memset keeps the zero invariant.
+        // A ValuePrimitive element has nothing to drop: one zeroing pass
+        // keeps the zero invariant.
         WHEN T IS ValuePrimitive {
             UNSAFE {
                 FOREIGN::ev_arr_zero_live(.store, SIZE OF T)
@@ -133,8 +140,7 @@ PRIMITIVE NativeArray[T] {
             .store.length = 0
         }
         ELSE {
-            // when it holds objects/structs it needs to walk the storage, and remove the last
-            // element until the store has zero elements
+            // Objects and structs are taken out last first, each one dropped.
             WHILE .store.length > 0 DO {
                 int64 slot = .store.length - 1
                 UNSAFE {
@@ -144,7 +150,9 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// a[i] — a checked read: the cell, borrowed.
+    /// The element at i, borrowed; read-only when the array is.
+    ///
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< length().
     OPERATOR [](int64 i) RETURNS MUTABLE REFERENCE T {
         IF (i < 0) OR (i >= .store.length) THEN {
             PANIC IndexOutOfBoundsError(("attempted read[$1] on a native array of length $2")->format(i, .store.length))
@@ -155,8 +163,13 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// a[i] = v — the high-water write (I.J.i): grows to i + 1 if needed, then the value moves in.
-    /// A gap it opens reads as EMPTY / zero, or a value class's default (E1159).
+    /// Writes value at i, taking ownership of it and dropping the old one.
+    /// Writing past the end grows the array to i + 1 (the high-water write,
+    /// I.J.i); the gap reads as EMPTY, zero, or a value class's default.
+    ///
+    /// Cost:    O(1) amortized, plus the gap.
+    /// Fails:   PANIC IndexOutOfBoundsError when i is negative;
+    ///          PANIC MathError when the block cannot grow.
     MODIFY OPERATOR []=(int64 i, T value) {
         IF i < 0 THEN {
             PANIC IndexOutOfBoundsError(("attempted write[$1]")->format(i))
@@ -174,15 +187,14 @@ PRIMITIVE NativeArray[T] {
             }
         } 
         ELSE { 
-            // when T is not a value class
         }
 
         UNSAFE {
-            // take out the old value at index i and drop it before loading the new one
+            // Drop the old value at i first.
             IF i < .store.length THEN {
                 $? = FOREIGN::ev_arr_take[T](.store, i, SIZE OF T, ALIGNMENT OF T)
             }
-            // load the new value at index i
+            // Write the new value.
             rc = FOREIGN::ev_arr_put[T](.store, i, value, SIZE OF T, ALIGNMENT OF T)
         }
         
@@ -191,8 +203,10 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// The value moves in at the end: the write `[]=` makes at index `.length`,
-    /// where there is no old value to take out.
+    /// Adds value at the end, taking ownership of it.
+    ///
+    /// Cost:    O(1) amortized.
+    /// Fails:   PANIC MathError when the block cannot grow.
     MODIFY METHOD append(T value) {
         int32 rc = 0
         UNSAFE {
@@ -203,7 +217,11 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// Append a copy of every element of `other`, which may be this array.
+    /// Appends a copy of every element of other, which may be this array.
+    /// EMPTY cells stay EMPTY.
+    ///
+    /// Cost:    O(n) in other's length, plus growth.
+    /// Fails:   PANIC MathError when the block cannot grow.
     MODIFY METHOD appendRange(REFERENCE NativeArray[T] other) {
         int64 base = .store.length
         int64 n = other.store.length
@@ -229,7 +247,7 @@ PRIMITIVE NativeArray[T] {
                     present = FOREIGN::ev_arr_present(other.store, i, SIZE OF T) == 1
                 }
                 ELSE {
-                    // a primitive or struct cell has no EMPTY state: it is always copied
+                    // A primitive or struct cell has no EMPTY state: it is always copied.
                 }
                 IF present THEN {
                     $? = FOREIGN::ev_arr_put[T](.store, base + i,
@@ -241,7 +259,10 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// Move element `i` out, sliding the tail down one slot.
+    /// Moves element i out and returns it, sliding later elements down one place.
+    ///
+    /// Cost:    O(n - i).
+    /// Fails:   PANIC IndexOutOfBoundsError when i is outside 0 ..< length().
     MODIFY METHOD remove(int64 i) RETURNS T {
         IF (i < 0) OR (i >= .store.length) THEN {
             PANIC IndexOutOfBoundsError(("remove($1) on a native array of length $2")->format(i, .store.length))
@@ -252,7 +273,10 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// Exchange elements `i` and `j`.
+    /// Exchanges elements i and j in place.
+    ///
+    /// Cost:    O(1).
+    /// Fails:   PANIC IndexOutOfBoundsError when i or j is out of range.
     MODIFY METHOD swap(int64 i, int64 j) {
         int32 rc = 0
         UNSAFE {
@@ -263,7 +287,12 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// `dst` becomes a copy of this array's first `n` elements; its old ones are dropped.
+    /// Makes dst a copy of this array's first n elements, dropping dst's old ones.
+    /// EMPTY cells stay EMPTY.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when n is outside 0 ... length();
+    ///          PANIC MathError when the block cannot be allocated.
     METHOD copyTo(MUTABLE REFERENCE NativeArray[T] dst, int64 n) {
         IF (n < 0) OR (n > .store.length) THEN {
             PANIC IndexOutOfBoundsError(("copyTo of $1 elements from a native array of length $2")->format(n, .store.length))
@@ -293,7 +322,7 @@ PRIMITIVE NativeArray[T] {
                     present = FOREIGN::ev_arr_present(.store, i, SIZE OF T) == 1
                 }
                 ELSE {
-                    // a primitive or struct cell has no EMPTY state: it is always copied
+                    // A primitive or struct cell has no EMPTY state: it is always copied.
                 }
                 IF present THEN {
                     $? = FOREIGN::ev_arr_put[T](dst.store, i,
@@ -305,9 +334,13 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// This array becomes the first `n` elements of `src`, each converted to `T` by
-    /// its total `INTO` (a widening: `binary` to `char32`, `int32` to `int64`). A
-    /// narrowing has no total conversion, so the caller writes that loop with `AS`.
+    /// Replaces this array's contents with the first n elements of src, each
+    /// converted to T by its total INTO (a widening such as int32 to int64). A
+    /// narrowing has no total conversion; write that loop with AS.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC IndexOutOfBoundsError when n is outside 0 ... src.length;
+    ///          PANIC MathError when the block cannot be allocated.
     TEMPLATE: GIVEN TYPE U IS PRIMITIVE:
     MODIFY METHOD convertFrom[U](REFERENCE U[] src, int64 n) {
         IF (n < 0) OR (n > src.length) THEN {
@@ -324,14 +357,17 @@ PRIMITIVE NativeArray[T] {
         }
     }
 
-    /// The same length and every element equal.
+    /// Whether other has the same length and equal elements. Two EMPTY cells
+    /// are equal; an EMPTY cell and a value are not.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   never.
     METHOD equals(REFERENCE NativeArray[T] other) RETURNS boolean {
         IF .store.length != other.store.length THEN {
             RETURN (FALSE)
         }
-        // One loop, the element test chosen per instance inside it: a literal in a
-        // compile-time arm is never typed in the generic body (expr_typing), so the
-        // loop's bounds stay outside the arms.
+        // The loop stays outside the WHEN arms, so only the element test
+        // varies with T.
         UNSAFE {
             FOR i = 0 UNTIL .store.length {
                 // A class cell may be EMPTY (a gap a put past the end zeroed, or a cell
@@ -376,27 +412,32 @@ PRIMITIVE NativeArray[T] {
     }
 
 
-    /// One element's copy, as `DUPLICATE` makes it: a value copied, a Cloneable
-    /// object cloned. A class that is not Cloneable has no copy (gh #571): copying
-    /// an array of one is refused where it is asked (E6058), and reaching here
-    /// anyway is a CloneError.
+    /// One element's copy, as DUPLICATE makes it. Copying an array of a class
+    /// that is not Cloneable is refused at compile time; reaching here anyway
+    /// panics with CloneError.
     PRIVATE METHOD elementCopy(REFERENCE T v) RETURNS T {
         WHEN T IS VALUE CLASS {
-            RETURN (DUPLICATE v)                     // a value class is copied by value
-        } ELSE {
+            RETURN (DUPLICATE v)                     // A value class is copied by value.
+        }
+        ELSE {
             WHEN T IS CLASS {
                 WHEN T IMPLEMENTS Cloneable {
                     RETURN (DUPLICATE v)
-                } ELSE {
+                }
+                ELSE {
                     PANIC CloneError("an array element of a class that is not Cloneable cannot be copied")
                 }
-            } ELSE {
-                RETURN (DUPLICATE v)                 // a primitive, struct or enum: a value
+            }
+            ELSE {
+                RETURN (DUPLICATE v)                 // A primitive, struct or enum: a value.
             }
         }
     }
 
-    /// A deep copy: each element's own copy.
+    /// Returns a deep copy: each element copied as DUPLICATE copies it.
+    ///
+    /// Cost:    O(n).
+    /// Fails:   PANIC CloneError when an element's class is not Cloneable.
     METHOD clone() RETURNS NativeArray[T] {
         NativeArray[T] copy := CREATE(.store.length)
         copyTo(copy, .store.length)

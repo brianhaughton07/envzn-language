@@ -1,6 +1,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # compiler/verify/cross_escape.py — discharging a DEPENDENCY's retention
-# obligation at the call site (Phase 5, dependent (a) across a module seam).
+# obligation at the call site, across a module seam.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -32,9 +32,9 @@
 # This compares LIFETIMES instead, which is the same H4 question `lifetime.outlives`
 # already answers for a `=@`: is a USE of the borrow reachable from a DROP of its
 # owner. The borrow here was created by an ARGUMENT rather than by a `=@` statement,
-# which is exactly the shape `loan_flow` structurally cannot see (gh #191).
+# which is exactly the shape `loan_flow` structurally cannot see.
 #
-# MEASURE-ONLY, and deliberately. `escape_flow` Part A proved 0 METHOD_LOCAL across the
+# MEASURE-ONLY, and deliberately. `escape_flow` proved 0 METHOD_LOCAL across the
 # corpus BEFORE E3040 was wired, which is why enabling it was safe. The same order
 # applies here and the number is already known: 6 sites, 0 unsafe.
 # ─────────────────────────────────────────────────────────────────────────────

@@ -52,14 +52,14 @@ A method that declares a named return slot — `METHOD foo() RETURNS
 (V value, STATUS status)` — names `value` and `status` as part of
 the method's contract. The body MUST reference each declared slot
 (read or write); the compiler will not silently emit an unused
-declaration. This rejects the developer pattern where a body
+declaration. This flags the developer pattern where a body
 shadows the slots with locals (`V v, STATUS s := ...; RETURN (v, s)`)
 and ignores the named slots entirely — that yields dead pre-decls in
 the emitted C++ and obscures the contract. The fix is on the
 developer: either use the slot name directly, or rename the slot in
 the RETURNS clause to match the body's local.
 
-Fires E2067. AUTO methods are skipped (their body is compiler-
+Warns W2067; compilation continues. AUTO methods are skipped (their body is compiler-
 synthesised and doesn't reference user-declared slot names).
 """
 
@@ -78,17 +78,21 @@ if TYPE_CHECKING:
 
 
 def diagnose_return_slots(program: "Program", index=None) -> None:
-    """Walk every class method; emit info-level W2067 for each method
-    whose declared return slot names are never referenced in the body.
-    Single-return slot is `m.return_name` (when non-empty); multi-return
-    adds every `m.extra_returns[*].name`. Compilation continues — see
-    the message's docstring in diagnostic_messages.py for the demotion
-    rationale (pipe-XOR returns intentionally leave most slots
-    unreferenced).
-
-    Pipe-XOR methods (return_is_pipe == True) are skipped entirely;
-    their "unreferenced slot" is the spec'd default-on-emit behaviour,
-    not a code smell."""
+    """Does:    warns, W2067, for each declared return slot a METHOD or CONVERSIONS operator body
+             never really references. The single-return slot is `m.return_name` (when non-empty); a
+             multi-return adds every `m.extra_returns[*].name`.
+    When:    the analyzer pipeline's return-slot pass (pipeline_definition).
+    Expects: program: the analyzed Program. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   skips AUTO methods (their body is compiler-synthesised and names no slot) and pipe-XOR
+             methods (return_is_pipe), whose unreferenced slot is the spec'd default-on-emit
+             behaviour, not a code smell. Reports nothing when no CES engine is active.
+    Errors:  W2067 per unreferenced slot, a warning, naming the slot so two slots of one method read
+             apart. Compilation continues; the message's docstring in common/diagnostic_messages.py
+             gives the demotion rationale (pipe-XOR returns intentionally leave most slots
+             unreferenced).
+    """
     src = getattr(program, "source_file", "") or ""
     # METHODs and CONVERSIONS operators — the bodies with return slots; the
     # operators were never checked (Phase 7 of 11, step 12).
@@ -114,28 +118,20 @@ def diagnose_return_slots(program: "Program", index=None) -> None:
                     0,
                     detail=f"slot `{slot_name}` of {template_names.shown(class_name)}.{method_name}",
                 )
-    # DEAD-CANDIDATE 2026-10-08 — the METHOD-only loop replaced above.
-    # for cls in program.classes:
-    #     # Per-class source so module-mode warnings point at the actual .ev
-    #     # file (the merged program.source_file is empty in module builds).
-    #     c_src = getattr(cls, "source_file", "") or src
-    #     for m in cls.methods:
-    #         if getattr(m, "is_auto", False):
-    #             continue
-    #         if getattr(m, "return_is_pipe", False):
-    #             continue
-    #         for class_name, method_name, slot_name, line in _check_method(cls.name, m):
-    #             # Name the slot: a method with two unreferenced slots used to
-    #             # print two identical warnings at the same line.
-    #             if ces._ces:
-    #                 ces._ces.report_warning(
-    #                     2067, c_src, line or 0, 0,
-    #                     detail=f"slot `{slot_name}` of {class_name}.{method_name}")
 
 
 def _check_method(class_name: str, m) -> list[tuple[str, str, str, int]]:
-    """Return a list of `(class_name, method_name, slot_name, line)` tuples
-    for every declared slot on `m` that isn't really referenced in the body."""
+    """Does:    lists the declared return slots of one body that are not really referenced in it.
+    When:    diagnose_return_slots, once per METHOD or CONVERSIONS operator.
+    Expects: class_name: the owning class's name. m: the MethodDecl or ConversionOp.
+    Returns: one `(class_name, method_name, slot_name, line)` tuple per slot that the body never
+             reads or single-assigns, or that a body-local of the same name shadows; `line` is the
+             first body statement that has one, else 0, and an operator is named `OPERATOR <kind>`.
+             Empty when no slot is declared.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     declared: list[str] = []
     primary = getattr(m, "return_name", "") or ""
     if primary:
@@ -168,13 +164,19 @@ def _check_method(class_name: str, m) -> list[tuple[str, str, str, int]]:
 
 
 def _collect_names(body) -> tuple[set[str], set[str]]:
-    """Recursively walk the method body and return two sets:
-      - `referenced`: every name that appears as a `VarRef` (read)
-        or as the LHS of an `AssignStmt` (single-assign write to an
-        existing local — no new declaration).
-      - `body_declared`: every name introduced as a NEW body-local
-        via `VarDecl` or `MultiAssignStmt` (which redeclare and so
-        shadow any same-named return slot).
+    """Does:    walks a method body for the names it references and the names it declares as new
+             locals.
+    When:    _check_method.
+    Expects: body: the method's statement list.
+    Returns: `(referenced, body_declared)`. `referenced`: every name that appears as a `VarRef`
+             (read), as the LHS of an `AssignStmt` (a single-assign write to an existing local), or
+             as a pre-declared name of a `MultiAssignStmt`. `body_declared`: every name introduced
+             as a NEW body-local by a `VarDecl` or `MultiAssignStmt`, which shadows any same-named
+             return slot.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
     A slot is "really referenced" iff it is in `referenced` AND not
     in `body_declared` — declaring a body-local with the slot's name
     shadows the slot's pre-decl, leaving the slot dead.
@@ -183,6 +185,14 @@ def _collect_names(body) -> tuple[set[str], set[str]]:
     body_declared: set[str] = set()
 
     def visit(node) -> None:
+        """Does:    records the names one node and its children reference or declare.
+        When:    _collect_names, on each body statement, and recursively on itself.
+        Expects: node: an AST node, a list or tuple of them, a scalar, or None.
+        Returns: nothing.
+        Mutates: the enclosing `referenced` and `body_declared` sets.
+        Fails:   does nothing for None, a scalar, or a value that is not a dataclass.
+        Errors:  never.
+        """
         if isinstance(node, VarRef):
             referenced.add(node.name)
             return

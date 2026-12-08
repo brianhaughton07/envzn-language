@@ -278,3 +278,37 @@ class TestTokenDump(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestCatalogToolIsOptional(unittest.TestCase):
+    """A missing or broken C-catalog tool never stops analysis: evc reports the rest."""
+
+    def test_a_missing_tool_is_not_an_error(self):
+        empty_root = Path(tempfile.mkdtemp(prefix="envzn-lsp-notool-"))
+        # No epm/tools/c_catalog.py under this root: the call must simply return.
+        self.assertIsNone(analysis.ensure_c_catalog(CASE, empty_root))
+
+    def test_a_failing_tool_reports_its_message(self):
+        root = Path(tempfile.mkdtemp(prefix="envzn-lsp-badtool-"))
+        tool = root / "epm" / "tools" / "c_catalog.py"
+        tool.parent.mkdir(parents=True)
+        tool.write_text("import sys\nsys.stderr.write('catalog exploded')\nsys.exit(3)\n")
+        seen: list[str] = []
+        analysis.ensure_c_catalog(CASE, root, seen.append)
+        self.assertEqual(len(seen), 1)
+        self.assertIn("exit 3", seen[0])
+        self.assertIn("catalog exploded", seen[0])
+
+    def test_run_lint_survives_a_missing_tool(self):
+        if not analysis.evc_path().exists():
+            self.skipTest("bin/evc not present")
+        real = analysis.ensure_c_catalog
+        empty_root = Path(tempfile.mkdtemp(prefix="envzn-lsp-notool-"))
+        analysis.ensure_c_catalog = lambda folder, root=None, log=None: real(folder, empty_root, log)
+        try:
+            out = Path(tempfile.mkdtemp(prefix="envzn-lsp-notool-out-")) / "d.json"
+            records = analysis.run_lint(CASE, out)
+        finally:
+            analysis.ensure_c_catalog = real
+        self.assertIsInstance(records, list)
+        self.assertTrue(records, "evc still reports on the module")

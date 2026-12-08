@@ -39,6 +39,7 @@ CLASS TransportTest {
         testTlsBelowTheFloorIsRefused(r)
         testWrongHostnameIsRefused(r)
         testUntrustedServerIsRefused(r)
+        testUnloadedContextRefusesEveryOperation(r)
         testPendingBytesAreSeenAfterAPartialRead(r)
         r->beginSection("Transport: the connection controls a client uses")
         testPlainConnectionControls(r)
@@ -261,6 +262,27 @@ CLASS TransportTest {
         }
         ELSE { got := $ERR_MESSAGE }
         r->expectBool("a server the client does not trust is refused", got->startsWith("refused:"), TRUE)
+    }
+
+    // A context whose load failed (here: no such files) has no SSL_CTX, so
+    // its connection has no session: every operation is refused, none reaches
+    // OpenSSL with a null SSL.
+    METHOD testUnloadedContextRefusesEveryOperation(MUTABLE REFERENCE evTest::TestRunner r) {
+        TlsContext tls := CREATE TlsContext()
+        $? := tls->loadServer("no-such-dir/chain.pem", "no-such-dir/key.pem")
+        r->expectBool("a failed load leaves the context unloaded", tls->isLoaded(), FALSE)
+        TlsConnection c := tls->prepare(CREATE Socket(-1))
+        r->expectStatusFailure("an unloaded context's connection does not open", c->open("localhost"))
+        r->expectStatusFailure("nor opens without SNI", c->openWithoutSni("localhost"))
+        binary[] bytes := TestBytes.bytesOf("hello")
+        r->expectStatusFailure("nor sends", c->send(bytes))
+        binary[] nothing
+        r->expectStatusFailure("nor sends an empty run", c->send(nothing))
+        IF c->receiveSome() THEN { r->fail("nor receives", "receiveSome succeeded") }
+        ELSE { r->expectString("nor receives", $ERR_MESSAGE, "no TLS session") }
+        r->expectBool("nor has bytes waiting", c->waitReadable(0), FALSE)
+        r->expectString("nor names a version", c->version(), "")
+        c->shutdown()
     }
 
     // ── pending bytes (X8) ───────────────────────────────────────────────

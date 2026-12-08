@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: MIT
 
 """Writing `module_plan.json` — the build plan epm reads to compile and link what the compiler
-emitted. Moved out of module_driver.py in Phase 3 of 11 of the compiler stage restructure."""
+emitted."""
 
 from __future__ import annotations
 
@@ -17,13 +17,21 @@ from compiler.driver.dependencies import _dep_artifact_dir
 
 
 def _include_dirs_of(includes: list) -> list:
-    """The `-I` flags stripped back to bare DIRECTORIES.
+    """Does:    strips the `-I` flags back to bare DIRECTORIES, de-duplicated, first
+             occurrence kept, order preserved.
+    When:    driver/module_build.compile_module, filling `includeDirs` for
+             _write_module_plan.
+    Expects: includes: the compile flags; entries that are not `-I` strings are skipped.
+    Returns: the directories as a new list; empty when there is no `-I` flag.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     The plan publishes PATHS, never flag syntax: whoever compiles turns a path
     into `-I`. That keeps the compiler out of the business of spelling flags,
     which is `epm/build-config.json`'s job, while still publishing the one thing
     only the compiler knows — WHERE it put what it emitted, and which dependency
-    `native/` dirs a consumer needs (Bug #273, the rule a hand-rolled clang step
+    `native/` dirs a consumer needs (the rule a hand-rolled clang step
     provably cannot reproduce: driver/module_build.compile_module).
 
     DE-DUPLICATED, first occurrence kept. The same directory legitimately arrives
@@ -38,7 +46,8 @@ def _include_dirs_of(includes: list) -> list:
     Order is preserved rather than sorted: `-I` search order decides which header
     wins when two directories hold the same name, so it is semantic. Keeping the
     FIRST occurrence keeps that answer identical to what the duplicated list
-    already produced. (2026-09-04.)"""
+    already produced.
+    """
     seen: set[str] = set()
     dirs: list[str] = []
     for f in includes:
@@ -63,13 +72,26 @@ def _write_single_plan(
     instance_sources=(),
     instance_directory=None,
 ) -> None:
-    """Publish `<stem>.plan.json` for a `--single` build.
+    """Does:    publishes `<stem>.plan.json` beside the source file for a `--single` build.
+    When:    driver/single_file.compile_file, after the `.cpp` is written.
+    Expects: ev_path: the source `.ev` Path. cpp_path: the emitted `.cpp` Path. out_path:
+             the binary or object to produce. kp: the kernel paths (include_dirs(),
+             link_dir). is_object_only: True for a file compiled to an object, not
+             linked. prod_build: the profile. instance_sources: the template instances'
+             `.cpp` Paths. instance_directory: their header directory, or None.
+    Returns: nothing.
+    Mutates: the file system: writes the plan atomically through a `.tmp` file and
+             os.replace.
+    Fails:   does nothing more when the write raises OSError: the plan is an ADDITION
+             to single mode, not a precondition for it.
+    Errors:  never.
 
     Same schema as `module_plan.json` (schema 1) so nothing downstream needs a
     second reader. What differs is only what single mode HAS: one unit, no
     dependencies, no staging, and no manifest — so `manifestBuildFlags` is empty
     rather than absent, because a consumer that iterates it should find nothing,
-    not fail to find it."""
+    not fail to find it.
+    """
     import json as _json
     import os as _os
 
@@ -124,22 +146,31 @@ def _write_single_plan(
 
 
 def _plan_diagnostics() -> dict:
-    """The build-step diagnostics, rendered from the CATALOG into the plan.
+    """Does:    renders the build-step diagnostics, E9028 and E9023, from the CATALOG into
+             the plan's `diagnostics` block.
+    When:    _write_module_plan, building the plan.
+    Expects: nothing.
+    Returns: a dict keyed by the code as a string, each entry carrying code, category,
+             message, example, corrected and the formatted `see` reference; a code
+             missing from the catalog is left out.
+    Mutates: nothing.
+    Fails:   returns an empty dict when the catalog cannot be imported.
+    Errors:  never.
 
     Only codes a build system can actually raise belong here — today that is
-    E9028 (clang rejected the generated C++), which used to be reported from
-    this module's own compile and link steps. Those steps moved out in phase 7,
-    so the code moved with them; taking the text from the catalog rather than
-    restating it in epm is what keeps one definition of what E9028 says."""
+    E9028 (clang rejected the generated C++). The compile and link steps live
+    in the build system, not this module, so the code is raised there; taking
+    the text from the catalog rather than restating it in epm is what keeps one
+    definition of what E9028 says.
+    """
     out: dict = {}
     try:
         from compiler.common.diagnostic_messages import ERROR_MESSAGES
     except Exception:
         return out
     # 9028 clang rejected the emitted C++ · 9023 the driver itself is missing.
-    # Both were raised from the compile/link steps that left in phase 7, and
-    # both were un-fireable the moment those steps were commented — 9028 was
-    # caught by its battery case, 9023 by nothing, because it has none.
+    # Both are raised by the compile/link steps the build system runs, so
+    # without this entry neither could fire from here.
     for _code in (9028, 9023):
         e = ERROR_MESSAGES.get(_code)
         if e is None:
@@ -179,7 +210,22 @@ def _write_module_plan(
     is_kernel_module,
     prod_build,
 ) -> None:
-    """Publish `<out_dir>/module_plan.json` — what evc emitted and what it needs.
+    """Does:    publishes `<out_dir>/module_plan.json`: what evc emitted and what it needs.
+    When:    driver/module_build.compile_module, on EVERY build, including
+             `--emit-only`.
+    Expects: out_dir, folder: the output and module directories. manifest: the parsed
+             manifest. resolved: (dependency, its folder) pairs in dependency order.
+             ev_files: the source files. cpp_path, obj_path: the module's own unit, or
+             cpp_path None for none. native_cpp_files, native_obj_paths: the native
+             units, paired. include_dirs: bare directories. dep_link, kernel_link,
+             foreign_link: link arguments. build_flags: carries `linker`.
+             manifest_flags: the compiler flags. stage_pairs: (src, dst) install
+             pairs, or None. is_kernel_module, prod_build: flags.
+    Returns: nothing.
+    Mutates: the file system: writes the plan through a `.tmp` file and os.replace.
+    Fails:   does nothing more when writing the plan raises; with
+             `EV_PLAN_DEBUG` set, prints why and the traceback to stderr.
+    Errors:  never.
 
     A FILE LIST, not a build decision. It carries no toolchain, no optimization
     level, no platform branch and no `-std=`; those are authored in
@@ -194,13 +240,22 @@ def _write_module_plan(
 
     Written atomically (temp + os.replace): a `make -j` reader must never see half
     a file. Written on EVERY build, including `--emit-only`, so the emit half is a
-    complete front end for a build system to drive."""
+    complete front end for a build system to drive.
+    """
     import json as _json
     import os as _os
 
     _stage_pairs = stage_pairs or []
 
     def _rel(p) -> str:
+        """Does:    renders a path for the plan.
+        When:    every path the plan publishes.
+        Expects: p: a Path or string.
+        Returns: `str(p)`, unchanged: the plan publishes the paths as given, not relative.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return str(p)
 
     # `lang` is the unit's LANGUAGE, and the admissible set is "c" | "cxx" | "ll".
@@ -212,7 +267,7 @@ def _write_module_plan(
     # It matters that "ll" be stamped rather than inferred from the suffix: an
     # unrecognised lang falls to the C++ arm, which compiles an .ll to a correct
     # object and exits 0 while silently dropping the depfile and overriding the
-    # module's target triple with the host's. Measured 2026-09-04.
+    # module's target triple with the host's.
     units = []
     if cpp_path is not None:
         units.append({"src": _rel(cpp_path), "lang": "cxx", "obj": _rel(obj_path)})
@@ -234,8 +289,8 @@ def _write_module_plan(
         # The final artifact. Without it a consumer must RECONSTRUCT the name from
         # the module name plus the platform's library shape — which is exactly the
         # flag-construction the plan exists to remove. `_shared_lib_name` already
-        # knows it; publish it. (Found in phase 4: epm's dry-run emitted a bare
-        # `-o libevTest.dylib` because it had nothing else to go on.)
+        # knows it; publish it. (Otherwise epm's dry-run emits a bare
+        # `-o libevTest.dylib` because it has nothing else to go on.)
         "output": _rel(
             out_dir
             / (
@@ -268,9 +323,9 @@ def _write_module_plan(
         # and it must be PUBLISHED rather than rediscovered, because a build
         # system's own `wildcard` runs at PARSE time, before the compiler has run.
         # On a cold tree that glob is empty and the staging silently omits every
-        # header. (Found in phase 5: `lib/ENVZN.hpp` then failed on a missing
-        # EV_foreign.hpp during the first parallel bootstrap.)
-        # `_*.hpp`: a template instance's header (#76 Phase 6) is emitted and
+        # header (`lib/ENVZN.hpp` then fails on a missing EV_foreign.hpp
+        # during a parallel bootstrap).
+        # `_*.hpp`: a template instance's header is emitted and
         # staged like every other; a leading `_` marks a generated instance file.
         # `EV_*.h`: an emitted C header (`EV_cstructs.h`, the STRUCTs that cross a
         # FOREIGN BIND, which the C floor includes too; 6a′) stages like the rest.
@@ -292,11 +347,11 @@ def _write_module_plan(
         # evbuild substitutes and epm applies at the link, as it does sonameArgs.
         "threadStackBytes": int(getattr(manifest, "thread_stack_bytes", None) or 0),
         # The diagnostics the BUILD STEP can raise, published for whoever runs
-        # it. Since phase 7 that is epm or make, not this compiler — but the
+        # it. That is epm or make, not this compiler — but the
         # catalog stays the single source of truth for what a code says, so the
         # entry travels in the plan rather than being restated in epm. Without
         # this, a clang failure reaches the developer as one raw clang line and
-        # E9028 becomes an un-fireable code (envzn-internals#264).
+        # E9028 becomes an un-fireable code.
         "diagnostics": _plan_diagnostics(),
     }
     try:

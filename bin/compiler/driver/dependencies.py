@@ -6,8 +6,7 @@
 
 """Finding a module's dependencies and where they live: the libs directory (and its `--libs`
 override), dependency paths and the containment checks that keep reads inside the project,
-and a module's output directory. Moved out of module_driver.py in Phase 3 of 11 of the
-compiler stage restructure."""
+and a module's output directory."""
 
 from __future__ import annotations
 
@@ -22,12 +21,19 @@ from compiler.driver.manifests import load_module_manifest
 
 
 def load_dependencies(folder: Path) -> tuple[list[Dependency], BuildFlags]:
-    """Return (dependencies, build_flags) for a module folder.
+    """Does:    reads a module folder's dependencies and build flags from its manifest.
+    When:    driver/module_build.compile_module, once for the module and once per
+             dependency folder (for the dependency's build flags).
+    Expects: folder: the module folder.
+    Returns: (dependencies, build_flags); an empty BuildFlags() when the manifest has none.
+    Mutates: nothing.
+    Fails:   never of its own.
+    Errors:  none of its own; whatever load_module_manifest reports propagates.
 
-    V1 Part E: dependencies + buildFlags + nativeSources now live inline in
-    the `<ModuleName>.json` manifest; the legacy `dependencies.json` is read
-    transitionally when the manifest declares none of those keys. This is a
-    thin accessor over `load_module_manifest`, which performs the merge.
+    V1 Part E: dependencies + buildFlags + nativeSources now live inline in the
+    `<ModuleName>.json` manifest; the legacy `dependencies.json` is read transitionally
+    when the manifest declares none of those keys. This is a thin accessor over
+    `load_module_manifest`, which performs the merge.
     """
     manifest = load_module_manifest(folder)
     return manifest.dependencies, (manifest.build_flags or BuildFlags())  # type: ignore[return-value]  # loosely-typed manifest fields
@@ -44,12 +50,28 @@ _LIBS_DIR_OVERRIDE: "Path | None" = None
 
 
 def set_libs_dir(p) -> None:
-    """Set/clear the --libs override (entry-script wiring)."""
+    """Does:    sets or clears the --libs override that _resolve_libs_dir consults first.
+    When:    the `evc` entry script, when `--libs` is given.
+    Expects: p: the libs directory as a path or string, or None to clear the override.
+    Returns: nothing.
+    Mutates: the module-global _LIBS_DIR_OVERRIDE, set to the resolved path or None.
+    Fails:   never.
+    Errors:  never.
+    """
     global _LIBS_DIR_OVERRIDE
     _LIBS_DIR_OVERRIDE = Path(p).resolve() if p is not None else None
 
 
 def _default_libs_dir() -> Path:
+    """Does:    finds the default libs directory by walking up from this source file.
+    When:    _resolve_libs_dir, when neither --libs nor $EV_LIBS is set.
+    Expects: nothing.
+    Returns: the nearest ancestor's `lib/` directory that exists; `<cwd>/lib` when no
+             ancestor has one, whether or not that exists.
+    Mutates: nothing.
+    Fails:   never; the cwd fallback is the quiet outcome.
+    Errors:  never.
+    """
     here = Path(__file__).resolve()
     for anc in here.parents:
         cand = anc / "lib"
@@ -59,14 +81,24 @@ def _default_libs_dir() -> Path:
 
 
 def _resolve_libs_dir() -> Path:
-    """Flat libs dir: --libs override > $EV_LIBS > default Envzn/lib > $ENVZN_ROOT/lib."""
+    """Does:    picks the flat libs directory that installed modules stage their artifacts in.
+    When:    driver/module_build.compile_module, to resolve dependencies, stage an install
+             and pass `-I`/`-L` paths, and when planning what an install stages.
+    Expects: nothing; it reads _LIBS_DIR_OVERRIDE, $EV_LIBS and $ENVZN_ROOT.
+    Returns: the --libs override, else $EV_LIBS resolved, else the default Envzn/lib from
+             _default_libs_dir, else $ENVZN_ROOT/lib, consulted only when the default does
+             not exist and ENVZN_ROOT is absolute with a `lib/`.
+    Mutates: nothing.
+    Fails:   returns the default even when it does not exist and ENVZN_ROOT cannot stand in.
+    Errors:  never.
+    """
     if _LIBS_DIR_OVERRIDE is not None:
         return _LIBS_DIR_OVERRIDE
     env = os.environ.get("EV_LIBS")
     if env:
         return Path(env).resolve()
     default = _default_libs_dir()
-    # ENVZN_ROOT — the LAST RESORT (Brian, 2026-09-27), shared with epm's resolver:
+    # ENVZN_ROOT — the LAST RESORT, shared with epm's resolver:
     # an ABSOLUTE path to an Envzn tree, consulted only when the compiler-relative
     # default does not exist (a compiler installed away from its tree). A relative
     # value is ignored — a fallback that depends on the cwd is not a fallback.
@@ -98,13 +130,16 @@ def _resolve_libs_dir() -> Path:
 # race the filesystem between our `resolve()` and our `open()` already has local
 # write access to the project directory.
 #
-# Design: docs/specifications-drafted/read-path-containment-design.md (Phase 1).
-# Phase 2 (#36b, a dependency `path`) reuses this helper with a different root.
+# The dependency `path` check reuses this helper with a different root.
 def _contained(path: Path, root: Path) -> bool:
-    """True if `path` resolves inside `root`.
-
-    `root` must ALREADY be canonical — `compile_module` resolves `folder` on
-    entry, so Phase 1 passes one that is.
+    """Does:    tests whether `path`, resolved, lies inside `root`.
+    When:    _reject_escaping_read and _reject_escaping_dep_path.
+    Expects: path: any path, existing or not. root: an ALREADY canonical path —
+             `compile_module` resolves `folder` on entry, so a module read passes one that is.
+    Returns: True when the resolved path is `root` or below it.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     Two properties worth knowing before you reuse this:
 
@@ -121,11 +156,24 @@ def _contained(path: Path, root: Path) -> bool:
 def _reject_escaping_read(
     path: Path, root: Path, surface: str, declared: str, report_at: str
 ) -> None:
-    """Fire E9052 unless `path` is contained by `root`.
+    """Does:    rejects a read whose path resolves outside the module folder.
+    When:    driver/source_files._collect_ev_files (the source directory and each `.ev`
+             file) and driver/build_request.finish_build_request_after_analysis (native
+             source directories and files, manifest nativeSources, native headers), before
+             any file is opened.
+    Expects: path: the path to be read. root: the canonical module folder. surface: what
+             named the path, for the message. declared: the spelling the developer wrote
+             (or the file name the glob yielded). report_at: the file the diagnostic is
+             reported against.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the path is contained.
+    Errors:  E9052, fatal, so the build fails; with no CES engine active, a ValueError
+             carrying E9052.
 
-    `declared` is the spelling the developer wrote (or the file name the glob
-    yielded); the RESOLVED path goes in the detail too, because when the culprit
-    is a symlink the declared spelling looks entirely innocent."""
+    The RESOLVED path goes in the detail too, because when the culprit is a symlink the
+    declared spelling looks entirely innocent.
+    """
     if _contained(path, root):
         return
     resolved = path.resolve()
@@ -147,7 +195,7 @@ def _reject_escaping_read(
 
 
 #
-# Phase 1 bounds what a module may read of ITSELF. This bounds where a module may
+# The module-read check bounds what a module may read of ITSELF. This bounds where a module may
 # say its DEPENDENCIES live. Same primitive, wider root: a dependency legitimately
 # sits outside the consuming module (`"path": "../../evTest"` is the standard
 # module-test pattern), so the module folder alone is far too tight.
@@ -174,10 +222,15 @@ def _reject_escaping_read(
 # are correct — the compiler builds one module and is reading that module's own
 # manifest; epm resolves a graph within one workspace where packages are
 # siblings. That is not a defect and does not need reconciling here.
-#
-# Design: docs/specifications-drafted/read-path-containment-design.md (Phase 2).
 def _dep_path_roots(module_folder: Path, libs_dir: Path) -> tuple[Path, Path, Path]:
-    """The three roots a dependency `path` may resolve inside.
+    """Does:    lists the three roots a dependency `path` may resolve inside.
+    When:    _reject_escaping_dep_path.
+    Expects: module_folder: the consuming module's folder. libs_dir: the libs directory,
+             possibly unresolved.
+    Returns: (R1, R2, R3), each resolved, as described below.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     R1 the consuming module's own folder — a self-contained package's internal
        `./vendor/Bar`, wherever on disk that package happens to live;
@@ -196,17 +249,25 @@ def _dep_path_roots(module_folder: Path, libs_dir: Path) -> tuple[Path, Path, Pa
 
 
 def _is_parent_module(p: Path, dep: Dependency, module_folder: Path) -> bool:
-    """R4: the dependency IS the consuming module's immediate parent, and that
-    folder is the module the dependency names.
+    """Does:    tests R4: the dependency IS the consuming module's immediate parent, and that
+             folder is the module the dependency names.
+    When:    _reject_escaping_dep_path, after the three roots fail to contain the path.
+    Expects: p: the dependency's path. dep: the Dependency. module_folder: the consuming
+             module's folder.
+    Returns: True when `p` resolves to the parent folder and that folder holds
+             `<dep.name>.json` whose `name` is dep.name.
+    Mutates: nothing.
+    Fails:   returns False when the manifest is missing, unreadable or not valid JSON.
+    Errors:  never.
 
-    This is how a module's `tests/` reaches the module it tests (`"path": "../"`,
-    epm-upgrade-design C20). Inside the Envzn repo R3 already covers it; outside,
+    This is how a module's `tests/` reaches the module it tests (`"path": "../"`).
+    Inside the Envzn repo R3 already covers it; outside,
     R3 is the Envzn checkout, so without R4 a scaffolded module could not build
-    its own tests before installing itself (Brian, 2026-10-08).
+    its own tests before installing itself.
 
     Deliberately narrow, because read-path containment exists to bound what a
     manifest can reach. It is ONE fixed folder, never a search (the unbounded
-    ancestor search is what allow-read-root-design.md rejects), and the folder must
+    ancestor search would bound nothing), and the folder must
     hold `<dep.name>.json` declaring that same name — so `../` reaches the parent
     module and nothing else: not an arbitrary directory, not a grandparent."""
     parent = module_folder.resolve().parent
@@ -222,8 +283,17 @@ def _is_parent_module(p: Path, dep: Dependency, module_folder: Path) -> bool:
 def _reject_escaping_dep_path(
     p: Path, dep: Dependency, module_folder: Path, libs_dir: Path
 ) -> None:
-    """Fire E9053 unless `p` is inside one of the three roots, or is the
-    module's own parent module (R4).
+    """Does:    rejects a dependency path that resolves outside the three roots and is not
+             the module's own parent module (R4).
+    When:    _resolve_dep_path, for a dependency with an explicit `path`; also
+             tests/test_dep_path_parent_root.py.
+    Expects: p: the dependency's path. dep: the Dependency. module_folder: the consuming
+             module's folder. libs_dir: the libs directory.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the path is contained.
+    Errors:  E9053, fatal, so the build fails; with no CES engine active, a ValueError
+             carrying E9053.
 
     Ordered BEFORE the `is_dir()` test in `_resolve_dep_path`, so an escaping
     path is diagnosed as an escape rather than as a missing directory."""
@@ -252,14 +322,21 @@ def _reject_escaping_dep_path(
 
 
 def _dep_is_executable(dep_base: Path, name: str) -> bool:
-    """Does the dependency at `dep_base` build an EXECUTABLE?
+    """Does:    tests whether the dependency at `dep_base` builds an EXECUTABLE.
+    When:    driver/module_build.compile_module, gathering link flags, so an executable
+             dependency adds no `-l`; also tests/test_dep_path_parent_root.py.
+    Expects: dep_base: the dependency's folder. name: the dependency's name.
+    Returns: True when `<name>.json` there declares `"target": "executable"`.
+    Mutates: nothing.
+    Fails:   returns False when the manifest is missing, unreadable or not valid JSON.
+    Errors:  never.
 
     A dependency on an executable is BUILD ORDER ONLY: it guarantees the
     executable is built first and contributes nothing to the link, because there
     is no library to link. The case is a module's `tests/` naming its executable
-    parent (epm-upgrade-design §3.2, Brian 2026-10-08): the parent is the only
+    parent: the parent is the only
     module above `tests/`, and the dependency is how `epm build test` builds it
-    first. Before this, the parent became `-l<name>` and the link failed.
+    first. Linking it as `-l<name>` would fail.
 
     Read from the dependency's own `<name>.json`; a folder without one (a staged
     flat `lib/` entry) is a library, since executables are never staged there."""
@@ -271,21 +348,36 @@ def _dep_is_executable(dep_base: Path, name: str) -> bool:
 
 
 def _dep_artifact_dir(dep_base: Path) -> Path:
-    """Directory holding a dependency's emitted artifacts (.headers/.hpp/.dylib).
-    A src/-layout dep emits into build/; a flat dep (and the flat libs dir) keeps
-    them at the base. Gated on build/ existing → flat deps unchanged (byte-id)."""
+    """Does:    finds the directory holding a dependency's emitted artifacts
+             (.headers/.hpp/.dylib).
+    When:    driver/module_build.compile_module, wherever it reads a dependency's
+             headers, includes or libraries.
+    Expects: dep_base: the dependency's folder, or the flat libs dir.
+    Returns: `dep_base/build` when it exists (a src/-layout dependency), else dep_base (a
+             flat dependency, and the flat libs dir), so flat deps stay byte-identical.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     build = dep_base / "build"
     return build if build.is_dir() else dep_base
 
 
 def _resolve_dep_path(dep: Dependency, module_folder: Path, libs_dir: Path) -> Path:
-    """Resolve a dependency's base directory.
-
-    - Explicit `path` wins (back-compat: smokes + unmigrated trees) → the dep's
-      module folder (manifest at root; artifacts located via `_dep_artifact_dir`).
-    - Otherwise the dependency resolves from the flat `libs_dir` as name-stamped
-      files (`<libs>/<Name>.headers` + `<Name>.hpp` + `lib<Name>.dylib`) → returns
-      `libs_dir`.
+    """Does:    resolves a dependency's base directory.
+    When:    driver/module_build.compile_module, once per declared dependency.
+    Expects: dep: the Dependency. module_folder: the consuming module's folder, which a
+             relative `path` is anchored at. libs_dir: the flat libs directory.
+    Returns: with an explicit `path` (back-compat: smokes + unmigrated trees), the dep's
+             module folder (manifest at root; artifacts located via `_dep_artifact_dir`);
+             otherwise `libs_dir`, when it holds `<Name>.headers` (the name-stamped flat
+             files `<Name>.headers` + `<Name>.hpp` + `lib<Name>.dylib`).
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  E9053 through _reject_escaping_dep_path for an escaping `path`; E9002 for a
+             `path` that is not a directory, or for a dependency with no `path` and no
+             `<Name>.headers` in libs_dir. Each is fatal, so the build fails; with no CES
+             engine active, a FileNotFoundError for E9002.
     """
     if dep.path:
         p = Path(dep.path)
@@ -318,7 +410,14 @@ def _resolve_dep_path(dep: Dependency, module_folder: Path, libs_dir: Path) -> P
 
 
 def _module_out_dir(folder: Path) -> Path:
-    """Where a module's EMITTED artifacts go.
+    """Does:    picks where a module's EMITTED artifacts go.
+    When:    driver/module_build.compile_module (the staleness check) and
+             driver/build_request.finish_build_request_after_analysis.
+    Expects: folder: the module folder.
+    Returns: `folder/build` when `folder/src` exists, else `folder` itself.
+    Mutates: nothing; the directory is not created.
+    Fails:   never.
+    Errors:  never.
 
     src/-layout modules emit into a gitignored `build/`; flat modules (smokes,
     negatives, kernel_probe, unmigrated trees) keep writing to the module root,

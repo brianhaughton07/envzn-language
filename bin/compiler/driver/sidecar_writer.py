@@ -10,18 +10,27 @@ Phase 2 of 11): writing the EvIR is not a C++ concern."""
 
 
 def write_evir_sidecar(evir, target) -> None:
-    """Write `<Module>.evir` — called immediately after run_verify(), which is what
-    gives the artifact its defining property: **a `.evir` is only ever written for a
-    program that PASSED VERIFICATION.** It is a certificate, never an unsound body.
+    """Does:    writes `<Module>.evir`, the serialized EvIR of a program that passed
+             verification, and, under EV_EVIR_ROUNDTRIP, reads it back to prove it rebuilds
+             the same tree.
+    When:    driver/lowering_sequence.lower_and_verify, the one caller for every entry path,
+             immediately after run_verify() and the E9061 type-id check.
+    Expects: evir: the verified EvIR (its `root` and `facts`). target: the BuildTarget; its
+             `evir_out` names the sidecar path and its `module_name` is stamped into it.
+    Returns: nothing.
+    Mutates: writes the sidecar file at target.evir_out; under EV_EVIR_ROUNDTRIP, prints an
+             `EV_EVIR_ROUNDTRIP_MISMATCH` line to stderr when the read-back diverges.
+    Fails:   does nothing when the target names no `evir_out`: a header target and a single
+             file do not, a module's source target and the kernel's target do, which is what
+             makes the write happen once per module. A round-trip mismatch is printed, not
+             raised.
+    Errors:  none of its own; a serializer exception propagates, and the E9039 catch-all
+             turns it into a located diagnostic rather than a raw traceback.
 
-    driver/lowering_sequence.lower_and_verify is the one caller, for every entry
-    path. Only a target that names an `evir_out` path gets a file: a module's
-    source target and the kernel's target do; a header target and a single file
-    do not, which is what makes the write happen once per module.
-
-    Writing an artifact is not a legality decision. A serializer exception is
-    turned by the E9039 catch-all into a located diagnostic rather than a raw
-    traceback."""
+    Writing it only after run_verify() gives the artifact its defining property: **a
+    `.evir` is only ever written for a program that PASSED VERIFICATION.** It is a
+    certificate, never an unsound body. Writing an artifact is not a legality decision.
+    """
     sidecar_path = getattr(target, "evir_out", None)
     # No sidecar path on this target: nothing to write.
     if not sidecar_path:

@@ -16,7 +16,7 @@
 #   `params=[IDENT]` shapes into `fixed_dims=[ConstDim]` shapes.
 #
 # ── Overview ─────────────────────────────────────────────────────────────────
-#   Codes fired (2026-04-30 plan, Phase 3):
+#   Codes fired:
 #
 #     W10047 — bound size > 1024 (warning + interactive prompt).
 #     E2042  — bound IDENT did not resolve to a class-scope CONSTANT.
@@ -60,7 +60,6 @@
 #       _check_size(n, src, line)        — applies W10047 / E2044 / E2045
 #
 #   ─ Statement walker (whole-array op diagnostics)
-#       _walk_block(stmts, c, src, tables, scope)
 #       _check_vardecl_op(s, src)        — E2046 on VarDecl init
 #       _check_assign_stmt(s, c, src, tables)
 #       _check_self_assign_stmt(s, c, src, tables)
@@ -71,7 +70,7 @@
 #                                          — E2048 / E2049 on `arr[i] op rhs`
 #       _resolve_root_type(node, c, scope)  — VarRef / SelfRef-FieldAccess
 # ─────────────────────────────────────────────────────────────────────────────
-"""Fixed-size in-class array diagnostics (2026-04-30 plan, Phase 3).
+"""Fixed-size in-class array diagnostics.
 
 Tier 1 — TypeRef-shape diagnostics on field/local declarations and
 whole-array operation diagnostics on assignment statements:
@@ -86,10 +85,10 @@ whole-array operation diagnostics on assignment statements:
 
 E2040 (param) and E2041 (return) are emitted by the parser at parse
 time via `_reject_fixed_dims_at_position` — listed in the catalog for
-completeness but fired from `parser.py`.
+completeness but fired from the parser (parse/parser/typeref.py).
 
-Cell-level diagnostics (E2048 — `=@` on owning class cells; E2049, retired
-2026-11-19: a cell `:=` is a move, so Cloneable is irrelevant) are deferred to a follow-on
+Cell-level diagnostics (E2048 — `=@` on owning class cells; E2049, retired:
+a cell `:=` is a move, so Cloneable is irrelevant) are deferred to a follow-on
 phase that introduces parser support for `arr[i] op rhs` as an
 assignment statement (currently the parser does not surface that
 shape — index expressions only appear on the RHS).
@@ -116,8 +115,6 @@ from compiler.common.ast_nodes import (
     FieldAccess,
     MethodCallExpr,
 )
-# DEAD-CANDIDATE 2026-10-07 — used only by the retired `_walk_block` below: IfStmt, WhileStmt,
-# ForStmt, ForInStmt, ForEachStmt, MatchStmt, LoopIterStmt, CStyleForStmt, TryStmt
 
 if TYPE_CHECKING:
     from compiler.common.ast_nodes import Program, ClassDecl, FieldDecl
@@ -125,42 +122,9 @@ if TYPE_CHECKING:
 
 # Mirror of the constants used in expr_typing — kept local so the
 # diagnostics module is independently readable.
-# DEAD-CANDIDATE 2026-09-15 — the hardcoded kernel-parametric fallback.
-#
-# It shadowed `tables.parametric`, the COMPUTED set of parametric types, as
-# `name in _KERNEL_PARAMETRIC_NAMES or name in (tables.parametric or {})`. When
-# the symbol tables are complete the computed set already answers, and this adds
-# nothing; when they are not, this answers for an ARBITRARY 20% of the truth.
-#
-# Measured 2026-09-15: the list named 10 kernel types; the kernel declares 51.
-# `Array` — the most-used parametric type in the language — was never on it, so
-# `Array[HttpHeader]` in an unstaged build was read as a fixed-array bound and
-# reported as "bound: int literal or CONSTANT". A list that must be edited
-# whenever a parametric type is added is a list that will be stale, and this one
-# had been for most of its life.
-#
-# Commented out, not deleted, per the two-step removal rule: the full suite must
-# run green against its absence first.
-# _KERNEL_PARAMETRIC_NAMES: frozenset[str] = frozenset({
-#     "Set", "Queue", "Stack", "Deque", "LinkedList", "SortedList",
-#     "Iterator", "BidirectionalIterator", "Box", "Dictionary",
-#     # Bug #42: `_cxxatomic[T]` parametric reserved type. Mirrors the
-#     # entry in expr_typing's `_KERNEL_PARAMETRIC_NAMES` so the fixed-
-#     # array diagnostics phase doesn't false-flag `_cxxatomic[int32]`
-#     # as a fixed-array-bound resolution failure.
-#     "_cxxatomic",
-#     # Bug #51: `_cxxsetiter[T]` parametric reserved type — same
-#     # rationale as `_cxxatomic` above.
-#     "_cxxsetiter",
-#     # Bug #52: `_cxxmapiter[K, V]` — two-param variant.
-#     "_cxxmapiter",
-#     # Phase 8.7 (2026-05-26): `_cxxsmallstring` / `_cxxsmallbytes` retired.
-#     # SSO storage is now spelled `T[N+]` in Envzn and handled via the
-#     # `is_sso` flag on TypeRef; no entries needed in this whitelist.
-# })
 _KERNEL_PARAMETRIC_NAMES: frozenset[str] = frozenset(
     {
-        # THE LAST-RESORT ANSWER when no kernel inventory was scanned (2026-09-16).
+        # THE LAST-RESORT ANSWER when no kernel inventory was scanned.
         #
         # The live source is `tables.parametric`, merged from the kernel's own
         # headers at the lexer/analyzer seam — which is right, and which the four
@@ -203,8 +167,26 @@ _SIZE_ERROR_THRESHOLD = 32768
 
 
 def run(program: "Program", tables: "SymbolTables", source_file: str = "", index=None) -> None:
-    """Public entry. Call after `reclassify_fixed_array_dims`. Fires
-    diagnostics through `ces._ces`; returns nothing."""
+    """Does:    runs the fixed-size array diagnostics: bound and size rules on every shaped TypeRef,
+             whole-array and cell assignment rules and growth calls in every executable body, and
+             compile-time out-of-bounds subscripts of fixed arrays.
+    When:    the analyzer pipeline's `fixed_array_diagnostics` pass (pipeline_definition), after
+             `reclassify_fixed_array_dims` and after the N-D rules (`nd_shapes_judged`).
+    Expects: program: the analyzed Program. tables: its symbol tables. source_file: the source file,
+             or "" for the program's own. index: the shared node index, or None to build one.
+    Returns: nothing.
+    Mutates: may resolve and cache the program's expression types. Records
+             FIXED_ARRAY_NOT_WHOLE_ASSIGNED, DIM_IS_INTEGER_CONSTANT and TYPE_SHAPE_LEGAL proofs
+             where the ledger owes them.
+    Fails:   does nothing when no CES engine is active.
+    Errors:  none of its own; E2042, E2043, E2044, E2045, E2148, W10047, E2046, E2047, E2048, E2172
+             and E5027 from the checks it runs propagate.
+
+    Local-decl and assignment checks cover every executable body — METHOD, INIT, CONVERSIONS
+    operator and CLEANUP — off the shared node index. A cell assignment or growth
+    call resolves a local's array type from the names in scope there: the body's return slots, its
+    parameters, and each declaration before it in an enclosing block.
+    """
     if ces._ces is None:
         return
     src = source_file or getattr(program, "source_file", "") or ""
@@ -215,13 +197,13 @@ def run(program: "Program", tables: "SymbolTables", source_file: str = "", index
                 f.type, c.name, getattr(c, "source_file", "") or src, tables, program
             )
     # Local-decl + assignment diagnostics over every executable body — METHOD,
-    # INIT, CONVERSIONS operator and CLEANUP — off the shared node index (Phase 7
-    # step 7). The walk this replaces stopped at INIT + METHOD, read RECOVER arms
-    # from `handlers` (the field is `catch_clauses`) and had no arm for REPEAT,
-    # UNTIL, DO, VALUE MATCH, a bare block, SYNCHRONIZED, UNSAFE, CONCURRENT /
-    # PARALLEL or WHEN IMPLEMENTS. The cell-assign check resolves a local's array
-    # type from the names in scope at the assignment: the body's parameters and
-    # return slots, then each declaration before it in an enclosing block.
+    # INIT, CONVERSIONS operator and CLEANUP — off the shared node index. The
+    # walk this replaces stopped at INIT + METHOD, read RECOVER arms from
+    # `handlers` (the field is `catch_clauses`) and had no arm for REPEAT, UNTIL,
+    # DO, VALUE MATCH, a bare block, SYNCHRONIZED, UNSAFE, CONCURRENT / PARALLEL
+    # or WHEN IMPLEMENTS. The cell-assign check resolves a local's array type
+    # from the names in scope at the assignment: the body's parameters and return
+    # slots, then each declaration before it in an enclosing block.
     index = index_for(program, index, src)
     for entry, owner, c in owned(
         index, ("VarDecl", "AssignStmt", "SelfAssignStmt", "IndexedAssignStmt", "MethodCallExpr")
@@ -249,8 +231,16 @@ def run(program: "Program", tables: "SymbolTables", source_file: str = "", index
 
 
 def _constant_value(name: str, holder, tables) -> int | None:
-    """The literal integer value of the CONSTANT `name` declared by `holder`, or
-    None when `holder` declares no such CONSTANT or its value is not a literal."""
+    """Does:    reads the literal integer value of a CONSTANT a class declares.
+    When:    _static_index, for a subscript that names a CONSTANT.
+    Expects: name: the CONSTANT's name. holder: the ClassDecl the subscript is written in, or None.
+             tables: the symbol tables, or None.
+    Returns: the integer value.
+    Mutates: nothing.
+    Fails:   returns None when `holder` or `tables` is None, the class declares no such CONSTANT, or
+             its value is not an integer literal.
+    Errors:  never.
+    """
     from compiler.analyze.int_range import const_int
 
     if holder is None or tables is None:
@@ -260,8 +250,16 @@ def _constant_value(name: str, holder, tables) -> int | None:
 
 
 def _static_index(expr, holder, tables) -> int | None:
-    """A subscript known at compile time: an integer literal, a negative literal,
-    or a bare CONSTANT of the class the subscript is written in."""
+    """Does:    reads a subscript known at compile time: an integer literal, a negative literal, or
+             a bare CONSTANT of the class the subscript is written in.
+    When:    _judge_static_bounds.
+    Expects: expr: the subscript expression. holder: the enclosing ClassDecl, or None. tables: the
+             symbol tables.
+    Returns: its integer value.
+    Mutates: nothing.
+    Fails:   returns None for anything not known at compile time.
+    Errors:  never.
+    """
     from compiler.analyze.int_range import const_int
 
     value = const_int(expr)
@@ -271,7 +269,16 @@ def _static_index(expr, holder, tables) -> int | None:
 
 
 def _static_extent(dim, tables) -> int | None:
-    """A fixed dimension's extent: its literal, or the value of the CONSTANT it names."""
+    """Does:    reads a fixed dimension's extent: its literal, or the value of the CONSTANT it
+             names.
+    When:    _judge_static_bounds.
+    Expects: dim: a resolved type's dimension, carrying `value`, `owner` and `const_name`. tables:
+             the symbol tables, or None.
+    Returns: the extent.
+    Mutates: nothing.
+    Fails:   returns None when the dimension has no literal and its CONSTANT cannot be read.
+    Errors:  never.
+    """
     # `dim` is a ResolvedType `Dim`, not an AST node: read its fields directly.
     if dim.value is not None:
         return dim.value
@@ -285,11 +292,24 @@ def _static_extent(dim, tables) -> int | None:
 
 
 def _judge_static_bounds(program, index, tables, src: str) -> None:
-    """E5027 — a subscript of a FIXED array (`T[N]`, `T[R,C]`) that is known at
-    compile time and lies outside its dimension (I.J.i (j)). The extent of a fixed
-    array never changes, so a constant index below 0 or at or past N can never be
-    legal: the runtime bounds check would fail on every execution. A growable
-    array (`T[]`, `T[N+]`) has no compile-time length and is the runtime check's."""
+    """Does:    rejects a subscript of a FIXED array (`T[N]`, `T[R,C]`) that is known at compile
+             time and lies outside its dimension (I.J.i (j)).
+    When:    run, last.
+    Expects: program: the analyzed Program. index: the node index. tables: the symbol tables. src:
+             the fallback source file.
+    Returns: nothing.
+    Mutates: may resolve and cache the program's expression types
+             (ensure_expression_types_resolved).
+    Fails:   skips a receiver that is not a fixed array (seen through one REFERENCE), a rank
+             mismatch (E2122's), a subscript or extent not known at compile time, and a negative
+             literal on a 1-D subscript (E5018's, on every sequence).
+    Errors:  E5027, fatal, so the build fails. AssertionError from ces.active with no CES engine: a
+             compiler bug, never a user error.
+
+    The extent of a fixed array never changes, so a constant index below 0 or at or past N can never
+    be legal: the runtime bounds check would fail on every execution. A growable array (`T[]`,
+    `T[N+]`) has no compile-time length and is the runtime check's.
+    """
     from compiler.analyze.int_range import const_int
     from compiler.analyze.resolve_names import ensure_expression_types_resolved, resolved_of
     from compiler.common.ast_nodes import MultiIndexExpr
@@ -330,7 +350,17 @@ def _judge_static_bounds(program, index, tables, src: str) -> None:
 
 
 def _vouch(program, node, claim_name: str) -> None:
-    """Vouch `claim_name` on `node` from a rule's positive branch, where it is owed."""
+    """Does:    records a claim on a node from a rule's positive branch, where it is owed.
+    When:    run (FIXED_ARRAY_NOT_WHOLE_ASSIGNED) and _check_typeref_shape
+             (DIM_IS_INTEGER_CONSTANT).
+    Expects: program: the analyzed Program, or None. node: the node. claim_name: an obligation's
+             name in acceptance.obligations.
+    Returns: nothing.
+    Mutates: the program's proofs.
+    Fails:   does nothing when there is no verdict ledger or it does not owe the claim for that
+             node.
+    Errors:  never.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None or not ledger.has_entry(node) or not ledger.entry_of(node).owes(claim_name):
         return
@@ -341,12 +371,20 @@ def _vouch(program, node, claim_name: str) -> None:
 
 
 def _judge_every_shape(program, index, tables, src: str) -> None:
-    """Size-check a shaped TypeRef wherever it is written — a parameter, a return,
-    a CREATE, a type argument, not only a field or a local — and vouch
-    TYPE_SHAPE_LEGAL on each once its size rules here and the N-D rules
-    (E2123/E2124, `ndarray_diagnostics`, ordered first by the pipeline's
-    `nd_shapes_judged`) have passed it (Phase 9 of 11, step 4).
-    E1135, the retired chained form, is the parser's refusal."""
+    """Does:    size-checks a shaped TypeRef wherever it is written — a parameter, a return, a
+             CREATE, a type argument, not only a field or a local — and vouches TYPE_SHAPE_LEGAL on
+             each once its size rules here and the N-D rules (E2123/E2124, `ndarray_diagnostics`,
+             ordered first by the pipeline's `nd_shapes_judged`) have passed it.
+    When:    run, after the body checks.
+    Expects: program: the analyzed Program. index: the node index. tables: the symbol tables. src:
+             the fallback source file.
+    Returns: nothing.
+    Mutates: records TYPE_SHAPE_LEGAL where the verdict ledger owes it.
+    Fails:   skips a TypeRef outside any class, struct or union; an N-D TypeRef is not size-checked
+             here, and one with an extent past the 1-D cap is not vouched (no rule judges it).
+    Errors:  none of its own; the diagnostics of _check_typeref_shape propagate. E1135, the retired
+             chained form, is the parser's refusal.
+    """
     ledger = getattr(program, "verdict_ledger", None)
     from compiler.analyze.acceptance import obligations as owed
     from compiler.analyze.acceptance.proof import vouch
@@ -380,7 +418,16 @@ def _judge_every_shape(program, index, tables, src: str) -> None:
 
 
 def _return_slots(owner) -> dict:
-    """A body's named return slots — locals the body may index into."""
+    """Does:    collects a body's named return slots: locals the body may index into.
+    When:    run, building the scope for a cell assignment or growth call.
+    Expects: owner: the executable body's METHOD / INIT / operator node, or the ClassDecl for
+             CLEANUP.
+    Returns: slot name -> TypeRef, for the named return and each named extra return that has a type;
+             empty when there are none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     slots: dict = {}
     if getattr(owner, "return_name", None) and getattr(owner, "return_type", None):
         slots[owner.return_name] = owner.return_type
@@ -394,7 +441,15 @@ def _return_slots(owner) -> dict:
 
 
 def _unresolved_bound_detail(t, arg, class_name: str, tables) -> str:
-    """Why `Host[IDENT]` could not be read, in the reader's terms.
+    """Does:    explains, in the reader's terms, why `Host[IDENT]` could not be read.
+    When:    _check_typeref_shape, for E2042's detail.
+    Expects: t: the host TypeRef. arg: its single bare-identifier argument. class_name: the
+             enclosing class. tables: the symbol tables.
+    Returns: a message: when IDENT names a visible type, that Host's declaration is not in scope;
+             otherwise that IDENT is neither a CONSTANT nor a type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     `Host[IDENT]` is genuinely ambiguous: a fixed-array BOUND when IDENT is a
     class-scope CONSTANT, a TYPE ARGUMENT when Host is parametric. The parser
@@ -432,14 +487,22 @@ def _unresolved_bound_detail(t, arg, class_name: str, tables) -> str:
 def _check_typeref_shape(
     t: TypeRef, class_name: str, src: str, tables: "SymbolTables", program=None
 ) -> None:
-    """Validate every fixed-dim entry on `t`. For each dim:
-      - IntDim: enforce >= 1, warn at >1024, error at >32768.
-      - ConstDim: lookup must succeed (else E2042 — defensive),
-        target must be int-typed (else E2043), then size-cap rules.
-    Also detects the Phase-2-deferred 'unresolved bound' shape:
-    `t.fixed_dims` empty + `t.params == [bare-IDENT]` + host is not a
-    parametric type → E2042 (the user wrote `T[X]` and X didn't resolve
-    to a CONSTANT)."""
+    """Does:    validates every fixed dimension and starting size on a TypeRef and its type
+             arguments: an IntDim gets the size-cap rules; a ConstDim must name a class-scope
+             CONSTANT (E2042) of an integer type (E2043), then gets the size-cap rules.
+    When:    run, for every field and local; _judge_every_shape, for every other shaped TypeRef;
+             recursively on itself for type arguments.
+    Expects: t: the TypeRef. class_name: the enclosing class. src: the source file. tables: the
+             symbol tables. program: the analyzed Program, for proofs, or None.
+    Returns: nothing.
+    Mutates: records DIM_IS_INTEGER_CONSTANT on a ConstDim that passed.
+    Fails:   never.
+    Errors:  E2042, E2043 and the size rules of _check_size, fatal (W10047 a warning). Also the
+             Phase-2-deferred unresolved bound: no fixed dims, a single bare-IDENT argument, and a
+             host that is not parametric means the user wrote `T[X]` and X did not resolve: E2043
+             when X is a CONSTANT that is not integer-typed, else E2042 with
+             _unresolved_bound_detail.
+    """
     # BOTH dimension fields. `T[N]` puts its size in `fixed_dims` and `T[N+]`
     # its STARTING size in `start_dims` — the separation that stops a growable
     # array reading as a fixed one — but the size itself is validated the same
@@ -470,7 +533,7 @@ def _check_typeref_shape(
             continue
 
     # Unresolved-bound detection: looks like fixed-array intent but the
-    # IDENT didn't resolve. Phase 2 only reclassifies on success, so any
+    # IDENT didn't resolve. Reclassification happens only on success, so any
     # surviving single-bracket-IDENT shape on a non-parametric host is
     # an error. Distinguish two failure modes:
     #   - The IDENT IS a class-scope CONSTANT, just not integer-typed → E2043.
@@ -508,7 +571,7 @@ def _check_typeref_shape(
         _check_typeref_shape(p, class_name, src, tables, program)
 
 
-# `T[N+]` bounds (Brian, 2026-08-23). A STARTING SIZE is not an inline extent, so
+# `T[N+]` bounds. A STARTING SIZE is not an inline extent, so
 # it does not share `T[N]`'s cap — the array is heap-backed and grows, and N only
 # says where it begins.
 #
@@ -521,15 +584,31 @@ _SSO_MAX = 65536
 
 
 def _col(at) -> int:
-    """The node's column, or 0 when there is no node. Every reporter in
-    `_check_size` passes `at`; only E2148 did before 2026-09-01 — its three
-    siblings in the same function accepted the parameter and dropped it, so they
-    rendered as bare points while the one beside them showed a caret."""
+    """Does:    reads a node's column.
+    When:    _check_size and _check_growth_call.
+    Expects: at: a node, or None.
+    Returns: its column; 0 when it has none or there is no node.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Every reporter in `_check_size` passes `at`, so each one shows a caret, not a bare point.
+    """
     return (getattr(at, "col", 0) or 0) if at is not None else 0
 
 
 def _check_size(n: int, src: str, line: int, is_sso: bool = False, at=None) -> None:
-    """Apply the size-cap rules to a resolved int bound."""
+    """Does:    applies the size-cap rules to a resolved integer bound.
+    When:    _check_typeref_shape, per dimension.
+    Expects: n: the bound. src, line: the location. is_sso: True for a `T[N+]` starting size. at:
+             the node to point at, or None.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  for a starting size, E2148 outside 4..65536. Otherwise E2044 for n
+             <= 0, E2045 above 32768, each fatal, so the build fails; W10047, a warning, above 1024.
+             AssertionError from ces.active with no CES engine: a compiler bug, never a user error.
+    """
     if is_sso:
         if n < _SSO_MIN or n > _SSO_MAX:
             ces.active().report_fatal(2148, src, line, _col(at), at=at)
@@ -548,12 +627,18 @@ def _check_size(n: int, src: str, line: int, is_sso: bool = False, at=None) -> N
 
 
 def _check_vardecl_op(s: VarDecl, src: str) -> None:
-    """A local declaration that initializes a fixed-array LHS via `:=`
-    or bare `=` is a whole-array assignment and is rejected (E2046).
-    `=@` is the REFERENCE-binding op; it's permitted on locals (the
-    parser already collapses `REFERENCE T x = init` into `T x =@ init`,
-    so `=@` IS the reference form regardless of whether the user wrote
-    the REFERENCE keyword)."""
+    """Does:    rejects a local declaration that initializes a fixed array through `:=` or bare `=`:
+             a whole-array assignment.
+    When:    run, for each VarDecl in an executable body.
+    Expects: s: the VarDecl. src: the source file.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing for a local that is not a fixed array, one with no initializer or an EMPTY
+             / NONE one, or the `=@` REFERENCE-binding form (the parser collapses `REFERENCE T x =
+             init` into `T x =@ init`, so `=@` IS the reference form whether or not the user wrote
+             REFERENCE).
+    Errors:  E2046, fatal, so the build fails.
+    """
     if not s.type.fixed_dims:
         return
     if s.op in (":=", "="):
@@ -574,9 +659,17 @@ def _check_vardecl_op(s: VarDecl, src: str) -> None:
 
 
 def _check_assign_stmt(s: AssignStmt, c: "ClassDecl", src: str, tables: "SymbolTables") -> None:
-    """Bare-name field-rooted whole-array assignment. Cell-level forms
-    (chained or indexed LHS) aren't surfaced as AssignStmt today and
-    are out of Phase-3 V1 scope."""
+    """Does:    rejects a whole-array assignment to a fixed-array field by bare name: `:=` / `=`
+             (E2046), or `=@` to a field that is not a REFERENCE (E2047).
+    When:    run, for each AssignStmt in an executable body.
+    Expects: s: the AssignStmt. c: the enclosing ClassDecl. src: the source file. tables: the symbol
+             tables.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the name is no field of `c` or the field is not a fixed array.
+    Errors:  E2046, E2047, each fatal, so the build fails. A chained target goes to
+             _check_chained_whole_assign.
+    """
     if s.chain:
         _check_chained_whole_assign(s, src, tables)
         return
@@ -594,8 +687,17 @@ def _check_assign_stmt(s: AssignStmt, c: "ClassDecl", src: str, tables: "SymbolT
 def _check_self_assign_stmt(
     s: SelfAssignStmt, c: "ClassDecl", src: str, tables: "SymbolTables"
 ) -> None:
-    """SelfRef-rooted field-level whole-array assignment: fires E2046 on
-    `:=` / `=` and E2047 on `=@` to a non-REFERENCE fixed-array field."""
+    """Does:    rejects a SelfRef-rooted whole-array field assignment: `:=` / `=` (E2046), or `=@`
+             to a non-REFERENCE fixed-array field (E2047).
+    When:    run, for each SelfAssignStmt in an executable body.
+    Expects: s: the SelfAssignStmt. c: the enclosing ClassDecl. src: the source file. tables: the
+             symbol tables.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the field is unknown or not a fixed array.
+    Errors:  E2046, E2047, each fatal, so the build fails. A chained target goes to
+             _check_chained_whole_assign.
+    """
     if s.chain:
         _check_chained_whole_assign(s, src, tables)
         return
@@ -611,9 +713,17 @@ def _check_self_assign_stmt(
 
 
 def _check_chained_whole_assign(s, src: str, tables: "SymbolTables") -> None:
-    """E2046 through a field chain (gh #548): `.inner.arr = other` whole-assigns the
-    fixed array at the chain's end exactly as `.arr = other` does. The chain's final
-    type is the one the typer recorded walking it (`chained_target_types`)."""
+    """Does:    rejects a whole-array assignment through a field chain: `.inner.arr =
+             other` assigns the fixed array at the chain's end exactly as `.arr = other` does.
+    When:    _check_assign_stmt and _check_self_assign_stmt, for a chained target.
+    Expects: s: the assignment. src: the source file. tables: the symbol tables, whose
+             `chained_target_types` holds the chain's final type the typer recorded, by nid.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when no final type was recorded, it is not a fixed array, or the op is
+             `=@`.
+    Errors:  E2046, fatal, so the build fails.
+    """
     target = (tables.chained_target_types if tables is not None else {}).get(
         getattr(s, "nid", None)
     )
@@ -622,7 +732,14 @@ def _check_chained_whole_assign(s, src: str, tables: "SymbolTables") -> None:
 
 
 def _lookup_field(c: "ClassDecl", name: str) -> "FieldDecl | None":
-    """Bare-name field lookup on `c`. Returns None if absent."""
+    """Does:    looks up a field of a class by bare name.
+    When:    _check_assign_stmt, _check_self_assign_stmt and _resolve_root_type.
+    Expects: c: the ClassDecl. name: the field name.
+    Returns: the FieldDecl.
+    Mutates: nothing.
+    Fails:   returns None when the class declares no such field.
+    Errors:  never.
+    """
     for f in c.fields:
         if f.name == name:
             return f
@@ -639,11 +756,21 @@ def _check_indexed_assign_stmt(
     tables: "SymbolTables",
     scope: dict[str, TypeRef],
 ) -> None:
-    """Resolve the array-receiver of `s.target`, then apply the cell-op
-    rules. `s.target` is a chained IndexExpr whose root is a VarRef or
-    SelfRef-rooted FieldAccess. We unwind one level per `[...]` to
-    determine the *receiver type at the assignment cell* — that's the
-    type whose `fixed_dims[0]` element matters."""
+    """Does:    rejects `=@` into a cell of a fixed array of class elements (E2048): the cell is
+             owning storage.
+    When:    run, for each IndexedAssignStmt in an executable body.
+    Expects: s: the IndexedAssignStmt; its target is a chained IndexExpr rooted at a VarRef or a
+             SelfRef-rooted FieldAccess. c: the enclosing ClassDecl. src: the source file. tables:
+             the symbol tables. scope: name -> TypeRef of the locals, parameters and return slots in
+             scope.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the root's type cannot be resolved, it is not a fixed array, the
+             number of subscripts differs from its rank, or the element is not a class (a primitive
+             or struct cell has no handle). A cell `:=` is a move and is no longer refused (E2049
+             retired).
+    Errors:  E2048, fatal, so the build fails.
+    """
     # Step 1: count how many index pairs are in the LHS.
     n_indices = 0
     cur = s.target
@@ -662,7 +789,7 @@ def _check_indexed_assign_stmt(
     # access — that's where the cell is owning storage.
     if not root_type.fixed_dims or n_indices != len(root_type.fixed_dims):
         # Mismatch between index depth and array rank → out of scope
-        # (Phase 4's emitter / Phase 3 shape rules will catch); skip
+        # (the shape rules and the emitter catch it); skip
         # the cell-op check here.
         return
     elem_name = root_type.name
@@ -674,19 +801,12 @@ def _check_indexed_assign_stmt(
     if s.op == "=@":
         ces.active().report_fatal(2048, src, 0, 0, at=s)
         return
-    # DEAD-CANDIDATE 2026-11-19 — E2049 retired (Brian): `arr[i] := x` MOVES x into
-    # slot i, so Cloneable is irrelevant. The emitter moves an owned source (gh #467)
-    # and E6040 refuses a borrowed one first. Remove after a clean full-suite run.
-    # if s.op == ":=":
-    #     cloneable = tables.cloneable_classes if tables else set()
-    #     if elem_name not in cloneable:
-    #         ces.active().report_fatal(2049, src, 0, 0, at=s)
 
 
-# E2172 (Brian, 2026-10-30): a fixed array (`T[N]`, `T[M,N]`) holds exactly its cells, so
+# E2172: a fixed array (`T[N]`, `T[M,N]`) holds exactly its cells, so
 # nothing may grow or shrink it — its view points at inline cells, and a grow would ask the
 # floor to reallocate memory it does not own. The growth surface of a 1-D array, and the
-# re-extent of an N-D one (native-array-primitive-design §2.1). `T[N+]` is growable.
+# re-extent of an N-D one. `T[N+]` is growable.
 _GROWTH_METHODS = frozenset(
     {"reserve", "reserveExact", "clear", "appendRange", "remove", "convertFrom", "reshapeTo"}
 )
@@ -695,6 +815,17 @@ _GROWTH_METHODS = frozenset(
 def _check_growth_call(
     s: MethodCallExpr, c: "ClassDecl", src: str, scope: dict[str, TypeRef]
 ) -> None:
+    """Does:    rejects a growth method (`reserve`, `reserveExact`, `clear`, `appendRange`,
+             `remove`, `convertFrom`, `reshapeTo`) called on a fixed-size array.
+    When:    run, for each MethodCallExpr of such a name in an executable body.
+    Expects: s: the MethodCallExpr. c: the enclosing ClassDecl. src: the source file. scope: name ->
+             TypeRef in scope.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when the receiver's type cannot be resolved or is neither a fixed array
+             nor a fixed N-D array.
+    Errors:  E2172, fatal, so the build fails.
+    """
     t = _resolve_root_type(s.obj, c, scope)
     if t is None:
         return
@@ -712,13 +843,16 @@ def _check_growth_call(
 
 
 def _resolve_root_type(node, c: "ClassDecl", scope: dict[str, TypeRef]) -> TypeRef | None:
-    """Resolve the TypeRef of the chain root. Today's call sites pass
-    one of:
-      - VarRef(name) — local / parameter / field of `c`.
-      - SelfRef-rooted FieldAccess — `.field`. (Rare here: parser turns
-        `.field[i] := ...` into a SelfAssignStmt-with-chain shape, so
-        IndexedAssignStmt typically roots at a bare VarRef. Defensive.)
-    Returns None if the receiver can't be resolved."""
+    """Does:    resolves the declared TypeRef of a chain root.
+    When:    _check_indexed_assign_stmt and _check_growth_call.
+    Expects: node: a VarRef (a local, parameter or field of `c`) or a SelfRef-rooted FieldAccess
+             (`.field`; rare here, since the parser turns `.field[i] := ...` into a SelfAssignStmt
+             with a chain). c: the enclosing ClassDecl. scope: name -> TypeRef in scope.
+    Returns: the TypeRef: from `scope` first, then the class's field.
+    Mutates: nothing.
+    Fails:   returns None when the receiver cannot be resolved.
+    Errors:  never.
+    """
     if isinstance(node, VarRef):
         name = node.name
         # Local / param scope wins over field with same name (Envzn's
@@ -737,97 +871,3 @@ def _resolve_root_type(node, c: "ClassDecl", scope: dict[str, TypeRef]) -> TypeR
                 return f.type
         return None
     return None
-
-
-# ── DEAD-CANDIDATE 2026-10-07 — the hand-rolled walk the fixed-array checks used before the
-# node index (Phase 7 step 7). Replaced by `owned(index, …)` + `visible_locals`; remove after a
-# clean full-suite run.
-# src = source_file or getattr(program, "source_file", "") or ""
-# for c in program.classes:
-#     # Field-level shape diagnostics.
-#     for f in c.fields:
-#         _check_typeref_shape(f.type, c.name, src, tables)
-#     # Local-decl + assignment diagnostics. Each method/INIT has its
-#     # own scope; we seed it with the params and walk the body so the
-#     # cell-assign diagnostic can resolve a local's array type.
-#     all_inits = []
-#     if c.init is not None:
-#         all_inits.append(c.init)
-#     all_inits.extend(getattr(c, "extra_inits", []) or [])
-#     for ii in all_inits:
-#         scope = {p.name: p.type for p in ii.params}
-#         _walk_block(ii.body, c, src, tables, scope)
-#     for m in c.methods:
-#         scope = {p.name: p.type for p in m.params}
-#         # Named return slot is also a local.
-#         if m.return_name and m.return_type:
-#             scope[m.return_name] = m.return_type
-#         for extra in (m.extra_returns or []):
-#             if extra.name and extra.type:
-#                 scope[extra.name] = extra.type
-#         _walk_block(m.body, c, src, tables, scope)
-#
-# def _walk_block(stmts: list, c: "ClassDecl", src: str,
-#                  tables: "SymbolTables",
-#                  scope: dict[str, TypeRef]) -> None:
-#     """Walk a statement list, maintaining a name → TypeRef map so the
-#     cell-assign diagnostics can resolve a local's array type. The scope
-#     we receive is shared up the call stack within a single block; nested
-#     structured bodies (IF/WHILE/FOR/...) get a child scope so locals
-#     don't leak out of inner blocks."""
-#     if not stmts:
-#         return
-#     for s in stmts:
-#         if isinstance(s, VarDecl):
-#             _check_typeref_shape(s.type, c.name, src, tables)
-#             _check_vardecl_op(s, src)
-#             scope[s.name] = s.type
-#             continue
-#         if isinstance(s, AssignStmt):
-#             _check_assign_stmt(s, c, src, tables)
-#             continue
-#         if isinstance(s, SelfAssignStmt):
-#             _check_self_assign_stmt(s, c, src, tables)
-#             continue
-#         if isinstance(s, IndexedAssignStmt):
-#             _check_indexed_assign_stmt(s, c, src, tables, scope)
-#             continue
-#         if isinstance(s, IfStmt):
-#             _walk_block(s.if_clause.body, c, src, tables, dict(scope))
-#             for ec in (s.elif_clauses or []):
-#                 _walk_block(ec.body, c, src, tables, dict(scope))
-#             if s.else_body:
-#                 _walk_block(s.else_body, c, src, tables, dict(scope))
-#             continue
-#         if isinstance(s, (WhileStmt, ForStmt, ForInStmt, ForEachStmt,
-#                           LoopIterStmt)):
-#             child = dict(scope)
-#             # FOR / FOR-IN / FOR-EACH bind a loop variable visible in
-#             # the body. A FOR (range loop) counter is int64, as the analyzer
-#             # and the emitter have said since 2026-08-24 — this table said
-#             # int32 until Phase 4 of the literal-typing design (2026-09-08).
-#             # The others stay unresolved here.
-#             if isinstance(s, ForStmt):
-#                 child[s.var] = TypeRef("int64")
-#             _walk_block(s.body, c, src, tables, child)
-#             continue
-#         if isinstance(s, CStyleForStmt):
-#             child = dict(scope)
-#             if isinstance(s.init, VarDecl):
-#                 _check_typeref_shape(s.init.type, c.name, src, tables)
-#                 _check_vardecl_op(s.init, src)
-#                 child[s.init.name] = s.init.type
-#             _walk_block(s.body, c, src, tables, child)
-#             continue
-#         if isinstance(s, MatchStmt):
-#             for wc in (s.when_clauses or []):
-#                 _walk_block(wc.body, c, src, tables, dict(scope))
-#             if s.none_body:
-#                 _walk_block(s.none_body, c, src, tables, dict(scope))
-#             continue
-#         if isinstance(s, TryStmt):
-#             _walk_block(getattr(s, "body", None) or [], c, src, tables,
-#                           dict(scope))
-#             for h in (getattr(s, "handlers", None) or []):
-#                 _walk_block(getattr(h, "body", None) or [], c, src,
-#                               tables, dict(scope))

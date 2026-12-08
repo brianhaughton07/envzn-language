@@ -27,8 +27,11 @@ FOREIGN_TYPE BIND (struct addrinfo *) AddrInfo {
     SockAddr ai_addr
     AddrInfo ai_next
 }
+// sa_family_t is `uint8` on Darwin (BSD's sockaddr leads with sa_len) and `unsigned short` on
+// glibc: named by its C type, so the platform decides the width (foreign-scalar-type-design).
+FOREIGN_TYPE BIND (sa_family_t) SaFamily
 FOREIGN_TYPE BIND (struct sockaddr) SockAddrBuf {
-    uint8 sa_family
+    SaFamily sa_family
 }
 // nfds_t is `unsigned int` on Darwin and `unsigned long` on glibc: named by its C type,
 // so the platform decides the width (foreign-scalar-type-design).

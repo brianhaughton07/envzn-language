@@ -11,9 +11,9 @@
 #   re-implemented per analysis. Parameterised on the lattice: a `bottom` factory,
 #   a `transfer` function, and a `merge` (join). Both directions:
 #     • run_forward  — gen/kill toward the exit; merges over PREDECESSORS.
-#                      Used by the move lattice and (Part 4) the loan lattice.
-#     • run_backward — toward the entry; merges over SUCCESSORS. The escape
-#                      backward-slice (demand-driven from the 88 roots) needs it.
+#                      Used by the move lattice, the loan lattice and recovery_flow.
+#     • run_backward — toward the entry; merges over SUCCESSORS. Used by
+#                      loan_flow's last-use borrow liveness (borrow_liveness).
 #
 #   Only blocks reachable from `entry` participate — a dead block after an
 #   unconditional RETURN/PANIC has no incoming edge, and folding its bottom state

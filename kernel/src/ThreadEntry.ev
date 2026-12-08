@@ -1,5 +1,5 @@
 /*
- ThreadEntry.ev — the Envzn root of a thread RawThread starts.
+ ThreadEntry.ev — the ThreadEntry namespace, where every RawThread's Envzn code begins.
 
  The Data Science Group, LLC (c) 2026
  Designed and Authored by Brian Haughton
@@ -9,26 +9,15 @@
 MODULE ENVZN
 
 
-/// The Envzn root of every thread `RawThread.spawn` starts (native-array-primitive-design
-/// §12.3, as built 2026-11-06).
+/// Where every thread RawThread.spawn starts runs its first Envzn code. Nothing in Envzn
+/// calls it; the thread's compiled C entry does, as a program's entry calls start.
 ///
-/// A new thread starts in C: `ev_raw_thread_start` (EV_stack_checker.c) calls `pthread_create`
-/// with Envzn's stack size and guard, and its trampoline records the stack floor and the
-/// alternate signal stack. Then it calls `ev_thread_entry(work)`, the thread's C entry, which
-/// the compiler emits from the kernel's EvIR (`IrThreadEntry`) the way it emits `main`. That
-/// entry calls `run`. Only the work's `int64` id ever crossed C; the work itself waited, owned,
-/// in `ThreadHandoff`.
-///
-/// `run` is the replacement for C++'s `_ev_thread::_trampoline`: it takes the work, which this
-/// frame now owns, and runs `work->start()`, where the developer's code begins. The work drops
-/// when `run` returns. `run` holds no `TRY`: Envzn has nothing to handle any error (E4016), and a panic that
-/// escapes a thread's root is unrecoverable anyway (Brian, 2026-11-06), so the emitted entry
-/// reports it with `main`'s words and the process exits 1, as `main` does.
-///
-/// INTERNAL: nothing outside the kernel sees it, and nothing in Envzn calls it. Only the
-/// emitted entry does.
+/// The work waits in ThreadHandoff under an int64 id, the only value that crosses into C.
+/// run holds no TRY: an error escaping a thread's root cannot be recovered, so the entry
+/// reports it as main does and the process exits with 1.
 INTERNAL NAMESPACE ThreadEntry {
 
+    /// Takes the work filed under id from ThreadHandoff, runs its start(), and drops it.
     METHOD run(int64 id) {
         TaskStarter work := ThreadHandoff->take(id)
         $? := work->start()

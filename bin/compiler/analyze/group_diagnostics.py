@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/analyze/group_diagnostics.py — GROUP membership closure (#14).
+# compiler/analyze/group_diagnostics.py — GROUP membership closure.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -34,25 +34,22 @@
 #   chased fields or type args would flag the idiom the constitution mandates.
 #
 #   SCOPE: classification only. Nothing here touches the `std::variant` storage
-#   lowering — see docs/specifications-implemented/group-classification-design.md,
-#   with storage designed separately in group-storage-design.md (queue #72).
+#   lowering; a group's storage is a separate concern.
 #
-# ── What was true before this pass ───────────────────────────────────────────
-#   Measured 2026-08-11, not assumed — two of the three were documented wrong:
+# ── What each check prevents ─────────────────────────────────────────────────
+#   Without this pass:
 #     • an unresolved member  → unlocated `ValueError`, full-build only;
 #     • an ineligible member  → silently accepted (`GROUP StatusKind
-#       { SUCCESS, PARTIAL_SUCCESS, FAILURE }` shipped in the kernel for months
-#       naming three things that are not types at all);
-#     • a group→group CYCLE   → NOT "silently accepted" as the design doc
-#       claimed. It reaches clang as `use of undeclared identifier
+#       { SUCCESS, PARTIAL_SUCCESS, FAILURE }` would name three things that
+#       are not types at all);
+#     • a group→group CYCLE   → reaches clang as `use of undeclared identifier
 #       'EvGroup_Beta'` and surfaces as the generic E9028 with no Envzn
 #       location. Silent in the kernel (which never emits group aliases),
 #       loud-but-unlocated in a module.
 #
-#   The cycle check therefore ships WITH the closure rather than after it: a
-#   cyclic pair is admitted TODAY precisely because nothing computes a closure,
-#   so landing the closure alone would turn a rejected program into a compiler
-#   hang. One change, not two.
+#   The cycle check lives WITH the closure: a closure computed over a cyclic
+#   pair would never finish, so the closure alone would turn a rejected
+#   program into a compiler hang.
 # ─────────────────────────────────────────────────────────────────────────────
 """GROUP membership closure and its diagnostics — E6080 / E6081 / E6082."""
 
@@ -70,11 +67,19 @@ if TYPE_CHECKING:
 
 
 def _bare(name: str) -> str:
-    """Strip a `mod::` qualifier from a joined name (a `symbols.groups` key, a
-    member's written spelling). Membership consumers compare against
-    `TypeRef.name` — the bare head — so comparing the two forms unreduced
-    answers "no" for a type that IS a member. A `GroupDecl` member no longer
-    needs it: the parser stores the qualifier apart (Phase 8 step 4)."""
+    """Does:    strips a `mod::` qualifier from a joined name (a `symbols.groups` key, a member's
+             written spelling).
+    When:    _member_kind and populate_group_closure.
+    Expects: name: a type or group name.
+    Returns: the part after the last `::`; the name unchanged when it has none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    Membership consumers compare against `TypeRef.name` — the bare head — so comparing the two forms
+    unreduced answers "no" for a type that IS a member. A `GroupDecl` member no longer needs it: the
+    parser stores the qualifier apart.
+    """
     return name.rsplit("::", 1)[-1] if "::" in name else name
 
 
@@ -122,11 +127,21 @@ _KIND_PROSE = {
 
 
 def _member_kind(name: str, tables) -> str:
-    """Classify a member name against the merged symbol universe.
+    """Does:    classifies a GROUP member name against the merged symbol universe.
+    When:    populate_group_closure, judging each member; _slot_legal and _diagnose_group_slot_use's
+             _why, finding a member that is itself a group.
+    Expects: name: the member as written, possibly `mod::`-qualified. tables: the symbol tables, or
+             None.
+    Returns: "primitive", "enum", "group", "baked_group", "struct", "interface", "namespace",
+             "class", "union", or "builtin" for a name only name_resolves accepts.
+    Mutates: nothing.
+    Fails:   returns "unknown" for a name nothing resolves, and for anything but a primitive when
+             `tables` is None.
+    Errors:  never.
 
     ENUM is tested before GROUP deliberately: `symbols.groups` is polluted with
     nested-decl names, so a type can sit in both tables — and
-    `evir/build_ir/type_resolution.py:401` resolves such a type as the ENUM.
+    common/type_resolution.py resolves such a type as the ENUM.
     Disagreeing here would let membership accept what resolution then rejects.
     """
     bare = _bare(name)
@@ -164,11 +179,19 @@ def _member_kind(name: str, tables) -> str:
 
 
 def _nested_group_names(program: "Program") -> set[str]:
-    """GROUPs declared inside a STRUCT/CLASS body. `symbols.py` hoists them into
-    the flat table (Bug #61) but the type universe deliberately EXCLUDES them
-    (`type_resolution.py:218-228`), so a nested group is not a type the way a
-    top-level one is. Diagnosing them here would report against a universe they
-    were never in — and `smokes/nestedGroupSmoke` pins that they parse."""
+    """Does:    collects the GROUPs declared inside a STRUCT or CLASS body.
+    When:    populate_group_closure, to leave them out of the groups it diagnoses.
+    Expects: program: the analyzed Program.
+    Returns: the nested groups' names; empty when there are none.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    `symbols.py` hoists them into the flat table but the type universe deliberately
+    EXCLUDES them (common/type_resolution.py), so a nested group is not a type the way a top-level
+    one is. Diagnosing them here would report against a universe they were never in — and
+    `smokes/nestedGroupSmoke` pins that they parse.
+    """
     out: set[str] = set()
     hosts = list(getattr(program, "structs", None) or []) + list(
         getattr(program, "classes", None) or []
@@ -181,24 +204,33 @@ def _nested_group_names(program: "Program") -> set[str]:
 
 
 def populate_group_closure(program: "Program", ctx) -> None:
-    """Pass entry point. Computes the transitive membership closure over every
-    top-level GROUP visible to `program` and writes it to
-    `symbols.group_closure`, diagnosing unresolved / ineligible members and
-    group→group cycles on the way.
+    """Does:    computes the transitive membership closure of every top-level GROUP visible to the
+             program, diagnosing unresolved and ineligible members and group-to-group cycles on the
+             way.
+    When:    the analyzer pipeline's `group_closure` pass (pipeline_definition), which produces
+             `group_closure`; tests/test_group_closure.py.
+    Expects: program: the analyzed Program, its symbol tables built. ctx: the pipeline context;
+             unused.
+    Returns: nothing.
+    Mutates: sets `symbols.group_closure`: group name -> frozenset of member names, published under
+             each `symbols.groups` key as well as the bare name; an empty dict when no group is
+             visible. Holds the GROUPS_ACYCLIC module rule (acceptance.proof.hold_module_rule).
+    Fails:   does nothing when program.symbols is missing. A member that fails a check in a
+             dependency's or a nested group is skipped, not reported; a cycle edge is treated as a
+             leaf.
+    Errors:  for a group this program declares: E6080 for a member that resolves to no known type,
+             E6081 for one that is a NAMESPACE, ENUM or UNION, E6082 for a membership cycle. Each is
+             fatal, so the build fails. With no CES engine, a ValueError naming the code. E6082
+             fires for a cycle through any group, not only this program's.
 
-    Cross-module: `symbols.groups` already carries dep-module groups under both
-    their bare and `ns::Name` keys (`analyze/symbols.py:449-451`), so a group
-    declared here may name a KERNEL group as a member — which is the whole point,
-    since every parametric-member group (`Collectors`, `Collectable`) lives in
-    the kernel.
+    Cross-module: `symbols.groups` carries the dependencies' groups, so a group declared here may
+    name a KERNEL group as a member — which is the whole point, since every parametric-member group
+    (`Collectors`, `Collectable`) lives in the kernel.
 
-    Only groups declared in THIS program are diagnosed. A dep's group was
+    Only groups declared in THIS program are diagnosed for E6080 / E6081. A dep's group was
     already diagnosed where it was authored, and it reaches us through a
     `.headers` re-parse that carries no member spans — reporting it would point
     at another module's source.
-
-    No-op when the program declares no groups → golden-neutral for almost every
-    module in the repo.
     """
     tables = getattr(program, "symbols", None)
     if tables is None:
@@ -218,7 +250,15 @@ def populate_group_closure(program: "Program", ctx) -> None:
     base_src = getattr(program, "source_file", "") or ""
 
     def _site(decl, idx: int) -> tuple[str, int, int]:
-        """Where to point: the MEMBER when we have its span, else the group."""
+        """Does:    picks where a member diagnostic points: the MEMBER when its span is recorded,
+                 else the group.
+        When:    populate_group_closure._walk, before E6080, E6081 and E6082.
+        Expects: decl: the GroupDecl. idx: the member's position.
+        Returns: `(source file, line, col)`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         spans = getattr(decl, "member_spans", None) or []
         src = getattr(decl, "source_file", "") or base_src
         if idx < len(spans):
@@ -231,9 +271,22 @@ def populate_group_closure(program: "Program", ctx) -> None:
     stack: list[str] = []
 
     def _walk(gname: str) -> frozenset[str]:
-        """Post-order DFS. Returns the closure of `gname`; memoized in
-        `closure`. A back-edge fires E6082 and is treated as a leaf so the walk
-        terminates even if the diagnostic is ever downgraded to a warning."""
+        """Does:    computes one group's closure by post-order depth-first search.
+        When:    populate_group_closure, for each group not yet visited; recursively on itself for a
+                 member group.
+        Expects: gname: a bare group name.
+        Returns: the frozenset of the group's members: its written members and, transitively, every
+                 member group's; a baked group (no declaration) gives its baked members.
+        Mutates: the enclosing `closure`, `color` and `stack`: the result is memoized in `closure`.
+        Fails:   an unknown or ineligible member is left out of the walk (after the written name is
+                 added).
+        Errors:  E6080, E6081 for this program's groups and E6082 for a back edge, each fatal, so
+                 the build fails; with no CES engine, a ValueError naming the code.
+
+        A back edge is meant to be treated as a leaf so the walk terminates even if the diagnostic
+        is ever downgraded to a warning; today the ValueError after it is raised unconditionally, so
+        the `continue` after it is unreachable.
+        """
         if color.get(gname, WHITE) == BLACK:
             return closure[gname]
         color[gname] = GREY
@@ -247,7 +300,7 @@ def populate_group_closure(program: "Program", ctx) -> None:
         else:
             out = set()
             # `m` is the bare member, `raw` its written `mod::X` spelling (the
-            # parser stores the qualifier apart, Phase 8 step 4).
+            # parser stores the qualifier apart).
             for idx, (m, raw) in enumerate(zip(decl.members, decl.qualified_members)):
                 out.add(m)  # the WRITTEN name is always a member
                 kind = _member_kind(raw, tables)
@@ -307,15 +360,22 @@ def populate_group_closure(program: "Program", ctx) -> None:
             published[key] = closure[bare]
     tables.group_closure = published
     # The closure was built and no GROUP contains itself (E6082 refused it above):
-    # GROUPS_ACYCLIC held, recorded for after the ledger opens (Phase 9 of 11, step 4).
+    # GROUPS_ACYCLIC held, recorded for after the ledger opens.
     from compiler.analyze.acceptance.proof import hold_module_rule
 
     hold_module_rule(program, "GROUPS_ACYCLIC")
 
 
 def _slot_legal(gname: str, tables) -> bool:
-    """True when a group has a C++ storage form — every WRITTEN member is a
-    concrete, non-parametric type.
+    """Does:    tests whether a group has a C++ storage form: every WRITTEN member is a concrete,
+             non-parametric type.
+    When:    _diagnose_group_slot_use, for each group the program declares.
+    Expects: gname: the group name. tables: the symbol tables.
+    Returns: False when a member is parametric or is itself a group; True otherwise, and True for a
+             baked group (`Numeric`), which is all-primitive.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
 
     Mirrors `cxx_emit/emitter/shell.py:_group_is_slot_legal`, which answers the
     same question from the type universe. The two must agree: the emitter skips
@@ -335,9 +395,19 @@ def _slot_legal(gname: str, tables) -> bool:
 
 
 def diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
-    """E6083, then the positive branch (Phase 9 of 11, step 4): E6080 / E6081
-    (`populate_group_closure`) and E6083 are fatal, so once this returns every
-    GROUP the module declares names classifiable members and is used as no value."""
+    """Does:    rejects a group with no storage form used as a value (E6083), then proves every
+             group the module declares names classifiable members (the positive branch).
+    When:    the analyzer pipeline's group slot-use pass (pipeline_definition).
+    Expects: program: the analyzed Program. ctx: the pipeline context; unused. index: the shared
+             node index, or None to build one.
+    Returns: nothing.
+    Mutates: records GROUP_MEMBERS_CLASSIFIABLE on each group the verdict ledger owes it.
+    Fails:   proves nothing when the program has no verdict ledger.
+    Errors:  none of its own; E6083 from _diagnose_group_slot_use propagates.
+
+    E6080 / E6081 (`populate_group_closure`) and E6083 are fatal, so once this returns every GROUP
+    the module declares names classifiable members and is used as no value.
+    """
     _diagnose_group_slot_use(program, ctx, index)
     ledger = getattr(program, "verdict_ledger", None)
     if ledger is None:
@@ -351,22 +421,33 @@ def diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
 
 
 def _diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
-    """E6083 — a group with no storage form named where a VALUE is required.
+    """Does:    rejects a group with no storage form named where a VALUE is required: as a field,
+             parameter, return or local type, a type argument, or the test type of a runtime `WHEN …
+             IS`.
+    When:    diagnose_group_slot_use.
+    Expects: program: the analyzed Program. ctx: the pipeline context; unused. index: the shared
+             node index, or None to build one.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   does nothing when there are no symbol tables, no groups, or no group of this program
+             without a storage form. A TypeRef inside a FOREIGN declaration or a foreign type BIND
+             is skipped (C-side, owned by the BIND checks); a qualifier names its group as a string,
+             never a TypeRef, so `GIVEN TYPE T IS G` stays legal.
+    Errors:  E6083 at the first such use, naming the member responsible, fatal, so the build fails.
+             With no CES engine, a ValueError.
 
-    #14 is classification only. A group of groups, or a group with a bare
+    Classification only: a group of groups, or a group with a bare
     parametric head, answers `GIVEN TYPE T IS G` perfectly well — but it has no
     C++ representation, so it cannot be a param, return, field, local, or the
-    test type of a runtime `WHEN … IS`. Storage for those is queue #72.
+    test type of a runtime `WHEN … IS`. Storage for those is not built yet.
 
-    This does not narrow anything that worked: such a group produced invalid C++
-    from its declaration alone before this pass existed. It converts a clang
+    This does not narrow anything that worked: such a group produced invalid
+    C++ from its declaration alone before this pass existed. It converts a clang
     error with no Envzn location (the generic E9028) into a located one that
     names the member responsible.
 
-    The TypeRef walk is the GENERIC dataclass walk from `analyzer_support`, not
-    a hand-enumerated list of attribute names — the same choice that keeps this
-    out of the gh #45 family, where a walker missed a shape nobody thought to
-    enumerate.
+    Every TypeRef and every `WHEN … IS` comes off the node index, not a hand-enumerated list of
+    attribute names, where a walker misses a shape nobody thought to enumerate.
     """
     tables = getattr(program, "symbols", None)
     if tables is None:
@@ -383,8 +464,16 @@ def _diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
     src = getattr(program, "source_file", "") or ""
 
     def _why(gname: str) -> str:
-        """Name the member that costs the group its storage form — the reader
-        cannot act on 'this group has no storage form' alone."""
+        """Does:    names the member that costs a group its storage form: the reader cannot act on
+                 "this group has no storage form" alone.
+        When:    _diagnose_group_slot_use._report.
+        Expects: gname: the group name.
+        Returns: a phrase naming the first parametric member or member group; a generic phrase when
+                 neither is found.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         decl = groups.get(gname)
         parametric = getattr(tables, "parametric", None) or {}
         for m, raw in zip(
@@ -398,6 +487,16 @@ def _diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
         return "one of its members has no single concrete type"
 
     def _report(gname: str, where: str, o_src: str, line: int) -> None:
+        """Does:    reports E6083 for one use of a group with no storage form.
+        When:    _diagnose_group_slot_use, at the first offending use.
+        Expects: gname: the group name. where: what the use was ("a field type", "a value type", "a
+                 `WHEN … IS` test type"). o_src: the use's source file, or "". line: its line.
+        Returns: never.
+        Mutates: nothing.
+        Fails:   never returns.
+        Errors:  E6083, fatal, so the build fails. With no CES engine, a ValueError carrying the
+                 message.
+        """
         why = (
             f"GROUP '{gname}' has no storage form so it cannot be {where} — "
             f"{_why(gname)}. It still classifies: "
@@ -410,12 +509,11 @@ def _diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
     # Every TypeRef and every `WHEN … IS` in the program, read off the node
     # index — so INIT and extra INITs, CONVERSIONS operators, CLEANUP, STRUCT
     # fields and a type argument (`Array[G]`) are seen as a METHOD's signature
-    # and body always were. The walk this replaces started from class,
-    # interface and namespace `methods` and `fields` (and a `program.namespaces`
-    # list the Program does not have), and never looked at an INIT (Phase 7 of
-    # 11, step 10). A qualifier (`GIVEN TYPE T IS G`) names its group as a
-    # string, never a TypeRef, so classification stays legal. FOREIGN
-    # declarations are C-side and owned by the BIND checks.
+    # and body always were. A walk starting from class, interface and namespace
+    # `methods` and `fields` would never look at an INIT. A qualifier
+    # (`GIVEN TYPE T IS G`) names its group as a string, never a TypeRef, so
+    # classification stays legal. FOREIGN declarations are C-side and owned by
+    # the BIND checks.
     index = index_for(program, index, src)
     for entry in index.nodes_of_kind(
         ("TypeRef", "WhenImplementsStmt"), not_within=("ForeignDecl",)
@@ -428,7 +526,7 @@ def _diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
             # `WHEN … IS <group>` names its test type as a STRING, not a TypeRef.
             if getattr(node, "predicate", "IMPLEMENTS") != "IS":
                 continue
-            # The parser stores a `mod::` qualifier apart (Phase 8 step 4).
+            # The parser stores a `mod::` qualifier apart.
             gname = getattr(node, "interface_name", "") or ""
             where = "a `WHEN … IS` test type"
         if gname not in illegal:
@@ -439,62 +537,18 @@ def _diagnose_group_slot_use(program: "Program", ctx, index=None) -> None:
         _report(gname, where, entry.source_file or src, line)
 
 
-# DEAD-CANDIDATE 2026-10-07 — replaced by the node-index walk in
-# diagnose_group_slot_use (Phase 7 of 11, step 10): this walked only the
-# `methods` and `fields` of classes, interfaces and a nonexistent
-# `program.namespaces`, so an INIT, an operator and CLEANUP were never seen.
-# Remove after a clean full-suite run.
-#     def _iter_when_is(obj):
-#         """Every `WHEN <subj> IS <Type>` in a subtree. Found by walking the
-#         dataclass graph and testing the NODE TYPE, not by descending a fixed
-#         chain of attribute names — a WHEN nested in a MATCH arm inside a LOOP
-#         is reached the same way as one at method top level."""
-#         from dataclasses import fields as dc_fields, is_dataclass
-#         if isinstance(obj, (str, int, float, bool)) or obj is None:
-#             return
-#         if isinstance(obj, (list, tuple)):
-#             for item in obj:
-#                 yield from _iter_when_is(item)
-#             return
-#         if not is_dataclass(obj):
-#             return
-#         if (type(obj).__name__ == "WhenImplementsStmt"
-#                 and getattr(obj, "predicate", "IMPLEMENTS") == "IS"):
-#             yield obj
-#         for f in dc_fields(obj):
-#             yield from _iter_when_is(getattr(obj, f.name))
-#
-#     for owner in (list(getattr(program, "classes", None) or [])
-#                   + list(getattr(program, "interfaces", None) or [])
-#                   + list(getattr(program, "namespaces", None) or [])):
-#         o_src = getattr(owner, "source_file", "") or src
-#         for m in (getattr(owner, "methods", None) or []):
-#             for t in _iter_type_refs(m):
-#                 if getattr(t, "name", "") in illegal:
-#                     _report(t.name, "a value type",
-#                             o_src, getattr(t, "line", 0)
-#                             or getattr(m, "line", 0) or 0)
-#             # `WHEN … IS <group>` names its test type as a STRING, not a
-#             # TypeRef, so the walk above cannot see it.
-#             for w in _iter_when_is(m):
-#                 base = _bare(getattr(w, "interface_name", "") or "")
-#                 if base in illegal:
-#                     _report(base, "a `WHEN … IS` test type", o_src,
-#                             getattr(w, "line", 0) or getattr(m, "line", 0) or 0)
-#         for f in (getattr(owner, "fields", None) or []):
-#             t = getattr(f, "type", None)
-#             if t is not None and getattr(t, "name", "") in illegal:
-#                 _report(t.name, "a field type", o_src,
-#                         getattr(f, "line", 0) or 0)
-
-
 def kernel_group(tables, name: str) -> frozenset[str]:
-    """Members of a KERNEL group (`Collectors`, `Text`, `Numeric`, …).
-
-    THE ONE DOOR for "which classes are the kernel's collections", replacing
-    the frozensets that mirrored `GROUP Collectors` by hand. Falls through to
-    the local group tables so a kernel build — where the group IS local and no
-    inventory is scanned — answers from its own declarations.
+    """Does:    lists the members of a KERNEL group (`Collectors`, `Text`, `Numeric`, …).
+    When:    no caller in the compiler or its tests. Meant as THE ONE DOOR for "which classes are
+             the kernel's collections", replacing the frozensets that mirrored `GROUP Collectors` by
+             hand.
+    Expects: tables: the symbol tables. name: the group's bare name.
+    Returns: the scanned kernel inventory's members when `tables.kernel_groups` has the group;
+             otherwise group_members, so a kernel build (where the group IS local and no inventory
+             is scanned) answers from its own declarations.
+    Mutates: nothing.
+    Fails:   as group_members: an unknown name gives an empty set.
+    Errors:  never.
     """
     kg = (getattr(tables, "kernel_groups", None) or {}).get(name)
     if kg:
@@ -503,15 +557,17 @@ def kernel_group(tables, name: str) -> frozenset[str]:
 
 
 def group_members(tables, name) -> frozenset[str]:
-    """Transitive membership set for `name` — a bare name or a `(name, module)`
-    key — for consumers that want one call.
-
-    The closure is computed by BARE name (`populate_group_closure`), and a key
-    reads it by its bare name: the joined `mod::X` entry it replaces (Phase 8 of
-    11, step 6b) was published as that same bare closure. Falls back to the
-    WRITTEN members when the closure is absent — the pass is a no-op for a
-    program with no groups, and pass-unit tests may drive a consumer directly.
-    Never raises for an unknown name.
+    """Does:    gives the transitive membership set of a group, for consumers that want one call.
+    When:    template_qualifier_diagnostics, qualifier_licence, param_modes, call_resolutions and
+             templates/archetypes; kernel_group.
+    Expects: tables: the symbol tables. name: a bare group name or a `(name, module)` key.
+    Returns: the closure, read by bare name. Without a closure entry, the group's
+             WRITTEN members (the `mod::` spelling kept), or a baked group's members.
+    Mutates: nothing.
+    Fails:   returns an empty set for an unknown name; never raises for one. The fallback covers a
+             program with no groups (the closure pass is then a no-op) and pass-unit tests that
+             drive a consumer directly.
+    Errors:  never.
     """
     cl = getattr(tables, "group_closure", None) or {}
     if isinstance(name, tuple):

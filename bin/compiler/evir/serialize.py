@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# compiler/evir/serialize.py — the `.evir` sidecar CODEC (Step 1: the writer).
+# compiler/evir/serialize.py — the `.evir` sidecar CODEC: the writer and the reader.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
@@ -8,12 +8,10 @@
 # Module:   compiler.evir.serialize
 #
 # ── Purpose ──────────────────────────────────────────────────────────────────
-#   Serialize an `IrModule` to `<Module>.evir` and read it back. Today the file is
-#   an INERT SHADOW ARTIFACT: it is written on every build and nothing consumes it.
-#   Step 2 adds the reader entrance; Step 3 the three consumers (the whole-program
-#   memory-safety walk, the closed-world type-switch closure, the monomorphizer).
-#
-#   Design + evidence: docs/c-backend-sketch/EVIR_SIDECAR_STEP1_WRITER.md.
+#   Serialize an `IrModule` to `<Module>.evir` and read it back. A module build
+#   writes its own sidecar after run_verify() returns clean, and opens each
+#   dependency's through `evir/sidecar_index.SidecarIndex.open`; the translation
+#   engine reads it through `read_evir`.
 #
 # ── Why a .evir exists at all ────────────────────────────────────────────────
 #   A dependency ships SIGNATURES ONLY (`.headers` → empty method bodies), so the
@@ -26,9 +24,9 @@
 #   1. FIDELITY. serialize → deserialize → frozen-dataclass `==`. Proven over REAL
 #      builds — kernel + every smoke — by `run_evir_roundtrip.sh` (the EV_EVIR_ROUNDTRIP
 #      gate, hooked in driver/sidecar_writer.py). tests/test_evir_sidecar.py pins the
-#      codec's edges (wide ints, floats, sets, the seals); it does NOT prove the corpus,
-#      and this header previously claimed it did. It didn't: every round-trip test there
-#      ran on a two-node hand-built fixture. The gate is what carries the property.
+#      codec's edges (wide ints, floats, sets, the seals); it does NOT prove the corpus:
+#      its round-trip tests run on small hand-built fixtures. The gate is what carries
+#      the property.
 #   2. DETERMINISM. Same source ⇒ same bytes, in EVERY process. Not cosmetic:
 #      reproducible builds are a security property, and the seals, content
 #      addressing and caching are all impossible without it.
@@ -38,10 +36,14 @@
 #
 # ── Table of contents ────────────────────────────────────────────────────────
 #   schema() / schema_hash()   — the derived node schema (the FREEZE-KILLER)
-#   encode(root) -> bytes      — dense positional body
-#   decode(body) -> IrModule   — the inverse (type-directed off the annotations)
-#   write_evir(root, path, fp) — body + Tier-0 seals
-#   read_evir(path, fp)        — verify seals, then decode
+#   encode(root, sch, facts, span_base) -> bytes
+#                              — dense positional body
+#   decode(body, sch) -> (IrModule, AnalysisFacts)
+#                              — the inverse (type-directed off the annotations)
+#   write_evir(root, path, module_name, compiler_fp, facts)
+#                              — body + Tier-0 seals
+#   read_evir(path, compiler_fp, sch)
+#                              — verify seals, then decode
 # ─────────────────────────────────────────────────────────────────────────────
 """compiler.evir.serialize — the `.evir` sidecar codec."""
 
@@ -65,106 +67,13 @@ from . import nodes as _nodes
 from compiler.common import resolved_type as _rt
 from compiler.common.dataclass_fields import is_dataclass as _is_dataclass
 
-# `YYYYMMDD.H` — the date the format changed and one hex digit (0-F) for the
-# change on that day. A sidecar whose version differs is refused by name; the
-# module that wrote it has to be rebuilt.
-#
-# THE RULE: every change to the EvIR — a new node, an added or changed attribute,
-# a change in what a field's value means — sets this to TODAY's date. The first
-# change on a new day is `.0`; each further change that same day adds one to the
-# digit. Bump it in the same change, and add a line below saying why.
-#   20261014.0 — every TypeId carries a module: the declaring one, or a marker
-#                (`<language>`, `<template>`, FOREIGN). A sidecar from before
-#                (`EVIR/1`) holds `module=None` for those, and since identity is
-#                (name, module) it would half-match: lookups into it miss silently.
-#   20261014.1 — template monomorphization, Phase 4 (#76): `IrInterface` gains
-#                `template_id` / `instantiated_from`; `facts.instantiations` is a
-#                frozenset and each `Instantiation` carries its `site`; the seal
-#                digest binds the module name; `_stable_key` sorts nested sets, so
-#                the atom order (and the bytes) of an older sidecar differ.
-#   20261016.0 — `IrCreate.init_params`: the parameter types of the INIT the
-#                analyzer chose for a CREATE, so overloaded constructors (Number's
-#                three single-argument INITs) are read, never ranked again.
-#   20261016.1 — `IrParam.borrow_slot`: the parameter receives a borrow
-#                (`evir/arg_ops.param_is_borrow_slot`), so the argument ownership
-#                op is decided and stamped upstream, not re-derived by a backend.
-#   20261019.0 — the translate-request batch of 2026-10-19, one bump for all of it:
-#                IrAssign.target_type on FOREIGN_TYPE members; Dim.owner; IrVarRef
-#                .module; IrConversionOp fn/ns/module; IrLoop.counter_type; IrSuperInit
-#                target/implicit; method SYMBOLs (IrMethod/IrMethodSig/IrInit.symbol,
-#                IrCreate.init_symbol, MethodId.symbol); catch pads (IrCleanupPad
-#                catches/handler_drops/on_no_match/span/catch_all, IrCatchClause with
-#                its FNV-1a 64 name_hash, IrTry try_id/catch_all, IrRecover
-#                bind_read/span); the program entry (IrModule.main: IrMain, IrMainArgv,
-#                IrReportUncaught); and the C++ names out (IrVarRef/IrLet
-#                flipped_handle, IrVarRef/IrField.symbol; cpp_name and cpp_field gone).
-#   20261021.0 — IDENTITY member lists: `IrField.is_protected`, `IrMethod.is_protected`
-#                (gh #471 — PROTECTED read back as PUBLIC) and `IrMethod.descriptors`
-#                (the descriptor keywords in source order). IDENTITY(dep::T) lists a
-#                dependency type's members from its `.evir`, so both must travel.
-#   20261021.1 — `IrStaticValue(key, value)`: a compile-time-constant value built
-#                once and read by reference (serde design §4.2 A13). `IDENTITY(…)`
-#                lowers to it, so a body that reflects a type carries the node.
-#   20261022.0 — C3-fill: `IrAssign.proven_write` (the cell is written inside storage
-#                `CREATE(n)` reserved, through `_ev_write_proven_at`) and
-#                `IrLoop.fill_after` (the (array, count) whose length is set once the
-#                fill loop ends). The analyzer proves the fill; both must travel so a
-#                backend reading the sidecar emits the same writes.
-#   20261026.0 — `TypeKind` gains NAMESPACE, OPAQUE_DISPATCH and UNKNOWN, the kinds
-#                the analyzer's strict type resolution names (compiler stage
-#                restructure, Phase 8 of 11), and `TypeUniverse.nested_groups`, the
-#                STRUCT/CLASS-nested GROUPs that strict resolution reads; and the
-#                supertype edges (`IrClass.extends` / `.implements`, `IrInterface.extends`)
-#                are minted from the parser's structured refs, so an edge names the bare
-#                parent in its declaring module (`Holder`, not `Holder<int32>`). Enums travel
-#                by name and their member set is part of the schema hash, so a sidecar
-#                from before is refused.
-#   20261027.0 — `ResolvedType.symbol` (a declared type's §9 type symbol) and
-#                `ResolvedType.backing` (the kernel value class behind `number`,
-#                `complex` and `decimal128`), so a reader names a type and finds a
-#                primitive's layout without composing either; and `IrPrimCast`
-#                loses `cast_cpp`, the C++ spelling of its own `type` (translate
-#                requests drop_symbol #5, primitive_backing #2, primcast_cpp).
-#   20261027.1 — a pipe statement states its slots (`IrPipeIf` / `IrPipeWhile`
-#                `slot_types`, `slot_owns`), and an `IrDrop` may name a pipe slot
-#                (`slot_index`, with `var` the pipe temp): an owned `$=` the success
-#                branch does not move is dropped on every exit (translate request
-#                pipe_returned_ownership).
-#   20261028.0 — the symbols a backend reads instead of composing (translate Tier B):
-#                `IrClass` / `IrStruct` .symbol and .drop_symbol, `IrClass` .type_hash
-#                and .backs; `IrPanic` .init_params / .init_symbol; `IrStringLit`,
-#                `IrIndex` and `IrDuplicate` name the INIT, `__op_index__` and `clone`
-#                they call; `IrDrop` .drop_symbol / .drop_dispatch say what a drop
-#                calls (requests create_init_symbol, panic_init_symbol,
-#                string_literal_init, op_index_symbol, duplicate_clone_symbol,
-#                type_descriptor, primitive_backing #1, drop_symbol #1-4).
-#   20261028.1 — a SYNCHRONIZED block states its lock (translate Tier D):
-#                `IrSynchronized` .acquire_symbol / .release_symbol (the target's
-#                `acquire()` / `release()`) and .sync_id, and the new
-#                `IrSynchRelease` stands on every exit from the block and as a row of
-#                every pad inside it (`IrCleanupPad.drops` admits it); an array
-#                literal's owning elements but the last carry a `temp` and are rows
-#                of the statement's pad (requests synchronized_release,
-#                array_literal_unwind).
-#   20261029.0 — a write to an owning UNION arm says it constructs in place
-#                (`IrAssign.init_in_place`): the slot holds no live handle, so a
-#                backend stores without dropping the old bytes (the new opaque and
-#                FormatArgument, formatter-opaque-plan Phase 3). Also in this
-#                format: `IrFormatObject` (a format call's handle argument) and
-#                `IrWhenImplements.test_type` widened to `TypeId | ResolvedType`
-#                (a body generic over the WHEN target carries the type parameter).
-#
-# ── 2026-10-29: THE FORMAT IS ITS SCHEMA HASH — the hand-kept version is retired ──
-# The log above is history. A hand-typed version beside a DERIVED hash was a second
-# name for one fact, kept in step by a pinned table in a test, and the two drifted
-# (2026-10-16, -10-29). The format's identity is now `schema_hash()` alone, which
-# every head seal already carries: a sidecar from another schema is refused by
-# that hash and rebuilt by epm (its dependency check reads the hash). The head
-# token is the bare magic `EVIR`; a head still carrying `EVIR/<date>` is a sidecar
-# from before this change, and is refused by name.
-# DEAD-CANDIDATE 2026-10-29 — the hand-kept version and the domain built from it.
-# EVIR_VERSION = "20261029.0"
-# _DOMAIN = f"ENVZN-EVIR-{EVIR_VERSION}".encode()
+# ── THE FORMAT IS ITS SCHEMA HASH ────────────────────────────────────────────
+# The format's identity is `schema_hash()` alone, which every head seal carries: a
+# sidecar from another schema is refused by that hash and rebuilt by epm (its
+# dependency check reads the hash). A hand-typed version beside a DERIVED hash would
+# be a second name for one fact, and the two would drift. The head token is the bare
+# magic `EVIR`; a head carrying `EVIR/<date>` is from the retired hand-versioned
+# format, and is refused by name.
 _MAGIC = "EVIR"
 _END = "EVIR-END"
 _DOMAIN = b"ENVZN-EVIR"  # domain separation; the digest also binds the schema
@@ -312,12 +221,11 @@ def _type_key(h: object) -> str:
     Fails:   never.
     Errors:  never.
 
-    It used to be `repr(h)`, which carries the compiler's Python IMPORT PATH. Moving
-    a schema class between modules changed the hash with no change to the wire
-    shape, so every staged and published `.evir` was rejected (E9042) until it was
-    re-staged — and the compiler stage restructure moves exactly those classes into
-    `common/` (envzn-internals #370, measured in experiment E4). Where a class LIVES
-    is not part of its shape; its name, its fields and their types are.
+    Not `repr(h)`, which carries the compiler's Python IMPORT PATH: moving a schema
+    class between modules would change the hash with no change to the wire shape, so
+    every staged and published `.evir` would be rejected (E9042) until re-staged.
+    Where a class LIVES is not part of its shape; its name, its fields and their types
+    are.
 
     Bare names are safe because they are unique across the schema: `schema()` keys
     every kind by `__name__` already, and `tests/test_evir_sidecar.py` fails if two
@@ -353,23 +261,22 @@ def schema_hash(sch: dict | None = None) -> str:
     RE-TYPED changes it, and a `.evir` written under an older shape is HARD-REJECTED
     rather than silently misread. The node set may therefore keep moving.
 
-    ── WHY TYPES AND ENUMS ARE IN THE HASH (added 2026-09-05) ────────────────────
+    ── WHY TYPES AND ENUMS ARE IN THE HASH ────────────────────
     They were not, and the docstring claimed "re-typed" anyway. Measured: changing
     `MoveFact.reason` from `str` to `int` left the hash BYTE-IDENTICAL, and no enum
     appeared in `schema()` at all. That is not cosmetic — `_Codec.dec` dispatches
     ENTIRELY on the annotation, so a field's TYPE is exactly what decides how its
     bytes are read. It was the one input the hash ignored.
 
-    It became load-bearing when `compiler_fp` was demoted to provenance
-    (evir-sidecar-design.md §5.1): `schema_hash` is now the sole HARD gate on
-    decodability, so it has to actually answer that question.
+    It is load-bearing because `compiler_fp` is provenance only: `schema_hash` is the
+    sole HARD gate on decodability, so it has to actually answer that question.
     """
     sch = sch or schema()
     parts = []
     for k, v in sorted(sch.items()):
         fields, hints = v[1], v[2]
         # field ORDER is the wire layout (positional arrays), so it is preserved
-        # here; only the enum member set is sorted (§_enum_shapes).
+        # here; only the enum member set is sorted (see `_enum_shapes`).
         sig = ",".join(f"{f}:{_type_key(hints.get(f))}" for f in fields)
         parts.append(f"{k}:{sig}")
     for name, members in _enum_shapes():
@@ -389,12 +296,12 @@ def compiler_fingerprint() -> str:
     Fails:   skips a file that cannot be read (an OSError, a race).
     Errors:  never.
 
-    CONTENT-ADDRESSED, not git-addressed. The first cut derived this from
-    `compiler_provenance()` (version + git commit + dirty), and that keyed on the WRONG
-    THING — the git provenance of the compiler's FOLDER. `compiler-development/` is
-    gitignored, so the DEV and PROD copies got DIFFERENT fingerprints even when their
-    source was byte-identical, and a DEV build would reject a PROD-written sidecar it
-    was perfectly able to read. Location is not behaviour.
+    CONTENT-ADDRESSED, not location-addressed. A fingerprint drawn from the
+    version-control state of the compiler's FOLDER keys on the WRONG THING:
+    `compiler-development/` is not under version control, so the DEV and PROD copies
+    would get DIFFERENT fingerprints even when their source is byte-identical, and a DEV
+    build would reject a PROD-written sidecar it is perfectly able to read. Location is
+    not behaviour.
 
     A fingerprint should identify what the compiler DOES. So it is the hash of the
     compiler's own source: same source ⇒ same fingerprint, wherever it lives; any
@@ -415,7 +322,7 @@ def compiler_fingerprint() -> str:
     for f in sorted(root.rglob("*.py")):
         rel = f.relative_to(root)
         # `compiler/<pkg>.pre-<tag>/` pre-edit snapshots are dead weight nothing
-        # imports (bin/CLAUDE.md "Snapshot etiquette"). Hashing one would move the
+        # imports. Hashing one would move the
         # fingerprint — invalidating every `.evir` — without moving BEHAVIOUR.
         if any(".pre-" in part for part in rel.parts):
             continue
@@ -448,8 +355,8 @@ def _unwrap_optional(t):
 
 
 # What the codec derives from an annotation depends on the annotation alone, and the
-# same few hundred annotations are asked about millions of times per kernel decode
-# (2026-11-17, compiler-happy-path-performance-review.md finding 5). Each is derived
+# same few hundred annotations are asked about millions of times per kernel decode.
+# Each is derived
 # once and remembered. An unhashable annotation is derived every time, as before.
 _DECODE_PLAN: dict = {}
 _ELEMENT_PLAN: dict = {}
@@ -497,7 +404,7 @@ def _stable_key(x):
     Enum member or a frozen dataclass is stable across processes; its *hash* is not
     (Enum.__hash__ is identity-based; str hashing is per-process randomized).
 
-    `repr` alone was not enough (#76 Phase 4): a frozen dataclass that NESTS a
+    `repr` alone is not enough: a frozen dataclass that NESTS a
     set — a `MethodId` whose params are `ResolvedType`s carrying `adjectives`
     frozensets — reprs that set in hash order. So the key is the repr of a
     canonical form, with every set sorted by its members' own keys.
@@ -596,7 +503,7 @@ class _Codec:
         if _is_dataclass(v) and not isinstance(v, type):
             # The `.evir` is MODULE-RELATIVE: an absolute span file is written relative
             # to the module's source root as the span is encoded (`span_base`). A bare
-            # name is left alone: it names no machine (gh #525).
+            # name is left alone: it names no machine.
             if (
                 self.span_base is not None
                 and type(v) is _nodes.Span
@@ -714,11 +621,10 @@ class _Codec:
         if t is not None and isinstance(t, type) and issubclass(t, enum.Enum):
             return t[self.atoms[v]]
         if t is bool:
-            # REJECT, do not COERCE. `bool(v)` accepted anything truthy, so a
-            # corrupt slot was LAUNDERED INTO `True` before validation could
-            # see it — `bool("NOT-A-BOOL") is True`. Found 2026-09-05 while
-            # writing T4's negative case, which is the argument for negative
-            # cases: the positive path had been green throughout.
+            # REJECT, do not COERCE. `bool(v)` accepts anything truthy, so a
+            # corrupt slot would be LAUNDERED INTO `True` before validation could
+            # see it — `bool("NOT-A-BOOL") is True`. Only a negative case shows
+            # it: the positive path is green either way.
             #
             # This is the trust boundary. A file's claim is checked here, never
             # normalised. (`int` needs no equivalent: its non-str fallthrough
@@ -752,15 +658,14 @@ class _Codec:
             # `tuple[X, ...]` (homogeneous, what the IR uses nearly everywhere)
             # has args == (X, Ellipsis) and every slot is an X. `tuple[A, B, C]`
             # does NOT: each slot has its own annotation. Applying args[0] to
-            # every position — which this did — is silent corruption, because
+            # every position is silent corruption, because
             # ENCODING is value-directed and succeeds while DECODING is
             # annotation-directed and returns the wrong type with no error.
             #
-            # Measured on `facts.moves: Mapping[tuple[MethodId, int, str], ...]`:
-            # the key `(mid, 3, "myVar")` round-tripped as `(mid, 3, 3)` — the
-            # `str` slot came back as an atom INDEX. The defect has been latent
-            # since the field was declared and is inert only because
-            # `facts_build` returns `{}`; §4 of the sidecar design fills it.
+            # On `facts.moves: Mapping[tuple[MethodId, int, str], ...]` the key
+            # `(mid, 3, "myVar")` would round-trip as `(mid, 3, 3)` — the `str`
+            # slot coming back as an atom INDEX — and stay unseen while
+            # `facts_build` returns `{}`.
             if origin is tuple and args and args[-1] is not Ellipsis and len(args) == len(v):
                 return tuple(self.dec(x, a) for x, a in zip(v, args))
             el = args[0] if args else None
@@ -839,11 +744,10 @@ def encode(
     c = _Codec(sch, span_base)
     tree = c.enc(root, _module.IrModule)
     c.span_base = None
-    # AnalysisFacts travels TOO. It is empty today (facts_build returns {}), which is
-    # exactly why its absence went unnoticed — but Step 3 needs it: `instantiations`
-    # seeds the monomorphizer and `guarantors` feeds the lifetime walk. Adding the slot
-    # now is FREE (nothing to migrate); adding it later is a schema_hash break that
-    # invalidates every artifact in existence.
+    # AnalysisFacts travels TOO. It is empty today (facts_build returns {}), but the slot
+    # is needed: `instantiations` seeds the monomorphizer and `guarantors` feeds the
+    # lifetime walk. Adding the slot now is FREE (nothing to migrate); adding it later is
+    # a schema_hash break that invalidates every artifact in existence.
     facts_tree = c.enc(facts if facts is not None else _facts.AnalysisFacts(), _facts.AnalysisFacts)
     return json.dumps(
         {"atoms": c.atoms, "tree": tree, "facts": facts_tree},
@@ -889,8 +793,8 @@ def _digest(schema_h: str, compiler_fp: str, body: bytes, module_name: str) -> s
     Fails:   never.
     Errors:  never.
 
-    The module name is bound too (#76 Phase 4): left outside the digest, a
-    sidecar renamed in its head seal verified clean as another module's.
+    The module name is bound too: left outside the digest, a
+    sidecar renamed in its head seal would verify clean as another module's.
     """
     h = hashlib.sha256()
     h.update(_DOMAIN)
@@ -1000,7 +904,7 @@ def validate_structure(
     facts: "_facts.AnalysisFacts | None" = None,
 ) -> None:
     """Does:    checks a decoded module and its facts for structural sanity: THE TRUST BOUNDARY —
-             the reason Step 2 is not just `json.loads`.
+             the reason reading is not just `json.loads`.
     When:    read_evir, after the seals; SidecarIndex.open, once per artifact (a PASS is cached).
     Expects: root: the decoded IrModule. module_name: the module the seal names. sch: the schema,
              or None to compute it. facts: the decoded AnalysisFacts, or None to skip them.
@@ -1018,7 +922,7 @@ def validate_structure(
     FILE rather than proven. That is a strictly larger hole than `.headers`, which at
     least goes through the parser.
 
-    The seals (§read_evir) prove the bytes are the bytes the writer wrote. They prove
+    The seals (see `read_evir`) prove the bytes are the bytes the writer wrote. They prove
     NOTHING about whether those bytes describe a sane IR — a well-sealed file can still
     be structurally garbage, and this artifact feeds the MEMORY-SAFETY WALK. A body that
     decodes to something subtly wrong would not crash; it would quietly hand the walk a
@@ -1077,12 +981,11 @@ def validate_structure(
 
     check(root, "root")
 
-    # ── THE FACTS BLOCK CROSSES THE SAME BOUNDARY (added 2026-09-05) ──────────
+    # ── THE FACTS BLOCK CROSSES THE SAME BOUNDARY ──────────
     # `read_evir` validated `mod` and returned `fct` UNTOUCHED. Harmless only
-    # while facts were empty — `facts_build` returns `{}` — but §4 of the sidecar
-    # design fills them, and §3.1's tier model makes `contract(mid)` the
-    # MOST-TAKEN path. The fastest path would have been the one with no
-    # conformance check at all.
+    # while facts are empty — `facts_build` returns `{}` — but once filled, the
+    # sidecar's tier model makes `contract(mid)` the MOST-TAKEN path, and the
+    # fastest path must not be the one with no conformance check at all.
     #
     # This could not be turned on before the positional-tuple fix above: `_type_ok`
     # shared `dec`'s args[0]-for-every-slot defect, so it REJECTED correct
@@ -1135,13 +1038,11 @@ def normalize_spans(root: _module.IrModule) -> _module.IrModule:
       * INFORMATION LEAK — the artifact embeds the developer's home directory.
 
     The prefix is DERIVED, not configured: `span_base`, the common ancestor directory of the
-    module's own source files, read off its top-level declarations (2026-11-17). Until then
-    it was the ancestor of EVERY span in the tree, found by walking it, and that broke
-    silently for every module but the kernel: a kernel template's body carries a BARE file
-    name (`Array.ev`, gh #525), the mix of relative and absolute paths made
-    `os.path.commonpath` raise, and the function returned the tree unchanged, so every
-    module's `.evir` shipped the developer's absolute paths. A relative (bare) span file is
-    now left as it is; it names no machine. That needs no external knowledge, is
+    module's own source files, read off its top-level declarations — not the ancestor of
+    EVERY span in the tree: a kernel template's body carries a BARE file name (`Array.ev`),
+    and the mix of relative and absolute paths makes `os.path.commonpath` raise, which would
+    leave every module's `.evir` shipping the developer's absolute paths. A relative (bare)
+    span file is left as it is; it names no machine. That needs no external knowledge, is
     deterministic, and preserves the module's internal structure (`src/JsonReader.ev` stays
     `src/JsonReader.ev`) while the machine-specific head is gone.
 
@@ -1184,60 +1085,6 @@ def normalize_spans(root: _module.IrModule) -> _module.IrModule:
         return o
 
     return rewrite(root)
-    # DEAD-CANDIDATE 2026-11-17 — the whole-tree `collect` walk that found the base, and
-    # the rewrite that gave up on a mix of relative and absolute paths (see docstring).
-    # Replaced by `span_base`. Remove after a clean full-suite run.
-    #     files = set()
-    #
-    #     def collect(o):
-    #         if isinstance(o, _nodes.Span):
-    #             if o.file:
-    #                 files.add(o.file)
-    #             return
-    #         if dataclasses.is_dataclass(o) and not isinstance(o, type):
-    #             for f in dataclasses.fields(o):
-    #                 collect(getattr(o, f.name, None))
-    #         elif isinstance(o, (list, tuple, set, frozenset)):
-    #             for x in o:
-    #                 collect(x)
-    #         elif isinstance(o, dict):
-    #             for k, v in o.items():
-    #                 collect(k)
-    #                 collect(v)
-    #
-    #     collect(root)
-    #     if not files:
-    #         return root
-    #     import os
-    #     try:
-    #         base = os.path.commonpath([os.path.dirname(f) or "." for f in files])
-    #     except ValueError:                       # mixed absolute/relative — leave them alone
-    #         return root
-    #
-    #     def rewrite(o):
-    #         if isinstance(o, _nodes.Span):
-    #             if not o.file:
-    #                 return o
-    #             try:
-    #                 rel = os.path.relpath(o.file, base)
-    #             except ValueError:               # pragma: no cover — different drive (win)
-    #                 return o
-    #             return dataclasses.replace(o, file=rel)
-    #         if dataclasses.is_dataclass(o) and not isinstance(o, type):
-    #             return dataclasses.replace(
-    #                 o, **{f.name: rewrite(getattr(o, f.name))
-    #                       for f in dataclasses.fields(o)})
-    #         if isinstance(o, tuple):
-    #             return tuple(rewrite(x) for x in o)
-    #         if isinstance(o, list):
-    #             return [rewrite(x) for x in o]
-    #         if isinstance(o, (set, frozenset)):
-    #             return type(o)(rewrite(x) for x in o)
-    #         if isinstance(o, dict):
-    #             return {k: rewrite(v) for k, v in o.items()}
-    #         return o
-    #
-    #     return rewrite(root)
 
 
 def span_base(root: _module.IrModule) -> "str | None":
@@ -1256,8 +1103,7 @@ def span_base(root: _module.IrModule) -> "str | None":
     The same rule `headers_writer._source_base`, `builder._module_source_base` and
     `facts_build._module_relative` apply to the paths they publish. It reads a few
     hundred declarations, not the tree: every source file declares at least one, so
-    their files are the module's absolute span files (experiment S1b, 2026-11-17: equal
-    on the kernel and seven modules).
+    their files are the module's absolute span files.
     """
     files: set = set()
 
@@ -1347,7 +1193,7 @@ def assert_own_declarations_only(root: _module.IrModule, module_name: str) -> No
     Expects: root: the IrModule about to be written. module_name: the module it is for.
     Returns: nothing.
     Mutates: nothing.
-    Fails:   never quietly; it fails CLOSED on a blank module (#76 Phase 4), which is not
+    Fails:   never quietly; it fails CLOSED on a blank module, which is not
              "probably mine" but the one value that proves nothing.
     Errors:  EvirFormatError when a declaration's TypeId has a BLANK module (E9061 in
              verify/type_id_modules.py names it in a real build; this guard keeps the
@@ -1362,17 +1208,16 @@ def assert_own_declarations_only(root: _module.IrModule, module_name: str) -> No
 
     Today that holds by CONTAINMENT (build_ir keeps `root` and `deps` apart, and only
     `root` is written). This turns the convention into a CHECKED INVARIANT, because the
-    moment the Step-2 reader starts overlaying dep bodies in memory, one careless splice
+    moment a reader overlays dep bodies in memory, one careless splice
     into `root` would silently poison every subsequent `.evir` — and a poisoned sidecar
     feeds the memory-safety walk.
 
-    Enforceable only because `TypeId.module` is now populated. It was `None` everywhere
-    until 2026-07-13, which made TypeId's own promise ("two same-named types from
-    different modules never collide") false.
+    Enforceable because `TypeId.module` is populated; without it TypeId's own promise
+    ("two same-named types from different modules never collide") would be false.
     """
     foreign, blank = [], []
     for tid, want in _owned_declaration_ids(root, module_name):
-        # FAIL CLOSED on a blank module (#76 Phase 4): it is not "probably mine" —
+        # FAIL CLOSED on a blank module: it is not "probably mine" —
         # it is the one value that proves nothing. It is a different defect from a
         # re-export, so it gets its own message: E9061 (verify/type_id_modules.py)
         # names the node in a real build, and this guard keeps the artifact from
@@ -1439,9 +1284,8 @@ def seal(
     sch = sch or schema()
     assert_own_declarations_only(root, module_name)  # the provenance invariant
     # Machine-specific paths are stripped AS THE TREE IS WRITTEN: `encode` writes each
-    # absolute span file relative to `span_base`. Until 2026-11-17 a separate
-    # `normalize_spans` walked the tree to find the base and then rebuilt the whole tree
-    # to rewrite it (8.9 s of a 79 s kernel build), before `encode` walked it a third time.
+    # absolute span file relative to `span_base`, so no separate pass rebuilds the whole
+    # tree to rewrite them before `encode` walks it.
     plain = encode(root, sch, facts, span_base=span_base(root))
     # COMPRESS-THEN-SEAL. The seal covers the COMPRESSED bytes so a reader
     # authenticates before it inflates — a decompression bomb is a cheap, real
@@ -1502,7 +1346,7 @@ class SealHeader:
     body_len: int
     digest: str
     enc: str | None = None
-    # `ir=` — the narrow stamping fingerprint (design §5.1). ABSENT on artifacts
+    # `ir=` — the narrow stamping fingerprint. ABSENT on artifacts
     # written before it existed, which is why the reader falls back to the
     # `compiler_fp` check rather than trusting an unstamped file.
     ir_fp: str | None = None
@@ -1516,14 +1360,13 @@ def parse_head(head: bytes, path: object = "<bytes>") -> SealHeader:
              absent.
     Mutates: nothing.
     Fails:   never quietly.
-    Errors:  EvirFormatError for a head in the retired dated format (`EVIR/<date>`, before
-             2026-10-29), a head with fewer than six fields or the wrong magic, or a length that
-             is not a number.
+    Errors:  EvirFormatError for a head in the retired dated format (`EVIR/<date>`), a head with
+             fewer than six fields or the wrong magic, or a length that is not a number.
     """
     hp = head.decode("utf-8", "replace").split()
     if hp and hp[0].startswith(f"{_MAGIC}/"):
-        # A head from before 2026-10-29, when the format carried a hand-kept
-        # version: every such sidecar predates the schema-hash identity.
+        # A head from the format that carried a hand-kept version: every such
+        # sidecar predates the schema-hash identity.
         raise EvirFormatError(
             f"{path}: written in the retired dated .evir format {hp[0].split('/', 1)[1]}; "
             f"this compiler names a format by its schema hash ({schema_hash()}) — "
@@ -1639,8 +1482,8 @@ def split_sealed(raw: bytes, path: object = "<bytes>") -> tuple[bytes, bytes, by
     # The old newline-split reader caught an APPEND for free: extra content
     # changed `len(body)` and failed the length check. Length-prefixed reading
     # takes exactly `body_len` bytes and would happily ignore anything after the
-    # tail — so the append attack, which §4.1 of the design explicitly claims to
-    # catch, has to be re-asserted here. Caught by the tamper suite the moment the
+    # tail — so the append attack, which the seals claim to catch, has to be
+    # re-asserted here. Caught by the tamper suite the moment the
     # framing changed, which is why that suite exists.
     trailing = rest[1 + len(tail) :]
     if trailing not in (b"", b"\n"):
@@ -1655,9 +1498,8 @@ def read_evir(
              validates its structure.
     When:    roundtrip_check; translate/adapters/evir.decode_evir; tests. A module build opens a
              dependency through SidecarIndex.open instead.
-    Expects: path: the `.evir` file. compiler_fp: accepted but unused while fingerprint
-             enforcement is disabled (the DEAD-CANDIDATE 2026-09-11 block, until Phase 7). sch:
-             the schema, or None to compute it.
+    Expects: path: the `.evir` file. compiler_fp: accepted but unused: fingerprints are
+             stamped, not enforced. sch: the schema, or None to compute it.
     Returns: `(IrModule, AnalysisFacts)`.
     Mutates: nothing.
     Fails:   never quietly; every failure is FATAL.
@@ -1695,59 +1537,14 @@ def read_evir(
             f"{path}: EvIR schema mismatch — file {sh}, this compiler {want}. "
             f"The node set changed; rebuild the dependency."
         )
-    # ── PROVENANCE: `ir_fp` HARD-REJECTS; `compiler_fp` is informational ──────
+    # ── PROVENANCE: the fingerprints are stamped, not enforced ─────────────────
     #
-    # `compiler_fp` hashes the WHOLE compiler, so a reworded diagnostic rejects
-    # every sidecar in existence — 1,154 invalidating commits since 2026-05-01
-    # where only 227 could change what an `.evir` CONTAINS. Under a mandatory
-    # load that over-rejection stops being a rebuild prompt and becomes a build
-    # failure.
-    #
-    # `ir_fp` is the narrow replacement: the files that write a field the walk
-    # TRUSTS. It is the gate because 173 of those 227 commits left `schema_hash`
-    # byte-identical — a stamping rule moved and no shape hash could see it.
-    #
-    # FALLBACK, NOT A HOLE. An artifact written before `ir_fp` existed carries no
-    # `ir=` token, and demoting `compiler_fp` unconditionally would leave exactly
-    # those files with no provenance gate at all. So absence keeps the old check,
-    # and the fallback retires itself as the world is rebuilt.
-    # DEAD-CANDIDATE 2026-09-11 — FINGERPRINT ENFORCEMENT DISABLED UNTIL PHASE 7
-    # (Brian). Not dead code: deliberately inert. The WRITER still stamps `ir_fp`
-    # and `compiler_fp` on every file; nothing rejects on them.
-    #
-    # WHY IT IS OFF. Enforcing here was specified WRONG — as an ABSOLUTE check
-    # ("does this artifact match the compiler running right now?") rather than the
-    # RELATIONAL one it should be ("do the artifacts in this build agree with each
-    # other?"). Under the absolute reading the running compiler is the reference
-    # point, so every compiler change makes every existing artifact wrong by
-    # definition. It stopped being a consistency check and became an assertion that
-    # the compiler may never change — which is exactly what it did: a DEV tree could
-    # not read PROD-staged artifacts, so every pre-promote gate failed and compiler
-    # development was bricked.
-    #
-    # AND THERE IS NOTHING YET TO PROTECT. `.evir` has no consumer — the walk still
-    # sees 0 dep bodies while the sidecar holds 893. Guarding an unused channel cost
-    # more than the channel was worth.
-    #
-    # Phase 7 restores it, with the two-axis rule: SCHEMA mismatch errors only under
-    # `-prod` and warns otherwise; COMPILER VERSION mismatch warns in every posture.
-    # See the plan's Phase 7 section for the full specification.
-    #
-    # The SEAL, the DIGEST and the SCHEMA check below are UNAFFECTED and stay fatal:
-    # those are integrity, not fingerprint.
-    #
-    # _file_ir = h.ir_fp
-    # if _file_ir:
-    #     _want_ir = ir_fingerprint_cached()
-    #     if _file_ir != _want_ir:
-    #         raise EvirFormatError(
-    #             f"{path}: IR-stamping mismatch — file {_file_ir}, this compiler "
-    #             f"{_want_ir}. A rule that stamps the IR changed; rebuild the "
-    #             f"dependency.")
-    # elif fp != compiler_fp:
-    #     raise EvirFormatError(
-    #         f"{path}: compiler mismatch — file {fp}, this compiler {compiler_fp}. "
-    #         f"Rebuild the dependency (pre-ir_fp artifact).")
+    # The writer stamps `ir_fp` (the files that write a field the walk trusts) and
+    # `compiler_fp` (the whole compiler) on every file; nothing here rejects on either.
+    # Checked ABSOLUTELY ("does this artifact match the compiler running right now?"),
+    # every compiler change would make every existing artifact wrong, and a DEV tree
+    # could not read PROD-staged artifacts. The SEAL, the DIGEST and the SCHEMA check
+    # stay fatal: those are integrity, not fingerprint.
     if _digest(sh, fp, body, _mod) != dg:
         raise EvirFormatError(f"{path}: DIGEST MISMATCH — the body was modified.")
 
@@ -1791,7 +1588,7 @@ def first_difference(a, b, path: str = "root") -> str | None:
         return f"{path}: type {type(a).__name__} != {type(b).__name__}"
     if dataclasses.is_dataclass(a) and not isinstance(a, type):
         for f in dataclasses.fields(a):
-            # TRANSIENT fields are not on the wire BY DESIGN — `_SCHEMA` above
+            # TRANSIENT fields are not on the wire BY DESIGN — `schema()` above
             # skips them, so the reader legitimately reconstructs them as None.
             # Comparing them here asks the codec to preserve something it was
             # deliberately never given, and the answer is a guaranteed false

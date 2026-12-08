@@ -1,6 +1,6 @@
 {
   "name": "epm",
-  "version": "4.0.1+82",
+  "version": "4.0.4+85",
   "target": "executable",
   "entrypoint": {
     "start": "epm::Main::start",

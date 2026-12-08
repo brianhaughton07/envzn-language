@@ -5,8 +5,7 @@
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
 #
-# LENS_LOWERING_DESIGN.md Phase 2 (§2.5, §6.2, Q22; the C++ shape ruled 2026-11-09):
-# a parent class or an interface is a LENS on the object, never a vtable. A call
+# A parent class or an interface is a LENS on the object, never a vtable. A call
 # through a lens is a `switch` on the object's tag in a DISPATCHER that every module
 # DECLARES and only the EXECUTABLE DEFINES, over its closed world (Option A).
 #
@@ -25,6 +24,7 @@
 # Dispatcher names are a pure function of the owner's type symbol and the method's
 # symbol (X19 withdrawn: names come from the Envzn mangling), so every module
 # computes the same name alone.
+# ────────────────────────────────────────────────────────────────────────────
 from __future__ import annotations
 
 import re
@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 from compiler.common.instance_names import _parse_symbol, instance_identifier
 from compiler.common.method_symbol import type_symbol
 
-# A dispatcher's NAME moved to `common/dispatch_names` (2026-11-12, LLVM_EMIT_WORKLIST B11): the
+# A dispatcher's NAME moved to `common/dispatch_names` (LLVM_EMIT_WORKLIST B11): the
 # LLVM backend names the same dispatchers and must not import this backend. Re-exported, so every
 # `dispatch.<name>` caller is unchanged.
 from compiler.common.dispatch_names import (  # noqa: F401
@@ -54,84 +54,32 @@ else:
     _MixinBase = object
 
 
-# DEAD-CANDIDATE 2026-11-12 — moved verbatim to common/dispatch_names.py (B11) and
-# re-exported above. Remove after a clean full run:
-# def _fnv64(text: str) -> int:
-#     h = _FNV64_OFFSET
-#     for b in text.encode("utf-8"):
-#         h = ((h ^ b) * _FNV64_PRIME) & 0xFFFFFFFFFFFFFFFF
-#     return h
-#
-#
-# _IDENT_AT = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*::)?(_EV_I[A-Za-z0-9_]*)")
-#
-#
-# def unrename(text: str) -> str:
-#     """`text` with every embedded §9.1 instance identifier (and the `Home::` a
-#     renamed unit may qualify it with) decoded back to its §9 symbol. The renamed
-#     view (`cxx_emit/instances.py`) rewrites every string it carries, symbols
-#     included; a dispatcher's NAME must come out the same in every module, renamed
-#     view or not, so names are always built from the symbols as written."""
-#     out, i = [], 0
-#     for m in _IDENT_AT.finditer(text):
-#         run = m.group(1)
-#         best = None
-#         for k in range(len(run), 5, -1):          # the LONGEST prefix that decodes
-#             try:
-#                 best = (symbol_of_identifier(run[:k]), k)
-#                 break
-#             except (ValueError, IndexError):
-#                 continue
-#         if best is None:
-#             continue
-#         out.append(text[i:m.start()])
-#         out.append(best[0])
-#         i = m.start(1) + best[1]
-#     out.append(text[i:])
-#     return "".join(out)
-#
-#
-# def owner_symbol(node) -> str:
-#     """The §9 type symbol of a class or interface (`ENVZN:Array[ENVZN:String]`),
-#     decoded from the renamed view's identifier when it carries one."""
-#     sym = getattr(node, "symbol", None)
-#     if sym:
-#         return unrename(sym)
-#     name = node.id.name
-#     if looks_like_identifier(name):
-#         return symbol_of_identifier(name)
-#     return type_owner_symbol(node.id)
-#
-#
-# def looks_like_identifier(name: str) -> bool:
-#     return name.startswith("_EV_I")
-#
-#
-# def method_sym(m, node) -> str:
-#     """The method's symbol (constitution II.D(c)), as stamped, else computed alike."""
-#     if getattr(m, "symbol", None):
-#         return unrename(m.symbol)
-#     returns = [m.return_type] + [p.type for p in (m.extra_returns or ())]
-#     return method_symbol(node.id, m.name, [p.type for p in m.params], returns)
-#
-#
-# def dispatcher_name(osym: str, member: str, msym: str, form: "str | None" = None) -> str:
-#     """`_EV_D<owner>_<member>[_<form>]_<hash>` — the owner's §9.1 encoding, the
-#     member, a mirror form (`c`/`m`), and FNV-1a 64 of the method symbol, which
-#     separates overloads."""
-#     ident = instance_identifier(osym)[len("_EV_I"):]
-#     tag = f"_{form}" if form else ""
-#     return f"_EV_D{ident}_{member}{tag}_{_fnv64(msym + '#' + (form or '')):016x}"
-
-
 def cxx_namespace(osym: str) -> str:
-    """The namespace a type is emitted in: its module, or for an instance its
-    template's home (`ENVZN::_EV_IM5ENVZN5ArrayAM…`)."""
+    """Does:    names the C++ namespace a type is emitted in: its module, or for a template
+             instance its template's home (`ENVZN::_EV_IM5ENVZN5ArrayAM…`).
+    When:    DispatchMixin.emit_dispatch_definitions, qualifying a dispatcher's alias and a
+             case's body function, and shell's IrEmitter._emit_main.
+    Expects: osym: a type symbol (`ENVZN:Array[ENVZN:String]`).
+    Returns: the module part of the parsed symbol.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; _parse_symbol's error on a malformed symbol propagates.
+    """
     return _parse_symbol(osym)[0]
 
 
 def cxx_qualified(osym: str, singleton: bool = False) -> str:
-    """The type's fully qualified C++ name, from its symbol."""
+    """Does:    spells a type's fully qualified C++ name from its symbol.
+    When:    DispatchMixin.emit_dispatch_definitions (each case's cast and declarer, and
+             each drop case), and decl_class's DeclClassMixin._lens_set_line.
+    Expects: osym: a type symbol. singleton: True when the type is a SINGLETON CLASS,
+             emitted under its `_`-prefixed name.
+    Returns: `::<module>::<instance identifier>` for a template instance, else
+             `::<module>::<name>` (`::<module>::_<name>` for a singleton).
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; _parse_symbol's error on a malformed symbol propagates.
+    """
     module, name, args, _ = _parse_symbol(osym)
     if args:
         return f"::{module}::{instance_identifier(osym)}"
@@ -144,33 +92,76 @@ from compiler.evir.lens import is_dispatched, is_object_class, is_tagged_class  
 
 
 def body_name(name_cpp: str) -> str:
+    """Does:    names the C++ member that holds a dispatched method's body, `_ev_<m>`, since
+             `m` itself becomes the non-virtual entry.
+    When:    decl_method's DeclMethodMixin.emit_method, call_core's
+             _emit_call_raw_nonforeign, and in this file _dispatch_call and
+             emit_dispatch_definitions.
+    Expects: name_cpp: the method's C++ name.
+    Returns: `_ev_` + the name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return f"_ev_{name_cpp}"
 
 
 def slot_key(m) -> str:
-    """A method's slot as text: its name and its parameters' type symbols. An
-    override fills its parent's slot, so a slot names the same function whichever
-    class's body fills it (`evir/flatten._key`)."""
+    """Does:    spells a method's slot as text: its name and its parameters' type symbols.
+             An override fills its parent's slot, so a slot names the same function
+             whichever class's body fills it (`evir/flatten._key`).
+    When:    function_name and super_helper_name, hashing the slot into a name, and
+             call_core's _emit_call_raw_nonforeign, matching a call to a flattened slot.
+    Expects: m: an IrMethod (or signature) with `name` and `params`.
+    Returns: `name(sym,sym,…)` with every embedded instance identifier decoded back
+             to its symbol, and "?" for a parameter with no type.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    A renamed instance view spells its types as instance identifiers; they are decoded so
+    the declaring module and a dispatcher's executable name one function.
+    """
     params = ",".join(type_symbol(p.type) if p.type is not None else "?" for p in m.params)
-    # A renamed instance view spells its types as §9.1 identifiers; decode them,
+    # A renamed instance view spells its types as instance identifiers; decode them,
     # so the declaring module and a dispatcher's executable name one function.
     # (A renamed type's symbol is `<module>:_EV_I…`; the identifier names its own home.)
     return unrename(re.sub(r"\b\w+:(?=_EV_I)", "", f"{m.name}({params})"))
 
 
 def function_name(osym: str, m, form: "str | None" = None) -> str:
-    """`_EV_F<owner>_<member>[_<form>]_<hash>` — a class method as the free
-    function it lowers to (LENS_LOWERING_DESIGN §2.7, Phase 3): `self` is its first
-    parameter. Named like a dispatcher (`dispatcher_name`), from the owner's §9.1
-    encoding and FNV-1a 64 of its slot, so every module computes the same name."""
+    """Does:    names a class method as the free function it lowers to,
+             `_EV_F<owner>_<member>[_<form>]_<hash>`:
+             `self` is its first parameter.
+    When:    decl_method's emit_method (defining it), call_free (_slot_callee,
+             _call_by_name, _iface_call_on), call_core's _emit_call_raw_nonforeign,
+             decl_interface_enum's emit_interface, and emit_dispatch_definitions.
+    Expects: osym: the owner's type symbol. m: the method. form: a mirror-accessor
+             form (`c` / `m`), or None.
+    Returns: the name, built like dispatcher_name from the owner's encoded symbol and the
+             FNV-1a 64 hash of its slot_key plus the form, so every module computes the
+             same name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     ident = instance_identifier(osym)[len("_EV_I") :]
     tag = f"_{form}" if form else ""
     return f"_EV_F{ident}_{m.name}{tag}_{_fnv64(slot_key(m) + '#' + (form or '')):016x}"
 
 
 def super_helper_name(osym: str, owner_sym: str, m) -> str:
-    """`_EV_F<class>_S<owner>_<member>_<hash>` — `owner`'s body of `m`, kept in
-    `class` because an override there SUPER-calls it (§2.4)."""
+    """Does:    names `owner`'s body of `m` as kept in `class`, because an override there
+             SUPER-calls it: `_EV_F<class>_S<owner>_<member>_<hash>`.
+    When:    decl_class's DeclClassMixin.emit_class (defining the helper) and call_core's
+             _emit_call_raw_nonforeign (calling it).
+    Expects: osym: the class's type symbol. owner_sym: the ancestor's symbol. m: the
+             method.
+    Returns: the name, hashed from the method's slot_key.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     ident = instance_identifier(osym)[len("_EV_I") :]
     oident = instance_identifier(owner_sym)[len("_EV_I") :]
     return f"_EV_F{ident}_S{oident}_{m.name}_{_fnv64(slot_key(m) + '#'):016x}"
@@ -182,7 +173,17 @@ class DispatchMixin(_MixinBase):
     _pending_dispatch_decls: list
 
     def _param_type(self, p) -> str:
-        """`_param(p)` without the name — the parameter's C++ type alone."""
+        """Does:    renders a parameter's C++ type alone: `_param(p)` without the name.
+        When:    decl_method's emit_method and decl_interface_enum's emit_interface, building
+                 an owed dispatcher declaration; call_core's _emit_args, testing for a
+                 pointer parameter.
+        Expects: p: an IrParam.
+        Returns: the declaration text with the trailing name and whitespace removed.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  AssertionError when the declaration does not end with the parameter's name:
+                 a compiler bug, never a user error.
+        """
         decl = self._param(p)
         name = p.name
         assert decl.endswith(name), (decl, name)
@@ -199,12 +200,31 @@ class DispatchMixin(_MixinBase):
         dname: "str | None",
         tmpl_kw: str = "",
     ) -> str:
-        """`m` as an ENTRY: call the dispatcher with `this`, or (dname None, a FINAL
-        class) the body directly."""
+        """Does:    emits a dispatched method `m` as an inline ENTRY whose body calls the
+                 dispatcher with `this`, or (dname None, a FINAL class) the body directly.
+        When:    decl_method's emit_method, for a dispatched method defined in the class.
+        Expects: ret: the C++ return type. name_cpp: the method's C++ name. params: the
+                 parameter list text. const_kw: " const" or "". args: the parameter names.
+                 dname: the dispatcher's name, or None. tmpl_kw: a template prefix, or "".
+        Returns: the one-line definition, `ret name(params) const { return <call>; }`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         call = self._dispatch_call(name_cpp=name_cpp, args=args, dname=dname)
         return f"{tmpl_kw}    {ret} {name_cpp}({params}){const_kw} {{ return {call}; }}"
 
     def _dispatch_call(self, *, name_cpp: str, args: list, dname: "str | None") -> str:
+        """Does:    spells an entry's call: the dispatcher with `this` first, or (dname None)
+                 the `_ev_<m>` body on this object, each argument perfect-forwarded.
+        When:    _dispatch_entry and _dispatch_entry_def.
+        Expects: name_cpp: the method's C++ name. args: the parameter names. dname: the
+                 dispatcher's name, or None for a FINAL class.
+        Returns: the call expression text.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         fwd = [f"std::forward<decltype({a})>({a})" for a in args]
         if dname is None:
             return self._this_call(body_name(name_cpp), ", ".join(fwd))
@@ -221,9 +241,18 @@ class DispatchMixin(_MixinBase):
         args: list,
         dname: "str | None",
     ) -> str:
-        """The entry, defined OUT OF LINE: a by-value parameter or return of a type
-        defined later must be complete at a definition, so entries and forwarders go
-        where every method body already goes, after every class is complete."""
+        """Does:    emits a dispatched method's entry defined OUT OF LINE, as `Qual::m`.
+        When:    decl_method's emit_method, for an out-of-line dispatched method.
+        Expects: qual: the class's qualified C++ name. The rest as for _dispatch_entry.
+        Returns: the definition text, prefixed by _definition_kw (`inline` or weak).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+
+        A by-value parameter or return of a type defined later must be complete at a
+        definition, so entries and forwarders go where every method body already goes,
+        after every class is complete.
+        """
         call = self._dispatch_call(name_cpp=name_cpp, args=args, dname=dname)
         return (
             f"{self._definition_kw()}{ret} {qual}::{name_cpp}({params}){const_kw} {{\n"
@@ -231,13 +260,35 @@ class DispatchMixin(_MixinBase):
         )
 
     def _owe_dispatch_decl(self, dname: str, ret: str, const_kw: str, param_types: list) -> None:
+        """Does:    records a dispatcher declaration the class or interface being emitted owes.
+        When:    decl_method's emit_method and decl_interface_enum's emit_interface, for each
+                 method with a dispatcher.
+        Expects: dname: the dispatcher's name. ret: its C++ return type. const_kw: " const"
+                 for a const method, else "". param_types: the parameters' C++ types.
+        Returns: nothing.
+        Mutates: appends (dname, ret, self type, param types) to
+                 self._pending_dispatch_decls; the self type is `const void*` for a const
+                 method, else `void*`.
+        Fails:   never.
+        Errors:  never.
+        """
         self_t = "const void*" if const_kw.strip() == "const" else "void*"
         self._pending_dispatch_decls.append((dname, ret, self_t, tuple(param_types)))
 
     def _dispatch_decl_block(self, self_decl: "str | None" = None) -> list:
-        """The owed declarations: one alias and one `extern "C"` declaration each,
-        after a forward declaration of the class itself (`self_decl`), which an
-        alias may name before its definition opens."""
+        """Does:    renders the owed dispatcher declarations: a forward declaration of the class
+                 itself (`self_decl`), which an alias may name before its definition opens,
+                 then one `using <D>_t` alias and one `extern "C"` declaration per
+                 dispatcher, inside a pragma that silences -Wreturn-type-c-linkage.
+        When:    decl_class's emit_class and decl_interface_enum's emit_interface, ahead of
+                 the type's definition.
+        Expects: self_decl: the forward-declaration line, or None.
+        Returns: the lines; a dispatcher owed twice is declared once; an empty list when
+                 nothing is owed.
+        Mutates: empties self._pending_dispatch_decls (when it held anything).
+        Fails:   never.
+        Errors:  never.
+        """
         if not self._pending_dispatch_decls:
             return []
         out = [self_decl] if self_decl else []
@@ -259,14 +310,26 @@ class DispatchMixin(_MixinBase):
     # ── the executable's definitions (Option A) ──────────────────────────────
 
     def emit_dispatch_definitions(self, plan) -> list:
-        """Render the executable's DispatchPlan (verify/dispatch_plan.py): every
-        dispatcher of its world, and `_ev_dispatch_drop`. The plan decided each
-        case; this only spells it."""
+        """Does:    renders the executable's DispatchPlan (verify/dispatch_plan.py): every
+                 dispatcher of its world, each a `switch` on the object's tag, and
+                 `_ev_dispatch_drop`. The plan decided each case; this only spells it.
+        When:    shell's IrEmitter.emit_cpp, for the executable only.
+        Expects: plan: the DispatchPlan, with its classes, interfaces, dispatchers and drop
+                 cases.
+        Returns: the C++ lines. A mirror accessor gets two dispatchers (forms `c` and `m`);
+                 a case calls the concrete class's body function, or for a generic declarer
+                 the declarer's member; a covariant or class-shaped return goes through
+                 `_ev_lens_return`; every `default` arm is `ev_panic_dispatch_miss`.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  none of its own; a KeyError for an owner or class missing from the plan
+                 propagates.
+        """
         classes = plan.classes
         owners = {**plan.interfaces, **classes}
         out = [
             "",
-            "// ── lens dispatchers: the executable's closed world (LENS_LOWERING_DESIGN.md §6.2) ──",
+            "// ── lens dispatchers: the executable's closed world ──",
             "#pragma clang diagnostic push",
             '#pragma clang diagnostic ignored "-Wreturn-type-c-linkage"',
         ]
@@ -293,8 +356,8 @@ class DispatchMixin(_MixinBase):
                     c, dc = classes[k.cls], classes[k.declarer]
                     obj = f"static_cast<{cq}{cxx_qualified(k.cls, c.is_singleton)}*>(self)"
                     if not dc.type_params:
-                        # Phase 3: the case calls the body's free function on the object.
-                        # 5d: the concrete class's own copy of the slot (§2.4).
+                        # The case calls the body's free function on the object.
+                        # The concrete class's own copy of the slot.
                         body_fn = (
                             f"::{cxx_namespace(owner_symbol(c))}::"
                             f"{function_name(owner_symbol(c), k.method)}"
@@ -313,7 +376,7 @@ class DispatchMixin(_MixinBase):
                     from compiler.evir import shape_queries as _sq
 
                     if k.method.return_type != m.return_type or _sq.is_class_shaped(m.return_type):
-                        # a covariant body (Bug #308 `clone()`) returns a narrower lens
+                        # a covariant body (a `clone()`) returns a narrower lens
                         call = f"::ENVZN::_ev_lens_return<typename {fn}::ret>({call})"
                     out.append(f"        case 0x{c.type_hash:016x}ULL: return {call};")
                 out.append(f'        default: ::ev_panic_dispatch_miss(self, "{display}");')
@@ -336,6 +399,14 @@ class DispatchMixin(_MixinBase):
 
 
 def _cpp_name(m) -> str:
+    """Does:    spells a method's C++ name.
+    When:    DispatchMixin.emit_dispatch_definitions, for a generic declarer's case.
+    Expects: m: an IrMethod.
+    Returns: names.cpp_method_name of its name.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     from compiler.cxx_emit import names as nm
 
     return nm.cpp_method_name(m.name)

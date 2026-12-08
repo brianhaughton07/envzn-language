@@ -7,16 +7,13 @@
 #
 # Module:   compiler.common.coercion
 # ─────────────────────────────────────────────────────────────────────────────
-"""The single answer for "which clause admits this crossing" — Phase 4d.1 of
-`docs/specifications-drafted/literal-typing-authority-design.md`.
+"""The single answer for "which clause admits this crossing".
 
-`analyze/expr_diagnostics._conversion_is_implicit` collapsed six distinct
-verdicts (plain widening, same-width reinterpretation, mask-bounded
-narrowing, the octet offset that owes a runtime range check, the
-literal-masked integer, the folded constant) into one boolean. This module is
-the same rule, refactored to name WHICH clause fired instead of throwing that
-answer away — so a later pass (Phase 4d's `IrCoerce` node, Part B) can stamp
-the verdict on the IR rather than re-deriving it a second time.
+It names WHICH clause admitted an implicit crossing (plain widening,
+same-width reinterpretation, mask-bounded narrowing, the octet offset that owes
+a runtime range check, the literal-masked integer, the folded constant, …), so
+the analyzer can decide and build_ir's coerce_pass can stamp the verdict on
+the IR rather than re-deriving it a second time.
 
 ROOT MODULE — sits beside `primitives.py` and `conversions.py`, not inside
 `analyze/` or `evir/`. It may import ONLY `compiler.common.primitives` (+ stdlib):
@@ -34,7 +31,7 @@ from compiler.common import primitives
 
 class CoerceKind(Enum):
     """Which clause of the default-deny conversion check (I.F / I.D.i(b.i) /
-    constitution §28.3) admitted a `src` -> `dst` crossing with no explicit
+    I.D.viii) admitted a `src` -> `dst` crossing with no explicit
     `AS`/`INTO`. `coercion_kind` returns one of these, or `None` to refuse."""
 
     #: `primitives.admission_kind` returned `"widen"` — I.F's numeric
@@ -47,16 +44,14 @@ class CoerceKind(Enum):
     #: same-signedness char/unsigned pair (`char32<->uint32`): no bits move
     #: and no value changes, but it is not the identity pair (I.D.i(b)).
     REINTERPRET = auto()
-    #: `_narrowing_is_provably_safe` clause (b) — constitution §28.3's "prove
+    #: `_narrowing_is_provably_safe` clause (b) — I.D.viii's "prove
     #: safety" clause: a value provably bounded by a mask/modulo/shift to fit
     #: the destination's bit width (`x BAND 0xFF` into a narrower integer).
     NARROW_PROVEN = auto()
     #: A crossing INTO a conversion operator's own declared target type,
-    #: admitted from inside that operator's body (Brian's ruling
-    #: 2026-09-09). INERT in Phase 4d.1 — the analyzer does not yet walk
-    #: operator bodies to supply `declaring_target`, but the parameter and
-    #: this arm exist so Part B's callers can ask the question once the
-    #: analyzer does.
+    #: admitted from inside that operator's body. The analyzer
+    #: supplies `declaring_target` from each operator's scope
+    #: (`analyze/support._operator_scopes`).
     NARROW_BY_OPERATOR = auto()
     #: The C++ built-in PROMOTED an octet-typed operator result to `int`;
     #: narrow it back to the type the IR already stamped on the node.
@@ -93,7 +88,7 @@ class CoerceKind(Enum):
     OCTET_OFFSET_SUB = auto()
     #: As above, `-` with the octet operand on the RIGHT (`integer - binary`).
     OCTET_OFFSET_RSUB = auto()
-    #: MIXED-SIGN ARITHMETIC (Phase 8 family #2, Brian's ruling 2): a
+    #: MIXED-SIGN ARITHMETIC: a
     #: `+ - *` with one signed and one unsigned integer operand, landing in
     #: an integer slot at least as wide as the wider operand. The exact
     #: result of such an op belongs to NEITHER operand's type — `u - s` can
@@ -106,8 +101,8 @@ class CoerceKind(Enum):
     #:
     #: The width floor is what keeps this from dissolving a different rule.
     #: Only the SIGN-cross refusal is lifted here; a destination narrower
-    #: than the wider operand is still a NARROWING, still I.F/§28.3's
-    #: question, and still E2007 at compile time (Brian, 2026-09-21).
+    #: than the wider operand is still a NARROWING, still I.F/I.D.viii's
+    #: question, and still E2007 at compile time.
     MIXED_SIGN_ARITH = auto()
     #: I.D.i(b.ii)'s CHAR OFFSET — `c + n` / `n + c` with exactly one char
     #: operand and an integer partner, landing in a char slot. The code point
@@ -126,24 +121,22 @@ class CoerceKind(Enum):
     #: `_literal_mask_into_integer` — I.D.i(b.i)'s exempted shape: "an
     #: integer masked by a literal bit pattern that fits an octet, landing in
     #: an integer slot... [is] not a crossing[,] stay[s] implicit". Reported
-    #: as WIDEN-by-shape (Brian's ruling) rather than a fourth mask kind —
+    #: as WIDEN-by-shape rather than a fourth mask kind —
     #: nothing here was ever a stored octet VALUE, so it is not a narrowing
     #: either; `shape.masked_by_literal_fitting_octet` names the case.
     #: (Folded into the WIDEN family; no separate enum member.)
     #: A compile-time constant that folds in range for the destination
-    #: (the `_fold_const` clause of `_conversion_is_implicit`) — §28.3's
+    #: (the `_fold_const` clause of `_conversion_is_implicit`) — I.D.ii's
     #: range-check-by-value admission. Lowers as a plain cast/bare value,
     #: never a runtime check, because the value is already known.
     CONST_FITS = auto()
     #: A folded compile-time constant landing in a NON-numeric primitive slot
-    #: (boolean, char*, opaque, …). Today's gate admits it unconditionally —
-    #: the historical fallthrough — and the kernel relies on it (`typeLetter
-    #: = 0` into a `char`, Formatter.ev:379/404/452/474). It is NOT a
-    #: crossing: a literal adopts its slot (I.D), so the pass never wraps it
-    #: and the value is emitted at the slot's type. Whether the ADMISSION is
-    #: right is gh #274 (integer constants into boolean) and #285 (the char
-    #: slots), to be decided in this one function, not re-derived elsewhere.
-    #: (2026-09-09, split out of CONST_FITS so build_ir's coerce_pass can
+    #: (boolean, opaque, …), or a bit-pattern literal inside a char's code-unit
+    #: range (`typeLetter = 0x0`). It is NOT a crossing: a literal adopts its
+    #: slot (I.D), so the pass never wraps it and the value is emitted at the
+    #: slot's type. Whether the ADMISSION is right is decided in this one
+    #: function, never re-derived elsewhere.
+    #: (Split out of CONST_FITS so build_ir's coerce_pass can
     #: census this shape distinctly from a real range-checked numeric fit,
     #: without changing what `coercion_kind(...) is not None` reports for
     #: any input the analyzer can produce today.)
@@ -153,25 +146,24 @@ class CoerceKind(Enum):
     #: answer rather than having to special-case identity itself.
     IDENTITY = auto()
     #: An ENUM-typed source landing in an integer (`signed_int`/`unsigned_int`)
-    #: destination — `int32 v = State.BEGIN` (2026-09-09, Phase 4d.2, split out
-    #: of `DEFER_UPSTREAM` so the emitter's ONE enum→int decision —
+    #: destination — `int32 v = State.BEGIN` (split out of
+    #: `DEFER_UPSTREAM` so the emitter's ONE enum→int decision —
     #: `static_cast<dst>(enum_value)`, C++20 `enum class` never widens to `int`
     #: for free — moves onto the IR instead of being re-derived a second time in
     #: the emitter). `shape.src_is_enum` is what tells this function the source
     #: is an enum (a bare name lookup can't: `primitives.get(<enum name>)` is
     #: always `None`). An enum into any OTHER primitive kind (`float`, `boolean`,
-    #: `char`, …) stays `DEFER_UPSTREAM` — today's gate admits it unconditionally
-    #: regardless of destination kind ("out of scope for V1"), so narrowing this
-    #: one arm changes nothing about what `coercion_kind(...) is not None`
-    #: reports for any input the analyzer produces today.
+    #: `char`, …) stays `DEFER_UPSTREAM`. The analyzer's gate refuses every
+    #: enum into a primitive slot before it asks (its integer is read with
+    #: `.value`, I.K.viii(a)).
     ENUM_TO_INT = auto()
-    #: The crossings today's gate admits WITHOUT deciding, because they are
+    #: The crossings this module does not decide, because they are
     #: out of scope for a scalar conversion rule: an array/N-D type on
     #: either side, an unresolvable name, a non-primitive `src`/`dst` (class,
     #: interface, enum, `STATUS`, type-param), or a C-ABI boundary type
     #: (`C.size_t` & kin, I.D.x — widthless by contract, so no edge to name;
     #: the compiler converts at the FFI boundary instead, per
-    #: `cxx_emit/emitter/call_core.py`). Recorded so Part B's `build_ir` pass
+    #: `cxx_emit/emitter/call_core.py`). Recorded so build_ir's coerce_pass
     #: can SKIP these positions rather than raise `IrBuildError` on a
     #: question this module was never meant to answer.
     DEFER_UPSTREAM = auto()
@@ -183,8 +175,8 @@ class CoerceKind(Enum):
 # products/quotients/remainders are E2135 for a bare octet operand but still
 # reach this admission when the DESTINATION slot is the octet (the folded
 # path, and non-offset arithmetic with an octet result). The single source of
-# truth — `analyze/expr_diagnostics` reads it by this name (its own
-# `_OCTET_ARITH` alias is retired, 2026-09-10).
+# truth — `analyze/expr_diagnostics` reads it by this name, with no alias of
+# its own.
 OCTET_ARITH: frozenset[str] = frozenset({"+", "-", "&+", "&-", "*", "/", "~/", "%", "^", "&*"})
 
 # The wrapping trio never owes a runtime range check — a wrap cannot leave
@@ -197,7 +189,7 @@ class CrossingShape:
     """Everything about the VALUE expression that `coercion_kind` needs
     beyond the two type names — one small frozen record per crossing, built
     by whichever caller has the node in hand (the analyzer walks an AST
-    `BinaryExpr`; `build_ir`'s Part B pass will read the same facts off an
+    `BinaryExpr`; build_ir's coerce_pass reads the same facts off an
     `IrExpr`). Every field defaults to the "plain scalar, nothing provable"
     shape, so a caller that has nothing to add may pass `CrossingShape()`."""
 
@@ -219,8 +211,8 @@ class CrossingShape:
     #: The whole value expression's compile-time-folded value, or `None` if
     #: it is not foldable. Mirrors `expr_diagnostics._fold_const`.
     folded_const: int | float | None = None
-    #: The value expression is ITSELF a bare integer/bit literal (after
-    #: peeling a leading unary minus) — `expr_diagnostics._is_bit_literal`.
+    #: The value expression is ITSELF a bare integer/bit literal (a unary
+    #: minus is not peeled) — `expr_diagnostics._is_bit_literal`.
     is_literal: bool = False
     #: The literal is a hex/binary spelling that names a bit pattern rather
     #: than a magnitude (I.D.i(b.i)'s literal rule) — reserved for a future
@@ -231,7 +223,7 @@ class CrossingShape:
     #: bound_bits`. `None` when nothing is provable.
     value_bits: int | None = None
     #: The op is a `+`/`-`/`*` with exactly one SIGNED and one UNSIGNED
-    #: integer operand (Phase 8 family #2). `binary` and the `char*` family
+    #: integer operand. `binary` and the `char*` family
     #: are deliberately not integers for this question — their rules are
     #: I.D.i(b.i) and (c.ii), already settled and different.
     mixed_sign_operands: bool = False
@@ -256,7 +248,7 @@ class CrossingShape:
     #: against without a second walk. `None` when there is no char operand.
     char_width: int | None = None
     #: The VALUE expression's own type is an ENUM (`TypeKind.ENUM`, not a
-    #: primitive) — Phase 4d.2's `ENUM_TO_INT`. `src` cannot say this by
+    #: primitive) — `ENUM_TO_INT`. `src` cannot say this by
     #: itself (`primitives.get(<enum name>)` is always `None`, same as any
     #: other non-primitive name), so the caller stamps it explicitly.
     src_is_enum: bool = False
@@ -351,7 +343,7 @@ def _mask_narrows(sprim: primitives.Primitive, dprim: primitives.Primitive) -> b
 def _narrowing_kind(
     sprim: "primitives.Primitive", dprim: "primitives.Primitive", shape: CrossingShape
 ) -> "CoerceKind | None":
-    """Does:    applies constitution §28.3's "prove safety" clause to a narrowing crossing.
+    """Does:    applies I.D.viii's "prove safety" clause to a narrowing crossing.
     When:    coercion_kind, after the octet, mask and mixed-sign clauses.
     Expects: sprim: the source's Primitive. dprim: the destination's Primitive. shape: the value
              expression's CrossingShape.
@@ -385,6 +377,11 @@ def _narrowing_kind(
     return None
 
 
+# The largest code unit each char width holds: a char32 is 32 bits wide but stops at
+# U+10FFFF.
+_CHAR_CEILINGS = {8: 0xFF, 16: 0xFFFF, 32: 0x10FFFF}
+
+
 def coercion_kind(
     src: str, dst: str, shape: CrossingShape, *, declaring_target: str | None = None
 ) -> "CoerceKind | None":
@@ -400,11 +397,13 @@ def coercion_kind(
              its target, when the crossing is inside that operator's body; else None.
     Returns: the first that applies: IDENTITY for equal names; DEFER_UPSTREAM for a non-primitive
              destination; for an enum source ENUM_TO_INT into an integer, else DEFER_UPSTREAM;
-             DEFER_UPSTREAM for a non-primitive source; WIDEN or REINTERPRET from
+             DEFER_UPSTREAM for a non-primitive source; for a folded constant into a char
+             CONST_ADOPTS (a bit-pattern literal inside its code-unit range) or None; WIDEN or
+             REINTERPRET from
              `primitives.admission_kind`; DEFER_UPSTREAM for a C-ABI type on either side; a
              CHAR_OFFSET kind; for a folded constant CONST_FITS (an in-range integer, or any
-             float/decimal/number/complex slot), CONST_ADOPTS (any other primitive slot) or None (a
-             float or out-of-range value into an integer); an octet kind; for the literal-mask shape
+             float/decimal/number/complex slot), CONST_ADOPTS (any other non-numeric primitive slot) or
+             None (a float or out-of-range value into an integer); an octet kind; for the literal-mask shape
              NARROW_PROVEN or WIDEN; MIXED_SIGN_ARITH; REINTERPRET or NARROW_PROVEN by proof;
              NARROW_BY_OPERATOR. Otherwise None.
     Mutates: nothing.
@@ -412,7 +411,7 @@ def coercion_kind(
              not an answer, for a question outside a scalar primitive's contract.
     Errors:  never.
 
-    DEFAULT-DENY (I.F / §28.3): identical, or admitted by one of the clauses. The
+    DEFAULT-DENY (I.F / I.D.viii): identical, or admitted by one of the clauses. The
     array/N-D case is the one exception this function cannot see for itself (it has
     no shape or dims to inspect from two bare names), so a caller carrying AST/IR type
     info must intercept it upstream, as `expr_diagnostics._conversion_is_implicit`
@@ -428,14 +427,30 @@ def coercion_kind(
         # primitive), so this has to be asked BEFORE the `sprim is None`
         # fallback below would otherwise catch it as DEFER_UPSTREAM. Only an
         # INTEGER destination gets the named kind; every other destination
-        # kind keeps today's unconditional admission (see ENUM_TO_INT's own
-        # docstring for why that leaves `is not None` unchanged).
+        # kind is DEFER_UPSTREAM (the analyzer refuses an enum into any
+        # primitive slot before it asks; see ENUM_TO_INT).
         if dprim.kind in ("signed_int", "unsigned_int"):
             return CoerceKind.ENUM_TO_INT
         return CoerceKind.DEFER_UPSTREAM
     sprim = primitives.get(src)
     if sprim is None:
         return CoerceKind.DEFER_UPSTREAM  # enum / type-param / class source
+    if dprim.kind == "char" and shape.folded_const is not None:
+        # A code point says WHICH character: a char slot takes a constant only as a
+        # bit-pattern literal inside its code-unit range (I.D.i(b.ii)), whatever width
+        # the literal typed itself at. A decimal, negated or computed constant says
+        # how MUCH, and is refused. Asked before the width lattice, which would admit
+        # `0x110000` (a uint32) into a char32 as a reinterpret.
+        ceiling = _CHAR_CEILINGS.get(dprim.bit_width or 0)
+        if (
+            shape.is_literal
+            and shape.literal_is_bit_pattern
+            and isinstance(shape.folded_const, int)
+            and ceiling is not None
+            and 0 <= shape.folded_const <= ceiling
+        ):
+            return CoerceKind.CONST_ADOPTS
+        return None
     admitted = primitives.admission_kind(src, dst)
     if admitted == "widen":
         return CoerceKind.WIDEN
@@ -449,31 +464,25 @@ def coercion_kind(
     if dprim.kind == "c_abi" or sprim.kind == "c_abi":
         return CoerceKind.DEFER_UPSTREAM
     # A compile-time constant is range-checked BY VALUE, exactly as at a
-    # declaration (§28.3) — decisive on its own; the shape/octet/narrowing
+    # declaration (I.D.ii) — decisive on its own; the shape/octet/narrowing
     # clauses below are not consulted for a folded value.
     #
     # NUMERIC destinations get CONST_FITS — a real range check against the
-    # slot's width, exactly as before (2026-09-09, bisected from
-    # smokes/overloadInitSmoke — see CONST_FITS's own history in the enum
-    # above for why the int/binary branch is range-gated rather than
-    # unconditional).
+    # slot's width, so an out-of-range integer constant is never admitted.
     #
-    # Every OTHER primitive kind (boolean, char*, opaque, …) gets
-    # CONST_ADOPTS, not a refusal — this is the historical fallthrough,
-    # preserved so `coercion_kind(...) is not None` is UNCHANGED for every
-    # input the analyzer can produce today (`typeLetter = 0` into a `char`
-    # kernel-side, Formatter.ev:379/404/452/474, depends on this staying
-    # admitted). Whether admitting it is actually RIGHT is gh #274 (integer
-    # constants into boolean) and #285 (the char slots) — a design question
-    # for this one function to answer later, never something a caller
-    # (coerce_pass included) re-derives on its own.
+    # Every OTHER primitive kind (boolean, opaque, …) gets CONST_ADOPTS, not a
+    # refusal — the historical fallthrough. A char slot never reaches here: its
+    # constants were judged above, before the width lattice. Whether admitting
+    # an integer constant into a boolean is RIGHT is a question for this one
+    # function to answer, never something a caller (coerce_pass included)
+    # re-derives on its own.
     char_kind = _char_offset_kind(dprim, shape)
     if char_kind is not None:
         return char_kind
     if shape.folded_const is not None:
         if dprim.kind in ("signed_int", "unsigned_int", "binary"):
             if isinstance(shape.folded_const, float):
-                return None  # a float into an integer is a conversion (#549)
+                return None  # a float into an integer is a conversion
             lo, hi = primitives.int_range(dprim)
             if lo is not None and hi is not None and lo <= shape.folded_const <= hi:
                 return CoerceKind.CONST_FITS
@@ -484,7 +493,7 @@ def coercion_kind(
     octet_kind = _octet_offset_kind(dprim, shape)
     if octet_kind is not None:
         return octet_kind
-    # I.D.i(b.i)'s exempted mask shape — WIDEN-by-shape (Brian's ruling): the
+    # I.D.i(b.i)'s exempted mask shape — WIDEN-by-shape: the
     # masked expression was never a stored octet VALUE, so admitting it is not an
     # octet crossing. Which KIND it carries is a width question, answered by the
     # widths: an octet-typed mask into a wider integer (`binary` -> `uint64`)
@@ -493,7 +502,7 @@ def coercion_kind(
     # slot of its own width, is admitted by the mask's proof that the value fits —
     # NARROW_PROVEN, the kind `_narrowing_kind` gives the same proof. A WIDEN label
     # on a narrowing promised a reader of the IR that no value could be lost by
-    # the width (translate request bitwise_literal_adoption, 2026-10-27).
+    # the width.
     if shape.masked_by_literal_fitting_octet and dprim.kind in ("signed_int", "unsigned_int"):
         if _mask_narrows(sprim, dprim):
             return CoerceKind.NARROW_PROVEN
@@ -516,8 +525,8 @@ def coercion_kind(
     if narrow_kind is not None:
         return narrow_kind
     # Last resort: a crossing into a conversion operator's OWN declared
-    # target, from inside that operator's body. INERT today — no caller
-    # passes `declaring_target` yet (Phase 4d.1); the arm exists for Part B.
+    # target, from inside that operator's body. The analyzer passes
+    # `declaring_target` for each operator scope.
     if declaring_target is not None and dst == declaring_target:
         return CoerceKind.NARROW_BY_OPERATOR
     return None

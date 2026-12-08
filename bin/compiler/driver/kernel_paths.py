@@ -6,21 +6,15 @@
 
 """Where the kernel is, and what its staged `ENVZN.headers` declares: kernel
 discovery (`find_kernel_dir`, `kernel_paths`, the `--kernel-dir` override), the
-`.headers` reader, and the kernel-surface readers the namespace checks ask.
-
-Split out of `compiler/kernel_glue.py` in Phase 6 of 11 of the compiler stage
-restructure (experiment E26). Every function is unchanged. The surface readers
-are read by two analyzer files; making the kernel surface a value handed to the
-analyzer, rather than read from here, is the remaining step (listed in
-`run_stage_layering.sh`'s allowlist)."""
+`.headers` reader (`parse_headers_file`), and `staged_kernel`, the one reader of
+`ENVZN.headers`. The analyzer receives the kernel surface as a value
+(`KernelSurface`); no analyzer file imports this module."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 import copy
-# DEAD-CANDIDATE 2026-11-10 — used only by the `--no-dep-bodies` note below:
-# import sys
 
 from compiler.common.ast_nodes import restamp_nids
 from typing import Any, NoReturn
@@ -44,8 +38,15 @@ _FIND_KERNEL_DIR_MEMO: dict[str, Path] = {}
 
 
 def set_kernel_dir_override(path) -> None:
-    """Record an explicit kernel directory (from `--kernel-dir`). Pass a
-    falsy value to clear it. `find_kernel_dir` checks this first."""
+    """Does:    records an explicit kernel directory, the one find_kernel_dir checks first.
+    When:    evc, when `--kernel-dir` is given.
+    Expects: path: the directory, or a falsy value to clear the override.
+    Returns: nothing.
+    Mutates: _KERNEL_DIR_OVERRIDE; clears the find_kernel_dir memo and the staged-kernel
+             memo, so no earlier answer outlives the change.
+    Fails:   never; the path is not checked here (find_kernel_dir checks it).
+    Errors:  never.
+    """
     global _KERNEL_DIR_OVERRIDE
     _KERNEL_DIR_OVERRIDE = Path(path) if path else None
     _FIND_KERNEL_DIR_MEMO.clear()
@@ -62,7 +63,7 @@ def set_kernel_dir_override(path) -> None:
 #            `make install` writes (the redistributable form a downloaded
 #            module builds against), and it is what the kernel source tree
 #            itself looked like before the `kernel/` re-layout.
-#   SPLIT  — the module layout of `docs/specifications-drafted/MODULE_LAYOUT.md`:
+#   SPLIT  — the standard module layout:
 #            authored `.ev` under `src/`, hand-written C/C++ under `native/`,
 #            and every emitted artifact under `build/`.
 #
@@ -81,51 +82,112 @@ class KernelPaths:
     value is the identical `Path` the pre-split code computed by hand — that
     identity is what lets this land while the kernel is still flat."""
 
-    root: Path  # holds ENVZN.json (+ CLAUDE.md)
+    root: Path  # holds ENVZN.json
     src: Path  # authored .ev
     native: Path  # hand-written .hpp/.h/.c/.cpp, incl. ENVZN.{hpp,cpp}
     build: Path  # every emitted artifact, the .o files, and the dylib
     is_split: bool
 
     def include_dirs(self) -> list[Path]:
-        """The `-I` set, in search order.
+        """Does:    lists the kernel's `-I` directories, in search order.
+        When:    driver/module_build.py, building the native compile line; driver/build_plan.py,
+                 writing the plan's includeDirs.
+        Expects: nothing.
+        Returns: [native, build] for a split kernel; [root] for a flat one.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
 
         Two dirs are REQUIRED when split, not a stylistic choice: the
         hand-written `ENVZN.hpp` includes EMITTED headers (`EV_foreign.hpp`,
         `EV_kernel_includes.hpp`, `EV_buildinfo_data.hpp`), so a TU that includes
         the prelude reaches across the split and needs both sides on the path.
-        (It was five until 2026-08-21: `EV__valuearray.hpp` went with the veneer
-        in 4e874b72 and `EV_rawinline.hpp` with the RawBuffer removal.)"""
+        """
         return [self.native, self.build] if self.is_split else [self.root]
 
     @property
     def link_dir(self) -> Path:
-        """`-L` / `-rpath` / where `libENVZN.*` is written."""
+        """Does:    names the directory for `-L` and `-rpath`, where `libENVZN.*` is written.
+        When:    driver/module_build.py and driver/build_plan.py, building the link arguments.
+        Expects: nothing.
+        Returns: the `build` directory, which is `root` for a flat kernel.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return self.build
 
     @property
     def headers(self) -> Path:
+        """Does:    names the kernel's `ENVZN.headers` file.
+        When:    staged_kernel, kernel_sidecars_for_single_file, driver/module_build.py; tests.
+        Expects: nothing.
+        Returns: `<build>/ENVZN.headers`; the file may not exist.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return self.build / "ENVZN.headers"
 
     @property
     def evir(self) -> Path:
+        """Does:    names the kernel's `ENVZN.evir` sidecar.
+        When:    no reader in compiler/ or tests/ today; the sidecar loader takes `build` instead.
+        Expects: nothing.
+        Returns: `<build>/ENVZN.evir`; the file may not exist.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return self.build / "ENVZN.evir"
 
     @property
     def prelude(self) -> Path:
+        """Does:    names the hand-written kernel prelude, `ENVZN.hpp`.
+        When:    no reader in compiler/ or tests/ today.
+        Expects: nothing.
+        Returns: `<native>/ENVZN.hpp`, which is `<root>/ENVZN.hpp` for a flat kernel.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return self.native / "ENVZN.hpp"
 
     @property
     def kernel_cpp(self) -> Path:
+        """Does:    names the hand-written kernel translation unit, `ENVZN.cpp`.
+        When:    driver/build_request.finish_build_request_after_analysis, when a split kernel
+                 builds itself: this is its source path, kept out of the native glob.
+        Expects: nothing.
+        Returns: `<native>/ENVZN.cpp`, which is `<root>/ENVZN.cpp` for a flat kernel.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return self.native / "ENVZN.cpp"
 
     @property
     def manifest(self) -> Path:
+        """Does:    names the kernel's manifest, `ENVZN.json`.
+        When:    no reader in compiler/ or tests/ today.
+        Expects: nothing.
+        Returns: `<root>/ENVZN.json`; the file may not exist.
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return self.root / "ENVZN.json"
 
 
 def looks_like_kernel_dir(p: Path) -> bool:
-    """True if `p` is a kernel directory of EITHER shape."""
+    """Does:    tests whether a directory is a kernel directory of either shape.
+    When:    find_kernel_dir, for the `--kernel-dir` override and every candidate it tries.
+    Expects: p: a directory path; it need not exist.
+    Returns: True when `ENVZN.hpp` is a file at `p` or in `p/native`; else False.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (p / "ENVZN.hpp").is_file() or (p / "native" / "ENVZN.hpp").is_file()
 
 
@@ -133,20 +195,25 @@ _KERNEL_PATHS_MEMO: dict[str, KernelPaths] = {}
 
 
 def kernel_not_found(msg: str) -> NoReturn:
-    """THE E9024 door. Report the kernel fault and stop.
+    """Does:    reports a kernel fault as E9024 and stops: THE E9024 door.
+    When:    find_kernel_dir (a bad `--kernel-dir`, no kernel at any origin), staged_kernel
+             (headers missing or unparseable), and _kernel_shape_error (a half-formed tree).
+    Expects: msg: the operator-facing detail; the catalog carries the sentence.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E9024, fatal, so the build fails, reported with no location. With no CES
+             engine (a unit test, a tool), a RuntimeError carrying msg.
 
-    Every E9024 condition comes through here — a half-formed kernel tree, a
-    bad `--kernel-dir`, no kernel at any search origin, headers missing or
-    unparseable — because all of them share one property: there is no `.ev`
-    location to attribute the fault to (Bug #152). The build is wrong about
-    its TOOLCHAIN, not about the developer's program.
+    Every E9024 condition comes through here because all of them share one
+    property: there is no `.ev` location to attribute the fault to. The
+    build is wrong about its TOOLCHAIN, not about the developer's program.
 
     One door rather than seven also settles this code's standing with the
     span census: `at=` cannot be supplied where no node exists, so the honest
     arrangement is a single location-less reporter that the ratchet counts
-    once, not a fresh one at every site that notices (2026-09-23).
-
-    `msg` is the operator-facing detail; the catalog carries the sentence."""
+    once, not a fresh one at every site that notices.
+    """
     # Outside a CES session (a unit test, a tool) there is no reporter; the raise still stops.
     if ces._ces:
         ces._ces.report_fatal(9024, "", 0, 0)
@@ -154,16 +221,41 @@ def kernel_not_found(msg: str) -> NoReturn:
 
 
 def _kernel_shape_error(msg: str) -> NoReturn:
-    """A half-formed kernel tree is FATAL, never a guess.
+    """Does:    reports a half-formed kernel tree as E9024 and stops: FATAL, never a guess.
+    When:    kernel_paths, on a bad directory shape; find_kernel_dir, on two source trees at
+             one origin.
+    Expects: msg: what is wrong with the tree, and what to delete or move.
+    Returns: never.
+    Mutates: nothing.
+    Fails:   never returns.
+    Errors:  E9024 through kernel_not_found, fatal, so the build fails; a RuntimeError with
+             no CES engine.
 
     Every condition routed here is a state in which the compiler would
     otherwise build silently against the wrong sources — and a warning in a
-    scripted `make`/harness run scrolls past unread."""
+    scripted `make`/harness run scrolls past unread.
+    """
     kernel_not_found(msg)
 
 
 def kernel_paths(root: Path) -> KernelPaths:
-    """Resolve a kernel directory into its per-kind sub-paths."""
+    """Does:    resolves a kernel directory into its per-kind sub-paths, after checking that its
+             shape is whole.
+    When:    driver/build_request.py, driver/module_build.py and driver/single_file.py, on
+             the directory find_kernel_dir returns (or the kernel's own folder);
+             staged_kernel; kernel_sidecars_for_single_file; tests.
+    Expects: root: the kernel's root directory, as a Path or a string.
+    Returns: a KernelPaths: split (src/, native/, build/) when `native/ENVZN.hpp` exists,
+             otherwise flat, every field `root`. Memoized on the resolved root for the
+             process, so a directory is checked once.
+    Mutates: _KERNEL_PATHS_MEMO.
+    Fails:   never quietly; an unreadable `native/EV_*.hpp` is skipped in the stale-header
+             scan.
+    Errors:  E9024 (_kernel_shape_error), fatal, so the build fails, when both preludes
+             exist, when neither does, when a split kernel has no src/, when src/ exists
+             beside a root prelude (a half-migrated tree), or when an AUTO-GENERATED header
+             sits in native/, where it would shadow the emitted copy in build/.
+    """
     memo_key = str(Path(root).resolve())
     memo_hit = _KERNEL_PATHS_MEMO.get(memo_key)
     # The shape checks below stat the filesystem; once a directory has passed
@@ -194,7 +286,7 @@ def kernel_paths(root: Path) -> KernelPaths:
             "A split kernel keeps its .ev sources in src/."
         )
     if flat_prelude and has_src:
-        # The exact mid-`git mv` state: sources moved, prelude did not.
+        # A move left half done: sources moved, prelude did not.
         _kernel_shape_error(
             f"{root}: src/ exists but ENVZN.hpp is still at the root. "
             "The kernel is half-migrated — finish moving the hand-written "
@@ -243,71 +335,43 @@ _STAGED_KERNEL: "dict[Path, StagedKernel]" = {}
 
 
 def set_building_kernel(flag: bool) -> None:
-    """Record whether this build IS the kernel, at the START of every build (module and
-    single-file alike). See `_BUILDING_KERNEL`.
+    """Does:    records whether this build IS the kernel, and forgets the staged kernel.
+    When:    at the START of every build: driver/module_build.py (compile_module) and
+             driver/single_file.py (always False); tests/test_staged_kernel.py.
+    Expects: flag: True only when the module being built is the kernel.
+    Returns: nothing.
+    Mutates: _BUILDING_KERNEL; clears _STAGED_KERNEL.
+    Fails:   never.
+    Errors:  never.
 
-    Also forgets the staged kernel: its memo lives for ONE build. The analyzer stamps
-    the kernel Program it is handed as a dependency (parameter `owns` flags, template
-    bodies, hoisted nested declarations), so a second build in the same process — pytest
-    — must not be handed the first build's stamped copy. A real build is one `evc`
-    process per module, so it still parses `ENVZN.headers` exactly once."""
+    The staged kernel's memo lives for ONE build. The analyzer stamps the kernel
+    Program it is handed as a dependency (parameter `owns` flags, template bodies,
+    hoisted nested declarations), so a second build in the same process — pytest —
+    must not be handed the first build's stamped copy. A real build is one `evc`
+    process per module, so it still parses `ENVZN.headers` exactly once.
+    """
     global _BUILDING_KERNEL
     _BUILDING_KERNEL = bool(flag)
     _STAGED_KERNEL.clear()
-    # DEAD-CANDIDATE 2026-11-17 — the reader caches these reset are commented out
-    # below; `staged_kernel` is keyed on the headers path, so no entry outlives a
-    # flag change. Remove after a clean full-suite run.
-    #     _envzn_kernel_symbols_cached = None
-    #     _envzn_kernel_toplevel_cached = None
-
-
-# DEAD-CANDIDATE 2026-11-17 — the E9024 door for the five readers below; `staged_kernel`
-# now says the same thing at load (kernel-headers-single-read-design.md). Remove after
-# a clean full-suite run.
-#     def _kernel_headers_or_stop(what: str) -> "ModuleHeaders | None":
-#         """The parsed kernel headers, or E9024 and STOP.
-#
-#         There is no symbol-list fallback any more. A hardcoded list cannot be kept
-#         in step with the kernel, and substituting one turns "the kernel is not
-#         built" into a cascade of diagnostics against the developer's own code: a
-#         missing `ENVZN.headers` produced E2111 on `Serializable`, E2051 on
-#         `CharClassifier`, E2103 on `DataValue` and E2149 on a condition — every one
-#         of them a lie, in a module whose only fault was building before the kernel.
-#         E9024 says the true thing once (2026-09-22, Brian: "if the compiler cannot
-#         find the headers then it needs to stop immediately").
-#
-#         Returns None while the KERNEL itself is building: it legitimately has no
-#         headers yet, and it declares every name it uses."""
-#         # The kernel's own build has no headers yet and needs none.
-#         if _BUILDING_KERNEL:
-#             return None
-#         path = None
-#         try:
-#             path = kernel_paths(find_kernel_dir()).headers
-#         except BaseException:
-#             path = None            # find_kernel_dir already reported E9024
-#         # No kernel directory, or one whose headers were never staged: stop with E9024.
-#         if path is None or not path.exists():
-#             kernel_not_found(
-#                 f"{what}: the kernel headers are missing "
-#                 f"({path if path is not None else 'no kernel directory found'}). "
-#                 f"Build and stage the kernel (`make install`) before building a "
-#                 f"module against it."
-#             )
-#         try:
-#             return parse_headers_file(path)
-#         except Exception as exc:
-#             # The parse failure's own text is carried in the message rather than
-#             # chained: `kernel_not_found` is the single E9024 door and it raises.
-#             kernel_not_found(
-#                 f"{what}: the kernel headers at {path} could not be parsed "
-#                 f"({exc}). A module cannot be checked against a kernel surface "
-#                 f"that will not parse."
-#             )
 
 
 def find_kernel_dir() -> Path:
-    """Return the kernel ROOT directory. Resolution order:
+    """Does:    finds the kernel ROOT directory the build reads.
+    When:    driver/build_request.py, driver/module_build.py and driver/single_file.py, on
+             every build that is not the kernel's own from its folder; staged_kernel;
+             kernel_sidecars_for_single_file; tests.
+    Expects: nothing; it reads the `--kernel-dir` override, _BUILDING_KERNEL, this file's
+             location and the cwd.
+    Returns: the root directory. For a SPLIT kernel that is the parent of the directory
+             holding `ENVZN.hpp` (that lives in `native/`): call `kernel_paths()` on it,
+             never join file names onto it directly.
+    Mutates: _FIND_KERNEL_DIR_MEMO, keyed on the cwd; the override bypasses it.
+    Fails:   never quietly.
+    Errors:  E9024, fatal, so the build fails, when the override holds no kernel, when two
+             source trees sit at one origin (the kernel's own build), or when no origin has a
+             kernel; a RuntimeError instead with no CES engine.
+
+    Resolution order:
 
       0. The `--kernel-dir` override, if set (explicit escape hatch).
       1. Ascend from this source file's own location. For a CONSUMER build the
@@ -322,14 +386,9 @@ def find_kernel_dir() -> Path:
       2. The same, relative to `<cwd>` — covering both the canonical
          `cd bootstrap` invocation and a run from the repo root.
 
-    NOTE it returns the root, which for a SPLIT kernel is the parent of the
-    directory holding `ENVZN.hpp` (that lives in `native/`). Call
-    `kernel_paths()` on the result to get the per-kind sub-paths; do not
-    join file names onto this return value directly.
-
     Apart from an explicit `--kernel-dir`, no absolute path is ever baked
     in, so the repo can be zipped and dropped anywhere and still build.
-    Raises (and reports CES 9024) if none match."""
+    """
     # 0. explicit override (--kernel-dir). If given, it must be valid.
     if _KERNEL_DIR_OVERRIDE is not None:
         # An override is trusted only when it really holds a kernel.
@@ -343,8 +402,8 @@ def find_kernel_dir() -> Path:
         return memo_hit
 
     here = Path(__file__).resolve()
-    # A CONSUMER BUILDS AGAINST WHAT IS PUBLISHED (2026-09-23, Brian: consumers
-    # should never look in kernel/* for any files). `lib/` is the redistributable
+    # A CONSUMER BUILDS AGAINST WHAT IS PUBLISHED: a consumer never looks in
+    # kernel/* for any file. `lib/` is the redistributable
     # form — `make install` stages ENVZN.hpp + the EV_*.hpp set, ENVZN.headers,
     # ENVZN.evir and libENVZN.dylib there, which is a complete kernel for the C++
     # backend — and a module has no business reading another module's BUILD tree.
@@ -422,44 +481,59 @@ def find_kernel_dir() -> Path:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Kernel NAME TABLES + the `.headers` reader (relocated from module_driver.py,
-# 2026-07-24, phase 3b). These answer "what names does the ENVZN kernel own?" —
-# consumed by the cross-module namespace checks in
-# `analyze/cross_module_diagnostics.py` AND by the orchestrator itself, so they
-# belong in this shared kernel-paths leaf (split out of kernel_glue.py in Phase 6
-# of 11) rather than in either caller. The four
-# `_envzn_kernel_*_cached` memos are populated once per process; `find_kernel_dir`
-# (above) is their discovery entry point.
+# The `.headers` reader. `parse_headers_file` turns a `.headers` file into a
+# declaration-only Program. `staged_kernel` (below) reads the kernel's once; its
+# KernelSurface answers "what names does the ENVZN kernel own?" for the
+# cross-module namespace checks in `analyze/cross_module_diagnostics.py`.
+# `find_kernel_dir` (above) is the discovery entry point.
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def parse_headers_file(path: Path) -> ModuleHeaders:
-    """Parse a .headers file into a ModuleHeaders (version + declaration-only Program).
+def parse_headers_file(path: Path, source_folder: "Path | None" = None) -> ModuleHeaders:
+    """Does:    parses a `.headers` file into a ModuleHeaders: its version and a
+             declaration-only Program.
+    When:    staged_kernel, for the kernel; driver/module_build.py, for each dependency's
+             headers; tests.
+    Expects: path: the `.headers` file. source_folder: the folder of the module that
+             published it (a dependency's folder; the kernel's root), which a template's
+             relative `@source` path is resolved against; None leaves it as written.
+    Returns: the ModuleHeaders. Every ClassDecl is tagged `is_forward_decl=True`. A template
+             published whole (it carries an `@source` tag) is added to the Program's
+             `published_templates` as a fresh copy with new nids, its home-module names
+             qualified and every body kept, while the declaration consumers read is cut
+             back to its signature-only form.
+    Mutates: nothing outside the new Program.
+    Fails:   never quietly.
+    Errors:  none of its own; an OSError reading the file and a lexer or parser error
+             propagate.
 
-    Tags every parsed `ClassDecl` with `is_forward_decl=True` so downstream
-    passes can distinguish dep-class shapes (signature-only, no method
-    bodies — the implementation lives in the linked dylib) from
-    locally-authored classes. The Bug #27 inliner reads this flag to
-    decline inlining of dep methods; without it, the inliner would
-    splice empty bodies and silently skip the real implementation."""
+    The forward-decl tag lets downstream passes distinguish dep-class shapes
+    (signature-only, no method bodies — the implementation lives in the linked
+    dylib) from locally-authored classes. The inliner reads this flag to
+    decline inlining of dep methods; without it, the inliner would splice empty
+    bodies and silently skip the real implementation.
+    """
     tokens = tokenize(path.read_text(), source_file=str(path))
     headers_parser = Parser(tokens, headers_mode=True)
     version = headers_parser.parse_version()
     program = headers_parser.parse_program()
     for class_decl in program.classes:
         class_decl.is_forward_decl = True
+    module = getattr(program, "module_name", None) or path.stem
     for decl in list(program.classes) + list(program.interfaces):
-        if _restore_published_source(decl):
-            # The whole declaration goes to `published_templates` (§7's input); the
-            # one consumers read today is cut back to the signature-only form the
-            # headers always carried, so publication changes nothing they see.
+        if _restore_published_source(decl, source_folder, module):
+            # The whole declaration goes to `published_templates`, which a consumer
+            # instantiates the module's templates from; the one consumers read today
+            # is cut back to the signature-only form the headers always carried, so
+            # publication changes nothing they see.
             # Re-stamped, never inherited: a copy keeping its original's nids
             # collides with it in every nid-keyed table (3150 in Networking).
             whole = copy.deepcopy(decl)
             restamp_nids(whole)
             qualify_home_names(whole, program)
             # The whole declaration is not a forward declaration: it carries every
-            # body, exactly as the source declares it (the §7 oracle checks that).
+            # body, exactly as the source declares it (the cross-module oracle
+            # checks that).
             if hasattr(whole, "is_forward_decl"):
                 whole.is_forward_decl = False
             program.published_templates.append(whole)
@@ -468,13 +542,24 @@ def parse_headers_file(path: Path) -> ModuleHeaders:
 
 
 def qualify_home_names(decl, program) -> None:
-    """D-a (#76 §7.4): every bare name in a published template that its HOME module
-    declares, qualified with that module — `IColumn` → `mda::IColumn` — so the
-    consumer that instantiates it reads the home's declaration, not one of its own
-    by the same name (`Data` declares an `IColumn` too: E6020 on every
-    `mda:Column[X]`, flag-on). Type parameters stay bare. The kernel is exempt: no
-    module may shadow a kernel name (E9040), so a bare kernel name is unambiguous.
-    In place."""
+    """Does:    qualifies every bare name in a published template that its HOME module declares
+             with that module: `IColumn` -> `mda::IColumn` (D-a).
+    When:    parse_headers_file, on the whole copy of each published template;
+             tests/test_published_template_home_names.py.
+    Expects: decl: the published class or interface declaration. program: the home
+             module's headers Program, carrying `module_name`.
+    Returns: nothing.
+    Mutates: decl in place: sets `namespace` on each matching TypeRef and `class_namespace`
+             on each matching CreateExpr.
+    Fails:   does nothing for the kernel or a Program with no module name. Type parameters,
+             the declaration's and its methods', stay bare.
+    Errors:  never.
+
+    The consumer that instantiates the template must read the home's declaration,
+    not one of its own by the same name (`Data` declares an `IColumn` too: E6020 on
+    every `mda:Column[X]`, flag-on). The kernel is exempt: no module may shadow a
+    kernel name (E9040), so a bare kernel name is unambiguous.
+    """
     import dataclasses
     from compiler.common.ast_nodes import CreateExpr, TypeRef
 
@@ -514,7 +599,16 @@ def qualify_home_names(decl, program) -> None:
 
 
 def _signature_only(decl) -> None:
-    """Drop every body, as `headers_mode` parsing of a signature-only line leaves it."""
+    """Does:    drops every body from a declaration, as `headers_mode` parsing of a
+             signature-only line leaves it.
+    When:    parse_headers_file, on a published template after its whole copy is taken.
+    Expects: decl: a class or interface declaration.
+    Returns: nothing.
+    Mutates: decl: each method's body, the INIT's and every extra INIT's body, and
+             `cleanup` (when present) become empty lists.
+    Fails:   never; a missing part is skipped.
+    Errors:  never.
+    """
     for m in list(getattr(decl, "methods", None) or []):
         m.body = []
     init = getattr(decl, "init", None)
@@ -526,12 +620,55 @@ def _signature_only(decl) -> None:
         decl.cleanup = []
 
 
-def _restore_published_source(decl) -> bool:
-    """D-b (#76 §7.4): a template published whole carries `/// @source <path>:<line>`.
-    Give the declaration back its `source_file`, and every node in it its line in
-    that file rather than in the `.headers` — so a finding about a dependency's
-    template points at the template, not at a generated file. The tag line is
-    dropped from the doc comment it rode in."""
+def _published_source_path(path: str, source_folder: "Path | None", module: str = "") -> str:
+    """Does:    resolves the path an `@source` tag names to the file it names on this machine,
+             or to the template's module-qualified location when that file is not here.
+    When:    _restore_published_source.
+    Expects: path: the tagged path, relative to the module's source base when the writer
+             could make it so. source_folder: the module's folder (a dependency's folder;
+             the kernel's root), or None. module: the publishing module's name, or "".
+    Returns: an absolute path unchanged; a relative one joined to the module's source base,
+             `<folder>/src` or, when the file sits there instead, the folder itself, when
+             that file exists; otherwise `<module>:<path>` (`ENVZN:Array.ev`), the location
+             qualified by its module. The path unchanged when no module is known.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The published `.headers` stays machine-neutral, and nothing beyond it is staged: a
+    consumer of the staged kernel has no `.ev` to point at, so a kernel template is named
+    by module and file, and its text is the copy the `.headers` carries verbatim.
+    """
+    if Path(path).is_absolute():
+        return path
+    if source_folder is not None:
+        for chosen in (Path(source_folder) / "src" / path, Path(source_folder) / path):
+            if chosen.is_file():
+                return str(chosen.resolve())
+    if not module:
+        return path
+    from compiler.common.spans import module_location
+
+    return module_location(module, path)
+
+
+def _restore_published_source(decl, source_folder: "Path | None" = None, module: str = "") -> bool:
+    """Does:    gives a template published whole its own source back: its `source_file`, and
+             every node its line in that file rather than in the `.headers` (D-b).
+    When:    parse_headers_file, on every class and interface it parses.
+    Expects: decl: a declaration whose doc comment may carry `/// @source <path>:<line>`.
+             source_folder: the publishing module's folder, or None. module: the
+             publishing module's name, or "".
+    Returns: True when the tag was found and applied; False otherwise.
+    Mutates: decl and every node below it: drops the tag line from the doc comment, shifts
+             `line`, `end_line` and `source_line` by the distance to the source line, and
+             sets `source_file` to the tagged path, resolved by _published_source_path.
+    Fails:   returns False, changing nothing, when there is no tag.
+    Errors:  never.
+
+    A finding about a dependency's template then points at the template, not at a
+    generated file.
+    """
     import dataclasses
     import re
     from compiler.driver.headers_writer import SOURCE_TAG
@@ -540,7 +677,7 @@ def _restore_published_source(decl) -> bool:
     m = re.search(rf"^\s*{re.escape(SOURCE_TAG)} (.+):(\d+)\s*$", doc, re.M)
     if not m:
         return False
-    path, start = m.group(1), int(m.group(2))
+    path, start = _published_source_path(m.group(1), source_folder, module), int(m.group(2))
     # The writer APPENDS the tag as the doc's last line, so exactly that line and
     # the newline before it go; anything else (a leading blank `///`) is the doc.
     tag_at = m.start() - 1 if m.start() > 0 and doc[m.start() - 1] == "\n" else m.start()
@@ -578,37 +715,8 @@ def _restore_published_source(decl) -> bool:
     return True
 
 
-# Fallback kernel symbol list — used if ENVZN.headers can't be parsed for any
-# reason (file missing, parser failure on an unsupported shape). Kept in sync
-# with the actual ENVZN.headers by spot-audit.
-#
-# Current parser gaps that keep this fallback in play:
-#   • Nested `GROUP Kind { ... }` inside a STRUCT body (ENVZN.headers STATUS).
-# `INTERFACE X EXTENDS Y` is now supported (Phase 5). When the nested-GROUP gap
-# is closed, ENVZN.headers will parse and this fallback will quietly become
-# unused (see `_envzn_kernel_symbols()`).
-# DEAD-CANDIDATE 2026-09-22 — the kernel-symbol FALLBACK, now unreferenced.
-# Both readers (`_envzn_kernel_symbols`, `_envzn_kernel_toplevel_types`) go
-# through `_kernel_headers_or_stop`, which reports E9024 instead of guessing.
-# A hardcoded list cannot track the kernel: this one carried 26 names while the
-# kernel declares hundreds, so when it engaged, `Serializable`, `CharClassifier`
-# and `DataValue` all 'did not exist' and the errors landed on the developer's
-# own code. Remove after a clean full-suite run (Brian's call, per the
-# comment-out-before-delete rule).
-#     _EV_KERNEL_SYMBOLS_FALLBACK: frozenset[str] = frozenset({
-#         "Hashable", "Equatable", "Comparable", "Iterator", "BidirectionalIterator",
-#         "STATUS", "ProcessResult",
-#         "String", "Array", "Dictionary", "Set", "Queue", "Stack",
-#         "Deque", "LinkedList", "SortedList",
-#         "System", "Process", "Math", "Convert", "File", "Path",
-#         "Error", "FileError", "CompileError", "MathError",
-#         "IndexOutOfBoundsError", "NetworkError",
-#     })
-
-
 # ─────────────────────────────────────────────────────────────────────────────
-# THE STAGED KERNEL — the one reader of `ENVZN.headers` (2026-11-17,
-# docs/specifications-drafted/kernel-headers-single-read-design.md).
+# THE STAGED KERNEL — the one reader of `ENVZN.headers`.
 #
 # A module build used to parse the staged headers six times — once per reader of
 # the kernel surface, once for the dependency Program, once more for single-file
@@ -635,13 +743,22 @@ class StagedKernel:
 
 
 def staged_kernel() -> StagedKernel:
-    """THE ONLY reader of ENVZN.headers. The first call resolves the path, reads and
-    parses the headers, derives every set and the inventory, and memoizes them; later
-    calls return the memo. Missing or unparseable headers are E9024 (`kernel_not_found`).
+    """Does:    reads and parses the staged `ENVZN.headers` once, derives every name set and the
+             inventory from it, and memoizes the lot: THE ONLY reader of ENVZN.headers.
+    When:    driver/module_build.py, for every module but the kernel; driver/single_file.py;
+             tests.
+    Expects: nothing; it reads _BUILDING_KERNEL and find_kernel_dir's answer.
+    Returns: the StagedKernel; the memo on later calls with the same headers path.
+    Mutates: _STAGED_KERNEL, keyed on the resolved headers path.
+    Fails:   never quietly.
+    Errors:  CompilerInvariantError when called while the kernel builds: a compiler bug,
+             never a user error. E9024, fatal, so the build fails, when the headers are
+             missing or do not parse, and from find_kernel_dir; a RuntimeError instead with
+             no CES engine.
 
     Never called by the kernel's own build: its `ENVZN.headers` is the previous build's
-    output, and reading it back made a kernel edit take effect one build late. Asking
-    while the kernel builds is a compiler defect, raised as one."""
+    output, and reading it back made a kernel edit take effect one build late.
+    """
     if _BUILDING_KERNEL:
         raise CompilerInvariantError(
             "staged_kernel() called while the kernel itself is building: the kernel "
@@ -659,7 +776,7 @@ def staged_kernel() -> StagedKernel:
             f"(`make install`) before building a module against it."
         )
     try:
-        headers = parse_headers_file(path)
+        headers = parse_headers_file(path, find_kernel_dir())
     except Exception as parse_error:
         # The parse failure's own text is carried in the message rather than chained:
         # `kernel_not_found` is the single E9024 door and it raises.
@@ -706,7 +823,17 @@ def staged_kernel() -> StagedKernel:
 
 
 def kernel_build_surface() -> KernelSurface:
-    """The kernel's own build: every set empty. The kernel declares every name it uses."""
+    """Does:    builds the kernel surface for the kernel's own build: every set empty.
+    When:    driver/module_build.py, when the module being built is the kernel;
+             tests/test_staged_kernel.py.
+    Expects: nothing.
+    Returns: a KernelSurface whose readers return an empty frozenset or dict.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+
+    The kernel declares every name it uses.
+    """
     return KernelSurface(
         symbols=frozenset,
         namespace_names=frozenset,
@@ -716,174 +843,23 @@ def kernel_build_surface() -> KernelSurface:
     )
 
 
-# DEAD-CANDIDATE 2026-11-17 — the five lazy readers, each of which parsed
-# ENVZN.headers on its own, `staged_kernel_surface` that bundled them, and
-# `kernel_program_for_single_file` (a sixth parse). All replaced by `staged_kernel`
-# above (kernel-headers-single-read-design.md). Remove after a clean full-suite run.
-#     _envzn_kernel_symbols_cached: "frozenset[str] | None" = None
-#
-#
-#     def _envzn_kernel_symbols() -> frozenset[str]:
-#         """Return the set of type names ENVZN exposes to user modules.
-#         Parsed once from the staged `ENVZN.headers` and cached. There is no
-#         fallback list: a missing or unparseable kernel surface is E9024 and stops
-#         the build (`_kernel_headers_or_stop`). Empty only while the KERNEL itself
-#         is building, which is the one case with no headers to read."""
-#         global _envzn_kernel_symbols_cached
-#         # Parsed once per process; the staged headers do not change mid-build.
-#         if _envzn_kernel_symbols_cached is not None:
-#             return _envzn_kernel_symbols_cached
-#         kernel_headers = _kernel_headers_or_stop("kernel symbol table")
-#         _envzn_kernel_symbols_cached = frozenset(
-#             _declared_type_names(kernel_headers.program) if kernel_headers is not None else set())
-#         return _envzn_kernel_symbols_cached
-#
-#
-#     _envzn_kernel_namespaces_cached: "frozenset[str] | None" = None
-#
-#
-#     def _envzn_kernel_namespace_names() -> frozenset[str]:
-#         """Kernel NAMESPACE names (CharClassifier, HexCodec, …; post-Phase-C also
-#         Math, FloatFormat, UTFCodec). Parsed once from ENVZN.headers, where a
-#         namespace is declared `NAMESPACE Name` → ClassDecl(class_kind=NAMESPACE).
-#         A consumer module needs this to know `CharClassifier.isDigit(...)` is a
-#         namespace `.`-call (not an instance method requiring `->`)."""
-#         global _envzn_kernel_namespaces_cached
-#         # Parsed once per process; the staged headers do not change mid-build.
-#         if _envzn_kernel_namespaces_cached is not None:
-#             return _envzn_kernel_namespaces_cached
-#         try:
-#             kernel_directory = find_kernel_dir()
-#             path = kernel_paths(kernel_directory).headers
-#             # Unstaged headers fall through to the empty answer below.
-#             if path.exists():
-#                 kernel_program = parse_headers_file(path).program
-#                 _envzn_kernel_namespaces_cached = frozenset(
-#                     class_decl.name for class_decl in (getattr(kernel_program, "classes", None) or [])
-#                     if getattr(class_decl, "is_namespace", False))
-#                 return _envzn_kernel_namespaces_cached
-#         except BaseException:
-#             pass
-#         _envzn_kernel_namespaces_cached = frozenset()
-#         return _envzn_kernel_namespaces_cached
-#
-#
-#     _envzn_kernel_ns_members_cached: "dict[str, frozenset[str]] | None" = None
-#
-#
-#     def _envzn_kernel_namespace_members() -> "dict[str, frozenset[str]]":
-#         """Kernel NAMESPACE → the set of its function names, parsed once from
-#         ENVZN.headers. The whole-namespace ALIAS (`ALIAS Math`) needs this to know which
-#         bare calls to retarget at the namespace (`sqrt(x)` → `Math.sqrt(x)`) — expanding
-#         the import into one func-alias per member."""
-#         global _envzn_kernel_ns_members_cached
-#         # Parsed once per process; the staged headers do not change mid-build.
-#         if _envzn_kernel_ns_members_cached is not None:
-#             return _envzn_kernel_ns_members_cached
-#         members_by_namespace: "dict[str, frozenset[str]]" = {}
-#         try:
-#             kernel_directory = find_kernel_dir()
-#             path = kernel_paths(kernel_directory).headers
-#             # Unstaged headers leave the map empty.
-#             if path.exists():
-#                 kernel_program = parse_headers_file(path).program
-#                 for class_decl in (getattr(kernel_program, "classes", None) or []):
-#                     # Only a NAMESPACE's functions can be retargeted by a whole-namespace ALIAS.
-#                     if getattr(class_decl, "is_namespace", False):
-#                         members_by_namespace[class_decl.name] = frozenset(
-#                             method.name for method in getattr(class_decl, "methods", []))
-#         except BaseException:
-#             pass
-#         _envzn_kernel_ns_members_cached = members_by_namespace
-#         return members_by_namespace
-#
-#
-#     _envzn_kernel_toplevel_cached: "frozenset[str] | None" = None
-#
-#
-#     def _envzn_kernel_toplevel_types() -> frozenset[str]:
-#         """TOP-LEVEL kernel type names — classes/structs/interfaces/groups/enums
-#         declared at module scope in ENVZN. EXCLUDES class-nested types (e.g. the
-#         `GROUP Kind` nested inside `_EvStatus`), which a module may legitimately
-#         reuse as its own top-level name. This is the set the 4B.1b no-shadow rule
-#         keys on; it is intentionally narrower than `_envzn_kernel_symbols()`,
-#         which includes nested names for the bare-reference check (4B.3)."""
-#         global _envzn_kernel_toplevel_cached
-#         # Parsed once per process; the staged headers do not change mid-build.
-#         if _envzn_kernel_toplevel_cached is not None:
-#             return _envzn_kernel_toplevel_cached
-#         kernel_headers = _kernel_headers_or_stop("kernel top-level type set")
-#         names: set[str] = set()
-#         # None only while the kernel itself builds, when there is nothing to shadow yet.
-#         if kernel_headers is not None:
-#             kernel_program = kernel_headers.program
-#             for declaration_list_name in ("classes", "structs", "interfaces", "groups", "enums"):
-#                 for declaration in (getattr(kernel_program, declaration_list_name, None) or []):
-#                     names.add(declaration.name)
-#         _envzn_kernel_toplevel_cached = frozenset(names)
-#         return _envzn_kernel_toplevel_cached
-#
-#
-#     _envzn_kernel_structs_cached: "frozenset[str] | None" = None
-#
-#
-#     def _envzn_kernel_struct_names() -> frozenset[str]:
-#         """The kernel's STRUCT names (`EvArr`, `DateTimeFields`, …). Empty while the
-#         kernel itself builds: its STRUCTs are then the module's own."""
-#         global _envzn_kernel_structs_cached
-#         if _envzn_kernel_structs_cached is not None:
-#             return _envzn_kernel_structs_cached
-#         kernel_headers = _kernel_headers_or_stop("kernel STRUCT set")
-#         names = (frozenset(s.name for s in (getattr(kernel_headers.program, "structs", None) or []))
-#                  if kernel_headers is not None else frozenset())
-#         _envzn_kernel_structs_cached = names
-#         return names
-#
-#
-#     def staged_kernel_surface() -> KernelSurface:
-#         """The staged kernel's surface, for the analyzer: the readers above,
-#         unchanged, so each still parses `ENVZN.headers` on first use and is memoized."""
-#         return KernelSurface(symbols=_envzn_kernel_symbols,
-#                              namespace_names=_envzn_kernel_namespace_names,
-#                              namespace_members=_envzn_kernel_namespace_members,
-#                              toplevel_types=_envzn_kernel_toplevel_types,
-#                              structs=_envzn_kernel_struct_names)
-#
-#
-#     def kernel_program_for_single_file() -> "dict[str, Program]":
-#         """The kernel as a dependency program for `--single` / `--emit-cpp`: a single
-#         file cannot declare dependencies, but kernel singletons (`System`, `Math`,
-#         `printline`, …) must resolve at typing time. Empty when the kernel headers are
-#         missing or do not parse — the single-file analysis then runs without them, as
-#         it always has. Moved out of `analyze_single_file` (Phase 6 of 11) so the
-#         analyzer no longer finds and parses the kernel itself."""
-#         dependency_programs: "dict[str, Program]" = {}
-#         kernel_headers_path = kernel_paths(find_kernel_dir()).headers
-#         # Without staged headers the single file is analyzed with no kernel program.
-#         if kernel_headers_path.exists():
-#             try:
-#                 dependency_programs["ENVZN"] = parse_headers_file(kernel_headers_path).program
-#             except Exception:
-#                 pass
-#         return dependency_programs
-
-
 def kernel_sidecars_for_single_file(load: bool = True) -> "dict | None":
-    """The kernel's dependency BODIES for `--single` / `--emit-cpp` (gh #489): the
-    staged `ENVZN.evir`, opened lazily and seal-checked by the same mandatory loader
-    a module build uses, so a missing or stale file is the same refusal (E9018 /
-    E9042). A single file can depend on nothing but the kernel, so the kernel is the
-    whole closure.
+    """Does:    opens the kernel's dependency BODIES for `--single` / `--emit-cpp`: the staged
+             `ENVZN.evir`, lazily, seal-checked by the same mandatory loader a module build
+             uses.
+    When:    driver/single_file.py; driver/pipeline.py, for a single file's dispatch plan
+             when no sidecars were handed in; tests/test_passes.py.
+    Expects: load: ignored; no caller passes False.
+    Returns: {"ENVZN": index}; None when EV_EVIR_SIDECAR turns sidecars off, when no staged
+             `ENVZN.headers` exists, or when the loader returns None.
+    Mutates: nothing.
+    Fails:   returns None when there is no staged kernel to pair with.
+    Errors:  none of its own; E9018 / E9042 from the loader for a missing or stale
+             `.evir`, and E9024 from find_kernel_dir, propagate.
 
-    `load` has no caller that passes False since `--no-dep-bodies` was retired."""
-    # DEAD-CANDIDATE 2026-11-10 — `--no-dep-bodies`: no caller anywhere (tests, harnesses,
-    # epm, corpora), and an executable built with it cannot link (it must define the
-    # kernel's lens dispatchers). Remove after a clean full-suite run, on Brian's call.
-    #     if not load:
-    #         print("note: --no-dep-bodies: the kernel's method bodies are not loaded, so a "
-    #               "borrow through a kernel method is checked against its declaration only",
-    #               file=sys.stderr)
-    #         return None
+    A single file can depend on nothing but the kernel, so the kernel is the whole
+    closure.
+    """
     from compiler.driver.sidecars import _evir_sidecar_enabled, _load_dep_sidecar
 
     if not _evir_sidecar_enabled():

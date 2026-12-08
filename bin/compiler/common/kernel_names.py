@@ -1,14 +1,14 @@
-# compiler/common/kernel_names.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/common/kernel_names.py — the names the ENVZN kernel reserves and exposes
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """The names the ENVZN kernel reserves and exposes — reserved module names,
 the bare type-position names the namespace validator accepts, the kernel's
-interfaces, abstract classes and singletons. Pure data; split out of
-`compiler/kernel_glue.py` in Phase 6 of 11 of the compiler stage restructure
-(experiment E26), unchanged."""
+interfaces, abstract classes and singletons. Pure data."""
 
 from __future__ import annotations
 
@@ -21,11 +21,9 @@ RESERVED_EV_NAMES: frozenset[str] = frozenset(
         # Kernel singletons reserved against shadowing by a user-module name —
         # `cd ../<X>` would otherwise let a user redeclare these. Each entry
         # corresponds to a `<Name>.ev` shipping in `kernel/src/`.
-        # `Json` was reserved here when Json was a kernel class; the 2026-05-05
-        # demagic moved Json out to a sibling module (`Json/`), so the
-        # reservation was a stale block on the very module that replaced it
-        # (Bug #78, closed 2026-05-20). Don't add `Json` back unless a kernel
-        # class with that name returns.
+        # `Json` is not reserved: it is a sibling module (`Json/`), not a kernel
+        # class, and reserving it would block that very module. Don't add `Json`
+        # unless a kernel class with that name returns.
         "System",
         "Stdio",
         "Process",
@@ -69,19 +67,12 @@ _PRIMITIVE_TYPE_NAMES: frozenset[str] = (
     # `name_resolves` accepted it.
     | _RETURN_SHAPE_NAMES
     | {"Numeric"}  # built-in GROUP
-    # DEAD-CANDIDATE 2026-10-13 — four type-parameter NAMES hardcoded as always-legal
-    # types (gh #403, #417). A type parameter is whatever the enclosing `GIVEN`
-    # declares, and is legal only inside that declaration; both checks that read
-    # this set now take the scope from the declaration
-    # (`control_flow_scope.type_params_in_scope`, `cross_module._type_param_scopes`).
-    # Remove after a clean full-suite run.
-    # | {"T", "K", "V", "H"}          # generic placeholders used in kernel sigs (H = hasher slot, Dictionary[K,V,H])
     | set(_CXX_TYPES.keys())
 )
 
 
 # Interfaces and abstract classes exposed by ENVZN. Used to reject shortcut
-# `CREATE(args)` when LHS is an abstract type (Phase 5 rule 4B.4).
+# `CREATE(args)` when LHS is an abstract type.
 # Kept alongside the kernel-symbols fallback; audit when ENVZN.headers changes.
 _EV_INTERFACES: frozenset[str] = frozenset(
     {
@@ -90,7 +81,7 @@ _EV_INTERFACES: frozenset[str] = frozenset(
         "Comparable",
         "Iterator",
         "BidirectionalIterator",
-        "Cloneable",  # Bug #23 — kernel reserved interface
+        "Cloneable",  # kernel reserved interface
     }
 )
 
@@ -99,12 +90,11 @@ _EV_ABSTRACT_CLASSES: frozenset[str] = frozenset()
 
 
 # ENVZN singletons — accessed via their class name without instantiation.
-# §19 rule: methods via `->` (e.g. `Math->sqrt(x)`); fields via `.` (e.g. `Math.PI`).
+# Methods via `->` (e.g. `Math->sqrt(x)`); fields via `.` (e.g. `Math.PI`).
 # Used by the analyzer to reject `Math.sqrt(x)` and similar. File and Path are
 # instantiable (not singletons); System is a base class for user apps to extend.
-# `Json` was reserved here when Json was a kernel singleton; it moved to a
-# sibling module on 2026-05-05 and its module's own analyzer owns the
-# `Json->parse(...)` vs `Json.parse(...)` discrimination now (Bug #78).
+# `Json` is not a kernel singleton but a sibling module, and that module's own
+# analyzer owns the `Json->parse(...)` vs `Json.parse(...)` discrimination.
 _EV_SINGLETONS: frozenset[str] = frozenset(
     {
         "Process",
@@ -112,7 +102,7 @@ _EV_SINGLETONS: frozenset[str] = frozenset(
 )
 
 
-# Bug #28 set algebra: each operator is a call to the kernel Set method it names.
+# Set algebra: each operator is a call to the kernel Set method it names.
 # The C++ backend writes the call (cxx_emit/emitter/expr_operator.py) and the
 # instance-reach pass keeps that method's body (evir/instance_reach.py) — no
 # IrCall carries it, so both read the one table.

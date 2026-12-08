@@ -11,11 +11,13 @@
 # changed path (an unchanged node is returned by identity, so a no-op walk
 # allocates nothing). It reflects over each class's fields, so it needs no
 # per-node code and stays correct as nodes are added; it reads only the fields
-# whose annotations can hold a node (`child_field_names` below, 2026-11-17),
+# whose annotations can hold a node (`child_field_names` below),
 # never the type layer hanging off every expression.
 #
-# Used by #48 #1a's synth-node stamp (`value_shape.stamp_synth_shapes`) and is the
-# rewrite substrate #1b's transition-node insertion will build on. Contrast
+# Used by the synth-node stamp (`value_shape.stamp_synth_shapes`) and by the
+# build_ir passes that rewrite expressions — the transition-node insertion
+# (normalize_shapes and the other normalize_* passes), coerce_pass, param_slots
+# and drop_insertion's expression edits. Contrast
 # `drop_insertion.py`, which hand-rewrites STATEMENT bodies only — this reaches
 # every expression.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -28,7 +30,7 @@ from typing import Callable
 from compiler.common.dataclass_fields import fields_of, is_dataclass
 from compiler.evir import nodes as ir
 
-# ── which fields of a node can hold another node (2026-11-17) ────────────────
+# ── which fields of a node can hold another node ────────────────
 # A walker looking for EvIR nodes used to visit EVERY field of every node: the
 # strings, the flags, and the `ResolvedType` trees hanging off nearly every
 # expression, none of which can hold a node. Three quarters of those visits found
@@ -156,7 +158,7 @@ def child_field_names(cls: type) -> "tuple[str, ...]":
 def _is_ir_node(v) -> bool:
     """Does:    tests whether a value is an EvIR node dataclass (IrExpr / IrStmt / IrClause /
              IrRecover / ...): a module-private name for is_ir_node.
-    When:    _map_field, iter_nodes and _fill_field, before they recurse into a value.
+    When:    _map_field and iter_nodes, before they recurse into a value.
     Expects: v: any value.
     Returns: is_ir_node's answer. ResolvedType / TypeId / MethodId live in other modules and carry
              no IrExpr, so they answer False and the walk never recurses into the type layer.
@@ -234,53 +236,54 @@ def map_exprs(node, fn: "Callable[[ir.IrExpr], ir.IrExpr]"):
     return node
 
 
-def fill_empty_spans(node, span: "ir.Span"):
-    """Does:    returns `node` with every EMPTY span in its subtree replaced by `span`.
-    When:    build_ir's codec_synthesis (`_synthesize`), on the serde methods and sinks it
-             synthesizes. No live caller today: `synthesize_codecs`' only call, in
-             build_ir/driver.py, is commented out as a DEAD-CANDIDATE (2026-10-21).
-    Expects: node: the root of a SYNTHESIZED subtree, a dataclass. span: the position of the
-             declaration that requested it.
-    Returns: the rewritten node; `node` itself by identity when nothing changed, and when `span` has
-             no file or no start line. A node that already carries a position keeps it.
-    Mutates: nothing; changed nodes are rebuilt with dataclasses.replace.
-    Fails:   does nothing when `span` is itself empty.
-    Errors:  TypeError from dataclasses.fields when `node` is not a dataclass.
-
-    For a SYNTHESIZED subtree only: nodes the compiler wrote with no source text
-    of their own (serde's derived methods and sinks) take the position of the
-    declaration that requested them, so a diagnostic or a miss inside one names a
-    line a reader can open (Brian, 2026-09-25, translate REQUEST §2d). Unlike
-    map_exprs, it visits every field, not only child_field_names.
-    """
-    if not span.file or not span.start_line:
-        return node
-    changes = {}
-    for f in dataclasses.fields(node):
-        v = getattr(node, f.name)
-        if f.name == "span":
-            if isinstance(v, ir.Span) and not v.file and not v.start_line:
-                changes["span"] = span
-            continue
-        nv = _fill_field(v, span)
-        if nv is not v:
-            changes[f.name] = nv
-    return dataclasses.replace(node, **changes) if changes else node
-
-
-def _fill_field(v, span):
-    """Does:    applies fill_empty_spans to one field value: a node, a tuple of them, or a leaf.
-    When:    fill_empty_spans, for each non-span field, and recursively on itself for nested tuples.
-    Expects: v: a field value. span: the replacement position.
-    Returns: the rewritten node or tuple; `v` itself by identity when nothing in it changed, and for
-             a value that is neither a tuple nor a node.
-    Mutates: nothing.
-    Fails:   never.
-    Errors:  never.
-    """
-    if isinstance(v, tuple):
-        parts = tuple(_fill_field(x, span) for x in v)
-        return parts if any(a is not b for a, b in zip(parts, v)) else v
-    if _is_ir_node(v):
-        return fill_empty_spans(v, span)
-    return v
+# DEAD-CANDIDATE 2026-12-03 — fill_empty_spans (and _fill_field, its only helper) had one caller,
+# build_ir/codec_synthesis, which is retired. Remove after a clean full run:
+# def fill_empty_spans(node, span: "ir.Span"):
+#     """Does:    returns `node` with every EMPTY span in its subtree replaced by `span`.
+#     When:    build_ir's codec_synthesis (`_synthesize`), on the serde methods and sinks it
+#              synthesizes. No live caller today: nothing calls `synthesize_codecs`.
+#     Expects: node: the root of a SYNTHESIZED subtree, a dataclass. span: the position of the
+#              declaration that requested it.
+#   Returns: the rewritten node; `node` itself by identity when nothing changed, and when `span` has
+#              no file or no start line. A node that already carries a position keeps it.
+#     Mutates: nothing; changed nodes are rebuilt with dataclasses.replace.
+#     Fails:   does nothing when `span` is itself empty.
+#     Errors:  TypeError from dataclasses.fields when `node` is not a dataclass.
+#
+#     For a SYNTHESIZED subtree only: nodes the compiler wrote with no source text
+#     of their own (serde's derived methods and sinks) take the position of the
+#     declaration that requested them, so a diagnostic or a miss inside one names a
+#     line a reader can open. Unlike
+#     map_exprs, it visits every field, not only child_field_names.
+#     """
+#     if not span.file or not span.start_line:
+#         return node
+#     changes = {}
+#     for f in dataclasses.fields(node):
+#         v = getattr(node, f.name)
+#         if f.name == "span":
+#             if isinstance(v, ir.Span) and not v.file and not v.start_line:
+#                 changes["span"] = span
+#             continue
+#         nv = _fill_field(v, span)
+#         if nv is not v:
+#             changes[f.name] = nv
+#     return dataclasses.replace(node, **changes) if changes else node
+#
+#
+# def _fill_field(v, span):
+#     """Does:    applies fill_empty_spans to one field value: a node, a tuple of them, or a leaf.
+#   When:    fill_empty_spans, for each non-span field, and recursively on itself for nested tuples.
+#     Expects: v: a field value. span: the replacement position.
+#   Returns: the rewritten node or tuple; `v` itself by identity when nothing in it changed, and for
+#              a value that is neither a tuple nor a node.
+#     Mutates: nothing.
+#     Fails:   never.
+#     Errors:  never.
+#     """
+#     if isinstance(v, tuple):
+#         parts = tuple(_fill_field(x, span) for x in v)
+#         return parts if any(a is not b for a, b in zip(parts, v)) else v
+#     if _is_ir_node(v):
+#         return fill_empty_spans(v, span)
+#     return v

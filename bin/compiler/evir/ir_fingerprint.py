@@ -10,13 +10,12 @@
 # WHAT PROBLEM THIS SOLVES. A `.evir` carries a stamp naming the compiler that
 # wrote it; a reader seeing a different stamp refuses and asks for a rebuild.
 # `compiler_fingerprint()` hashes the WHOLE compiler source, so rewording a
-# diagnostic invalidates every sidecar in existence. Measured since 2026-05-01:
-# 1,154 commits touch `bin/compiler` and would invalidate everything, while only
-# 227 touch a file that can change what an `.evir` CONTAINS.
+# diagnostic invalidates every sidecar in existence, though only a small share of
+# compiler edits touch a file that can change what an `.evir` CONTAINS.
 #
-# THE REASON IT MUST EXIST IS SAFETY, NOT CHURN. Of those 227 stamping commits,
-# 173 touched NO schema module — so `schema_hash` stayed byte-identical while a
-# stamping RULE moved. The walk TRUSTS these values as given: `ownership_flow`
+# THE REASON IT MUST EXIST IS SAFETY, NOT CHURN. Most edits that do change what an
+# `.evir` contains touch NO schema module — so `schema_hash` stays byte-identical
+# while a stamping RULE moves. The walk TRUSTS these values as given: `ownership_flow`
 # reads `is_move` because "build_ir already resolved move-vs-clone into the
 # is_move flag"; `escape_flow` reads `stmt.is_move` and `stmt.self_root`. A
 # sidecar written under a different rule and accepted as current hands the
@@ -64,10 +63,9 @@ TRUSTED_FIELDS = frozenset(
 )
 
 # `kind` counts only as one of these — see the calibration note above.
-# `CoerceKind` joined 2026-09-09: `coercion.py` decides whether an implicit scalar
-# crossing happens and `coerce_pass.py` stamps the verdict as `IrCoerce.kind`. It was
-# missed when the node landed, which is half of why the rule-module hole below went
-# unnoticed — neither half of the derivation saw the new authority.
+# `CoerceKind` is one: `coercion.py` decides whether an implicit scalar crossing
+# happens and `coerce_pass.py` stamps the verdict as `IrCoerce.kind`. A stamp enum
+# missing from this set leaves its authority unseen by both halves of the derivation.
 _STAMP_ENUMS = frozenset({"CallKind", "AssignKind", "CoerceKind"})
 
 _CACHE: dict = {}
@@ -292,16 +290,15 @@ def _change_signal(root: Path) -> str:
 # `{consumer: (producer, ...)}`, paths relative to the package. The kernel
 # inventory's active copy, which the stampers read through
 # `common/kernel_inventory.py`, is DERIVED from the parsed `ENVZN.headers`
-# (`inventory_from_program`, 2026-11-17; a token scan, `parse/kernel_scan.py`,
-# until then). No stamper imports the parser, so an edit to how it reads a
+# (`inventory_from_program`). No stamper imports the parser, so an edit to how it reads a
 # declaration would change every `.evir` while `ir_fp` stayed put; the parser's
 # own imports are followed from here. `tests/test_ir_fingerprint_rules.py` fails
 # if a listed path stops existing, so this cannot rot silently.
 _DATA_PRODUCERS: "dict[str, tuple[str, ...]]" = {
     "common/kernel_inventory.py": ("parse/parser/shell.py",),
     # build_ir's `instantiations` fact is the analyzer's template collection,
-    # which the driver runs and hands to `_build_facts` as data (Phase 6 of 11);
-    # until then facts_build imported the collector, so the closure found it.
+    # which the driver runs and hands to `_build_facts` as data, so the import
+    # closure cannot find it.
     "evir/build_ir/facts_build.py": ("analyze/templates/collect.py",),
 }
 
@@ -336,24 +333,20 @@ def stamping_files(root: Path) -> tuple:
         writers = tuple(p for p in sorted(root.rglob("*.py")) if _writes_trusted_field(p))
         # THE IMPORT CLOSURE of the writers — the rule modules, however deep.
         #
-        # Selecting only writers has the same blind spot P0.4 found in
+        # Selecting only writers has the same blind spot as
         # `schema_hash`: a module that DECIDES what gets stamped, without writing
         # the field itself, is invisible. All three root authorities were in that
         # position — `coercion.py` (via coerce_pass), `retention.py` (via
         # site_marks), `literal_types.py` (via lower_expr) — so editing a stamping
         # RULE left `ir_fp` byte-identical while every `.evir` changed.
         #
-        # This took ONE hop from 2026-09-11 until Phase 6 of 11 of the compiler stage
-        # restructure, on a measurement that a full closure "reaches most of the
-        # package and would churn like `compiler_fp`". The restructure falsified both
-        # halves. Re-measured on the restructured tree (2026-10-05): 19 writers, 66
-        # files at one hop, 72 at two, a FIXED POINT of 73 at three — of 277. And the
-        # one-hop cut had started to MISS rules: moving `resolve_overload` from
-        # `analyzer_support.py` to `common/overload_resolution.py` put it two hops out
-        # (the writers reach it through `analyze/support`'s re-export), so editing
-        # overload resolution would have left `ir_fp` unchanged. A hop count is a
-        # property of where code happens to sit, not of what decides a stamp; the
-        # closure is not. (Brian, 2026-10-05: "as many hops as required.")
+        # So the closure takes as many hops as required: it reaches a FIXED POINT
+        # within a few hops and a fraction of the package, so it does not churn like
+        # `compiler_fp`. A one-hop cut MISSES rules: `resolve_overload`, in
+        # `common/overload_resolution.py`, is two hops out (the writers reach it
+        # through `analyze/support`'s re-export), so editing overload resolution
+        # would leave `ir_fp` unchanged. A hop count is a property of where code
+        # happens to sit, not of what decides a stamp; the closure is not.
         #
         # DERIVED, never curated — with ONE stated exception, `_DATA_PRODUCERS`
         # below, for a rule that reaches the writers as DATA rather than as an import.

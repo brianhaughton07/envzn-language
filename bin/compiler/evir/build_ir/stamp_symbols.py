@@ -1,11 +1,13 @@
-# compiler/evir/build_ir/stamp_symbols.py
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/evir/build_ir/stamp_symbols.py — the method SYMBOL on every definition and call.
 #
 # The Data Science Group, LLC (c) 2026
 # Designed and Authored by Brian Haughton
 # SPDX-License-Identifier: MIT
+# ─────────────────────────────────────────────────────────────────────────────
 
 """Stamp the method SYMBOL (constitution II.D(c)) on every definition and every
-call that names one — translate request method_symbol.
+call that names one.
 
 One producer, `common/method_symbol.method_symbol`, renders both sides from
 (owner, member, params, returns), so a call carries exactly the symbol of the
@@ -60,23 +62,46 @@ _OWNERS = tuple(
 
 
 def _returns(m):
+    """Does:    lists a method's return types: its `return_type`, then each `extra_returns`
+             parameter's type.
+    When:    _Hierarchy.__init__ and _stamp, rendering a method's symbol.
+    Expects: m: an IrMethod, IrMethodSig or other node with `return_type` and
+             `extra_returns`.
+    Returns: a tuple whose first item is `m.return_type`, which may be None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (m.return_type,) + tuple(p.type for p in (m.extra_returns or ()))
 
 
 def _callee_symbol(mid, defining=None):
-    """A MethodId with its symbol, or unchanged when it names no declared owner
-    (a FOREIGN bind or a free function: its name is the C symbol itself).
+    """Does:    gives a MethodId the symbol of the method it names.
+    When:    _stamp, on each IrCall's callee (with _Hierarchy.defining) and on an
+             IrSuperInit's target (without).
+    Expects: mid: a MethodId, or None. defining: a callable taking the MethodId and answering
+             (defining TypeId, that definition's symbol or None), or None to name `mid.owner`
+             itself.
+    Returns: a copy of `mid` carrying `symbol`: the defining method's own stamped symbol when
+             `defining` found exactly one, else one rendered by method_symbol from the defining
+             owner and mid's name, params and returns.
+    Mutates: nothing.
+    Fails:   returns `mid` unchanged when it is None, when it names no declared owner (a
+             FOREIGN bind or a free function: its name is the C symbol itself), when it
+             already carries a symbol, and when its owner's module is `<template>`.
+    Errors:  none of its own; whatever `defining` or method_symbol raises propagates.
 
     The symbol names the class that DEFINES the method. A call's `owner` is the
     receiver's static class, so `queue->append(v)` says Queue while `append` is
     Array's; `defining` walks EXTENDS from the receiver to the first class that
-    declares that exact signature (own class first, so an override names itself)."""
+    declares that exact signature (own class first, so an override names itself).
+    """
     if mid is None or mid.owner is None or getattr(mid, "symbol", None):
         return mid
     # A call through a type parameter (`a->isLessThan(b)` with `a: T` in a generic
     # body) names no defining class: which method it calls is decided per instance,
     # and the instance's own call carries that symbol. Rendered from the MethodId it
-    # read `<template>:T.isLessThan(&T)->(void)`, a false return (REQUEST_intrinsic_calls).
+    # read `<template>:T.isLessThan(&T)->(void)`, a false return.
     if getattr(mid.owner, "module", None) == "<template>":
         return mid
     owner, stamped = defining(mid) if defining is not None else (mid.owner, None)
@@ -99,6 +124,21 @@ class _Hierarchy:
     MethodId."""
 
     def __init__(self, modules):
+        """Does:    indexes every class, interface, namespace and struct of `modules` by owner
+                 symbol, with the method symbols each declares.
+        When:    stamp_symbols and stamp_dep_lens_closures, once per call, over the root module
+                 and its dependencies.
+        Expects: modules: IrModules, the root first; a module may lack any of its `classes`,
+                 `interfaces`, `namespaces` or `structs` lists.
+        Returns: nothing.
+        Mutates: self.by_sym, {owner symbol: (declaration, {_unmarked key: [symbols]})} over the
+                 classes, interfaces and namespaces, the first module to name an owner winning; a
+                 method's own stamped symbol is kept, else one is rendered. self.structs, {owner
+                 symbol: IrStruct} over the top-level structs and those nested in classes and
+                 namespaces. self._drops, set empty: the cache has_drop and literal_init fill.
+        Fails:   never.
+        Errors:  none of its own; an error from method_symbol or type_owner_symbol propagates.
+        """
         self.by_sym = {}
         self.structs = {}
         self._drops: dict = {}
@@ -132,7 +172,19 @@ class _Hierarchy:
                 self.by_sym[key] = (c, sigs)
 
     def defining(self, mid):
-        """(defining type's TypeId, that definition's symbol or None)."""
+        """Does:    finds the class that defines the method a MethodId names, walking EXTENDS
+                 up from `mid.owner`.
+        When:    _stamp, handed to _callee_symbol for each IrCall's callee.
+        Expects: mid: a MethodId with an owner.
+        Returns: (defining type's TypeId, that definition's symbol or None) for the first class
+                 whose signatures hold mid's name and unmarked parameter types. The symbol is None
+                 when two definitions share that key (they differ only in a parameter's mode).
+        Mutates: nothing.
+        Fails:   answers (mid.owner, None) when no class on the walk declares the signature, or
+                 the owner is not indexed. The walk ends at a cycle, and at an `extends` held as
+                 a tuple.
+        Errors:  none of its own; an error from type_owner_symbol or type_symbol propagates.
+        """
         want = _unmarked(mid.name, mid.params)
         seen = set()
         cur = type_owner_symbol(mid.owner)
@@ -147,9 +199,19 @@ class _Hierarchy:
         return mid.owner, None
 
     def named(self, owner_tid, name, params=None):
-        """The symbols of method `name` on the first class of the EXTENDS chain from
-        `owner_tid` that declares one ([] when none does). `params`, when given,
-        keeps only the overload taking exactly those parameter types."""
+        """Does:    lists the symbols of method `name` on the first class of the EXTENDS chain from
+                 `owner_tid` that declares one.
+        When:    _stamp (an IrDuplicate's `clone`, an IrSynchronized's `acquire` and `release`)
+                 and _op_index_symbol (`__op_index__`).
+        Expects: owner_tid: a TypeId or declaration that type_owner_symbol accepts. name: the
+                 method name. params: parameter types, to keep only the overload taking exactly
+                 those, or None to keep every overload.
+        Returns: the matching symbols of that first declaring class; [] when none does.
+        Mutates: nothing.
+        Fails:   returns [] when no class on the chain declares it, when the owner is not
+                 indexed, and when the chain cycles.
+        Errors:  none of its own; an error from type_owner_symbol or type_symbol propagates.
+        """
         seen = set()
         want = None if params is None else _unmarked(name, params)[1]
         cur = type_owner_symbol(owner_tid)
@@ -169,9 +231,18 @@ class _Hierarchy:
         return []
 
     def literal_init(self):
-        """The symbol of `String`'s literal constructor, `INIT(char32[] origin,
-        int64 length)` — the one INIT taking an owned char32 array and an int64.
-        None when String is not in sight (a module that never names the kernel)."""
+        """Does:    finds the symbol of `String`'s literal constructor, `INIT(char32[] origin,
+                 int64 length)`: the one INIT taking an owned char32 array and an int64.
+        When:    _stamp, on each IrStringLit whose type is the kernel's String.
+        Expects: nothing.
+        Returns: the INIT's stamped symbol, or one rendered by method_symbol when it has none;
+                 None when String is not in sight (a module that never names the kernel) or
+                 declares no such INIT.
+        Mutates: self._drops["literal_init"], caching the answer (None included), so later calls
+                 return it without searching.
+        Fails:   returns None as above.
+        Errors:  none of its own; an error from method_symbol propagates.
+        """
         if "literal_init" in self._drops:
             return self._drops["literal_init"]
         found = None
@@ -195,8 +266,18 @@ class _Hierarchy:
         return found
 
     def has_drop(self, decl) -> bool:
-        """Does this declared type own a teardown? A heap CLASS always does; a
-        VALUE_CLASS or STRUCT does when one of its fields owns (Brian, 2026-10-28)."""
+        """Does:    decides whether a declared type owns a teardown. A heap CLASS always does; a
+                 VALUE_CLASS or STRUCT does when one of its fields owns.
+        When:    _type_facts (a type's `drop_symbol`) and _field_owns (a value-class or struct
+                 field).
+        Expects: decl: a TypeId or declaration that type_owner_symbol accepts.
+        Returns: True or False.
+        Mutates: self._drops[owner symbol], the cached verdict. It is set False before the fields
+                 are walked, so a cycle owns nothing new.
+        Fails:   answers False for a type it does not index, for an interface or namespace, and
+                 for a type reached again through a cycle.
+        Errors:  none of its own; an error from type_owner_symbol propagates.
+        """
         key = type_owner_symbol(decl)
         if key in self._drops:
             return self._drops[key]
@@ -222,6 +303,15 @@ _ARRAY_OWNED = (
 
 
 def _prim_name(t):
+    """Does:    names a bare primitive type.
+    When:    _Hierarchy.literal_init and _elem_name.
+    Expects: t: a ResolvedType, or None.
+    Returns: the primitive's declared name; None for None, for a non-PRIMITIVE kind, and for
+             a type with no declaration.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     return (
         t.decl.name
         if t is not None and t.kind is TypeKind.PRIMITIVE and t.decl is not None
@@ -230,19 +320,45 @@ def _prim_name(t):
 
 
 def _elem_name(t):
+    """Does:    names the primitive element type of an array type.
+    When:    _Hierarchy.literal_init, testing a parameter for `char32[]`.
+    Expects: t: a ResolvedType.
+    Returns: the first type argument's primitive name; None when `t` has no type arguments
+             or the first is not a primitive.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     inner = t.args[0] if getattr(t, "args", None) else None
     return _prim_name(inner)
 
 
 def _unref(t):
+    """Does:    strips the REFERENCE layers off a type.
+    When:    _stamp (an IrDuplicate's operand, an IrSynchronized's mutex) and
+             _op_index_symbol (the subscript's receiver).
+    Expects: t: a ResolvedType, or None.
+    Returns: the first non-REFERENCE type inside `t`; `t` itself when it is not a reference.
+    Mutates: nothing.
+    Fails:   returns None for None and for a REFERENCE with no type argument.
+    Errors:  never.
+    """
     while t is not None and t.kind is TypeKind.REFERENCE:
         t = t.args[0] if t.args else None
     return t
 
 
 def _field_owns(f, h) -> bool:
-    """An owning field: not a REFERENCE field, not a CONSTANT, and either an owning
-    handle or a value class / struct that itself has a drop."""
+    """Does:    decides whether a field owns what it holds: not a REFERENCE field, not a
+             CONSTANT, and either an owning handle or a value class / struct that itself has
+             a drop.
+    When:    _Hierarchy.has_drop, over a value class's or struct's fields.
+    Expects: f: an IrField. h: the _Hierarchy, for the nested has_drop question.
+    Returns: True or False.
+    Mutates: h._drops, through has_drop's cache.
+    Fails:   never.
+    Errors:  none of its own; an error from is_owning_handle or has_drop propagates.
+    """
     from ..shape_queries import is_owning_handle
 
     if getattr(f, "is_constant", False) or getattr(f, "ref_shape", None) not in (
@@ -262,7 +378,16 @@ def _field_owns(f, h) -> bool:
 
 
 def _backs(cid) -> str | None:
-    """The primitive whose backing class is this kernel class (`Number` → number)."""
+    """Does:    names the primitive whose backing class is this kernel class (`Number` ->
+             number).
+    When:    _type_facts, for each IrClass's `backs`.
+    Expects: cid: the class's TypeId.
+    Returns: the primitive's name; None when `cid` is not in the kernel module or backs no
+             primitive.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  never.
+    """
     if getattr(cid, "module", None) != KERNEL_MODULE:
         return None
     for p in primitives.PRIMITIVES:
@@ -272,8 +397,17 @@ def _backs(cid) -> str | None:
 
 
 def _type_facts(node, h) -> dict:
-    """symbol / drop_symbol (+ type_hash / backs / lens_closure on a class; symbol /
-    type_hash / lens_closure on an interface)."""
+    """Does:    computes the type-level stamps of a class, struct or interface.
+    When:    _stamp, on each IrClass, IrStruct and IrInterface.
+    Expects: node: the IrClass, IrStruct or IrInterface. h: the _Hierarchy.
+    Returns: the fields to replace, as a dict. An interface: `symbol`, `type_hash`,
+             `lens_closure` and the display names. A class: `symbol`, `drop_symbol` (None when
+             it owns no teardown), `type_hash`, `backs`, `lens_closure` and the display names.
+             A struct: `symbol` and `drop_symbol` only.
+    Mutates: h._drops, through has_drop's cache.
+    Fails:   never.
+    Errors:  none of its own; an error from a symbol or name helper propagates.
+    """
     sym = type_owner_symbol(node.id)
     if isinstance(node, ir.IrInterface):
         return {
@@ -295,9 +429,16 @@ def _type_facts(node, h) -> dict:
 
 
 def _display_names(sym: str) -> dict:
-    """The type as IDENTITY names it, short and qualified, from its symbol — a
-    template instance's symbol arrives as its `_EV_I…` identifier and is decoded
-    first. The descriptor's display names (§2.8)."""
+    """Does:    renders the type's display names, short and qualified, as IDENTITY names it:
+             the descriptor's display names.
+    When:    _type_facts, for each class and interface.
+    Expects: sym: the type's owner symbol. A template instance's symbol arrives as its
+             `_EV_I…` identifier (not `_EV_IN…`) and is decoded first.
+    Returns: {"display_name": the short name, "display_fullname": the qualified name}.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from symbol_of_identifier or written_type propagates.
+    """
     from compiler.common.instance_names import symbol_of_identifier, written_type
 
     if sym.startswith("_EV_I") and not sym.startswith("_EV_IN"):
@@ -309,9 +450,17 @@ def _display_names(sym: str) -> dict:
 
 
 def _edge_decl(rt, h):
-    """The IrClass / IrInterface an edge names, from this module or a dependency:
-    by its full symbol (an instance, `ENVZN:Iterator[ENVZN:Path]`), else by its
-    declaration (a template's own edge, `Hasher[K]` → `ENVZN:Hasher`)."""
+    """Does:    finds the IrClass / IrInterface a supertype edge names, from this module or a
+             dependency: by its full symbol (an instance, `ENVZN:Iterator[ENVZN:Path]`), else
+             by its declaration (a template's own edge, `Hasher[K]` -> `ENVZN:Hasher`).
+    When:    _lens_closure's add_iface and walk, following an edge.
+    Expects: rt: the edge's ResolvedType, or None. h: the _Hierarchy.
+    Returns: the declaration; None when `rt` is None, has no declaration, or names a type the
+             hierarchy does not index.
+    Mutates: nothing.
+    Fails:   returns None as above.
+    Errors:  none of its own; an error from type_symbol or type_owner_symbol propagates.
+    """
     if rt is None or rt.decl is None:
         return None
     hit = h.by_sym.get(type_symbol(rt)) or h.by_sym.get(type_owner_symbol(rt.decl))
@@ -319,14 +468,32 @@ def _edge_decl(rt, h):
 
 
 def _lens_closure(node, h) -> tuple:
-    """Every interface `node` has transitively — its own IMPLEMENTS (a class) or
-    parents (an interface), each followed depth-first by that interface's parents,
-    then (a class) its EXTENDS parent's closure — once each by type symbol, in that
-    order. The EvType lens list (LENS_LOWERING_DESIGN §2.1)."""
+    """Does:    lists every interface `node` has transitively: its own IMPLEMENTS (a class) or
+             parents (an interface), each followed depth-first by that interface's parents,
+             then (a class) its EXTENDS parent's closure. Each appears once by type symbol, in
+             that order. The EvType lens list.
+    When:    _type_facts, for each class and interface of the module; stamp_dep_lens_closures,
+             for those of the dependencies.
+    Expects: node: an IrClass or IrInterface. h: the _Hierarchy.
+    Returns: a tuple of interface ResolvedTypes; () when it has none.
+    Mutates: nothing.
+    Fails:   the walk stops 64 levels deep, leaving any deeper interface out; a parent the
+             hierarchy does not index contributes its edge but not its own parents.
+    Errors:  none of its own; an error from type_symbol propagates.
+    """
     out: list = []
     seen: set = set()
 
     def add_iface(rt, depth):
+        """Does:    appends one interface to the closure, then its parents, depth-first.
+        When:    walk, for a class's IMPLEMENTS and an interface's parents; itself, for each
+                 parent.
+        Expects: rt: the interface edge's ResolvedType. depth: the nesting depth so far.
+        Returns: nothing.
+        Mutates: `out` and `seen` of the enclosing _lens_closure.
+        Fails:   does nothing when the interface is already in the closure or `depth` passes 64.
+        Errors:  none of its own; an error from type_symbol propagates.
+        """
         key = type_symbol(rt)
         if key in seen or depth > 64:
             return
@@ -338,6 +505,16 @@ def _lens_closure(node, h) -> tuple:
                 add_iface(p, depth + 1)
 
     def walk(n, depth):
+        """Does:    adds a declaration's interfaces to the closure: an interface's parents; a
+                 class's IMPLEMENTS, then its EXTENDS parents' closures.
+        When:    _lens_closure, on `node`; itself, for each EXTENDS parent class.
+        Expects: n: an IrClass or IrInterface. depth: the nesting depth so far.
+        Returns: nothing.
+        Mutates: `out` and `seen` of the enclosing _lens_closure, through add_iface.
+        Fails:   does nothing when `depth` passes 64; skips an EXTENDS parent that is not an
+                 indexed IrClass.
+        Errors:  none of its own; an error from add_iface propagates.
+        """
         if depth > 64:
             return
         if isinstance(n, ir.IrInterface):
@@ -356,34 +533,72 @@ def _lens_closure(node, h) -> tuple:
 
 
 def _unmarked(name, types) -> tuple:
+    """Does:    builds the key a signature is matched by: the method name and its parameter
+             types' symbols, comma-joined.
+    When:    _Hierarchy.__init__ (indexing each declared method), defining and named.
+    Expects: name: the method name. types: an iterable of parameter ResolvedTypes.
+    Returns: (name, "<type symbol>,<type symbol>,..."); the second item is "" for no
+             parameters.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from type_symbol propagates.
+    """
     return (name, ",".join(type_symbol(t) for t in types))
 
 
-_ARRAY_KINDS = None
-
-
-def _on_native_array(call) -> bool:
-    """A call on native array storage (`.data->length()`) is an array intrinsic:
-    no Envzn method defines it, so it has no method symbol. (Its MethodId names
-    the ELEMENT class as owner, which is why it must be excluded by receiver.)"""
-    global _ARRAY_KINDS
-    if _ARRAY_KINDS is None:
-        from compiler.common.resolved_type import TypeKind
-
-        _ARRAY_KINDS = (
-            TypeKind.ARRAY,
-            TypeKind.FIXED_ARRAY,
-            TypeKind.SSO_ARRAY,
-            TypeKind.NDARRAY,
-            TypeKind.FIXED_NDARRAY,
-        )
-    t = getattr(getattr(call, "recv", None), "type", None)
-    while t is not None and getattr(t, "kind", None) is not None and t.kind.name == "REFERENCE":
-        t = t.args[0] if t.args else None
-    return t is not None and t.kind in _ARRAY_KINDS
+# DEAD-CANDIDATE 2026-12-03 — _on_native_array has no caller in compiler/, evc or tests: every
+# array is NativeArray[T] / NativeNdArray[T], so a call on one names that class's method. The
+# _ARRAY_KINDS cache was read only by it. Remove after a clean full run:
+# _ARRAY_KINDS = None
+#
+#
+# def _on_native_array(call) -> bool:
+#     """Does:    tests whether a call is on native array storage (`.data->length()`): an array
+#              intrinsic, which no Envzn method defines, so it has no method symbol.
+#     When:    no caller in compiler/ or evc.
+#     Expects: call: an IrCall.
+#     Returns: True when the receiver's type, REFERENCE layers stripped, is an array kind;
+#              False otherwise, including a call with no receiver.
+#     Mutates: the module global _ARRAY_KINDS, filled on the first call.
+#     Fails:   never.
+#     Errors:  never.
+#
+#     (Its MethodId names the ELEMENT class as owner, which is why it must be excluded
+#     by receiver.)
+#     """
+#     global _ARRAY_KINDS
+#     if _ARRAY_KINDS is None:
+#         from compiler.common.resolved_type import TypeKind
+#
+#         _ARRAY_KINDS = (
+#             TypeKind.ARRAY,
+#             TypeKind.FIXED_ARRAY,
+#             TypeKind.SSO_ARRAY,
+#             TypeKind.NDARRAY,
+#             TypeKind.FIXED_NDARRAY,
+#         )
+#     t = getattr(getattr(call, "recv", None), "type", None)
+#     while t is not None and getattr(t, "kind", None) is not None and t.kind.name == "REFERENCE":
+#         t = t.args[0] if t.args else None
+#     return t is not None and t.kind in _ARRAY_KINDS
 
 
 def _stamp(node, owner, h):
+    """Does:    stamps one node and its subtree with every symbol fact this pass owns.
+    When:    stamp_symbols, on each node child of the root; itself, on each child node.
+    Expects: node: an IR node. owner: the TypeId of the enclosing class, interface,
+             namespace, conversions host or struct, or None above them. h: the _Hierarchy.
+    Returns: a copy carrying the new stamps and stamped children; `node` itself when nothing
+             changed. It stamps a method's and an INIT's `symbol`, a call's callee, a CREATE's
+             or PANIC's `init_symbol`, a String literal's `init_symbol`, a CLASS or String
+             subscript's `symbol`, a DUPLICATE's `clone_symbol`, a SYNCHRONIZED's acquire and
+             release symbols, a SUPER INIT's target, and _type_facts on each type.
+    Mutates: h._drops, through has_drop's cache.
+    Fails:   leaves a stamp off when its source is absent or ambiguous: no unique `clone`,
+             `acquire`/`release` or `__op_index__`, no String literal INIT, a CREATE with no
+             `init_params`, or a method or INIT with no enclosing owner.
+    Errors:  none of its own; an error from a symbol helper propagates.
+    """
     if isinstance(node, _OWNERS):
         owner = getattr(node, "id", owner)
     changes = {}
@@ -405,10 +620,6 @@ def _stamp(node, owner, h):
         )
     elif owner is not None and isinstance(node, ir.IrInit):
         changes["symbol"] = method_symbol(owner, "_init", tuple(p.type for p in node.params), ())
-    # DEAD-CANDIDATE 2026-11-06 — every array is NativeArray[T] / NativeNdArray[T] (§19.12),
-    # so a call on one is that class's method and names it (REQUEST_intrinsic_calls). The
-    # receiver exclusion it had (`_on_native_array`) is dead; remove after a clean full run.
-    #     elif isinstance(node, ir.IrCall) and not _on_native_array(node):
     elif isinstance(node, ir.IrCall):
         c = _callee_symbol(node.callee, h.defining)
         if c is not node.callee:
@@ -446,6 +657,15 @@ def _stamp(node, owner, h):
 
 
 def _is_string(t) -> bool:
+    """Does:    tests whether a type is the kernel's String.
+    When:    _stamp, on each IrStringLit.
+    Expects: t: a ResolvedType, or None.
+    Returns: True when its declaration is `String` in the kernel module; False otherwise,
+             including None.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  never.
+    """
     return (
         t is not None
         and t.decl is not None
@@ -455,8 +675,16 @@ def _is_string(t) -> bool:
 
 
 def _op_index_symbol(node, h):
-    """The `__op_index__` the receiver's class declares: the only one, or the one
-    whose parameter is the index's type (an overload by key type)."""
+    """Does:    finds the `__op_index__` the receiver's class declares: the only one, or the
+             one whose parameter is the index's type (an overload by key type).
+    When:    _stamp, on each IrIndex whose container is OP_INDEX or STRING.
+    Expects: node: the IrIndex. h: the _Hierarchy.
+    Returns: that method's symbol.
+    Mutates: nothing.
+    Fails:   returns None when the receiver's type or declaration is unknown, when the class
+             declares no `__op_index__`, and when the overloads do not single one out.
+    Errors:  none of its own; an error from _Hierarchy.named propagates.
+    """
     t = _unref(getattr(node.obj, "type", None))
     if t is None or t.decl is None:
         return None
@@ -469,8 +697,18 @@ def _op_index_symbol(node, h):
 
 
 def stamp_symbols(root, deps=()):
-    """Every definition and call site in `root` (deps are already stamped by
-    their own build; they are read only to find where an inherited method lives)."""
+    """Does:    stamps the method SYMBOL on every definition and every call site in `root`, and
+             the type facts on every class, struct and interface.
+    When:    build_ir's driver, after stamp_param_slots and every pass that builds a call or
+             settles a callee, and before stamp_dep_lens_closures.
+    Expects: root: the module's IrModule. deps: the dependency IrModules, read only to find
+             where an inherited method lives: a dependency method stamped by its own build
+             gives its symbol whole; one with no symbol has one rendered for the lookup.
+    Returns: a copy of `root` with its stamped children; `root` itself when nothing changed.
+    Mutates: nothing.
+    Fails:   never; a stamp whose source is ambiguous is left off (see _stamp).
+    Errors:  none of its own; an error from a symbol helper propagates.
+    """
     h = _Hierarchy([root] + list(deps or ()))
     changes = {}
     for field_name in child_field_names(type(root)):  # only fields that can hold a node
@@ -483,10 +721,20 @@ def stamp_symbols(root, deps=()):
 
 
 def stamp_dep_lens_closures(root, deps=()):
-    """The lens list on every class and interface of `deps`. A dependency lowered
-    from its program here (not read from its `.evir`) carries no stamps, and the
-    emitter's flat base list reads a parent's closure to leave out the interfaces
-    the parent already carries (LENS_LOWERING_DESIGN.md Phase 2, flat lenses)."""
+    """Does:    fills the lens list on every class and interface of `deps` that has none.
+    When:    build_ir's driver, right after stamp_symbols.
+    Expects: root: the module's IrModule, indexed so a dependency's edge can name it. deps:
+             the dependency IrModules, or None.
+    Returns: a tuple of copies of `deps`, in order, each with its classes and interfaces
+             replaced; a class or interface already carrying `lens_closure` is kept as is.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  none of its own; an error from _lens_closure propagates.
+
+    A dependency lowered from its program here (not read from its `.evir`) carries no
+    stamps, and the emitter's flat base list reads a parent's closure to leave out the
+    interfaces the parent already carries (flat lenses).
+    """
     h = _Hierarchy([root] + list(deps or ()))
     out = []
     for d in deps or ():

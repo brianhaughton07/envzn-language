@@ -6,9 +6,8 @@
 
 """The analyzer pipeline: the ordered list of `Pass`es every module build runs between symbol-table
 construction and lowering. `analyze.pass_registry` holds the machinery (Pass, validation, the runner);
-this file holds the list. Moved out of module_driver.py (`build_pipeline`) in Phase 4 of 11 of the
-compiler stage restructure, in its existing order — the regroup by stage and construct family is the
-first step of Phase 7 (design doc)."""
+this file holds the list, in GROUP order — stage first, then construct family among the checks —
+which `_require_group_order` enforces."""
 
 from __future__ import annotations
 
@@ -40,8 +39,6 @@ from compiler.analyze.cxx_restriction_diagnostics import _validate_cxx_reserved_
 from compiler.analyze.definite_return_diagnostics import diagnose_definite_return
 from compiler.analyze.dict_key_diagnostics import diagnose_dict_keys
 
-# DEAD-CANDIDATE 2026-10-30 program-entry-design (E6037 retired):
-# from compiler.analyze.entry_init_diagnostics import diagnose_entry_init
 from compiler.analyze.entry_point_diagnostics import _validate_entry_class
 from compiler.analyze.expr_diagnostics import adopt_octet_literal_arguments
 from compiler.analyze.expr_diagnostics import diagnose_arg_coercion
@@ -126,12 +123,6 @@ from compiler.analyze.reference_op_diagnostics import _reject_rebind_on_non_refe
 from compiler.analyze.reference_op_diagnostics import diagnose_reference_op
 from compiler.analyze.return_slot_diagnostics import diagnose_return_slots
 
-# DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the four use-site serde
-# passes these imported are commented out below; remove after a clean full run.
-# from compiler.analyze.serde_diagnostics import diagnose_serde
-# from compiler.analyze.serde_diagnostics import inject_serde_methods
-# from compiler.analyze.serde_diagnostics import populate_serializable_types
-# from compiler.analyze.serde_diagnostics import prune_serde_methods
 from compiler.analyze.shared_class_diagnostics import diagnose_shared_classes
 from compiler.analyze.shared_eligibility_diagnostics import populate_shared_eligible_types
 from compiler.analyze.shared_layout_diagnostics import diagnose_shared_layout
@@ -197,6 +188,7 @@ from compiler.analyze.resolve_names import (
     resolve_expression_types,
 )
 from compiler.analyze.union_diagnostics import (
+    validate_union_arm_reads,
     validate_union_arm_writes,
     validate_union_arms,
     validate_union_kernel_only,
@@ -210,94 +202,194 @@ from compiler.analyze.support import populate_callee_index
 
 
 def _vouch_module(program, claim_name: str, rule: str) -> None:
-    """A module-level rule ran to the end and held (Phase 9 of 11, step 4)."""
+    """Does:    vouches a module-level claim after a module-level rule ran to the end and held.
+    When:    _recursive_value_types and _acyclicity, after their diagnostics.
+    Expects: program: the Program. claim_name: the claim's name in acceptance/obligations.
+             rule: the rule's name.
+    Returns: nothing.
+    Mutates: the program's verdict ledger, through vouch_module_rule.
+    Fails:   does nothing with no ledger, no entry for the program, or the claim not owed.
+    Errors:  never.
+    """
     from compiler.analyze.acceptance.proof import vouch_module_rule
 
     vouch_module_rule(program, claim_name, rule)
 
 
 def _recursive_value_types(p, ctx) -> None:
+    """Does:    runs the recursive value-type check, then vouches VALUE_TYPES_FINITE (E4028
+             held).
+    When:    the analyzer pipeline's recursive_value_type pass, built here.
+    Expects: p: the Program. ctx: the pass context, carrying dep_programs.
+    Returns: nothing.
+    Mutates: the verdict ledger.
+    Fails:   never quietly.
+    Errors:  E4028 from diagnose_recursive_value_type, fatal, so the build fails.
+    """
     diagnose_recursive_value_type(p, ctx.dep_programs)
     _vouch_module(p, "VALUE_TYPES_FINITE", "recursive_value_type")  # E4028 held
 
 
 def _acyclicity(p, ctx) -> None:
+    """Does:    runs the strong-reference cycle check, then vouches OWNERSHIP_ACYCLIC (E3033
+             held).
+    When:    the analyzer pipeline's acyclicity pass, built here.
+    Expects: p: the Program, carrying shared_eligible_types. ctx: the pass context, carrying
+             dep_programs.
+    Returns: nothing.
+    Mutates: the verdict ledger.
+    Fails:   never quietly.
+    Errors:  E3033 from diagnose_acyclicity, fatal, so the build fails.
+    """
     diagnose_acyclicity(p, ctx.dep_programs)
     _vouch_module(p, "OWNERSHIP_ACYCLIC", "acyclicity")  # E3033 held
 
 
 def build_pipeline(lint: bool = False) -> "list[Pass]":
-    """Construct the analyzer pipeline as an ordered `Pass` list.
+    """Does:    constructs the analyzer pipeline as an ordered `Pass` list: the source of truth
+             for analyzer-pass ordering, each pass tagged with its stage and family and the
+             list checked to run in group order.
+    When:    analyze/driver (analyze_program, analyze_single_file: whole, or through
+             resolution_prefix for run 1); `lint=True` only from the `envzn lint` front door.
+             Several *_diagnostics.py docstrings and tests refer to it.
+    Expects: lint: True to append the lint-only advisory detectors, each at the end of its own
+             group.
+    Returns: the passes. A normal build never passes `lint=True`, so it stays errors-only and
+             byte-identical.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  CompilerInvariantError from _with_stage_and_family for a pass with no valid tag,
+             and from _require_group_order for a pass listed out of group order.
 
-    This list is the source of truth for analyzer-pass ordering. Each
-    `Pass` wraps an existing diagnostic / validator; `requires` and
-    `produces` name the side-tables it reads / writes (see
-    `compiler/pass_registry.py`) so `run_pipeline` rejects a mis-order
-    before any pass runs. See `docs/ANALYZER_PIPELINE.md`.
-
-    `lint=True` (the `envzn lint` front door only) APPENDS the lint-only
-    advisory detectors (linter-design.md §5 Tier A). A normal build never
-    passes `lint=True`, so it stays errors-only and byte-identical.
-
-    Adding a pass: append a `Pass(...)` at the right point with its
-    `requires` / `produces`; the ordering check places the constraint.
+    Each `Pass` wraps an existing diagnostic / validator; `requires` and `produces` name the
+    side-tables it reads / writes (see `analyze/pass_registry.py`), so `run_pipeline` rejects a
+    mis-order before any pass runs. Adding a pass: append a `Pass(...)` at the right point with
+    its `requires` / `produces`, and its tag to _PASS_STAGE_AND_FAMILY.
     """
 
     def _src(p):
-        """Return the program's source file (empty string for the merged program)."""
+        """Does:    reads the program's source file.
+        When:    the passes that need a fallback location.
+        Expects: p: the Program.
+        Returns: its source_file; "" when it has none (the merged program).
+        Mutates: nothing.
+        Fails:   never.
+        Errors:  never.
+        """
         return getattr(p, "source_file", "")
 
     def _expr_typing(p, ctx):
-        """Run Phase 1 expression typing — populates `program.expr_types`."""
-        # #56: the assignment-target side table rides alongside expr_types —
+        """Does:    runs expression typing, filling `program.expr_types` and the assignment-target
+                 side table (only the typing walk holds a live Scope, so an assignment's
+                 destination type is captured there or nowhere).
+        When:    the expr_typing pass.
+        Expects: p: the Program, carrying symbols. ctx: the pass context, or None.
+        Returns: nothing.
+        Mutates: p.assign_target_types and p.expr_types, replaced; in an instantiation round, the
+                 expression types retargeted at this module's instances (a dependency's
+                 published signature names the generic).
+        Fails:   never quietly.
+        Errors:  none of its own; type_program's diagnostics.
+        """
+        # The assignment-target side table rides alongside expr_types —
         # only the typing walk holds a live Scope, so the destination type of an
         # assignment is captured there or nowhere.
         p.assign_target_types = {}
         p.expr_types = type_program(p, p.symbols, p.assign_target_types)
         if ctx is not None and ctx.instantiation_round:
-            # #76: a dependency's published signature names the generic; point it
+            # A dependency's published signature names the generic; point it
             # at this module's instance like every signature the module owns.
             from compiler.analyze.templates.retarget import retarget_expr_types
 
             retarget_expr_types(p, ctx.instance_items, ctx.instance_templates)
 
     def _collect_ref_methods(p, ctx):
-        """Collect REFERENCE-returning methods across the program + deps."""
+        """Does:    collects the REFERENCE-returning methods across the program and its
+                 dependencies.
+        When:    the collect_ref_returning_methods pass.
+        Expects: p: the Program. ctx: the pass context, carrying dep_programs.
+        Returns: nothing.
+        Mutates: p.ref_returning_methods.
+        Fails:   never.
+        Errors:  none of its own; a callee's error propagates.
+        """
         p.ref_returning_methods = _collect_reference_returning_methods(p, ctx.dep_programs)
 
     def _collect_ref_by_class(p, ctx):
-        """Build a `class -> ref-returning methods` map for chain validation."""
+        """Does:    builds the class -> REFERENCE-returning methods map, for chain validation.
+        When:    the collect_ref_returning_by_class pass.
+        Expects: p: the Program. ctx: the pass context, carrying dep_programs.
+        Returns: nothing.
+        Mutates: p.ref_returning_by_class.
+        Fails:   never.
+        Errors:  none of its own; a callee's error propagates.
+        """
         p.ref_returning_by_class = build_ref_returning_methods_by_class(
             p, list((ctx.dep_programs or {}).values()) or None
         )
 
     def _clone_validation(p, ctx):
-        """Run Bug #23 clone-cascade + call-site receiver validation."""
-        # Bug #23 — AUTO METHOD clone() cascade + call-site receiver check.
-        # L-14: clone() calls accept subclasses-of-Cloneable, so pass the
+        """Does:    runs the clone checks: the AUTO METHOD clone() cascade, then the call-site
+                 receiver check, judging a DUPLICATE operand by its resolved type.
+        When:    the clone_validation pass, once the verdict ledger is open.
+        Expects: p: the Program. ctx: the pass context, carrying dep_programs and node_index.
+        Returns: nothing.
+        Mutates: what ensure_expression_types_resolved fills when it runs; the verdict ledger.
+        Fails:   never quietly.
+        Errors:  the diagnostics of _validate_auto_clones and _validate_clone_call_sites.
+
+        clone() calls accept subclasses of Cloneable, so the call-site check is passed the
+        transitive EXTENDS closure when the symbol tables carry it.
+        """
+        # AUTO METHOD clone() cascade + call-site receiver check.
+        # clone() calls accept subclasses-of-Cloneable, so pass the
         # transitive EXTENDS closure when symbols carry it.
         cloneable_classes = _validate_auto_clones(p, ctx.dep_programs, src=_src(p))
         tables = getattr(p, "symbols", None)
         closure = (
             getattr(tables, "cloneable_classes", set()) if tables is not None else cloneable_classes
         )
-        # The DUPLICATE operand is judged by its resolved type (gh #559).
+        # The DUPLICATE operand is judged by its resolved type.
         ensure_expression_types_resolved(p, ctx.node_index)
         _validate_clone_call_sites(p, closure, src=_src(p), index=ctx.node_index)
 
     def _build_node_index(p, ctx):
-        """Build the program's node index once, for every check to query."""
+        """Does:    builds the program's node index once, for every check to query.
+        When:    the node_index pass.
+        Expects: p: the Program. ctx: the pass context.
+        Returns: nothing.
+        Mutates: ctx.node_index.
+        Fails:   never.
+        Errors:  none of its own; build_node_index's propagate.
+        """
         ctx.node_index = build_node_index(p, _src(p))
 
     def _open_verdict_ledger(p, ctx):
-        """Open one verdict entry, owing everything, for every node the index reached."""
+        """Does:    opens one verdict entry, owing everything, for every node the index reached.
+        When:    the verdict_ledger pass.
+        Expects: p: the Program. ctx: the pass context, carrying node_index.
+        Returns: nothing.
+        Mutates: ctx.verdict_ledger and p.verdict_ledger (on the program too, as the analyzer's
+                 other facts travel: a rule vouches through the program it already reads).
+        Fails:   never.
+        Errors:  none of its own; open_verdict_ledger's propagate.
+        """
         ctx.verdict_ledger = open_verdict_ledger(ctx.node_index)
         # On the program too, as the analyzer's other facts travel: a rule vouches
         # through the program it already reads (acceptance/proof.vouch).
         p.verdict_ledger = ctx.verdict_ledger
 
     def _verify_node_index(p, ctx):
-        """Refuse a pipeline in which a pass after `node_index` reshaped the tree."""
+        """Does:    refuses a pipeline in which a pass after `node_index` reshaped the tree, by
+                 comparing the index with one rebuilt now.
+        When:    the node_index_verify instrument, at the end of the pipeline.
+        Expects: p: the Program. ctx: the pass context, carrying node_index.
+        Returns: nothing.
+        Mutates: nothing.
+        Fails:   never quietly.
+        Errors:  CompilerInvariantError naming the first difference: reshaping is a prepare's
+                 job, and every prepare runs before the index is built.
+        """
         problem = same_shape(ctx.node_index, build_node_index(p, _src(p)))
         if problem is not None:
             raise CompilerInvariantError(
@@ -307,20 +399,26 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             )
 
     def _entry_checks(p, ctx):
-        """Run §21 entry-class semantic checks (gated on `ctx.entry_point`)."""
-        # §21 entry-class semantic checks; gated on entry_point existing.
+        """Does:    runs the I.N.c.v entry-class checks when the module declares an entry point,
+                 then vouches ENTRY_CLASS_SHAPE (E9036 / E9037 / E9069 held, or no entry class to
+                 judge).
+        When:    the entry_checks pass.
+        Expects: p: the Program. ctx: the pass context, carrying entry_point, folder and
+                 module_name.
+        Returns: nothing.
+        Mutates: the verdict ledger.
+        Fails:   skips the checks when there is no entry point.
+        Errors:  the diagnostics of _validate_entry_class.
+        """
+        # I.N.c.v entry-class semantic checks; gated on entry_point existing.
         ep = ctx.entry_point
         from compiler.analyze.acceptance.proof import vouch_module_rule
 
         if ep is not None:
             _validate_entry_class(ep, p, ctx.folder / f"{ctx.module_name}.json")
-        # The positive branch (Phase 9 of 11, step 4): E9036 / E9037 / E9069 held, or
+        # The positive branch: E9036 / E9037 / E9069 held, or
         # the module declares no entry point, so there is no entry class to judge.
         vouch_module_rule(p, "ENTRY_CLASS_SHAPE", "entry_point")
-        # DEAD-CANDIDATE 2026-10-30 program-entry-design: E6037 restricted the body of the
-        # entry class's INIT(String[] argv); the entry class now declares no INIT (E9069).
-        # entry_class = next(c for c in p.classes if c.name == ep.class_name)
-        # diagnose_entry_init(entry_class, str(ctx.folder / "entrypoint.json"))
 
     T_EXPR = frozenset({"expr_types"})
     T_INDEX = frozenset({"node_index"})
@@ -330,7 +428,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
     passes: "list[Pass]" = [
         # ══ PREPARE — the facts the checks read, built before any check runs ══════════════════════
         # In the order the facts depend on each other; every check below sees the finished program.
-        # The type universe FIRST (Phase 8 of 11, steps 11–16): the typer is the
+        # The type universe FIRST: the typer is the
         # conversion algebra's first caller, and the algebra reads resolved types,
         # so the universe they resolve against exists before anything is typed.
         # Nothing before `resolve_names` changes what it holds.
@@ -340,22 +438,14 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: reclassify_fixed_array_dims(p, p.symbols),
             produces=frozenset({"fixed_array_dims"}),
         ),  # typing reads the rewritten dims
-        # gh #438: the class a FOREIGN Dictionary return is marshalled into, as a
+        # The class a FOREIGN Dictionary return is marshalled into, as a
         # TypeRef on the declaration — a template use COLLECT must see (run 1).
         Pass(
             "foreign_marshal",
             lambda p, ctx: stamp_foreign_marshals(p),
             produces=frozenset({"foreign_marshal"}),
         ),
-        # 3C — the derive-by-use Serializable closure (I.P.a). MUST precede the
-        # qualifier checks: `GIVEN TYPE T IS Serializable` is satisfied from this
-        # closure, not from an IMPLEMENTS list (a derive-by-use type declares
-        # nothing), so the set has to exist before E2114 consults it.
-        # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the derive-by-use closure; remove after a clean full run.
-        # Pass("serializable_closure",
-        #      lambda p, ctx: populate_serializable_types(p, ctx),
-        #      produces=frozenset({"serializable_types"})),
-        # #14 — the GROUP membership closure (I.K.ii(a)). MUST precede BOTH
+        # The GROUP membership closure (I.K.ii(a)). MUST precede BOTH
         # qualifier checks: the definition-site EXCEPT check (E2113, next pass)
         # and the use-site satisfaction check (E2114,
         # `template_qualifier_instantiations`) both ask "is this type a member
@@ -364,44 +454,29 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         # list holds. Carries its own diagnostics (E6080/E6081/E6082) and the
         # cycle check that keeps the closure terminating.
         Pass("group_closure", populate_group_closure, produces=frozenset({"group_closure"})),
-        # Blittability closure (§10.1 + Appendix) — populates
+        # Blittability closure (I.J.i.b + Appendix "Blittable types") — populates
         # `program.symbols.blittable_types`. Still needed: the emitter
         # reads the set (SSO read-wrap, fixed-dims value-array branch) and
         # the kernel-header trait emission (`ev_is_blittable<S>`). The
         # former E2098 "value-array element must be blittable" enforcement
-        # pass RETIRED with the object-array migration (2026-06-08): a
+        # pass RETIRED with the object-array migration: a
         # non-blittable `T[]` now lowers to `_ObjectArray<T>` (clone-on-
         # copy), so `T[]` is universal for every T — it is no longer an
         # error. Code E2098 stays reserved.
         Pass("blittability", populate_blittable_types, produces=frozenset({"blittable_types"})),
-        # param-modes Phase 2 (LOCKED 2026-09-26): a plain NON-BLITTABLE parameter
+        # A plain NON-BLITTABLE parameter
         # OWNS its argument. Stamped here, once blittability is known and before
         # any pass reads the owning flag (move analysis, argument ownership,
         # build_ir). See analyze/param_modes.py.
         Pass("param_ownership", stamp_param_ownership),
-        # 3D.1 — inject the synthesized codec SIGNATURES before typing, so a call
-        # to `->toJson()` type-checks like any ordinary method. build_ir fills the
-        # bodies and drops whatever nothing called.
-        # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): codec signatures are declared (AUTO), not injected; remove after a clean full run.
-        # Pass("serde_inject", lambda p, ctx: inject_serde_methods(p, ctx),
-        #      requires=frozenset({"serializable_types"}),
-        #      produces=frozenset({"serde_signatures"})),     # injected before typing (§6.0.8)
         Pass(
             "expr_typing",
             _expr_typing,
             produces=T_EXPR,
             requires=frozenset({"fixed_array_dims", "type_universe"}),
         ),
-        # 3D.1 — drop every injected codec signature nothing calls. The injection
-        # must precede typing (or the call would not type-check), so the pruning
-        # has to follow it: otherwise every serializable class in every module —
-        # the kernel included — carries a codec for a type nobody serializes.
-        # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): nothing is injected, so nothing is pruned; remove after a clean full run.
-        # Pass("serde_prune", lambda p, ctx: prune_serde_methods(p, ctx),
-        #      requires=T_EXPR),
         # The callee index — one whole-program walk, produced once and read by
-        # every call-site arm downstream (M1 of the merge back into the main
-        # flow). Building it per call site would be quadratic.
+        # every call-site arm downstream. Building it per call site would be quadratic.
         Pass(
             "callee_index",
             lambda p, ctx: populate_callee_index(p, getattr(ctx, "dep_programs", None)),
@@ -417,9 +492,9 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             _collect_ref_by_class,
             produces=frozenset({"ref_returning_by_class"}),
         ),
-        # ARC shared-eligibility (V1 ARC, 2026-05-29; 2026-09-28).
+        # ARC shared-eligibility.
         # Producer: attaches `program.shared_eligible_types` (every SHARED
-        # CLASS — each is owned via `_ev_shared<T>`, shared-arc-design.md).
+        # CLASS — each is owned via `_ev_shared<T>`).
         # Consumed by the emitter's lowering. Emits no diagnostics; the
         # force-borrow / acyclicity / layout errors (E3032/E3033/E3049) land
         # in their own later passes.
@@ -431,19 +506,19 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         # The node index (common/ast_node_index): ONE walk, queried by every check.
         # LAST of the prepares on purpose — every pass that reshapes the tree
         # (reclassify_fixed_array, serde_inject, serde_prune) is a prepare, so the
-        # index is current for every check that follows. Phase 7 of 11, step 2.
+        # index is current for every check that follows.
         Pass("node_index", _build_node_index, produces=frozenset({"node_index"})),
         # The verdict ledger (analyze/acceptance): one entry per indexed node, each
         # owing the obligations its kind declares. Opened before every check, so a
         # check can discharge from its positive branch; it reads the index and
-        # reshapes nothing. Report-only until Phase 10 of 11. Phase 7, step 18.
+        # reshapes nothing. It reports; it does not yet refuse a build.
         Pass(
             "verdict_ledger",
             _open_verdict_ledger,
             requires=T_INDEX,
             produces=frozenset({"verdict_ledger"}),
         ),
-        # Names resolved FIRST (Phase 8 of 11, step 7): every declaration-position
+        # Names resolved FIRST: every declaration-position
         # TypeRef and every supertype ref resolved once, strictly, against the
         # type universe it builds here — a name nothing declares is a recorded
         # refusal, never a guessed type parameter. E2103 decides from it.
@@ -453,7 +528,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX,
             produces=frozenset({"resolved_declared_types"}),
         ),
-        # Expression types dual-written as resolved types (Phase 8 of 11, step 8):
+        # Expression types dual-written as resolved types:
         # every TypeRef in `expr_types` resolved in its expression's own scope, so
         # the family migrations read one answer (`resolved_type_of`).
         Pass(
@@ -475,18 +550,18 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX | T_CALLEE | frozenset({"expr_resolved_types"}),
             produces=frozenset({"octet_literal_types"}),
         ),
-        # Each call's resolution, recorded ONCE (Phase 8 of 11, step 17): the
+        # Each call's resolution, recorded ONCE: the
         # overload the analyzer chose, the class that declares it (an ancestor,
         # for an inherited member) and a static call's owner — after the octet
         # adoption, so the argument types it resolves against are final. build_ir
-        # reads the record instead of resolving the call again (step 18).
+        # reads the record instead of resolving the call again.
         Pass(
             "call_resolutions",
             record_call_resolutions,
             requires=T_INDEX | T_CALLEE | frozenset({"expr_resolved_types", "octet_literal_types"}),
             produces=frozenset({"call_resolutions"}),
         ),
-        # Each operator's lowering, decided ONCE (Phase 9 of 11, step 1): which
+        # Each operator's lowering, decided ONCE: which
         # method it calls, the swap, the negation, the widening — and the overload
         # a method arm calls, added to the call records. build_ir follows the plan.
         Pass(
@@ -497,7 +572,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         ),
         # ══ CHECK — legality and advisory rules, grouped by construct family (pass_registry.PASS_FAMILIES) ════
         # ── check · module ────────────────────────────────────────────────────────────────────────
-        # Names the retired tables do not list; types that are not kernel-internal (Phase 9 of 11, step 4).
+        # Names the retired tables do not list; types that are not kernel-internal.
         Pass("module_proofs", prove_module_names, requires=T_INDEX | frozenset({"verdict_ledger"})),
         # E2103 undefined-type — every type name in a declaration position
         # must resolve to a known type. Runs BEFORE the E2114 use-site check
@@ -511,8 +586,8 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX | frozenset({"resolved_declared_types"}),
         ),
         # E2157 — I.N (f): naming another module's INTERNAL type. An instance's
-        # body belongs to its template's home module (D-a). Reachable once D-b
-        # publishes INTERNAL classes (Phase 5); until then E2103 answers first.
+        # body belongs to its template's home module. Reachable once a dependency
+        # publishes its INTERNAL classes; until then E2103 answers first.
         Pass(
             "internal_type_visibility",
             lambda p, ctx: diagnose_internal_type_visibility(p, index=ctx.node_index),
@@ -529,7 +604,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: validate_element_facts_kernel_only(p, ctx.module_name, src=_src(p)),
         ),
         # E6110 / E6111 — what a UNION arm may be, and when an owning arm may be
-        # written (opaque-union-storage-design §6 items 4-5). Only the kernel
+        # written. Only the kernel
         # declares a union (E6062), so these are kernel checks.
         Pass(
             "union_arms",
@@ -540,6 +615,12 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             "union_arm_writes",
             lambda p, ctx: validate_union_arm_writes(p, ctx.module_name, src=_src(p)),
             after=frozenset({"union_arms"}),
+        ),
+        # E6119 — a UNION arm is read only where its tag is proven to name it.
+        Pass(
+            "union_arm_reads",
+            lambda p, ctx: validate_union_arm_reads(p, ctx.module_name, src=_src(p)),
+            after=frozenset({"union_arm_writes"}),
         ),
         Pass(
             "analyze_module",
@@ -558,14 +639,14 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             produces=frozenset({"modify_method_names"}),
             # `undefined_type` is the AUTHORITATIVE "type not found" (E2103);
             # the namespace arm in here declines a name it already reported
-            # (Brian, 2026-09-03), which only works when it has already run.
+            # itself, which only works when it has already run.
             after=frozenset({"undefined_type"}),
         ),
-        # Ungated since Phase 9 of 11, step 4: a module with no entry point is judged
+        # Ungated: a module with no entry point is judged
         # too (it has no entry class), so the claim is proven there, not skipped.
         Pass("entry_checks", _entry_checks),
         # ── check · object-oriented ───────────────────────────────────────────────────────────────
-        # Declaration shapes, proven from the declaration whole (Phase 9 of 11, step 4).
+        # Declaration shapes, proven from the declaration whole.
         Pass(
             "object_shape_proofs",
             prove_object_shapes,
@@ -589,9 +670,9 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         ),
         # NAMESPACE body rules: CONSTANT-only data (E1107), no MODIFY (E1108).
         Pass("namespace", lambda p, ctx: diagnose_namespace(p, src=_src(p))),
-        # V1 #16 (language_version 2.0): HIDDEN class modifier. Both passes
-        # are purely structural (no typing) and gate internally on
-        # `program.language_version == "2.0"`. Definition-site (E1130) and
+        # HIDDEN class modifier (language_version 2.0). Both passes
+        # are purely structural (no typing) and run on every module.
+        # Definition-site (E1130) and
         # use-site (E1131) — a HIDDEN class name may appear only as a
         # CREATE target.
         Pass("hidden_class_definitions", lambda p, ctx: diagnose_hidden_class_definitions(p)),
@@ -646,7 +727,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             ),
             requires=T_INDEX | frozenset({"verdict_ledger"}),
         ),
-        # T_EXPR (gh #416): the REFERENCE-argument read point resolves each
+        # T_EXPR: the REFERENCE-argument read point resolves each
         # call's callee through arg_ownership's `_callee_params`, which types a
         # `local->m(x)` receiver from `program.expr_types`. The pass reads
         # `program.symbols` / `program.expr_types` directly; declaring the
@@ -707,7 +788,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         # const-method calls through unique_ptr fields silently allow non-const
         # member-function calls. This pass closes that hole.
         #
-        # Was the last statement inside `analyze_module` until 3b (2026-07-24),
+        # Was the last statement inside `analyze_module` until 3b,
         # then a sibling pass — and the dependency it always had (the MODIFY
         # name registry that analyze_module installs) is DECLARED and enforced
         # by `validate_pipeline` rather than implied by call-site adjacency.
@@ -717,7 +798,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=frozenset({"modify_method_names"}),
         ),
         # ── check · primitives ────────────────────────────────────────────────────────────────────
-        # Literals in range, integer indices, and the operator-vacuous claims (Phase 9 of 11, step 4).
+        # Literals in range, integer indices, and the operator-vacuous claims.
         Pass(
             "primitive_proofs",
             prove_primitives,
@@ -747,7 +828,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_octets(p, index=ctx.node_index),
             requires=T_EXPR | T_INDEX | frozenset({"verdict_ledger"}),
         ),
-        # foreign-scalar-type-design §4: a FOREIGN_TYPE scalar (`nfds_t`) lands nowhere
+        # A FOREIGN_TYPE scalar (`nfds_t`) lands nowhere
         # implicitly and has no arithmetic. Needs operand types, like the octet pass.
         Pass(
             "foreign_scalar_diagnostics",
@@ -755,13 +836,13 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_EXPR | T_INDEX,
         ),
         # ── check · arrays-collections ────────────────────────────────────────────────────────────
-        # Array claims an array's parts, or the absence of an array, make true (Phase 9 of 11, step 4).
+        # Array claims an array's parts, or the absence of an array, make true.
         Pass(
             "array_proofs",
             prove_arrays,
             requires=T_INDEX | frozenset({"verdict_ledger", "expr_resolved_types"}),
         ),
-        # #31 dense N-D array: blittable element (E2121), subscript rank (E2122),
+        # Dense N-D array: blittable element (E2121), subscript rank (E2122),
         # positive fixed extent (E2123). Must reject a non-blittable element here,
         # before emit, so the _NdArray static_assert is never the clang gate.
         Pass(
@@ -793,7 +874,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_array_bool(p, index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # gh #529: an array allocation is CREATE(), CREATE(n) or CREATE(source)
+        # An array allocation is CREATE(), CREATE(n) or CREATE(source)
         # (E2057 / E2074).
         Pass(
             "array_allocations",
@@ -801,18 +882,8 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX | frozenset({"expr_resolved_types"}),
         ),
         # ── check · serde ─────────────────────────────────────────────────────────────────────────
-        # A class with no AUTO codec has no serialization shape to get wrong (Phase 9 of 11, step 4).
+        # A class with no AUTO codec has no serialization shape to get wrong.
         Pass("serde_proofs", prove_serde, requires=T_INDEX | frozenset({"verdict_ledger"})),
-        # 3C — derive-by-use serialization legality (I.P). Runs BEFORE
-        # call_type_args on purpose: when a `parse[T]` target is not serializable,
-        # BOTH fire — but serde names the offending FIELD and the reason (E6101 /
-        # E6102 / E6104 …) while call_type_args can only say "T does not satisfy
-        # the qualifier" (E2114). The specific diagnostic must reach the user
-        # first; the generic one is the backstop.
-        # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the derive-by-use use-site checks; the AUTO-declaration checks replace them (11.4). Remove after a clean full run.
-        # Pass("serde",
-        #      lambda p, ctx: diagnose_serde(p, ctx, index=ctx.node_index),
-        #      requires=T_EXPR | T_INDEX),
         # ── check · types-expressions ─────────────────────────────────────────────────────────────
         # The typed facts, proven (Phase 9 of 11, step 4): every `*_TYPED` obligation
         # an expression's settled type discharges, read through `proven_type`.
@@ -845,7 +916,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             ),
         ),
         # Operators, proven defined from the language's operator table, or from the
-        # recorded method the 1A plan routes them to.
+        # recorded method the operator plan routes them to.
         Pass(
             "operator_proofs",
             prove_operators,
@@ -854,7 +925,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
                 {"verdict_ledger", "expr_resolved_types", "operator_plans", "call_resolutions"}
             ),
         ),
-        # V1 Part F piece 4: CONVERSIONS coherence (E2088 duplicate pair) +
+        # CONVERSIONS coherence (E2088 duplicate pair) +
         # orphan rule (E2089). Pure structural over program.conversions; needs
         # symbols (pre-built) + dep_programs (to seed cross-module duplicates).
         Pass(
@@ -863,7 +934,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
                 p, ctx.dep_programs, ctx.module_name
             ),
         ),
-        # FormatArgument (format-argument-design §4): mark the handle arguments
+        # FormatArgument: mark the handle arguments
         # of a format call before the call-site checker resolves INITs, and
         # confine the type to format calls (E8024).
         Pass(
@@ -888,14 +959,14 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: identity_diagnostics.run(p, index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # Q20: each object class's own Identity, for its descriptor (§2.8).
+        # Each object class's own Identity, for its descriptor.
         Pass("class_identities", lambda p, ctx: identity_diagnostics.record_class_identities(p)),
         Pass(
             "is_valid_applicability",
             lambda p, ctx: diagnose_is_valid_applicability(p, index=ctx.node_index),
             requires=T_EXPR | T_INDEX,
         ),
-        # E6113 — gh #561: IS SUCCESS / IS FAILURE tests a STATUS or a pipe call.
+        # E6113 — IS SUCCESS / IS FAILURE tests a STATUS or a pipe call.
         Pass(
             "status_test_applicability",
             lambda p, ctx: diagnose_status_test_applicability(p, index=ctx.node_index),
@@ -906,9 +977,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_call_type_args(p, ctx.dep_programs, index=ctx.node_index),
             requires=T_EXPR | T_INDEX,
         ),
-        # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs: was `after={"serde"}`, the
-        # retired derive-by-use pass (its specific E61xx had to precede E2114).
-        # E10096 argument arm (#56). Needs T_EXPR: it compares each argument's
+        # E10096 argument arm. Needs T_EXPR: it compares each argument's
         # RESOLVED type against the callee's declared parameter type.
         Pass(
             "arg_coercion",
@@ -916,7 +985,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_EXPR | T_INDEX | frozenset({"octet_literal_types"}),
         ),
         # ── check · generics-groups ───────────────────────────────────────────────────────────────
-        # The generics claims a node without generics makes vacuous (Phase 9 of 11, step 4).
+        # The generics claims a node without generics makes vacuous.
         Pass(
             "generic_proofs",
             prove_generics_absent,
@@ -932,11 +1001,11 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_group_slot_use(p, ctx, index=ctx.node_index),
             requires=T_INDEX | frozenset({"group_closure"}),
         ),
-        # V1 Part I (language_version 2.0): template qualifier preamble.
+        # Template qualifier preamble (language_version 2.0).
         # Definition-site check (E2110–E2113), purely structural — every
         # templated CLASS must carry a well-formed `TEMPLATE: GIVEN ...:`
         # preamble. The use-site check is `template_qualifier_instantiations`.
-        # Both gate internally on `program.language_version == "2.0"`.
+        # Neither applies a `language_version` gate.
         Pass(
             "template_qualifier_definitions",
             lambda p, ctx: validate_qualifier_definitions(p, ctx, index=ctx.node_index),
@@ -951,7 +1020,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             check_forwarded_argument_constraints,
             after=frozenset({"template_qualifier_definitions"}),
         ),
-        # V1 Part I (language_version 2.0): use-site check that every
+        # Use-site check (language_version 2.0) that every
         # `Foo[X]` instantiation satisfies Foo's qualifier (E2114). Runs
         # after expr_typing + array_bool so structural / specific bans
         # surface first; this pass is the general fallback.
@@ -968,7 +1037,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_expansive_templates(p, index=ctx.node_index),
             after=frozenset({"template_qualifier_definitions"}),
         ),
-        # E2178 — gh #551 option 1: a generic body's operator or DUPLICATE on T must
+        # E2178 — a generic body's operator or DUPLICATE on T must
         # be licensed by T's qualifier, judged at the definition.
         Pass(
             "template_body_licence",
@@ -976,8 +1045,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX | frozenset({"expr_resolved_types"}),
             after=frozenset({"template_qualifier_definitions"}),
         ),
-        # CONJUNCTS_PROVEN, derived from the atoms the qualifier rules above judged
-        # (Phase 9 of 11, step 4).
+        # CONJUNCTS_PROVEN, derived from the atoms the qualifier rules above judged.
         Pass(
             "conjunction_proofs",
             prove_conjunctions,
@@ -990,13 +1058,13 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX | frozenset({"verdict_ledger"}),
         ),
         # ── check · control-flow ──────────────────────────────────────────────────────────────────
-        # Statements whose parts carry their typing claims (Phase 9 of 11, step 4).
+        # Statements whose parts carry their typing claims.
         Pass(
             "control_flow_proofs",
             prove_control_flow,
             requires=T_INDEX | frozenset({"verdict_ledger", "expr_resolved_types"}),
         ),
-        # Bug #161: definite-return — a non-void method that can fall off the
+        # Definite-return — a non-void method that can fall off the
         # end without a RETURN/THROW (path-coverage, not "trailing RETURN").
         # Structural; needs only the parsed AST.
         Pass(
@@ -1011,7 +1079,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_unreachable(p, src=_src(p), index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # Slice B (DESIGN_QUEUE #12): concrete-type recovery. A downcast from an
+        # Concrete-type recovery. A downcast from an
         # interface/superclass handle to a concrete binding is legal only when
         # flow provenance proves the type (E2126 provably-wrong / E2127 not-
         # provable → use WHEN IS). Straight-line, move-only (V1); reads
@@ -1021,14 +1089,14 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_recovery(p, ctx, src=_src(p), index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # #67 E4032 — the LOOP index is read-only (locked rule 4). Always-on:
+        # E4032 — the LOOP index is read-only. Always-on:
         # a hard error, never lint.
         Pass(
             "loop_index",
             lambda p, ctx: diagnose_loop_index(p, src=_src(p), index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # #69 E4023/E4035-E4039 — the LABEL rules. Always-on: these are what
+        # E4023/E4035-E4039 — the LABEL rules. Always-on: these are what
         # make a labelled jump structured rather than a goto.
         Pass(
             "labels",
@@ -1037,7 +1105,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         ),
         # RECOVER catch type must resolve (E2103) + be an Error subclass (E4027)
         # — the catch type is a bare string, so it bypasses the TypeRef undefined-
-        # type pass; without this it leaked to clang (Bug #280 follow-up).
+        # type pass; without this it leaked to clang.
         Pass(
             "recover_catch_type",
             lambda p, ctx: diagnose_recover_catch_type(p, ctx, src=_src(p), index=ctx.node_index),
@@ -1054,7 +1122,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_status_literal_places(p, index=ctx.node_index),
             requires=T_EXPR | T_INDEX | frozenset({"expr_resolved_types"}),
         ),
-        # gh #567: a MATCH over an ENUM or a STATUS names every case (E4040).
+        # A MATCH over an ENUM or a STATUS names every case (E4040).
         Pass(
             "match_exhaustive",
             lambda p, ctx: diagnose_match_exhaustive(p, ctx.node_index),
@@ -1066,7 +1134,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=frozenset({"verdict_ledger"}),
         ),
         # ── check · references-ownership ──────────────────────────────────────────────────────────
-        # The ownership claims a primitive place, or SELF, makes true (Phase 9 of 11, step 4).
+        # The ownership claims a primitive place, or SELF, makes true.
         Pass(
             "ownership_proofs",
             prove_vacuous_ownership,
@@ -1099,7 +1167,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX
             | frozenset({"verdict_ledger", "expr_resolved_types", "call_resolutions"}),
         ),
-        # V1 Part H: SHARED CLASS monitor contract + SHARED MUTABLE
+        # SHARED CLASS monitor contract + SHARED MUTABLE
         # REFERENCE referent gate (E2115/E2116/E2117).
         Pass("shared_class_diagnostics", lambda p, ctx: diagnose_shared_classes(p)),
         # E3021 — a temporary passed to a param whose borrow is RETAINED (`=@`
@@ -1116,9 +1184,8 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_EXPR | T_INDEX,
         ),
         # Rule 3 (a mutation of a source with live references) reads the MODIFY
-        # name set `analyze_module` builds. Until Phase 7 step 1 this pass ran
-        # 57 passes before that set existed and fell back to the built-in floor
-        # list on every module build.
+        # name set `analyze_module` builds, so it runs after that set exists rather
+        # than falling back to the built-in floor list.
         Pass(
             "check_references",
             lambda p, ctx: check_references(p, index=ctx.node_index),
@@ -1171,7 +1238,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         Pass("acyclicity", _acyclicity, requires=frozenset({"shared_eligible_types"})),
         # E3049: a shared object is `[ count : 8 ][ object ]`, allocated and
         # freed at `obj − 8`, so its layout may need at most 8-byte alignment —
-        # no int128 / uint128 / decimal128 inline (shared-arc-design.md).
+        # no int128 / uint128 / decimal128 inline.
         Pass(
             "shared_layout",
             lambda p, ctx: diagnose_shared_layout(p),
@@ -1184,9 +1251,6 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_over_retention(p, src=_src(p), index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # DEAD-CANDIDATE 2026-10-14 — run 2 gates nothing (design §6.4, LOCKED
-        # 2026-09-14); it checks instances in full, once per place:
-        #     gate=lambda ctx: not ctx.instantiation_round),
         Pass(
             "reference_fields",
             lambda p, ctx: _validate_reference_fields(
@@ -1218,7 +1282,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX,
         ),
         # ── check · returns ───────────────────────────────────────────────────────────────────────
-        # Plain signatures, RETURNs that match them, void calls (Phase 9 of 11, step 4).
+        # Plain signatures, RETURNs that match them, void calls.
         Pass(
             "return_proofs",
             prove_returns,
@@ -1270,17 +1334,17 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             requires=T_INDEX,
         ),
         # ── check · concurrency ───────────────────────────────────────────────────────────────────
-        # The CONCURRENT claims outside every CONCURRENT/PARALLEL body (Phase 9 of 11, step 4).
+        # The CONCURRENT claims outside every CONCURRENT/PARALLEL body.
         Pass(
             "concurrency_proofs",
             prove_concurrency,
             requires=T_INDEX | frozenset({"verdict_ledger"}),
         ),
-        # V1 Part H (2026-05-26): retired-concurrency migration gate.
+        # Retired-concurrency migration gate.
         # Fires E4090–E4095 on consumer modules touching the pre-rebuild
         # Thread / Switchboard / send_message / DeliveryMode / currentThread
         # surface. Skipped for module_name == "ENVZN" (the kernel itself
-        # still uses those names until the H.3 / H.4 archival).
+        # still uses those names).
         Pass(
             "concurrency_migration",
             lambda p, ctx: _validate_no_retired_concurrency(
@@ -1288,10 +1352,8 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             ),
             requires=T_INDEX,
         ),
-        # V1 Part H (2026-05-26): structured-concurrency scope contract.
-        # H.1 ships R1 (E4106 DETACHED review-warning). R2–R5 (E4100–
-        # E4108 capture / SELF / VOLATILE / hot-loop) populate in H.2 / H.4
-        # as the emit lowering and symbol-table threading arrive.
+        # Structured-concurrency scope contract. R1 is E4106 (DETACHED review
+        # warning); R2–R5 are E4100–E4108 (capture / SELF / VOLATILE / hot-loop).
         Pass(
             "concurrent_scopes",
             lambda p, ctx: diagnose_concurrent_scopes(p, src=_src(p), index=ctx.node_index),
@@ -1304,7 +1366,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_current_task_uses(p, src=_src(p), index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # V1 Part H.2.7 — Mutex[T].data access gate. Fires E4110 on any
+        # Mutex[T].data access gate. Fires E4110 on any
         # `mutex.data` read or write outside an enclosing SYNCHRONIZED
         # block (where mutex is a Mutex[T] local or self-field).
         # Independent of concurrent_scopes — runs as its own pass so the
@@ -1321,7 +1383,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             lambda p, ctx: diagnose_synchronized_subjects(p, src=_src(p), index=ctx.node_index),
             requires=T_INDEX | frozenset({"verdict_ledger", "expr_resolved_types"}),
         ),
-        # V1 Part E — a FOREIGN_TYPE-handle field access must sit inside an
+        # A FOREIGN_TYPE-handle field access must sit inside an
         # `UNSAFE { … }` block (E3036). Same lexical-context walk as
         # mutex_data_access; gates raw C-struct-pointer reads.
         Pass(
@@ -1331,7 +1393,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         ),
         # ── check · foreign ───────────────────────────────────────────────────────────────────────
         # FOREIGN calls bound to their BIND, and the boundary claims ordinary code makes
-        # vacuous (Phase 9 of 11, step 4).
+        # vacuous.
         Pass(
             "foreign_proofs",
             prove_foreign,
@@ -1351,7 +1413,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             ),
             requires=T_INDEX,
         ),
-        # Phase 8.8 (2026-05-26): `cxxexception_inheritance` pass retired.
+        # No `cxxexception_inheritance` pass:
         # `_cxxexception` no longer exists as a reserved type, so the
         # "only Error in ENVZN may extend it" rule is moot. Any future
         # `EXTENDS _cxxexception` source gets caught by the standard
@@ -1360,7 +1422,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             "no_foreign_type",
             lambda p, ctx: _validate_no_foreign_type(p, ctx.module_name, src=_src(p)),
         ),
-        # #35: inline FOREIGN { } is removed everywhere (kernel included) — native
+        # Inline FOREIGN { } is removed everywhere (kernel included) — native
         # code goes through FOREIGN BIND. Universal (no module/allows_foreign arg).
         Pass(
             "foreign_block_removed",
@@ -1376,33 +1438,29 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         # ── check · performance ───────────────────────────────────────────────────────────────────
         # HOTLOOP (I.H): prove each hot loop's array accesses hoistable and mark
         # the AST (IndexExpr.unchecked + ForStmt.hoist_plan) for build_ir; what it
-        # cannot prove keeps its checks, silently (a suggestion since 2026-10-09 —
-        # it was E5027). Structural — no expr_types dependency.
+        # cannot prove keeps its checks, silently: HOTLOOP is a suggestion, not an
+        # error. Structural — no expr_types dependency.
         Pass(
             "hotloop",
             lambda p, ctx: diagnose_hotloops(p, src=_src(p), index=ctx.node_index),
             requires=T_INDEX,
         ),
         # ── check · style ─────────────────────────────────────────────────────────────────────────
-        # SNAPSHOT / STACKTRACE inside a method body (Phase 9 of 11, step 4).
+        # SNAPSHOT / STACKTRACE inside a method body.
         Pass("style_proofs", prove_style, requires=T_INDEX | frozenset({"verdict_ledger"})),
-        # Run 2 gates nothing (#76 §6.4, LOCKED 2026-09-14): run 1 is resolution-only,
+        # Run 2 gates nothing: run 1 is resolution-only,
         # so gating these dropped every style finding on authored code. They check
-        # every instance in full (Brian, 2026-10-15); CES reports once per place.
+        # every instance in full; CES reports once per place.
         Pass(
             "usage_scan_diagnostics",
             lambda p, ctx: diagnose_usage_scans(p, index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # DEAD-CANDIDATE 2026-10-14 — superseded by the class filter (§6.4):
-        #     gate=lambda ctx: not ctx.instantiation_round),
         Pass(
             "style_diagnostics",
             lambda p, ctx: diagnose_style(p, index=ctx.node_index),
             requires=T_INDEX,
         ),
-        # DEAD-CANDIDATE 2026-10-14 — superseded by the class filter (§6.4):
-        #     gate=lambda ctx: not ctx.instantiation_round),
         # ══ OPTIMIZE — code-generation decisions, made once every check has run. ══════════════════
         # Automatic check elision (I.F.ii(a.iii), I.H) — the same class of proof as
         # HOTLOOP above, but applied everywhere and NEVER rejecting: it stamps what it
@@ -1411,8 +1469,8 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         # skip those loops rather than double-proving them — all but an unproven
         # HOTLOOP, which this pass treats as unannotated. Needs T_EXPR — unlike
         # hotloop, overflow reasoning is typed (the result width decides the bound).
-        # PHASE 1: registered and walking, rule set empty, gated OFF by
-        # EV_LOOP_ELISION — emitted output is unchanged.
+        # LIVE and ON by default; `EV_LOOP_ELISION=0` forces every check back on
+        # (see the analyze/loop_elision.py header for its rules).
         Pass(
             "loop_elision",
             lambda p, ctx: elide_loops(p, src=_src(p), index=ctx.node_index),
@@ -1420,17 +1478,11 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
             after=frozenset({"hotloop"}),
         ),
         # ══ INSTRUMENT — measurement only: changes nothing, reports nothing. ══════════════════════
-        # Universal call-site conformance — PHASE 1, INERT
-        # Records how often a callee can be resolved honestly; fires nothing.
-        # `gate` returns False, so it does not even run unless a harness asks:
-        # the checker must not reject anything until the census proves what is
-        # resolvable, because ~18% of call sites currently carry a signature
-        # FABRICATED from their own arguments and a checker built on those
-        # agrees with everything. Plan:
-        # docs/specifications-drafted/universal-callsite-checker-design.md
-        # P4 (live): checks (a) name-existence and (b) arity, on every build.
-        # UNGATED — the measurement that earned this is recorded in the pass
-        # header: zero fires over the kernel, twelve modules and every built
+        # Universal call-site conformance: checks (a) name-existence and (b) arity, on
+        # every build. A checker built on a signature FABRICATED from a call's own
+        # arguments agrees with everything, so it rejects only what the census proves
+        # resolvable. UNGATED — the measurement that earned this is recorded in the
+        # pass header: zero fires over the kernel, twelve modules and every built
         # smoke, with the only hits in a parked file the build never touches.
         # `EV_CALLSITE_CENSUS` still prints the tallies; it no longer decides
         # whether the pass runs.
@@ -1441,7 +1493,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         ),
         # EV_INDEX_VERIFY=1: rebuild the index and refuse a difference — the proof
         # that nothing after the `node_index` prepare reshaped the tree.
-        # Phase 8 of 11, step 8: an expression typed with a name that resolves to
+        # An expression typed with a name that resolves to
         # nothing is a defect on a LEGAL program — raised here, once every check has
         # had its chance to report the error an illegal program owes.
         Pass(
@@ -1460,13 +1512,13 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         # EV_ACCEPTANCE_CENSUS=1: count what the verdict ledger still holds
         # outstanding, after every check has had its chance to discharge. Prints
         # only when asked; fails nothing (run_acceptance_census.sh adds it up over
-        # the corpus). Phase 7 of 11, step 19.
+        # the corpus).
         # IF_CHAIN_PROVEN, derived from its clauses: last of the proofs, so a clause
         # condition settled anywhere — a boolean (control_flow_proofs) or a pipe
-        # producer (pipe_caller) — is counted (Phase 9 of 11, step 4).
+        # producer (pipe_caller) — is counted.
         Pass("if_chain_proofs", prove_if_chains, requires=T_INDEX | frozenset({"verdict_ledger"})),
         # FIELDS_INITIALIZED, derived per INIT from its class's two field claims and
-        # the move analysis (E3026), which has run by now (Phase 9 of 11, step 4).
+        # the move analysis (E3026), which has run by now.
         Pass(
             "fields_initialized_proofs",
             prove_fields_initialized,
@@ -1480,7 +1532,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         Pass(
             "super_call_proofs", prove_super_calls, requires=T_INDEX | frozenset({"verdict_ledger"})
         ),
-        # A generic body's operators and copies, from its qualifier (gh #551 option 1).
+        # A generic body's operators and copies, from its qualifier.
         Pass(
             "generic_licence_proofs",
             prove_licensed_generics,
@@ -1494,11 +1546,9 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
         ),
         Pass("acceptance_census", record_acceptance_census, requires=frozenset({"verdict_ledger"})),
         # ══ HAND-OFF — packages what the analyzer decided for build_ir; reads everything above. ════
-        # IR transition Step 29: terminal dual-write of AnalysisFacts. Attaches
-        # `program.facts` (analyze/facts.py) from the promoted attributes set by
-        # the passes above + AST-rebuilt emitter maps. Nothing reads it yet
-        # (Step 1) → zero build impact; golden stays byte-identical. The
-        # emitter-map equality proof is gated on EV_FACTS_ASSERT.
+        # Terminal write of AnalysisFacts: attaches `program.facts`
+        # (analyze/facts.py) from the attributes set by the passes above +
+        # AST-rebuilt emitter maps.
         Pass(
             "attach_analysis_facts",
             lambda p, ctx: analysis_facts.attach(p, ctx.dep_programs, ctx.node_index),
@@ -1519,7 +1569,7 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
     passes = _with_stage_and_family(passes)
     _require_group_order(passes)
 
-    # ── Lint-only advisory detectors (linter-design.md §5 Tier A) ──────────
+    # ── Lint-only advisory detectors ──────────────────────────────────────────
     # Run ONLY under `envzn lint`; a normal build never reaches here, so it
     # stays errors-only. Each one runs at the end of its own group (stage, then
     # family), like any other check.
@@ -1574,23 +1624,16 @@ def build_pipeline(lint: bool = False) -> "list[Pass]":
 # Every pass's stage and construct family (pass_registry.PASS_STAGES /
 # PASS_FAMILIES), in pipeline order. The pipeline runs in GROUP order — stage
 # first, then family among the checks — and `_require_group_order` refuses a
-# list written in any other (Phase 7 of 11 of the compiler stage restructure,
-# step 1). A pass's place WITHIN its group is the list's order above.
+# list written in any other. A pass's place WITHIN its group is the list's order above.
 # An aligned table: its columns are how it reads, so the formatter leaves it alone.
 # fmt: off
 _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
     "reclassify_fixed_array":            ("prepare",    "arrays-collections"),
     "foreign_marshal":                   ("prepare",    "foreign"),
-    # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the pass is commented out above.
-    # "serializable_closure":              ("prepare",    "serde"),
     "group_closure":                     ("prepare",    "generics-groups"),
     "blittability":                      ("prepare",    "arrays-collections"),
     "param_ownership":                   ("prepare",    "references-ownership"),
-    # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the pass is commented out above.
-    # "serde_inject":                      ("prepare",    "serde"),
     "expr_typing":                       ("prepare",    "types-expressions"),
-    # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the pass is commented out above.
-    # "serde_prune":                       ("prepare",    "serde"),
     "callee_index":                      ("prepare",    "types-expressions"),
     "octet_literal_adoption":            ("prepare",    "types-expressions"),
     "collect_ref_returning_methods":     ("prepare",    "references-ownership"),
@@ -1641,6 +1684,7 @@ _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
     "element_facts_kernel_only":         ("check",      "module"),
     "union_arms":                        ("check",      "module"),
     "union_arm_writes":                  ("check",      "module"),
+    "union_arm_reads":                   ("check",      "module"),
     "analyze_module":                    ("check",      "module"),
     "entry_checks":                      ("check",      "module"),
     "unused_dependency":                 ("check",      "module"),  # `envzn lint` only
@@ -1674,8 +1718,6 @@ _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
     "dict_keys":                         ("check",      "arrays-collections"),
     "array_bool":                        ("check",      "arrays-collections"),
     "array_allocations":                 ("check",      "arrays-collections"),
-    # DEAD-CANDIDATE 2026-10-21 explicit AUTO codecs (serde plan Phase 11): the pass is commented out above.
-    # "serde":                             ("check",      "serde"),
     "conversion_coherence":              ("check",      "types-expressions"),
     "format_argument_handles":           ("check",      "types-expressions"),
     "format_argument_confinement":       ("check",      "types-expressions"),
@@ -1760,9 +1802,16 @@ _PASS_STAGE_AND_FAMILY: dict[str, tuple[str, str]] = {
 
 
 def _group_of(analysis_pass: "Pass") -> "tuple[int, int]":
-    """A pass's group: its stage's rank, then — for a check — its family's rank.
-    Prepare, optimize, instrument and hand-off passes are not grouped by family:
-    they run in the order the facts they build depend on each other."""
+    """Does:    ranks a pass's group: its stage's rank, then, for a check, its family's rank.
+             Prepare, optimize, instrument and hand-off passes are not grouped by family: they
+             run in the order the facts they build depend on each other.
+    When:    _require_group_order; build_pipeline, sorting the lint passes in; tests.
+    Expects: analysis_pass: a tagged Pass.
+    Returns: (stage rank, family rank), the family rank 0 for a non-check.
+    Mutates: nothing.
+    Fails:   never.
+    Errors:  ValueError from list.index for a stage or family the registry lacks.
+    """
     from compiler.analyze.pass_registry import PASS_STAGES, PASS_FAMILIES
 
     stage_rank = PASS_STAGES.index(analysis_pass.stage)
@@ -1772,9 +1821,16 @@ def _group_of(analysis_pass: "Pass") -> "tuple[int, int]":
 
 
 def _require_group_order(passes: "list[Pass]") -> None:
-    """Refuse a pass list that is not in group order. The list in
-    `build_pipeline` IS the order the pipeline runs in, so a pass added in the
-    wrong group fails the build here rather than quietly running out of place."""
+    """Does:    refuses a pass list that is not in group order. The list in `build_pipeline` IS
+             the order the pipeline runs in, so a pass added in the wrong group fails the build
+             here rather than quietly running out of place.
+    When:    build_pipeline; tests/test_pass_tags.py.
+    Expects: passes: the tagged passes, in order.
+    Returns: nothing.
+    Mutates: nothing.
+    Fails:   never quietly.
+    Errors:  CompilerInvariantError naming the first pair out of order.
+    """
     for earlier, later in zip(passes, passes[1:]):
         if _group_of(later) < _group_of(earlier):
             raise CompilerInvariantError(
@@ -1786,9 +1842,16 @@ def _require_group_order(passes: "list[Pass]") -> None:
 
 
 def _with_stage_and_family(passes: "list[Pass]") -> "list[Pass]":
-    """Set each pass's `stage` and `family` from the table above. A pass with no
-    entry, or with a value outside PASS_STAGES / PASS_FAMILIES, is a compiler
-    bug, so it fails the build here rather than leaving the index incomplete."""
+    """Does:    sets each pass's `stage` and `family` from _PASS_STAGE_AND_FAMILY.
+    When:    build_pipeline, for the main list and the lint passes.
+    Expects: passes: the Pass list.
+    Returns: the same list.
+    Mutates: each pass's stage and family.
+    Fails:   never quietly.
+    Errors:  CompilerInvariantError for a pass with no entry, or with a value outside
+             PASS_STAGES / PASS_FAMILIES: a compiler bug, so it fails the build rather than
+             leaving the index incomplete.
+    """
     from compiler.analyze.pass_registry import PASS_STAGES, PASS_FAMILIES
 
     for analysis_pass in passes:

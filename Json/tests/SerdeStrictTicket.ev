@@ -1,0 +1,33 @@
+// SerdeStrictTicket.ev — a type the serde tests use, from smokes_archived/serdeStrictSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// A reconstruct target with a DERIVED field — never present in the document.
+// Gates that `parseStrict` does NOT count a DERIVED field as a required (missing)
+// key: an exact document names only the real fields (3F, _codec_fields excludes
+// DERIVED).
+CLASS SerdeStrictTicket IMPLEMENTS Serializable, Reconstructable {
+
+    INTERNAL number id
+    DERIVED String tag              // computed by RESTORE; never in the document
+
+    INIT() {
+        .tag = ""
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        .tag := ("T-$1")->format(.id)
+        RETURN (SUCCESS)
+    }
+
+    METHOD getTag() RETURNS String {
+        RETURN (.tag)
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

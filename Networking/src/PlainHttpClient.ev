@@ -1,0 +1,54 @@
+// PlainHttpClient.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// HTTP/1.1 over plain TCP to one host and port (design §8). It keeps one
+// keep-alive connection: a request reuses it while the last response said
+// it could (ResponseReader.isReusable), and opens a new one otherwise. A
+// reused connection the server closed while idle — the request fails before
+// any byte of a response arrives — is reopened once, invisibly.
+// connectionsOpened() counts every connection made, so two requests that
+// report 1 shared one.
+//
+// Deliberately smaller than HttpClient: no redirects, retry policy or pool
+// (R6). A transport failure is a response with status 0 and the reason in
+// its status text, as HttpClient reports it.
+CLASS PlainHttpClient EXTENDS Client {
+    INIT(REFERENCE String host, int32 port) {
+        SUPER(host, port, CREATE PlainTransport())
+    }
+
+    // A GET of path (with any query) on this client's host.
+    MODIFY METHOD get(REFERENCE String path) RETURNS HttpResponse {
+        Array[HttpHeader] none := CREATE Array[HttpHeader]()
+        ByteBuffer empty := CREATE()
+        RETURN (request(HttpMethod.GET, path, none, empty))
+    }
+
+    // A POST with a Content-Type header and the body.
+    MODIFY METHOD post(REFERENCE String path, REFERENCE String contentType, ByteBuffer body) RETURNS HttpResponse {
+        Array[HttpHeader] typed := CREATE Array[HttpHeader]()
+        typed->append(CREATE HttpHeader("Content-Type", contentType))
+        RETURN (request(HttpMethod.POST, path, typed, body))
+    }
+
+    // Any method with caller-chosen headers; Host, Content-Length and
+    // Connection are written for you. See Client.exchange for reuse and failure.
+    MODIFY METHOD request(HttpMethod m, REFERENCE String path, REFERENCE Array[HttpHeader] headers, ByteBuffer body) RETURNS HttpResponse {
+        RETURN (exchange(m, path, headers, body))
+    }
+
+    // How many TCP connections this client has opened in its lifetime.
+    METHOD connectionsOpened() RETURNS int32 {
+        RETURN (openedCount())
+    }
+
+    // Fills Client's slot: the scheme a URL for this client would carry.
+    PROTECTED METHOD scheme() RETURNS String {
+        RETURN ("http")
+    }
+}

@@ -1,0 +1,19 @@
+// MdaError.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// MdaError.ev — mda's domain error, raised via PANIC (never returned). Used for
+// SHAPE / RANK / bounds contract violations (e.g. a validity mask whose length
+// disagrees with the value array, a rank-2 op on a non-conforming grid) — the
+// programmer-error analog, catchable with RECOVER. Recoverable runtime failures
+// (an all-null column has no minimum) use STATUS/FAILURE instead — the two-tier
+// error split inherited from AdvancedMath's LinearAlgebraError.
+MODULE mda
+
+CLASS MdaError EXTENDS Error {
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

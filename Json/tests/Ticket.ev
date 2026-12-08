@@ -1,0 +1,37 @@
+// Ticket.ev — a type the serde tests use, from smokes_archived/serdeEnumSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+CLASS Ticket IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String title
+    INTERNAL Priority level
+
+    INIT() { }
+
+    INIT(REFERENCE String t, Priority p) {
+        .title := DUPLICATE t
+        .level = p
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    METHOD getTitle() RETURNS String {
+        RETURN (.title)
+    }
+
+    METHOD levelEquals(Priority p) RETURNS boolean {
+        RETURN (.level == p)
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

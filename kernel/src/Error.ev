@@ -1,0 +1,176 @@
+/*
+ Error.ev — abstract base class for the kernel error hierarchy.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Abstract base class for the kernel error hierarchy.
+///
+/// Every kernel error class extends `Error` (directly or
+/// transitively). User-defined error classes in consumer modules
+/// also extend `Error` to participate in RECOVER dispatch. The base
+/// class carries a single `message` field; subclasses add their own
+/// fields as needed (see ErrorTypes.ev for the kernel-shipped
+/// concrete classes).
+///
+///
+/// ──────────────────────────────────────────────────────────────────
+/// PANIC / RECOVER semantics
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Every Error instance can be raised in a PANIC. RECOVER clauses match by class
+/// type (and any subclass of the matched type — covariant). The
+/// base class will recover from any panic:
+///
+///     TRY {
+///         doWork()
+///     } RECOVER (FileError fe) {
+///         logError(fe->message())
+///     } RECOVER (Error e) {
+///         // any error not handled above
+///         logError("unhandled: $1")->format(e->message())
+///     }
+///
+/// The matching order is top-to-bottom; subclass clauses must
+/// precede their superclasses to be reachable.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// C++ INTEROP
+/// ──────────────────────────────────────────────────────────────────
+///
+/// At the C++ layer, `Error` extends `std::exception` so kernel
+/// errors propagate cleanly through any C++ stack frame the runtime
+/// traverses (FOREIGN-call-raising, runtime panics, etc.).
+CLASS Error {
+
+    // Human-readable failure description. Set in INIT; never
+    // mutated. Subclasses do not redeclare this field — they
+    // inherit it and pass through their INIT to SUPER.
+    //
+    // Phase 8.5.1: storage is `char[]` (UTF-32 code points), the
+    // same shape as String's underlying storage. Print / format
+    // sites that consume `.msg` auto-convert via the
+    // `char32[] INTO String` operator (CharConverter), inserted by the
+    // compiler (args.py); was `Convert.toString(char[])` until the
+    // Convert singleton was dismantled (2026-06-07). The C++
+    // `std::exception::what()` default fires for Error and its
+    // subclasses; user code never calls `what()` directly.
+    INTERNAL char[] msg
+
+    // The message of a triggering error, or empty when this error has no
+    // underlying cause. Errors are chained by passing a triggering error's
+    // message as the `cause` of a new one (I.M.ii). Same char[] storage as
+    // `message`; default-initializes empty, so a plain error has no cause.
+    INTERNAL char[] causeMsg
+
+    // Numeric error code; 0 means "no code" (I.M.ii).
+    int32 code
+
+    // Source-site fields — the compiler injects these at the PANIC site
+    // (I.M.ii): the raising source file, its line, and the current
+    // thread/task name (empty for an unnamed context such as the main
+    // thread). The emitter stamps them onto the constructed error just
+    // before the PANIC; a hand-constructed Error keeps the empty defaults.
+    INTERNAL char[] siteFile
+    int32 line_number
+    INTERNAL char[] siteThread
+
+
+    INIT() {
+        // All fields default-initialize (message/cause/filename/threadName to
+        // empty `_ValueArray<char32_t>`, code/line_number to 0).
+    }
+
+    INIT(char[] message) {
+        .msg := message
+    }
+
+    /// Bridge from a `String` arg — copy the source's code points
+    /// into this `.msg`. The per-subclass `INIT(String message)`
+    /// pattern uses `SUPER(message)` which routes here.
+    INIT(REFERENCE String message) {
+        int64 n = message->length()
+        FOR i = 0 UNTIL n {
+            char c = message[i]
+            .msg[i] = c
+        }
+    }
+
+    /// Chaining INIT — set both the message and the triggering error's
+    /// message as the `cause`. Errors are chained by passing a triggering
+    /// error's message as the cause of a new one (I.M.ii). A subclass that
+    /// wants to expose chaining declares its own `INIT(String, String)` and
+    /// routes here with `SUPER(message, cause)`.
+    INIT(REFERENCE String message, REFERENCE String cause) {
+        int64 n = message->length()
+        FOR i = 0 UNTIL n {
+            char c = message[i]
+            .msg[i] = c
+        }
+        int64 m = cause->length()
+        FOR j = 0 UNTIL m {
+            char d = cause[j]
+            .causeMsg[j] = d
+        }
+    }
+
+    /// Chaining INIT with an explicit numeric `code`.
+    INIT(REFERENCE String message, REFERENCE String cause, int32 code) {
+        int64 n = message->length()
+        FOR i = 0 UNTIL n {
+            char c = message[i]
+            .msg[i] = c
+        }
+        int64 m = cause->length()
+        FOR j = 0 UNTIL m {
+            char d = cause[j]
+            .causeMsg[j] = d
+        }
+        .code = code
+    }
+
+    /// Whether a triggering cause is attached (I.M.ii).
+    METHOD hasCause() RETURNS boolean {
+        RETURN (.causeMsg.length > 0)
+    }
+
+    /// The numeric error code; 0 means "no code" (I.M.ii).
+    METHOD getErrorCode() RETURNS int32 {
+        RETURN (.code)
+    }
+
+    // The text a RECOVER reads (I.M.ii). Array storage is never public (E2064),
+    // so each accessor hands out a String; the storage fields are named apart
+    // from them (`msg`, `causeMsg`, `siteFile`, `siteThread`). Before lens
+    // lowering Phase 3 a handler read `e.message` directly, which a hole in the
+    // analyzer allowed for a subclass's inherited field (2026-11-10).
+
+    /// What went wrong, as the PANIC site's INIT set it.
+    METHOD message() RETURNS String {
+        String text := .msg INTO String
+        RETURN (text)
+    }
+
+    /// The triggering error's message, or empty when there is none (I.M.ii).
+    METHOD cause() RETURNS String {
+        String text := .causeMsg INTO String
+        RETURN (text)
+    }
+
+    /// The source file of the PANIC site, injected by the compiler.
+    METHOD filename() RETURNS String {
+        String text := .siteFile INTO String
+        RETURN (text)
+    }
+
+    /// The raising thread's name, or empty for an unnamed context.
+    METHOD threadName() RETURNS String {
+        String text := .siteThread INTO String
+        RETURN (text)
+    }
+}

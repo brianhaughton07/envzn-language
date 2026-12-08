@@ -1,0 +1,24 @@
+// RequestHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Answers one HTTP request (design §7.1). A Router holds one handler per
+// route and is cloned for every connection, so a handler is Cloneable; state
+// shared across connections (a counter, a cache) sits behind a SHARED
+// MUTABLE REFERENCE, which the clone shares (X6).
+INTERFACE RequestHandler EXTENDS Cloneable {
+    // A copy for another connection's Router. Called on the accept thread
+    // when a connection's protocol is built; SHARED references are shared,
+    // not copied.
+    METHOD clone() RETURNS RequestHandler
+
+    // The response to one request, on the worker serving the connection.
+    // Non-MODIFY: state that outlives the request lives behind a SHARED
+    // reference. A prefix route's handler reads the full path from
+    // r->getPath().
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse
+}

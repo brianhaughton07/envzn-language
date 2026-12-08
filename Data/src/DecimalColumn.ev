@@ -1,0 +1,416 @@
+// DecimalColumn.ev — one exact base-10 column, `decimal128`-valued to the user.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Storage is `mda::Column[decimal128]` — the kernel's IEEE 754-2008 exact
+// decimal (34 digits), so `0.1 + 0.2` over two cells is `0.3` and a money or
+// Snowflake `NUMBER(p,s)` column never passes through a float (Step-1.5
+// decision S4). `NumberColumn` is untouched: a decimal column never arises from
+// inference (S5) — it comes from a declared `ColumnType.DECIMAL` or a cloud
+// result set.
+//
+// `scale` is the column's fractional-digit count: declared by the caller, or
+// for a CSV-loaded column the widest fractional part among its cells. It drives
+// CANONICAL writing only — a derived column (no source text) writes every cell
+// at that scale (`2` → `2.00`), which is what a `NUMBER(10,2)` consumer expects.
+//
+// ROUND-TRIP FIDELITY (§7.5): a column read from CSV keeps its `sourceText` and
+// writes back byte-identical; a DERIVED column (`fillNull`, `filterRows`,
+// `withName`) has none and serializes canonically.
+MODULE Data
+
+CLASS DecimalColumn IMPLEMENTS IColumn {
+    PRIVATE String colName
+    PRIVATE mda::Column[decimal128] values
+    PRIVATE mda::TextColumn sourceText      // EMPTY unless CSV-loaded (§7.5 fidelity)
+    PRIVATE int32 fractionDigits
+
+    /// Adopt a backing. `src` is the original CSV text for byte-exact round-trip,
+    /// or EMPTY for a derived column; `scale` is the fractional-digit count used
+    /// for canonical writing.
+    INIT(REFERENCE String columnName, mda::Column[decimal128] backing, mda::TextColumn src, int32 scale) {
+        .colName := DUPLICATE columnName
+        .values := backing
+        .sourceText := src
+        .fractionDigits = scale
+    }
+
+    // ── IColumn ──────────────────────────────────────────────────────────
+    METHOD length() RETURNS int64 {
+        RETURN (.values->length())
+    }
+
+    METHOD name() RETURNS String {
+        RETURN (DUPLICATE .colName)
+    }
+
+    METHOD isNull(int64 i) RETURNS boolean {
+        RETURN (.values->isNull(i))
+    }
+
+    METHOD nullCount() RETURNS int64 {
+        RETURN (.values->nullCount())
+    }
+
+    /// A decimal is never blank: null is the only absence.
+    METHOD isNullOrBlank(int64 i) RETURNS boolean {
+        RETURN (.values->isNull(i))
+    }
+
+    METHOD withName(REFERENCE String newName) RETURNS IColumn {
+        RETURN (rebuildAs(newName, allRows()))
+    }
+
+    METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rowsFromKeep(keep)))
+    }
+
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; a `-1` row is a
+    /// null cell. Repeats and reorders are allowed — the gather seam every join,
+    /// sort and group-first rides.
+    METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rows))
+    }
+
+    /// The row list a `keep` mask denotes — every index whose flag is TRUE, in order.
+    PRIVATE METHOD rowsFromKeep(REFERENCE boolean[] keep) RETURNS int64[] {
+        int64[] rows := CREATE(keep.length)
+        int64 n = keep.length
+        int64 i = 0
+        WHILE i < n DO {
+            boolean take = keep[i]
+            IF take THEN {
+                rows[rows.length] = i
+            }
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    /// Every row, in order.
+    PRIVATE METHOD allRows() RETURNS int64[] {
+        int64[] rows := CREATE(length())
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            rows[rows.length] = i
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    // ── value access ─────────────────────────────────────────────────────
+
+    /// The cell as an exact decimal. Null cells have no value — check `isNull` first.
+    METHOD get(int64 i) RETURNS decimal128 {
+        REFERENCE decimal128 v =@ .values[i]
+        decimal128 raw = DUPLICATE v
+        RETURN (raw)
+    }
+
+    /// The fractional-digit count canonical writing pads to.
+    METHOD scale() RETURNS int32 {
+        RETURN (.fractionDigits)
+    }
+
+    METHOD hasSourceText() RETURNS boolean {
+        RETURN (.sourceText IS VALID)
+    }
+
+    /// The cell's original CSV text. Contract: `hasSourceText()`.
+    METHOD sourceTextAt(int64 i) RETURNS String {
+        ASSERT!(.sourceText IS VALID) => "DecimalColumn.sourceTextAt: column has no source text (derived)"
+        RETURN (.sourceText->get(i))
+    }
+
+    /// The cell written canonically at this column's scale: `decimal128 INTO
+    /// String`, padded with trailing zeros (and a point) up to `scale()` fractional
+    /// digits. A cell already wider than the scale is written as it is — never
+    /// rounded here. Exponent-form text (very large or tiny magnitudes) is left as
+    /// the kernel prints it.
+    METHOD canonicalTextAt(int64 i) RETURNS String {
+        decimal128 v = get(i)
+        String base := v INTO String
+        int64 len = base->length()
+        int64 k = 0
+        int64 dot = -1
+        WHILE k < len DO {
+            char32 c = base[k]
+            IF (c == 0x65) OR (c == 0x45) THEN {
+                RETURN (base)
+            }
+            IF c == 0x2E THEN {
+                dot = k
+            }
+            k = k + 1
+        }
+        int64 have = 0
+        IF dot >= 0 THEN {
+            have = (len - dot) - 1
+        }
+        int64 want = .fractionDigits INTO int64
+        IF have >= want THEN {
+            RETURN (base)
+        }
+        DynamicString out := CREATE DynamicString()
+        out->append(base)
+        IF dot < 0 THEN {
+            out->append(".")
+        }
+        int64 pad = want - have
+        WHILE pad > 0 DO {
+            out->append("0")
+            pad = pad - 1
+        }
+        String padded := out->toString()
+        RETURN (padded)
+    }
+
+    // ── transforms ───────────────────────────────────────────────────────
+
+    /// A copy with every null replaced by `v`. Derived: no source text, so every
+    /// cell writes canonically at the same scale.
+    METHOD fillNull(decimal128 v) RETURNS DecimalColumn {
+        mda::Column[decimal128] backing := .values->fillNull(v)
+        String nm := DUPLICATE .colName
+        mda::TextColumn none = EMPTY
+        DecimalColumn col := CREATE DecimalColumn(nm, backing, none, .fractionDigits)
+        RETURN (col)
+    }
+
+    // ── rebuild helpers (the §7.6 structural-transform contract) ────────
+
+    PRIVATE METHOD rebuildValues(REFERENCE int64[] rows) RETURNS mda::Column[decimal128] {
+        decimal128[] vals := CREATE(rows.length)
+        boolean[] present := CREATE(rows.length)
+        int64 m = rows.length
+        int64 j = 0
+        WHILE j < m DO {
+            int64 i = rows[j]
+            IF (i < 0) OR .values->isNull(i) THEN {
+                vals[vals.length] = 0
+                present[present.length] = FALSE
+            }
+            ELSE {
+                REFERENCE decimal128 v =@ .values[i]
+                decimal128 raw = DUPLICATE v
+                vals[vals.length] = raw
+                present[present.length] = TRUE
+            }
+            j = j + 1
+        }
+        mda::Column[decimal128] out := CREATE mda::Column[decimal128](vals, packMask(present))
+        RETURN (out)
+    }
+
+    PRIVATE METHOD rebuildSource(REFERENCE int64[] rows) RETURNS mda::TextColumn {
+        IF .sourceText IS VALID THEN {
+            REFERENCE int64[] offs =@ .sourceText->offsets()
+            REFERENCE binary[] bs =@ .sourceText->bytes()
+            int64[] outOffs := CREATE(rows.length)
+            outOffs[0] = 0
+            binary[] outBytes
+            boolean[] present := CREATE(rows.length)
+            int64 m = rows.length
+            int64 j = 0
+            WHILE j < m DO {
+                int64 i = rows[j]
+                IF (i < 0) OR .sourceText->isNull(i) THEN {
+                    outOffs[outOffs.length] = outBytes.length
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    int64 start = offs[i]
+                    int64 stop = offs[i + 1]
+                    int64 k = start
+                    WHILE k < stop DO {
+                        outBytes[outBytes.length] = bs[k]
+                        k = k + 1
+                    }
+                    outOffs[outOffs.length] = outBytes.length
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::TextColumn out := CREATE mda::TextColumn(outOffs, outBytes, packMask(present))
+            RETURN (out)
+        }
+        UNREACHABLE! => "DecimalColumn.rebuildSource: no source text present"
+    }
+
+    /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
+        int64 kept = present.length
+        uint8[] mask
+        int64 nb = (kept + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 j = 0
+        WHILE j < kept DO {
+            boolean bitOn = present[j]
+            IF bitOn THEN {
+                int64 bi = j RSHIFT 3
+                uint8 bit = one LSHIFT (j BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            j = j + 1
+        }
+        RETURN (mask)
+    }
+
+    PRIVATE METHOD rebuildAs(REFERENCE String newName, REFERENCE int64[] rows) RETURNS DecimalColumn {
+        mda::Column[decimal128] backing := rebuildValues(rows)
+        IF .sourceText IS VALID THEN {
+            mda::TextColumn src := rebuildSource(rows)
+            DecimalColumn col := CREATE DecimalColumn(newName, backing, src, .fractionDigits)
+            RETURN (col)
+        }
+        mda::TextColumn none = EMPTY
+        DecimalColumn col := CREATE DecimalColumn(newName, backing, none, .fractionDigits)
+        RETURN (col)
+    }
+    // ── concat seam ──────────────────────────────────────────────────────
+
+    /// This column's rows followed by `other`'s — the `DataFrame.concat` seam.
+    /// The scale is the wider of the two.
+    METHOD appendColumn(REFERENCE IColumn otherCol) RETURNS DecimalColumn {
+        WHEN otherCol IS DecimalColumn {
+            int64 n = length()
+            int64 m = otherCol->length()
+            decimal128[] vals := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                decimal128 v = 0
+                IF NOT isNull(i) THEN {
+                    v = get(i)
+                }
+                vals[vals.length] = v
+                present[present.length] = NOT isNull(i)
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                decimal128 w = 0
+                IF NOT otherCol->isNull(j) THEN {
+                    w = otherCol->get(j)
+                }
+                vals[vals.length] = w
+                present[present.length] = NOT otherCol->isNull(j)
+                j = j + 1
+            }
+            int32 sc = .fractionDigits
+            IF otherCol->scale() > sc THEN {
+                sc = otherCol->scale()
+            }
+            mda::Column[decimal128] backing := CREATE mda::Column[decimal128](vals, packMask(present))
+            mda::TextColumn src := mergeSource(otherCol)
+            String nm := DUPLICATE .colName
+            DecimalColumn col := CREATE DecimalColumn(nm, backing, src, sc)
+            RETURN (col)
+        }
+        ELSE {
+            PANIC DataError("DecimalColumn.appendColumn: the other column is not a DecimalColumn")
+        }
+    }
+
+    /// Both sides' source text concatenated when BOTH carry it (§7.5 fidelity
+    /// survives a concat of two loaded columns); EMPTY otherwise.
+    PRIVATE METHOD mergeSource(REFERENCE IColumn otherCol) RETURNS mda::TextColumn {
+        WHEN otherCol IS DecimalColumn {
+            mda::TextColumn none = EMPTY
+            IF NOT (.sourceText IS VALID) THEN {
+                RETURN (none)
+            }
+            IF NOT otherCol->hasSourceText() THEN {
+                RETURN (none)
+            }
+            int64 n = length()
+            int64 m = otherCol->length()
+            String[] vals := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                IF isNull(i) THEN {
+                    vals[vals.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    vals[vals.length] := sourceTextAt(i)
+                    present[present.length] = TRUE
+                }
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                IF otherCol->isNull(j) THEN {
+                    vals[vals.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    vals[vals.length] := otherCol->sourceTextAt(j)
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::TextColumn merged := storeFromStrings(vals, present)
+            RETURN (merged)
+        }
+        ELSE {
+            PANIC DataError("DecimalColumn.mergeSource: the other column is not a DecimalColumn")
+        }
+    }
+
+    /// An mda text store from per-row strings + presence: a null row is a
+    /// zero-length slice with its validity bit clear.
+    PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
+        int64 n = vals.length
+        int64[] offsets
+        offsets[0] = 0
+        binary[] bytes
+        int64 i = 0
+        WHILE i < n DO {
+            boolean here = present[i]
+            IF here THEN {
+                REFERENCE String cell =@ vals[i]
+                ByteBuffer bb := cell INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bdata =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    bytes[bytes.length] = bdata[k]
+                    k = k + 1
+                }
+            }
+            offsets[i + 1] = bytes.length
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(offsets, bytes, packMask(present))
+        RETURN (store)
+    }
+
+    // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
+
+    /// Order cell `a` against cell `b` exactly, through decimal128's own
+    /// comparison — so `2.00` and `2` compare equal. Contract: both present.
+    METHOD compareRows(int64 a, int64 b) RETURNS int32 {
+        decimal128 x = get(a)
+        decimal128 y = get(b)
+        IF x->isLessThan(y) THEN {
+            RETURN (-1)
+        }
+        IF y->isLessThan(x) THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+}

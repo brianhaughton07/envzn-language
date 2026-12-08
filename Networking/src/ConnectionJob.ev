@@ -1,0 +1,48 @@
+// ConnectionJob.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One pool job per connection (design §6, R7). The accept thread hands it a
+// prepared Connection (no I/O yet) and a fresh Protocol; the worker opens the
+// connection (the TLS handshake), serves it, and shuts it down. start() is
+// non-MODIFY, so nothing here changes a field (F15); the SSL and the
+// descriptor are released by CLEANUP when the pool drops the job.
+//
+// connectionClosed runs on every path, a failed handshake included: run()
+// counted the connection in flight when it admitted it, and only this job
+// can count it out again.
+//
+// It owns the Connection and the Protocol; the ServerControl is the caller's,
+// shared with every job.
+CLASS ConnectionJob IMPLEMENTS TaskStarter {
+    PRIVATE Connection connection
+    PRIVATE Protocol protocol
+    PRIVATE SHARED MUTABLE REFERENCE ServerControl control
+
+    INIT(Connection c, Protocol p, MUTABLE REFERENCE ServerControl k) {
+        .connection := c
+        .protocol := p
+        .control =@ k
+    }
+
+    // On a pool worker: open (handshake), serve, shut down, count the
+    // connection out. The result is the protocol's, or "handshake failed: <why>";
+    // the pool records it and nobody waits on it.
+    METHOD start() RETURNS STATUS {
+        .control->connectionOpened()
+        STATUS result = SUCCESS
+        IF .connection->open("") THEN {
+            result = .protocol->serve(.connection, .control)
+        }
+        ELSE {
+            result = FAILURE(("handshake failed: $1")->format($ERR_MESSAGE))
+        }
+        .connection->shutdown()
+        .control->connectionClosed()
+        RETURN (result)
+    }
+}

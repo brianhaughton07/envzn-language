@@ -1,0 +1,34 @@
+/*
+ EmptyHandleError.ev — raised as a PANIC when a handle is used while it holds nothing.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Raised when a handle is used while it holds nothing.
+///
+/// Two places raise it. The `_UnsafeHandle<T>::operator->()` and `get()`
+/// safety wrapper raises it (no message) when an `UNSAFE.*` handle is
+/// dereferenced while null. Kernel code raises it (with a message) from a
+/// guard that refuses to read a value it knows was moved out — CollisionNode's
+/// `valid` flag. Recover from the PANIC in user code via
+/// `TRY { ... } RECOVER (EmptyHandleError e) { ... }`, like any kernel Error.
+///
+/// Subclass of Error; adds no new fields. The probe at
+/// `kernel_probe/unsafe_safety_wrapper/` validated that the raised PANIC
+/// unwinds across the FFI boundary and Envzn TRY/RECOVER recovers by
+/// class identity.
+CLASS EmptyHandleError EXTENDS Error {
+    INIT() {
+        SUPER()
+    }
+
+    /// With a message naming the handle that was empty.
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

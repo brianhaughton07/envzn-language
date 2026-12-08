@@ -1,0 +1,312 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// mdatest / Main.ev — regression suite for the mda module (evTest). Exercises
+// the full Column[T] surface — construction, the bit-packed validity mask
+// (isNull/nullCount/fillNull), the operator[] mirror accessor (read + write),
+// stable nulls-last sortedIndices, minimum/maximum with the all-null FAILURE
+// path, first-seen unique + indexOf, the buffer seam, and the SECONDARY Mda
+// rank-2+ namespace (transpose/row/column) — plus the algebraic identities that
+// pin correctness. Expected output: `mdatest ok`
+//
+// Cell reads go through the `cellInt` / `cellStr` helpers: the operator[] mirror
+// derefs in an operator context, but a value/argument context needs a
+// `REFERENCE T r =@ col[i]` bind — the helper scopes that bind and returns a
+// value copy. Writes use a `MUTABLE REFERENCE` in a bare block.
+MODULE mdatest
+
+CLASS Main IMPLEMENTS TaskStarter {
+
+    /// Read cell `i` of an int64 column by value (through the operator[] mirror).
+    METHOD cellInt(REFERENCE mda::Column[int64] c, int64 i) RETURNS int64 {
+        REFERENCE int64 v =@ c[i]
+        RETURN (DUPLICATE v)
+    }
+
+    /// Read cell `i` of a String column by value (a clone of the referent).
+    METHOD cellStr(REFERENCE mda::Column[String] c, int64 i) RETURNS String {
+        REFERENCE String v =@ c[i]
+        RETURN (DUPLICATE v)
+    }
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        // ── construction + the null contract ──────────────────────────────
+        r->beginSection("construct + length + null mask")
+        int64[] av
+        av[0] = 10
+        av[1] = 20
+        av[2] = 30
+        mda::Column[int64] allPresent := CREATE mda::Column[int64](av)
+        r->expectInt("all-present length", allPresent->length(), 3)
+        r->expectInt("all-present nullCount", allPresent->nullCount(), 0)
+        r->expectBool("cell 0 not null", allPresent->isNull(0), FALSE)
+
+        // explicit bit-packed mask 0b101 → cells 0,2 present, cell 1 null
+        int64[] mv
+        mv[0] = 10
+        mv[1] = 99
+        mv[2] = 5
+        uint8[] mask
+        mask[0] = 5
+        mda::Column[int64] masked := CREATE mda::Column[int64](mv, mask)
+        r->expectBool("masked isNull(0)", masked->isNull(0), FALSE)
+        r->expectBool("masked isNull(1)", masked->isNull(1), TRUE)
+        r->expectBool("masked isNull(2)", masked->isNull(2), FALSE)
+        r->expectInt("masked nullCount", masked->nullCount(), 1)
+
+        // ── operator[] mirror accessor: read + write ──────────────────────
+        r->beginSection("operator[] read + write")
+        r->expectInt("read cell 0", cellInt(masked, 0), 10)
+        r->expectInt("read cell 2", cellInt(masked, 2), 5)
+        {
+            MUTABLE REFERENCE int64 w =@ masked[0]
+            w = 42
+        }
+        r->expectInt("write then read cell 0", cellInt(masked, 0), 42)
+
+        // ── fillNull → all present, null replaced ─────────────────────────
+        r->beginSection("fillNull")
+        int64[] fv
+        fv[0] = 7
+        fv[1] = 99
+        fv[2] = 3
+        uint8[] fmask
+        fmask[0] = 5                       // cell 1 null
+        mda::Column[int64] toFill := CREATE mda::Column[int64](fv, fmask)
+        mda::Column[int64] filled := toFill->fillNull(0)
+        r->expectInt("filled nullCount is 0", filled->nullCount(), 0)
+        r->expectInt("filled null cell became 0", cellInt(filled, 1), 0)
+        r->expectInt("filled present cell intact", cellInt(filled, 0), 7)
+        // clone-independence: fillNull returns a NEW column; the source is untouched
+        r->expectInt("source still has its null", toFill->nullCount(), 1)
+        {
+            MUTABLE REFERENCE int64 w =@ toFill[0]
+            w = 555
+        }
+        r->expectInt("mutating source leaves filled unchanged", cellInt(filled, 0), 7)
+
+        // ── sortedIndices: STABLE, nulls last ─────────────────────────────
+        r->beginSection("sortedIndices stable + nulls last")
+        int64[] sv
+        sv[0] = 10
+        sv[1] = 99
+        sv[2] = 5
+        uint8[] smask
+        smask[0] = 5                       // cell 1 null
+        mda::Column[int64] scol := CREATE mda::Column[int64](sv, smask)
+        int64[] asc := scol->sortedIndices(TRUE)
+        r->expectInt("asc[0] = smallest present (5 @2)", asc[0], 2)
+        r->expectInt("asc[1] = next present (10 @0)", asc[1], 0)
+        r->expectInt("asc[2] = null last (@1)", asc[2], 1)
+        int64[] desc := scol->sortedIndices(FALSE)
+        r->expectInt("desc[0] = largest present (10 @0)", desc[0], 0)
+        r->expectInt("desc[1] = next (5 @2)", desc[1], 2)
+        r->expectInt("desc[2] = null last (@1)", desc[2], 1)
+        // stability: equal keys keep input order — [3,1,3,1] asc → [1,3,0,2]
+        int64[] dupv
+        dupv[0] = 3
+        dupv[1] = 1
+        dupv[2] = 3
+        dupv[3] = 1
+        mda::Column[int64] dup := CREATE mda::Column[int64](dupv)
+        int64[] dord := dup->sortedIndices(TRUE)
+        r->expectInt("stable dup[0]", dord[0], 1)
+        r->expectInt("stable dup[1]", dord[1], 3)
+        r->expectInt("stable dup[2]", dord[2], 0)
+        r->expectInt("stable dup[3]", dord[3], 2)
+
+        // ── minimum / maximum, incl. all-null FAILURE ─────────────────────
+        r->beginSection("minimum / maximum")
+        IF scol->minimum() THEN {
+            int64 mn := $RETURNED
+            r->expectInt("minimum over present cells", mn, 5)
+        }
+        ELSE {
+            r->expectBool("minimum should succeed", FALSE, TRUE)
+        }
+        IF scol->maximum() THEN {
+            int64 mx := $RETURNED
+            r->expectInt("maximum over present cells", mx, 10)
+        }
+        ELSE {
+            r->expectBool("maximum should succeed", FALSE, TRUE)
+        }
+        int64[] nv
+        nv[0] = 1
+        nv[1] = 2
+        uint8[] nmask
+        nmask[0] = 0                       // all null
+        mda::Column[int64] allNull := CREATE mda::Column[int64](nv, nmask)
+        IF allNull->minimum() THEN {
+            r->expectBool("all-null minimum should fail", FALSE, TRUE)
+        }
+        ELSE {
+            r->expectBool("all-null minimum fails", TRUE, TRUE)
+        }
+
+        // ── unique (first-seen) + indexOf, over a String column ───────────
+        r->beginSection("unique + indexOf (String)")
+        String[] tv
+        tv[0] := "a"
+        tv[1] := "b"
+        tv[2] := "a"
+        tv[3] := "c"
+        tv[4] := "b"
+        mda::Column[String] tags := CREATE mda::Column[String](tv)
+        mda::Column[String] uniq := tags->unique()
+        r->expectInt("unique length (a,b,c)", uniq->length(), 3)
+        r->expectString("unique[0] first-seen", cellStr(uniq, 0), "a")
+        r->expectString("unique[1] first-seen", cellStr(uniq, 1), "b")
+        r->expectString("unique[2] first-seen", cellStr(uniq, 2), "c")
+        r->expectInt("indexOf(b) first match", tags->indexOf("b"), 1)
+        r->expectInt("indexOf(c)", tags->indexOf("c"), 3)
+        r->expectInt("indexOf(absent) is -1", tags->indexOf("z"), -1)
+
+        // ── buffer seam (the contiguous perf path) ────────────────────────
+        r->beginSection("buffer seam")
+        int64[] bv
+        bv[0] = 100
+        bv[1] = 200
+        bv[2] = 300
+        mda::Column[int64] bcol := CREATE mda::Column[int64](bv)
+        REFERENCE int64[] buf =@ bcol->buffer()
+        int64 buflen = buf.length
+        r->expectInt("buffer length", buflen, 3)
+        r->expectInt("buffer[1] round-trips", buf[1], 200)
+
+        // ── Mda namespace (SECONDARY rank-2+) ─────────────────────────────
+        r->beginSection("Mda transpose / row / column")
+        int64 gr = 2
+        int64 gc = 3
+        int64[gr, gc] grid
+        grid[0, 0] = 1
+        grid[0, 1] = 2
+        grid[1, 2] = 9
+        int64[,] tg := mda::Mda.transpose[int64](grid)
+        r->expectInt("transpose rows = orig cols", tg->dim(0), 3)
+        r->expectInt("transpose cols = orig rows", tg->dim(1), 2)
+        r->expectInt("transpose[2,1] = grid[1,2]", tg[2, 1], 9)
+        r->expectInt("transpose[0,0] = grid[0,0]", tg[0, 0], 1)
+        mda::Column[int64] gcol := mda::Mda.column[int64](grid, 2)
+        r->expectInt("column(2) length", gcol->length(), 2)
+        r->expectInt("column(2)[1] = grid[1,2]", cellInt(gcol, 1), 9)
+        mda::Column[int64] grow := mda::Mda.row[int64](grid, 0)
+        r->expectInt("row(0) length", grow->length(), 3)
+        r->expectInt("row(0)[1] = grid[0,1]", cellInt(grow, 1), 2)
+
+        // ── TextColumn — the Arrow-Utf8 variable-length column ────────────
+        r->beginSection("TextColumn construct + get + seams")
+        String[] tvals
+        tvals[0] := "Ann"
+        tvals[1] := "Bob"
+        tvals[2] := "Cy"
+        mda::TextColumn tc := CREATE mda::TextColumn(tvals)
+        r->expectInt("TextColumn length", tc->length(), 3)
+        r->expectInt("TextColumn nullCount (all present)", tc->nullCount(), 0)
+        r->expectString("get(0)", tc->get(0), "Ann")
+        r->expectString("get(2)", tc->get(2), "Cy")
+        r->expectInt("byteLength(0) = 3", tc->byteLength(0), 3)
+        r->expectInt("byteLength(2) = 2", tc->byteLength(2), 2)
+        // the flat seams: offsets is N+1, bytes is the concatenation (3+3+2 = 8)
+        REFERENCE int64[] toffs =@ tc->offsets()
+        int64 toffsLen = toffs.length
+        r->expectInt("offsets length = N+1", toffsLen, 4)
+        r->expectInt("offsets[0] = 0", toffs[0], 0)
+        r->expectInt("offsets[3] = total bytes", toffs[3], 8)
+        REFERENCE binary[] tbytes =@ tc->bytes()
+        int64 tbytesLen = tbytes.length
+        r->expectInt("bytes length = 8 (one allocation)", tbytesLen, 8)
+
+        r->beginSection("TextColumn byte-wise ordering")
+        String[] ovals
+        ovals[0] := "Bob"
+        ovals[1] := "Ann"
+        ovals[2] := "Cy"
+        mda::TextColumn oc := CREATE mda::TextColumn(ovals)
+        int64[] tasc := oc->sortedIndices(TRUE)
+        r->expectInt("asc[0] = Ann (@1)", tasc[0], 1)
+        r->expectInt("asc[1] = Bob (@0)", tasc[1], 0)
+        r->expectInt("asc[2] = Cy (@2)", tasc[2], 2)
+        int64[] tdesc := oc->sortedIndices(FALSE)
+        r->expectInt("desc[0] = Cy (@2)", tdesc[0], 2)
+        r->expectInt("desc[2] = Ann (@1)", tdesc[2], 1)
+        // common-prefix tie → the shorter string sorts first
+        String[] pvals
+        pvals[0] := "ab"
+        pvals[1] := "a"
+        mda::TextColumn pc := CREATE mda::TextColumn(pvals)
+        int64[] pasc := pc->sortedIndices(TRUE)
+        r->expectInt("prefix tie: shorter first (a @1)", pasc[0], 1)
+        r->expectInt("prefix tie: longer second (ab @0)", pasc[1], 0)
+
+        r->beginSection("TextColumn raw-buffer adopt + nulls")
+        // "ax" , <null> , "b"  — offsets 0,2,2,3 ; mask 0b101 (cell 1 null)
+        int64[] roffs
+        roffs[0] = 0
+        roffs[1] = 2
+        roffs[2] = 2
+        roffs[3] = 3
+        // Byte literals, not char literals: the seam is `binary[]` since Phase 4,
+        // and a char32 literal into a byte slot is an implicit narrowing (W10096).
+        binary[] rbytes
+        rbytes[0] = 0x61   // 'a'
+        rbytes[1] = 0x78   // 'x'
+        rbytes[2] = 0x62   // 'b'
+        uint8[] rmask
+        rmask[0] = 5
+        mda::TextColumn rc := CREATE mda::TextColumn(roffs, rbytes, rmask)
+        r->expectInt("adopted length", rc->length(), 3)
+        r->expectBool("adopted isNull(1)", rc->isNull(1), TRUE)
+        r->expectBool("adopted isNull(0)", rc->isNull(0), FALSE)
+        r->expectInt("adopted nullCount", rc->nullCount(), 1)
+        r->expectString("adopted get(0)", rc->get(0), "ax")
+        r->expectString("adopted get(2)", rc->get(2), "b")
+        int64[] rasc := rc->sortedIndices(TRUE)
+        r->expectInt("nulls last: asc[0] = ax (@0)", rasc[0], 0)
+        r->expectInt("nulls last: asc[1] = b (@2)", rasc[1], 2)
+        r->expectInt("nulls last: asc[2] = null (@1)", rasc[2], 1)
+        mda::TextColumn rfilled := rc->fillNull("z")
+        r->expectInt("fillNull nullCount = 0", rfilled->nullCount(), 0)
+        r->expectString("fillNull replaced the null", rfilled->get(1), "z")
+        r->expectString("fillNull left present cells", rfilled->get(0), "ax")
+
+        r->beginSection("TextColumn unique + indexOf")
+        String[] uvals
+        uvals[0] := "a"
+        uvals[1] := "b"
+        uvals[2] := "a"
+        uvals[3] := "c"
+        mda::TextColumn uc := CREATE mda::TextColumn(uvals)
+        mda::TextColumn utc := uc->unique()
+        r->expectInt("unique length (a,b,c)", utc->length(), 3)
+        r->expectString("unique[0] first-seen", utc->get(0), "a")
+        r->expectString("unique[1] first-seen", utc->get(1), "b")
+        r->expectString("unique[2] first-seen", utc->get(2), "c")
+        r->expectInt("indexOf(b) first match", uc->indexOf("b"), 1)
+        r->expectInt("indexOf(absent) is -1", uc->indexOf("zz"), -1)
+
+        // ── algebraic identities (the correctness spine) ──────────────────
+        r->beginSection("algebraic identities")
+        r->expectInt("fillNull(v)->nullCount() == 0", filled->nullCount(), 0)
+        r->expectInt("TextColumn fillNull nullCount == 0", rfilled->nullCount(), 0)
+        r->expectBool("TextColumn unique length <= length",
+            utc->length() <= uc->length(), TRUE)
+        r->expectBool("unique length <= column length",
+            uniq->length() <= tags->length(), TRUE)
+        int64 asclen = asc.length
+        r->expectInt("sortedIndices length == column length",
+            asclen, scol->length())
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("mdatest had failures"))
+        }
+        printline("mdatest ok")
+        RETURN (SUCCESS)
+    }
+}

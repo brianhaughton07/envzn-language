@@ -1,0 +1,4 @@
+{
+  "description": "WS1 fixture: a workspace with no folder of the same name, so `beta` is a workspace (design §20.2 rule 4).",
+  "members": ["one"]
+}

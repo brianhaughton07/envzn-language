@@ -1,0 +1,6 @@
+{
+  "dependencies": [
+    { "name": "math", "version": "1.0.0", "path": "../math" },
+    { "name": "json-parser", "version": "1.2.0", "git": "github.com/alice/json-parser" }
+  ]
+}

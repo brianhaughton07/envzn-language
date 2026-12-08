@@ -1,0 +1,88 @@
+// WebSocketEvent.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// What a WebSocketFrameReader yields (design §7.2): a whole data message, or
+// a control frame — a ping or pong with its payload, or a close with its
+// status code and reason. A close frame with no body reads as code 1005
+// (RFC 6455 §7.1.5: no status received). Cloneable, so a reader can queue
+// the events it has decoded until they are taken.
+CLASS WebSocketEvent IMPLEMENTS Cloneable {
+    PRIVATE WebSocketEventKind kind
+    PRIVATE WebSocketMessage message      // MESSAGE only; EMPTY otherwise
+    PRIVATE ByteBuffer payload            // PING / PONG
+    PRIVATE int32 code                    // CLOSE
+    PRIVATE String reason                 // CLOSE
+
+    // A data message.
+    INIT(WebSocketMessage m) {
+        .kind = WebSocketEventKind.MESSAGE
+        .message := m
+        .payload := CREATE ByteBuffer()
+        .code = 0
+        .reason = ""
+    }
+
+    // A ping or a pong (k is PING or PONG) and its payload.
+    INIT(WebSocketEventKind k, ByteBuffer data) {
+        .kind = k
+        .message := EMPTY
+        .payload := data
+        .code = 0
+        .reason = ""
+    }
+
+    // A close frame's status code and reason.
+    INIT(int32 closeCode, REFERENCE String closeReason) {
+        .kind = WebSocketEventKind.CLOSE
+        .message := EMPTY
+        .payload := CREATE ByteBuffer()
+        .code = closeCode
+        .reason := DUPLICATE closeReason
+    }
+
+    // Which of the four this is: MESSAGE, PING, PONG or CLOSE.
+    METHOD kind() RETURNS WebSocketEventKind {
+        RETURN (.kind)
+    }
+
+    // The data message; an empty binary message for a control frame.
+    METHOD message() RETURNS WebSocketMessage {
+        IF .message IS VALID THEN { RETURN (.message->clone()) }
+        WebSocketMessage none := CREATE WebSocketMessage(CREATE ByteBuffer())
+        RETURN (none)
+    }
+
+    // A ping's or pong's payload.
+    METHOD payload() RETURNS ByteBuffer {
+        RETURN (.payload->clone())
+    }
+
+    // A close's status code (1005 when its body was empty); 0 otherwise.
+    METHOD closeCode() RETURNS int32 {
+        RETURN (.code)
+    }
+
+    // A close's reason text; "" otherwise.
+    METHOD closeReason() RETURNS String {
+        RETURN (.reason->clone())
+    }
+
+    // A deep copy, kind for kind.
+    METHOD clone() RETURNS WebSocketEvent {
+        IF .kind == WebSocketEventKind.MESSAGE THEN {
+            WebSocketEvent m := CREATE WebSocketEvent(message())
+            RETURN (m)
+        }
+        IF .kind == WebSocketEventKind.CLOSE THEN {
+            WebSocketEvent c := CREATE WebSocketEvent(.code, .reason)
+            RETURN (c)
+        }
+        WebSocketEvent p := CREATE WebSocketEvent(.kind, .payload->clone())
+        RETURN (p)
+    }
+}

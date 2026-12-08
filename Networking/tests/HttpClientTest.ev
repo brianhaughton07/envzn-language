@@ -1,0 +1,75 @@
+// HttpClientTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Unit tests for the pure parts of HttpClient — the request head and the
+// URL parsing — with no socket opened. The live round-trips are in LiveTest.
+CLASS HttpClientTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("HttpClient: request head")
+        testHeadWithBody(r)
+        testHeadWithoutBody(r)
+        testEveryMethodSpells(r)
+        r->beginSection("HttpClient: URL parsing")
+        testUrlParsing(r)
+    }
+
+    METHOD testUrlParsing(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        r->expectString("host", client->parseHost("https://example.com/a/b"), "example.com")
+        r->expectInt("default port", client->parsePort("https://example.com/a/b") INTO int64, 443)
+        r->expectInt("explicit port", client->parsePort("https://example.com:8443/a") INTO int64, 8443)
+        r->expectString("path with query", client->parsePath("https://example.com/a?b=c:d"), "/a?b=c:d")
+        r->expectInt("a colon in the path is not a port", client->parsePort("https://example.com/a:b") INTO int64, 443)
+        r->expectString("bracketed IPv6 host loses its brackets", client->parseHost("https://[2606:4700:4700::1111]/x"), "2606:4700:4700::1111")
+        r->expectInt("bracketed IPv6 default port", client->parsePort("https://[2606:4700:4700::1111]/x") INTO int64, 443)
+        r->expectInt("bracketed IPv6 explicit port", client->parsePort("https://[::1]:8443/x") INTO int64, 8443)
+        r->expectString("bracketed IPv6 path", client->parsePath("https://[::1]:8443/x/y"), "/x/y")
+        r->expectString("no path is the root", client->parsePath("https://[::1]"), "/")
+    }
+
+    // The head now comes from RequestWriter, which every client shares.
+    METHOD headOf(Networking::HttpMethod m, REFERENCE String path, REFERENCE Array[Networking::HttpHeader] headers, REFERENCE String body) RETURNS String {
+        ByteBuffer bytes := body INTO ByteBuffer
+        ByteBuffer wire := Networking::RequestWriter.encode(m, path, "example.com", headers, bytes)
+        RETURN (TestBytes.textOf(wire))
+    }
+
+    METHOD testHeadWithBody(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[Networking::HttpHeader] headers := CREATE Array[Networking::HttpHeader]()
+        Networking::HttpHeader h := CREATE("content-type", "application/octet-stream")
+        headers->appendCopy(h)
+
+        String head := headOf(Networking::HttpMethod.POST, "/upload", headers, "hello")
+        r->expectBool("request line", head->startsWith("POST /upload HTTP/1.1\r\n"), TRUE)
+        r->expectBool("Host header", head->contains("\r\nHost: example.com\r\n"), TRUE)
+        r->expectBool("asks to keep the connection", head->contains("\r\nConnection: keep-alive\r\n"), TRUE)
+        r->expectBool("names itself (GitHub's API refuses a request without one)", head->contains("\r\nUser-Agent: Envzn-Networking/1.0\r\n"), TRUE)
+        r->expectBool("caller's header carried", head->contains("\r\ncontent-type: application/octet-stream\r\n"), TRUE)
+        r->expectBool("Content-Length is the byte count", head->contains("\r\nContent-Length: 5\r\n"), TRUE)
+        r->expectBool("the body follows the blank line", head->endsWith("\r\n\r\nhello"), TRUE)
+    }
+
+    METHOD testHeadWithoutBody(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[Networking::HttpHeader] headers := CREATE Array[Networking::HttpHeader]()
+        String head := headOf(Networking::HttpMethod.GET, "/", headers, "")
+        r->expectBool("no Content-Length on an empty body", head->contains("Content-Length"), FALSE)
+        r->expectBool("head ends with the blank line", head->endsWith("\r\n\r\n"), TRUE)
+        r->expectBool("GET request line", head->startsWith("GET / HTTP/1.1\r\n"), TRUE)
+    }
+
+    METHOD testEveryMethodSpells(MUTABLE REFERENCE evTest::TestRunner r) {
+        Array[Networking::HttpHeader] headers := CREATE Array[Networking::HttpHeader]()
+        r->expectBool("HEAD", headOf(Networking::HttpMethod.HEAD, "/", headers, "")->startsWith("HEAD / "), TRUE)
+        r->expectBool("PUT", headOf(Networking::HttpMethod.PUT, "/", headers, "")->startsWith("PUT / "), TRUE)
+        r->expectBool("PATCH", headOf(Networking::HttpMethod.PATCH, "/", headers, "")->startsWith("PATCH / "), TRUE)
+        r->expectBool("DELETE", headOf(Networking::HttpMethod.DELETE, "/", headers, "")->startsWith("DELETE / "), TRUE)
+        r->expectBool("OPTIONS", headOf(Networking::HttpMethod.OPTIONS, "/", headers, "")->startsWith("OPTIONS / "), TRUE)
+    }
+}

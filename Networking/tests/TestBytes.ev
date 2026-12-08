@@ -1,0 +1,40 @@
+// TestBytes.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Text ↔ wire bytes for the loopback tests: what a test sends is written as
+// text, and what comes back is compared as text.
+NAMESPACE TestBytes {
+
+    // text's UTF-8 bytes.
+    METHOD bytesOf(REFERENCE String text) RETURNS binary[] {
+        ByteBuffer b := text INTO ByteBuffer
+        // An element copy, not view->copy(): returning the copy of a view
+        // over a local is refused (E3044), although copy() owns its storage
+        // (gh #540). Go back to view->copy() when that is fixed.
+        binary[] bytes := CREATE(b->size())
+        FOR i = 0 UNTIL b->size() { bytes[bytes.length] = b[i] }
+        RETURN (bytes)
+    }
+
+    // bytes as UTF-8 text; bytes that are not UTF-8 read as a marker, so a
+    // comparison against the expected text fails visibly.
+    METHOD textOf(REFERENCE ByteBuffer bytes) RETURNS String {
+        IF bytes INTO String THEN {
+            String text := $RETURNED
+            RETURN (text)
+        }
+        RETURN ("<not UTF-8>")
+    }
+
+    // n copies of one byte.
+    METHOD filled(int64 n, binary value) RETURNS binary[] {
+        binary[] bytes := CREATE(n)
+        FOR i = 0 UNTIL n { bytes[bytes.length] = value }
+        RETURN (bytes)
+    }
+}

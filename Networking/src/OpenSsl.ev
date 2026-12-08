@@ -1,0 +1,352 @@
+// OpenSsl.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Every OpenSSL call the module makes, behind one NAMESPACE. FOREIGN bindings
+// are file-scoped (E2109), so TlsContext and TlsConnection hold the handles
+// as `opaque` and call these methods (design §3.1). Handles are always
+// BORROWED: an `opaque` holding a C handle has one owner, and passing it to a
+// plain parameter would clone it (F6). A context is produced by filling a
+// MUTABLE REFERENCE opaque, because returning one through a pipe copies it
+// and the copy raises CloneError (F7, gh #545).
+//
+// Every context, server and client, refuses anything older than TLS 1.2 (R3).
+// `SSL_CTX_set_min_proto_version` is a macro over SSL_CTX_ctrl, so the ctrl
+// call is what is bound.
+FOREIGN_TYPE BIND (SSL *) Ssl
+FOREIGN_TYPE BIND (SSL_CTX *) SslCtx
+FOREIGN_TYPE BIND (SSL_METHOD *) SslMethod
+FOREIGN_TYPE BIND (X509_VERIFY_PARAM *) VerifyParam
+FOREIGN_TYPE BIND (const EVP_MD *) EvpMd
+FOREIGN_TYPE BIND (ENGINE *) Engine
+
+FOREIGN BIND CONSTANT int32 SSL_FILETYPE_PEM
+FOREIGN BIND CONSTANT int32 SSL_CTRL_SET_MIN_PROTO_VERSION
+FOREIGN BIND CONSTANT int32 SSL_CTRL_SET_MAX_PROTO_VERSION
+FOREIGN BIND CONSTANT int32 TLS1_1_VERSION
+FOREIGN BIND CONSTANT int32 TLS1_2_VERSION
+FOREIGN BIND CONSTANT int32 TLS1_3_VERSION
+FOREIGN BIND CONSTANT int64 SSL_CTRL_SET_TLSEXT_HOSTNAME
+FOREIGN BIND CONSTANT int64 TLSEXT_NAMETYPE_host_name
+// On a blocking socket with SO_RCVTIMEO set, a timed-out read surfaces from
+// OpenSSL as WANT_READ / WANT_WRITE — the BIO saw EAGAIN and asks to retry.
+// Nothing else produces those on a blocking socket, so they mean "timed out".
+FOREIGN BIND CONSTANT int32 SSL_ERROR_WANT_READ
+FOREIGN BIND CONSTANT int32 SSL_ERROR_WANT_WRITE
+
+FOREIGN BIND TLS_server_method() RETURNS SslMethod
+FOREIGN BIND TLS_client_method() RETURNS SslMethod
+FOREIGN BIND SSL_CTX_new(SslMethod method) RETURNS SslCtx
+FOREIGN BIND SSL_CTX_free(SslCtx ctx)
+// `long SSL_CTX_ctrl(SSL_CTX *, int, long, void *)` / `long SSL_ctrl(SSL *, …)`:
+// C.long names the C type (I.D.x). The `void *` argument is bound as
+// `opaque`; the callers pass a byte array there — an empty one for "no
+// argument", the NUL-terminated SNI name for SSL_ctrl.
+FOREIGN BIND SSL_CTX_ctrl(SslCtx ctx, int32 cmd, C.long larg, opaque parg) RETURNS C.long
+FOREIGN BIND SSL_CTX_set_default_verify_paths(SslCtx ctx) RETURNS int32
+FOREIGN BIND SSL_CTX_load_verify_file(SslCtx ctx, String caFile) RETURNS int32
+FOREIGN BIND SSL_CTX_use_certificate_chain_file(SslCtx ctx, String file) RETURNS int32
+FOREIGN BIND SSL_CTX_use_PrivateKey_file(SslCtx ctx, String file, int32 type) RETURNS int32
+FOREIGN BIND SSL_CTX_check_private_key(SslCtx ctx) RETURNS int32
+FOREIGN BIND SSL_new(SslCtx ctx) RETURNS Ssl
+FOREIGN BIND SSL_free(Ssl ssl)
+FOREIGN BIND SSL_ctrl(Ssl ssl, int32 cmd, C.long larg, opaque parg) RETURNS C.long
+FOREIGN BIND SSL_set1_host(Ssl ssl, String host) RETURNS int32
+// For an IP-literal host: hostname checking cannot match an IP SAN, so the
+// verifier is told the IP instead.
+FOREIGN BIND SSL_get0_param(Ssl ssl) RETURNS VerifyParam
+FOREIGN BIND X509_VERIFY_PARAM_set1_ip_asc(VerifyParam param, String ip) RETURNS int32
+FOREIGN BIND SSL_set_fd(Ssl ssl, int32 fd) RETURNS int32
+FOREIGN BIND SSL_connect(Ssl ssl) RETURNS int32
+FOREIGN BIND SSL_accept(Ssl ssl) RETURNS int32
+FOREIGN BIND SSL_get_error(Ssl ssl, int32 ret) RETURNS int32
+FOREIGN BIND SSL_get_verify_result(Ssl ssl) RETURNS C.long
+FOREIGN BIND SSL_get_version(Ssl ssl) RETURNS String
+FOREIGN BIND SSL_write(Ssl ssl, binary[] data, int32 n) RETURNS int32
+FOREIGN BIND SSL_read(Ssl ssl, LOAD binary[] buf, int32 n) RETURNS (int32 count)
+FOREIGN BIND SSL_pending(Ssl ssl) RETURNS int32
+FOREIGN BIND SSL_shutdown(Ssl ssl) RETURNS int32
+FOREIGN BIND ERR_get_error() RETURNS C.unsignedLong
+FOREIGN BIND ERR_error_string_n(C.unsignedLong e, LOAD char8[] buf, C.size_t len)
+FOREIGN BIND EVP_sha1() RETURNS EvpMd
+FOREIGN BIND EVP_Digest(binary[] data, C.size_t count, LOAD binary[] md, LOAD uint32[] size, EvpMd type, Engine impl) RETURNS int32
+
+// The methods: contexts, sessions, the handshake, reads and writes, and
+// OpenSSL's error text. Any thread; a handle is used by one thread at a time.
+NAMESPACE OpenSsl {
+    // TLS server context: certificate chain + private key (PEM files), TLS 1.2
+    // minimum, filled into ctx. The build's W10005 "ctx is never used" is the
+    // false positive of gh #543: ctx is only written.
+    METHOD newServerContext(MUTABLE REFERENCE opaque ctx, REFERENCE String chainPem, REFERENCE String keyPem) RETURNS STATUS {
+        String failed = ""
+        opaque made
+        UNSAFE {
+            made = FOREIGN::SSL_CTX_new(FOREIGN::TLS_server_method())
+            IF NOT made->loaded() THEN { failed = "SSL_CTX_new" }
+            ELSE {
+                IF NOT setTls12Floor(made) THEN { failed = "minimum TLS version" }
+                ELSE IF FOREIGN::SSL_CTX_use_certificate_chain_file(made, chainPem) != 1 THEN { failed := ("certificate chain $1")->format(chainPem) }
+                ELSE IF FOREIGN::SSL_CTX_use_PrivateKey_file(made, keyPem, FOREIGN::SSL_FILETYPE_PEM) != 1 THEN { failed := ("private key $1")->format(keyPem) }
+                ELSE IF FOREIGN::SSL_CTX_check_private_key(made) != 1 THEN { failed = "private key" }
+                IF failed->length() > 0 THEN { FOREIGN::SSL_CTX_free(made) }
+            }
+        }
+        IF failed->length() > 0 THEN {
+            RETURN (FAILURE(lastError(failed)))
+        }
+        ctx := made
+        RETURN (SUCCESS)
+    }
+
+    // TLS client context verifying peers against caPem ("" = the system trust
+    // store), TLS 1.2 minimum, filled into ctx (W10005 here is gh #543).
+    METHOD newClientContext(MUTABLE REFERENCE opaque ctx, REFERENCE String caPem) RETURNS STATUS {
+        String failed = ""
+        opaque made
+        UNSAFE {
+            made = FOREIGN::SSL_CTX_new(FOREIGN::TLS_client_method())
+            IF NOT made->loaded() THEN { failed = "SSL_CTX_new" }
+            ELSE {
+                IF NOT setTls12Floor(made) THEN { failed = "minimum TLS version" }
+                ELSE IF caPem->isEmpty() THEN {
+                    IF FOREIGN::SSL_CTX_set_default_verify_paths(made) != 1 THEN { failed = "system trust store" }
+                }
+                ELSE IF FOREIGN::SSL_CTX_load_verify_file(made, caPem) != 1 THEN { failed := ("CA file $1")->format(caPem) }
+                IF failed->length() > 0 THEN { FOREIGN::SSL_CTX_free(made) }
+            }
+        }
+        IF failed->length() > 0 THEN {
+            RETURN (FAILURE(lastError(failed)))
+        }
+        ctx := made
+        RETURN (SUCCESS)
+    }
+
+    // SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION), spelled as the ctrl it expands to.
+    PRIVATE METHOD setTls12Floor(REFERENCE opaque ctx) RETURNS boolean {
+        int64 set = 0
+        UNSAFE {
+            binary[] none
+            set = FOREIGN::SSL_CTX_ctrl(ctx, FOREIGN::SSL_CTRL_SET_MIN_PROTO_VERSION, FOREIGN::TLS1_2_VERSION, none)
+        }
+        RETURN (set == 1)
+    }
+
+    // OpenSSL's code for a protocol named as SSL_get_version spells it:
+    // "TLSv1.1", "TLSv1.2" or "TLSv1.3"; any other name is refused, naming it.
+    METHOD protocolVersion(REFERENCE String name) RETURNS (int32 version | STATUS s) {
+        IF name->equals("TLSv1.1") THEN { version = FOREIGN::TLS1_1_VERSION }
+        ELSE IF name->equals("TLSv1.2") THEN { version = FOREIGN::TLS1_2_VERSION }
+        ELSE IF name->equals("TLSv1.3") THEN { version = FOREIGN::TLS1_3_VERSION }
+        ELSE {
+            s = FAILURE(("unknown TLS version $1 (expected TLSv1.1, TLSv1.2 or TLSv1.3)")->format(name))
+            RETURN (s)
+        }
+        RETURN (version)
+    }
+
+    // SSL_CTX_set_max_proto_version(ctx, version), spelled as the ctrl it
+    // expands to (a macro, like the floor).
+    METHOD setMaxVersion(REFERENCE opaque ctx, int32 version) RETURNS STATUS {
+        int64 set = 0
+        UNSAFE {
+            binary[] none
+            set = FOREIGN::SSL_CTX_ctrl(ctx, FOREIGN::SSL_CTRL_SET_MAX_PROTO_VERSION, version, none)
+        }
+        IF set != 1 THEN { RETURN (FAILURE(lastError("maximum TLS version"))) }
+        RETURN (SUCCESS)
+    }
+
+    // SSL_CTX_free.
+    METHOD freeContext(REFERENCE opaque ctx) {
+        UNSAFE { FOREIGN::SSL_CTX_free(ctx) }
+    }
+
+    // SSL_new from a loaded context; no I/O. The SSL holds its own
+    // reference on the context, so it may outlive it (X3).
+    METHOD newSession(REFERENCE opaque ctx) RETURNS opaque {
+        opaque ssl
+        UNSAFE { ssl = FOREIGN::SSL_new(ctx) }
+        RETURN (ssl)
+    }
+
+    // Attaches fd and runs the handshake; a client sets SNI (unless an IP literal) and verifies peerHost.
+    METHOD handshake(REFERENCE opaque ssl, int32 fd, boolean asServer, REFERENCE String peerHost) RETURNS STATUS {
+        RETURN (handshakeWith(ssl, fd, asServer, peerHost, TRUE))
+    }
+
+    // The handshake, with SNI optional for a client: a named host whose
+    // handshake fails with SNI is retried once without it (Client.openConnection).
+    // Failure codes: 1 = the handshake itself failed, 2 = the certificate did
+    // not verify, 3 = timed out.
+    METHOD handshakeWith(REFERENCE opaque ssl, int32 fd, boolean asServer, REFERENCE String peerHost, boolean useSni) RETURNS STATUS {
+        boolean ipHost = isIpLiteral(peerHost)
+        // SNI carries a host NAME (RFC 6066 forbids an IP), as NUL-terminated
+        // UTF-8 bytes; OpenSSL copies them.
+        ByteBuffer hostBytes := peerHost INTO ByteBuffer
+        binary[] sniHost := hostBytes->view(0, hostBytes->size())->copy()
+        sniHost[sniHost.length] = 0x00
+        int32 rc = 0
+        int32 why = 0
+        int64 verify = 0
+        UNSAFE {
+            $? := FOREIGN::SSL_set_fd(ssl, fd)
+            IF asServer THEN {
+                rc = FOREIGN::SSL_accept(ssl)
+            }
+            ELSE {
+                IF useSni AND (NOT ipHost) THEN {
+                    $? := FOREIGN::SSL_ctrl(ssl, FOREIGN::SSL_CTRL_SET_TLSEXT_HOSTNAME, FOREIGN::TLSEXT_NAMETYPE_host_name, sniHost)
+                }
+                IF ipHost THEN {
+                    $? := FOREIGN::X509_VERIFY_PARAM_set1_ip_asc(FOREIGN::SSL_get0_param(ssl), peerHost)
+                }
+                ELSE {
+                    $? := FOREIGN::SSL_set1_host(ssl, peerHost)
+                }
+                rc = FOREIGN::SSL_connect(ssl)
+                IF rc == 1 THEN { verify = FOREIGN::SSL_get_verify_result(ssl) }
+            }
+            IF rc != 1 THEN { why = FOREIGN::SSL_get_error(ssl, rc) }
+        }
+        IF rc != 1 THEN {
+            IF (why == FOREIGN::SSL_ERROR_WANT_READ) OR (why == FOREIGN::SSL_ERROR_WANT_WRITE) THEN {
+                $? := lastError("")
+                RETURN (FAILURE("TLS handshake timed out", 3))
+            }
+            RETURN (FAILURE(lastError("TLS handshake failed"), 1))
+        }
+        IF verify != 0 THEN {
+            RETURN (FAILURE(("TLS certificate verification failed ($1)")->format(verify), 2))
+        }
+        RETURN (SUCCESS)
+    }
+
+    // A dotted-quad IPv4 (digits and dots, at least one dot) or an IPv6
+    // literal (the host carries a colon; a URL parser has already taken the
+    // brackets off).
+    METHOD isIpLiteral(REFERENCE String h) RETURNS boolean {
+        IF h->contains(":") THEN { RETURN (TRUE) }
+        int64 n = h->length()
+        boolean sawDot = FALSE
+        FOR (int64 i = 0; i < n; i++) {
+            int32 c = h[i] INTO int32
+            IF c == 46 THEN { sawDot = TRUE }
+            ELSE IF (c < 48) OR (c > 57) THEN { RETURN (FALSE) }
+        }
+        RETURN (sawDot AND (n > 0))
+    }
+
+    // SSL_write of the first n bytes; returns what OpenSSL returns (n on success, <= 0 on failure).
+    METHOD write(REFERENCE opaque ssl, REFERENCE binary[] data, int32 n) RETURNS int32 {
+        int32 wrote = 0
+        UNSAFE { wrote = FOREIGN::SSL_write(ssl, data, n) }
+        RETURN (wrote)
+    }
+
+    // SSL_read into scratch, up to its capacity; returns the byte count
+    // (0 = closed, < 0 = failure — timedOut tells a timeout from the rest).
+    METHOD read(REFERENCE opaque ssl, MUTABLE REFERENCE binary[] scratch) RETURNS int32 {
+        // SSL_read's length is a C `int`, so the int64 capacity narrows here.
+        int32 room = 0
+        IF scratch.capacity AS int32 THEN { room = $RETURNED }
+        ELSE { room = 1073741824 }
+        int32 got = 0
+        UNSAFE { got = FOREIGN::SSL_read(ssl, scratch, room) }
+        RETURN (got)
+    }
+
+    // TRUE when a read or write that returned ret (<= 0) stopped because the
+    // socket's timeout fired, rather than the peer closing or an error.
+    METHOD timedOut(REFERENCE opaque ssl, int32 ret) RETURNS boolean {
+        int32 reason = 0
+        UNSAFE { reason = FOREIGN::SSL_get_error(ssl, ret) }
+        RETURN ((reason == FOREIGN::SSL_ERROR_WANT_READ) OR (reason == FOREIGN::SSL_ERROR_WANT_WRITE))
+    }
+
+    // SSL_pending: decrypted bytes OpenSSL holds that the socket no longer shows.
+    METHOD pending(REFERENCE opaque ssl) RETURNS int32 {
+        int32 held = 0
+        UNSAFE { held = FOREIGN::SSL_pending(ssl) }
+        RETURN (held)
+    }
+
+    // The negotiated protocol, e.g. "TLSv1.3".
+    METHOD version(REFERENCE opaque ssl) RETURNS String {
+        String v = ""
+        UNSAFE { v := FOREIGN::SSL_get_version(ssl) }
+        RETURN (v)
+    }
+
+    // Sends close_notify.
+    METHOD shutdown(REFERENCE opaque ssl) {
+        UNSAFE { $? := FOREIGN::SSL_shutdown(ssl) }
+    }
+
+    // SSL_free.
+    METHOD freeSession(REFERENCE opaque ssl) {
+        UNSAFE { FOREIGN::SSL_free(ssl) }
+    }
+
+    // Drains OpenSSL's error queue; `what` alone when it is empty, else
+    // `what (<e1>; <e2>…)`. The queue is per thread, so this reads the
+    // errors of the call that just failed on this thread.
+    METHOD lastError(REFERENCE String what) RETURNS String {
+        binary[] text
+        uint64 e = FOREIGN::ERR_get_error()
+        WHILE e != 0 DO {
+            IF text.length > 0 THEN {
+                text[text.length] = 0x3B
+                text[text.length] = 0x20
+            }
+            appendErrorText(text, e)
+            e = FOREIGN::ERR_get_error()
+        }
+        IF text.length == 0 THEN { RETURN (DUPLICATE what) }
+        ByteBuffer bytes := CREATE ByteBuffer(text)
+        String detail = "unreadable OpenSSL detail"
+        IF (bytes INTO String) THEN {
+            String d := $RETURNED
+            detail := d
+        }
+        IF what->isEmpty() THEN { RETURN (detail) }
+        RETURN (("$1 ($2)")->format(what, detail))
+    }
+
+    // ERR_error_string_n's text for one error code, appended to text.
+    PRIVATE METHOD appendErrorText(MUTABLE REFERENCE binary[] text, uint64 e) {
+        char8[] buf := CREATE(256)
+        FOR i = 0 UNTIL 256 { buf[buf.length] = 0 INTO char8 }
+        FOREIGN::ERR_error_string_n(e, buf, 256)
+        int64 i = 0
+        WHILE (i < buf.length) AND ((buf[i] INTO int32) != 0) DO {
+            text[text.length] = buf[i] INTO binary
+            i++
+        }
+    }
+
+    // The 20-byte SHA-1 digest of input (the WebSocket accept key).
+    METHOD sha1(REFERENCE ByteBuffer input) RETURNS (ByteBuffer digest | STATUS s) {
+        // A LOAD fill buffer with no named length keeps its length, so it is
+        // pre-sized: C writes into the 20 elements that already exist.
+        binary[] md := CREATE(20)
+        FOR i = 0 UNTIL 20 { md[md.length] = 0x00 }
+        uint32[] size := CREATE(1)
+        size[0] = 0
+        int32 ok = 0
+        UNSAFE {
+            Engine none
+            ok = FOREIGN::EVP_Digest(input->data(), input->data().length, md, size, FOREIGN::EVP_sha1(), none)
+        }
+        IF (ok != 1) OR (size[0] != 20) THEN {
+            s = FAILURE(lastError("EVP_Digest"))
+            RETURN (s)
+        }
+        digest := CREATE ByteBuffer(md)
+        RETURN (digest)
+    }
+}

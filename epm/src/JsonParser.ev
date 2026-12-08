@@ -1,0 +1,303 @@
+// JsonParser.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS JsonParser {
+    String src
+    int32 pos
+
+    INIT() {
+        .src = ""
+        .pos = 0
+    }
+
+    // ── Parsing ──────────────────────────────────────────────────────────────
+
+    MODIFY METHOD parse(REFERENCE String source) RETURNS (JsonValue result) {
+        .src := DUPLICATE source
+        .pos = 0
+        skipWhitespace()
+        result := parseValue()
+        RETURN (result)
+    }
+
+    // EOF-safe lookahead: `src[pos]` returns a char32 directly (no optional),
+    // so guard the bounds and yield NUL at end-of-input as the sentinel.
+    METHOD peek() RETURNS (char32 c) {
+        IF .pos >= .src->length() THEN {
+            c = '\0'
+            RETURN (c)
+        }
+        c = .src[.pos]
+        RETURN (c)
+    }
+
+    MODIFY METHOD advance() { .pos = .pos + 1 }
+
+    MODIFY METHOD skipWhitespace() {
+        WHILE .pos < .src->length() DO {
+            char32 c = peek()
+            IF (((c == ' ') OR (c == '\t')) OR (c == '\n')) OR (c == '\r') THEN {
+                advance()
+            }
+            ELSE {
+                BREAK
+            }
+        }
+    }
+
+    MODIFY METHOD parseValue() RETURNS (JsonValue result) {
+        skipWhitespace()
+        char32 c = peek()
+        IF c == '{' THEN {
+            result := parseObject()
+            RETURN (result)
+        }
+        IF c == '[' THEN {
+            result := parseArray()
+            RETURN (result)
+        }
+        IF c == '"' THEN {
+            result := parseString()
+            RETURN (result)
+        }
+        IF (c == 't') OR (c == 'f') THEN {
+            result := parseBool()
+            RETURN (result)
+        }
+        IF c == 'n' THEN {
+            result := parseNull()
+            RETURN (result)
+        }
+        result := parseNumber()
+        RETURN (result)
+    }
+
+    MODIFY METHOD parseObject() RETURNS (JsonValue result) {
+        result := CREATE("object")
+        advance()                              // consume '{'
+        skipWhitespace()
+        IF peek() == '}' THEN {
+            advance()
+            RETURN (result)
+        }
+        WHILE TRUE DO {
+            skipWhitespace()
+            JsonValue keyNode := parseString()
+            String key := keyNode->asString()
+            skipWhitespace()
+            advance()                          // consume ':'
+            JsonValue value := parseValue()
+            result->addField(key, value)
+            skipWhitespace()
+            IF peek() == ',' THEN {
+                advance()
+            }
+            ELSE {
+                BREAK
+            }
+        }
+        skipWhitespace()
+        advance()                              // consume '}'
+        RETURN (result)
+    }
+
+    MODIFY METHOD parseArray() RETURNS (JsonValue result) {
+        result := CREATE("array")
+        advance()                              // consume '['
+        skipWhitespace()
+        IF peek() == ']' THEN {
+            advance()
+            RETURN (result)
+        }
+        WHILE TRUE DO {
+            JsonValue item := parseValue()
+            result->addItem(item)
+            skipWhitespace()
+            IF peek() == ',' THEN {
+                advance()
+            }
+            ELSE {
+                BREAK
+            }
+        }
+        skipWhitespace()
+        advance()                              // consume ']'
+        RETURN (result)
+    }
+
+    MODIFY METHOD parseString() RETURNS (JsonValue result) {
+        result := CREATE("string")
+        advance()                              // opening '"'
+        DynamicString out := CREATE()
+        WHILE .pos < .src->length() DO {
+            char32 c = peek()
+            IF c == '"' THEN {
+                advance()
+                BREAK
+            }
+            IF c == '\\' THEN {
+                advance()
+                char32 esc = peek()
+                IF esc == '"' THEN { $? := out->append('"') }
+                IF esc == '\\' THEN { $? := out->append('\\') }
+                IF esc == '/' THEN { $? := out->append('/') }
+                IF esc == 'n' THEN { $? := out->append('\n') }
+                IF esc == 't' THEN { $? := out->append('\t') }
+                IF esc == 'r' THEN { $? := out->append('\r') }
+                advance()
+            }
+            ELSE {
+                $? := out->append(c)
+                advance()
+            }
+        }
+        result->setString(out->toString())
+        RETURN (result)
+    }
+
+    MODIFY METHOD parseNumber() RETURNS (JsonValue result) {
+        result := CREATE("number")
+        int32 start = .pos
+        IF peek() == '-' THEN { advance() }
+        WHILE .pos < .src->length() DO {
+            char32 c = peek()
+            IF CharClassifier.isDigit(c) THEN {
+                advance()
+            }
+            ELSE {
+                BREAK
+            }
+        }
+        // V1: integers only. Decimals/exponents not supported.
+        String numStr := .src->substring(start, .pos - start)
+        int64 n = 0
+        IF (numStr INTO int64) THEN {
+            n = $=
+        }
+        result->setInt(n)
+        RETURN (result)
+    }
+
+    MODIFY METHOD parseBool() RETURNS (JsonValue result) {
+        result := CREATE("bool")
+        IF peek() == 't' THEN {
+            advance()   // "true"
+            advance()
+            advance()
+            advance()
+            result->setBool(TRUE)
+        }
+        ELSE {
+            advance()   // "false"
+            advance()
+            advance()
+            advance()
+            advance()
+            result->setBool(FALSE)
+        }
+        RETURN (result)
+    }
+
+    MODIFY METHOD parseNull() RETURNS (JsonValue result) {
+        result := CREATE("null")
+        advance()   // "null"
+        advance()
+        advance()
+        advance()
+        RETURN (result)
+    }
+
+    // ── Emitting ─────────────────────────────────────────────────────────────
+
+    METHOD emit(REFERENCE JsonValue v) RETURNS (String result) {
+        result := emitValue(v)
+        RETURN (result)
+    }
+
+    METHOD emitValue(REFERENCE JsonValue v) RETURNS (String result) {
+        // Access fields directly — method calls on class parameters would require const methods.
+        IF v.kind->equals("object") THEN {
+            result := emitObject(v)
+            RETURN (result)
+        }
+        IF v.kind->equals("array") THEN {
+            result := emitArray(v)
+            RETURN (result)
+        }
+        IF v.kind->equals("string") THEN {
+            result := emitString(v.strVal)
+            RETURN (result)
+        }
+        IF v.kind->equals("number") THEN {
+            result := (v.intVal INTO String)
+            RETURN (result)
+        }
+        IF v.kind->equals("bool") THEN {
+            IF v.boolVal THEN { result := "true" } ELSE { result := "false" }
+            RETURN (result)
+        }
+        result := "null"
+        RETURN (result)
+    }
+
+    METHOD emitObject(REFERENCE JsonValue v) RETURNS (String result) {
+        DynamicString sb := CREATE()
+        $? := sb->append("{")
+        FOR i = 0 UNTIL v.fieldNames.length {
+            IF i > 0 THEN { $? := sb->append(",") }
+            $? := sb->append(emitString(v.fieldNames[i]))
+            $? := sb->append(":")
+            $? := sb->append(emitValue(v.fieldValues[i]))
+        }
+        $? := sb->append("}")
+        result := sb->toString()
+        RETURN (result)
+    }
+
+    METHOD emitArray(REFERENCE JsonValue v) RETURNS (String result) {
+        DynamicString sb := CREATE()
+        $? := sb->append("[")
+        int64 itemsLen = v.items->size()
+        FOR i = 0 UNTIL itemsLen {
+            IF i > 0 THEN { $? := sb->append(",") }
+            $? := sb->append(emitValue(v.items[i]))
+        }
+        $? := sb->append("]")
+        result := sb->toString()
+        RETURN (result)
+    }
+
+    METHOD emitString(REFERENCE String s) RETURNS (String result) {
+        DynamicString sb := CREATE()
+        $? := sb->append("\"")
+        FOR i = 0 UNTIL s->length() {
+            char32 c = s[i]
+            IF c == '"' THEN {
+                $? := sb->append("\\\"")
+            }
+            ELSE IF c == '\\' THEN {
+                $? := sb->append("\\\\")
+            }
+            ELSE IF c == '\n' THEN {
+                $? := sb->append("\\n")
+            }
+            ELSE IF c == '\t' THEN {
+                $? := sb->append("\\t")
+            }
+            ELSE IF c == '\r' THEN {
+                $? := sb->append("\\r")
+            }
+            ELSE {
+                $? := sb->append(c)
+            }
+        }
+        $? := sb->append("\"")
+        result := sb->toString()
+        RETURN (result)
+    }
+}

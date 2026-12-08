@@ -1,0 +1,37 @@
+// HttpServerRunner.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::HttpServer
+ALIAS Networking::SecureHttpServer
+ALIAS Networking::ServerControl
+
+// ServerRunner for the two HTTP servers — a WORKAROUND for two defects.
+// run(control) happens inside INIT, where the control is a plain MUTABLE
+// REFERENCE parameter, because `server->run(.control)` from a job's SHARED
+// MUTABLE REFERENCE field is emitted with a const borrow clang refuses
+// (gh #514). And there is one INIT per server class rather than one over
+// Networking::Server, because a subclass passed to a base-class reference
+// parameter through CREATE is emitted without the conversion (gh #538).
+// Delete when both are fixed (ServerRunner then covers every server).
+CLASS HttpServerRunner {
+    PRIVATE STATUS outcome
+
+    // Each INIT runs its server until it is stopped.
+    INIT(MUTABLE REFERENCE HttpServer server, MUTABLE REFERENCE ServerControl control) {
+        .outcome = server->run(control)
+    }
+
+    INIT(MUTABLE REFERENCE SecureHttpServer server, MUTABLE REFERENCE ServerControl control) {
+        .outcome = server->run(control)
+    }
+
+    // What run returned: SUCCESS after a stop, or why the server never started.
+    METHOD outcome() RETURNS STATUS {
+        RETURN (.outcome)
+    }
+}

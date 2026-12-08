@@ -1,0 +1,95 @@
+// HookLog.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// What the server's hooks saw, written on the accept thread and read by the
+// test on the main thread: how often onStart / onStop / onRejected ran, in
+// which order, the port onStart was given, and when onStop ran on a
+// monotonic clock the test reads too (nowNanos). refuseAll makes admit turn
+// every connection away; finished is set by the server job (RunServerJob,
+// HttpServerJob, WebSocketServerJob) when run() returns, so the test can wait
+// for it with a deadline before awaiting the pool. Atomics only, as ServerControl.
+SHARED CLASS HookLog IMPLEMENTS Shareable {
+    PRIVATE AtomicInt64 starts
+    PRIVATE AtomicInt64 stops
+    PRIVATE AtomicInt64 rejections
+    PRIVATE AtomicInt64 ticket
+    PRIVATE AtomicInt64 startTicket
+    PRIVATE AtomicInt64 stopTicket
+    PRIVATE AtomicInt32 port
+    PRIVATE AtomicInt64 stoppedAt
+    PRIVATE AtomicBoolean refusing
+    PRIVATE AtomicBoolean finishedFlag
+    PRIVATE MeasuringTimer clock
+
+    INIT() {
+        .starts := CREATE AtomicInt64(0)
+        .stops := CREATE AtomicInt64(0)
+        .rejections := CREATE AtomicInt64(0)
+        .ticket := CREATE AtomicInt64(0)
+        .startTicket := CREATE AtomicInt64(0)
+        .stopTicket := CREATE AtomicInt64(0)
+        .port := CREATE AtomicInt32(0)
+        .stoppedAt := CREATE AtomicInt64(0)
+        .refusing := CREATE AtomicBoolean(FALSE)
+        .finishedFlag := CREATE AtomicBoolean(FALSE)
+        .clock := CREATE MeasuringTimer()
+        .clock->silence()
+    }
+
+    // The kernel has no fetchAdd: increment by compare-and-swap. Returns the new value.
+    PRIVATE METHOD bump(REFERENCE AtomicInt64 a) RETURNS int64 {
+        boolean done = FALSE
+        int64 next = 0
+        WHILE NOT done DO {
+            int64 seen = a->load()
+            next = seen + 1
+            done = a->compareExchange(seen, next)
+        }
+        RETURN (next)
+    }
+
+    // onStart: the bound port, one more start, and its place in the order.
+    METHOD noteStart(int32 boundPort) {
+        .port->store(boundPort)
+        $? := bump(.starts)
+        .startTicket->store(bump(.ticket))
+    }
+
+    // onStop: the instant, one more stop, and its place in the order.
+    METHOD noteStop() {
+        .stoppedAt->store(nowNanos())
+        $? := bump(.stops)
+        .stopTicket->store(bump(.ticket))
+    }
+
+    METHOD noteRejected() { $? := bump(.rejections) }                      // onRejected ran
+
+    METHOD noteFinished() { .finishedFlag->store(TRUE) }                   // the job's run() returned
+    METHOD finished() RETURNS boolean { RETURN (.finishedFlag->load()) }   // TRUE once it has
+
+    METHOD setRefuseAll(boolean refuse) { .refusing->store(refuse) }       // the test's switch for admit
+    METHOD refuseAll() RETURNS boolean { RETURN (.refusing->load()) }      // what admit reads
+
+    METHOD startCount() RETURNS int64 { RETURN (.starts->load()) }         // onStart calls
+    METHOD stopCount() RETURNS int64 { RETURN (.stops->load()) }           // onStop calls
+    METHOD rejectedCount() RETURNS int64 { RETURN (.rejections->load()) }  // onRejected calls
+    METHOD startPort() RETURNS int32 { RETURN (.port->load()) }            // the port onStart was given
+
+    // TRUE when both ran and onStart came first.
+    METHOD startedBeforeStopped() RETURNS boolean {
+        int64 started = .startTicket->load()
+        int64 stopped = .stopTicket->load()
+        RETURN ((started > 0) AND (stopped > started))
+    }
+
+    // Monotonic nanoseconds since this log was made; onStop's instant is on the same clock.
+    METHOD nowNanos() RETURNS int64 { RETURN (.clock->elapsedNanos()) }
+    METHOD stopNanos() RETURNS int64 { RETURN (.stoppedAt->load()) }       // when onStop ran; 0 before
+
+    METHOD shareableKind() RETURNS String { RETURN ("HookLog") }           // Shareable: the type's name
+}

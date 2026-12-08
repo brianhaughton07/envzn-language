@@ -1,0 +1,16 @@
+{
+  "name": "fxBadName",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "OpenSSL/../$HOME",
+      "link": "library",
+      "form": "shared",
+      "libraries": ["ssl"],
+      "headers": ["openssl/ssl.h"]
+    }
+  ]
+}

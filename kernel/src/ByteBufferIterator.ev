@@ -1,0 +1,177 @@
+/*
+ ByteBufferIterator.ev — value-form iterator over a ByteBuffer.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// Same-width reinterpret bound STRAIGHT to the floor. These low-level types must
+// NOT reach for `AS`/`INTO`: a conversion use-site is a class -> CONVERSIONS-host
+// edge in the kernel's topological sort, and coupling an iterator to
+// `PrimitiveConversions` reorders the emit and breaks the include graph — which
+// is exactly the coupling the original comment here refused. The range check
+// stays explicit above; this only names the bit-level step. 
+FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
+
+
+/// Value-form iterator over a ByteBuffer.
+///
+/// ByteBufferIterator is the value-iterator counterpart to the
+/// collection iterators (ArrayIterator and friends), and mirrors
+/// StringIterator on the text axis.
+///
+/// It has TWO constructors, and they differ in what they do with the
+/// bytes. The BORROWING form takes a window `[start, start+length)` of
+/// an array the caller keeps owning, and aliases it — `ByteBuffer` and
+/// `DynamicByteBuffer` pass their own field, which outlives the
+/// iterator. The OWNING form takes the array outright and lends itself
+/// the borrow, which is what a view must use: a view's `.source` is a
+/// REFERENCE field, so the only array it can offer is a local snapshot,
+/// and lending a local is an error.
+///
+/// The header used to say the bytes were "copied in — the iterator
+/// never aliases", which the single borrowing constructor had never
+/// done. Now one form aliases, one owns, and each says which.
+///
+/// IMPLEMENTS ValueIterator OF binary — a ByteBuffer's storage yields
+/// bytes by value, not by reference, so the iterator advances with
+/// nextValue() / peekValue() / skipValue() rather than the by-reference
+/// forms ReferenceIterator (the collection iterators) carries.
+///
+/// STORAGE
+/// -------
+/// Five fields: snapshot storage used only by the owning constructor,
+/// the borrowed payload, the window offset, a cached length, and a
+/// cursor. Every read indexes `.data[.start + .cursor]`, so a window
+/// that does not begin at zero walks the right bytes. 
+FINAL CLASS ByteBufferIterator IMPLEMENTS ValueIterator OF binary {
+
+    // Snapshot storage, used ONLY by the owning INIT below; empty otherwise.
+    PRIVATE binary[] owned
+    // BORROWED byte payload — under the borrowing INIT the iterator does not
+    // own this, so the caller must pass storage that OUTLIVES the iterator.
+    PRIVATE REFERENCE binary[] data
+    // Offset of the window's first byte within `data`. A ByteBufferView
+    // iterates a SLICE of the borrowed array, so the cursor is relative to
+    // this rather than to index 0.
+    PRIVATE int64 start
+    // Byte count — cached so hasNext() and the bounds checks are O(1).
+    PRIVATE int64 length
+    // Cursor: 0 <= cursor <= length. cursor == length is the
+    // off-the-end position, where hasNext() is FALSE.
+    PRIVATE int64 cursor
+
+    /// BORROWING form — built by `ByteBuffer.iterator()` and
+    /// `DynamicByteBuffer.iterator()`, which pass their own `binary[]` FIELD
+    /// plus the window `[start, start+length)`. The iterator ALIASES that
+    /// storage, so the argument must outlive the iterator. Both owners pass the
+    /// whole array (`0, .data.length`).
+    INIT(REFERENCE binary[] source, int64 start, int64 length) {
+        .length = length
+        .cursor = 0
+        .start = start
+        .data =@ source
+    }
+
+    /// OWNING form — the iterator takes the array and lends itself the borrow.
+    /// `.data =@ .owned` is SELF-rooted, so the referent lives exactly as long
+    /// as the iterator does and the dangle cannot arise. This is the
+    /// form `ByteBufferView.iterator()` uses.
+    ///
+    /// It is separable from the borrowing form ONLY because their arities
+    /// differ. Two one-argument constructors over the same `EvArray<uint8_t>`,
+    /// one owning and one `REFERENCE`, lower to by-value and const-reference
+    /// and clang rejects the pair as ambiguous — which is what blocked
+    /// `ByteBufferView.iterator()` through Phase 1.
+    INIT(binary[] snapshot) {
+        .length = snapshot.length
+        .cursor = 0
+        .start = 0
+        .owned := snapshot
+        .data =@ .owned
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursor < .length)
+    }
+
+    /// Value-form advance — copy out the byte at the cursor, then
+    /// step the cursor forward. FAILURE at end-of-iteration.
+    MODIFY METHOD nextValue() RETURNS (binary value | STATUS s) {
+        IF .cursor >= .length THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value = .data[.start + .cursor]
+        .cursor = .cursor + 1
+        RETURN (value)
+    }
+
+    /// The byte at the cursor without advancing. FAILURE at end.
+    METHOD peekValue() RETURNS (binary value | STATUS s) {
+        IF .cursor >= .length THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value = .data[.start + .cursor]
+        RETURN (value)
+    }
+
+    /// Move the cursor forward by `n` and return the byte there.
+    /// FAILURE if that would pass the end. skipValue(0) == peekValue().
+    MODIFY METHOD skipValue(uint64 n) RETURNS (binary value | STATUS s) {
+        // `n` is a uint32 skip count; a value past INT32_MAX cannot
+        // land inside the buffer, so fail it directly rather than
+        // route a saturating cast through Convert — that would couple
+        // this value-iterator to Convert and form an include cycle.
+        // The guard here was commented out with a TO-DO, which left a uint64
+        // above INT64_MAX wrapping to a negative cursor delta. `AS` restores it
+        // AND states the sign cross, which is why the two were one problem.
+        IF n > NumericLimits.INT64_MAX THEN {
+            s = FAILURE("skip past end")
+            RETURN (s)
+        }
+        int64 nSigned = FOREIGN::ev_convert_u64_to_i64(n)
+        int64 newCursor = .cursor + nSigned
+        IF newCursor >= .length THEN {
+            s = FAILURE("skip past end")
+            RETURN (s)
+        }
+        .cursor = newCursor
+        value = .data[.start + .cursor]
+        RETURN (value)
+    }
+
+    /// Block read: copy up to `numberOfBytes` bytes from the cursor into
+    /// a fresh `binary[]` and advance the cursor past them. Returns fewer
+    /// than requested when the buffer is exhausted first (the caller
+    /// checks `.length`); FAILURE only when the cursor is already at the
+    /// end, or `numberOfBytes` is not positive. The block-oriented
+    /// counterpart to byte-at-a-time `nextValue()`, mirroring the
+    /// `(binary[] | STATUS)` shape of `File.read()`.
+    MODIFY METHOD nextBytes(int64 numberOfBytes) RETURNS (binary[] buf | STATUS status) {
+        IF numberOfBytes <= 0 THEN {
+            status = FAILURE("ByteBufferIterator.nextBytes: count must be positive")
+            RETURN (status)
+        }
+        IF .cursor >= .length THEN {
+            status = FAILURE("end of iteration")
+            RETURN (status)
+        }
+        int64 available = .length - .cursor
+        int64 take = numberOfBytes
+        IF take > available THEN {
+            take = available
+        }
+        // `buf` is the auto-declared, length-0 return slot; HWM-append
+        // each byte and advance the cursor in lockstep.
+        FOR i = 0 UNTIL take {
+            buf[buf.length] = .data[.start + .cursor]
+            .cursor = .cursor + 1
+        }
+        RETURN (buf)
+    }
+}

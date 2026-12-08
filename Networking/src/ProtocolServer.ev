@@ -1,0 +1,73 @@
+// ProtocolServer.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A ready-made Server for any protocol: the protocol comes from a
+// ProtocolFactory and the hooks from an optional ServerHooks, so a module
+// that cannot yet subclass Server (gh #516 / #519) still gets all of it. Not
+// in the design doc. With no hooks set, every hook keeps Server's default.
+//
+// Two INITs rather than INIT(Transport, ProtocolFactory): passing the owning
+// transport parameter on through SUPER(transport) copies the handle (gh #519,
+// clang: call to deleted constructor of '_ev_unique<Transport>'), so each
+// form builds its transport inside SUPER(CREATE …).
+CLASS ProtocolServer EXTENDS Server {
+    PRIVATE ProtocolFactory factory
+    PRIVATE ServerHooks hooks
+
+    // Plain TCP.
+    INIT(ProtocolFactory factory) {
+        SUPER(CREATE PlainTransport())
+        .factory := factory
+        .hooks := EMPTY
+    }
+
+    // TLS over a server-role context.
+    INIT(TlsContext tls, ProtocolFactory factory) {
+        SUPER(CREATE TlsTransport(tls))
+        .factory := factory
+        .hooks := EMPTY
+    }
+
+    // Before run: the hooks every Server hook forwards to. Without it each hook
+    // keeps Server's default (succeed, admit everyone, nothing).
+    MODIFY METHOD setHooks(ServerHooks hooks) {
+        .hooks := hooks
+    }
+
+    // Accept thread: whatever the factory builds for this connection.
+    PROTECTED METHOD newProtocol() RETURNS Protocol {
+        RETURN (.factory->newProtocol())
+    }
+
+    // Forwards to the hooks when set; otherwise SUCCESS, as Server's default.
+    OVERRIDE PROTECTED MODIFY METHOD onStart(int32 boundPort) RETURNS STATUS {
+        IF .hooks IS VALID THEN { RETURN (.hooks->onStart(boundPort)) }
+        RETURN (SUCCESS)
+    }
+
+    // Forwards to the hooks when set; otherwise admits everyone.
+    OVERRIDE PROTECTED METHOD admit(REFERENCE Endpoint peer) RETURNS boolean {
+        IF .hooks IS VALID THEN { RETURN (.hooks->admit(peer)) }
+        RETURN (TRUE)
+    }
+
+    // Forwards to the hooks when set; otherwise nothing.
+    OVERRIDE PROTECTED MODIFY METHOD onRejected(REFERENCE Endpoint peer) {
+        IF .hooks IS VALID THEN { .hooks->onRejected(peer) }
+    }
+
+    // Forwards to the hooks when set; otherwise nothing.
+    OVERRIDE PROTECTED MODIFY METHOD onAcceptFailure(REFERENCE String reason) {
+        IF .hooks IS VALID THEN { .hooks->onAcceptFailure(reason) }
+    }
+
+    // Forwards to the hooks when set; otherwise nothing.
+    OVERRIDE PROTECTED MODIFY METHOD onStop() {
+        IF .hooks IS VALID THEN { .hooks->onStop() }
+    }
+}

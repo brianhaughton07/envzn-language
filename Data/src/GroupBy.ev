@@ -1,0 +1,470 @@
+// GroupBy.ev — a computed grouping of a frame's rows, and the aggregates over it.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Produced by `DataFrame.groupBy(keys)`, never constructed directly. It is a
+// VIEW, like `Row`: it borrows the frame's columns and adds three small arrays —
+// which group each row fell into, the first row of each group, and how many
+// groups there are. Nothing is copied until an aggregate is asked for.
+//
+// GROUPS ARE NUMBERED IN FIRST-SEEN ORDER, so every result frame comes out in
+// the order the keys first appear in the source. That is deterministic without
+// a sort, which matters because the sort that would otherwise order them does
+// not exist yet (mda's `sortedIndices` is an insertion sort).
+//
+// Every aggregate is ONE PASS over the rows into per-group accumulators, so a
+// frame of n rows and k groups costs O(n), not O(n·k).
+//
+// NULL POLICY (§7.5's two-state model, carried into aggregation):
+//   COUNT (spec)  counts PRESENT cells only          — an all-null group is 0
+//   SUM           skips nulls; the empty sum is 0    — the additive identity
+//   MEAN/MIN/MAX  skip nulls; over no present cell the result is NULL
+//   count()       counts ROWS, nulls included        — the group's size
+MODULE Data
+
+CLASS GroupBy {
+    PRIVATE REFERENCE IColumn[] cols
+    PRIVATE String[] keyNames
+    PRIVATE int64[] groupOf         // row → group id
+    PRIVATE int64[] firstRow        // group id → its first row
+    PRIVATE int64 groups
+
+    /// Adopt a computed grouping. `DataFrame.groupBy` is the only caller.
+    INIT(REFERENCE IColumn[] columns, REFERENCE String[] keys, REFERENCE int64[] groupIds, REFERENCE int64[] firsts, int64 groupTotal) {
+        .cols =@ columns
+        .keyNames = keys
+        .groupOf = groupIds
+        .firstRow = firsts
+        .groups = groupTotal
+    }
+
+    /// How many distinct key combinations the frame held.
+    METHOD groupCount() RETURNS int64 {
+        RETURN (.groups)
+    }
+
+    // ── result assembly ──────────────────────────────────────────────────
+
+    /// The key columns, one row per group, gathered from each group's first row
+    /// so every key keeps its own kind.
+    PRIVATE METHOD keyColumns() RETURNS IColumn[] {
+        IColumn[] out := CREATE(.keyNames.length)
+        int64 i = 0
+        WHILE i < .keyNames.length DO {
+            String kn := .keyNames[i]->clone()
+            int64 idx = find(kn)
+            REFERENCE IColumn c =@ .cols[idx]
+            out[out.length] := c->gatherRows(.firstRow)
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// The index of the column named `name`; a `DataError` when there is none.
+    PRIVATE METHOD find(REFERENCE String name) RETURNS int64 {
+        int64 j = 0
+        WHILE j < .cols.length DO {
+            REFERENCE IColumn c =@ .cols[j]
+            String cn := c->name()
+            IF cn->equals(name) THEN {
+                RETURN (j)
+            }
+            j = j + 1
+        }
+        PANIC DataError(("groupBy: column not found: \"$1\"")->format(name))
+    }
+
+    // ── the aggregates ───────────────────────────────────────────────────
+
+    /// Key columns plus `count` — the number of ROWS in each group (a null cell
+    /// is still a row). For present-cell counts, use `Agg.COUNT` on a column.
+    METHOD count() RETURNS DataFrame {
+        int64[] sizes := CREATE(.groups)
+        int64 g = 0
+        WHILE g < .groups DO {
+            sizes[sizes.length] = 0
+            g = g + 1
+        }
+        int64 n = .groupOf.length
+        int64 i = 0
+        WHILE i < n DO {
+            int64 gid = .groupOf[i]
+            sizes[gid] = sizes[gid] + 1
+            i = i + 1
+        }
+        boolean[] present := CREATE(.groups)
+        int64 p = 0
+        WHILE p < .groups DO {
+            present[present.length] = TRUE
+            p = p + 1
+        }
+        IColumn[] out := keyColumns()
+        String nm := "count"
+        out[out.length] := intColumn(nm, sizes, present)
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// Key columns plus the per-group sum of `col`, named after it.
+    METHOD sum(REFERENCE String col) RETURNS DataFrame {
+        RETURN (oneAgg(col, Agg.SUM, col->clone()))
+    }
+
+    /// Key columns plus the per-group mean of `col` (always FLOAT), named after it.
+    METHOD mean(REFERENCE String col) RETURNS DataFrame {
+        RETURN (oneAgg(col, Agg.MEAN, col->clone()))
+    }
+
+    /// Key columns plus the per-group minimum of `col`, named after it.
+    METHOD minimum(REFERENCE String col) RETURNS DataFrame {
+        RETURN (oneAgg(col, Agg.MIN, col->clone()))
+    }
+
+    /// Key columns plus the per-group maximum of `col`, named after it.
+    METHOD maximum(REFERENCE String col) RETURNS DataFrame {
+        RETURN (oneAgg(col, Agg.MAX, col->clone()))
+    }
+
+    /// EVERY column of the source frame, one row per group: the first row of each.
+    /// This is the correct row-key dedup (`DESIGN.md` §9) — every kind survives.
+    METHOD first() RETURNS DataFrame {
+        IColumn[] out := CREATE(.cols.length)
+        int64 i = 0
+        WHILE i < .cols.length DO {
+            REFERENCE IColumn c =@ .cols[i]
+            out[out.length] := c->gatherRows(.firstRow)
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// EVERY column of the source frame, one row per group: the LAST row of each,
+    /// whole. Sort first to say which row is last (`sortBy(…)->groupBy(…)->last()`
+    /// is pandas' `sort_values(…).groupby(…).last()`), except that a null cell
+    /// stays null rather than being filled from an earlier row.
+    METHOD last() RETURNS DataFrame {
+        int64[] lasts := lastRows()
+        IColumn[] out := CREATE(.cols.length)
+        int64 i = 0
+        WHILE i < .cols.length DO {
+            REFERENCE IColumn c =@ .cols[i]
+            out[out.length] := c->gatherRows(lasts)
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// Group id → its last row: one pass, the last write for each group wins.
+    PRIVATE METHOD lastRows() RETURNS int64[] {
+        int64[] lasts := CREATE(.groups)
+        int64 g = 0
+        WHILE g < .groups DO {
+            lasts[lasts.length] = 0
+            g = g + 1
+        }
+        int64 n = .groupOf.length
+        int64 i = 0
+        WHILE i < n DO {
+            lasts[.groupOf[i]] = i
+            i = i + 1
+        }
+        RETURN (lasts)
+    }
+
+    /// Key columns plus one column per spec, in spec order.
+    METHOD agg(REFERENCE AggSpec[] specs) RETURNS DataFrame {
+        IColumn[] out := keyColumns()
+        int64 i = 0
+        WHILE i < specs.length DO {
+            REFERENCE AggSpec spec =@ specs[i]
+            String src := spec.column->clone()
+            String outName := spec.as->clone()
+            int64 idx = find(src)
+            REFERENCE IColumn c =@ .cols[idx]
+            out[out.length] := aggregateOne(c, spec.fn, outName)
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// `agg` with a single spec.
+    PRIVATE METHOD oneAgg(REFERENCE String col, Agg fn, REFERENCE String outName) RETURNS DataFrame {
+        int64 idx = find(col->clone())
+        REFERENCE IColumn c =@ .cols[idx]
+        IColumn[] out := keyColumns()
+        out[out.length] := aggregateOne(c, fn, outName)
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// One aggregate column over `c`. `FIRST`/`LAST` gather (any kind); `COUNT` counts
+    /// present cells (any kind); every other function needs a `NumberColumn` and
+    /// is a `DataError` otherwise — exact decimal and temporal aggregation wait
+    /// for a consumer, because each needs its own accumulator, not a float64 one.
+    PRIVATE METHOD aggregateOne(REFERENCE IColumn c, Agg fn, REFERENCE String outName) RETURNS IColumn {
+        IF fn == Agg.FIRST THEN {
+            IColumn gathered := c->gatherRows(.firstRow)
+            RETURN (gathered->withName(outName))
+        }
+        IF fn == Agg.LAST THEN {
+            int64[] lasts := lastRows()
+            IColumn gatheredLast := c->gatherRows(lasts)
+            RETURN (gatheredLast->withName(outName))
+        }
+        IF fn == Agg.COUNT THEN {
+            int64[] counts := CREATE(.groups)
+            boolean[] present := CREATE(.groups)
+            int64 g = 0
+            WHILE g < .groups DO {
+                counts[counts.length] = 0
+                present[present.length] = TRUE
+                g = g + 1
+            }
+            int64 n = .groupOf.length
+            int64 i = 0
+            WHILE i < n DO {
+                IF NOT c->isNull(i) THEN {
+                    int64 gid = .groupOf[i]
+                    counts[gid] = counts[gid] + 1
+                }
+                i = i + 1
+            }
+            RETURN (intColumn(outName, counts, present))
+        }
+        WHEN c IS NumberColumn {
+            IF fn == Agg.MEAN THEN {
+                RETURN (meanOf(c, outName))
+            }
+            IF c->kind() == NumberKind.INTEGER THEN {
+                RETURN (intAggOf(c, fn, outName))
+            }
+            RETURN (floatAggOf(c, fn, outName))
+        }
+        ELSE {
+            PANIC DataError(("groupBy: $1 needs a number column, and \"$2\" is not one")->format(fnName(fn), c->name()))
+        }
+    }
+
+    /// SUM / MIN / MAX over an INTEGER column, accumulating in int64.
+    PRIVATE METHOD intAggOf(REFERENCE IColumn col, Agg fn, REFERENCE String outName) RETURNS IColumn {
+        WHEN col IS NumberColumn {
+            int64[] acc := CREATE(.groups)
+            int64[] seen := CREATE(.groups)
+            int64 g = 0
+            WHILE g < .groups DO {
+                acc[acc.length] = 0
+                seen[seen.length] = 0
+                g = g + 1
+            }
+            int64 n = .groupOf.length
+            int64 i = 0
+            WHILE i < n DO {
+                IF NOT col->isNull(i) THEN {
+                    int64 gid = .groupOf[i]
+                    int64 v = col->int64At(i)
+                    IF seen[gid] == 0 THEN {
+                        acc[gid] = v
+                    }
+                    ELSE IF fn == Agg.SUM THEN {
+                        acc[gid] = acc[gid] + v
+                    }
+                    ELSE IF fn == Agg.MIN THEN {
+                        IF v < acc[gid] THEN {
+                            acc[gid] = v
+                        }
+                    }
+                    ELSE {
+                        IF v > acc[gid] THEN {
+                            acc[gid] = v
+                        }
+                    }
+                    seen[gid] = seen[gid] + 1
+                }
+                i = i + 1
+            }
+            boolean[] present := CREATE(.groups)
+            int64 p = 0
+            WHILE p < .groups DO {
+                boolean any = seen[p] > 0
+                IF fn == Agg.SUM THEN {
+                    any = TRUE
+                }
+                present[present.length] = any
+                p = p + 1
+            }
+            RETURN (intColumn(outName, acc, present))
+        }
+        ELSE {
+            PANIC DataError("GroupBy.intAggOf: the column is not a NumberColumn")
+        }
+    }
+
+    /// SUM / MIN / MAX over a FLOAT column, accumulating in float64.
+    PRIVATE METHOD floatAggOf(REFERENCE IColumn col, Agg fn, REFERENCE String outName) RETURNS IColumn {
+        WHEN col IS NumberColumn {
+            float64[] acc := CREATE(.groups)
+            int64[] seen := CREATE(.groups)
+            int64 g = 0
+            WHILE g < .groups DO {
+                acc[acc.length] = 0.0
+                seen[seen.length] = 0
+                g = g + 1
+            }
+            int64 n = .groupOf.length
+            int64 i = 0
+            WHILE i < n DO {
+                IF NOT col->isNull(i) THEN {
+                    int64 gid = .groupOf[i]
+                    float64 v = col->float64At(i)
+                    IF seen[gid] == 0 THEN {
+                        acc[gid] = v
+                    }
+                    ELSE IF fn == Agg.SUM THEN {
+                        acc[gid] = acc[gid] + v
+                    }
+                    ELSE IF fn == Agg.MIN THEN {
+                        IF v < acc[gid] THEN {
+                            acc[gid] = v
+                        }
+                    }
+                    ELSE {
+                        IF v > acc[gid] THEN {
+                            acc[gid] = v
+                        }
+                    }
+                    seen[gid] = seen[gid] + 1
+                }
+                i = i + 1
+            }
+            boolean[] present := CREATE(.groups)
+            int64 p = 0
+            WHILE p < .groups DO {
+                boolean any = seen[p] > 0
+                IF fn == Agg.SUM THEN {
+                    any = TRUE
+                }
+                present[present.length] = any
+                p = p + 1
+            }
+            RETURN (floatColumn(outName, acc, present))
+        }
+        ELSE {
+            PANIC DataError("GroupBy.floatAggOf: the column is not a NumberColumn")
+        }
+    }
+
+    /// The per-group mean — always FLOAT, and NULL where no cell was present.
+    PRIVATE METHOD meanOf(REFERENCE IColumn col, REFERENCE String outName) RETURNS IColumn {
+        WHEN col IS NumberColumn {
+            float64[] total := CREATE(.groups)
+            int64[] seen := CREATE(.groups)
+            int64 g = 0
+            WHILE g < .groups DO {
+                total[total.length] = 0.0
+                seen[seen.length] = 0
+                g = g + 1
+            }
+            int64 n = .groupOf.length
+            int64 i = 0
+            WHILE i < n DO {
+                IF NOT col->isNull(i) THEN {
+                    int64 gid = .groupOf[i]
+                    total[gid] = total[gid] + col->float64At(i)
+                    seen[gid] = seen[gid] + 1
+                }
+                i = i + 1
+            }
+            float64[] out := CREATE(.groups)
+            boolean[] present := CREATE(.groups)
+            int64 p = 0
+            WHILE p < .groups DO {
+                int64 k = seen[p]
+                IF k > 0 THEN {
+                    out[out.length] = total[p] / (k INTO float64)
+                    present[present.length] = TRUE
+                }
+                ELSE {
+                    out[out.length] = 0.0
+                    present[present.length] = FALSE
+                }
+                p = p + 1
+            }
+            RETURN (floatColumn(outName, out, present))
+        }
+        ELSE {
+            PANIC DataError("GroupBy.meanOf: the column is not a NumberColumn")
+        }
+    }
+
+    PRIVATE METHOD fnName(Agg fn) RETURNS String {
+        MATCH fn {
+            WHEN Agg::COUNT: {
+                RETURN ("COUNT")
+            }
+            WHEN Agg::SUM: {
+                RETURN ("SUM")
+            }
+            WHEN Agg::MEAN: {
+                RETURN ("MEAN")
+            }
+            WHEN Agg::MIN: {
+                RETURN ("MIN")
+            }
+            WHEN Agg::MAX: {
+                RETURN ("MAX")
+            }
+            WHEN Agg::FIRST: {
+                RETURN ("FIRST")
+            }
+            WHEN Agg::LAST: {
+                RETURN ("LAST")
+            }
+        }
+        UNREACHABLE! => "GroupBy.fnName: Agg is closed"
+    }
+
+    // ── column builders (derived: no source text) ────────────────────────
+
+    PRIVATE METHOD intColumn(REFERENCE String name, REFERENCE int64[] vals, REFERENCE boolean[] present) RETURNS IColumn {
+        mda::Column[int64] backing := CREATE mda::Column[int64](vals, packMask(present))
+        mda::TextColumn none = EMPTY
+        NumberColumn col := CREATE NumberColumn(name, backing, none)
+        RETURN (col)
+    }
+
+    PRIVATE METHOD floatColumn(REFERENCE String name, REFERENCE float64[] vals, REFERENCE boolean[] present) RETURNS IColumn {
+        mda::Column[float64] backing := CREATE mda::Column[float64](vals, packMask(present))
+        mda::TextColumn none = EMPTY
+        NumberColumn col := CREATE NumberColumn(name, backing, none)
+        RETURN (col)
+    }
+
+    /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
+        int64 kept = present.length
+        uint8[] mask
+        int64 nb = (kept + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 j = 0
+        WHILE j < kept DO {
+            boolean bitOn = present[j]
+            IF bitOn THEN {
+                int64 bi = j RSHIFT 3
+                uint8 bit = one LSHIFT (j BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            j = j + 1
+        }
+        RETURN (mask)
+    }
+}

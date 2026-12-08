@@ -1,0 +1,76 @@
+// Utf8Bytes.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Regex
+
+/// The bridge between a `String` (indexed by character) and the UTF-8 bytes
+/// PCRE2 reads (indexed by byte). Every position Regex hands out is a
+/// character index; every position PCRE2 reports is a byte offset. These
+/// functions are the only place the two meet.
+NAMESPACE Utf8Bytes {
+
+    /// The UTF-8 bytes of `s`, as the `binary[]` a FOREIGN call takes.
+    METHOD bytesOf(REFERENCE String s) RETURNS (binary[] out) {
+        ByteBuffer encoded := s INTO ByteBuffer
+        out = CREATE(encoded->length())
+        FOR i = 0 UNTIL encoded->length() {
+            out[out.length] = encoded[i]
+        }
+        RETURN (out)
+    }
+
+    /// The UTF-8 bytes of `s` followed by a NUL, for a C call that reads a
+    /// NUL-terminated string.
+    METHOD cStringOf(REFERENCE String s) RETURNS (binary[] out) {
+        out = bytesOf(s)
+        out[out.length] = 0x00
+        RETURN (out)
+    }
+
+    /// The text in `bytes` (the copy a `LOAD binary[]` call filled), or "" if
+    /// it is not valid UTF-8.
+    METHOD decode(REFERENCE binary[] bytes) RETURNS (String text) {
+        text := ""
+        ByteBuffer raw := CREATE ByteBuffer(bytes)
+        IF raw INTO String THEN {
+            text := $=
+        }
+        RETURN (text)
+    }
+
+    /// TRUE for the second, third or fourth byte of an encoded character.
+    METHOD isContinuation(binary b) RETURNS boolean {
+        RETURN ((b BAND 0xC0) == 0x80)
+    }
+
+    /// The character index of byte offset `toByte`, counted forward from a
+    /// known pair (`fromByte`, `fromChar`) at or before it. Callers walking a
+    /// subject left to right keep the pair, so a whole walk costs O(n).
+    METHOD charIndex(REFERENCE binary[] bytes, int64 fromByte, int64 fromChar, int64 toByte) RETURNS (int64 index) {
+        index = fromChar
+        FOR b = fromByte UNTIL toByte {
+            IF NOT isContinuation(bytes[b]) THEN {
+                index = index + 1
+            }
+        }
+        RETURN (index)
+    }
+
+    /// The byte offset where character `charIdx` begins (or the end of
+    /// `bytes`, for an index at or past the last character).
+    METHOD byteIndex(REFERENCE binary[] bytes, int64 charIdx) RETURNS (int64 offset) {
+        offset = 0
+        int64 seen = 0
+        WHILE (offset < bytes.length) AND (seen < charIdx) DO {
+            offset = offset + 1
+            WHILE (offset < bytes.length) AND isContinuation(bytes[offset]) DO {
+                offset = offset + 1
+            }
+            seen = seen + 1
+        }
+        RETURN (offset)
+    }
+}

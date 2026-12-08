@@ -1,0 +1,1 @@
+{ "name": "libA", "version": "1.0.0", "target": "shared_library", "dependencies": [ { "name": "common", "version": "^1.0.0" } ] }

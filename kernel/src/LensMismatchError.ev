@@ -1,0 +1,23 @@
+/*
+ LensMismatchError.ev — kernel error class. Raised by a checked narrowing that
+ finds the object is not what the assignment names: `Retriever r := d`, where `d`
+ is held as a `Dog` but the object is a `Mutt`. The check runs before the move,
+ so the source still owns the object when this is raised. `WHEN x IS T` is the way
+ to ask without a PANIC.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Kernel error class. Raised when a checked narrowing (`:=` or `=@` from a parent or interface type to a narrower one) finds the object's class is not the one named. The message names both types.
+///
+/// Subclass of Error; adds no new fields.
+CLASS LensMismatchError EXTENDS Error {
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

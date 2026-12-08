@@ -1,0 +1,71 @@
+// PoolSlot.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One place in HttpClient's pool: the SecureHttpClient for one host:port
+// and that key (design §13, M2). The client keeps its own one idle
+// connection and replaces a stale one itself; the slot only says which host
+// it serves. A slot is free when its key is empty, and freeing it drops the
+// client, which closes the connection it kept.
+//
+// This is a class of its own, held four times as fields, because a client is
+// not Cloneable: no kernel container can hold one, and an object array's
+// element assignment clones. Fields move, so the pool is fields.
+CLASS PoolSlot {
+    SecureHttpClient client     // EMPTY while the slot is free
+    String key
+
+    INIT() {
+        .client = EMPTY
+    }
+
+    METHOD isFree() RETURNS boolean {
+        RETURN (.key->isEmpty())
+    }
+
+    METHOD matches(REFERENCE String k) RETURNS boolean {
+        RETURN (.key->equals(k))
+    }
+
+    MODIFY METHOD fill(SecureHttpClient c, REFERENCE String k) {
+        .client := c
+        .key := k->clone()
+    }
+
+    MODIFY METHOD free() {
+        .client = EMPTY
+        .key = ""
+    }
+
+    // TRUE while the slot's client keeps a connection for the next request.
+    METHOD hasIdle() RETURNS boolean {
+        IF .client IS VALID THEN { RETURN (.client->hasIdle()) }
+        RETURN (FALSE)
+    }
+
+    // Connections the slot's client has opened in its lifetime.
+    METHOD opened() RETURNS int64 {
+        IF .client IS VALID THEN { RETURN (.client->connectionsOpened() INTO int64) }
+        RETURN (0)
+    }
+
+    // One request through the slot's client, under HttpClient's current
+    // timeouts (they can change between requests).
+    MODIFY METHOD send(HttpMethod m, REFERENCE String path, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body, int32 connectMillis, int32 ioMillis, int32 totalMillis) RETURNS HttpResponse {
+        IF .client IS VALID THEN {
+            .client->setTimeouts(connectMillis, ioMillis)
+            .client->setTotalTimeout(totalMillis)
+            RETURN (.client->request(m, path, headers, body->clone()))
+        }
+        UNREACHABLE! => "a request through a free pool slot"
+    }
+
+    // The test seam: see Client.dropIdleTransport.
+    MODIFY METHOD dropIdle() {
+        IF .client IS VALID THEN { .client->dropIdleTransport() }
+    }
+}

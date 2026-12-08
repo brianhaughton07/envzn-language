@@ -1,0 +1,126 @@
+/*
+ Process.ev — kernel singleton for shell-out / child-process
+ execution.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+ */
+
+ MODULE ENVZN
+
+/// `Process->run(command, args)` spawns a child via fork+execvp,
+/// drains its stdout and stderr in full, waits for it to exit, and
+/// hands back a ProcessResult. Synchronous and blocking by design;
+/// async execution lives in V2.
+///
+/// The plumbing lives in the pure-C floor shim `EV_process_native.c`
+/// (fork/pipe/execvp/waitpid + drain into the EV_buf byte
+/// engine), reached via `FOREIGN BIND` — migrating the kernel's last
+/// inline FOREIGN block. The two §16 boundary
+/// blockers are dodged by marshalling here, not at the boundary: the
+/// `char**` argv is packed into one NUL-separated UTF-8 `char8[]` blob
+/// (the shim splits it), and the {out, err, exitCode} triple comes back
+/// through an opaque handle read by the accessors — out/err via the
+/// LOAD fill-buffer idiom, so an embedded NUL in the child's output
+/// survives.
+///
+
+// Backed by EV_process_native.c (a pure-C OS-floor shim, cpp-shim-to-c).
+// `ev_process_run` returns an opaque handle (NULL on a pipe/fork/waitpid
+// failure); the accessors read the captured result; `ev_process_free`
+// releases it. out/err use the LOAD fill idiom — binary-safe capture.
+FOREIGN BIND ev_process_run(char8[] argvBlob, int64 blobLen, int64 argCount) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_process_exit(UNSAFE.HANDLE handle) RETURNS int32
+FOREIGN BIND ev_process_out_len(UNSAFE.HANDLE handle) RETURNS int64
+FOREIGN BIND ev_process_err_len(UNSAFE.HANDLE handle) RETURNS int64
+FOREIGN BIND ev_process_out(UNSAFE.HANDLE handle, LOAD binary[] buf, int64 cap) RETURNS (int64 count)
+FOREIGN BIND ev_process_err(UNSAFE.HANDLE handle, LOAD binary[] buf, int64 cap) RETURNS (int64 count)
+FOREIGN BIND ev_process_free(UNSAFE.HANDLE handle)
+
+// libc's getpid(2), bound directly — no shim; <unistd.h> comes in through ENVZN.hpp.
+// pid_t is a 32-bit signed integer on every platform the kernel builds for.
+FOREIGN BIND getpid() RETURNS int32
+
+
+/// Process — kernel singleton for synchronous shell-out.
+///
+/// Stateless; never instantiated by user code. Always accessed
+/// via `Process->run(...)`.
+SINGLETON CLASS Process {
+
+    /// Run `command` with `args`, capturing stdout, stderr, and
+    /// the exit code into a ProcessResult.
+    ///
+    /// Blocks until the child process exits. PATH lookup follows
+    /// the standard `execvp` rules — passing a bare program name
+    /// (e.g. "tar") searches `$PATH`; an absolute or
+    /// directory-relative path (e.g. "/bin/sh", "./build") is
+    /// used directly.
+    ///
+    /// Failure surfaces as exitCode == -1 (signal-killed); a
+    /// `pipe()` / `fork()` / `waitpid()` failure PANICs an Error.
+    /// `execvp` failure inside the child writes `"execvp failed:
+    /// ..."` to stderr and exits with code 127.
+    METHOD run(REFERENCE String command, REFERENCE String[] args) RETURNS (ProcessResult result) {
+        // Marshal argv into one NUL-separated UTF-8 blob (command first),
+        // dodging the char** boundary — the shim splits it back into argv.
+        char8[] blob = CREATE(0)
+        uint8 zeroByte = 0
+        char8 nul = zeroByte INTO char8
+
+        ByteBuffer cmdBytes := command INTO ByteBuffer
+        FOR i = 0 UNTIL cmdBytes->size() {
+            blob[blob.length] = cmdBytes[i] INTO char8
+        }
+        blob[blob.length] = nul
+
+        int32 argCount = 1
+        FOR a IN args {
+            ByteBuffer argBytes := a INTO ByteBuffer
+            FOR i = 0 UNTIL argBytes->size() {
+                blob[blob.length] = argBytes[i] INTO char8
+            }
+            blob[blob.length] = nul
+            argCount = argCount + 1
+        }
+
+        UNSAFE.HANDLE handle = FOREIGN::ev_process_run(blob, blob.length, argCount)
+        IF handle IS NOT VALID THEN {
+            PANIC ProcessError("Process.run: failed to spawn child process")
+        }
+
+        result.exitCode = FOREIGN::ev_process_exit(handle)
+
+        // out / err: query length, fill a char8[], decode to String.
+        // Binary-safe — an embedded NUL round-trips as U+0000.
+        int64 outN = FOREIGN::ev_process_out_len(handle)
+        binary[] outBuf = CREATE(outN)
+        $? = FOREIGN::ev_process_out(handle, outBuf, outN)
+        ByteBuffer outBB := CREATE ByteBuffer(outBuf)
+        IF outBB INTO String THEN {
+            result.out := $RETURNED
+        }
+
+        int64 errN = FOREIGN::ev_process_err_len(handle)
+        binary[] errBuf = CREATE(errN)
+        $? = FOREIGN::ev_process_err(handle, errBuf, errN)
+        ByteBuffer errBB := CREATE ByteBuffer(errBuf)
+        IF errBB INTO String THEN {
+            result.err := $RETURNED
+        }
+
+        FOREIGN::ev_process_free(handle)
+        RETURN (result)
+    }
+
+    /// The ID of the running process — unique among the processes alive at
+    /// the same moment, so it names a temporary file two concurrent runs of
+    /// the same program will not share (epm's staging does exactly this).
+    /// Not unique over time: the operating system reuses an ID once its
+    /// process has exited.
+    METHOD id() RETURNS int32 {
+        int32 pid = FOREIGN::getpid()
+        RETURN (pid)
+    }
+}

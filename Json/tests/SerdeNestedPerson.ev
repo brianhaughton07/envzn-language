@@ -1,0 +1,53 @@
+// SerdeNestedPerson.ev — a type the serde tests use, from smokes_archived/serdeNestedSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// SerdeNestedPerson owns an Address. That one field is what forces DELEGATION: the reader
+// pushes ONE flat event stream, so the synthesized SerdeNestedPerson sink must hand the
+// events between the nested beginObject/endObject to a child Address sink, then
+// move the sealed child into its own field.
+//
+// Cloneable + the zero-arg INIT are Array[SerdeNestedPerson]'s requirements, not serde's:
+// `Array[T]`'s TEMPLATE qualifier is `GIVEN TYPE T IS Cloneable, PRIMITIVE`, and
+// AUTO clone() needs an INIT() to clone into.
+CLASS SerdeNestedPerson IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String name
+    INTERNAL number age
+    INTERNAL Address home
+    DERIVED String display          // computed by RESTORE; never travels (I.P.d)
+
+    INIT() {
+        .age = 0
+        .home := CREATE Address()
+    }
+
+    INIT(REFERENCE String n, number a) {
+        .name := DUPLICATE n
+        .age = a
+        .home := CREATE Address()
+        .display = ""
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        .display := ("$1 of $2")->format(.name, .home->getCity())
+        RETURN (SUCCESS)
+    }
+
+    METHOD getDisplay() RETURNS String {
+        RETURN (.display)
+    }
+
+    METHOD getCity() RETURNS String {
+        RETURN (.home->getCity())
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

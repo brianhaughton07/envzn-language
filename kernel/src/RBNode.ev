@@ -1,0 +1,82 @@
+/*
+ RBNode.ev — one node of RedBlackTreeDictionary[K, V, H], in ARENA form. A
+ left-leaning red-black tree node (Sedgewick LLRB): a key, a value, a colour
+ bit, and two child links that are int64 ARENA INDICES (-1 = null leaf), NOT
+ owning handles. All nodes live inline in the dictionary's one
+ `RBNode[K, V][] arena` value-array — N per-node heap allocations collapse to a
+ single growable array (the Phase-4 dict-rebuild win). Children are reached by
+ indexing the arena, never by a pointer dereference; there is no cascade-free
+ (the arena array's destructor frees every slot's K/V at once).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// One node of RedBlackTreeDictionary[K, V, H], in ARENA form. A left-leaning red-black tree node (Sedgewick LLRB): a key, a value, a colour bit, and two child links that are int64 ARENA INDICES (-1 = null leaf), NOT owning handles. All nodes live inline in the dictionary's one `RBNode[K, V][] arena` value-array — N per-node heap allocations collapse to a single growable array (the Phase-4 dict-rebuild win). Children are reached by indexing the arena, never by a pointer dereference; there is no cascade-free (the arena array's destructor frees every slot's K/V at once).
+///
+/// A VALUE CLASS: stored inline in the arena. The key/value are INTERNAL so the
+/// dictionary and its iterator can bind a REFERENCE straight to the field
+/// (`value =@ n.key`) — routing through an accessor would inline into the bind and
+/// copy the move-only key (the long-standing key-bind gotcha, see HashBucketIterator).
+///
+/// No subSize / no nthKeyRef: in-order position is produced by the iterator's
+/// explicit index stack (O(n) total), so the rank field the owning-handle design
+/// maintained on every rotation is gone — less code, fewer invariants to keep.
+///
+/// INTERNAL: only RedBlackTreeDictionary (+ its iterator) names this type.
+TEMPLATE: GIVEN TYPES K, V; 
+                      K IS (Hashable AND Cloneable AND Equatable[K] AND Comparable[K]); 
+                      V IS Cloneable, PRIMITIVE (EXCEPT boolean):
+INTERNAL VALUE CLASS RBNode[K, V] {
+    INTERNAL K key
+    INTERNAL V value
+    // LLRB colour of the link INTO this node. TRUE = red, FALSE = black.
+    boolean isRed
+    // Child links as arena indices (-1 = null leaf).
+    int64 left
+    int64 right
+
+    /// A null leaf: black, with no children. What an arena slot holds before a
+    /// node is written to it (I.J.vi, E1159).
+    INIT() {
+        K noKey
+        V noValue
+        .key := noKey
+        .value := noValue
+        .isRed = FALSE
+        .left = -1
+        .right = -1
+    }
+
+    /// A fresh node is red (LLRB inserts red, then fixes up) with null children.
+    INIT(K k, V v) {
+        .key := k
+        .value := v
+        .isRed = TRUE
+        .left = -1
+        .right = -1
+    }
+
+    /// Drop the key and value, leaving the slot as INIT() leaves it — a freed
+    /// arena slot holds nothing (RedBlackTreeDictionary.freeSlot).
+    MODIFY METHOD vacate() {
+        K noKey
+        V noValue
+        .key := noKey
+        .value := noValue
+    }
+
+    MODIFY METHOD setLeft(int64 i) { .left = i }
+    MODIFY METHOD setRight(int64 i) { .right = i }
+    MODIFY METHOD setRed(boolean b) { .isRed = b }
+    MODIFY METHOD setKey(K k) { .key := k }
+    MODIFY METHOD setValue(V v) { .value := v }
+
+    METHOD getLeft() RETURNS int64 { RETURN (.left) }
+    METHOD getRight() RETURNS int64 { RETURN (.right) }
+    METHOD isRedNode() RETURNS boolean { RETURN (.isRed) }
+}

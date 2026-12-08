@@ -1,0 +1,24 @@
+// PlainTransport.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The plain-TCP transport: a Socket becomes a PlainConnection, with nothing
+// to negotiate.
+CLASS PlainTransport IMPLEMENTS Transport {
+    INIT() { }
+
+    // Any thread, no I/O: a PlainConnection that owns the socket.
+    METHOD prepare(Socket s) RETURNS Connection {
+        Connection c := CREATE PlainConnection(s)
+        RETURN (c)
+    }
+
+    // FALSE: plain TCP.
+    METHOD isSecure() RETURNS boolean {
+        RETURN (FALSE)
+    }
+}

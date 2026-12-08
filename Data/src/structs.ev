@@ -1,0 +1,41 @@
+// structs.ev — Data's STRUCT declarations.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Data
+
+/// CsvOptions — the dialect knobs a `CsvSource` / `CsvSink` reads and writes by.
+/// `delimiter` / `quote` are `binary` (ASCII): CSV's structural characters are
+/// always ASCII, and the tokenizer scans the file as `binary[]` (what
+/// `File.read()` hands back), so keeping the markers at that width avoids a
+/// per-byte cross-width conversion in the inner loop. Non-ASCII delimiters are
+/// out of scope.
+///
+/// `nullSentinels` are the cell texts read as NULL in addition to an empty field
+/// (DESIGN.md §7.5) — pandas' `na_values`. A whitespace-only field is NOT null;
+/// it is a present *blank*, which is the two-state distinction `isNull` vs
+/// `isBlank` rests on.
+STRUCT CsvOptions {
+    binary delimiter                    // default ','
+    binary quote                        // default '"'
+    boolean hasHeader                  // default TRUE
+    boolean trimHeaderNames            // default FALSE
+    boolean autoSuffixDuplicateNames   // default TRUE — else duplicate headers FAIL the read
+    String[] nullSentinels             // default ["NA","N/A","NULL"] — read as NULL
+}
+
+/// One measure of a `GroupBy.agg` call: which column, which reduction, and the
+/// name the result carries.
+STRUCT AggSpec {
+    String column
+    Agg fn
+    String as
+}
+
+/// ColumnSpec — one entry of a `CsvSource->requireColumns(...)` schema contract:
+/// a column name bound to the type it must have (DESIGN.md §7.4).
+STRUCT ColumnSpec {
+    String name
+    ColumnType type
+}

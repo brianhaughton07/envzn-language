@@ -1,0 +1,900 @@
+/*
+ interfaces.ev — kernel-level reserved INTERFACE declarations.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+MODULE ENVZN
+
+/// Per the ENVZN module convention (CLAUDE.md), this file contains
+/// INTERFACEs (and may contain GROUPs / STRUCTs). Each interface here
+/// is "reserved" — recognized by the compiler for built-in cascade
+/// rules, operator dispatch, or similar.
+///
+/// This file currently contains the interfaces needed to support
+/// String, Array, Stack, and ArrayIterator. Expansion as more kernel
+/// collections land (Hashable for Set/Dictionary, Equatable / Comparable
+/// fully spec'd alongside the existing Operator Overloading interfaces,
+/// etc.) — out of scope for this initial draft.
+
+/// GROUP Numeric — sum type spanning every primitive numeric kind.
+///
+/// The constitution's reserved numeric category. Used by:
+///   - Methods that accept "any number" without committing to a
+///     specific width (`Math.isLessThan(Numeric a, Numeric b)`).
+///   - Generic numeric algorithms expressed at the kernel layer.
+///   - Operator dispatch on Numeric-typed variables (the four
+///     arithmetic operators are spec-defined on Numeric; the
+///     compiler dispatches to the underlying primitive at runtime).
+///
+/// Includes `byte` because byte is structurally an unsigned 8-bit
+/// integer and participates in numeric arithmetic in the kernel
+/// (e.g. byte arrays for binary protocols). Excludes `char`
+/// because char represents a Unicode code point — comparison /
+/// ordering apply, but arithmetic does not.
+
+GROUP Numeric {
+    int8, int16, int32, int64, int128,
+    uint8, uint16, uint32, uint64, uint128,
+    float32, float64
+}
+
+
+/// GROUP Collections — sum type spanning every kernel collection class.
+///
+/// The compiler recognises this group as the canonical "is this a
+/// collection?" check. Every member is parametric (`Foo[T]` or
+/// `Dictionary[K: V]`) and is guaranteed by the kernel to:
+///
+///   - implement Cloneable with an AUTO METHOD clone() generated body
+///   - default-construct to an empty container via `EMPTY` or `CREATE()`
+///   - support `:=` ownership transfer (per the canonical move semantics)
+///
+/// Drives Bug #23's AUTO clone synthesis when a class has a collection-
+/// typed field: the body emits `field->clone()` without requiring the
+/// element type to itself be Cloneable when the collection's clone()
+/// internally handles its own elements.
+///
+/// Used by template qualifier expressions as the constraint for "this
+/// type param accepts any kernel collection" (e.g. Dictionary's V).
+
+/// GROUP ValuePrimitive — the POSITIVE form of `PRIMITIVE(EXCEPT opaque,
+/// boolean, number, complex)`. A negative list has to be remembered; a positive
+/// one cannot be forgotten. The EXCEPT form was also silently WRONG: it still
+/// admitted the four `C.*` boundary types, legal only inside a `FOREIGN`
+/// declaration (I.D.x).
+///
+/// ⚠ IT IS NOT A DROP-IN FOR THE ATOM, and the reason is structural. A comma in
+/// a template qualifier is a UNION, not an intersection: `V IS Cloneable,
+/// PRIMITIVE(EXCEPT boolean)` means "a Cloneable class OR such a primitive".
+/// Writing `V IS Cloneable, ValuePrimitive` therefore ADDS an arm rather than
+/// narrowing one, and `PRIMITIVE` is a reserved meta-category atom carrying
+/// value semantics the analyzer reads — dropping it changed ownership analysis
+/// and raised E3023 on `CollisionNode`. So this group replaces an EXCEPT list
+/// only where the primitive constraint stands ALONE (`GIVEN TYPE K IS
+/// PRIMITIVE(EXCEPT …)`), which is the hasher shape. Narrowing an atom BY a
+/// group at a union site needs compiler support that does not exist yet.
+
+GROUP ValuePrimitive {
+    int8, int16, int32, int64, int128,
+    uint8, uint16, uint32, uint64, uint128,
+    float32, float64, decimal128,
+    char8, char16, char32, binary
+}
+
+
+/// GROUP OperatorEquatable — the primitives that compare with `==` / `!=`, and
+/// only that way. A kernel body comparing elements of a type parameter picks its
+/// comparison by group (`NativeArray.equals`): this group takes the operator,
+/// `Equatable` takes `->equals()`, and `Incomparable` has no equality at all.
+///
+/// Each member's `==` was measured, not assumed: the primitive matrix
+/// (compiler-development/tests/primitive_matrix/out) admits and compiles
+/// same-type `==` / `!=` for every member but `binary`, which a probe confirmed
+/// (Brian, 2026-11-03). `decimal128` also has `==`, but it is `Equatable` and
+/// compares through its exact `equals`, so it is not a member: one type, one way.
+
+GROUP OperatorEquatable {
+    int8, int16, int32, int64, int128,
+    uint8, uint16, uint32, uint64, uint128,
+    float32, float64,
+    char8, char16, char32, binary,
+    boolean, number, complex
+}
+
+
+/// GROUP Incomparable — the primitives with no equality: `opaque` (move-only, a
+/// tagged payload), and the `UNSAFE.*` handles, whose `==` would compare
+/// addresses, which says nothing about what they hold. Comparing two arrays of
+/// one is a compile error (E5026), never a runtime answer.
+
+GROUP Incomparable {
+    opaque, UNSAFE.HANDLE, UNSAFE.MUTEX, UNSAFE.CONDVAR
+}
+
+
+/// GROUP WordKey — a primitive whose value IS an integer bit-pattern, so a
+/// hasher body may reduce it to its hash word with `uint64 v = #key` (I.F.ii(a):
+/// the value mod 2^64) and nothing about the value domain changes. It is
+/// exactly the operand set `#` accepts (E2153).
+///
+/// `FastIntHasher` and `InlineIntHasher` were qualified `PRIMITIVE(EXCEPT
+/// opaque, boolean, number, complex)` while their bodies are a bare
+/// `uint64 v = key` — which TRUNCATES for float32/float64, is forbidden outright
+/// for decimal128 (E2121 — decimal never mixes), and names a FOREIGN-only type
+/// for the `C.*` four. The constraint admitted types the body could not honour.
+/// This is the set it can.
+///
+/// int128/uint128 ARE members, and they are the one case where the reduction is
+/// lossy: the high 64 bits are dropped, so two keys differing only above bit 63
+/// hash alike. That is a WEAK hash, not a wrong one — `Equatable` still
+/// separates them on lookup, and taking low bits is an ordinary hash fold. A
+/// float is excluded for the different reason that its bits are not a value:
+/// the same number has several encodings, so `#` on it would not be a fold but
+/// a reinterpretation. (Brian, 2026-08-24.)
+
+GROUP WordKey {
+    int8, int16, int32, int64, int128,
+    uint8, uint16, uint32, uint64, uint128,
+    char8, char16, char32, binary
+}
+
+
+/// GROUP HashKey — the primitives admissible as a hash key: every `WordKey`,
+/// plus `decimal128`.
+///
+/// `decimal128` is NOT a WordKey — `#key` is forbidden for it (E2153) — but it
+/// does not need to be. It carries its own exact
+/// `hash()` (Decimal128.ev), so it takes a hasher's `WHEN K IMPLEMENTS Hashable`
+/// arm and never reaches the widening. That is why the general hashers admit it
+/// and `FastIntHasher`/`InlineIntHasher`, whose bodies ARE the widening, do not.
+
+GROUP Floating {
+    float32, float64
+}
+
+
+GROUP HashKey {
+    WordKey, decimal128, Floating
+}
+
+
+GROUP Collectors {
+    Array, OrderedArray, LinkedList, Stack, Queue, Deque, SortedList, Set, Dictionary, Box, OwnedList
+}
+
+GROUP Text {
+    String, DynamicString, ByteBuffer, DynamicByteBuffer
+}
+
+GROUP Concurrency {
+    RawThread, Lock, Mutex, MessageBroker, Subscription, Channel, Future, Task, ThreadCondition
+}
+
+GROUP Collectable {
+    Numeric, Text, Collectors
+}
+
+/// Cloneable — per Bug #23. A class implementing Cloneable opts in
+/// to deep-copy semantics: `:=` on instances calls clone(); the
+/// `*Copy` family of collection methods clones each class-typed
+/// element through this interface.
+///
+/// Implementations declare their own concrete return type — Envzn's
+/// interface satisfaction rule accepts any return type that itself
+/// implements Cloneable (covariant-return-via-subtype), so:
+///
+///   CLASS Person IMPLEMENTS Cloneable {
+///       METHOD clone() RETURNS Person {
+///           Person p := CREATE Person(.age)
+///           RETURN (p)
+///       }
+///   }
+///
+/// ...satisfies the contract without any cast.
+///
+/// An AUTO clone is the other form, and it declares NO return type: the
+/// compiler supplies the body AND the concrete return type, so writing
+/// `RETURNS` on one is `E7029` (auto-clone-with-returns).
+///
+///   CLASS Point IMPLEMENTS Cloneable {
+///       AUTO METHOD clone() { }        // generated; never `RETURNS Point`
+///   }
+
+INTERFACE Cloneable {
+    METHOD clone() RETURNS Cloneable
+}
+
+
+/// Shareable — the marker interface for a `SHARED CLASS` monitor: an
+/// interior-mutable, self-synchronizing object that may be aliased by
+/// reference across concurrent tasks. Per Constitution §771, a
+/// `SHARED CLASS` MUST `IMPLEMENTS Shareable` (omitting it is `E2115`),
+/// and `Shareable` is the marker that admits a type into the two places
+/// the borrow model otherwise forbids aliasing:
+///   - a `SHARED MUTABLE REFERENCE` field (§9.6), and
+///   - the move-only `OwnedList[T]` collection (owned and moved, never
+///     cloned — so it needs no Cloneable bound; `Shareable` is the
+///     explicit constraint atom that admits the non-Cloneable monitor).
+///
+/// The kernel's `SHARED CLASS` monitors are `Channel[T]` (the canonical
+/// one) and `WorkerPoolCore`. These are the only kernel types that
+/// implement `Shareable`, and the only element type used in an
+/// `OwnedList` is `Channel` (the MessageBroker's subscriber registry).
+///
+/// NOT Shareable — the other concurrency types are ordinary classes,
+/// not monitors, and deliberately do NOT implement this marker:
+///   - `MessageBroker` / `Mutex` — shared across tasks by PARALLEL capture
+///     plus an internal `Lock`, not by a `SHARED MUTABLE REFERENCE`
+///     field, so they need no carve-out.
+///   - `Subscription` — a scope-bound handle that merely HOLDS a
+///     `SHARED MUTABLE REFERENCE Channel`; it rides on Channel's
+///     shareability rather than being a monitor itself.
+///   - `Future` — an ordinary result cell, not aliased mutably.
+///
+/// A type opts in via `IMPLEMENTS Shareable`. Envzn forbids empty
+/// interfaces (E6001), so the marker carries one descriptive method —
+/// `shareableKind()` returns a short human-readable tag for the
+/// concrete type (used by debug printers / kernel logs). `OwnedList` itself never
+/// calls it; the interface exists for the type-bound.
+
+INTERFACE Shareable {
+    METHOD shareableKind() RETURNS String
+}
+
+///
+/// Countable is an opt-in interface for any class that enumerates
+/// how many elements it holds. 
+///
+INTERFACE Countable {
+    METHOD size() RETURNS int64
+    METHOD isEmpty() RETURNS boolean
+}
+
+
+/// Iterator OF T — forward-traversal cursor over a collection.
+/// Per spec §Iterator (L730+).
+///
+///   - hasNext()  — TRUE if cursor has not reached the end
+///   - next()     — advances cursor and returns the new element;
+///                  EMPTY when end is reached
+///   - peek()     — returns what next() would return, without
+///                  advancing. Calling twice in a row returns the
+///                  same value
+///   - skip(n)    — moves cursor forward by n positions; returns
+///                  the element at the new position, or EMPTY if end
+///                  is reached. skip(0) is equivalent to peek().
+///                  Parameter is unsigned: backward movement is
+///                  unavailable on Iterator OF T (forward-only
+///                  iterators have no notion of "previous"). Use
+///                  BidirectionalIterator OF T's skipBack(n) for
+///                  reverse traversal.
+
+/// Iterator OF T — the iteration root. The only operation universal
+/// to every iterator is hasNext(): no single advance form fits both
+/// referenceable storage and by-value storage, so the advance methods
+/// live on the two sub-interfaces below. The FOR / WHILE loop
+/// machinery holds an Iterator and dispatches on which sub-interface
+/// the concrete iterator implements — ReferenceIterator (collections,
+/// referenceable storage) or ValueIterator (buffers, by-value storage).
+/// The element is what is ITERATED, and `hasNext()` uses it not at all — the
+/// qualifier said `T IS Countable`, which asked the ELEMENT to have a size.
+/// So it admits every element any of its sub-interfaces admits (I.K.ix: an
+/// interface's qualifier may demand only what its own methods use): a plain
+/// CLASS (`ObjectIterator OF Row` — Cloneable/Shareable alone refused it at
+/// the kernel's own EXTENDS edge, gh #434), any BLITTABLE value
+/// (`ValueIterator`), and the Cloneable/Shareable/primitive elements
+/// `ReferenceIterator` hands out.
+TEMPLATE: GIVEN TYPE T IS A CLASS, Cloneable, Shareable, BLITTABLE(EXCEPT boolean),
+                          PRIMITIVE(EXCEPT boolean):
+INTERFACE Iterator OF T {
+    METHOD hasNext() RETURNS boolean
+}
+
+
+/// Equatable[T] — type can compare itself to another instance of
+/// the same type for value equality. Parameterised over T to pin
+/// the comparison type at the implementation site:
+///
+///     CLASS Token IMPLEMENTS Equatable[Token] {
+///         METHOD isEqualTo(Token other) RETURNS boolean { ... }
+///     }
+///
+/// Equatable is the contract Dictionary uses to resolve hash
+/// collisions and Set uses for membership. Required alongside
+/// Hashable for any class type used as a Dictionary key.
+///
+/// Implementations must be:
+///   - **Reflexive** — `a.isEqualTo(a)` is always TRUE.
+///   - **Symmetric** — `a.isEqualTo(b)` iff `b.isEqualTo(a)`.
+///   - **Transitive** — if `a.isEqualTo(b)` and `b.isEqualTo(c)`,
+///     then `a.isEqualTo(c)`.
+///   - **Consistent with Hashable** — if `a.isEqualTo(b)`, then
+///     `a.hash() == b.hash()`. (The reverse need not hold; hash
+///     collisions on equal-by-isEqualTo objects break Dictionary.)
+///
+/// Built-in for primitives and String, same as Hashable.
+TEMPLATE: GIVEN TYPE T IS A CLASS:
+INTERFACE Equatable OF T {
+    METHOD equals(REFERENCE T other) RETURNS boolean
+}
+
+/// Searchable OF T — contents can be searched for a needle of the same
+/// Text kind. `find` returns the match position; pipe-XOR FAILURE means
+/// no match. Implemented by String and StringView — the view holds the
+/// one canonical scan, and String forwards through a full-span view.
+TEMPLATE: GIVEN TYPE T IS (Cloneable AND Equatable OF T):
+INTERFACE Searchable OF T {
+    METHOD find(REFERENCE T needle) RETURNS (int64 position | STATUS status)
+}
+
+/// View — the non-owning window itself. Minimal base contract; the
+/// element-typed operations (operator[], iterator, find via Searchable,
+/// copy) live on the concrete view (StringView). Kept deliberately
+/// minimal so a future N-D view tier is not constrained by 1-D shape.
+/// Declared before Viewable because Viewable.view() references it.
+INTERFACE View EXTENDS Countable {
+    METHOD length() RETURNS int64
+}
+
+/// Viewable — a source that yields a non-owning, bounded View into its
+/// own storage without copying. `view(start, length)` windows over
+/// `[start, start+length)`. The return type is the base `View`; an
+/// implementer narrows it covariantly to its concrete view (String
+/// returns StringView). This is the 1-D / linear tier (String now;
+/// ArrayView / byte-buffer views later) — the N-D strided views the
+/// Data module needs are a separate, related contract.
+INTERFACE Viewable {
+    METHOD view(int64 start, int64 length) RETURNS View
+}
+
+
+/// GROUP Inoperative — the types whose values generic code may not
+/// operate on: no clone, no copy, no iteration over the payload. Today's
+/// sole member is `opaque` (I.D.v), whose payload type is erased, so no
+/// method dispatch on it is well-defined. A generic kernel container
+/// (Box, Array, ...) tests membership on its type parameter:
+///
+///     WHEN T IS Inoperative { /* opt out */ } ELSE { /* the general path */ }
+///
+/// A GROUP, not an interface: it states its members by name, it needs no
+/// method (Envzn forbids an empty interface, E6001), and membership is a
+/// compile-time fact read off this declaration, so every backend decides it
+/// the same way. Until 2026-10-20 it was `INTERFACE Inoperative` with one
+/// method, `inoperativeReason()`, that `opaque` never declared: the
+/// membership test was a hand-written C++ trait and the method existed only
+/// in C++.
+GROUP Inoperative {
+    opaque
+}
+
+
+
+/// ReferenceIterator OF T — extends Iterator with by-reference
+/// navigation. Implemented by the collection iterators, whose backing
+/// storage is referenceable: next() / peek() / skip() hand back a
+/// non-owning reference into the source rather than a copy. Buffer
+/// iterators (over by-value `_cxx*` storage) implement only the
+/// value-form Iterator.
+
+/// `next`/`peek`/`skip` hand back a REFERENCE and never clone, so `Cloneable`
+/// was never used; `Shareable` joins it so the OwnedList family qualifies.
+TEMPLATE: GIVEN TYPE T IS Cloneable, Shareable, PRIMITIVE(EXCEPT opaque, boolean):
+INTERFACE ReferenceIterator OF T EXTENDS Iterator OF T {
+    /// 2.0 pipe-XOR shape: a successful navigation populates `value`
+    /// with a non-owning reference into the source; end-of-iteration
+    /// or invariant violation populates `s` with FAILURE. The caller's
+    /// `IF iter->next() THEN {` binding `REFERENCE T v =@ $RETURNED` `} ELSE { ... }` binds the
+    /// populated slot.
+    MODIFY METHOD next() RETURNS (REFERENCE T value | STATUS s)
+    /// peek is non-PANICing and non-consuming: returns the reference
+    /// at the current cursor without advancing. Same pipe-XOR shape
+    /// as next().
+    METHOD peek() RETURNS (REFERENCE T value | STATUS s)
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE T value | STATUS s)
+}
+
+
+/// ValueIterator OF T — extends Iterator OF T with by-value
+/// navigation. Implemented by the buffer iterators, whose backing
+/// storage yields elements by value, not by reference:
+/// nextValue() / peekValue() / skipValue() hand back a copy of the
+/// element. The value-form mirror of ReferenceIterator.
+
+TEMPLATE: GIVEN TYPE T IS BLITTABLE(EXCEPT boolean):
+INTERFACE ValueIterator OF T EXTENDS Iterator OF T {
+    /// 2.0 pipe-XOR shape: a successful navigation populates `value`
+    /// with a copy of the element at the new cursor; end-of-iteration
+    /// populates `s` with FAILURE.
+    MODIFY METHOD nextValue() RETURNS (T value | STATUS s)
+    /// peekValue is non-consuming: the value at the current cursor
+    /// without advancing. Same pipe-XOR shape as nextValue().
+    METHOD peekValue() RETURNS (T value | STATUS s)
+    MODIFY METHOD skipValue(uint64 n) RETURNS (T value | STATUS s)
+}
+
+
+/// ObjectIterator OF T — extends Iterator with by-reference navigation
+/// over a HEAP-CLASS element type. The object peer of ReferenceIterator:
+/// where ReferenceIterator's bound admits only Cloneable primitives,
+/// ObjectIterator admits any class, so a collection whose logical
+/// element is a synthesized class instance (a per-position VIEW — e.g.
+/// a `DataFrame` yielding a `Row` built from its stored columns) can be
+/// `FOR e IN coll`-iterable. Because the source may not STORE the
+/// element (it synthesizes it), the concrete iterator OWNS the current
+/// element in an internal slot and hands back a non-owning REFERENCE
+/// into that slot; the reference is valid until the next advance, on
+/// which the slot is refreshed. The FOR-IN loop borrows it for the
+/// iteration exactly as it borrows a ReferenceIterator's referent —
+/// so `next()` lowers to `REFERENCE T` (a `T*`) on both this interface
+/// and its implementers, with none of the value-form covariance seam.
+
+TEMPLATE: GIVEN TYPE T IS A CLASS:
+INTERFACE ObjectIterator OF T EXTENDS Iterator OF T {
+    /// 2.0 pipe-XOR shape: a successful navigation refreshes the
+    /// iterator's owned slot and populates `value` with a non-owning
+    /// reference into it; end-of-iteration populates `s` with FAILURE.
+    MODIFY METHOD next() RETURNS (REFERENCE T value | STATUS s)
+    /// peek is non-consuming: the reference to the current slot without
+    /// advancing. Same pipe-XOR shape as next().
+    METHOD peek() RETURNS (REFERENCE T value | STATUS s)
+}
+
+
+/// BidirectionalIterator OF T — extends ReferenceIterator OF T with
+/// reverse traversal. Used by Array, LinkedList, SortedList, Deque per
+/// spec L763-768.
+///
+///   - hasPrevious() — TRUE if cursor has not reached the start
+///   - previous()    — moves cursor backward, returns the element;
+///                     STATUS = FAILURE at start
+///   - skipBack(n)   — moves cursor backward by n positions;
+///                     returns the element at the new position, or
+///                     STATUS = FAILURE if start is reached. Symmetric
+///                     to skip(n). skipBack(0) is equivalent to peek().
+
+TEMPLATE: GIVEN TYPE T IS Cloneable, Shareable, PRIMITIVE(EXCEPT boolean):
+INTERFACE BidirectionalIterator OF T EXTENDS ReferenceIterator OF T {
+    METHOD hasPrevious() RETURNS boolean
+    MODIFY METHOD previous() RETURNS (REFERENCE T value | STATUS s)
+    MODIFY METHOD skipBack(uint64 n) RETURNS (REFERENCE T value | STATUS s)
+}
+
+
+/// Hashable — type can produce a stable hash code of itself.
+/// Returned value is `uint64` per spec §Hashable and KeyHasher
+/// (CONSTITUTION L3611). Implementing classes are eligible for use
+/// as `Dictionary[K: V]` keys (paired with Equatable[K], below) and
+/// `Set[T]` elements.
+///
+/// The hash MUST be:
+///   - **Deterministic** — equal objects (per Equatable.isEqualTo)
+///     must produce equal hashes. Calling hash() on the same value
+///     twice must yield the same result.
+///   - **Pure** — no observable side effects, no I/O, no mutation
+///     of SELF or any reachable state.
+///
+/// The kernel provides built-in Hashable behaviour for primitives
+/// (`int8..int64`, `uint8..uint64`, `float32`, `float64`, `byte`,
+/// `char`, `boolean`) and `String` — those types do not need to
+/// declare `IMPLEMENTS Hashable` explicitly. Dictionary[K: V] uses
+/// the built-in path automatically when K is one of those.
+
+INTERFACE Hashable {
+    METHOD hash() RETURNS uint64
+}
+
+
+
+
+/// 
+/// The minimum definition of a Collection container — what every container in
+/// the standard library can answer, so that membership of this interface is
+/// what marks a type AS a collection.
+///
+///   3 METHODS:
+///     iterator()                        declared here
+///     size() and isEmpty()              inherited from Countable
+///
+/// `contains()` is deliberately NOT here, and the reason is the whole shape of
+/// the interface. Containment needs EQUALITY on T, and `Array[T]` requires only
+/// Cloneable of its elements — so putting `contains` in the minimum would force
+/// `Equatable` onto every element type in the language the moment Array joined.
+/// That is the split the industry already divides on: where equality is
+/// UNIVERSAL (Java's Object.equals, Python's __eq__) a Collection can require
+/// `contains`, and where equality is OPT-IN (Rust, Swift, C++) it cannot —
+/// Swift's `Collection` requires iteration and offers `contains` only as an
+/// extension `where Element: Equatable`. Envzn is the second kind. Containment
+/// belongs with `Searchable OF T`, whose `find` needs exactly the same equality
+/// and of which `contains` is the boolean shadow.
+///
+/// ITERATION is also the more primitive notion: `contains` is DERIVABLE from
+/// iterating and comparing, while iteration cannot be derived from containment.
+/// A minimum should be the irreducible core.
+/// The qualifier is deliberately the WIDEST of any container's: `iterator()`,
+/// `size()` and `isEmpty()` ask NOTHING of T, so nothing here should either.
+/// `Shareable` is listed beside `Cloneable` because the OwnedList family
+/// constrains its element that way, and refusing it would exclude a container
+/// from the interface over a contract the interface never uses.
+TEMPLATE: GIVEN TYPE T IS Cloneable, Shareable, PRIMITIVE(EXCEPT boolean):
+INTERFACE Collection OF T EXTENDS Countable {
+    METHOD iterator() RETURNS ReferenceIterator OF T
+}
+
+
+/// Comparable[T] — type defines a strict less-than ordering. Extends
+/// Equatable[T]: a type that is comparable is necessarily equatable
+/// (otherwise sorted-and-equal-to checks can't compose).
+///
+/// Required for any T used in:
+///   - `SortedList[T]` (insert position determined by isLessThan)
+///   - `Array[T]->sort()` (insertion-sort or quicksort comparator)
+///   - any future ordered collection
+///
+/// The implementation MUST satisfy a strict total order:
+///   - **Irreflexive** — `a.isLessThan(a)` is always FALSE.
+///   - **Antisymmetric** — if `a.isLessThan(b)` then NOT `b.isLessThan(a)`.
+///   - **Transitive** — if `a.isLessThan(b)` and `b.isLessThan(c)`,
+///     then `a.isLessThan(c)`.
+///   - **Trichotomous (consistent with Equatable)** — for every
+///     pair, exactly one of `a.isLessThan(b)`, `b.isLessThan(a)`,
+///     or `a.isEqualTo(b)` is TRUE.
+///
+/// The kernel provides built-in Comparable behaviour for primitive
+/// numerics (`int8..int64`, `uint8..uint64`, `float32`, `float64`,
+/// `byte`, `char`) and `String` (lexicographic). `boolean` is also
+/// comparable (FALSE < TRUE). Class types must declare
+/// `IMPLEMENTS Comparable[K]` and provide `isLessThan(K)` and
+/// `isEqualTo(K)` methods explicitly.
+///
+/// `isLessThanOrEqual`, `isGreaterThan`, `isGreaterThanOrEqual` are
+/// derivable and not part of this interface; the canonical method
+/// is `isLessThan`. Callers compose: `NOT a.isLessThan(b)` is
+/// "a >= b", `b.isLessThan(a)` is "a > b", etc.
+
+TEMPLATE: GIVEN TYPE T IS A CLASS:
+INTERFACE Comparable OF T {
+    METHOD isLessThan(REFERENCE T other) RETURNS boolean
+}
+
+
+/// Arithmetic[T] — the *contract* that T is additive: an `add(T)`,
+/// `subtract(T)`, and `negate()`, each closed over T. It is a named
+/// constraint (e.g. for generic bounds), NOT an operator-derivation
+/// mechanism.
+///
+/// The binary OPERATORS are a separate, explicit surface: a class
+/// overloads `+` / `-` by declaring `OPERATOR +(T) RETURNS T` /
+/// `OPERATOR -(T) RETURNS T` (mangled `__op_plus__` /
+/// `__op_minus__`), exactly as `number` and `decimal128` do. Declaring
+/// `IMPLEMENTS Arithmetic[T]` does NOT by itself make `a + b` compile —
+/// the `operator` method is what the compiler dispatches. There is no
+/// unary `operator -`; expose negation as the named `negate()`.
+///
+/// Implementations should be **closed** (`add(b)` returns a T),
+/// **associative**, and have **subtraction undo add**. Built-in for the
+/// primitive numerics. A fully-numeric custom type typically declares
+/// both this contract and the matching `operator` methods, and pairs
+/// with `Comparable[T]` / `Multiplier[T]`.
+
+TEMPLATE: GIVEN TYPE T IS Numeric:
+INTERFACE Arithmetic OF T {
+    METHOD add(REFERENCE T other) RETURNS T
+    METHOD subtract(REFERENCE T other) RETURNS T
+    METHOD negate() RETURNS T
+}
+
+
+/// Multiplier[T] — the *contract* that T supports `multiply(T)` and
+/// `divide(T)`. Sister to Arithmetic[T]; separated because not every
+/// additive type multiplies (e.g. Date types add a Duration but have no
+/// meaningful multiplication). Like Arithmetic, this is a constraint,
+/// NOT operator-derivation.
+///
+/// The `*` / `/` OPERATORS are declared explicitly: `OPERATOR
+/// *(T) RETURNS T` / `OPERATOR /(T) RETURNS T` (mangled
+/// `__op_times__` / `__op_divide__`). A class may overload `*`/`/` this
+/// way (e.g. `Matrix * Matrix`); `%` is not overloadable.
+///
+/// Division by a zero-equivalent value should PANIC MathError if
+/// undefined. Built-in for the primitive numerics. `Arithmetic[T] +
+/// Multiplier[T] + Comparable[T]` is what makes a custom type satisfy
+/// the implicit `Numeric` constraint.
+
+TEMPLATE: GIVEN TYPE T IS Numeric:
+INTERFACE Multiplier OF T {
+    METHOD multiply(REFERENCE T other) RETURNS T
+    METHOD divide(REFERENCE T other) RETURNS T
+}
+
+
+/// Readable — a byte source: the counterpart of `Writable`. The single
+/// operation is `read` — drain the source into an storage `char8[512+]`
+/// of whatever it had. `File`, `Socket`, and the `Stdio` stdin source
+/// implement it, so code can ask of any of them "can I read this?"
+/// the same way `Writable` answers "can I write it?".
+///
+/// `read` returns the bytes it managed to produce as a `char8[512+]`
+/// storage value — empty when the source has none, populated through
+/// to end-of-input otherwise. The FAILURE status is reserved for a
+/// genuine read error, not for a short or empty read. The caller can
+/// build a `ByteBuffer` or `DynamicByteBuffer` from the returned
+/// storage when a wrapper is needed (§21).
+///
+/// Spec reference: stdio-spec.md §6.
+
+INTERFACE Readable {
+    MODIFY METHOD read() RETURNS (binary[] content | STATUS status)
+}
+
+
+/// Printable — type can render itself directly to stdout.
+///
+/// Distinct from Readable — Readable produces a String for the
+/// caller to do something with; Printable is the convenience for
+/// types that own their own output side effects (e.g. a complex
+/// renderer that writes structured output to multiple lines).
+///
+/// Most types should implement Readable and let callers route
+/// the output. Printable is for cases where producing the
+/// intermediate String would be wasteful (e.g. large structured
+/// dumps).
+
+INTERFACE Printable {
+    METHOD print()
+}
+
+
+/// Formattable — a class that renders itself in a format string. A format
+/// argument whose object implements it prints `toString()`; any other object
+/// prints `[??]` (format-argument-design.md §5). The test is made on the OBJECT,
+/// at run time, so an interface-typed argument whose object implements
+/// Formattable still renders.
+INTERFACE Formattable {
+    METHOD toString() RETURNS String
+}
+
+
+/// The serialization surface (serde-style, format-neutral) — four interfaces
+/// (serde-explicit-codecs design §4.3). A TYPE opts in by implementing
+/// `Serializable` (write) and/or `Reconstructable` (read); a FORMAT supplies the
+/// backends — the `Json` module a `JsonWriter` (Serializer) and a `JsonReader`
+/// (Reconstructor) over UTF-8 text, the kernel a `DataValueBuilder` (Serializer)
+/// and a `DataValueReader` (Reconstructor) over the `DataValue` document. The
+/// class names are irrelevant to a type: any Serializer drives the same
+/// `serialize`, any Reconstructor the same `reconstruct`.
+/// See Constitution I.P (Serialization and Reconstruction).
+///
+/// (Supersedes the earlier unused binary `Serializable {encode()}` /
+/// `JSON_Serializer {toJson()}` stubs, and the push-only `Deserializer`, whose
+/// `deserialize(sink)` is `Reconstructor.read(sink)`.)
+
+/// Serializer — a write sink. A serializable type describes its shape by pushing
+/// a flat event stream into the serializer; the backend decides whether that
+/// becomes bytes (streaming) or a `DataValue` document. All methods mutate the sink.
+///
+/// Typed number events: `putInt64` / `putUint64` / `putFloat64` carry a number at
+/// its own width, so a sink never builds a `number` for one; `putNumber` carries
+/// the rest of the tower.
+///
+/// Byte events: `putStringBytes` / `putKeyBytes` carry a string value / key as
+/// UTF-8 in `src[off, off + len)`, UNESCAPED (a reader decodes escapes before the
+/// call). The window is valid only for the duration of the call — a sink that
+/// keeps the text copies it. The String forms stay for a type whose field IS a
+/// String.
+INTERFACE Serializer {
+    MODIFY METHOD putNull() RETURNS STATUS
+    MODIFY METHOD putBool(boolean v) RETURNS STATUS
+    MODIFY METHOD putInt64(int64 v) RETURNS STATUS
+    MODIFY METHOD putUint64(uint64 v) RETURNS STATUS
+    MODIFY METHOD putFloat64(float64 v) RETURNS STATUS
+    MODIFY METHOD putNumber(number v) RETURNS STATUS                        // the rest of the tower
+    MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS
+    MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS
+    MODIFY METHOD beginObject() RETURNS STATUS
+    MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS
+    MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS
+    MODIFY METHOD endObject() RETURNS STATUS
+    MODIFY METHOD beginArray() RETURNS STATUS
+    MODIFY METHOD endArray() RETURNS STATUS
+}
+
+/// Serializable — the type-side write contract. `serialize` pushes the type's
+/// shape into the serializer (read-only on SELF; the MUTABLE REFERENCE param lets
+/// the sink's MODIFY methods be called).
+INTERFACE Serializable {
+    METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS
+}
+
+/// Reconstructor — a read source, PULLED from. The type asks for its next field
+/// and reads each value at the field's own type, so a typed read converts on the
+/// source's own representation and never builds a `number`:
+///
+///   - `beginObject` opens the object the reader stands on; `nextField(type)`
+///     moves to its next member and answers the slot in `type.dataFields` of the
+///     field the key names (every field counted), `Fields.UNKNOWN_FIELD` for a key
+///     the type does not have, and
+///     `Fields.END_OF_OBJECT` after the last member (the object is then closed).
+///     The reader only matches the keys the stream holds. Which fields travel is
+///     the writer's decision: a DERIVED or CONSTANT field is never written, and a
+///     key naming one reaches the codec's unknown arm like any other stray key.
+///   - `beginArray` opens an array; `nextElement` moves to its next element,
+///     FALSE after the last (the array is then closed).
+///   - `readNull` is TRUE, and consumes the value, when the value is null.
+///   - `readBool` … `readString` read the value at one type; a value of the
+///     wrong shape for its read is a FAILURE in every mode (I.P k.i): `readInt64`
+///     on `"abc"`, on `1.5` or on a value past `int64`.
+///   - `skipValue` passes over one whole value, nested containers included.
+///   - `read(sink)` is the push form, for a consumer with no type (the DOM
+///     builder, a re-encoder): one whole value, pushed into the sink.
+INTERFACE Reconstructor {
+    MODIFY METHOD beginObject() RETURNS STATUS
+    MODIFY METHOD nextField(REFERENCE Identity type) RETURNS (int32 index | STATUS status)
+                                                       // index ≥ 0, Fields.UNKNOWN_FIELD or Fields.END_OF_OBJECT
+    MODIFY METHOD beginArray() RETURNS STATUS
+    MODIFY METHOD nextElement() RETURNS (boolean more | STATUS status)
+    MODIFY METHOD readNull() RETURNS boolean            // TRUE, and consumed, when the value is null
+    MODIFY METHOD readBool() RETURNS (boolean v | STATUS status)
+    MODIFY METHOD readInt64() RETURNS (int64 v | STATUS status)
+    MODIFY METHOD readUint64() RETURNS (uint64 v | STATUS status)
+    MODIFY METHOD readFloat64() RETURNS (float64 v | STATUS status)
+    MODIFY METHOD readNumber() RETURNS (number v | STATUS status)
+    MODIFY METHOD readString() RETURNS (String v | STATUS status)
+    MODIFY METHOD skipValue() RETURNS STATUS
+    MODIFY METHOD read(MUTABLE REFERENCE Serializer sink) RETURNS STATUS     // one whole value, pushed
+}
+
+/// Reconstructable — the type-side read contract, the mirror of Serializable.
+/// `reconstruct` fills SELF from a source: it pulls each field from the
+/// Reconstructor (a nested object reconstructs its child in place), then calls
+/// RESTORE. `mode` is LENIENT (an unknown key skipped, a missing key defaulted)
+/// or STRICT (either is a FAILURE) — Constitution I.P(k.i). A type that is only
+/// ever written implements Serializable alone.
+INTERFACE Reconstructable {
+    MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS
+}
+
+
+
+
+/// TaskStarter — body interface for spawnable threads.
+///
+/// A class that IMPLEMENTS TaskStarter can be passed to
+/// CREATE Thread(...). When the user calls Thread.start() (the outer
+/// kickoff), the runtime spawns an OS thread, sets up that thread's
+/// Channel and current-thread accessors, and then invokes
+/// body->start() (this interface's method) on the new thread. The
+/// dev never calls TaskStarter.start() directly — the symmetric
+/// naming mirrors `CREATE → INIT`.
+///
+/// Example:
+///
+///   CLASS Worker IMPLEMENTS TaskStarter {
+///       PRIVATE int32 jobId
+///       INIT(int32 jobId) { .jobId = jobId }
+///       METHOD start() RETURNS STATUS {
+///           Channel->current()->subscribe("jobs")
+///           // ... body runs on the spawned OS thread ...
+///           RETURN (SUCCESS)
+///       }
+///   }
+///
+///   Thread t := CREATE Thread("worker", CREATE Worker(42))
+///   t->start()      // outer kickoff — runtime calls Worker.start() inside
+///
+/// V1 ban: CREATE Thread(LAMBDA { ... }) is a parse error (Bug #43);
+/// thread bodies must be a TaskStarter class. V2 will add the LAMBDA
+/// shortcut as a strict superset (move-semantic captures only,
+/// REFERENCE captures rejected); existing V1 TaskStarter code
+/// continues to work unchanged.
+
+INTERFACE TaskStarter {
+    METHOD start() RETURNS STATUS
+}
+
+
+/// TaskStarterOptions — the options class of a program that takes arguments
+/// (docs/specifications-drafted/program-entry-design.md §3). The developer
+/// declares plain fields, blittable or `String`, and sets their defaults in
+/// INIT; the compiler writes all three methods from those fields and the
+/// manifest's `entrypoint.options` block, and the developer never writes or
+/// calls them. `EntryOptions[T].fill` calls `describe` and `load`; the program
+/// calls `forwarded` when it hands options on to another program.
+INTERFACE TaskStarterOptions {
+    /// Declare one option per field to `args`, with the manifest's help, alias,
+    /// required and positional settings and INIT's value as the default.
+    METHOD describe(MUTABLE REFERENCE CommandLineArguments args)
+
+    /// Copy each parsed value into its field. FAILURE when a value breaks a rule
+    /// the field's type carries (an enum's case names), which is a usage error.
+    MODIFY METHOD load(REFERENCE CommandLineArguments args) RETURNS STATUS
+
+    /// The command-line words to hand to `destination`: every option the manifest
+    /// marks `"forward": destination` that the user gave, as given, then the words
+    /// after `--` when `"after-double-dash"` names it (§3a). Empty otherwise.
+    METHOD forwarded(REFERENCE String destination) RETURNS String[]
+}
+
+
+/// TaskStarterWithOptions — the entry of a program that takes arguments: the
+/// runtime fills a `T` from the command line and passes it to `start`. A
+/// program that takes none implements the plain `TaskStarter`.
+TEMPLATE: GIVEN TYPE T IS TaskStarterOptions:
+INTERFACE TaskStarterWithOptions OF T {
+    METHOD start(REFERENCE T options) RETURNS STATUS
+}
+
+
+// InboxBackend OF T retired (V1 Part H, 2026-05-28): the Switchboard /
+// ThreadInbox model it abstracted is archived. The V1 messaging surface
+// is Channel[T] (point-to-point) and MessageBroker[T] (broadcast); a V2
+// DB-backed transport would be a new abstraction, not this one.
+
+
+/// Writable — a byte sink. The single operation is `write`: hand it a
+/// ByteBuffer and it delivers every byte or fails. Implemented by the
+/// Stdio stdout/stderr sinks, by File, and by Socket — so a rendered
+/// String (from a Formatter) can reach any of them through one
+/// uniform call.
+///
+/// All-or-nothing: a short OS write is retried internally, so the
+/// outcome is SUCCESS — every byte written, count returned — or a
+/// FAILURE status. There is no partial write.
+///
+/// THE EXTENT IS THE ARRAY'S OWN LENGTH — there is deliberately no
+/// `length` parameter (gh #195, removed 2026-08-12). The old shape
+/// `write(content, length)` passed the caller's integer straight to
+/// POSIX `write`, which reads that many bytes from the base pointer:
+/// `write(twoByteBuffer, 65536)` wrote 64 KB of live heap — including a
+/// pointer — to disk, with no diagnostic at any phase. CWE-126, and
+/// severity 10 against I.A's memory-safe floor.
+///
+/// It was also redundant. `read`/`readAt` already return a `char8[]`
+/// whose `.length` IS the valid extent, so the class conveyed extent by
+/// array length in one direction and by a separate integer in the other.
+/// Three of the four call sites in the whole corpus passed a value equal
+/// to the array's length anyway.
+///
+/// To write PART of a buffer, take a view (`ByteBufferView` is
+/// `REFERENCE char8[] source + start + length`) or pass a right-sized
+/// array. A lone `length` could only ever express a prefix — it has no
+/// offset — so it was never the right tool for a slice.
+///
+/// Spec reference: stdio-spec.md §6.
+
+INTERFACE Writable {
+    MODIFY METHOD write(REFERENCE binary[] content) RETURNS (int64 bytesWritten | STATUS status)
+}
+
+
+/// Shuffler — the narrow random-source capability: a single bounded
+/// integer draw. Consumers that only need to pick an index (e.g.
+/// `Array.shuffle`) depend on this, not the full `Random` surface.
+INTERFACE Shuffler {
+
+    /// Uniform random integer in `[0, bound)`. `bound <= 0` raises
+    /// `RandomError`. `MODIFY` because drawing advances generator state.
+    MODIFY METHOD nextInt(int64 bound) RETURNS int64
+}
+
+
+/// Random — the full random / pseudo-random surface, extending
+/// `Shuffler` with wider-range, 128-bit, float, and boolean draws.
+/// Implemented by `CasualRandom` (fast, OS-seeded), `SeededRandom`
+/// (deterministic from a developer seed), and `SecureRandom` (OS
+/// entropy). A `Random` instance is thread-affine: it is not a
+/// `SHARED CLASS`, so it cannot be shared across a thread boundary — a
+/// non-owning capture into a `PARALLEL` body is rejected, while a
+/// sole-ownership move is permitted and data-race-safe.
+INTERFACE Random EXTENDS Shuffler {
+
+    /// A full-width 128-bit random value (two engine draws).
+    MODIFY METHOD nextUInt128() RETURNS uint128
+
+    /// Uniform random `float64` in `[0, 1)` (53-bit mantissa).
+    MODIFY METHOD nextFloat() RETURNS float64
+
+    /// Uniform random boolean (the engine's top bit).
+    MODIFY METHOD nextBoolean() RETURNS boolean
+}

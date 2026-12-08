@@ -1,0 +1,23 @@
+// Protocol.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// What the bytes mean (design §6): serves one connection to its end, on a
+// pool worker. A job's start() is non-MODIFY (TaskStarter), so a job may not
+// change its own fields (§2.1, F15): serve is a plain METHOD, and every piece
+// of per-connection mutable state — a parser, a session record, a handler
+// from a factory — is a LOCAL built inside serve(), never a field (X12).
+// Cross-connection state is a SHARED CLASS the developer owns and hands to
+// the protocols it builds.
+INTERFACE Protocol {
+    // Serves one opened connection until it ends, on the pool worker the
+    // connection's job runs on. Plain METHOD: keep per-connection state in
+    // locals (§2.1). Watch control->stopRequested() / isDraining() between
+    // messages so a stop is honoured. The job shuts the connection down
+    // afterwards; a FAILURE is the job's result and nothing more.
+    METHOD serve(REFERENCE Connection c, REFERENCE ServerControl control) RETURNS STATUS
+}

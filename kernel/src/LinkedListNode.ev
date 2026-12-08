@@ -1,0 +1,134 @@
+/*
+ LinkedListNode.ev — internal node type for LinkedList[T].
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Internal node type for LinkedList[T].
+///
+/// LinkedListNode[T] is the storage cell of a doubly-linked list. It
+/// is INTERNAL — visible only within the ENVZN module. User code
+/// never names this type; LinkedList[T] is the only consumer.
+///
+/// Each list contains two flavors of node:
+///   - **Sentinels** — a "starter" at the head and an "ender" at the
+///     tail. Their `value` is EMPTY; they exist only to eliminate
+///     null-checks during splice/unsplice. A list always contains
+///     both sentinels, even when empty.
+///   - **User nodes** — hold a user-supplied value via Some(T).
+///
+/// ──────────────────────────────────────────────────────────────────
+/// OWNERSHIP MODEL
+/// ──────────────────────────────────────────────────────────────────
+///
+/// The forward chain is **owning** (per the post-2026-04-28
+/// constitution: `Type?` on a class field is owning + optional, and
+/// only `REFERENCE` opts into non-owning):
+///
+///     _head → user1 → user2 → ... → userN → _tail
+///             (head.next owns user1; user1.next owns user2; etc.)
+///
+/// Dropping `_head` cascade-frees the entire chain through the
+/// successive owning `next` fields. No explicit traversal is needed
+/// in CLEANUP.
+///
+/// The `_prev_ref` field is **non-owning + optional** (`REFERENCE
+/// LinkedListNode[T]?`). This breaks the ownership cycle that would
+/// otherwise form (A.next owns B + B._prev owns A). The head
+/// sentinel's `_prev_ref` stays EMPTY — it has no predecessor. Every
+/// other node's `_prev_ref` is set by LinkedList's splice helpers to
+/// the actual predecessor via the `=@` rebind operator.
+///
+/// Safety: each node's `_prev_ref` references a sibling node co-owned
+/// by the parent LinkedList's `_head` chain. Both die when the
+/// LinkedList drops, in well-defined order. Satisfies §REFERENCE
+/// structural condition 1.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// ID FIELD
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Each node carries a `uint64 id` set once at construction and never
+/// mutated. Per LinkedList.ev's `_nextId` counter, IDs are unique
+/// within a single list. Reserved values:
+///
+///   - `id = 0` — head sentinel
+///   - `id = 1` — ender sentinel
+///   - `id ≥ 2` — user nodes (LinkedList's `_nextId` starts at 2)
+///
+/// The id is for internal disambiguation and debug readability — two
+/// nodes with otherwise-identical content can be told apart by their
+/// id, and debug logs can print the id directly. It also serves as
+/// the cheap "is this a sentinel?" test (`id < 2` means sentinel).
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean, opaque, complex, number):
+INTERNAL CLASS LinkedListNode[T] {
+
+    // The user-supplied value. Sentinels (head, ender) carry a
+    // default-constructed T — the id field is the authoritative
+    // "sentinel vs. user node" marker (id 0 = head, 1 = ender,
+    // 2+ = user node).
+    T value
+
+    // Owning forward link. EMPTY only on the ender sentinel. Per
+    // constitution §Memory Model > IS VALID Applicability, owned
+    // class-handle fields may hold an EMPTY state without the `?`
+    // marker — class T's underlying storage (`_ev_unique<T>`) carries
+    // the EMPTY/populated distinction natively, and `IS VALID` reads
+    // through it. The `?` was redundant at this position and dropped
+    // as part of the 2.0 ban-the-? sweep (2026-05-14).
+    LinkedListNode[T] next
+
+    // 2.0 migration (2026-05-14): the `prev_ref` back-pointer field
+    // was dropped. LinkedList is now singly-linked at the node level;
+    // operations that needed a predecessor (removeLast, iter previous)
+    // either walk forward from head (O(n)) or are unsupported. The
+    // collection-level `last_node_ref` field on LinkedList keeps
+    // `append()` at O(1).
+
+    // Stable per-node identifier. Set once at INIT, never mutated.
+    // Reserved: 0 = head, 1 = ender, 2+ = user nodes.
+    uint64 id
+
+
+    // ── INIT — sentinel ───────────────────────────────────────────
+    /// Used by LinkedList's INIT to construct head and ender. `.value`
+    /// and `.next` are explicitly assigned EMPTY per the null-safety
+    /// initial-state rule (E2079): sentinels start empty and stay
+    /// empty for head; ender's `.next` stays empty as the chain
+    /// terminator. (T = template param so `.value = EMPTY` is the
+    /// class-handle case; LinkedList's INIT/splice helpers populate
+    /// `.next` on the head sentinel after construction.)
+    INIT(uint64 id) {
+        .id = id
+        .value = EMPTY
+        .next = EMPTY
+    }
+
+
+    // ── INIT — user node ──────────────────────────────────────────
+    /// Used by LinkedList's splice helpers. The plain `T value` param
+    /// declares ownership transfer per §10.2 — the caller's source is
+    /// poisoned and value is owned here. `.value := value` routes
+    /// uniformly across T's three shapes (Cloneable / Inoperative /
+    /// primitive): the emitter emits `std::move(value)` at the C++
+    /// level, which moves heap-class and opaque handles cleanly and
+    /// reduces to a harmless no-op cast for primitive T.
+    /// `.next` is explicitly set to EMPTY here (E2079); LinkedList's
+    /// splice helper rewires it before the node becomes reachable.
+    INIT(uint64 id, T value) {
+        .id = id
+        .next = EMPTY
+        .value := value
+    }
+
+
+    CLEANUP {
+        // No-op. The owning `next` field auto-frees the rest of the
+        // forward chain when this node is dropped.
+    }
+}

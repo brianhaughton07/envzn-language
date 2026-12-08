@@ -1,0 +1,326 @@
+// JsonPullTest.ev — JsonReader as a PULL Reconstructor, and the reader's validation
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serde-explicit-codecs Phase 6: every JSON kind read by pull; skipValue over nested
+// containers; commas demanded between members and refused anywhere else, on the pull
+// side and the push side; the error text (`Json parse error at line N, col M: <reason>`,
+// colon included, gh #289) with a specific reason for an unterminated string and a bad
+// escape; a DOM round trip; and a hand-written pull reconstruct from JSON text.
+MODULE JsonTest
+
+CLASS JsonPullTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("pull: every kind")
+        checkKinds(r)
+        r->beginSection("pull: skipValue over nested containers")
+        checkSkip(r)
+        r->beginSection("pull: commas")
+        checkPullCommas(r)
+        r->beginSection("push: commas")
+        checkPushCommas(r)
+        r->beginSection("error text")
+        checkErrorText(r)
+        r->beginSection("DOM round trip")
+        checkRoundTrip(r)
+        r->beginSection("pull reconstruct from JSON")
+        checkReconstruct(r)
+        r->beginSection("readString: a String from a byte window")
+        checkWindowText(r)
+        r->beginSection("nextField: the expected key, byte for byte")
+        checkKeyFastPath(r)
+    }
+
+    // serde-explicit-codecs Phase 7 (2026-10-22). readString builds a String from the
+    // input window in one pass: ASCII widens straight into the String's storage (the
+    // C3 proven fill), anything else is decoded by the kernel (UTFCodec.decodeUTF8) into an
+    // array the String adopts. Either way the String must equal the text the window
+    // spells — checked here for ASCII, every UTF-8 width, escapes (which take the
+    // decoded path), surrogate pairs, and windows long enough to run the decoder's
+    // 16-byte block loop, not only its tail.
+    METHOD checkWindowText(MUTABLE REFERENCE evTest::TestRunner r) {
+        String ascii = "plain"
+        String mixed = "héllo €😀"
+        DynamicString longMixed := CREATE DynamicString()
+        DynamicString longAscii := CREATE DynamicString()
+        FOR k = 0 UNTIL 50 {
+            $? := longMixed->append("é€😀x")
+            $? := longAscii->append("ab")
+        }
+        String lm := longMixed->toString()
+        String la := longAscii->toString()
+        DynamicString doc := CREATE DynamicString()
+        $? := doc->append("[\"")
+        $? := doc->append(ascii)
+        $? := doc->append("\", \"")
+        $? := doc->append(mixed)
+        $? := doc->append("\", \"a\\\"b\\\\c\", \"\\u00e9\\ud83d\\ude00\", \"")
+        $? := doc->append(lm)
+        $? := doc->append("\", \"")
+        $? := doc->append(la)
+        $? := doc->append("\"]")
+        String text := doc->toString()
+        Json::JsonReader rd := CREATE Json::JsonReader(text)
+        r->expectStatusSuccess("beginArray", rd->beginArray())
+        expectNext(r, rd, "ASCII window", ascii)
+        expectNext(r, rd, "2-, 3- and 4-byte code points", mixed)
+        expectNext(r, rd, "escaped quote and backslash", "a\"b\\c")
+        expectNext(r, rd, "\\u escape and a surrogate pair", "é😀")
+        expectNext(r, rd, "a 500-byte mixed window", lm)
+        expectNext(r, rd, "a 100-byte ASCII window", la)
+
+        // The Tier-1 text rule holds on both paths: an escaped tab and newline are text;
+        // a control byte, DEL and a noncharacter are not, and each is a FAILURE, never "".
+        Json::JsonReader ws := CREATE Json::JsonReader("[\"a\\tb\\nc\"]")
+        r->expectStatusSuccess("whitespace: beginArray", ws->beginArray())
+        expectNext(r, ws, "escaped tab and newline are text", "a\tb\nc")
+        expectRefused(r, "a control byte (U+0001)", "[\"a\\u0001b\"]")
+        expectRefused(r, "DEL (U+007F)", "[\"a\\u007Fb\"]")
+        expectRefused(r, "a noncharacter (U+FFFF)", "[\"a\\uFFFFb\"]")
+    }
+
+    PRIVATE METHOD expectRefused(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label,
+                                 REFERENCE String text) {
+        Json::JsonReader rd := CREATE Json::JsonReader(text)
+        $? = rd->beginArray()
+        boolean more = FALSE
+        IF rd->nextElement() THEN { more = $= }
+        boolean refused = FALSE
+        IF rd->readString() THEN { refused = FALSE } ELSE { refused = TRUE }
+        r->expectBool(("$1 is refused")->format(label), refused, TRUE)
+    }
+
+    PRIVATE METHOD expectNext(MUTABLE REFERENCE evTest::TestRunner r, MUTABLE REFERENCE Json::JsonReader rd,
+                              REFERENCE String label, REFERENCE String want) {
+        boolean more = FALSE
+        IF rd->nextElement() THEN { more = $= } ELSE { r->fail(label, $!) }
+        r->expectBool(("$1$: element present")->format(label), more, TRUE)
+        IF rd->readString() THEN {
+            String got := $=
+            r->expectString(label, got, want)
+        }
+        ELSE { r->fail(label, $!) }
+    }
+
+    // The key fast path (2026-10-22): the field after the last match is compared as raw
+    // bytes (Identity.fieldNameBytes) at the cursor, closing quote included. Anything
+    // that is not that exact key must fall through to the scan and still answer
+    // correctly: out of order, escaped, a longer or shorter key that shares a prefix,
+    // whitespace around the colon.
+    METHOD checkKeyFastPath(MUTABLE REFERENCE evTest::TestRunner r) {
+        expectKeys(r, "in order", "{\"city\": \"Oslo\", \"zip\": 150}", 0, 1)
+        expectKeys(r, "out of order", "{\"zip\": 150, \"city\": \"Oslo\"}", 1, 0)
+        expectKeys(r, "escaped key", "{\"c\\u0069ty\": \"Oslo\", \"zip\": 150}", 0, 1)
+        expectKeys(r, "longer key with the name as prefix", "{\"cityx\": \"Oslo\", \"zip\": 150}", -2, 1)
+        expectKeys(r, "shorter key that prefixes the name", "{\"cit\": \"Oslo\", \"zip\": 150}", -2, 1)
+        expectKeys(r, "whitespace around the colon", "{ \"city\" : \"Oslo\" , \"zip\" :150 }", 0, 1)
+    }
+
+    PRIVATE METHOD expectKeys(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label,
+                              REFERENCE String text, int64 first, int64 second) {
+        Json::JsonReader rd := CREATE Json::JsonReader(text)
+        r->expectStatusSuccess(("$1$: beginObject")->format(label), rd->beginObject())
+        int32 k = 0
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail(label, $!) }
+        r->expectInt(("$1$: first key")->format(label), k INTO int64, first)
+        r->expectStatusSuccess(("$1$: first value")->format(label), rd->skipValue())
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail(label, $!) }
+        r->expectInt(("$1$: second key")->format(label), k INTO int64, second)
+        r->expectStatusSuccess(("$1$: second value")->format(label), rd->skipValue())
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail(label, $!) }
+        r->expectInt(("$1$: end of object")->format(label), k INTO int64, -1)
+    }
+
+    METHOD checkKinds(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonReader rd := CREATE Json::JsonReader("{\"i\": -42, \"u\": 18446744073709551615, \"f\": 2.5, \"b\": true, \"z\": null, \"s\": \"h\\u00e9\", \"n\": 7, \"a\": [1, 2]}")
+        r->expectStatusSuccess("beginObject", rd->beginObject())
+        int32 k = 0
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("i key", $!) }
+        r->expectInt("unknown key answers UNKNOWN_FIELD", k INTO int64, -2)
+        IF rd->readInt64() THEN {
+            int64 got = $=
+            r->expectInt("readInt64", got, -42)
+        }
+        ELSE { r->fail("readInt64", $!) }
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("u key", $!) }
+        IF rd->readUint64() THEN {
+            uint64 u = $=
+            r->expectBool("readUint64 max", u == 18446744073709551615, TRUE)
+        }
+        ELSE { r->fail("readUint64", $!) }
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("f key", $!) }
+        IF rd->readFloat64() THEN {
+            float64 got2 = $=
+            r->expectFloat("readFloat64", got2, 2.5, 0.0)
+        }
+        ELSE { r->fail("readFloat64", $!) }
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("b key", $!) }
+        IF rd->readBool() THEN {
+            boolean got3 = $=
+            r->expectBool("readBool", got3, TRUE)
+        }
+        ELSE { r->fail("readBool", $!) }
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("z key", $!) }
+        r->expectBool("readNull", rd->readNull(), TRUE)
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("s key", $!) }
+        IF rd->readString() THEN {
+            String s := $=
+            r->expectString("readString with an escape", s, "hé")
+        }
+        ELSE { r->fail("readString", $!) }
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("n key", $!) }
+        IF rd->readNumber() THEN {
+            number n := $=
+            r->expectFloat("readNumber", n INTO float64, 7.0, 0.0)
+        }
+        ELSE { r->fail("readNumber", $!) }
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("a key", $!) }
+        r->expectStatusSuccess("beginArray", rd->beginArray())
+        int64 sum = 0
+        REPEAT {
+            boolean more = FALSE
+            IF rd->nextElement() THEN { more = $= } ELSE {
+                r->fail("nextElement", $!)
+                BREAK
+            }
+            IF NOT more THEN { BREAK }
+            IF rd->readInt64() THEN {
+                int64 got4 = $=
+                sum = sum + got4
+            }
+            ELSE { r->fail("element", $!) }
+        }
+        r->expectInt("array sum", sum, 3)
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("end", $!) }
+        r->expectInt("END_OF_OBJECT", k INTO int64, -1)
+        r->expectBool("atEnd", rd->atEnd(), TRUE)
+
+        Json::JsonReader wrong := CREATE Json::JsonReader("\"abc\"")
+        IF wrong->readInt64() THEN { r->fail("readInt64 on a string", "accepted") } ELSE { r->pass("readInt64 on a string") }
+        Json::JsonReader frac := CREATE Json::JsonReader("1.5")
+        IF frac->readInt64() THEN { r->fail("readInt64 on a float", "accepted") } ELSE { r->pass("readInt64 on a float") }
+    }
+
+    METHOD checkSkip(MUTABLE REFERENCE evTest::TestRunner r) {
+        Json::JsonReader rd := CREATE Json::JsonReader("{\"x\": {\"p\": [1, {\"q\": [true, null]}], \"r\": \"}\"}, \"zip\": 9}")
+        $? = rd->beginObject()
+        int32 k = 0
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("x key", $!) }
+        r->expectStatusSuccess("skipValue over a nested object", rd->skipValue())
+        IF rd->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("zip key", $!) }
+        r->expectInt("zip is field 1 after the skip", k INTO int64, 1)
+        IF rd->readInt64() THEN {
+            int64 got = $=
+            r->expectInt("zip", got, 9)
+        }
+        ELSE { r->fail("zip", $!) }
+
+        Json::JsonReader bad := CREATE Json::JsonReader("{\"x\": [1 2]}")
+        $? = bad->beginObject()
+        IF bad->nextField(IDENTITY(JsonPullAddress)) THEN { k = $= } ELSE { r->fail("x key", $!) }
+        r->expectStatusFailure("skipValue validates what it skips", bad->skipValue())
+    }
+
+    // Pull an array of ints and report how it ends.
+    METHOD pullInts(REFERENCE String text) RETURNS STATUS {
+        Json::JsonReader rd := CREATE Json::JsonReader(text)
+        $? = rd->beginArray()
+        REPEAT {
+            boolean more = FALSE
+            IF rd->nextElement() THEN { more = $= } ELSE { RETURN (FAILURE($!)) }
+            IF NOT more THEN { BREAK }
+            IF rd->readInt64() THEN { int64 ignored = $= } ELSE { RETURN (FAILURE($!)) }
+        }
+        RETURN (SUCCESS)
+    }
+
+    METHOD pullAddress(REFERENCE String text) RETURNS STATUS {
+        JsonPullAddress a := CREATE JsonPullAddress()
+        RETURN (Json::Codec.parseInto(text, a, ParseMode.LENIENT))
+    }
+
+    METHOD checkPullCommas(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectStatusSuccess("well-formed array", pullInts("[1, 2, 3]"))
+        r->expectStatusSuccess("empty array", pullInts("[]"))
+        r->expectStatusFailure("missing comma in array", pullInts("[1 2]"))
+        r->expectStatusFailure("doubled comma in array", pullInts("[1,,2]"))
+        r->expectStatusFailure("leading comma in array", pullInts("[,1]"))
+        r->expectStatusFailure("trailing comma in array", pullInts("[1,]"))
+        r->expectStatusSuccess("well-formed object", pullAddress("{\"city\": \"Oslo\", \"zip\": 1}"))
+        r->expectStatusFailure("missing comma in object", pullAddress("{\"city\": \"Oslo\" \"zip\": 1}"))
+        r->expectStatusFailure("doubled comma in object", pullAddress("{\"city\": \"Oslo\",, \"zip\": 1}"))
+        r->expectStatusFailure("trailing comma in object", pullAddress("{\"city\": \"Oslo\",}"))
+    }
+
+    METHOD pushParse(REFERENCE String text) RETURNS STATUS {
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue ignored := $=
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($!)) }
+    }
+
+    METHOD checkPushCommas(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectStatusFailure("missing comma in array", pushParse("[1 2]"))
+        r->expectStatusFailure("doubled comma in array", pushParse("[1,,2]"))
+        r->expectStatusFailure("trailing comma in array", pushParse("[1,]"))
+        r->expectStatusFailure("missing comma in object", pushParse("{\"a\": 1 \"b\": 2}"))
+        r->expectStatusFailure("trailing comma in object", pushParse("{\"a\": 1,}"))
+    }
+
+    METHOD errorOf(REFERENCE String text) RETURNS String {
+        IF Json::Codec.parseValue(text) THEN {
+            DataValue ignored := $=
+            RETURN ("")
+        }
+        ELSE { RETURN ($!) }
+    }
+
+    METHOD checkErrorText(MUTABLE REFERENCE evTest::TestRunner r) {
+        String unterminated := errorOf("[1,\n  \"abc")
+        r->expectString("unterminated string: where the input ran out, colon, reason", unterminated, "Json parse error at line 2, col 7: unterminated string")
+        String escape := errorOf("\"a\\qb\"")
+        r->expectBool("bad escape names the escape", escape->contains("unknown escape"), TRUE)
+        r->expectBool("bad escape carries the colon (#289)", escape->startsWith("Json parse error at line 1, col "), TRUE)
+    }
+
+    METHOD checkRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        String doc := "{\"a\":[1,2.5,\"x\",null,true],\"b\":{\"c\":-3,\"d\":\"\\u00e9\\n\"},\"e\":18446744073709551615}"
+        IF Json::Codec.parseValue(doc) THEN {
+            DataValue first := $=
+            IF Json::Codec.serialize(first) THEN {
+                String once := $=
+                IF Json::Codec.parseValue(once) THEN {
+                    DataValue second := $=
+                    IF Json::Codec.serialize(second) THEN {
+                        String twice := $=
+                        r->expectString("parse, serialize, parse, serialize is stable", twice, once)
+                    }
+                    ELSE { r->fail("second serialize", $!) }
+                }
+                ELSE { r->fail("second parse", $!) }
+            }
+            ELSE { r->fail("first serialize", $!) }
+        }
+        ELSE { r->fail("first parse", $!) }
+    }
+
+    METHOD checkReconstruct(MUTABLE REFERENCE evTest::TestRunner r) {
+        String doc := "{\"name\": \"Ada\", \"age\": 36, \"nick\": null, \"tags\": [\"x\", \"y\"], \"home\": {\"city\": \"London\", \"zip\": 1}, \"extra\": [1, {\"deep\": true}]}"
+        JsonPullPerson p := CREATE JsonPullPerson()
+        r->expectStatusSuccess("LENIENT reconstruct skips the unknown key", Json::Codec.parseInto(doc, p, ParseMode.LENIENT))
+        r->expectString("name", p.name, "Ada")
+        r->expectInt("age", p.age, 36)
+        r->expectString("nick read as null", p.nick, "")
+        r->expectInt("tags", p.tags.length, 2)
+        r->expectString("home.city", p.home.city, "London")
+        r->expectInt("RESTORE ran once", p.restored INTO int64, 1)
+        JsonPullPerson strict := CREATE JsonPullPerson()
+        r->expectStatusFailure("STRICT refuses the unknown key", Json::Codec.parseInto(doc, strict, ParseMode.STRICT))
+    }
+}

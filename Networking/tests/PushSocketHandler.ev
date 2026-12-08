@@ -1,0 +1,44 @@
+// PushSocketHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketHandler
+ALIAS Networking::WebSocketSession
+ALIAS Networking::WebSocketMessage
+ALIAS Networking::HttpRequest
+ALIAS Networking::WebSocketHub
+
+// The push shape of design §7.2: onOpen attaches a subscription to the
+// app's hub — which this handler reaches through its factory — and tells the
+// SocketLog it has, so the test thread can publish; messages from the client
+// are echoed.
+CLASS PushSocketHandler IMPLEMENTS WebSocketHandler {
+    PRIVATE SHARED MUTABLE REFERENCE SocketLog log
+    PRIVATE SHARED MUTABLE REFERENCE WebSocketHub hub
+
+    INIT(MUTABLE REFERENCE SocketLog l, MUTABLE REFERENCE WebSocketHub h) {
+        .log =@ l
+        .hub =@ h
+    }
+
+    // Attaches a 64-message subscription to the hub, then tells the log.
+    MODIFY METHOD onOpen(MUTABLE REFERENCE WebSocketSession s, REFERENCE HttpRequest upgrade) RETURNS STATUS {
+        s->attach(.hub->subscribe(64))
+        .log->noteAttached()
+        RETURN (SUCCESS)
+    }
+
+    // Queues m back to the client unchanged.
+    MODIFY METHOD onMessage(MUTABLE REFERENCE WebSocketSession s, REFERENCE WebSocketMessage m) RETURNS STATUS {
+        RETURN (s->send(m->clone()))
+    }
+
+    // Records the code the session ended with.
+    MODIFY METHOD onClose(int32 code, REFERENCE String reason) {
+        .log->noteClose(code)
+    }
+}

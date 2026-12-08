@@ -1,0 +1,31 @@
+// BuildUnit.ev — one compilation unit from `module_plan.json`.
+//
+// A source, its language, and the object it produces. Cloneable so an
+// `Array[BuildUnit]` can hold it (the container's `T IS Cloneable` qualifier).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS BuildUnit IMPLEMENTS Cloneable {
+    INTERNAL String src          // absolute path to the source
+    INTERNAL String lang         // "c" | "cxx" | "ll"
+    INTERNAL String obj          // absolute path to the object it produces
+
+    INIT(REFERENCE String s, REFERENCE String l, REFERENCE String o) {
+        .src := DUPLICATE s
+        .lang := DUPLICATE l
+        .obj := DUPLICATE o
+    }
+
+    METHOD clone() RETURNS Cloneable {
+        BuildUnit c := CREATE BuildUnit(.src, .lang, .obj)
+        RETURN (c)
+    }
+
+    METHOD sourcePath() RETURNS String { RETURN (DUPLICATE .src) }
+    METHOD language()   RETURNS String { RETURN (DUPLICATE .lang) }
+    METHOD objectPath() RETURNS String { RETURN (DUPLICATE .obj) }
+}

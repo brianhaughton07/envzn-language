@@ -1,0 +1,124 @@
+// WebSocketFrameWriter.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Encodes RFC 6455 frames (design §7.2), each a single unfragmented frame
+// with FIN set. A CLIENT writer masks every frame with a fresh random 4-byte
+// key (§5.3: from a strong source); a SERVER writer never masks. The encode
+// methods are MODIFY because the client's key source is.
+//
+// A control frame carries at most 125 bytes (§5.5): a longer ping or pong
+// payload is cut to 125, and a close reason to the 123 bytes after its code.
+CLASS WebSocketFrameWriter {
+    PRIVATE WebSocketRole role
+    PRIVATE SecureRandom keys       // the mask keys; drawn from only in the CLIENT role
+
+    INIT(WebSocketRole role) {
+        .role = role
+        .keys := CREATE SecureRandom()
+    }
+
+    // One text frame carrying text's UTF-8.
+    MODIFY METHOD encodeText(REFERENCE String text) RETURNS ByteBuffer {
+        ByteBuffer utf8 := text INTO ByteBuffer
+        RETURN (frame(0x01, utf8))
+    }
+
+    // One binary frame carrying data as is.
+    MODIFY METHOD encodeBinary(REFERENCE ByteBuffer data) RETURNS ByteBuffer {
+        RETURN (frame(0x02, data))
+    }
+
+    // A text or binary frame, as the message says.
+    MODIFY METHOD encode(REFERENCE WebSocketMessage m) RETURNS ByteBuffer {
+        ByteBuffer bytes := m->bytes()
+        IF m->isText() THEN { RETURN (frame(0x01, bytes)) }
+        RETURN (frame(0x02, bytes))
+    }
+
+    // A ping; payload clipped to 125 bytes.
+    MODIFY METHOD encodePing(REFERENCE ByteBuffer payload) RETURNS ByteBuffer {
+        RETURN (frame(0x09, clipped(payload, 125)))
+    }
+
+    // A pong echoing payload, clipped to 125 bytes.
+    MODIFY METHOD encodePong(REFERENCE ByteBuffer payload) RETURNS ByteBuffer {
+        RETURN (frame(0x0A, clipped(payload, 125)))
+    }
+
+    // A close frame: the 2-byte status code, then the reason's UTF-8. A code
+    // that is never sent on the wire (1005 "none received", 1006, 1015, or 0)
+    // makes an empty close body.
+    MODIFY METHOD encodeClose(int32 code, REFERENCE String reason) RETURNS ByteBuffer {
+        DynamicByteBuffer body := CREATE()
+        boolean silent = (((code == 0) OR (code == 1005)) OR (code == 1006)) OR (code == 1015)
+        IF NOT silent THEN {
+            binary high = (code RSHIFT 8) BAND 0xFF
+            binary low = code BAND 0xFF
+            $? := body->append(high)
+            $? := body->append(low)
+            ByteBuffer text := reason INTO ByteBuffer
+            $? := body->append(clipped(text, 123))
+        }
+        RETURN (frame(0x08, body->toByteBuffer()))
+    }
+
+    // ---- framing --------------------------------------------------------
+
+    // FIN + opcode, the mask bit and the shortest length form (7, 16 or 64
+    // bits), the key when masking, then the payload — masked or as is.
+    PRIVATE MODIFY METHOD frame(binary opcode, REFERENCE ByteBuffer payload) RETURNS ByteBuffer {
+        int64 n = payload->size()
+        boolean masking = .role == WebSocketRole.CLIENT
+        binary maskBit = 0x00
+        IF masking THEN { maskBit = 0x80 }
+        binary[] out := CREATE(n + 14)
+        out[out.length] = 0x80 BOR opcode
+        IF n < 126 THEN {
+            binary small = n BAND 0x7F
+            out[out.length] = maskBit BOR small
+        }
+        ELSE IF n < 65536 THEN {
+            out[out.length] = maskBit BOR 0x7E
+            appendBigEndian(out, n, 2)
+        }
+        ELSE {
+            out[out.length] = maskBit BOR 0x7F
+            appendBigEndian(out, n, 8)
+        }
+        IF masking THEN {
+            binary[] key := CREATE(4)
+            FOR i = 0 UNTIL 4 {
+                binary drawn = .keys->nextInt(256) BAND 0xFF
+                key[key.length] = drawn
+                out[out.length] = drawn
+            }
+            FOR k = 0 UNTIL n { out[out.length] = payload[k] BXOR key[k % 4] }
+        }
+        ELSE {
+            FOR k = 0 UNTIL n { out[out.length] = payload[k] }
+        }
+        int64 total = out.length
+        ByteBuffer framed := CREATE ByteBuffer(out, total)
+        RETURN (framed)
+    }
+
+    // n, most significant byte first, as `width` bytes.
+    PRIVATE METHOD appendBigEndian(MUTABLE REFERENCE binary[] out, int64 n, int64 width) {
+        FOR i = 0 UNTIL width {
+            int64 shift = ((width - 1) - i) * 8
+            binary b = (n RSHIFT shift) BAND 0xFF
+            out[out.length] = b
+        }
+    }
+
+    // At most the first `limit` bytes of b.
+    PRIVATE METHOD clipped(REFERENCE ByteBuffer b, int64 limit) RETURNS ByteBuffer {
+        IF b->size() <= limit THEN { RETURN (b->clone()) }
+        RETURN (b->subBuffer(0, limit))
+    }
+}

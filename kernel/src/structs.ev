@@ -1,0 +1,407 @@
+/*
+ structs.ev — kernel-level reserved STRUCT declarations.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT AND BSL-1.0
+
+ Portions derive from Ryu (Copyright 2018 Ulf Adams), used under the
+ Boost Software License 1.0 — see LICENSE.md, Third-Party Notices.
+*/
+
+MODULE ENVZN
+
+/// Mirrors enums.ev / interfaces.ev: a single file collecting the
+/// small reserved STRUCTs that the constitution recognises as
+/// part of the kernel surface but that don't merit their own per-
+/// class file.
+
+// STATUS is NOT declared here. It is a BUILT-IN type (compiler/primitives.py),
+// its C++ form `_EvStatus` is hand-written in EV_status.hpp, and its MATCH is a
+// built-in closed set (`MatchSubject.STATUS`) that the emitter lowers directly to
+// `_EvStatus::StatusKind::X`. The compiler never read the declaration that used to
+// sit here.
+//
+// SUCCESS / FAILURE / PARTIAL_SUCCESS are
+// reserved words (parse/tokens.py:225) and an enum case must be an identifier, and
+// FAILURE carries a payload, which a V1 enum case cannot (I.H.v.a, 2076 — STATUS is
+// "the built-in instance of the enum form ... the instance that carries a payload").
+// So there is no legal Envzn spelling for it, and a wrong one is worse than none.
+
+
+/// ProcessResult — the output of a `Process->run(...)` call.
+///
+///   - exitCode — the child process's exit status (0 on clean
+///                exit, the value passed to `exit(N)` otherwise,
+///                or -1 if the process was killed by a signal).
+///   - out      — captured stdout, complete (all bytes drained
+///                before this struct is returned).
+///   - err      — captured stderr, same drain semantics as `out`.
+STRUCT ProcessResult {
+    int32 exitCode
+    String out
+    String err
+}
+
+/// FloatingDecimal64 / FloatingDecimal32 — the shortest-decimal carriers
+/// produced by FloatFormat's d2d / f2d core methods. Each holds the
+/// decimal mantissa as an unsigned integer plus the decimal exponent
+/// (so the represented value is `mantissa * 10^exponent`). Reserved
+/// exponent sentinels in the 0x7FFFxxxx range encode IEEE-754 special
+/// cases (nan / ±inf / -0) — see FloatFormat.float64toDecimal.
+STRUCT FloatingDecimal64 {
+  uint64 mantissa
+  int32 exponent
+}
+
+STRUCT FloatingDecimal32 {
+  uint32 mantissa
+  int32 exponent
+}
+
+/// DecimalParts — the (coefficient, exponent) a decimal text scans into, before
+/// the compiler assembles them into a `decimal128`. Returned by
+/// NumericUtilities.parseDecimalParts so the `String INTO decimal128` lowering can
+/// build Decimal128(coeff, exp) — the same construction the literal path emits —
+/// without the kernel ever constructing a value-class primitive itself.
+STRUCT DecimalParts {
+  int128 coefficient
+  int32 exponent
+}
+
+/// Pow5Entry — one 128-bit fixed-point pow5 magic constant, split into
+/// its low and high 64-bit halves. Used by FloatFormat's small-table
+/// Ryu path: DOUBLE_POW5_SPLIT2 and DOUBLE_POW5_INV_SPLIT2 are sequences
+/// of these, and double_computePow5 / double_computeInvPow5 build one
+/// on demand for arbitrary indices. Order matches Ryu's `uint64_t mul[2]`
+/// convention — `.lo` is the low half, `.hi` is the high half.
+STRUCT Pow5Entry {
+  uint64 lo
+  uint64 hi
+}
+
+
+/// DateTimeFields — the seven UTC calendar fields Calendar.epochMsToFields
+/// fills for DateTime's INITs. All int32. Not part of the public DateTime
+/// surface — callers read the public fields on the DateTime instance.
+/// (Until 2026-11-11 it crossed into C, ev_time_to_fields, and its C
+/// layout was pinned at 28 bytes; Calendar.ev is Envzn now.)
+STRUCT DateTimeFields {
+    int32 year
+    int32 month
+    int32 day
+    int32 hour
+    int32 minute
+    int32 second
+    int32 millisecond
+}
+
+
+/// FormatSpec — parsed `$N:<spec>` directive carried into Formatter's
+/// per-arg renderer. See stdio-spec.md §4.4 for the grammar and per-
+/// type semantics. Default-constructed values mean "absent" — `align`
+/// of 0x0 means "type default" (right for numbers, left for everything
+/// else); `typeLetter` of 0x0 means "render via the type's default";
+/// `width` of 0 means "no minimum width".
+STRUCT FormatSpec {
+
+  /// Has anything been parsed? When FALSE, `Formatter.renderArg` uses
+  /// its default-rendering path; when TRUE, the spec fields drive the
+  /// formatted output.
+  boolean present
+
+  /// Single fill char. ASCII space (0x20) by default.
+  char fill
+  
+  /// Alignment marker: '<' / '>' / '^', or 0x0 for "type default".
+  char align
+  
+  /// Sign marker: '+' (force on positives) / '-' (default — only on
+  /// negatives), or 0x0 (treated as '-').
+  char sign
+  
+  /// Minimum render width in code points. 0 means "no minimum".
+  uint32 width
+  
+  /// Type letter: 'd' / 'x' / 'X' / 'o' / 'b' / 's', or 0x0 for "no
+  /// type override (use the arg's default render)".
+  char typeLetter
+  
+  /// Digit-group separator: ',' or '_', or 0x0 for "no grouping"
+  /// (I.F.iii(d), DESIGN_QUEUE #7 Feature 2). Group size is fixed by the
+  /// TYPE, not the spec: 3 for decimal, 4 for the radix letters x/X/o/b —
+  /// nibble-aligned, so a grouped hex value reads by byte pairs. The
+  /// separator is counted WITHIN the field, so it sits inside zero-padding.
+  char groupSep
+}
+
+
+/// Identity — the compile-time reflection / RTTI carrier produced by the
+/// `IDENTITY(subject)` keyword intrinsic. Every field is computed by the
+/// compiler from static type + binding knowledge; the developer cannot
+/// construct an Identity directly (the keyword is the only producer). See
+/// docs/specifications-drafted/identity-reflection-design.md for the field
+/// semantics and the closed `class` / `modifier` vocabularies.
+///
+/// EnumKind — one enum case as a (name, value) pair; the element type of
+/// `Identity.cases`. Referenced by both Identity and EnumReflection, so it lives
+/// here per the ">1 consumer -> structs.ev" rule. Declared before Identity because
+/// Identity holds an `EnumKind[]`.
+STRUCT EnumKind {
+    
+    /// The case name — "HIGH".
+    String name
+
+    /// The case value — the ordinal (Envzn enums are ordinal).
+    int32 value
+}
+
+/// IdentityField — one data field of a class, value class or struct, as
+/// IDENTITY(subject).dataFields lists it. Field order is load-bearing: it is the
+/// synthesized-constructor argument order the IDENTITY lowering emits.
+STRUCT IdentityField {
+
+    /// The field's name — "width".
+    String name
+
+    /// The field's type, fully qualified unless primitive: "int32", "ENVZN::String".
+    String type
+
+    /// The field type's kind, in Identity's kind vocabulary: "Primitive", "Class",
+    /// "Value Class", "Struct", ...
+    String kind
+
+    /// The declared access; PUBLIC_ACCESS when no access modifier is declared.
+    IdentityAccess access
+
+    /// "", "CONSTANT", "REFERENCE", "SHARED MUTABLE REFERENCE", ...
+    String modifier
+
+    /// Declaration order across the effective field list, base first.
+    int32 declarationIndex
+
+    /// True for a DERIVED field (I.P.d).
+    boolean derived
+
+    /// True when the field is declared in an ancestor, not in the subject.
+    boolean inherited
+
+    /// The declaring type's fullname, with type arguments.
+    String declaredIn
+}
+
+/// IdentityParameter — one in or out parameter of an IdentityMethod. Field order
+/// is load-bearing (the IDENTITY lowering's constructor argument order).
+STRUCT IdentityParameter {
+
+    /// The parameter's name; "" for an unnamed return slot.
+    String name
+
+    /// The parameter's type, fully qualified unless primitive.
+    String type
+
+    /// The parameter type's kind, in Identity's kind vocabulary.
+    String kind
+
+    /// The parameter mode: "", "REFERENCE", "MUTABLE REFERENCE".
+    String modifier
+
+    /// The parameter's position in its list, from 0.
+    int32 position
+}
+
+/// IdentityMethod — one method of a class, value class, struct or interface, as
+/// IDENTITY(subject).methods lists it ("INIT", "CLEANUP" and "RESTORE" included).
+/// Field order is load-bearing (the IDENTITY lowering's constructor argument order).
+STRUCT IdentityMethod {
+
+    /// The method's name; "INIT", "CLEANUP" and "RESTORE" included.
+    String name
+
+    /// The declared descriptors in source order: "AUTO", "MODIFY", "FINAL", "OVERRIDE", ...
+    String[] descriptors
+
+    /// "[T]" for a generic method, "" otherwise.
+    String typeParameters
+
+    /// The declared access; PUBLIC_ACCESS when no access modifier is declared.
+    IdentityAccess access
+
+    /// The number of in parameters (== inParameters.length).
+    int32 numberOfInParameters
+
+    /// The in parameters, in order.
+    IdentityParameter[] inParameters
+
+    /// The number of out parameters (== outParameters.length); 0 for no RETURNS.
+    int32 numberOfOutParameters
+
+    /// The out parameters (the RETURNS slots), in order.
+    IdentityParameter[] outParameters
+
+    /// True for RETURNS (... | STATUS s) rather than a comma list.
+    boolean pipe
+
+    /// True when the method is declared in an ancestor, not in the subject.
+    boolean inherited
+
+    /// The declaring type's fullname, with type arguments.
+    String declaredIn
+
+    /// The ancestor whose method this replaces, "" if none.
+    String overrides
+
+    /// The interfaces whose slot this method implements.
+    String[] fills
+}
+
+/// Field order is load-bearing: it is the synthesized-constructor argument
+/// order the IDENTITY lowering emits.
+STRUCT Identity {
+
+  /// Bare head of the type name — "Person", "Array", "int32".
+  String name
+
+  /// Declaring module; primitives report "ENVZN".
+  String home
+
+  /// Fully-parameterized spelling, module-qualified unless primitive —
+  /// "ENVZN::Array[surface::Person]", "int32".
+  String fullname
+
+  /// The subject's type, fully qualified unless primitive — "int32",
+  /// "ENVZN::String", "surface::Person", "ENVZN::Array[surface::Person]".
+  String type
+
+  /// The binding's declared qualifier — constant / mutable / reference /
+  /// mutable reference / shared mutable reference; blank for a type subject.
+  String modifier
+
+  /// The type kind — Primitive / Enum / Group / Struct / Class / Value Class /
+  /// Hidden Class / Shared Class / Abstract Class / Interface / View Class.
+  String kind
+
+  /// True when the type has type-parameters (Array[T], Comparable[T]).
+  boolean generic
+
+  /// True when the type is declared INTERNAL (module-private, §17).
+  boolean internal
+
+  /// The subject's static/declared type when viewed through an ancestor lens
+  /// (differs from the concrete type); blank otherwise.
+  String currentLens
+
+  /// Ancestors in order: classes -> abstract classes, then implemented interfaces.
+  String[] lenses
+
+  /// True when a flat byte-copy DUPLICATES the value — both copies then live,
+  /// both destroyed (C++ trivially-copyable). FALSE for anything owning a heap
+  /// buffer or handle: String, ByteBuffer, every container.
+  boolean blittable
+
+  /// True when a flat byte-copy MOVES the value — the source is abandoned with
+  /// NO destructor run, so only one copy is ever live (trivially-relocatable).
+  ///
+  /// The WEAKER and far more common property: an owning handle is not `blittable`
+  /// (two owners would double-free) but IS `relocatable`, which is why a growing
+  /// container may memcpy its slots yet must clone() when copied. The one shape
+  /// that is neither is a SELF-REFERENTIAL value — the value-array `T[N+]`,
+  /// whose backing points into its own inline buffer, so byte-moving it would
+  /// dangle: DynamicString, DynamicByteBuffer.
+  boolean relocatable
+
+  /// For an ENUM type subject: one EnumKind (name + value) per case, in
+  /// declaration order — the enum's "instances". Empty for every non-enum
+  /// subject. The generic name<->value logic over this table lives in
+  /// EnumReflection (EnumReflection.ev).
+  EnumKind[] cases
+
+  /// The number of data fields (== dataFields.length); 0 for a primitive, enum,
+  /// group or interface.
+  int32 numberOfDataFields
+
+  /// A class's, value class's or struct's data fields, inherited ones first.
+  IdentityField[] dataFields
+
+  /// The number of methods (== methods.length); 0 for a primitive, enum or group.
+  int32 numberOfMethods
+
+  /// A class's, value class's, struct's or interface's methods, inherited ones
+  /// first; an overridden ancestor method appears once, as the override.
+  IdentityMethod[] methods
+
+  /// The data-field names as UTF-8, back to back in `dataFields` order — the
+  /// bytes a byte-level reader (a JSON key) is compared against, encoded once at
+  /// compile time instead of from each name's code points on every compare.
+  binary[] fieldNameBytes
+
+  /// Where each name starts in `fieldNameBytes`, plus one final entry, the total:
+  /// field k's name is `fieldNameBytes[fieldNameStarts[k], fieldNameStarts[k + 1])`.
+  /// Empty when there are no data fields.
+  int64[] fieldNameStarts
+}
+
+
+/// DataNode — one node of a `DataValue` document: a tag and two integer slots, read
+/// by the tag (a STRUCT stands in for C's union, so the arms share the slots):
+///
+///   k      p                                n                   d
+///   JNULL  -                                -                   -
+///   JBOOL  0 / 1                            -                   -
+///   JINT   the value                        -                   -
+///   JUINT  a uint64 past INT64_MAX, its bits (NumericUtilities.toInt64)
+///   JFLT   -                                -                   the value
+///   JSTR   offset into the document's byte  byte length         -
+///          pool
+///   JARR   first slot in `items`            element count       -
+///   JOBJ   first slot in `keys` / `vals`    member count        -
+///
+/// A node is its int64 index in `DataValue.nodes`.
+STRUCT DataNode {
+    DataNodeKind k
+    int64 p
+    int64 n
+    float64 d
+}
+
+
+/// EvArr — what a `T[]` holds: the C array floor's 1-D descriptor, and its ONE
+/// definition. The compiler lowers it, as every STRUCT that crosses a FOREIGN
+/// BIND, to the C struct `_EV_ENVZN_EvArr` in the emitted `EV_cstructs.h`;
+/// `native/EV_arr.h` only names it (`typedef struct _EV_ENVZN_EvArr EvArr;`), so
+/// the C floor and Envzn read the same layout (native-array-primitive-design
+/// §19.6, 6a′). `NativeArray[T]` holds one by value, and every `ev_arr_*` binding
+/// takes it by REFERENCE, which crosses as `EvArr *`. 32 bytes.
+///
+///   - data      — the heap block, EMPTY while capacity is 0.
+///   - length    — the live slots: the high-water mark of I.J.i(f).
+///   - capacity  — the allocated slots.
+///   - growAt    — the CACHED 79% growth trigger, read by the inline growth
+///                 check; only the floor writes it. It is cached, not recomputed:
+///                 reading two fields there measured 36% slower on s05_sort.
+STRUCT EvArr {
+  UNSAFE.HANDLE data
+  int64 length
+  int64 capacity
+  int64 growAt
+}
+
+
+/// EvNdArr — what a `T[,]` holds: the C array floor's N-D descriptor, and its ONE
+/// definition (lowered, as `EvArr` is, to `_EV_ENVZN_EvNdArr` in EV_cstructs.h; the
+/// fixed-array fields become C's inline arrays). `NativeNdArray[T]` holds one by
+/// value. 200 bytes; column-major.
+///
+///   - data      — the heap block of `count` cells, EMPTY when an extent is 0.
+///   - count     — the extents multiplied out.
+///   - rank      — the axes, 1 to 15.
+///   - dims      — one extent per axis; slots past `rank` are unused.
+///   - strides   — the product of every extent below each axis, in int64 (a stride
+///                 IS a product of extents, so it needs the count's width).
+STRUCT EvNdArr {
+  UNSAFE.HANDLE data
+  int64 count
+  int32 rank
+  int32[15] dims
+  int64[15] strides
+}

@@ -1,0 +1,366 @@
+/*
+ ChainedHashDictionary.ev — HIDDEN concrete Dictionary impl: a separate-chaining
+ hash table, pure Envzn (no FOREIGN / no std::).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// ChainedHashDictionary 
+/// STORAGE:
+///   - `buckets : HashBucket[K,V][]` — a RAW value-array of lean value-class buckets,
+///     one per slot. Each HashBucket stores its entries INLINE (2 CollisionNode slots
+///     + a lazy spill), so there is NO per-bucket heap object and NO per-entry heap
+///     node — the LinkedList-per-bucket + ChainedHashEntry + per-lookup heap iterator
+///     of the old design are gone (that iterator alloc was the measured 174 ns/lookup
+///     S4 bug). An empty bucket is a zero-count HashBucket (no nullable-slot problem).
+///   - In-place bucket mutation binds a MUTABLE REFERENCE into `.buckets[idx]` (reads
+///     bind a plain REFERENCE); the bucket's own MODIFY methods do the work.
+///   - `count : int64`; `hasher : Hasher OF K` (interface-typed, decision 5);
+///     `bucketLevel : int64` (power-of-two growth level); `growth : GrowthHint`
+///     (advisory, stored-unused for V1).
+///
+/// BUCKET INDEX:  hash & (bucketCount - 1)  over a POWER-OF-TWO bucket count
+/// (`HashConstants.pow2CountAtLevel` / `indexForHash`) — replaces the old prime `%`.
+/// RESIZE: load factor > 0.79 (count*100 > bucketCount*79) → double the bucket count
+/// (one pow2 level) and rehash every entry by its CACHED hash (no key re-hash).
+///
+/// IMPLEMENTS Dictionary[K, V, H] — Cloneable comes transitively (Dictionary EXTENDS
+/// Cloneable); a redundant explicit `Cloneable` would create an ambiguous C++ double
+/// base and break clone() covariance. H is phantom in the body; the stored hasher is
+/// the `Hasher OF K` interface (no-arg INIT CREATEs the DefaultHasher).
+
+
+/// ChainedHashDictionary[K, V, H] — separate-chaining hash table over lean inline
+/// value-class buckets. HIDDEN: constructed via CREATE, held through the Dictionary
+/// interface.
+TEMPLATE: GIVEN TYPES K, V, H;
+    K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]), 
+          PRIMITIVE(EXCEPT opaque,boolean,complex);
+    V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT opaque, boolean);
+    H IS Hasher[K]:
+HIDDEN CLASS ChainedHashDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
+
+    /// Grow when the table is more than 79% full. Below ~80% open addressing
+    /// probes stay short; above it the probe chains lengthen sharply.
+    PRIVATE CONSTANT int64 GROW_AT_PERCENT = 79
+
+    /// The percentage scale the comparison above is expressed in — the load
+    /// check multiplies out rather than dividing, to stay in integers.
+    PRIVATE CONSTANT int64 PERCENT_SCALE = 100
+
+    INTERNAL HashBucket[K, V, uint64][] buckets
+    INTERNAL Hasher[K] hasher
+    PRIVATE int64 count
+    PRIVATE int64 bucketLevel
+    PRIVATE GrowthHint growth
+
+    // ── INIT overloads ────────────────────────────────────────────
+
+    /// No hasher, default sizing — CREATE a DefaultHasher[K].
+    INIT() {
+        .hasher := CREATE DefaultHasher[K]()
+        .growth = GrowthHint.STABLE
+        .count = 0
+        .bucketLevel = 0
+        allocBuckets(bucketCount())
+    }
+
+    /// Caller-supplied hasher, default sizing.
+    INIT(Hasher OF K h) {
+        .hasher := h
+        .growth = GrowthHint.STABLE
+        .count = 0
+        .bucketLevel = 0
+        allocBuckets(bucketCount())
+    }
+
+    /// Default hasher + sizing hints (initialCapacity ignored for V1 — the pow2
+    /// ladder governs bucket count; GrowthHint stored, unused).
+    INIT(GrowthHint hint, int64 initialCapacity) {
+        .hasher := CREATE DefaultHasher[K]()
+        .growth = hint
+        .count = 0
+        .bucketLevel = 0
+        allocBuckets(bucketCount())
+    }
+
+    /// Caller hasher + sizing hints.
+    INIT(Hasher OF K h, GrowthHint hint, int64 initialCapacity) {
+        .hasher := h
+        .growth = hint
+        .count = 0
+        .bucketLevel = 0
+        allocBuckets(bucketCount())
+    }
+
+    // ── private helpers ───────────────────────────────────────────
+
+    /// Append `n` empty buckets to `.buckets` (high-water-mark writes).
+    PRIVATE MODIFY METHOD allocBuckets(int64 n) {
+        int64 i = 0
+        WHILE i < n DO {
+            HashBucket[K, V, uint64] bucket := CREATE HashBucket[K, V, uint64]()
+            .buckets[.buckets.length] := bucket
+            i = i + 1
+        }
+    }
+
+    /// Current bucket count — power of two at `bucketLevel`.
+    PRIVATE METHOD bucketCount() RETURNS int64 {
+        RETURN (HashConstants.pow2CountAtLevel(.bucketLevel))
+    }
+
+    /// Bucket index for a precomputed hash: `hash & (bucketCount - 1)`.
+    PRIVATE METHOD indexForHash(uint64 h) RETURNS int64 {
+        RETURN (HashConstants.indexForHash(h, bucketCount()))
+    }
+
+    PRIVATE METHOD cloneKey(REFERENCE K key) RETURNS K {
+        RETURN (DUPLICATE key)
+    }
+
+    PRIVATE METHOD cloneValue(REFERENCE V value) RETURNS V {
+        RETURN (DUPLICATE value)
+    }
+
+    /// Double the bucket count (one pow2 level) and rehash every entry by its
+    /// CACHED hash (no key re-hash). Builds a fresh bucket array from the still-live
+    /// old buckets, then swaps it in — one node-clone per entry (free for primitive
+    /// K,V; a bounded allocation for owning-handle K during the rare resize).
+    PRIVATE MODIFY METHOD growAndRehash() {
+        int64 oldN = bucketCount()
+        .bucketLevel = .bucketLevel + 1
+        int64 newN = bucketCount()
+        // gh #242: STATE the size. `CREATE(newN)` carries the I.J.i(g) reservation
+        // exemption — capacity newN with the trigger at the whole capacity — so the
+        // newN writes below never reallocate. Appending into an empty array instead
+        // grew on the 79% schedule and overshot: 1-2 reallocations, and 125% extra
+        // capacity at newN=256.
+        //
+        // This needed `_ObjectArray(int64_t)` fixed first (2026-09-01). It set the
+        // ORDINARY trigger, so `CREATE(N)` meant one thing for a value element and
+        // another for an object one, and pre-sizing here bought nothing. The earlier
+        // note here proposed adding `reserveExact` to `_ObjectArray`; that was the
+        // wrong instrument — it would have added a second way to say what CREATE(N)
+        // already promises, while leaving CREATE(N) itself inconsistent.
+        HashBucket[K, V, uint64][] fresh := CREATE(newN)
+        int64 fi = 0
+        WHILE fi < newN DO {
+            HashBucket[K, V, uint64] empty := CREATE HashBucket[K, V, uint64]()
+            fresh[fresh.length] := empty
+            fi = fi + 1
+        }
+        int64 bi = 0
+        WHILE bi < oldN DO {
+            REFERENCE HashBucket[K, V, uint64] b =@ .buckets[bi]
+            int64 m = b->size()
+            int64 j = 0
+            WHILE j < m DO {
+                K k := b->keyCloneAt(j)
+                V v := b->valueCloneAt(j)
+                uint64 hh = b->hashAt(j)
+                int64 idx = HashConstants.indexForHash(hh, newN)
+                MUTABLE REFERENCE HashBucket[K, V, uint64] nb =@ fresh[idx]
+                nb->placeNew(k, v, hh)
+                j = j + 1
+            }
+            bi = bi + 1
+        }
+        .buckets := fresh
+    }
+
+    // ── Dictionary interface surface ──────────────────────────────
+
+    METHOD clone() RETURNS Dictionary[K, V, H] {
+        // The copy hashes with a copy of this hasher, never a fresh default (gh #505).
+        Dictionary[K, V, H] result := CREATE ChainedHashDictionary[K, V, H](DUPLICATE .hasher, .growth, 0)
+        int64 n = bucketCount()
+        int64 bi = 0
+        WHILE bi < n DO {
+            REFERENCE HashBucket[K, V, uint64] b =@ .buckets[bi]
+            int64 m = b->size()
+            int64 j = 0
+            WHILE j < m DO {
+                K k := b->keyCloneAt(j)
+                V v := b->valueCloneAt(j)
+                $? := result->insert(k, v)
+                j = j + 1
+            }
+            bi = bi + 1
+        }
+        RETURN (result)
+    }
+
+    METHOD iterator() RETURNS ReferenceIterator OF K {
+        // The iterator holds a mutation-locked REFERENCE to `.buckets` and walks
+        // them by (bucket, entry) index, yielding REFERENCE K per key.
+        HashBucketIterator[K, V, uint64] result := CREATE HashBucketIterator[K, V, uint64](.buckets)
+        RETURN (result)
+    }
+
+    METHOD keys() RETURNS LinkedList[K] {
+        LinkedList[K] result := CREATE LinkedList[K]()
+        int64 n = bucketCount()
+        int64 bi = 0
+        WHILE bi < n DO {
+            REFERENCE HashBucket[K, V, uint64] b =@ .buckets[bi]
+            int64 m = b->size()
+            int64 j = 0
+            WHILE j < m DO {
+                $? := result->append(b->keyCloneAt(j))
+                j = j + 1
+            }
+            bi = bi + 1
+        }
+        RETURN (result)
+    }
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.count == 0)
+    }
+
+    /// Number of key-value pairs currently stored. Read-only, O(1).
+    METHOD size() RETURNS int64 {
+        RETURN (.count)
+    }
+
+    MODIFY METHOD clear() {
+        HashBucket[K, V, uint64][] fresh
+        .buckets := fresh
+        .bucketLevel = 0
+        .count = 0
+        allocBuckets(bucketCount())
+    }
+
+    MODIFY METHOD insert(K key, V value) RETURNS STATUS {
+        uint64 h = .hasher->hash(key)
+        int64 idx = indexForHash(h)
+        MUTABLE REFERENCE HashBucket[K, V, uint64] b =@ .buckets[idx]
+        boolean added = b->insert(key, value, h)
+        IF added THEN {
+            .count = .count + 1
+        }
+        IF (.count * PERCENT_SCALE) > (bucketCount() * GROW_AT_PERCENT) THEN {
+            IF .bucketLevel < HashConstants.POW2_MAX_LEVEL THEN {
+                growAndRehash()
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD insertCopy(REFERENCE K key, REFERENCE V value) RETURNS STATUS {
+        K keyCopy := cloneKey(key)
+        V copied := cloneValue(value)
+        RETURN (insert(keyCopy, copied))
+    }
+
+    // A reference into the stored value (mirror): binds the value by reference
+    // instead of cloning it, propagating the receiver's mutability through the
+    // owned bucket. The referent lives in a bucket inside .buckets (SELF-owned),
+    // so it outlives the returned reference.
+    METHOD lookup(REFERENCE K key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
+        uint64 h = .hasher->hash(key)
+        int64 idx = indexForHash(h)
+        MUTABLE REFERENCE HashBucket[K, V, uint64] b =@ .buckets[idx]
+        IF b->lookupRef(h, key) THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        status = FAILURE("ChainedHashDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    /// Dictionary.lookupFast — same probe as `lookup`, without the STATUS that
+    /// `lookup` must allocate on a miss.
+    METHOD lookupFast(REFERENCE K key) RETURNS (boolean found, V value) {
+        uint64 h = .hasher->hash(key)
+        int64 idx = indexForHash(h)
+        REFERENCE HashBucket[K, V, uint64] b =@ .buckets[idx]
+        found, value := b->lookup(h, key)
+        RETURN (found, value)
+    }
+
+    MODIFY METHOD remove(REFERENCE K key) RETURNS (K removedKey, V removedValue | STATUS status) {
+        uint64 h = .hasher->hash(key)
+        int64 idx = indexForHash(h)
+        MUTABLE REFERENCE HashBucket[K, V, uint64] b =@ .buckets[idx]
+        // The IF-pipe form, NOT multi-assign (E6078): a pipe-XOR populates exactly
+        // one side, so multi-assign would bind `removedKey`/`removedValue` from
+        // slots the callee never wrote on a MISS. The success branch only runs
+        // when the slots exist, which makes this null-safe by construction —
+        // and it returns there, so no flag stands between the slots and the
+        // RETURN for E2081 to correlate (#333).
+        IF b->removeEntry(h, key) THEN {
+            removedKey := $RETURNED[0]
+            removedValue := $RETURNED[1]
+            .count = .count - 1
+            RETURN (removedKey, removedValue)
+        }
+        status = FAILURE("ChainedHashDictionary.remove: key not found")
+        RETURN (status)
+    }
+
+    METHOD contains(REFERENCE K key) RETURNS boolean {
+        uint64 h = .hasher->hash(key)
+        int64 idx = indexForHash(h)
+        REFERENCE HashBucket[K, V, uint64] b =@ .buckets[idx]
+        RETURN (b->containsKey(h, key))
+    }
+
+    // for Equatable Interface
+    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
+    /// keys, each mapping to an EQUAL VALUE.
+    ///
+    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
+    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
+    /// could stand in for the other — which is the whole point of an equivalence.
+    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
+    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
+    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
+    /// and it deserves its own name (`hasSameKeys`) rather than this one.
+    ///
+    /// Equal sizes plus a one-way walk is sufficient: with the counts already
+    /// equal, `other` cannot carry a key this one lacks unless this one also
+    /// carries a key `other` lacks — and the walk would have found that.
+    METHOD equals(REFERENCE Dictionary[K, V, H] other) RETURNS boolean {
+        IF size() != other->size() THEN {
+            RETURN (FALSE)
+        }
+        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
+        // previous form seeded `result = FALSE` and only ever set it TRUE from
+        // inside the loop, so an empty pair passed the size test, never entered
+        // the loop, and was reported UNEQUAL.
+        boolean result = TRUE
+        ReferenceIterator[K] iter := other->iterator()
+        WHILE (iter->next()) DO {
+            REFERENCE K b_key =@ $RETURNED
+            boolean mineFound, V mine := lookupFast(b_key)
+            IF NOT mineFound THEN {
+                result = FALSE
+                BREAK
+            }
+            boolean theirsFound, V theirs := other->lookupFast(b_key)
+            IF NOT theirsFound THEN {
+                result = FALSE
+                BREAK
+            }
+            WHEN V IMPLEMENTS Equatable[V] {
+                IF NOT mine->equals(theirs) THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+            ELSE {
+                IF mine != theirs THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+        }
+        RETURN (result)
+    }
+}

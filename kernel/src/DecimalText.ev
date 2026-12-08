@@ -1,0 +1,144 @@
+// DecimalText.ev — decimal text → (coefficient, exponent) scanning for the
+// `String INTO decimal128` conversion. A String-level NAMESPACE (depends on
+// String + the DecimalParts struct), kept OUT of the low-level NumericUtilities
+// floor so the kernel include order stays acyclic.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// It returns only the PARTS, never a `decimal128`: the kernel cannot construct a
+// value-class-backed primitive, so the compiler's `String INTO decimal128`
+// lowering assembles Decimal128(coeff, exp) from these parts — the same
+// construction the decimal literal path emits.
+
+MODULE ENVZN
+
+NAMESPACE DecimalText {
+
+    /// INT32_MAX / 10 — one more decimal digit past this overflows the int32
+    /// exponent accumulator.
+    PRIVATE CONSTANT int32 EXP_ACC_LIMIT = 214748363
+    /// UINT128_MAX / 10 — the same guard for the 128-bit coefficient
+    /// accumulator (0xCCC…C, thirty-one C's).
+    PRIVATE CONSTANT uint128 COEFF_ACC_LIMIT = 17014118346046923173168730371588410572
+
+    /// Scan EXACT decimal text into its (coefficient, exponent) parts — an optional
+    /// sign, integer digits, and an optional '.' with fractional digits ("19.99",
+    /// "-0.01", "100", "+5.0"). The coefficient is every digit as a signed int128;
+    /// the exponent is −(fractional digit count), so the text's scale is preserved
+    /// ("1.00" → coefficient 100, exponent −2). Fallible: empty input, a stray
+    /// character, a second '.', no digits, or int128-overflow of the coefficient.
+    METHOD parseDecimalParts(REFERENCE String s) RETURNS (DecimalParts parts | STATUS status) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            status = FAILURE("parseDecimalParts: empty input")
+            RETURN (status)
+        }
+        int32 i = 0
+        boolean negative = FALSE
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            negative = TRUE
+            i = 1
+        }
+        ELSE IF lead == '+' THEN {
+            i = 1
+        }
+        int128 acc = 0
+        int32 fracDigits = 0
+        int32 expExtra = 0
+        boolean seenDot = FALSE
+        boolean seenDigit = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '.' THEN {
+                IF seenDot THEN {
+                    status = FAILURE("parseDecimalParts: multiple decimal points")
+                    RETURN (status)
+                }
+                seenDot = TRUE
+            }
+            ELSE IF (c == 'e') OR (c == 'E') THEN {
+                // Scientific notation: fold `(e|E)[+|-]digits` into the scale.
+                IF NOT seenDigit THEN {
+                    status = FAILURE("parseDecimalParts: exponent before any digit")
+                    RETURN (status)
+                }
+                i = i + 1
+                boolean expNeg = FALSE
+                IF i < n THEN {
+                    char32 sc = s[i]
+                    IF sc == '-' THEN {
+                        expNeg = TRUE
+                        i = i + 1
+                    }
+                    ELSE IF sc == '+' THEN {
+                        i = i + 1
+                    }
+                }
+                int32 expAcc = 0
+                boolean seenExpDigit = FALSE
+                WHILE i < n DO {
+                    char32 ec = s[i]
+                    IF (ec < '0') OR (ec > '9') THEN {
+                        status = FAILURE("parseDecimalParts: invalid exponent digit")
+                        RETURN (status)
+                    }
+                    // INT32_MAX = 2147483647; guard the accumulator before *10.
+                    IF expAcc > EXP_ACC_LIMIT THEN {
+                        status = FAILURE("parseDecimalParts: exponent overflow")
+                        RETURN (status)
+                    }
+                    int32 ed = ec - '0'
+                    expAcc = (expAcc * 10) + ed
+                    seenExpDigit = TRUE
+                    i = i + 1
+                }
+                IF NOT seenExpDigit THEN {
+                    status = FAILURE("parseDecimalParts: exponent has no digits")
+                    RETURN (status)
+                }
+                IF expNeg THEN {
+                    expAcc = 0 - expAcc
+                }
+                expExtra = expAcc
+            }
+            ELSE {
+                IF (c < '0') OR (c > '9') THEN {
+                    status = FAILURE("parseDecimalParts: invalid digit")
+                    RETURN (status)
+                }
+                int32 d = c - '0'
+                // INT128_MAX = (10 * 17014118346046923173168730371588410572) + 7
+                IF acc > COEFF_ACC_LIMIT THEN {
+                    status = FAILURE("parseDecimalParts: coefficient overflow")
+                    RETURN (status)
+                }
+                IF (acc == COEFF_ACC_LIMIT) AND (d > 7) THEN {
+                    status = FAILURE("parseDecimalParts: coefficient overflow")
+                    RETURN (status)
+                }
+                acc = (acc * 10) + d
+                seenDigit = TRUE
+                IF seenDot THEN {
+                    fracDigits = fracDigits + 1
+                }
+            }
+            i = i + 1
+        }
+        IF NOT seenDigit THEN {
+            status = FAILURE("parseDecimalParts: no digits")
+            RETURN (status)
+        }
+        int128 coeff = acc
+        IF negative THEN {
+            coeff = 0 - acc
+        }
+        DecimalParts result
+        result.coefficient = coeff
+        result.exponent = (0 - fracDigits) + expExtra
+        parts = result
+        RETURN (parts)
+    }
+}

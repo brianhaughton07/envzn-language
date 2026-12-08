@@ -1,0 +1,72 @@
+// ResponseWriterTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::ResponseWriter
+ALIAS Networking::HttpResponse
+
+// Unit tests for ResponseWriter — what a handler's HttpResponse looks like
+// on the wire: the status line, Content-Length always, the handler's own
+// headers, and Connection: close when the server is ending the connection.
+CLASS ResponseWriterTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ResponseWriter")
+        testStatusLineIsExact(r)
+        testContentLengthIsTheBodySize(r)
+        testAnEmptyBodySaysContentLengthZero(r)
+        testCustomHeadersAreWritten(r)
+        testConnectionCloseIsWrittenWhenAsked(r)
+        testContinueIsTheInterimResponse(r)
+    }
+
+    // A response with this status, text and body, encoded as text.
+    METHOD wire(int32 status, REFERENCE String reason, REFERENCE String body, boolean close) RETURNS String {
+        HttpResponse resp := CREATE HttpResponse(status, reason)
+        ByteBuffer bytes := body INTO ByteBuffer
+        resp->setBody(bytes)
+        ByteBuffer encoded := ResponseWriter.encode(resp, close)
+        RETURN (TestBytes.textOf(encoded))
+    }
+
+    METHOD testStatusLineIsExact(MUTABLE REFERENCE evTest::TestRunner r) {
+        String text := wire(404, "Not Found", "", FALSE)
+        r->expectBool("the status line is exact", text->startsWith("HTTP/1.1 404 Not Found\r\n"), TRUE)
+    }
+
+    METHOD testContentLengthIsTheBodySize(MUTABLE REFERENCE evTest::TestRunner r) {
+        String text := wire(200, "OK", "hello", FALSE)
+        r->expectBool("Content-Length is the body's size", text->contains("\r\nContent-Length: 5\r\n"), TRUE)
+        r->expectBool("the body follows the blank line", text->endsWith("\r\n\r\nhello"), TRUE)
+    }
+
+    METHOD testAnEmptyBodySaysContentLengthZero(MUTABLE REFERENCE evTest::TestRunner r) {
+        String text := wire(204, "No Content", "", FALSE)
+        r->expectBool("an empty body says Content-Length: 0", text->contains("\r\nContent-Length: 0\r\n"), TRUE)
+    }
+
+    METHOD testCustomHeadersAreWritten(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        resp->addHeader("X-Thing", "a b")
+        resp->addHeader("Content-Type", "text/plain")
+        ByteBuffer encoded := ResponseWriter.encode(resp, FALSE)
+        String text := TestBytes.textOf(encoded)
+        r->expectBool("a custom header is written", text->contains("\r\nX-Thing: a b\r\n"), TRUE)
+        r->expectBool("and the next one", text->contains("\r\nContent-Type: text/plain\r\n"), TRUE)
+    }
+
+    METHOD testConnectionCloseIsWrittenWhenAsked(MUTABLE REFERENCE evTest::TestRunner r) {
+        String text := wire(200, "OK", "bye", TRUE)
+        r->expectBool("Connection: close is written when asked", text->contains("\r\nConnection: close\r\n"), TRUE)
+    }
+
+    METHOD testContinueIsTheInterimResponse(MUTABLE REFERENCE evTest::TestRunner r) {
+        ByteBuffer interim := ResponseWriter.continueBytes()
+        r->expectString("100 Continue is a status line and a blank line", TestBytes.textOf(interim), "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+}

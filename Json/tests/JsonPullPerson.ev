@@ -1,0 +1,82 @@
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A hand-written pull `reconstruct` in the shape of design §4.4: `REPEAT`, an `IF`
+// chain on the field index `nextField` returns, a nested object reconstructed in place,
+// an array read through a `nextElement` loop, a null read, and `RESTORE` last.
+// `title` is a CONSTANT and `display` is DERIVED: neither is a reconstructable field,
+// so neither is ever written: `nextField` answers dataFields slots, `name` is 1 and `home` is 6.
+MODULE JsonTest
+
+CLASS JsonPullPerson IMPLEMENTS Reconstructable {
+    CONSTANT String title = "person"
+    String name
+    int64 age
+    String nick
+    INTERNAL String[] tags
+    DERIVED String display
+    JsonPullAddress home
+    int32 restored
+
+    INIT() {
+        .name = ""
+        .age = 0
+        .nick = "unset"
+        .tags := CREATE()
+        .display = ""
+        .home := CREATE JsonPullAddress()
+        .restored = 0
+    }
+
+    MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        $? = source->beginObject()
+        int64 seen = 0
+        REPEAT {
+            int32 i = 0
+            IF source->nextField(IDENTITY(JsonPullPerson)) THEN { i = $= } ELSE { RETURN (FAILURE($!)) }
+            IF i == Fields.END_OF_OBJECT THEN { BREAK }
+            IF i == 1 THEN {
+                IF source->readString() THEN { .name := $= } ELSE { RETURN (FAILURE("JsonPullPerson.name: not a string")) }
+            }
+            ELSE IF i == 2 THEN {
+                IF source->readInt64() THEN { .age = $= } ELSE { RETURN (FAILURE("JsonPullPerson.age: not an int64")) }
+            }
+            ELSE IF i == 3 THEN {
+                IF source->readNull() THEN { .nick = "" }
+                ELSE {
+                    IF source->readString() THEN { .nick := $= } ELSE { RETURN (FAILURE("JsonPullPerson.nick: not a string")) }
+                }
+            }
+            ELSE IF i == 4 THEN {
+                $? = source->beginArray()
+                REPEAT {
+                    boolean more = FALSE
+                    IF source->nextElement() THEN { more = $= } ELSE { RETURN (FAILURE($!)) }
+                    IF NOT more THEN { BREAK }
+                    IF source->readString() THEN {
+                        String got := $=
+                        .tags[.tags.length] := got
+                    }
+                    ELSE { RETURN (FAILURE("JsonPullPerson.tags: not a string")) }
+                }
+            }
+            ELSE IF i == 6 THEN {
+                $? = .home->reconstruct(source, mode)
+            }
+            ELSE {
+                IF mode == ParseMode.STRICT THEN { RETURN (FAILURE("JsonPullPerson: unknown key")) }
+                $? = source->skipValue()
+            }
+            IF i >= 0 THEN { seen = seen BOR (1 LSHIFT i) }
+        }
+        IF (mode == ParseMode.STRICT) AND (seen != 94) THEN { RETURN (FAILURE("JsonPullPerson: a key is missing")) }
+        RETURN (RESTORE())
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        .restored = .restored + 1
+        .display := ("$1 ($2)")->format(.name, .age)
+        RETURN (SUCCESS)
+    }
+}

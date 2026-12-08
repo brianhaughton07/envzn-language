@@ -1,0 +1,109 @@
+/*
+ MeasuringTimer.ev — a stack-scoped RAII elapsed-time probe.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+// Monotonic nanosecond clock — extern "C" shim in EV_timer_native.hpp.
+FOREIGN BIND ev_monotonic_nanos() RETURNS int64
+
+
+/// A stack-scoped RAII elapsed-time probe.
+///
+/// Construct one as a local; it captures a monotonic start instant. When it
+/// leaves scope its CLEANUP (destructor) reports the elapsed time — so the
+/// measured region is simply the local's lexical scope:
+///
+///     {
+///         MeasuringTimer t := CREATE MeasuringTimer("parse phase")
+///         ... work to measure ...
+///     }   // → prints  "parse phase: 1.234 ms"
+///
+/// Read the elapsed value mid-scope with elapsedNanos() / report(), or call
+/// silence() to suppress the automatic print (record-only).
+///
+/// Clock: a monotonic, nanosecond-resolution counter (ev_monotonic_nanos,
+/// EV_timer_native.hpp) — excludes system sleep, immune to wall-clock
+/// adjustments. The right source for timing code regions. (A direct FOREIGN
+/// BIND to libc's clock_gettime_nsec_np was rejected by the emitted C++: its
+/// clockid_t enum parameter won't implicitly construct from an Envzn uint32,
+/// so the one-line extern "C" wrapper takes the enum and exposes int64 nanos —
+/// and stays portable.)
+FINAL CLASS MeasuringTimer {
+    // Monotonic start instant, nanoseconds.
+    int64 startNanos
+    // Printed prefix on the auto-report.
+    String label
+    // When TRUE (default), CLEANUP prints the elapsed time.
+    boolean reportOnExit
+
+    /// Start a labelled timer.
+    INIT(REFERENCE String label) {
+        .label := DUPLICATE label
+        .reportOnExit = TRUE
+        .startNanos = FOREIGN::ev_monotonic_nanos()
+    }
+
+    /// Start an unlabelled timer (reports under "timer").
+    INIT() {
+        .label := "timer"
+        .reportOnExit = TRUE
+        .startNanos = FOREIGN::ev_monotonic_nanos()
+    }
+
+    /// Elapsed monotonic nanoseconds since construction.
+    METHOD elapsedNanos() RETURNS int64 {
+        int64 nowNanos = FOREIGN::ev_monotonic_nanos()
+        RETURN (nowNanos - .startNanos)
+    }
+
+    /// Human-readable elapsed time, auto-scaled to ns / us / ms / s,
+    /// prefixed with the label: e.g. "parse phase: 1.234 ms".
+    METHOD report() RETURNS String {
+        // `$1:s:` — the `:s` (string) spec closes the placeholder so the
+        // following `:` prints as a literal colon (a bare `$1:` would parse
+        // the colon as the start of a format spec and swallow it).
+        int64 e = elapsedNanos()
+        IF e < TimeConstants.NS_PER_MICROSECOND THEN {
+            RETURN (("$1:s: $2 ns")->format(.label, e INTO String))
+        }
+        float64 ef = e INTO float64
+        IF e < TimeConstants.NS_PER_MILLISECOND THEN {
+            RETURN (("$1:s: $2 us")->format(.label, (ef / 1000.0) INTO String))
+        }
+        IF e < TimeConstants.NS_PER_SECOND THEN {
+            RETURN (("$1:s: $2 ms")->format(.label, (ef / 1000000.0) INTO String))
+        }
+        RETURN (("$1:s: $2 s")->format(.label, (ef / 1000000000.0) INTO String))
+    }
+
+    /// Print the elapsed-time report line to stdout now. (Kept a normal
+    /// method, not inlined into CLEANUP: the kernel's header-ordering scanner
+    /// doesn't walk destructor bodies, so the Stdio dependency must surface
+    /// from a scanned method to order EV_stdio.hpp ahead of this class.)
+    METHOD show() {
+        printline(report())
+    }
+
+    /// Suppress the automatic CLEANUP print — use elapsedNanos()/report()
+    /// to read the value yourself.
+    MODIFY METHOD silence() {
+        .reportOnExit = FALSE
+    }
+
+    /// Re-enable the automatic CLEANUP print.
+    MODIFY METHOD unsilence() {
+        .reportOnExit = TRUE
+    }
+
+    CLEANUP {
+        IF .reportOnExit THEN {
+            show()
+        }
+    }
+}

@@ -1,0 +1,34 @@
+// SlowHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+ALIAS Networking::Posix
+
+// Sleeps 300 ms, then answers 200 "slow": a request still in hand when the
+// test asks the server to stop.
+CLASS SlowHandler IMPLEMENTS RequestHandler {
+    INIT() { }
+
+    // 200 "slow", 300 ms late.
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        Posix.sleepMillis(300)
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        String text = "slow"
+        ByteBuffer body := text INTO ByteBuffer
+        resp->setBody(body)
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE SlowHandler()
+        RETURN (c)
+    }
+}

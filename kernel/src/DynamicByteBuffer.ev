@@ -1,0 +1,770 @@
+/*
+ DynamicByteBuffer.ev — stack-resident mutable binary builder.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// Native byte substring scan (Horspool, memcmp-verified) — the binary sibling of
+// ev_str_find32. Lets DynamicByteBuffer search its storage in place, with no
+// snapshot to an immutable ByteBuffer. Backed by EV_strfind_native.hpp.
+FOREIGN BIND ev_str_find8(binary[] src, int64 start, int64 hlen, binary[] needle, int64 nlen) RETURNS int64
+
+
+/// Stack-resident mutable binary builder.
+///
+/// DynamicByteBuffer is one of four sibling classes in the Envzn
+/// text/binary type system:
+///
+///   - String              — heap, immutable, text                (sibling)
+///   - DynamicString       — heap, mutable, text    (sibling)
+///   - ByteBuffer          — heap, immutable, opaque binary       (sibling)
+///   - DynamicByteBuffer   — heap, mutable, binary  (this file)
+///
+/// PURPOSE
+/// -------
+/// The binary builder. Mutate in place; snapshot to immutable
+/// ByteBuffer with toByteBuffer() when done. Mutating methods
+/// return STATUS only — no chaining.
+///
+/// ACCESS IDIOMS
+/// -------------
+/// Subscript read `.data[i]` returns `binary`. Subscript write at HWM
+/// (`.data[.data.length] = v`) extends; in-range write replaces.
+/// `.data.length` returns int32 (current logical length). `.data.clear()`
+/// resets length to 0.
+CLASS DynamicByteBuffer IMPLEMENTS Countable,                        // size()
+                                   Cloneable,                        // clone()
+                                   Hashable,                         // hash()
+                                   Equatable OF DynamicByteBuffer,   // equals()
+                                   Comparable OF DynamicByteBuffer,  // isLessThan()
+                                   Searchable OF DynamicByteBuffer { // find()
+
+    /// Use the Starting Size Optimization (SSO) 
+    /// binary[512+] is a growable binary[] but with a starting size of 512 bytes
+    PRIVATE binary[512+] data
+
+
+    /// CONSTRUCTORS / CLEANUP
+
+    INIT() { }
+
+    /// Pre-size the builder to `reserve` bytes — one allocation instead of the
+    /// growth schedule.  that is
+    /// `reserveExact`, and the substrate's `resize` already handles the INLINE
+    /// spill. `reserveExact` and not `reserve` because this is a STATED size,
+    /// not the incremental hint `append` uses.
+    INIT(int64 reserve) {
+        boolean ok = .data->reserveExact(reserve)
+        IF NOT ok THEN { UNREACHABLE! }
+    }
+
+    /// Construct from a raw byte array, COPYING it. DynamicString has had a
+    /// raw-array constructor all along; the byte builder had none, so the only
+    /// way in was append-in-a-loop.
+    ///
+    /// `REFERENCE`, not owning: the class allocates its own storage rather than
+    /// adopting the caller's. That is what every kernel class does — the last
+    /// owning constructor in this family, ByteBuffer's, was retired in Phase 2.
+    INIT(REFERENCE binary[] origin) {
+        .data := CREATE(origin)
+    }
+
+    /// Copy-construct from another DynamicByteBuffer. Every owning class in the
+    /// text/binary family now has a same-type copy constructor: String,
+    /// ByteBuffer, DynamicString and DynamicByteBuffer.
+    ///
+    /// `REFERENCE`, so the source is borrowed and this instance allocates its
+    /// own storage. It does NOT collide with the other constructors here — they
+    /// differ in parameter TYPE, which C++ overload resolution separates. What
+    /// it cannot separate is one type owned against `REFERENCE`; that is
+    /// why there is no owning companion anywhere in this family.
+    INIT(REFERENCE DynamicByteBuffer other) {
+        .data := CREATE(other.data)
+    }
+
+    INIT(REFERENCE ByteBuffer other) {
+        .data := CREATE(other->data())
+    }
+
+    CLEANUP { }
+
+
+    /// CLONE — hand-written. Constructs a fresh DynamicByteBuffer and
+    /// re-appends every byte through the public append() method, so we
+    /// stay on the same write path as ordinary growth (no cross-
+    /// instance private-field access). Mirrors DynamicString.clone().
+
+    METHOD clone() RETURNS DynamicByteBuffer {
+        DynamicByteBuffer result := CREATE DynamicByteBuffer(.data)
+        RETURN (result)
+    }
+
+
+    /// INSPECTION
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.data.length == 0)
+    }
+
+    // NOTE: `.data` here is `T[N+]`, whose `.length` does NOT resolve through the
+    // value-array method table the way a plain `T[]` does — the three array
+    // spellings are distinct on the AST (`is_array` is FALSE for `T[N+]`), so
+    // this position is unchanged by #4 and needs no cast.
+    METHOD size() RETURNS int64 {
+        RETURN (.data.length)
+    }
+
+    /// Byte count — the same number `size()` returns. On the byte axis the two
+    /// coincide, because a byte IS the storage unit; on the text axis they
+    /// differ (`String.length()` counts code points, `String.size()` counts
+    /// UTF-8 bytes). Both names exist on all six text/binary classes so a
+    /// caller never has to remember which axis they are holding.
+    METHOD length() RETURNS int64 {
+        RETURN (.data.length)
+    }
+
+    /// Non-owning REFERENCE to the underlying `binary[512+]` 
+    /// storage. Mirror of `ByteBuffer.data()` (§11.6 lifetime
+    /// elision applies); canonical use is at a FOREIGN BIND call
+    /// site that needs to expose the byte storage to a C function
+    /// without copying.
+    // `N+` is inert on a RETURN type (Brian, 2026-08-23): the caller receives the
+    // array, so a starting size is not this method's to state. Spelled `binary[]`,
+    // which is what it always meant.
+    METHOD data() RETURNS REFERENCE binary[] {
+        RETURN (.data)
+    }
+
+    /// Snapshot iterator over the current bytes. Returns the shared
+    /// ByteBufferIterator (the value-form ValueIterator OF binary used
+    /// by ByteBuffer too): it copies the bytes in at construction, so
+    /// the walk stays stable even if this mutable buffer is appended to
+    /// afterward.
+    METHOD iterator() RETURNS ByteBufferIterator {
+        RETURN (CREATE ByteBufferIterator(.data, 0, .data.length))
+    }
+
+
+    /// COMPARISON
+
+    /// Value equality, delegated to the value array's own `equals`. That is not
+    /// merely shorter: for an element type with a unique object representation
+    /// the array compares with a single length-checked `memcmp` (one SIMD
+    /// compare) where this method used to walk element by element. Measured
+    /// 2026-08-27 at 6x faster on 64 elements and 11-14x from 1K up, with
+    /// identical results across an 8-cell differential matrix — including the
+    /// float guard, since the array deliberately does NOT memcmp an arithmetic
+    /// element type (-0.0 == +0.0, NaN != NaN would come out wrong).
+    METHOD equals(REFERENCE DynamicByteBuffer other) RETURNS boolean {
+        RETURN (.data->equals(other.data))
+    }
+
+    /// Use the lexicographic comparison below.
+    METHOD isLessThan(REFERENCE DynamicByteBuffer other) RETURNS boolean {
+        RETURN (-1 == compareTo(other))
+    }
+
+    /// Lexicographic byte comparison. Shorter buffer orders before longer
+    /// when prefixes match. Returns -1 / 0 / 1.
+    METHOD compareTo(REFERENCE DynamicByteBuffer other) RETURNS int32 {
+        int64 myLen = .data.length
+        int64 otherLen = other.data.length
+        int64 minLen = myLen
+        IF otherLen < minLen THEN {
+            minLen = otherLen
+        }
+        FOR index = 0 UNTIL minLen {
+            binary a = .data[index]
+            binary b = other.data[index]
+            IF a < b THEN {
+                RETURN (-1)
+            }
+            IF a > b THEN {
+                RETURN (1)
+            }
+        }
+        IF myLen < otherLen THEN {
+            RETURN (-1)
+        }
+        IF myLen > otherLen THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+    /// Searchable — first index at which `needle`'s bytes occur in this
+    /// buffer, else FAILURE. Snapshots both sides to immutable ByteBuffers
+    /// and forwards to ByteBuffer.find — the one canonical byte scan.
+    METHOD find(REFERENCE DynamicByteBuffer needle) RETURNS (int64 position | STATUS status) {
+        // Search the storage in place via the native byte scan — no snapshot.
+        // `ev_str_find8` reads `.data` as a raw binary pointer.
+        int64 nl = needle.data.length
+        IF nl == 0 THEN {
+            position = 0
+            RETURN (position)
+        }
+        IF nl <= .data.length THEN {
+            int64 hit = FOREIGN::ev_str_find8(.data, 0, .data.length, needle.data, nl)
+            IF hit >= 0 THEN {
+                position = hit
+                RETURN (position)
+            }
+        }
+        status = FAILURE("DynamicByteBuffer.find: needle not found")
+        RETURN (status)
+    }
+
+
+    /// HASHING
+
+    /// FNV-1a 64-bit hash. Matches String.hash() / DynamicString.hash() /
+    /// ByteBuffer.hash() byte-for-byte for identical content.
+    METHOD hash() RETURNS uint64 {
+        RETURN (hash(HashConstants.FNV_OFFSET_BASIS_64))
+    }
+
+    METHOD hash(uint64 seed) RETURNS uint64 {
+        uint64 result = seed
+        uint64 prime  = HashConstants.FNV_PRIME_64
+        HOTLOOP FOR index = 0 UNTIL .data.length {
+            result = result BXOR .data[index]
+            result = result &* prime
+        }
+        RETURN (result)
+    }
+
+
+
+    /// CONTENT LOOKUP
+
+    METHOD contains(REFERENCE ByteBuffer needle) RETURNS boolean {
+        IF find(needle, 0) THEN {
+            RETURN (TRUE)
+        }
+        RETURN (FALSE)
+    }
+
+    METHOD startsWith(REFERENCE ByteBuffer prefix) RETURNS boolean {
+        IF prefix->size() > .data.length THEN {
+            RETURN (FALSE)
+        }
+        FOR index = 0 UNTIL prefix->size() {
+            binary a = .data[index]
+            binary b = prefix[index]
+            IF a != b THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD endsWith(REFERENCE ByteBuffer suffix) RETURNS boolean {
+        int64 suffixLen = suffix->size()
+        int64 myLen = .data.length
+        IF suffixLen > myLen THEN {
+            RETURN (FALSE)
+        }
+        int64 offset = myLen - suffixLen
+        FOR index = 0 UNTIL suffixLen {
+            binary a = .data[offset + index]
+            binary b = suffix[index]
+            IF a != b THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// First-occurrence index at or after `fromIndex`. Pipe-XOR:
+    /// FAILURE on out-of-range `fromIndex` or when `needle` does not
+    /// occur from that point onward.
+    METHOD find(REFERENCE ByteBuffer needle, int64 fromIndex) RETURNS (int64 position | STATUS s) {
+        int64 start = fromIndex
+        IF start < 0 THEN {
+            start = 0
+        }
+        int64 myLen = .data.length
+        IF start > myLen THEN {
+            s = FAILURE("find: fromIndex out of bounds")
+            RETURN (s)
+        }
+        int64 needleLen = needle->size()
+        IF needleLen == 0 THEN {
+            position = start
+            RETURN (position)
+        }
+        IF needleLen > (myLen - start) THEN {
+            s = FAILURE("find: needle not found")
+            RETURN (s)
+        }
+        int64 lastStart = myLen - needleLen
+        FOR i = start TO lastStart {
+            boolean match = TRUE
+            FOR j = 0 UNTIL needleLen {
+                binary a = .data[i + j]
+                binary b = needle[j]
+                IF a != b THEN {
+                    match = FALSE
+                    BREAK
+                }
+            }
+            IF match THEN {
+                position = i
+                RETURN (position)
+            }
+        }
+        s = FAILURE("find: needle not found")
+        RETURN (s)
+    }
+
+    /// Non-overlapping occurrence count. Empty needle returns 0
+    /// (avoids infinite-match scenario).
+    METHOD count(REFERENCE ByteBuffer needle) RETURNS int64 {
+        int64 result = 0
+        int64 needleLen = needle->size()
+        IF needleLen == 0 THEN {
+            RETURN (0)
+        }
+        int64 myLen = .data.length
+        IF needleLen > myLen THEN {
+            RETURN (0)
+        }
+        int64 lastStart = myLen - needleLen
+        int64 i = 0
+        WHILE i <= lastStart DO {
+            boolean match = TRUE
+            FOR j = 0 UNTIL needleLen {
+                binary a = .data[i + j]
+                binary b = needle[j]
+                IF a != b THEN {
+                    match = FALSE
+                    BREAK
+                }
+            }
+            IF match THEN {
+                result = result + 1
+                i = i + needleLen
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        RETURN (result)
+    }
+
+
+    /// MUTATIONS — return STATUS, mutate receiver in place
+
+    MODIFY METHOD append(binary b) RETURNS (STATUS status) {
+        .data[.data.length] = b
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD append(REFERENCE ByteBuffer bb) RETURNS (STATUS status) {
+        // Reserve once to the final length so the fill never reallocates.
+        .data->reserve(.data.length + bb->size())
+        HOTLOOP FOR i = 0 UNTIL bb->size() {
+            .data[.data.length] = bb[i]
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD append(DynamicByteBuffer dbb) RETURNS (STATUS status) {
+        // True-consume: single bulk memcpy via the buffer's
+        // appendBuffer helper, not a per-byte loop. `dbb` is moved
+        // in; its storage is freed at this method's exit, fulfilling
+        // §10.2.
+        .data->appendRange(dbb.data)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD prepend(binary b) RETURNS (STATUS status) {
+        int64 old = .data.length
+
+        // Shift existing bytes RIGHT by 1 via HWM-extend writes.
+        // Reverse iteration: write at index (old) extends length to
+        // old+1; subsequent writes at lower indices overwrite in place.
+        // Reads at i still see the original value because we haven't
+        // overwritten i yet (we're writing to i+1).
+        int64 i = old - 1
+        WHILE i >= 0 DO {
+            .data[i + 1] = .data[i]
+            i = i - 1
+        }
+
+        .data[0] = b
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD prepend(REFERENCE ByteBuffer bb) RETURNS (STATUS status) {
+        int64 add = bb->size()
+        IF add == 0 THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        int64 old = .data.length
+
+        // Shift existing bytes RIGHT by `add` via HWM-extend writes.
+        // Reverse iteration: first write at index (old + add - 1)
+        // extends length to old + add; subsequent writes at lower
+        // indices stay in range. Each read at i still sees the
+        // original byte because writes are always at higher indices.
+        int64 i = old - 1
+        WHILE i >= 0 DO {
+            .data[i + add] = .data[i]
+            i = i - 1
+        }
+
+        // Copy bb into the freed positions [0, add).
+        FOR j = 0 UNTIL add {
+            binary c = bb[j]
+            .data[j] = c
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD setAt(int64 i, binary b) RETURNS (STATUS status) {
+        IF (i < 0) OR (i >= .data.length) THEN {
+            status = FAILURE("DynamicByteBuffer.setAt: index out of range")
+            RETURN (status)
+        }
+        .data[i] = b
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD clear() RETURNS (STATUS status) {
+        .data->clear()
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Drop bytes from the END until size() == n. FAILURE if n
+    /// exceeds current size or n < 0 (no-grow contract).
+    MODIFY METHOD truncate(int64 n) RETURNS (STATUS status) {
+        IF n > .data.length THEN {
+            status = FAILURE("DynamicByteBuffer.truncate: n exceeds current size")
+            RETURN (status)
+        }
+        dataTruncate(n)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Drop the first `n` bytes. O(size - n) shift left.
+    MODIFY METHOD dropFirst(int64 n) RETURNS (STATUS status) {
+        IF (n < 0) OR (n > .data.length) THEN {
+            status = FAILURE("DynamicByteBuffer.dropFirst: n outside the current size")
+            RETURN (status)
+        }
+        IF n == 0 THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        int64 keep = .data.length - n
+
+        // Forward-iterate shift LEFT (memmove equivalent). Safe because
+        // the source range [n, n+keep) is always ahead of the destination
+        // range [0, keep), so reads happen before any overlapping writes.
+        FOR i = 0 UNTIL keep {
+            .data[i] = .data[i + n]
+        }
+        dataTruncate(keep)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// A NEW ByteBuffer over `[start, start+length)`. PURE — the receiver is
+    /// untouched. Same name, same meaning and same shape as
+    /// `ByteBuffer.subBuffer`, which is what the vertical rule requires — TOTAL
+    /// Raising a PANIC on a bad range like `String.substring` does.
+    METHOD subBuffer(int64 start, int64 length) RETURNS ByteBuffer {
+        checkRange(start, length)
+        binary[] piece := CREATE(length)
+        HOTLOOP FOR i = 0 UNTIL length {
+            piece[i] = .data[start + i]
+        }
+        ByteBuffer result := CREATE ByteBuffer(piece,piece.length)
+        RETURN (result)
+    }
+
+    /// Range precondition for the slicing methods — the same check ByteBuffer
+    /// and String make, so the four owning classes reject the same ranges.
+    PRIVATE METHOD checkRange(int64 start, int64 length) {
+        int64 n = .data.length
+        boolean bad = FALSE
+        IF start < 0 THEN { bad = TRUE }
+        IF length < 0 THEN { bad = TRUE }
+        IF start > n THEN { bad = TRUE }
+        IF (start + length) > n THEN { bad = TRUE }
+        IF bad THEN {
+            PANIC IndexOutOfBoundsError("DynamicByteBuffer: range out of bounds")
+        }
+    }
+
+    /// Byte at `i`. Throws IndexOutOfBoundsError out of range — the bounds
+    /// check lives in the value array's own subscript, exactly as ByteBuffer's
+    /// and String's do. The mutable class had no index operator at all, so
+    /// `dbb[i]` did not compile while `bb[i]` did.
+    OPERATOR [](int64 i) RETURNS binary {
+        RETURN (.data[i])
+    }
+
+    /// Viewable — a non-owning, bounded window over this builder's bytes
+    /// without copying. The mutable half of the family had no `view()` until
+    /// Phase 5, because a view into a GROWABLE buffer is only safe once the
+    /// analyzer refuses to mutate the source while the view is live.
+    ///
+    /// That lock now exists: a `view()` on a named variable arms the same
+    /// per-source mutation lock an `iterator()` does (E5003), so appending to
+    /// or truncating this builder while a view over it is in scope is a
+    /// compile-time error rather than a stale window.
+    ///
+    /// What the lock does NOT cover is the view outliving this object — that
+    /// is gh #248, it predates this method, and it already applies to
+    /// `ByteBuffer.view()`.
+    METHOD view(int64 start, int64 length) RETURNS ByteBufferView {
+        REFERENCE binary[] temp =@ .data
+        ByteBufferView v := CREATE ByteBufferView(temp, start, length)
+        RETURN (v)
+    }
+
+    /// Index of the LAST occurrence of `needle`, pipe-XOR. Scans in place over
+    /// the backing rather than snapshotting to a ByteBuffer first — the same
+    /// choice `find` already makes here, and the one DynamicString.find still
+    /// does not. Once `view()` reaches the mutable classes this can forward to
+    /// ByteBufferView.lastIndexOf like the immutable peer does.
+    METHOD lastIndexOf(REFERENCE ByteBuffer needle) RETURNS (int64 position | STATUS status) {
+        int64 nl = needle->size()
+        int64 hl = .data.length
+        IF nl == 0 THEN {
+            position = hl
+            RETURN (position)
+        }
+        IF nl > hl THEN {
+            status = FAILURE("DynamicByteBuffer.lastIndexOf: needle longer than buffer")
+            RETURN (status)
+        }
+        int64 start = hl - nl
+        WHILE start >= 0 DO {
+            boolean hit = TRUE
+            int64 k = 0
+            WHILE hit AND (k < nl) DO {
+                IF .data[start + k] != needle[k] THEN { hit = FALSE }
+                k = k + 1
+            }
+            IF hit THEN {
+                position = start
+                RETURN (position)
+            }
+            start = start - 1
+        }
+        status = FAILURE("DynamicByteBuffer.lastIndexOf: needle not found")
+        RETURN (status)
+    }
+
+    /// Index of the first byte that IS a member of `set`, pipe-XOR.
+    METHOD find_first_of(REFERENCE ByteBuffer set) RETURNS (int64 position | STATUS status) {
+        int64 sl = set->size()
+        boolean foundIt = FALSE
+        LABEL finishedLoop {
+            FOR i = 0 UNTIL .data.length {
+                binary c = .data[i]
+                FOR j = 0 UNTIL sl {
+                    IF c == set[j] THEN {
+                        position = i
+                        foundIt = TRUE
+                        BREAK finishedLoop
+                    }
+                }
+            }
+        }
+        IF (foundIt) {
+            RETURN (position)
+        }
+        status = FAILURE("DynamicByteBuffer.find_first_of: no set member found")
+        RETURN (status)
+    }
+
+    /// Index of the first byte that is NOT a member of `set`, pipe-XOR.
+    METHOD find_first_not_of(REFERENCE ByteBuffer set) RETURNS (int64 position | STATUS status) {
+        int64 sl = set->size()
+        FOR i = 0 UNTIL .data.length {
+            binary c = .data[i]
+            boolean member = FALSE
+            FOR j = 0 UNTIL sl {
+                IF c == set[j] THEN { member = TRUE }
+            }
+            IF NOT member THEN {
+                position = i
+                RETURN (position)
+            }
+        }
+        status = FAILURE("DynamicByteBuffer.find_first_not_of: every byte is a set member")
+        RETURN (status)
+    }
+
+    /// A NEW ByteBuffer holding this buffer's bytes followed by `other`'s.
+    /// Pure: this buffer is unchanged. The mutating sibling is `append`.
+    METHOD concat(REFERENCE ByteBuffer other) RETURNS ByteBuffer {
+        int64 myLen = .data.length
+        int64 otherLen = other->size()
+        binary[] joined := CREATE(myLen + otherLen)
+        FOR i = 0 UNTIL myLen {
+            binary c = .data[i]
+            joined[i] = c
+        }
+        FOR j = 0 UNTIL otherLen {
+            binary c = other[j]
+            joined[myLen + j] = c
+        }
+        ByteBuffer result := CREATE ByteBuffer(joined,joined.length)
+        RETURN (result)
+    }
+
+    /// Pad the FRONT with `padByte` until the buffer is `targetLength` long.
+    /// Already at or above the target is SUCCESS and a no-op. `int64` rather
+    /// than the `uint64` DynamicString still uses — the sign split across these
+    /// two classes is normalised in Phase 2, and a new method should not be
+    /// born on the wrong side of it.
+    MODIFY METHOD padStart(int64 targetLength, binary padByte) RETURNS (STATUS status) {
+        int64 cur = .data.length
+        IF targetLength <= cur THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        int64 need = targetLength - cur
+        // Shift right by `need` via HWM-extend writes, high index first so a
+        // slot is read before it is overwritten — the same reverse walk
+        // `prepend` uses for a single byte.
+        int64 i = cur - 1
+        WHILE i >= 0 DO {
+            .data[i + need] = .data[i]
+            i = i - 1
+        }
+        FOR k = 0 UNTIL need {
+            .data[k] = padByte
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Pad the END with `padByte` until the buffer is `targetLength` long.
+    MODIFY METHOD padEnd(int64 targetLength, binary padByte) RETURNS (STATUS status) {
+        int64 cur = .data.length
+        IF targetLength <= cur THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        FOR k = cur UNTIL targetLength {
+            .data[k] = padByte
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Backing-maintenance helpers. The `binary[512+]` storage exposes only
+    /// the minimal value-array surface, so these do the work over `.data[i]` / `.data.length`
+    /// / `.data->remove`.
+    PRIVATE MODIFY METHOD dataTruncate(int64 n) {
+        WHILE .data.length > n DO {
+            $? = .data->remove(.data.length - 1)
+        }
+    }
+
+
+    /// Replace every occurrence of `needle` with `replacement`. Empty
+    /// needle returns FAILURE (avoids infinite-substitution).
+    MODIFY METHOD replace(REFERENCE ByteBuffer needle, REFERENCE ByteBuffer replacement) RETURNS (STATUS status) {
+        IF needle->size() == 0 THEN {
+            status = FAILURE("DynamicByteBuffer.replace: needle must be non-empty")
+            RETURN (status)
+        }
+
+        int64 needleLen = needle->size()
+        int64 replLen = replacement->size()
+        int64 n = .data.length
+
+        // Quick out — if needle longer than receiver, no matches possible.
+        IF needleLen > n THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+
+        // Build the result in a scratch DynamicByteBuffer. Pre-reserve to
+        // current size; storage covers ≤512-byte cases without heap traffic.
+        DynamicByteBuffer scratch := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            // Try to match needle at position i (only if room remains).
+            boolean match = FALSE
+            IF (i + needleLen) <= n THEN {
+                match = TRUE
+                FOR j = 0 UNTIL needleLen {
+                    binary a = .data[i + j]
+                    binary b = needle[j]
+                    IF a != b THEN {
+                        match = FALSE
+                        BREAK
+                    }
+                }
+            }
+            IF match THEN {
+                FOR k = 0 UNTIL replLen {
+                    binary rb = replacement[k]
+                    STATUS aps = scratch->append(rb)
+                    IF aps IS FAILURE THEN { 
+                       // TO-DO - FIX THIS
+                    }
+                }
+                i = i + needleLen
+            }
+            ELSE {
+                binary cur = .data[i]
+                STATUS aps = scratch->append(cur)
+                IF aps IS FAILURE THEN { 
+                     // TO-DO - FIX THIS
+                }
+                i = i + 1
+            }
+        }
+
+        // Copy scratch back into receiver: clear, then byte-loop append.
+        .data->clear()
+        int64 m = scratch.data.length
+        FOR p = 0 UNTIL m {
+            binary c = scratch.data[p]
+            .data[.data.length] = c
+        }
+
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// BRIDGE OUT — explicit snapshot to immutable ByteBuffer
+
+    METHOD toByteBuffer() RETURNS ByteBuffer {
+        // Single bulk memcpy of the storage into a plain binary[] (copyTo
+        // reserves + memcpys + sets the length across the INLINE boundary).
+        binary[] snapshot := CREATE(.data.length)
+        .data->copyTo(snapshot, .data.length)
+        ByteBuffer result := CREATE ByteBuffer(snapshot,snapshot.length)
+        RETURN (result)
+    }
+
+    // No `toString()` here for the same topo-cycle reason called out
+    // on `ByteBuffer`. The canonical render lives in `Convert->toHex`
+    // (Formatter uses that as its HEX_SPACED default render).
+
+}

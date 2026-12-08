@@ -1,0 +1,104 @@
+// WebSocketClient.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A WebSocket client over plain TCP (design §8): connect upgrades one
+// connection at a path, then frames go out masked and come in unmasked. One
+// thread owns a client, so its methods are ordinary MODIFY methods.
+//
+// The upgraded connection is a WebSocketLink, which SecureWebSocketClient
+// shares (gh #519 keeps the two from sharing a parent below Client).
+CLASS WebSocketClient EXTENDS Client {
+    PRIVATE String origin           // sent as the Origin header; "" sends none
+    PRIVATE WebSocketLink link      // the upgraded connection; EMPTY until connect succeeds
+
+    // Before connect: the Origin header to send.
+    MODIFY METHOD setOrigin(REFERENCE String origin) {
+        .origin := DUPLICATE origin
+    }
+
+    // Opens the connection and upgrades it at path: a random 16-byte key, and
+    // the server's Sec-WebSocket-Accept checked against it. A refusal is a
+    // FAILURE naming its status ("refused 404").
+    MODIFY METHOD connect(REFERENCE String path) RETURNS STATUS {
+        IF openConnection() THEN {
+            Connection c := $RETURNED
+            WebSocketLink opened := CREATE WebSocketLink(c)
+            STATUS upgraded = opened->upgrade(hostHeader(), path, .origin)
+            IF upgraded IS FAILURE THEN { RETURN (upgraded) }
+            .link := opened
+            RETURN (SUCCESS)
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+    }
+
+    // One text message, masked; FAILURE("not connected") before connect.
+    MODIFY METHOD sendText(REFERENCE String s) RETURNS STATUS {
+        IF .link IS VALID THEN { RETURN (.link->sendText(s)) }
+        RETURN (FAILURE("not connected"))
+    }
+
+    // One binary message, masked; FAILURE("not connected") before connect.
+    MODIFY METHOD sendBinary(ByteBuffer b) RETURNS STATUS {
+        IF .link IS VALID THEN { RETURN (.link->sendBinary(b)) }
+        RETURN (FAILURE("not connected"))
+    }
+
+    // A ping carrying payload, clipped to the 125 bytes a control frame
+    // allows; receive counts the pong, as pongsSeen shows.
+    MODIFY METHOD ping(ByteBuffer payload) RETURNS STATUS {
+        IF .link IS VALID THEN { RETURN (.link->ping(payload)) }
+        RETURN (FAILURE("not connected"))
+    }
+
+    // The next data message, waiting at most timeoutMillis. A ping is
+    // answered and a pong counted on the way; a close from the server is
+    // echoed and is a FAILURE naming its code ("closed 1001").
+    MODIFY METHOD receive(int32 timeoutMillis) RETURNS (WebSocketMessage m | STATUS s) {
+        IF .link IS VALID THEN {
+            IF .link->receive(timeoutMillis) THEN {
+                m := $RETURNED
+                RETURN (m)
+            }
+            ELSE {
+                s = FAILURE($ERR_MESSAGE)
+                RETURN (s)
+            }
+        }
+        s = FAILURE("not connected")
+        RETURN (s)
+    }
+
+    // Sends a close frame and waits for the server's; lastCloseCode() is then the code it sent back.
+    MODIFY METHOD close(int32 code, REFERENCE String reason) RETURNS STATUS {
+        IF .link IS VALID THEN { RETURN (.link->close(code, reason)) }
+        RETURN (FAILURE("not connected"))
+    }
+
+    // The code of the last close frame the server sent; 0 before any.
+    METHOD lastCloseCode() RETURNS int32 {
+        IF .link IS VALID THEN { RETURN (.link->lastCloseCode()) }
+        RETURN (0)
+    }
+
+    // Every pong the server has sent.
+    METHOD pongsSeen() RETURNS int32 {
+        IF .link IS VALID THEN { RETURN (.link->pongsSeen()) }
+        RETURN (0)
+    }
+
+    INIT(REFERENCE String host, int32 port) {
+        SUPER(host, port, CREATE PlainTransport())
+        .origin = ""
+        .link := EMPTY
+    }
+
+    // Fills Client's slot; hostHeader leaves out port 80.
+    PROTECTED METHOD scheme() RETURNS String {
+        RETURN ("ws")
+    }
+}

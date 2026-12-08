@@ -1,0 +1,14 @@
+// DataSource.ev — the read side of the Strategy pair (DESIGN §7.2): a
+// construct-or-fail FACTORY. `read()` yields a frame only on success; a missing
+// file / parse failure / duplicate-header rejection flows through STATUS. One
+// source per format-family — CsvOptions carries the dialect, so CSV/TSV/any *SV
+// is one CsvSource; a new format is a new implementer, no DataFrame change.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Data
+
+INTERFACE DataSource {
+    METHOD read() RETURNS (DataFrame f | STATUS s)
+}

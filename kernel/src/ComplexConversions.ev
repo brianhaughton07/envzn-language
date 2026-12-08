@@ -1,0 +1,177 @@
+/*
+ ComplexConversions.ev — CONVERSIONS host for the `complex` primitive.
+ Owns text rendering, the fallible extraction back to a real, and the door in
+ from a fixed-width real.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+CONVERSIONS ComplexConversions {
+
+    /// complex INTO String — canonical `(a + bim)`, sign-aware on the imaginary
+    /// part: a negative imaginary renders `(a - bim)` (the magnitude after the
+    /// `-`), not `(a + -bim)`. The real part renders via `number INTO String`
+    /// (host→host topo edge orders the number host first) and keeps its own sign
+    /// (`(-3 + 4im)`). The imaginary sign is read off the `number`'s tagged union
+    /// directly (the number `==`/`-` desugar is unavailable inside a CONVERSIONS
+    /// body), then the magnitude renders per the subtype.
+    /// It builds its text in a DynamicString, not a format call: a format call is
+    /// Formatter's, and Formatter renders a `complex` through this operator, so a
+    /// CONVERSIONS body (inline in its header) cannot depend on it.
+    OPERATOR INTO (FROM complex v) RETURNS String {
+        String realStr := v.re INTO String
+        String sep := " + "
+        String imagStr := ""
+        IF (v.imag.tag == NumberKind.INTEGER) {
+            int64 iv = v.imag.store.i
+            IF (iv < NumericLimits.INT64_ZERO) {
+                sep := " - "
+                int64 imag = NumericLimits.INT64_ZERO - iv
+                imagStr := imag INTO String
+            }
+            ELSE {
+                imagStr := iv INTO String
+            }
+        }
+        ELSE {
+            float64 fv = v.imag.store.f
+            IF (fv < NumericLimits.FLOAT64_ZERO) {
+                sep := " - "
+                float64 imag = NumericLimits.FLOAT64_ZERO - fv
+                imagStr := imag INTO String
+            }
+            ELSE {
+                imagStr := fv INTO String
+            }
+        }
+        DynamicString out := CREATE DynamicString(realStr->length() + imagStr->length() + 6)
+        out->append("(")
+        out->append(realStr)
+        out->append(sep)
+        out->append(imagStr)
+        out->append("im)")
+        RETURN (out->toString())
+    }
+
+    /// complex INTO float64 — lossless-FALLIBLE: a complex is a real only when its
+    /// imaginary part is zero, so this succeeds IFF imag == 0 and fails into the
+    /// IF/ELSE pipe-XOR otherwise (never silently drops a nonzero imaginary part).
+    /// The zero test reads the imaginary `number`'s tagged union directly (the
+    /// number `==` desugar is unavailable inside a CONVERSIONS body).
+    OPERATOR INTO (FROM complex v) RETURNS (float64 value | STATUS status) {
+        boolean imagZero = FALSE
+        IF (v.imag.tag == NumberKind.INTEGER) {
+            IF (v.imag.store.i == NumericLimits.INT64_ZERO) {
+                imagZero = TRUE
+            }
+        }
+        ELSE {
+            IF (v.imag.store.f == NumericLimits.FLOAT64_ZERO) {
+                imagZero = TRUE
+            }
+        }
+        IF NOT imagZero THEN {
+            status = FAILURE("complex INTO float64: nonzero imaginary part — not a real value")
+            RETURN (status)
+        }
+        value = v.re INTO float64
+        RETURN (value)
+    }
+
+    /// complex INTO number — lossless-FALLIBLE, the direct mirror of the float64
+    /// extraction above and the explicit route out of `complex` that the implicit
+    /// form is refused for. A complex is a number only when its imaginary part is
+    /// zero, so this succeeds IFF imag == 0 and fails into the pipe-XOR otherwise,
+    /// never silently dropping a nonzero imaginary part. `INTO`, not `AS`, because
+    /// the keyword answers LOSS and the return shape answers FALLIBILITY (I.D.viii(d)):
+    /// once the imaginary part is known zero the real `number` transfers EXACTLY —
+    /// number to number, no rounding, no reinterpretation. Where the float64 sibling
+    /// still converts (`v.re INTO float64`), this one only hands the value over.
+    OPERATOR INTO (FROM complex v) RETURNS (number value | STATUS status) {
+        boolean imagZero = FALSE
+        IF (v.imag.tag == NumberKind.INTEGER) {
+            IF (v.imag.store.i == NumericLimits.INT64_ZERO) {
+                imagZero = TRUE
+            }
+        }
+        ELSE {
+            IF (v.imag.store.f == NumericLimits.FLOAT64_ZERO) {
+                imagZero = TRUE
+            }
+        }
+        IF NOT imagZero THEN {
+            status = FAILURE("complex INTO number: nonzero imaginary part — not a real value")
+            RETURN (status)
+        }
+        value = v.re
+        RETURN (value)
+    }
+
+    // ── the door in: a fixed-width real INTO complex ──────────────────────────
+    //
+    // A fixed-width real landing in a `complex` slot is a crossing into a value
+    // class, so it is written `x INTO complex` (I.D.i(b.iv); Brian, 2026-11-01):
+    // total, giving `complex(value, 0)`. The real widens into `number` (implicit),
+    // and `number` crosses into `complex` implicitly, because a complex's real
+    // part IS a `number` (ruling (a), 2026-11-02). `int128`, `uint128` and
+    // `uint64` have no door of their own: they are written `x AS number` first
+    // (ruling (b)), since a `number` cannot hold every one of their values.
+
+    OPERATOR INTO (FROM int8 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM int16 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM int32 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM int64 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM uint8 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM uint16 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM uint32 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM float32 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+
+    OPERATOR INTO (FROM float64 v) RETURNS complex {
+        number re = v
+        complex c = re
+        RETURN (c)
+    }
+}

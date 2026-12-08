@@ -1,0 +1,289 @@
+// CleanupPipeline.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// CleanupPipeline.ev — the Step-1 contacts clean, ported from DataPipeline's
+// `cleanup-alternate.ev` (the executable spec) onto the shipped Data API, and
+// reconciled against the original Python `cleanup.py` (Adaptivity/BDwork). Same
+// output CSV (byte-exact acceptance), adapted idioms: kernel `toUpper`/`toLower`
+// (the spec's `toUpperCase`/`toLowerCase` don't exist), title-case via a
+// DynamicString (String is immutable), helper methods reached from the
+// expression/row lambdas.
+//
+// Reconciled with cleanup.py (2026-07-22):
+//   • shout test is now LETTERS-ONLY (Python `len(letters) >= 3`), so
+//     punctuated all-caps tokens under 3 letters — "DR.", "MR.", "U.S." — are
+//     left alone. Previously the full token length was used, which title-cased
+//     them incorrectly on real data.
+//   • the console diagnostics the port had dropped are restored: the pre-clean
+//     name-anomaly scan (blank / parenthetical / ALL-CAPS / single-initial /
+//     special-char counts), the recovered/rebuilt counts, and the single-initial
+//     review warning with the matching rows listed (the `df.loc[mask, name_cols]`
+//     display, expressed as a filtered FOR-IN over the immutable frame).
+// None of the diagnostics affect the output CSV.
+//
+// Pipeline: read → normalizeHeaders → dropDuplicateColumns → requireValues →
+// dropEmptyColumns → [name anomaly scan] → cols(names)->replace(parens)->map(deShout)
+// → withColumn (recoverFirst / recoverFull) → [counts + single-initial flag] → write.
+MODULE datatest
+
+CLASS CleanupPipeline {
+
+    /// Read `inputPath`, run the clean, write `outputPath`. FAILURE on I/O error.
+    METHOD run(REFERENCE String inputPath, REFERENCE String outputPath) RETURNS STATUS {
+        Data::CsvSource source := CREATE Data::CsvSource(inputPath)
+        IF source->read() THEN {
+            Data::DataFrame rawData := $RETURNED
+
+            String[] requiredCols
+            requiredCols[0] := "work_email"
+            requiredCols[1] := "linkedin_profile"
+            Data::DataFrame shaped := rawData->normalizeHeaders()->dropDuplicateColumns()->requireValues(requiredCols)->dropEmptyColumns()
+
+            // Pre-normalization anomaly scan (console-only; the raw names still
+            // carry parens / ALL-CAPS here, which is exactly what it reports).
+            scanNames(shaped)
+
+            // Name normalization: one fused expression over the three name
+            // columns — strip the "(nickname)" (vectorised regex) then de-SHOUT
+            // each cell (per-cell word logic, the ->map escape hatch).
+            Regex::Regex parenRe := CREATE Regex::Regex("\\s*\\([^)]*\\)", "")
+            String[] nameCols
+            nameCols[0] := "first_name"
+            nameCols[1] := "last_name"
+            nameCols[2] := "full_name"
+            Data::ColumnExpr[] nameExprs
+            nameExprs[0] := shaped->cols(nameCols)->replace(parenRe, "")->map(LAMBDA c: deShout(c))
+            Data::DataFrame named := shaped->with(nameExprs)
+
+            // Pre-recover blank counts (for the recovered/rebuilt report below).
+            int64 firstBlankBefore = named->textColumn("first_name")->blankCount()
+            int64 fullBlankBefore = named->textColumn("full_name")->blankCount()
+
+            // Cross-column recovery: conditional per-row logic — row lambdas.
+            Data::DataFrame cleaned := named->withColumn("first_name", LAMBDA r1: recoverFirst(r1))->withColumn("full_name", LAMBDA r2: recoverFull(r2))
+
+            int64 recovered = firstBlankBefore - cleaned->textColumn("first_name")->blankCount()
+            IF recovered > 0 THEN {
+                printline(("recovered $1 blank first_name value(s) from full_name")->format(recovered))
+            }
+            IF fullBlankBefore > 0 THEN {
+                printline(("rebuilt $1 blank full_name value(s) from first_name + last_name")->format(fullBlankBefore))
+            }
+
+            // Flag any remaining single-initial first names for manual review.
+            flagInitials(cleaned)
+
+            Data::CsvSink sink := CREATE Data::CsvSink(outputPath)
+            RETURN (sink->write(cleaned))
+        }
+        RETURN (FAILURE("cleanup: read failed"))
+    }
+
+    // ── Diagnostics (console-only; do not affect the output CSV) ─────────────
+
+    /// Pre-normalization anomaly report over the name columns, mirroring
+    /// cleanup.py's `run_name_diagnostics`: per column, the count of blank,
+    /// parenthetical, ALL-CAPS-word, single-initial, and special-char cells.
+    PRIVATE METHOD scanNames(REFERENCE Data::DataFrame t) {
+        String[] nameCols
+        nameCols[0] := "first_name"
+        nameCols[1] := "last_name"
+        nameCols[2] := "full_name"
+        printline("name anomaly scan:")
+        int64 ci = 0
+        WHILE ci < nameCols.length DO {
+            REFERENCE String name =@ nameCols[ci]
+            IF t->hasColumn(name) THEN {
+                REFERENCE Data::TextColumn col =@ t->textColumn(name)
+                int64 blanks := col->blankCount()
+                int64 parens := col->countWhere(LAMBDA cell: hasParen(cell->toString()))
+                int64 caps := col->countWhere(LAMBDA cell: cellHasShout(cell->toString()))
+                int64 inits := col->countWhere(LAMBDA cell: isInitial(cell->toString()))
+                int64 special := col->countWhere(LAMBDA cell: hasSpecial(cell->toString()))
+                printline(("  $1$: $2 blank, $3 parenthetical, $4 ALL-CAPS, $5 single-initial, $6 special-char")->format(
+                    name, blanks, parens, caps, inits, special))
+            }
+            ci = ci + 1
+        }
+    }
+
+    /// Warn about any first_name that is still a bare initial ("J."), and list
+    /// the offending rows' name columns — the Python `df.loc[abbrev_mask,
+    /// name_cols].to_string()` display, expressed as a filtered walk over the
+    /// immutable frame (the masked *read* case of `.loc`).
+    PRIVATE METHOD flagInitials(REFERENCE Data::DataFrame t) {
+        IF t->hasColumn("first_name") THEN {
+            REFERENCE Data::TextColumn col =@ t->textColumn("first_name")
+            int64 flagged := col->countWhere(LAMBDA cell: isInitial(cell->toString()))
+            IF flagged > 0 THEN {
+                printline(("WARNING: $1 row(s) have a single-initial first_name — review by hand:")->format(flagged))
+                // Masked-read display. `FOR row IN t` mis-lowers when `t` is a
+                // REFERENCE DataFrame param (envzn-internals #143), so walk by index.
+                int64 n := col->length()
+                int64 ri = 0
+                WHILE ri < n DO {
+                    String fn := col->get(ri)
+                    IF isInitial(fn) THEN {
+                        printline(("  $1 | $2 | $3")->format(
+                            fn, cellAt(t, "last_name", ri), cellAt(t, "full_name", ri)))
+                    }
+                    ri = ri + 1
+                }
+            }
+        }
+    }
+
+    /// The cell text at `colName`/`i`, or "" if the column is absent — lets the
+    /// single-initial display tolerate a missing last_name/full_name.
+    PRIVATE METHOD cellAt(REFERENCE Data::DataFrame t, REFERENCE String colName, int64 i) RETURNS String {
+        IF t->hasColumn(colName) THEN {
+            REFERENCE Data::TextColumn c =@ t->textColumn(colName)
+            RETURN (c->get(i))
+        }
+        RETURN ("")
+    }
+
+    // ── per-cell / per-row helpers (the lambda escape hatch) ─────────────────
+
+    /// De-SHOUT a name cell: title-case any all-uppercase word of 3+ letters,
+    /// leaving mixed-case words ("McDonald", "Bob") and short tokens ("J.")
+    /// untouched.
+    PRIVATE METHOD deShout(REFERENCE DynamicString cell) RETURNS DynamicString {
+        String flat := cell->toString()
+        String trimmed := flat->trim()
+        String[] words := trimmed->split(" ")
+        DynamicString out := CREATE DynamicString("")
+        int64 i = 0
+        WHILE i < words.length DO {
+            IF i > 0 THEN {
+                STATUS sa = out->append(" ")
+                IF sa IS FAILURE THEN { }
+            }
+            String w := words[i]->clone()
+            IF isShout(w) THEN {
+                DynamicString wd := CREATE DynamicString(w)
+                STATUS st = wd->toTitleCase()
+                IF st IS FAILURE THEN { }
+                STATUS sb = out->append(wd->toString())
+                IF sb IS FAILURE THEN { }
+            }
+            ELSE {
+                STATUS sc = out->append(w)
+                IF sc IS FAILURE THEN { }
+            }
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// A word is "shouting" when it has 3+ ALPHABETIC characters and none of
+    /// them is lower-case. Faithful to Python `fix_caps_words`: the length test
+    /// counts letters only (`len(letters) >= 3`), NOT the full token length —
+    /// so "DR.", "MR.", "U.S." (2 letters) are left alone.
+    PRIVATE METHOD isShout(REFERENCE String word) RETURNS boolean {
+        int64 letters = 0
+        boolean anyLower = FALSE
+        int64 i = 0
+        WHILE i < word->length() DO {
+            char32 c = word[i]
+            IF CharClassifier.isAlpha(c) THEN {
+                letters = letters + 1
+                IF CharClassifier.isLower(c) THEN {
+                    anyLower = TRUE
+                }
+            }
+            i = i + 1
+        }
+        RETURN ((letters >= 3) AND (NOT anyLower))
+    }
+
+    /// TRUE if any whitespace-separated word in the cell is a shout (Python
+    /// `has_caps_word`). Splits first, so "Laura WILLIAMS" reports its ALL-CAPS
+    /// word rather than testing the whole cell.
+    PRIVATE METHOD cellHasShout(REFERENCE String s) RETURNS boolean {
+        String trimmed := s->trim()
+        String[] words := trimmed->split(" ")
+        int64 i = 0
+        WHILE i < words.length DO {
+            IF isShout(words[i]) THEN {
+                RETURN (TRUE)
+            }
+            i = i + 1
+        }
+        RETURN (FALSE)
+    }
+
+    /// TRUE if the cell contains a parenthetical ("(") — Python `contains(r'\(')`.
+    PRIVATE METHOD hasParen(REFERENCE String s) RETURNS boolean {
+        RETURN (s->contains("("))
+    }
+
+    /// TRUE if the trimmed cell is a bare initial: one upper-case letter,
+    /// optionally followed by a period. Python `^[A-Z]\.?\s*$` over the strip.
+    PRIVATE METHOD isInitial(REFERENCE String s) RETURNS boolean {
+        String t := s->trim()
+        IF t->length() == 1 THEN {
+            RETURN (CharClassifier.isUpper(t[0]))
+        }
+        IF t->length() == 2 THEN {
+            RETURN (CharClassifier.isUpper(t[0]) AND (t[1] == '.'))
+        }
+        RETURN (FALSE)
+    }
+
+    /// TRUE if the cell has any char outside [A-Za-z], whitespace, '.', ''', '-'
+    /// — Python `contains(r"[^A-Za-z\s\.\'\-]")`.
+    PRIVATE METHOD hasSpecial(REFERENCE String s) RETURNS boolean {
+        int64 i = 0
+        WHILE i < s->length() DO {
+            char32 c = s[i]
+            boolean allowed = CharClassifier.isAlpha(c) OR CharClassifier.isSpace(c) OR (c == '.') OR (c == '\'') OR (c == '-')
+            IF NOT allowed THEN {
+                RETURN (TRUE)
+            }
+            i = i + 1
+        }
+        RETURN (FALSE)
+    }
+
+    /// If first_name is blank, recover it from the first word of full_name.
+    PRIVATE METHOD recoverFirst(REFERENCE Data::Row row) RETURNS DynamicString {
+        IF NOT row->isBlank("first_name") THEN {
+            DynamicString keep := CREATE DynamicString(row->text("first_name"))
+            RETURN (keep)
+        }
+        String full := row->text("full_name")
+        String trimmed := full->trim()
+        String[] parts := trimmed->split(" ")
+        IF parts.length > 0 THEN {
+            String p0 := parts[0]->clone()
+            DynamicString first := CREATE DynamicString(p0)
+            RETURN (first)
+        }
+        DynamicString fallback := CREATE DynamicString(row->text("first_name"))
+        RETURN (fallback)
+    }
+
+    /// If full_name is blank, rebuild it from first_name + last_name.
+    PRIVATE METHOD recoverFull(REFERENCE Data::Row row) RETURNS DynamicString {
+        IF NOT row->isBlank("full_name") THEN {
+            DynamicString keep := CREATE DynamicString(row->text("full_name"))
+            RETURN (keep)
+        }
+        DynamicString full := CREATE DynamicString(row->text("first_name"))
+        IF NOT row->isBlank("last_name") THEN {
+            IF NOT row->isBlank("first_name") THEN {
+                STATUS s1 = full->append(" ")
+                IF s1 IS FAILURE THEN { }
+            }
+            STATUS s2 = full->append(row->text("last_name"))
+            IF s2 IS FAILURE THEN { }
+        }
+        STATUS s3 = full->trim()
+        IF s3 IS FAILURE THEN { }
+        RETURN (full)
+    }
+}

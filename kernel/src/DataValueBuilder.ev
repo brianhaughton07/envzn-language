@@ -1,0 +1,201 @@
+/*
+ DataValueBuilder.ev — the document Serializer backend. Receives a flat event
+ stream (put-scalar / beginArray / putKey / beginObject / ...) and builds a
+ DataValue document. The DOM-materialise side of serialization:
+ `x->serialize(builder)` yields `x` as a DataValue.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The document Serializer backend (ported from benchmarks/s09_json/envzn_newJson,
+/// serde-explicit-codecs design §6).
+///
+/// No frame object per container: one shared scratch stack. A container notes its
+/// base; its children are pushed as they arrive (array: one entry per element;
+/// object: key id, value); at its end they pop back into the document's pools —
+/// last first, so each lands at its final slot — until the scratch is back at base.
+///
+/// The typed events (`putInt64` / `putUint64` / `putFloat64`) store their node
+/// directly, and the byte events (`putStringBytes` / `putKeyBytes`) copy their window
+/// straight into the document's pools; the String forms encode to UTF-8 first.
+///
+/// `result()` hands back a copy and keeps the builder; `takeResult()` MOVES the
+/// document out and leaves the builder empty.
+FINAL CLASS DataValueBuilder IMPLEMENTS Serializer {
+    INTERNAL DataValue doc
+    INTERNAL int64[] scratch
+    INTERNAL int64[] frames          // scratch base of each open container
+    INTERNAL boolean hasRoot
+    INTERNAL binary[] keyTmp         // putKey(String)'s UTF-8, before interning
+
+    INIT() {
+        .doc := CREATE DataValue()
+        .scratch := CREATE(1024)
+        .frames := CREATE(64)
+        .hasRoot = FALSE
+        .keyTmp := CREATE(64)
+    }
+
+    // Pre-sized for about `sizeHint` bytes of JSON text (see DataValue.INIT(int64)).
+    INIT(int64 sizeHint) {
+        .doc := CREATE DataValue(sizeHint)
+        .scratch := CREATE(1024)
+        .frames := CREATE(64)
+        .hasRoot = FALSE
+        .keyTmp := CREATE(64)
+    }
+
+    // A finished value: the document root, or the next child of the open container.
+    PRIVATE MODIFY METHOD emit(int64 v) {
+        IF .frames.length == 0 THEN {
+            .doc->setRoot(v)
+            .hasRoot = TRUE
+        }
+        ELSE { .scratch[.scratch.length] = v }
+    }
+
+    PRIVATE MODIFY METHOD popScratch() RETURNS int64 {
+        RETURN (.scratch->remove(.scratch.length - 1))
+    }
+
+    // The typed number events store their node directly: no `number` is built.
+    MODIFY METHOD putInt64(int64 v) RETURNS STATUS {
+        emit(.doc->addNode(DataNodeKind.JINT, v, 0, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    // A uint64 that fits int64 is a JINT, so the node kind depends on the value, never
+    // on which event carried it; past INT64_MAX it is a JUINT, its bits in `p`.
+    MODIFY METHOD putUint64(uint64 v) RETURNS STATUS {
+        IF (v AS int64) THEN {
+            int64 i = $RETURNED
+            emit(.doc->addNode(DataNodeKind.JINT, i, 0, 0.0))
+            RETURN (SUCCESS)
+        }
+        emit(.doc->addNode(DataNodeKind.JUINT, NumericUtilities.toInt64(v), 0, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putFloat64(float64 v) RETURNS STATUS {
+        emit(.doc->addNode(DataNodeKind.JFLT, 0, 0, v))
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putNull() RETURNS STATUS {
+        emit(.doc->addNode(DataNodeKind.JNULL, 0, 0, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putBool(boolean v) RETURNS STATUS {
+        int64 b = 0
+        IF v THEN { b = 1 }
+        emit(.doc->addNode(DataNodeKind.JBOOL, b, 0, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    // The rest of the tower: a boxed number lands as the node its arm names.
+    MODIFY METHOD putNumber(number v) RETURNS STATUS {
+        IF v->kind() == NumberKind.INTEGER THEN {
+            IF (v AS int64) THEN {
+                int64 got = $RETURNED
+                RETURN (putInt64(got))
+            }
+        }
+        IF v->kind() == NumberKind.UNSIGNED THEN {
+            IF (v AS uint64) THEN {
+                uint64 got2 = $RETURNED
+                RETURN (putUint64(got2))
+            }
+        }
+        RETURN (putFloat64(v INTO float64))
+    }
+
+    MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        int64 at = .doc->addBytes(src, off, len)
+        emit(.doc->addNode(DataNodeKind.JSTR, at, len, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS {
+        .keyTmp->clear()
+        TextEncoding.appendUTF8(.keyTmp, v, 0, v->length())
+        RETURN (putStringBytes(.keyTmp, 0, .keyTmp.length))
+    }
+
+    MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: putKey with no frame")) }
+        int64 id = .doc->internKey(src, off, len)
+        .scratch[.scratch.length] = id
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS {
+        .keyTmp->clear()
+        TextEncoding.appendUTF8(.keyTmp, key, 0, key->length())
+        RETURN (putKeyBytes(.keyTmp, 0, .keyTmp.length))
+    }
+
+    MODIFY METHOD beginArray() RETURNS STATUS {
+        .frames[.frames.length] = .scratch.length
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD beginObject() RETURNS STATUS {
+        .frames[.frames.length] = .scratch.length
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD endArray() RETURNS STATUS {
+        IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: end with no frame")) }
+        int64 base = .frames->remove(.frames.length - 1)
+        int64 n = .scratch.length - base
+        int64 first = .doc->itemsEnd()
+        FOR (int64 k = n - 1; k >= 0; k--) {
+            int64 v = popScratch()
+            .doc->setItem(first + k, v)
+        }
+        emit(.doc->addNode(DataNodeKind.JARR, first, n, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD endObject() RETURNS STATUS {
+        IF .frames.length == 0 THEN { RETURN (FAILURE("DataValueBuilder: end with no frame")) }
+        int64 base = .frames->remove(.frames.length - 1)
+        int64 n = (.scratch.length - base) / 2
+        int64 first = .doc->membersEnd()
+        FOR (int64 k = n - 1; k >= 0; k--) {
+            int64 val = popScratch()
+            int64 id = popScratch()
+            .doc->setMember(first + k, id, val)
+        }
+        emit(.doc->addNode(DataNodeKind.JOBJ, first, n, 0.0))
+        RETURN (SUCCESS)
+    }
+
+    // The live surface: result() hands back a copy; takeResult() MOVES the document out
+    // (the builder dies with the call, so a copy would be a full-document clone for nothing).
+    METHOD result() RETURNS (DataValue value | STATUS status) {
+        IF .hasRoot THEN {
+            value := .doc->clone()
+            RETURN (value)
+        }
+        status = FAILURE("DataValueBuilder: nothing built")
+        RETURN (status)
+    }
+
+    MODIFY METHOD takeResult() RETURNS (DataValue value | STATUS status) {
+        IF .hasRoot THEN {
+            value := .doc
+            .doc := CREATE DataValue()                 // small: the builder is done
+            .hasRoot = FALSE
+            RETURN (value)
+        }
+        status = FAILURE("DataValueBuilder: nothing built")
+        RETURN (status)
+    }
+}

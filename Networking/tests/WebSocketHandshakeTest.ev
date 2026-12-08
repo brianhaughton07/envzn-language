@@ -1,0 +1,124 @@
+// WebSocketHandshakeTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketHandshake
+ALIAS Networking::WebSocketOptions
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpHeader
+ALIAS Networking::HttpMethod
+
+// Unit tests for the server side of the opening handshake (RFC 6455 §4.2):
+// the accept key against RFC 6455's sample, and validate()'s answer for a
+// good upgrade request and for each way one can be wrong — 404 for another
+// path, 403 for an Origin not allowed, 400 for the rest.
+CLASS WebSocketHandshakeTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("WebSocket handshake: the accept key")
+        testTheAcceptKeyMatchesRfc6455(r)
+        r->beginSection("WebSocket handshake: validate")
+        testAGoodUpgradeIsAccepted(r)
+        testAnotherPathIs404(r)
+        testAMissingUpgradeIs400(r)
+        testVersion8Is400(r)
+        testAKeyThatIsNot16BytesIs400(r)
+        testAnOriginNotAllowedIs403(r)
+        testAnAllowedOriginIsAccepted(r)
+        testPostIs400(r)
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    // An upgrade request's headers; an empty value leaves that header out.
+    METHOD headers(REFERENCE String upgrade, REFERENCE String version, REFERENCE String key, REFERENCE String origin) RETURNS Array[HttpHeader] {
+        Array[HttpHeader] h := CREATE Array[HttpHeader]()
+        h->append(CREATE HttpHeader("Host", "127.0.0.1"))
+        IF NOT upgrade->isEmpty() THEN { h->append(CREATE HttpHeader("Upgrade", upgrade)) }
+        h->append(CREATE HttpHeader("Connection", "Upgrade"))
+        IF NOT key->isEmpty() THEN { h->append(CREATE HttpHeader("Sec-WebSocket-Key", key)) }
+        IF NOT version->isEmpty() THEN { h->append(CREATE HttpHeader("Sec-WebSocket-Version", version)) }
+        IF NOT origin->isEmpty() THEN { h->append(CREATE HttpHeader("Origin", origin)) }
+        RETURN (h)
+    }
+
+    // An HTTP/1.1 request for path with headers h and no body.
+    METHOD request(HttpMethod m, REFERENCE String path, Array[HttpHeader] h) RETURNS HttpRequest {
+        HttpRequest req := CREATE HttpRequest(m, path, "HTTP/1.1", h, CREATE ByteBuffer())
+        RETURN (req)
+    }
+
+    // Options for path /chat; origin "" allows any.
+    METHOD options(REFERENCE String origin) RETURNS WebSocketOptions {
+        WebSocketOptions o := CREATE WebSocketOptions()
+        o->setPath("/chat")
+        IF NOT origin->isEmpty() THEN { o->allowOrigin(origin) }
+        RETURN (o)
+    }
+
+    // validate's answer for a GET of path with these headers, under options(allowed).
+    METHOD verdict(HttpMethod m, REFERENCE String path, Array[HttpHeader] h, REFERENCE String allowed) RETURNS int64 {
+        HttpRequest req := request(m, path, h)
+        WebSocketOptions o := options(allowed)
+        RETURN (WebSocketHandshake.validate(req, o) INTO int64)
+    }
+
+    // The Sec-WebSocket-Key from RFC 6455 §1.3.
+    METHOD sampleKey() RETURNS String {
+        RETURN ("dGhlIHNhbXBsZSBub25jZQ==")
+    }
+
+    // ── the accept key ───────────────────────────────────────────────────
+
+    METHOD testTheAcceptKeyMatchesRfc6455(MUTABLE REFERENCE evTest::TestRunner r) {
+        String accept := WebSocketHandshake.acceptKey(sampleKey())
+        r->expectString("RFC 6455's sample key accepts as s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    }
+
+    // ── validate ─────────────────────────────────────────────────────────
+
+    METHOD testAGoodUpgradeIsAccepted(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/chat", headers("websocket", "13", sampleKey(), ""), "")
+        r->expectInt("a good upgrade request is accepted (0)", v, 0)
+    }
+
+    METHOD testAnotherPathIs404(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/other", headers("websocket", "13", sampleKey(), ""), "")
+        r->expectInt("an upgrade at another path is 404", v, 404)
+    }
+
+    METHOD testAMissingUpgradeIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/chat", headers("", "13", sampleKey(), ""), "")
+        r->expectInt("a request with no Upgrade header is 400", v, 400)
+    }
+
+    METHOD testVersion8Is400(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/chat", headers("websocket", "8", sampleKey(), ""), "")
+        r->expectInt("Sec-WebSocket-Version: 8 is 400", v, 400)
+    }
+
+    METHOD testAKeyThatIsNot16BytesIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/chat", headers("websocket", "13", "c2hvcnQ=", ""), "")
+        r->expectInt("a key that decodes to 5 bytes, not 16, is 400", v, 400)
+    }
+
+    METHOD testAnOriginNotAllowedIs403(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/chat", headers("websocket", "13", sampleKey(), "https://evil.example"), "https://ok.example")
+        r->expectInt("an Origin not in allowedOrigins is 403", v, 403)
+    }
+
+    METHOD testAnAllowedOriginIsAccepted(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.GET, "/chat", headers("websocket", "13", sampleKey(), "https://ok.example"), "https://ok.example")
+        r->expectInt("an Origin in allowedOrigins is accepted (0)", v, 0)
+    }
+
+    METHOD testPostIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 v = verdict(HttpMethod.POST, "/chat", headers("websocket", "13", sampleKey(), ""), "")
+        r->expectInt("a POST upgrade is 400", v, 400)
+    }
+}

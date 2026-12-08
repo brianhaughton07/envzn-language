@@ -1,0 +1,21 @@
+/*
+ RandomError.ev — kernel error class for the Random surface. Thrown by
+ `SecureRandom` when OS entropy is unavailable, and by the generators on
+ a non-positive bound (`nextInt(bound <= 0)`).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Kernel error class for the Random surface. Thrown by `SecureRandom` when OS entropy is unavailable, and by the generators on a non-positive bound (`nextInt(bound <= 0)`).
+///
+/// Subclass of Error; adds no new fields.
+CLASS RandomError EXTENDS Error {
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

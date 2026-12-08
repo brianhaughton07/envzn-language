@@ -1,0 +1,16 @@
+{
+  "name": "regextest",
+  "version": "0.1.0",
+  "target": "executable",
+  "entrypoint": "regextest::Main::start",
+  "dependencies": [
+    {
+      "name": "Regex",
+      "path": "../"
+    },
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    }
+  ]
+}

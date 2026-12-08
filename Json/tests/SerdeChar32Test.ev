@@ -1,0 +1,64 @@
+// SerdeChar32Test.ev — the serdeChar32Smoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeChar32Smoke — serde 3E: the char32 (one-code-point string) cell.
+//
+// Merged into Json/tests from smokes_archived/serdeChar32Smoke as SerdeChar32Test.
+
+MODULE JsonTest
+
+CLASS SerdeChar32Test {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — char32 serialize (one-char string)")
+
+        char32 letter = 0x41 INTO char32
+        Grade g := CREATE Grade("exam", letter)
+        char32 f1 = 0x7A INTO char32
+        char32 f2 = 0x2A INTO char32
+        g->addFlag(f1)
+        g->addFlag(f2)
+
+        String expected = "{\"name\":\"exam\",\"letter\":\"A\",\"flags\":[\"z\",\"*\"]}"
+        IF Json::Codec.serialize(g) THEN {
+            String got := $=
+            r->expectString("a char32 serializes as a one-char string, arrays too", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — char32 reconstruct (one-char extract)")
+
+        IF Json::Codec.parse[Grade](expected) THEN {
+            Grade q := $=
+            r->expectString("name round-tripped", q->getName(), "exam")
+            r->expectBool("the scalar char32 decoded", q->letterEquals(letter), TRUE)
+            r->expectInt("both array code points decoded", q->flagCount(), 2)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Grade]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — a multi-char string is a decode FAILURE")
+
+        IF Json::Codec.parse[Grade]("{\"name\":\"x\",\"letter\":\"AB\",\"flags\":[]}") THEN {
+            r->fail("multi-char", "expected a decode FAILURE, got a value")
+        }
+        ELSE {
+            r->pass("a multi-code-point letter fails the parse")
+        }
+    }
+}

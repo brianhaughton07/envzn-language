@@ -1,0 +1,96 @@
+// RetryPolicyTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Unit tests for RetryPolicy. The policy is pure — the jitter draw and the
+// Retry-After header are inputs — so every expectation here is exact and
+// needs no clock, no randomness, and no network.
+CLASS RetryPolicyTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("RetryPolicy: which outcomes retry")
+        testRetryableSet(r)
+        testAttemptBudget(r)
+        r->beginSection("RetryPolicy: how long to wait")
+        testBackoffDoublesAndCaps(r)
+        testJitterSpread(r)
+        testRetryAfterHeader(r)
+        testRetryAfterHttpDate(r)
+    }
+
+    METHOD testRetryableSet(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(3, 100, 1000, 0)
+        r->expectBool("transport failure (0) retries", p->shouldRetry(1, 0), TRUE)
+        r->expectBool("408 retries", p->shouldRetry(1, 408), TRUE)
+        r->expectBool("429 retries", p->shouldRetry(1, 429), TRUE)
+        r->expectBool("500 retries", p->shouldRetry(1, 500), TRUE)
+        r->expectBool("502 retries", p->shouldRetry(1, 502), TRUE)
+        r->expectBool("503 retries", p->shouldRetry(1, 503), TRUE)
+        r->expectBool("504 retries", p->shouldRetry(1, 504), TRUE)
+        r->expectBool("200 is final", p->shouldRetry(1, 200), FALSE)
+        r->expectBool("404 is final", p->shouldRetry(1, 404), FALSE)
+        r->expectBool("401 is final", p->shouldRetry(1, 401), FALSE)
+        r->expectBool("302 is final (redirects are the client's job)", p->shouldRetry(1, 302), FALSE)
+    }
+
+    METHOD testAttemptBudget(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy three := CREATE(3, 100, 1000, 0)
+        r->expectBool("attempt 1 of 3 retries", three->shouldRetry(1, 503), TRUE)
+        r->expectBool("attempt 2 of 3 retries", three->shouldRetry(2, 503), TRUE)
+        r->expectBool("attempt 3 of 3 is the last", three->shouldRetry(3, 503), FALSE)
+
+        Networking::RetryPolicy one := CREATE(1, 100, 1000, 0)
+        r->expectBool("a one-attempt policy never retries", one->shouldRetry(1, 503), FALSE)
+    }
+
+    METHOD testBackoffDoublesAndCaps(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(6, 100, 450, 0)
+        r->expectInt("after attempt 1: base", p->delayMillis(1, 500, "", 0), 100)
+        r->expectInt("after attempt 2: doubled", p->delayMillis(2, 500, "", 0), 200)
+        r->expectInt("after attempt 3: doubled again", p->delayMillis(3, 500, "", 0), 400)
+        r->expectInt("after attempt 4: capped", p->delayMillis(4, 500, "", 0), 450)
+        r->expectInt("after attempt 5: still capped", p->delayMillis(5, 500, "", 0), 450)
+    }
+
+    METHOD testJitterSpread(MUTABLE REFERENCE evTest::TestRunner r) {
+        // 20% of 1000 is a spread of 200: draw 0 lands at -200, draw 500 at 0,
+        // draw 999 just under +200.
+        Networking::RetryPolicy p := CREATE(3, 1000, 5000, 20)
+        r->expectInt("draw 0 is the low edge", p->delayMillis(1, 0, "", 0), 800)
+        r->expectInt("draw 500 is the midpoint", p->delayMillis(1, 500, "", 0), 1000)
+        r->expectInt("draw 999 is just under the high edge", p->delayMillis(1, 999, "", 0), 1199)
+
+        Networking::RetryPolicy full := CREATE(3, 100, 5000, 100)
+        r->expectInt("100% jitter with draw 0 never goes negative", full->delayMillis(1, 0, "", 0), 0)
+    }
+
+    METHOD testRetryAfterHeader(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(3, 100, 10000, 0)
+        r->expectInt("server asks for longer: honoured", p->delayMillis(1, 500, "3", 0), 3000)
+        r->expectInt("server asks for less: computed wait stands", p->delayMillis(3, 500, "0", 0), 400)
+        r->expectInt("server asks past the cap: capped", p->delayMillis(1, 500, "60", 0), 10000)
+        r->expectInt("HTTP-date form reads as absent", p->delayMillis(1, 500, "Wed, 21 Oct 2026 07:28:00 GMT", 0), 100)
+        r->expectInt("empty header reads as absent", p->delayMillis(1, 500, "", 0), 100)
+        r->expectInt("hostile header does not overflow", p->delayMillis(1, 500, "9223372036854775807", 0), 100)
+    }
+
+    // RFC 7231 §7.1.1.1: a recipient must accept all three date forms. The
+    // fixed "now" is 2027-01-01T00:00:00Z = 1798761600 (a Friday).
+    METHOD testRetryAfterHttpDate(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::RetryPolicy p := CREATE(3, 100, 60000, 0)
+        int64 now = 1798761600
+        r->expectInt("IMF-fixdate five seconds ahead", p->delayMillis(1, 500, "Fri, 01 Jan 2027 00:00:05 GMT", now), 5000)
+        r->expectInt("RFC 850 form", p->delayMillis(1, 500, "Friday, 01-Jan-27 00:00:05 GMT", now), 5000)
+        r->expectInt("asctime form (day padded with a space)", p->delayMillis(1, 500, "Fri Jan  1 00:00:05 2027", now), 5000)
+        r->expectInt("a date in the past: computed wait stands", p->delayMillis(1, 500, "Thu, 31 Dec 2026 23:59:00 GMT", now), 100)
+        r->expectInt("a date past the cap: capped", p->delayMillis(1, 500, "Fri, 01 Jan 2027 00:02:00 GMT", now), 60000)
+        r->expectInt("a date with a bad month reads as absent", p->delayMillis(1, 500, "Fri, 01 Foo 2027 00:00:05 GMT", now), 100)
+        r->expectInt("a date with a bad day reads as absent", p->delayMillis(1, 500, "Fri, xx Jan 2027 00:00:05 GMT", now), 100)
+        r->expectInt("delta-seconds still works with a now", p->delayMillis(1, 500, "3", now), 3000)
+    }
+}

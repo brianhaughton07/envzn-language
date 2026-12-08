@@ -1,0 +1,28 @@
+{
+  "name": "fxPlatform",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "foreign": { "headers": ["Accelerate/Accelerate.h"] },
+  "external-dependencies": [
+    {
+      "package": "blas",
+      "version": ">=0.3",
+      "platforms": {
+        "darwin": {
+          "link": "framework",
+          "framework": "Accelerate",
+          "headers": ["Accelerate/Accelerate.h"],
+          "defines": ["ACCELERATE_NEW_LAPACK"]
+        },
+        "linux": {
+          "link": "library",
+          "form": "shared",
+          "libraries": ["openblas"],
+          "headers": ["cblas.h"]
+        }
+      }
+    }
+  ]
+}

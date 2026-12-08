@@ -1,0 +1,916 @@
+/*
+ ProHashDictionary.ev — the DoS-RESISTANT dictionary, rebuilt (2026-07-13) on the
+ byte-keyed substrate that made StringKeyedDictionary beat C. Pure Envzn, zero-dep
+ beyond the SipHash key shim.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+// The process-global SipHash secret — the same OS-entropy key shim SipHasher binds
+// (EV_siphash_native.hpp, seeded once). This is what makes the keying unforgeable.
+FOREIGN BIND ev_siphash_key0() RETURNS uint64
+FOREIGN BIND ev_siphash_key1() RETURNS uint64
+
+
+/// The DoS-RESISTANT dictionary, rebuilt (2026-07-13) on the byte-keyed substrate that made StringKeyedDictionary beat C. Pure Envzn, zero-dep beyond the SipHash key shim.
+///
+/// WHY THE REBUILD (the measurement that forced it):
+///   The old ProHash — `Dictionary[BinaryWord,V,H]` over char32 String keys, interface dispatch,
+///   pipe-XOR returns, heap-node chains — ran the s05 word-dict at **1505 ms, 32x C**.
+///   The s05 experiment `envzn_strkeyed_sip` then ran the SAME SipHash-2-4 over the
+///   byte-keyed open-addressing substrate at **49 ms** — a **30x** speedup at IDENTICAL
+///   DoS-resistance. So ProHash's cost was never SipHash; it was the SHAPE. This class
+///   keeps everything that made it "Pro" and rebuilds the shape underneath it.
+///
+/// WHAT MAKES IT "PRO" (both properties retained):
+///   1. **SipHash-2-4 keying.** A process-global 16-byte secret (OS entropy, the same
+///      FOREIGN key shim SipHasher uses), so an attacker cannot predict bucket
+///      distribution — hash-flooding DoS defence by construction.
+///   2. **ADAPTIVE deep tier: chain -> RED-BLACK TREE.** A bucket starts as a linear
+///      CHAIN (optimal when shallow — the overwhelmingly common case). If a bucket's
+///      depth exceeds TREEIFY_THRESHOLD (8) it is TREEIFIED into a red-black tree
+///      ordered by (cached hash, then key bytes) — a total order — so even a bucket an
+///      attacker somehow manages to overfill degrades to O(log n), never O(n). This is
+///      the belt-and-suspenders behind the SipHash keying: SipHash makes deep buckets
+///      unforceable; the tree bounds the damage if one ever occurs anyway.
+///
+/// THE SPEED LEVERS (carried over from StringKeyedDictionary):
+///   - **char8[] BYTE keys**, not String. String stores char32 code points and hashes /
+///     compares them one handle-indirected, bounds-checked element at a time — that was
+///     the dominant cost. The caller transcodes ONCE (`s INTO ByteBuffer` -> bytes).
+///     (Byte keys also mean this cannot be a `Dictionary[BinaryWord,V,H]` impl: the interface
+///     cannot fix a type parameter (E2103) and an array key is not PRIMITIVE. It is a
+///     standalone CLASS, as StringKeyedDictionary is.)
+///   - **System->memoryWord** absorbs the SipHash message 8 BYTES PER ROUND (one wide
+///     load) instead of eight bounds-checked byte reads.
+///   - **HOTLOOP** hoists the per-byte bounds check out of the tail/compare loops.
+///   - **System->memoryCompare** confirms a key with one `std::memcmp`, not a per-byte loop.
+///   - **No pipe-XOR on the hot path**: `lookupFast` returns a trivial (found, value) and
+///     `operator[]` returns V by value — neither builds the `(V | STATUS)` tuple. The
+///     pipe-XOR `lookup` remains for the kernel idiom, off the hot path.
+///
+/// STORAGE — a flat byte pool + a flat ENTRY ARENA (SoA), no per-entry heap node:
+///   - `keyPool : char8[]`         — every key's bytes, contiguous.
+///   - per-bucket: `bucketList` (the member CHAIN head — kept intact in BOTH modes, so
+///     enumeration is always a chain walk), `bucketRoot` (the red-black index root when
+///     treeified; -1 otherwise), `bucketMode` (0 chain / 1 tree), `bucketDepth`. The tree
+///     is an ADDITIONAL lookup index over the same entries, never the sole structure —
+///     that is what keeps rehash/remove/clone simple.
+///   - per-entry: `entHash`, `entOff`/`entLen` (slice into keyPool), `entVal`,
+///     `entNext` (chain link, doubles as the free-list link), `entLeft`/`entRight`/
+///     `entParent`/`entRed` (red-black links, tree mode), `entLive`.
+///   Freed entries are recycled through `freeHead`.
+///
+/// REMOVE — a deliberate, bounded simplification (labelled, not hidden): removing from a
+/// TREEIFIED bucket does not run the CLRS red-black delete-fixup. It collects the
+/// bucket's live entries, drops the target, and REBUILDS the bucket (re-chained if the
+/// remaining depth <= UNTREEIFY_THRESHOLD, else re-treeified). That is O(depth) — bounded,
+/// correct, and it keeps ~150 lines of the most bug-prone code in a red-black tree out of
+/// the kernel. Lookup and insert — the hot paths — use the real red-black tree.
+TEMPLATE: GIVEN TYPES V,H;
+                    V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT opaque, boolean);
+                    H IS Hasher[BinaryWord]:
+HIDDEN CLASS ProHashDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
+
+    /// SipHash-2-4 packs the message length, mod 256, into the top byte of the
+    /// final block (Aumasson & Bernstein §2.1). The modulus is the byte's
+    /// range — it is what "the length byte" means, not a parameter.
+    PRIVATE CONSTANT int64 LENGTH_BYTE_MODULUS = 256
+
+    /// Grow when the table is more than 79% full. Below ~80% open addressing
+    /// probes stay short; above it the probe chains lengthen sharply.
+    PRIVATE CONSTANT int64 GROW_AT_PERCENT = 79
+
+    /// The percentage scale the comparison above is expressed in — the load
+    /// check multiplies out rather than dividing, to stay in integers.
+    PRIVATE CONSTANT int64 PERCENT_SCALE = 100
+
+    INTERNAL binary[] keyPool
+
+    INTERNAL int64[] bucketList
+    INTERNAL int64[] bucketRoot
+    INTERNAL int8[] bucketMode
+    INTERNAL int64[] bucketDepth
+
+    INTERNAL uint64[] entHash
+    INTERNAL int64[] entOff
+    INTERNAL int64[] entLen
+    INTERNAL V[] entVal
+    INTERNAL int64[] entNext
+    INTERNAL int64[] entLeft
+    INTERNAL int64[] entRight
+    INTERNAL int64[] entParent
+    INTERNAL int8[] entRed
+    INTERNAL int8[] entLive
+
+    PRIVATE int64 count
+    PRIVATE int64 nBuckets
+    PRIVATE uint64 mask
+    PRIVATE int64 freeHead
+    PRIVATE uint64 k0
+    PRIVATE uint64 k1
+
+    // ── INIT ──────────────────────────────────────────────────────
+
+    INIT() {
+        .k0 = FOREIGN::ev_siphash_key0()
+        .k1 = FOREIGN::ev_siphash_key1()
+        initState()
+    }
+
+    // ── thresholds ────────────────────────────────────────────────
+
+    /// Chain -> tree at depth > 8; tree -> chain when a remove drops depth to <= 6.
+    /// The gap (8 vs 6) is hysteresis, so churn around the boundary cannot thrash.
+    PRIVATE METHOD treeifyThreshold() RETURNS int64 {
+        RETURN (8)
+    }
+
+    PRIVATE METHOD untreeifyThreshold() RETURNS int64 {
+        RETURN (6)
+    }
+
+    // ── setup ─────────────────────────────────────────────────────
+
+    PRIVATE MODIFY METHOD initState() {
+        .count = 0
+        .freeHead = -1
+        .nBuckets = 16
+        .mask = 15
+        .keyPool := CREATE()
+        .entHash := CREATE()
+        .entOff := CREATE()
+        .entLen := CREATE()
+        .entVal := CREATE()
+        .entNext := CREATE()
+        .entLeft := CREATE()
+        .entRight := CREATE()
+        .entParent := CREATE()
+        .entRed := CREATE()
+        .entLive := CREATE()
+        allocBuckets(16)
+    }
+
+    /// Fresh empty bucket arrays of `n` buckets.
+    PRIVATE MODIFY METHOD allocBuckets(int64 n) {
+        int64[] bl = CREATE()
+        int64[] br = CREATE()
+        int8[] bm = CREATE()
+        int64[] bd = CREATE()
+        // gh #242: pre-size to the EXACT slot count. Appending n times into an
+        // empty array grows on the 79% schedule and overshoots to ~1.5n. The
+        // result is DISCARDED deliberately — the reservation is an optimization,
+        // the loop below is correct either way, and checking it would turn a
+        // recoverable OOM into an abort.
+        bl->reserveExact(n)
+        br->reserveExact(n)
+        bm->reserveExact(n)
+        bd->reserveExact(n)
+        int64 i = 0
+        WHILE i < n DO {
+            bl[bl.length] = -1
+            br[br.length] = -1
+            bm[bm.length] = 0
+            bd[bd.length] = 0
+            i = i + 1
+        }
+        .bucketList := bl
+        .bucketRoot := br
+        .bucketMode := bm
+        .bucketDepth := bd
+    }
+
+    // ── SipHash-2-4 over a byte slice ─────────────────────────────
+
+    /// SipHash-2-4-64 over `buf[off .. off+len)` — the DoS-resistant, keyed digest.
+    /// Absorbs full little-endian 64-bit words via System->memoryWord (ONE wide load
+    /// per round, not eight bounds-checked byte reads), then a final word carrying the
+    /// trailing bytes with (len mod 256) in the top byte.
+    PRIVATE METHOD hashSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS uint64 {
+        SipState st := CREATE SipState(.k0, .k1)
+        int64 full = len - (len % 8)
+        int64 i = 0
+        WHILE i < full DO {
+            uint64 w = System->memoryWord(buf, off + i)
+            st->absorb(w)
+            i = i + 8
+        }
+        uint64 tail = 0
+        int64 ts = 0
+        int64 t = full
+        WHILE t < len DO {
+            uint64 bv = buf[off + t] INTO uint64
+            tail = tail BOR (bv LSHIFT ts)
+            ts = ts + 8
+            t = t + 1
+        }
+        uint64 lenByte = NumericUtilities.toUint64(len % LENGTH_BYTE_MODULUS)
+        tail = tail BOR (lenByte LSHIFT 56)
+        st->absorb(tail)
+        RETURN (st->finalize64())
+    }
+
+    PRIVATE METHOD bucketFor(uint64 h) RETURNS int64 {
+        RETURN (NumericUtilities.truncateToInt32(h BAND .mask))
+    }
+
+    // ── entry arena ───────────────────────────────────────────────
+
+    /// Intern the key bytes into the flat pool; return the offset.
+    PRIVATE MODIFY METHOD internKey(REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
+        int64 newOff = .keyPool.length
+        int64 g = 0
+        WHILE g < len DO {
+            .keyPool[.keyPool.length] = buf[off + g]
+            g = g + 1
+        }
+        RETURN (newOff)
+    }
+
+    /// Allocate an entry (recycling a freed slot when one exists).
+    PRIVATE MODIFY METHOD newEntry(uint64 h, int64 koff, int64 klen, V value) RETURNS int64 {
+        int64 e = .freeHead
+        IF e >= 0 THEN {
+            .freeHead = .entNext[e]
+            .entHash[e] = h
+            .entOff[e] = koff
+            .entLen[e] = klen
+            .entVal[e] := value
+            .entNext[e] = -1
+            .entLeft[e] = -1
+            .entRight[e] = -1
+            .entParent[e] = -1
+            .entRed[e] = 0
+            .entLive[e] = 1
+            RETURN (e)
+        }
+        int64 idx = .entHash.length
+        .entHash[.entHash.length] = h
+        .entOff[.entOff.length] = koff
+        .entLen[.entLen.length] = klen
+        .entVal[.entVal.length] := value
+        .entNext[.entNext.length] = -1
+        .entLeft[.entLeft.length] = -1
+        .entRight[.entRight.length] = -1
+        .entParent[.entParent.length] = -1
+        .entRed[.entRed.length] = 0
+        .entLive[.entLive.length] = 1
+        RETURN (idx)
+    }
+
+    PRIVATE MODIFY METHOD freeEntry(int64 e) {
+        .entLive[e] = 0
+        // A freed entry's value is dropped here, not when the slot is reused: a
+        // removed value is gone, and one that borrows must not outlive its remove
+        // (I.I.v(e)). The key needs nothing — its bytes are in the pool.
+        .entVal[e] := EMPTY
+        .entNext[e] = .freeHead
+        .freeHead = e
+    }
+
+    /// Total order over entries: cached hash first, then key bytes, then length.
+    /// Returns <0 when the ENTRY sorts before the query, 0 on an exact key match, >0 after.
+    PRIVATE METHOD cmpEntry(int64 e, uint64 h, REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
+        uint64 eh = .entHash[e]
+        IF eh < h THEN {
+            RETURN (-1)
+        }
+        IF eh > h THEN {
+            RETURN (1)
+        }
+        int64 el = .entLen[e]
+        int64 n = el
+        IF len < n THEN {
+            n = len
+        }
+        int64 c = System->memoryCompare(.keyPool, .entOff[e], buf, off, n)
+        IF c != 0 THEN {
+            RETURN (c)
+        }
+        IF el < len THEN {
+            RETURN (-1)
+        }
+        IF el > len THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+    // ── red-black tree over the arena ─────────────────────────────
+
+    PRIVATE MODIFY METHOD rotateLeft(int64 b, int64 x) {
+        int64 y = .entRight[x]
+        int64 yl = .entLeft[y]
+        .entRight[x] = yl
+        IF yl != -1 THEN {
+            .entParent[yl] = x
+        }
+        int64 px = .entParent[x]
+        .entParent[y] = px
+        IF px == -1 THEN {
+            .bucketRoot[b] = y
+        }
+        ELSE IF x == .entLeft[px] THEN {
+            .entLeft[px] = y
+        }
+        ELSE {
+            .entRight[px] = y
+        }
+        .entLeft[y] = x
+        .entParent[x] = y
+    }
+
+    PRIVATE MODIFY METHOD rotateRight(int64 b, int64 x) {
+        int64 y = .entLeft[x]
+        int64 yr = .entRight[y]
+        .entLeft[x] = yr
+        IF yr != -1 THEN {
+            .entParent[yr] = x
+        }
+        int64 px = .entParent[x]
+        .entParent[y] = px
+        IF px == -1 THEN {
+            .bucketRoot[b] = y
+        }
+        ELSE IF x == .entRight[px] THEN {
+            .entRight[px] = y
+        }
+        ELSE {
+            .entLeft[px] = y
+        }
+        .entRight[y] = x
+        .entParent[x] = y
+    }
+
+    /// CLRS red-black insert fixup — restores the invariants after a red leaf insert.
+    PRIVATE MODIFY METHOD rbInsertFixup(int64 b, int64 start) {
+        int64 z = start
+        boolean going = TRUE
+        WHILE going DO {
+            int64 p = .entParent[z]
+            IF p == -1 THEN {
+                going = FALSE
+            }
+            ELSE IF .entRed[p] == 0 THEN {
+                going = FALSE
+            }
+            ELSE {
+                int64 g = .entParent[p]
+                IF g == -1 THEN {
+                    going = FALSE
+                }
+                ELSE {
+                    IF p == .entLeft[g] THEN {
+                        int64 u = .entRight[g]
+                        IF (u != -1) AND (.entRed[u] == 1) THEN {
+                            .entRed[p] = 0
+                            .entRed[u] = 0
+                            .entRed[g] = 1
+                            z = g
+                        }
+                        ELSE {
+                            IF z == .entRight[p] THEN {
+                                z = p
+                                rotateLeft(b, z)
+                                p = .entParent[z]
+                                g = .entParent[p]
+                            }
+                            .entRed[p] = 0
+                            .entRed[g] = 1
+                            rotateRight(b, g)
+                            going = FALSE
+                        }
+                    }
+                    ELSE {
+                        int64 u = .entLeft[g]
+                        IF (u != -1) AND (.entRed[u] == 1) THEN {
+                            .entRed[p] = 0
+                            .entRed[u] = 0
+                            .entRed[g] = 1
+                            z = g
+                        }
+                        ELSE {
+                            IF z == .entLeft[p] THEN {
+                                z = p
+                                rotateRight(b, z)
+                                p = .entParent[z]
+                                g = .entParent[p]
+                            }
+                            .entRed[p] = 0
+                            .entRed[g] = 1
+                            rotateLeft(b, g)
+                            going = FALSE
+                        }
+                    }
+                }
+            }
+        }
+        int64 root = .bucketRoot[b]
+        .entRed[root] = 0
+    }
+
+    /// Insert an entry into bucket `b`'s red-black tree (key known ABSENT).
+    PRIVATE MODIFY METHOD rbInsert(int64 b, int64 e) {
+        .entLeft[e] = -1
+        .entRight[e] = -1
+        .entParent[e] = -1
+        int64 root = .bucketRoot[b]
+        IF root == -1 THEN {
+            .entRed[e] = 0
+            .bucketRoot[b] = e
+            RETURN
+        }
+        uint64 h = .entHash[e]
+        int64 eo = .entOff[e]
+        int64 el = .entLen[e]
+        int64 cur = root
+        int64 par = -1
+        boolean goLeft = TRUE
+        boolean walking = TRUE
+        WHILE walking DO {
+            par = cur
+            int64 c = cmpEntry(cur, h, .keyPool, eo, el)
+            IF c > 0 THEN {
+                goLeft = TRUE
+                cur = .entLeft[cur]
+            }
+            ELSE {
+                goLeft = FALSE
+                cur = .entRight[cur]
+            }
+            IF cur == -1 THEN {
+                walking = FALSE
+            }
+        }
+        .entParent[e] = par
+        IF goLeft THEN {
+            .entLeft[par] = e
+        }
+        ELSE {
+            .entRight[par] = e
+        }
+        .entRed[e] = 1
+        rbInsertFixup(b, e)
+    }
+
+    /// Find a key in bucket `b`'s red-black tree — O(log depth).
+    PRIVATE METHOD rbFind(int64 b, uint64 h, REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
+        int64 cur = .bucketRoot[b]
+        WHILE cur != -1 DO {
+            int64 c = cmpEntry(cur, h, buf, off, len)
+            IF c == 0 THEN {
+                RETURN (cur)
+            }
+            IF c > 0 THEN {
+                cur = .entLeft[cur]
+            }
+            ELSE {
+                cur = .entRight[cur]
+            }
+        }
+        RETURN (-1)
+    }
+
+    // ── bucket structure ──────────────────────────────────────────
+
+    /// Chain -> red-black tree: the ADAPTIVE ESCALATION. Builds the RB index by walking
+    /// the bucket's member chain in place (rbInsert never touches `entNext`, so the walk
+    /// stays valid); the chain remains intact underneath the index.
+    PRIVATE MODIFY METHOD treeify(int64 b) {
+        .bucketMode[b] = 1
+        .bucketRoot[b] = -1
+        int64 e = .bucketList[b]
+        WHILE e != -1 DO {
+            int64 nxt = .entNext[e]
+            rbInsert(b, e)
+            e = nxt
+        }
+    }
+
+    /// Locate a key anywhere in the table; -1 when absent.
+    PRIVATE METHOD findEntry(uint64 h, REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
+        int64 b = bucketFor(h)
+        IF .bucketMode[b] == 1 THEN {
+            RETURN (rbFind(b, h, buf, off, len))
+        }
+        int64 e = .bucketList[b]
+        WHILE e != -1 DO {
+            IF .entHash[e] == h THEN {
+                IF .entLen[e] == len THEN {
+                    IF System->memoryCompare(.keyPool, .entOff[e], buf, off, len) == 0 THEN {
+                        RETURN (e)
+                    }
+                }
+            }
+            e = .entNext[e]
+        }
+        RETURN (-1)
+    }
+
+    /// Double the bucket count and re-place every live entry by its CACHED hash (no
+    /// key re-hash, no byte move). Buckets are rebuilt, so shape is re-decided.
+    PRIVATE MODIFY METHOD growAndRehash() {
+        int64 newN = .nBuckets * 2
+        .nBuckets = newN
+        .mask = NumericUtilities.toUint64(newN - 1)
+        allocBuckets(newN)
+
+        int64 arena = .entHash.length
+        int64 e = 0
+        WHILE e < arena DO {
+            IF .entLive[e] == 1 THEN {
+                int64 b = bucketFor(.entHash[e])
+                .entNext[e] = .bucketList[b]
+                .bucketList[b] = e
+                .bucketDepth[b] = .bucketDepth[b] + 1
+            }
+            e = e + 1
+        }
+        int64 b2 = 0
+        WHILE b2 < newN DO {
+            .bucketMode[b2] = 0
+            .bucketRoot[b2] = -1
+            IF .bucketDepth[b2] > treeifyThreshold() THEN {
+                treeify(b2)
+            }
+            b2 = b2 + 1
+        }
+    }
+
+    // ── SLICE surface (zero-copy hot path) ────────────────────────
+
+    MODIFY METHOD insertSlice(REFERENCE binary[] buf, int64 off, int64 len, V value) RETURNS STATUS {
+        uint64 h = hashSlice(buf, off, len)
+        int64 existing = findEntry(h, buf, off, len)
+        IF existing >= 0 THEN {
+            .entVal[existing] := value
+            RETURN (SUCCESS)
+        }
+        int64 b = bucketFor(h)
+        int64 koff = internKey(buf, off, len)
+        int64 e = newEntry(h, koff, len, value)
+        .entNext[e] = .bucketList[b]
+        .bucketList[b] = e
+        IF .bucketMode[b] == 1 THEN {
+            rbInsert(b, e)
+        }
+        .bucketDepth[b] = .bucketDepth[b] + 1
+        .count = .count + 1
+
+        // ADAPTIVE: a chain that got too deep escalates to a red-black tree.
+        IF .bucketMode[b] == 0 THEN {
+            IF .bucketDepth[b] > treeifyThreshold() THEN {
+                treeify(b)
+            }
+        }
+        IF (.count * PERCENT_SCALE) > (.nBuckets * GROW_AT_PERCENT) THEN {
+            growAndRehash()
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Comma-return lookup — no pipe-XOR (V | STATUS) tuple on the hot path.
+    METHOD lookupFastSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS (boolean found, V value) {
+        uint64 h = hashSlice(buf, off, len)
+        int64 e = findEntry(h, buf, off, len)
+        IF e >= 0 THEN {
+            found = TRUE
+            value := DUPLICATE .entVal[e]
+            RETURN (found, value)
+        }
+        // gh #423: the type's default, not the literal `0` — an octet, a class and a
+        // decimal V take no integer (`V zero` is `operator []`'s miss value too).
+        found = FALSE
+        V zero
+        RETURN (found, zero)
+    }
+
+    METHOD containsSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS boolean {
+        uint64 h = hashSlice(buf, off, len)
+        RETURN (findEntry(h, buf, off, len) >= 0)
+    }
+
+    /// Remove. Unlinks the entry from the bucket's member chain, then RE-INDEXES the
+    /// bucket: a treeified bucket that has fallen to the untreeify threshold drops its
+    /// red-black index and reverts to a plain chain (hysteresis: treeify at >8, untreeify
+    /// at <=6, so churn around the boundary cannot thrash); one still above it rebuilds
+    /// the index. Rebuilding rather than running the CLRS red-black delete-fixup is a
+    /// deliberate, bounded simplification (O(depth)) — labelled, not hidden. It keeps the
+    /// single most bug-prone routine in a red-black tree out of the kernel, and remove is
+    /// not the hot path; lookup and insert use the real tree.
+    MODIFY METHOD removeSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS boolean {
+        uint64 h = hashSlice(buf, off, len)
+        int64 e = findEntry(h, buf, off, len)
+        IF e < 0 THEN {
+            RETURN (FALSE)
+        }
+        int64 b = bucketFor(h)
+
+        // Unlink from the member chain FIRST (freeEntry reuses entNext as the free link).
+        int64 prev = -1
+        int64 cur = .bucketList[b]
+        boolean scanning = TRUE
+        WHILE scanning DO {
+            IF cur == -1 THEN {
+                scanning = FALSE
+            }
+            ELSE IF cur == e THEN {
+                IF prev == -1 THEN {
+                    .bucketList[b] = .entNext[e]
+                }
+                ELSE {
+                    .entNext[prev] = .entNext[e]
+                }
+                scanning = FALSE
+            }
+            ELSE {
+                prev = cur
+                cur = .entNext[cur]
+            }
+        }
+        .bucketDepth[b] = .bucketDepth[b] - 1
+        freeEntry(e)
+        .count = .count - 1
+
+        IF .bucketMode[b] == 1 THEN {
+            IF .bucketDepth[b] <= untreeifyThreshold() THEN {
+                .bucketMode[b] = 0
+                .bucketRoot[b] = -1
+            }
+            ELSE {
+                treeify(b)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    // ── WHOLE-ARRAY surface (key IS the byte array) ───────────────
+
+    MODIFY METHOD insert(REFERENCE binary[] key, V value) RETURNS STATUS {
+        RETURN (insertSlice(key, 0, key.length, value))
+    }
+
+    METHOD lookupFast(REFERENCE binary[] key) RETURNS (boolean found, V value) {
+        boolean f, V v := lookupFastSlice(key, 0, key.length)
+        RETURN (f, v)
+    }
+
+    /// Direct value read — `d[key]`. V default (0) on a miss. No pipe-XOR.
+    OPERATOR [](REFERENCE binary[] key) RETURNS V {
+        boolean f, V v := lookupFastSlice(key, 0, key.length)
+        RETURN (v)
+    }
+
+    /// Pipe-XOR lookup — the kernel idiom, kept OFF the hot path.
+    METHOD lookup(REFERENCE binary[] key) RETURNS (V value | STATUS status) {
+        uint64 h = hashSlice(key, 0, key.length)
+        int64 e = findEntry(h, key, 0, key.length)
+        IF e >= 0 THEN {
+            value := DUPLICATE .entVal[e]
+            RETURN (value)
+        }
+        status = FAILURE("ProHashDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    METHOD lookupRef(REFERENCE binary[] key) RETURNS (MUTABLE REFERENCE V value | STATUS s) {
+        uint64 h = hashSlice(key, 0, key.length)
+        int64 e = findEntry(h, key, 0, key.length)
+        IF e >= 0 THEN {
+            value =@ .entVal[e]
+            RETURN (value)
+        }
+        s = FAILURE("ProHashDictionary.lookupRef: key not found")
+        RETURN (s)
+    }
+
+    METHOD contains(REFERENCE binary[] key) RETURNS boolean {
+        RETURN (containsSlice(key, 0, key.length))
+    }
+
+    MODIFY METHOD remove(REFERENCE binary[] key) RETURNS boolean {
+        RETURN (removeSlice(key, 0, key.length))
+    }
+
+    // ── size / lifecycle / introspection ──────────────────────────
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.count == 0)
+    }
+
+    METHOD size() RETURNS int64 {
+        RETURN (.count)
+    }
+
+    MODIFY METHOD clear() {
+        initState()
+    }
+
+    /// The bucket a key currently maps to.
+    ///
+    /// Exposed for TESTABILITY of the adaptive tier. SipHash keying means an attacker
+    /// cannot force colliding keys — which also means a TEST cannot, so the chain->tree
+    /// escalation would otherwise be unreachable, untested kernel code. This lets a test
+    /// group keys that share a bucket and drive the escalation deterministically.
+    ///
+    /// It does NOT weaken the DoS guarantee: hash-flooding's threat model is "the
+    /// attacker supplies KEYS (data) that the victim hashes", not "the attacker calls
+    /// methods on the victim's dictionary". Anyone able to invoke this already has code
+    /// execution in-process, at which point the hash is not the weak link. Do not,
+    /// however, echo the result across a trust boundary — that WOULD hand out a
+    /// collision oracle.
+    METHOD bucketIndexOf(REFERENCE binary[] key) RETURNS int64 {
+        RETURN (bucketFor(hashSlice(key, 0, key.length)))
+    }
+
+    /// Deepest bucket in the table — the clustering metric the adaptive tier bounds.
+    METHOD maxBucketDepth() RETURNS int64 {
+        int64 m = 0
+        int64 b = 0
+        WHILE b < .nBuckets DO {
+            IF .bucketDepth[b] > m THEN {
+                m = .bucketDepth[b]
+            }
+            b = b + 1
+        }
+        RETURN (m)
+    }
+
+    /// How many buckets have escalated to a red-black tree. Zero under normal load —
+    /// non-zero means collisions got deep (the adaptive tier is doing its job). Exposed
+    /// so the escalation is TESTABLE and observable, not a silent internal.
+    METHOD treeifiedBuckets() RETURNS int64 {
+        int64 n = 0
+        int64 b = 0
+        WHILE b < .nBuckets DO {
+            IF .bucketMode[b] == 1 THEN {
+                n = n + 1
+            }
+            b = b + 1
+        }
+        RETURN (n)
+    }
+
+    // ── Dictionary contract: the BinaryWord-shaped surface ────────────────────
+    // A `BinaryWord` IS the (pool, offset, length) triple the `*Slice` fast
+    // paths take, so each of these unpacks it and delegates. The
+    // `binary[]`-taking overloads keep their names — same operation reached
+    // from a raw buffer.
+
+    /// One `BinaryWord` per live entry, borrowed from this dictionary's key
+    /// pool. Valid only while the dictionary is unmodified: an insert may grow
+    /// the pool and a rehash may move it.
+    METHOD iterator() RETURNS ReferenceIterator OF BinaryWord {
+        ProHashDictionaryIterator[V, H] result := CREATE ProHashDictionaryIterator[V, H](.keyPool, .entOff, .entLen, .entLive, .entLive.length)
+        RETURN (result)
+    }
+
+    METHOD keys() RETURNS LinkedList[BinaryWord] {
+        LinkedList[BinaryWord] result := CREATE LinkedList[BinaryWord]()
+        int64 e = 0
+        WHILE e < .entLive.length DO {
+            IF .entLive[e] == 1 THEN {
+                BinaryWord word := CREATE BinaryWord(.keyPool, .entOff[e], .entLen[e])
+                $? := result->append(word)
+            }
+            e = e + 1
+        }
+        RETURN (result)
+    }
+
+    MODIFY METHOD insertCopy(REFERENCE BinaryWord key, REFERENCE V value) RETURNS STATUS {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        // The COPY is the value's: `insertSlice` takes it plain (it owns), and the key
+        // bytes are copied into the pool there anyway.
+        V copied := DUPLICATE value
+        RETURN (insertSlice(keyPoolRef, key->offset(), key->length(), copied))
+    }
+
+    MODIFY METHOD insert(BinaryWord key, V value) RETURNS STATUS {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        RETURN (insertSlice(keyPoolRef, key->offset(), key->length(), value))
+    }
+
+    /// Dictionary.lookupFast — the interface-shaped (BinaryWord-keyed) peer of
+    /// the `binary[]` slice form above. K is BinaryWord for this class, so this
+    /// is the overload that satisfies the interface; the slice form stays for
+    /// the zero-copy call sites that already hold a buffer and a range.
+    METHOD lookupFast(REFERENCE BinaryWord key) RETURNS (boolean found, V value) {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        found, value := lookupFastSlice(keyPoolRef, key->offset(), key->length())
+        RETURN (found, value)
+    }
+
+    METHOD lookup(REFERENCE BinaryWord key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        uint64 h = hashSlice(keyPoolRef, key->offset(), key->length())
+        int64 e = findEntry(h, keyPoolRef, key->offset(), key->length())
+        IF e >= 0 THEN {
+            value =@ .entVal[e]
+            RETURN (value)
+        }
+        status = FAILURE("ProHashDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    METHOD contains(REFERENCE BinaryWord key) RETURNS boolean {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        RETURN (containsSlice(keyPoolRef, key->offset(), key->length()))
+    }
+
+    /// The removed key is a word over this dictionary's own pool. A freed entry
+    /// is recycled through `freeHead` but its BYTES stay in the pool, so the
+    /// returned word reads correctly until the pool is next compacted.
+    MODIFY METHOD remove(REFERENCE BinaryWord key) RETURNS (BinaryWord removedKey, V removedValue | STATUS status) {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        uint64 h = hashSlice(keyPoolRef, key->offset(), key->length())
+        int64 e = findEntry(h, keyPoolRef, key->offset(), key->length())
+        IF e < 0 THEN {
+            status = FAILURE("ProHashDictionary.remove: key not found")
+            RETURN (status)
+        }
+        removedKey := CREATE BinaryWord(.keyPool, .entOff[e], .entLen[e])
+        removedValue := DUPLICATE .entVal[e]
+        $? := removeSlice(key->pool(), key->offset(), key->length())
+        RETURN (removedKey, removedValue)
+    }
+
+    /// Equal when both hold the same keys mapped to the same values. Walks the
+    /// smaller surface — this dictionary's entries — and asks the other by
+    /// lookup, so the cost is one hash per key rather than a cross product.
+    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
+    /// keys, each mapping to an EQUAL VALUE.
+    ///
+    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
+    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
+    /// could stand in for the other — which is the whole point of an equivalence.
+    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
+    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
+    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
+    /// and it deserves its own name (`hasSameKeys`) rather than this one.
+    ///
+    /// Equal sizes plus a one-way walk is sufficient: with the counts already
+    /// equal, `other` cannot carry a key this one lacks unless this one also
+    /// carries a key `other` lacks — and the walk would have found that.
+    METHOD equals(REFERENCE Dictionary[BinaryWord, V, H] other) RETURNS boolean {
+        IF size() != other->size() THEN {
+            RETURN (FALSE)
+        }
+        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
+        // previous form seeded `result = FALSE` and only ever set it TRUE from
+        // inside the loop, so an empty pair passed the size test, never entered
+        // the loop, and was reported UNEQUAL.
+        boolean result = TRUE
+        ReferenceIterator[BinaryWord] iter := other->iterator()
+        WHILE (iter->next()) DO {
+            REFERENCE BinaryWord b_key =@ $RETURNED
+            boolean mineFound, V mine := lookupFast(b_key)
+            IF NOT mineFound THEN {
+                result = FALSE
+                BREAK
+            }
+            boolean theirsFound, V theirs := other->lookupFast(b_key)
+            IF NOT theirsFound THEN {
+                result = FALSE
+                BREAK
+            }
+            WHEN V IMPLEMENTS Equatable[V] {
+                IF NOT mine->equals(theirs) THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+            ELSE {
+                IF mine != theirs THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+        }
+        RETURN (result)
+    }
+
+    /// Deep copy. Returns the `Dictionary` INTERFACE, not the concrete class —
+    /// the class is HIDDEN, so its name may appear only as a CREATE target. The
+    /// copy goes in through the interface's own `insert`, since `insertSlice`
+    /// is this class's and not the interface's.
+    METHOD clone() RETURNS Dictionary[BinaryWord,V,H] {
+        Dictionary[BinaryWord,V,H] result := CREATE ProHashDictionary[V,H]()
+        int64 arena = .entHash.length
+        int64 e = 0
+        WHILE e < arena DO {
+            IF .entLive[e] == 1 THEN {
+                V cv := DUPLICATE .entVal[e]
+                BinaryWord key := CREATE BinaryWord(.keyPool, .entOff[e], .entLen[e])
+                $? := result->insert(key, cv)
+            }
+            e = e + 1
+        }
+        RETURN (result)
+    }
+}

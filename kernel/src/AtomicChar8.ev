@@ -1,0 +1,57 @@
+/*
+ AtomicChar8.ev — INTERNAL kernel class wrapping a single lock-free
+ atomic `char8` (UTF-8 code unit). Part of 
+ concrete-types-per-T atomic family. See AtomicBoolean.ev for the
+ design rationale.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_atomic_char8_create(uint8 initial) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_atomic_char8_destroy(UNSAFE.HANDLE h)
+FOREIGN BIND ev_atomic_char8_load(UNSAFE.HANDLE h) RETURNS uint8
+FOREIGN BIND ev_atomic_char8_store(UNSAFE.HANDLE h, uint8 v)
+FOREIGN BIND ev_atomic_char8_cas(UNSAFE.HANDLE h, uint8 expected, uint8 desired) RETURNS boolean
+
+
+/// INTERNAL kernel class wrapping a single lock-free atomic `char8` (UTF-8 code unit). 
+///
+/// FFI signatures use `uint8` (E2090 forbids `char8` at the C
+/// boundary); the AtomicChar8 method surface uses `char8` and the
+/// conversion is a free bit-cast since `char8` ≡ `uint8` at storage.
+CLASS AtomicChar8 {
+
+    PRIVATE UNSAFE.HANDLE native
+
+    INIT(char8 initialValue) {
+        uint8 raw = initialValue
+        .native = FOREIGN::ev_atomic_char8_create(raw)
+    }
+
+    CLEANUP {
+        FOREIGN::ev_atomic_char8_destroy(.native)
+    }
+
+    METHOD load() RETURNS char8 {
+        uint8 raw = FOREIGN::ev_atomic_char8_load(.native)
+        char8 result = raw
+        RETURN (result)
+    }
+
+    METHOD store(char8 newValue) {
+        uint8 raw = newValue
+        FOREIGN::ev_atomic_char8_store(.native, raw)
+    }
+
+    METHOD compareExchange(char8 expected, char8 desired) RETURNS boolean {
+        uint8 e = expected
+        uint8 d = desired
+        boolean swapped = FOREIGN::ev_atomic_char8_cas(.native, e, d)
+        RETURN (swapped)
+    }
+}

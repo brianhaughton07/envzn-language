@@ -1,0 +1,194 @@
+// WebSocketFrameTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketFrameReader
+ALIAS Networking::WebSocketFrameWriter
+ALIAS Networking::WebSocketEvent
+ALIAS Networking::WebSocketEventKind
+ALIAS Networking::WebSocketMessage
+ALIAS Networking::WebSocketRole
+
+// Unit tests for the RFC 6455 frame reader and writer, with no socket. The
+// byte vectors are RFC 6455 §5.7's examples (a single unmasked and a masked
+// "Hello", two fragments, a ping, 16- and 64-bit lengths) plus the refusals
+// the reader must turn into close codes: 1002 (masking, RSV, an oversized
+// ping), 1007 (text that is not UTF-8), 1009 (over the message limit).
+CLASS WebSocketFrameTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("WebSocket frames: RFC 6455 §5.7 vectors")
+        testUnmaskedHelloParsesInClientRole(r)
+        testMaskedHelloParsesInServerRole(r)
+        testTwoFragmentsAssembleOneMessage(r)
+        testAPingBetweenFragmentsIsDeliveredAndTheMessageStillAssembles(r)
+        testASixteenBitLengthCarries256Bytes(r)
+        testASixtyFourBitLengthCarries65536Bytes(r)
+        testACloseFrameCarriesItsCodeAndReason(r)
+        r->beginSection("WebSocket frames: the writer")
+        testTheServerWriterMatchesTheUnmaskedVector(r)
+        testTheClientWriterMasksAndRoundTrips(r)
+        r->beginSection("WebSocket frames: refusals")
+        testAnUnmaskedFrameToAServerIs1002(r)
+        testAMaskedFrameToAClientIs1002(r)
+        testRsv1SetIs1002(r)
+        testA126BytePingIs1002(r)
+        testTextThatIsNotUtf8Is1007(r)
+        testAMessageOverTheLimitIs1009(r)
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    // The bytes a hex string spells (spaces ignored); empty if it does not decode.
+    METHOD hex(REFERENCE String digits) RETURNS ByteBuffer {
+        IF HexCodec.fromHex(digits) THEN {
+            ByteBuffer b := $RETURNED
+            RETURN (b)
+        }
+        RETURN (CREATE ByteBuffer())
+    }
+
+    // header's bytes followed by n copies of fill.
+    METHOD framed(REFERENCE String header, int64 n, binary fill) RETURNS ByteBuffer {
+        DynamicByteBuffer wire := CREATE()
+        $? := wire->append(hex(header))
+        ByteBuffer body := CREATE ByteBuffer(TestBytes.filled(n, fill))
+        $? := wire->append(body)
+        RETURN (wire->toByteBuffer())
+    }
+
+    // The next event's description: the message text, "binary <n>", "ping <text>", "pong <text>",
+    // "close <code> <reason>" — or "no event" / "failed <code>".
+    METHOD next(MUTABLE REFERENCE WebSocketFrameReader rd) RETURNS String {
+        IF rd->hasFailed() THEN { RETURN (("failed $1")->format(rd->failureCode())) }
+        IF rd->takeEvent() THEN {
+            WebSocketEvent e := $RETURNED
+            RETURN (describe(e))
+        }
+        RETURN ("no event")
+    }
+
+    // An event as text: "ping <payload>", "pong <payload>", "close <code>
+    // <reason>", a text message's text, or "binary <size>".
+    METHOD describe(REFERENCE WebSocketEvent e) RETURNS String {
+        IF e->kind() == WebSocketEventKind.PING THEN { RETURN (("ping $1")->format(TestBytes.textOf(e->payload()))) }
+        IF e->kind() == WebSocketEventKind.PONG THEN { RETURN (("pong $1")->format(TestBytes.textOf(e->payload()))) }
+        IF e->kind() == WebSocketEventKind.CLOSE THEN { RETURN (("close $1 $2")->format(e->closeCode(), e->closeReason())) }
+        WebSocketMessage m := e->message()
+        IF m->isText() THEN { RETURN (m->text()) }
+        RETURN (("binary $1")->format(m->bytes()->size()))
+    }
+
+    // The first event a reader in role makes of bytes, fed whole.
+    METHOD firstOf(WebSocketRole role, int64 limit, REFERENCE ByteBuffer bytes) RETURNS String {
+        WebSocketFrameReader rd := CREATE WebSocketFrameReader(role, limit)
+        rd->feed(bytes)
+        RETURN (next(rd))
+    }
+
+    // The close code a reader in role fails with on bytes; 0 if it did not fail.
+    METHOD refusal(WebSocketRole role, int64 limit, REFERENCE ByteBuffer bytes) RETURNS int64 {
+        WebSocketFrameReader rd := CREATE WebSocketFrameReader(role, limit)
+        rd->feed(bytes)
+        IF rd->hasFailed() THEN { RETURN (rd->failureCode() INTO int64) }
+        RETURN (0)
+    }
+
+    // ── RFC 6455 §5.7 vectors ────────────────────────────────────────────
+
+    METHOD testUnmaskedHelloParsesInClientRole(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got := firstOf(WebSocketRole.CLIENT, 1048576, hex("81 05 48 65 6c 6c 6f"))
+        r->expectString("an unmasked single-frame text reads Hello (client role)", got, "Hello")
+    }
+
+    METHOD testMaskedHelloParsesInServerRole(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got := firstOf(WebSocketRole.SERVER, 1048576, hex("81 85 37 fa 21 3d 7f 9f 4d 51 58"))
+        r->expectString("a masked single-frame text reads Hello (server role)", got, "Hello")
+    }
+
+    METHOD testTwoFragmentsAssembleOneMessage(MUTABLE REFERENCE evTest::TestRunner r) {
+        WebSocketFrameReader rd := CREATE WebSocketFrameReader(WebSocketRole.CLIENT, 1048576)
+        rd->feed(hex("01 03 48 65 6c"))
+        r->expectBool("the first fragment alone is no message yet", rd->hasEvent(), FALSE)
+        rd->feed(hex("80 02 6c 6f"))
+        r->expectString("Hel + lo is one message Hello", next(rd), "Hello")
+    }
+
+    METHOD testAPingBetweenFragmentsIsDeliveredAndTheMessageStillAssembles(MUTABLE REFERENCE evTest::TestRunner r) {
+        WebSocketFrameReader rd := CREATE WebSocketFrameReader(WebSocketRole.CLIENT, 1048576)
+        rd->feed(hex("01 03 48 65 6c"))
+        rd->feed(hex("89 05 48 65 6c 6c 6f"))
+        rd->feed(hex("80 02 6c 6f"))
+        r->expectString("the ping between fragments comes first", next(rd), "ping Hello")
+        r->expectString("and the message still assembles", next(rd), "Hello")
+    }
+
+    METHOD testASixteenBitLengthCarries256Bytes(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got := firstOf(WebSocketRole.CLIENT, 1048576, framed("82 7E 01 00", 256, 0x2A))
+        r->expectString("a 16-bit length carries a 256-byte binary message", got, "binary 256")
+    }
+
+    METHOD testASixtyFourBitLengthCarries65536Bytes(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got := firstOf(WebSocketRole.CLIENT, 1048576, framed("82 7F 00 00 00 00 00 01 00 00", 65536, 0x2A))
+        r->expectString("a 64-bit length carries a 65 536-byte binary message", got, "binary 65536")
+    }
+
+    METHOD testACloseFrameCarriesItsCodeAndReason(MUTABLE REFERENCE evTest::TestRunner r) {
+        String got := firstOf(WebSocketRole.CLIENT, 1048576, hex("88 05 03 e8 62 79 65"))
+        r->expectString("a close frame reads code 1000, reason bye", got, "close 1000 bye")
+    }
+
+    // ── the writer ───────────────────────────────────────────────────────
+
+    METHOD testTheServerWriterMatchesTheUnmaskedVector(MUTABLE REFERENCE evTest::TestRunner r) {
+        WebSocketFrameWriter w := CREATE WebSocketFrameWriter(WebSocketRole.SERVER)
+        ByteBuffer wire := w->encodeText("Hello")
+        r->expectString("the server's Hello is RFC 6455's unmasked vector", HexCodec.toHex(wire, ""), "810548656C6C6F")
+    }
+
+    METHOD testTheClientWriterMasksAndRoundTrips(MUTABLE REFERENCE evTest::TestRunner r) {
+        WebSocketFrameWriter w := CREATE WebSocketFrameWriter(WebSocketRole.CLIENT)
+        ByteBuffer wire := w->encodeText("Hello")
+        boolean masked = FALSE
+        IF wire->size() >= 2 THEN { masked = (wire[1] BAND 0x80) == 0x80 }
+        r->expectBool("the client's frame has the mask bit set", masked, TRUE)
+        r->expectString("and a server-role reader reads Hello", firstOf(WebSocketRole.SERVER, 1048576, wire), "Hello")
+    }
+
+    // ── refusals ─────────────────────────────────────────────────────────
+
+    METHOD testAnUnmaskedFrameToAServerIs1002(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 code = refusal(WebSocketRole.SERVER, 1048576, hex("81 05 48 65 6c 6c 6f"))
+        r->expectInt("an unmasked frame in server role is 1002", code, 1002)
+    }
+
+    METHOD testAMaskedFrameToAClientIs1002(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 code = refusal(WebSocketRole.CLIENT, 1048576, hex("81 85 37 fa 21 3d 7f 9f 4d 51 58"))
+        r->expectInt("a masked frame in client role is 1002", code, 1002)
+    }
+
+    METHOD testRsv1SetIs1002(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 code = refusal(WebSocketRole.CLIENT, 1048576, hex("C1 05 48 65 6c 6c 6f"))
+        r->expectInt("RSV1 set (no extension agreed) is 1002", code, 1002)
+    }
+
+    METHOD testA126BytePingIs1002(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 code = refusal(WebSocketRole.CLIENT, 1048576, framed("89 7E 00 7E", 126, 0x2A))
+        r->expectInt("a 126-byte ping (control frames are at most 125) is 1002", code, 1002)
+    }
+
+    METHOD testTextThatIsNotUtf8Is1007(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 code = refusal(WebSocketRole.CLIENT, 1048576, hex("81 02 C3 28"))
+        r->expectInt("text bytes C3 28 (not UTF-8) are 1007", code, 1007)
+    }
+
+    METHOD testAMessageOverTheLimitIs1009(MUTABLE REFERENCE evTest::TestRunner r) {
+        int64 code = refusal(WebSocketRole.CLIENT, 10, hex("81 0B 68 65 6c 6c 6f 20 77 6f 72 6c 64"))
+        r->expectInt("an 11-byte text under a 10-byte limit is 1009", code, 1009)
+    }
+}

@@ -1,0 +1,139 @@
+/*
+ TextConverter.ev — CONVERSIONS host for the String ↔ ByteBuffer hard line.
+ The `AS`/`INTO` surface over the kernel's text/binary
+ boundary, and its implementation — the UTF-8 encode/decode logic lives here in
+ the operators (and the shared encoder helper), not delegated elsewhere.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// CONVERSIONS host for the String ↔ ByteBuffer hard line. The `AS`/`INTO` surface over the kernel's text/binary boundary, and its implementation — the UTF-8 encode/decode logic lives here in the operators (and the shared encoder helper), not delegated elsewhere.
+///
+/// Asymmetry (by design):
+///   String INTO ByteBuffer  — lossless, total    (every code point UTF-8 encodes)
+///   ByteBuffer INTO String  — lossless, fallible  (arbitrary bytes may not be
+///                                                  valid UTF-8 → FAILURE; each
+///                                                  decoded code point also passes
+///                                                  the Tier-1 text check)
+///   char8[] INTO char32[]   — lossless, fallible  (UTF-8 code units → code points;
+///                                                  malformed → FAILURE)
+///   char8[] INTO binary[]   — lossless, total     (each code unit as its octet)
+///
+/// `INTO` here assumes UTF-8 — the canonical text encoding. Other encodings, and
+/// the hex/base64 transforms, are parameterized and stay as named functions on
+/// the Converter and Codec classes (out of scope for single-source/single-target AS/INTO operators).
+CONVERSIONS TextConverter {
+
+    /// String → ByteBuffer (UTF-8 bytes; lossless, total). The kernel's one encoder
+    /// (through TextEncoding) writes straight into the buffer, sized for one byte per
+    /// code point up front.
+    OPERATOR INTO (FROM String s) RETURNS ByteBuffer {
+        int64 n = s->length()
+        binary[] out := CREATE(n)
+        TextEncoding.appendUTF8(out, s, 0, n)
+        ByteBuffer bb := CREATE ByteBuffer(out)
+        RETURN (bb)
+    }
+
+    /// ByteBuffer → String (UTF-8 decode; lossless, fallible). Every code point
+    /// must decode as well-formed UTF-8 AND pass the Tier-1 text check. Rebuilt
+    /// through DynamicString — whose append(char32) enforces that check — so a
+    /// String can never carry non-text content. All-or-nothing: the first bad
+    /// code point aborts with FAILURE.
+    OPERATOR INTO (FROM ByteBuffer bb) RETURNS (String result | STATUS status) {
+        // `size()` returns int64; declaring the length at its own width is what
+        // the String→ByteBuffer twin above already does (`int64 n = s->length()`).
+        // It was `int32 n` here, a silent narrowing of a buffer length — the one
+        // shape the memory-safety floor refuses (2026-09-10).
+        int64 n = bb->size()
+        // ASCII fast path: when every byte is a *text-valid* ASCII code point —
+        // printable 0x20..0x7E or whitespace 0x09..0x0D (the same Tier-1 set
+        // isStringSafeCodePoint admits below 0x80) — the whole buffer is one bulk
+        // char8→char32 widen (vectorized): no UTFCodec, no per-char append, no
+        // toString snapshot. Bytes that are non-ASCII OR invalid-text ASCII (NUL,
+        // DEL, other C0 controls) drop to the full validated path below, which
+        // accepts well-formed multibyte UTF-8 and rejects junk. The gate scan
+        // reads through bb[ci] (ByteBuffer's backing is PRIVATE), the widen reads
+        // bb->data().
+        boolean ascii = TRUE
+        int32 ci = 0
+        WHILE ascii AND (ci < n) DO {
+            binary gb = bb[ci]
+            boolean ok = ((gb >= 0x20) AND (gb <= 0x7E)) OR ((gb >= 0x09) AND (gb <= 0x0D))
+            IF NOT ok THEN { ascii = FALSE }
+            ci = ci + 1
+        }
+        IF ascii THEN {
+            char32[] cps := CREATE(n)
+            FOR i = 0 UNTIL n {
+                cps[cps.length] = bb[i] INTO char32
+            }
+            // The OWNING INIT: `cps` was built for this String and is not read
+            // again, so it moves in. `CREATE String(cps)` (the REFERENCE INIT)
+            // copied it a second time.
+            result := CREATE String(cps, n)
+            RETURN (result)
+        }
+        // Non-ASCII: full UTF-8 decode through the Tier-1-checked builder.
+        char8[] units := CREATE(n)
+        FOR i = 0 UNTIL n {
+            binary b = bb[i]
+            // An octet is a bit pattern, not a number: the `binary INTO char8`
+            // operator is where it becomes a code unit. `units[i] = b` said it
+            // silently (2026-09-10).
+            units[i] = b INTO char8
+        }
+        IF UTFCodec.encodeToUTF32(units) THEN {
+            char32[] cps := $RETURNED
+            // The Tier-1 text check `DynamicString.append(char32)` applies, with
+            // its message, on each decoded code point; then the decoded array
+            // moves into the String (owning INIT) instead of being appended into
+            // a builder and copied out again by `toString()`.
+            int64 m = cps.length
+            FOR j = 0 UNTIL m {
+                IF NOT UTFCodec.isStringSafeCodePoint(cps[j]) THEN {
+                    status = FAILURE("DynamicString.append: code point is not valid text (noncharacter, surrogate, or control)")
+                    RETURN (status)
+                }
+            }
+            result := CREATE String(cps, m)
+            RETURN (result)
+        }
+        status = FAILURE("conversion ByteBuffer->String: malformed UTF-8 sequence")
+        RETURN (status)
+    }
+
+    /// char8[] → char32[] (UTF-8 decode; lossless, fallible). The code units are
+    /// decoded as UTF-8, one code point per slot; a malformed sequence is FAILURE.
+    /// It is the bridge from raw UTF-8 code units to text:
+    ///     IF units INTO char32[] THEN {
+    ///         char32[] buffer := $RETURNED
+    ///         String s := CREATE String(buffer)
+    ///     }
+    OPERATOR INTO (FROM char8[] units) RETURNS (char32[] result | STATUS status) {
+        IF UTFCodec.encodeToUTF32(units) THEN {
+            char32[] cps := $RETURNED
+            result := cps
+            RETURN (result)
+        }
+        status = FAILURE("conversion char8[]->char32[]: malformed UTF-8 sequence")
+        RETURN (status)
+    }
+
+    /// char8[] → binary[] (lossless, total). Each UTF-8 code unit becomes the octet
+    /// it is, so any char8[] converts. It is the bridge from code units to bytes:
+    ///     binary[] buffer2 := (units INTO binary[])
+    ///     ByteBuffer bb := CREATE ByteBuffer(buffer2)
+    OPERATOR INTO (FROM char8[] units) RETURNS binary[] {
+        int64 n = units.length
+        binary[] out := CREATE(n)
+        FOR i = 0 UNTIL n {
+            out[out.length] = units[i] INTO binary
+        }
+        RETURN (out)
+    }
+}

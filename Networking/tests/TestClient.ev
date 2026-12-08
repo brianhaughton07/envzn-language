@@ -1,0 +1,95 @@
+// TestClient.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::Socket
+ALIAS Networking::Connection
+ALIAS Networking::Transport
+ALIAS Networking::PlainTransport
+ALIAS Networking::TlsTransport
+ALIAS Networking::TlsContext
+
+// ServerTest's client side, as in TransportTest: Posix.connectTo → a Socket
+// over the descriptor → the client transport's prepare → open("localhost").
+// Every read and write is bounded at 2 s, so a silent server fails the test
+// instead of hanging it.
+NAMESPACE TestClient {
+
+    // An opened plain connection to 127.0.0.1:port.
+    METHOD plain(int32 port) RETURNS (Connection c | STATUS s) {
+        Transport plainSide := CREATE PlainTransport()
+        IF over(port, plainSide) THEN {
+            c := $RETURNED
+            RETURN (c)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    // An opened TLS connection to 127.0.0.1:port, trusting only the test CA.
+    METHOD secure(int32 port) RETURNS (Connection c | STATUS s) {
+        TlsContext tls := CREATE TlsContext()
+        IF tls->loadClientTrusting(TestCerts.caPem()) THEN { }
+        ELSE {
+            s = FAILURE(("client context failed ($1)")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        Transport tlsSide := CREATE TlsTransport(tls)
+        IF over(port, tlsSide) THEN {
+            c := $RETURNED
+            RETURN (c)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    // Connects to 127.0.0.1:port through side and opens as "localhost" (the
+    // name the test leaf carries); each failure says which step failed.
+    METHOD over(int32 port, REFERENCE Transport side) RETURNS (Connection c | STATUS s) {
+        IF Posix.connectTo("127.0.0.1", port, 1000) THEN {
+            int32 fd := $RETURNED
+            $? := Posix.setTimeouts(fd, 2000, 2000)
+            c := side->prepare(CREATE Socket(fd))
+            IF c->open("localhost") THEN { RETURN (c) }
+            ELSE {
+                s = FAILURE(("client open failed ($1)")->format($ERR_MESSAGE))
+                RETURN (s)
+            }
+        }
+        ELSE {
+            s = FAILURE(("client connect failed ($1)")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+    }
+
+    // Sends text over c.
+    METHOD say(REFERENCE Connection c, REFERENCE String text) RETURNS STATUS {
+        binary[] bytes := TestBytes.bytesOf(text)
+        RETURN (c->send(bytes))
+    }
+
+    // One piece read back as text: "" at end of stream, "receive failed: …" on a failure.
+    METHOD hear(REFERENCE Connection c) RETURNS String {
+        IF c->receiveSome() THEN {
+            ByteBuffer piece := $RETURNED
+            RETURN (TestBytes.textOf(piece))
+        }
+        ELSE { RETURN (("receive failed: $1")->format($ERR_MESSAGE)) }
+    }
+
+    // Sends text and reads one piece back: the reply, or why not.
+    METHOD exchange(REFERENCE Connection c, REFERENCE String text) RETURNS String {
+        IF say(c, text) THEN { }
+        ELSE { RETURN (("send failed: $1")->format($ERR_MESSAGE)) }
+        RETURN (hear(c))
+    }
+}

@@ -1,0 +1,138 @@
+// HttpRequest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One parsed inbound request (design §7.1) — the server-side mirror of
+// HttpResponse. RequestReader builds it; a RequestHandler reads it. The
+// request target is split once: getPath() is the part before `?`, and
+// getQueryValue(name) looks a parameter up in the part after it, decoded
+// by UrlCodec.decode. Header names compare case-insensitively. The body is
+// bytes, never text. The four public fields are read-only, like
+// HttpResponse's; the getters below are the intended way in.
+CLASS HttpRequest {
+    HttpMethod method
+    String target                  // as on the request line: path, then `?query` if any
+    String version                 // "HTTP/1.1" or "HTTP/1.0"
+    PRIVATE Array[HttpHeader] headers
+    ByteBuffer body
+
+    INIT(HttpMethod m, REFERENCE String requestTarget, REFERENCE String httpVersion, Array[HttpHeader] hdrs, ByteBuffer data) {
+        .method = m
+        .target := DUPLICATE requestTarget
+        .version := DUPLICATE httpVersion
+        .headers := hdrs
+        .body := data
+    }
+
+    // The request line's method.
+    METHOD getMethod() RETURNS HttpMethod {
+        RETURN (.method)
+    }
+
+    // The target without its query: "/a" for "/a?x=1".
+    METHOD getPath() RETURNS String {
+        IF .target->find("?") THEN {
+            int64 mark = $RETURNED
+            RETURN (.target->substring(0, mark))
+        }
+        RETURN (.target->clone())
+    }
+
+    // The raw query, undecoded, without the `?`; "" when there is none.
+    METHOD getQuery() RETURNS String {
+        IF .target->find("?") THEN {
+            int64 mark = $RETURNED
+            RETURN (.target->substring(mark + 1, (.target->length() - mark) - 1))
+        }
+        RETURN ("")
+    }
+
+    // The decoded value of query parameter `name` ("" for `y=` or a bare
+    // `y`); FAILURE when the parameter is absent or does not decode.
+    METHOD getQueryValue(REFERENCE String name) RETURNS (String value | STATUS s) {
+        String query := getQuery()
+        String[] pairs := query->split("&")
+        FOR pair IN pairs {
+            String key := pair->clone()
+            String raw = ""
+            IF pair->find("=") THEN {
+                int64 eq = $RETURNED
+                key := pair->substring(0, eq)
+                raw := pair->substring(eq + 1, (pair->length() - eq) - 1)
+            }
+            IF key->equals(name) THEN {
+                IF UrlCodec.decode(raw) THEN {
+                    value := $RETURNED
+                    RETURN (value)
+                }
+                ELSE {
+                    s = FAILURE(("query parameter $1 does not decode ($2)")->format(name, $ERR_MESSAGE))
+                    RETURN (s)
+                }
+            }
+        }
+        s = FAILURE(("no query parameter $1")->format(name))
+        RETURN (s)
+    }
+
+    // "HTTP/1.1" or "HTTP/1.0", as the request line said.
+    METHOD getVersion() RETURNS String {
+        RETURN (.version->clone())
+    }
+
+    // How many headers, duplicates counted separately.
+    METHOD getHeaderCount() RETURNS int64 {
+        RETURN (.headers->size())
+    }
+
+    // Case-insensitive lookup of a header value; "" when it is absent.
+    METHOD getHeaderValue(REFERENCE String name) RETURNS String {
+        FOR h IN .headers {
+            IF HttpBytes.equalsIgnoreCase(h.key, name) THEN { RETURN (h->getValue()) }
+        }
+        RETURN ("")
+    }
+
+    // A copy of every header, in arrival order.
+    METHOD getHeaders() RETURNS Array[HttpHeader] {
+        Array[HttpHeader] copied := CREATE Array[HttpHeader]()
+        FOR h IN .headers {
+            copied->appendCopy(h)
+        }
+        RETURN (copied)
+    }
+
+    // A copy of the body, de-chunked: bytes, never text. Empty when none was sent.
+    METHOD getBody() RETURNS ByteBuffer {
+        RETURN (.body->clone())
+    }
+
+    // HTTP/1.1: TRUE unless `Connection: close`. HTTP/1.0: TRUE only with
+    // `Connection: keep-alive`.
+    METHOD wantsKeepAlive() RETURNS boolean {
+        String connection := HttpBytes.asciiLower(getHeaderValue("Connection"))
+        IF .version->equals("HTTP/1.0") THEN {
+            RETURN (hasToken(connection, "keep-alive"))
+        }
+        RETURN (NOT hasToken(connection, "close"))
+    }
+
+    // TRUE when the request carries `Expect: 100-continue`.
+    METHOD expectsContinue() RETURNS boolean {
+        String expect := HttpBytes.asciiLower(getHeaderValue("Expect"))
+        RETURN (expect->equals("100-continue"))
+    }
+
+    // TRUE when the comma-separated, already-lowered list holds token.
+    PRIVATE METHOD hasToken(REFERENCE String list, REFERENCE String token) RETURNS boolean {
+        String[] items := list->split(",")
+        FOR item IN items {
+            IF item->trim()->equals(token) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+}

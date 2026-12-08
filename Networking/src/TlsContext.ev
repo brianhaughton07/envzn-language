@@ -1,0 +1,96 @@
+// TlsContext.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One OpenSSL SSL_CTX, in the server or the client role (design §3.2). Not
+// Cloneable: an `opaque` holding a C handle has exactly one owner (F6). Every
+// load sets TLS 1.2 as the minimum (R3), and a failure reads as OpenSSL says
+// it, through OpenSsl.lastError. A reload frees the context it replaces.
+CLASS TlsContext {
+    PRIVATE opaque ctx
+    PRIVATE boolean server
+    PRIVATE boolean loaded
+
+    // An empty context: not loaded, no role.
+    INIT() {
+        .server = FALSE
+        .loaded = FALSE
+    }
+
+    // Server role: the PEM certificate chain and its private key; refused when they do not match.
+    MODIFY METHOD loadServer(REFERENCE String chainPem, REFERENCE String keyPem) RETURNS STATUS {
+        release()
+        STATUS made = OpenSsl.newServerContext(.ctx, chainPem, keyPem)
+        IF made IS SUCCESS THEN {
+            .loaded = TRUE
+            .server = TRUE
+        }
+        RETURN (made)
+    }
+
+    // Client role, verifying peers against the system trust store.
+    MODIFY METHOD loadClient() RETURNS STATUS {
+        RETURN (loadClientTrusting(""))
+    }
+
+    // Client role, verifying peers against caPem alone ("" = the system
+    // trust store); a missing file is refused, naming it.
+    MODIFY METHOD loadClientTrusting(REFERENCE String caPem) RETURNS STATUS {
+        release()
+        STATUS made = OpenSsl.newClientContext(.ctx, caPem)
+        IF made IS SUCCESS THEN { .loaded = TRUE }
+        RETURN (made)
+    }
+
+    // Caps the highest protocol this context will negotiate: "TLSv1.1",
+    // "TLSv1.2" or "TLSv1.3"; any other text is refused, naming it. Call it
+    // after a load. Not in the design doc — it exists so the 1.2 floor can be
+    // proven from Envzn (a client capped at 1.1 must be refused).
+    //
+    // MODIFY although no Envzn field changes: it changes what the context
+    // negotiates, and a context is configured before it is shared.
+    MODIFY METHOD limitMaxVersion(REFERENCE String version) RETURNS STATUS {
+        IF NOT .loaded THEN { RETURN (FAILURE("context is not loaded")) }
+        int32 code = 0
+        IF OpenSsl.protocolVersion(version) THEN { code = $RETURNED }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        RETURN (OpenSsl.setMaxVersion(.ctx, code))
+    }
+
+    // TRUE once loadServer succeeded.
+    METHOD isServer() RETURNS boolean {
+        RETURN (.server)
+    }
+
+    // TRUE once any load succeeded.
+    METHOD isLoaded() RETURNS boolean {
+        RETURN (.loaded)
+    }
+
+    // SSL_new over s, in this context's role; no I/O (the handshake is TlsConnection.open).
+    METHOD prepare(Socket s) RETURNS TlsConnection {
+        TlsConnection c := CREATE TlsConnection(s, OpenSsl.newSession(.ctx), .server)
+        RETURN (c)
+    }
+
+    // Frees the SSL_CTX before a load replaces it; SSLs already made keep
+    // their own reference to it.
+    PRIVATE MODIFY METHOD release() {
+        IF .loaded THEN {
+            OpenSsl.freeContext(.ctx)
+            .loaded = FALSE
+            .server = FALSE
+        }
+    }
+
+    // F14: a CLEANUP may call a namespace method, which keeps every free in OpenSsl.ev.
+    CLEANUP {
+        IF .loaded THEN {
+            OpenSsl.freeContext(.ctx)
+        }
+    }
+}

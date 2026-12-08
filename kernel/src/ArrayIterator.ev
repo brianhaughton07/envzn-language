@@ -1,0 +1,170 @@
+/*
+ ArrayIterator.ev — concrete BidirectionalIterator OF T for Array[T].
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// Same-width reinterpret bound STRAIGHT to the floor. These low-level types must
+// NOT reach for `AS`/`INTO`: a conversion use-site is a class -> CONVERSIONS-host
+// edge in the kernel's topological sort, and coupling an iterator to
+// `PrimitiveConversions` reorders the emit and breaks the include graph — which
+// is exactly the coupling the original comment here refused. The range check
+// stays explicit above; this only names the bit-level step. 
+FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
+
+
+/// Concrete BidirectionalIterator OF T for Array[T].
+///
+/// An Array[T]'s `->iterator()` method yields a fresh ArrayIterator[T]
+/// at position 0. Multiple iterators on the same Array are independent
+/// (each has its own cursor); the source Array is locked against
+/// mutation while any iterator is held (per §Iterator's mutation-lock
+/// rule).
+///
+///
+/// Notable:
+/// The iterator holds a `REFERENCE T[] source` directly into
+/// the source Array's `data` storage (collection storage shorthand) — validated under §REFERENCE structural condition 2
+/// (mutation-locked at INIT). All element access goes through the
+/// `T[]` implicit methods (`->size()`, `[i]`).
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+FINAL CLASS ArrayIterator[T] IMPLEMENTS BidirectionalIterator OF T {
+
+    // Non-owning reference to the source storage. Set in INIT
+    // (passed as `.data` from Array's iterator() factory); never
+    // reassigned. Storage-shorthand REFERENCE:  safety is provided by §REFERENCE
+    // structural condition 2 (the source is mutation-locked for
+    // the full lifetime of any iterator obtained from it) plus
+    // reverse-declaration destruction order. Under 2.0 the field
+    // is non-optional — the reference checker proves validity and
+    // the mutation lock plus destruction ordering keep the referent
+    // alive for the iterator's full scope.
+    PRIVATE REFERENCE T[] source
+
+    // Cursor position within `source`. Always satisfies
+    // 0 <= cursor <= source.length (==length is the off-the-end
+    // position; hasNext is false there).
+    PRIVATE int64 cursor
+
+    /// constructor that requires a REFERENCE
+    /// The iterator never owns the vector — `.source` is a 
+    /// REFERENCE field, not
+    /// an owning copy — so a const reference is the correct shape
+    /// and accepts both const-source (Array's iterator() is non-
+    /// mutating) and non-const-source call sites.
+    INIT(REFERENCE T[] source) {
+        .source =@ source      // REFERENCE rebind
+        .cursor = 0
+    }
+
+    CLEANUP {
+        // No-op. `source` is REFERENCE — releasing it is a
+        // raw-pointer discard with no resource implications. The
+        // mutation lock on the source is lifted when this
+        // iterator's declaring block exits, per §Iterator.
+    }
+
+    /// returns TRUE if we've not reached the end
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursor < .source.length)
+    }
+
+    /// Pipe-XOR: SUCCESS populates the value slot with a non-owning
+    /// reference; end-of-iteration populates STATUS with FAILURE.
+    /// a REFERENCE is non-owning, so referencing it is
+    /// harmless; only the by-value lift (popFirst/popLast) rejects opaque.
+    /// This matches `Array.at`, which has never guarded opaque.
+    MODIFY METHOD next() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursor >= .source.length THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .source[.cursor]
+        .cursor = .cursor + 1
+        RETURN (value)
+    }
+
+    /// peek at the next item without advancing the iterator
+    METHOD peek() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursor >= .source.length THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .source[.cursor]
+        RETURN (value)
+    }
+
+    /// skip(n) — moves cursor forward by n positions. Parameter is
+    /// unsigned per spec §Iterator (forward-only contract). Pipe-XOR:
+    /// SUCCESS with the element at the new position, or FAILURE if
+    /// out of bounds. skip(0) is equivalent to peek().
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE T value | STATUS s) {
+        // `n` is a uint32 skip count; a value past INT32_MAX
+        // cannot land inside any array, so fail it directly
+        // rather than route a saturating cast through Convert
+        // (which would couple this iterator to Convert and form
+        // an include cycle). Below INT32_MAX the narrowing to
+        // int64 is exact.
+        // `uint64 -> int64` is a SIGN CROSS: the top half of uint64 has no int64
+        // counterpart, so it is the fallible `AS` and the range test IS the
+        // conversion rather than a hand-written precondition beside it.
+        // One statement, one rule, and no way to change the guard
+        // without changing the thing it guards.
+        IF n > NumericLimits.INT64_MAX THEN {
+            s = FAILURE("skip past end")
+            RETURN (s)
+        }
+        int64 nSigned = FOREIGN::ev_convert_u64_to_i64(n)
+        int64 newCursor = .cursor + nSigned
+        IF newCursor >= .source.length THEN {
+            s = FAILURE("skip past end")
+            RETURN (s)
+        }
+        .cursor = newCursor
+        value =@ .source[.cursor]
+        RETURN (value)
+    }
+
+    /// returns TRUE if the iterator is not at the first element
+    METHOD hasPrevious() RETURNS boolean {
+        RETURN (.cursor > 0)
+    }
+
+    /// mirror of next: on SUCCESS, it returns a REFERENCE to the value 
+    /// and decrements the iterator's cursor; on 
+    /// FAILURE it returns only the status message
+    MODIFY METHOD previous() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursor == 0 THEN {
+            s = FAILURE("at start")
+            RETURN (s)
+        }
+        .cursor = .cursor - 1
+        value =@ .source[.cursor]
+        RETURN (value)
+    }
+
+    /// skipBack(n) — moves cursor backward by n positions. Symmetric
+    /// counterpart to skip(n) on BidirectionalIterator. Pipe-XOR:
+    /// SUCCESS with the element at the new position, or FAILURE if
+    /// start is reached. skipBack(0) is equivalent to peek().
+    MODIFY METHOD skipBack(uint64 n) RETURNS (REFERENCE T value | STATUS s) {
+        // See skip() — fail an out-of-int64-range count directly
+        // instead of coupling to Convert.
+        IF n > NumericLimits.INT64_MAX THEN {
+            s = FAILURE("skipBack past start")
+            RETURN (s)
+        }
+        int64 nSigned = FOREIGN::ev_convert_u64_to_i64(n)
+        IF nSigned > .cursor THEN {
+            s = FAILURE("skipBack past start")
+            RETURN (s)
+        }
+        .cursor = .cursor - nSigned
+        value =@ .source[.cursor]
+        RETURN (value)
+    }
+}

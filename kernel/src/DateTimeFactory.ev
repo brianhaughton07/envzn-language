@@ -1,0 +1,199 @@
+/*
+ DateTimeFactory.ev — fallible DateTime construction surface.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Fallible DateTime construction surface.
+///
+/// Envzn has no static-method facility and fallible INIT is not a V1
+/// parser surface, so the two DateTime factories that validate their
+/// components and return pipe-XOR `(DateTime | STATUS)` live on a
+/// dedicated stateless singleton rather than on the DateTime class
+/// itself.
+///
+///   - newDateTime(year..millisecond) — explicit components, UTC.
+///   - parseDateTime(text, pattern)   — strict token-grammar parse.
+///
+/// Both delegate range / calendar validation to Calendar.fieldsToEpochMs,
+/// which answers `NumericLimits.INT64_MIN` for components out of range.
+SINGLETON CLASS DateTimeFactory {
+
+    /// Strict-parse a DateTime from `text` against a `pattern` using
+    /// the Phase 5 token grammar: `YYYY` (4-digit year), `MM`/`DD`/`HH`/
+    /// `mm`/`ss` (2-digit), `SSS` (3-digit milliseconds). Each token
+    /// consumes exactly its width in decimal digits; every other
+    /// pattern character must match the next text character exactly.
+    /// On any mismatch (width / non-digit / literal mismatch / trailing
+    /// text / out-of-range components / invalid calendar date such as
+    /// Feb 30), returns FAILURE rather than a partial DateTime.
+    METHOD parseDateTime(REFERENCE String text, REFERENCE String pattern) RETURNS (DateTime result | STATUS status) {
+        int32 pYear = 1
+        int32 pMonth = 1
+        int32 pDay = 1
+        int32 pHour = 0
+        int32 pMinute = 0
+        int32 pSecond = 0
+        int32 pMs = 0
+        int32 pi = 0
+        int32 ti = 0
+        int64 pn = pattern->length()
+        int64 tn = text->length()
+        WHILE pi < pn DO {
+            boolean consumed = FALSE
+            // YYYY (4-digit year).
+            IF (pi + 4) <= pn THEN {
+                IF (pattern[pi] == 'Y') AND (pattern[pi + 1] == 'Y')
+                   AND (pattern[pi + 2] == 'Y') AND (pattern[pi + 3] == 'Y') THEN {
+                    IF (ti + 4) > tn THEN {
+                        status = FAILURE("parseDateTime: text too short for YYYY")
+                        RETURN (status)
+                    }
+                    int32 v = 0
+                    FOR k = 0 UNTIL 4 {
+                        char32 c = text[ti + k]
+                        IF (c < 0x30) OR (c > 0x39) THEN {
+                            status = FAILURE("parseDateTime: non-digit in YYYY")
+                            RETURN (status)
+                        }
+                        v = v * 10 + (c - '0')
+                    }
+                    pYear = v
+                    pi = pi + 4
+                    ti = ti + 4
+                    consumed = TRUE
+                }
+            }
+            // SSS (3-digit ms).
+            IF NOT consumed THEN {
+                IF (pi + 3) <= pn THEN {
+                    IF (pattern[pi] == 'S') AND (pattern[pi + 1] == 'S')
+                       AND (pattern[pi + 2] == 'S') THEN {
+                        IF (ti + 3) > tn THEN {
+                            status = FAILURE("parseDateTime: text too short for SSS")
+                            RETURN (status)
+                        }
+                        int32 v = 0
+                        FOR k = 0 UNTIL 3 {
+                            char32 c = text[ti + k]
+                            IF (c < 0x30) OR (c > 0x39) THEN {
+                                status = FAILURE("parseDateTime: non-digit in SSS")
+                                RETURN (status)
+                            }
+                            v = v * 10 + (c - '0')
+                        }
+                        pMs = v
+                        pi = pi + 3
+                        ti = ti + 3
+                        consumed = TRUE
+                    }
+                }
+            }
+            // 2-digit tokens (MM, DD, HH, mm, ss).
+            IF NOT consumed THEN {
+                IF (pi + 2) <= pn THEN {
+                    char32 k0 = pattern[pi]
+                    char32 k1 = pattern[pi + 1]
+                    boolean is2 = FALSE
+                    int32 slot = -1
+                    IF (k0 == 'M') AND (k1 == 'M') THEN {
+                        is2 = TRUE
+                        slot = 1
+                    }
+                    IF (k0 == 'D') AND (k1 == 'D') THEN {
+                        is2 = TRUE
+                        slot = 2
+                    }
+                    IF (k0 == 'H') AND (k1 == 'H') THEN {
+                        is2 = TRUE
+                        slot = 3
+                    }
+                    IF (k0 == 'm') AND (k1 == 'm') THEN {
+                        is2 = TRUE
+                        slot = 4
+                    }
+                    IF (k0 == 's') AND (k1 == 's') THEN {
+                        is2 = TRUE
+                        slot = 5
+                    }
+                    IF is2 THEN {
+                        IF (ti + 2) > tn THEN {
+                            status = FAILURE("parseDateTime: text too short for 2-digit token")
+                            RETURN (status)
+                        }
+                        int32 v = 0
+                        FOR k = 0 UNTIL 2 {
+                            char32 c = text[ti + k]
+                            IF (c < 0x30) OR (c > 0x39) THEN {
+                                status = FAILURE("parseDateTime: non-digit in 2-digit token")
+                                RETURN (status)
+                            }
+                            v = v * 10 + (c - '0')
+                        }
+                        IF slot == 1 THEN { pMonth = v }
+                        IF slot == 2 THEN { pDay = v }
+                        IF slot == 3 THEN { pHour = v }
+                        IF slot == 4 THEN { pMinute = v }
+                        IF slot == 5 THEN { pSecond = v }
+                        pi = pi + 2
+                        ti = ti + 2
+                        consumed = TRUE
+                    }
+                }
+            }
+            // Literal — must match exactly.
+            IF NOT consumed THEN {
+                IF ti >= tn THEN {
+                    status = FAILURE("parseDateTime: text shorter than pattern (literal)")
+                    RETURN (status)
+                }
+                IF text[ti] != pattern[pi] THEN {
+                    status = FAILURE("parseDateTime: literal mismatch")
+                    RETURN (status)
+                }
+                pi = pi + 1
+                ti = ti + 1
+            }
+        }
+        IF ti != tn THEN {
+            status = FAILURE("parseDateTime: trailing text after pattern")
+            RETURN (status)
+        }
+        // Range + calendar validity check is delegated to Calendar;
+        // the INT64_MIN sentinel surfaces as FAILURE.
+        int64 epoch = Calendar.fieldsToEpochMs(
+            pYear, pMonth, pDay, pHour, pMinute, pSecond, pMs)
+        IF epoch == NumericLimits.INT64_MIN THEN {
+            status = FAILURE("parseDateTime: components out of range")
+            RETURN (status)
+        }
+        result := CREATE DateTime(epoch)
+        RETURN (result)
+    }
+
+
+    /// Construct a DateTime from explicit year-through-millisecond
+    /// components. UTC. Pipe-XOR FAILURE on out-of-range per Phase 0 #5:
+    /// year must lie in [1, 9999] (ISO 8601 range), month in [1, 12],
+    /// day in [1, 31] (and a day the month has — Feb 30 is a FAILURE), hour
+    /// in [0, 23], minute in [0, 59], second in [0, 60] (leap-second
+    /// permissible), millisecond in [0, 999].
+    METHOD newDateTime(int32 year, int32 month, int32 day,
+                       int32 hour, int32 minute, int32 second,
+                       int32 millisecond) RETURNS (DateTime dt | STATUS status) {
+        int64 epoch = Calendar.fieldsToEpochMs(
+            year, month, day, hour, minute, second, millisecond)
+        IF epoch == NumericLimits.INT64_MIN THEN {
+            status = FAILURE("newDateTime: components out of range")
+            RETURN (status)
+        }
+        dt := CREATE DateTime(epoch)
+        RETURN (dt)
+    }
+
+}

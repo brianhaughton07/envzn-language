@@ -1,0 +1,69 @@
+// ChannelWriterSinkTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE LoggerTest
+
+// Cross-task test for ChannelWriterSink (Logger Phase 3, DESIGN §7.2).
+//
+// A producer task logs N records through a Logger backed by a ChannelWriterSink
+// (a cheap per-task sender handle). A separate writer task owns the draining end
+// of the shared Channel[LogRecord] and counts records serially. After the
+// CONCURRENT scope joins, we assert the writer saw exactly N — proving:
+//   * the Logger → ChannelWriterSink.emit → record->clone() → channel->send path
+//     works across tasks (record->clone() is the inlined FINAL LogRecord.clone()
+//     with its Array[Field] local — the construct that parked this phase on
+//     Bug #188, now unblocked by the evir backend);
+//   * a bounded Channel carries the Cloneable LogRecord between tasks;
+//   * the producer-closes / `WHILE receive()` drain terminates cleanly.
+//
+// The TestRunner is asserted on AFTER the scope joins (single-threaded), never
+// mutated concurrently; the cross-task tally rides a Mutex[int32].
+CLASS ChannelWriterSinkTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ChannelWriterSink (cross-task)")
+
+        Channel[Logger::LogRecord] logs := CREATE Channel[Logger::LogRecord](64, BackpressurePolicy.BLOCK)
+        Mutex[int32] received := CREATE Mutex[int32](0)
+
+        CONCURRENT {
+            PARALLEL {
+                // Producer: a Logger whose backend is a ChannelWriterSink over
+                // the shared channel. Each info() builds a record and sends it.
+                Logger::ChannelWriterSink sink := CREATE Logger::ChannelWriterSink(logs)
+                Logger::Logger lg := CREATE Logger::Logger("worker", Logger::LogLevel.INFO, sink)
+
+                int64 i = 0
+                WHILE i < 5 DO {
+                    Logger::LogValue v := CREATE Logger::LogValue(i)
+                    Logger::Field f := CREATE Logger::Field("n", v)
+                    Array[Logger::Field] fs := CREATE Array[Logger::Field]()
+                    fs->append(f)
+                    lg->info("event", fs)
+                    i = i + 1
+                }
+                // No more records: close so the writer's receive loop drains+exits.
+                logs->close()
+            }
+            PARALLEL {
+                // Writer: owns the draining end, counts each record serially.
+                WHILE logs->receive() DO {
+                    Logger::LogRecord rec := $=
+                    SYNCHRONIZED received {
+                        received.data := received.data + 1
+                    }
+                }
+            }
+        }
+
+        int32 total = 0
+        SYNCHRONIZED received {
+            total = received.data
+        }
+        r->expectInt("writer drained every record across the channel", total, 5)
+    }
+}

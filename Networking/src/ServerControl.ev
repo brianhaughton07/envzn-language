@@ -1,0 +1,94 @@
+// ServerControl.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The handle a caller uses to watch and stop a running Server (design §6):
+// stop, drain, the bound port and the connection counts, readable and
+// settable from any thread. Owned by the caller and passed to run(control),
+// never stored on the server (F11 / E6087).
+//
+// Every count is an atomic, raised and lowered by compare-and-swap: the
+// kernel has no fetchAdd (X5). in-flight counts a connection from the moment
+// the accept thread admits it until its job closes it, queued or running, so
+// the server can turn the next one away before the pool's queue is full.
+SHARED CLASS ServerControl IMPLEMENTS Shareable {     // atomics only; every method callable from any thread
+    PRIVATE AtomicBoolean stop
+    PRIVATE AtomicBoolean draining
+    PRIVATE AtomicInt32 boundPort
+    PRIVATE AtomicInt64 active
+    PRIVATE AtomicInt64 served
+    PRIVATE AtomicInt64 rejected
+    PRIVATE AtomicInt32 admitted
+
+    INIT() {
+        .stop := CREATE AtomicBoolean(FALSE)
+        .draining := CREATE AtomicBoolean(FALSE)
+        .boundPort := CREATE AtomicInt32(0)
+        .active := CREATE AtomicInt64(0)
+        .served := CREATE AtomicInt64(0)
+        .rejected := CREATE AtomicInt64(0)
+        .admitted := CREATE AtomicInt32(0)
+    }
+
+    // Adds `by` to a counter; retries until no other thread moved it in between.
+    PRIVATE METHOD bump(REFERENCE AtomicInt64 counter, int64 by) {
+        boolean done = FALSE
+        WHILE NOT done DO {
+            int64 seen = counter->load()
+            done = counter->compareExchange(seen, seen + by)
+        }
+    }
+
+    // bump for the in-flight count, which run() compares with an int32 capacity.
+    PRIVATE METHOD bump32(REFERENCE AtomicInt32 counter, int32 by) {
+        boolean done = FALSE
+        WHILE NOT done DO {
+            int32 seen = counter->load()
+            done = counter->compareExchange(seen, seen + by)
+        }
+    }
+
+    // Stop and drain. requestStop is the caller's (any thread, any number of
+    // times); beginDrain is run()'s, once the listener has closed. Protocols
+    // read isDraining to finish the message in hand and close.
+    METHOD requestStop() { .stop->store(TRUE) }                               // ask run() to stop
+    METHOD stopRequested() RETURNS boolean { RETURN (.stop->load()) }         // TRUE once asked
+    METHOD beginDrain() { .draining->store(TRUE) }                            // run(): listener closed
+    METHOD isDraining() RETURNS boolean { RETURN (.draining->load()) }        // TRUE from then on
+
+    // The bound port: 0 until run() has bound the listener, which matters
+    // when listenOn asked for port 0.
+    METHOD setPort(int32 p) { .boundPort->store(p) }                          // run(), once bound
+    METHOD port() RETURNS int32 { RETURN (.boundPort->load()) }               // 0 until bound
+
+    // The accept thread admitted a connection and is about to hand it to the pool.
+    METHOD connectionAdmitted() { bump32(.admitted, 1) }
+
+    // A worker began serving a connection.
+    METHOD connectionOpened() { bump(.active, 1) }
+
+    // A worker finished with a connection: no longer active nor in flight, and served.
+    METHOD connectionClosed() {
+        bump(.active, -1)
+        bump32(.admitted, -1)
+        bump(.served, 1)
+    }
+
+    // Not in the design's list: the setter rejectedCount() needs. The accept
+    // thread calls it when a full queue turns a connection away.
+    METHOD connectionRejected() { bump(.rejected, 1) }
+
+    // Lifetime counts, readable from any thread.
+    METHOD activeCount() RETURNS int64 { RETURN (.active->load()) }           // being served right now
+    METHOD servedCount() RETURNS int64 { RETURN (.served->load()) }           // finished, handshake failures included
+    METHOD rejectedCount() RETURNS int64 { RETURN (.rejected->load()) }       // turned away because the server was full
+
+    // Admitted and not yet closed: queued in the pool or being served.
+    METHOD inFlight() RETURNS int32 { RETURN (.admitted->load()) }
+
+    METHOD shareableKind() RETURNS String { RETURN ("ServerControl") }        // Shareable: the type's name
+}

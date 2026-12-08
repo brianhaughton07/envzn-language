@@ -1,0 +1,2 @@
+{ "_comment": "Phase 3 multi-level fixture root. baseDir=graph_ok.",
+  "dependencies": [ { "name": "modA", "version": "^1.0.0" } ] }

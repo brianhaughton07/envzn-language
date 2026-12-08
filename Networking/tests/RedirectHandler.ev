@@ -1,0 +1,37 @@
+// RedirectHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+
+// GET /hop → 302 to https://127.0.0.1:<the same port>/hello. Asked as
+// localhost, that is a cross-host redirect to the same server, which is how
+// HttpClientLocalTest follows one with nothing but loopback.
+CLASS RedirectHandler IMPLEMENTS RequestHandler {
+    INIT() { }
+
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        // The Host header is "localhost:<port>"; the port is after its last colon.
+        String host := r->getHeaderValue("Host")
+        int64 colon = -1
+        FOR i = 0 UNTIL host->length() {
+            IF host[i] == ':' THEN { colon = i }
+        }
+        String port := host->substring(colon + 1, host->length() - colon - 1)
+        HttpResponse resp := CREATE HttpResponse(302, "Found")
+        resp->addHeader("Location", ("https://127.0.0.1$:$1/hello")->format(port))
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE RedirectHandler()
+        RETURN (c)
+    }
+}

@@ -1,0 +1,331 @@
+// diagnostics / src/Main.ev — Level 1, the FUNCTIONAL tier.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Answers one question: does this build, ON THIS MACHINE, implement the
+// language? It is not a regression suite — smokes, negatives, golden and the
+// battery already ask whether a compiler CHANGE broke something. A user's Mac
+// will not reintroduce an emitter bug; it will have a different clang, a
+// different arch, a different libc.
+//
+// THREE RULES GOVERN EVERY CASE (diagnostics-suite-design.md §2):
+//   1. No reading emitted C++ — no --emit-only, no grepping _ev_*, no golden.
+//   2. Assert only OBSERVABLE behaviour — output, exit status, STATUS, panics.
+//   3. Never assert on diagnostic TEXT. Whether a program is rejected is a
+//      language property; the message is implementation detail.
+//
+// NAMING: every case is `func_<clause>_<name>` (func_I_M_i_pipeXor) and is
+// called exactly once from start(). Envzn cannot list a class's methods, so a
+// case nobody calls would never run while the suite reported green;
+// run_diagnostics.sh lints both rules, and that the clause is a real heading
+// of Article I, before it builds (diagnostics-levels-2-3-design.md §3).
+//
+// STANDALONE BY DESIGN: zero dependencies, its own counting and printing. L1
+// reports whether the language works here, so it cannot route that answer
+// through a module that might itself be broken. evTest is checked by the
+// SECOND binary (diagnostics/evtestcheck) — and BOTH are must-pass.
+
+MODULE diagnostics
+
+CLASS Main IMPLEMENTS TaskStarter {
+
+    // ── A. The substrate — does anything run? ───────────────────────────────
+
+    // Case 2 (I.O) — printline reaches standard output. Case 1 (I.A.i — a
+    // TaskStarter module builds, runs and returns SUCCESS) is proven by this
+    // program existing and exiting 0; it needs no assertion of its own.
+    METHOD func_I_O_output() RETURNS boolean {
+        printline("diagnostics: level 1")
+        RETURN (TRUE)
+    }
+
+    // ── B. The types every program touches ──────────────────────────────────
+
+    // Case 3 (I.D.vii) — String: literal, length, equals, composition, and one
+    // non-ASCII code point. The last matters most on a fresh machine: it is
+    // where a locale or encoding difference would surface.
+    METHOD func_I_D_vii_string() RETURNS boolean {
+        boolean ok = TRUE
+        String s = "envzn"
+        IF s->length() != 5 THEN { ok = FALSE }
+        IF NOT s->equals("envzn") THEN { ok = FALSE }
+        IF s->equals("Envzn") THEN { ok = FALSE }
+
+        String joined := ("$1-$2")->format(s, "lang")
+        IF NOT joined->equals("envzn-lang") THEN { ok = FALSE }
+
+        // A code point outside ASCII is ONE character, not its byte count.
+        String nonAscii = "café"
+        IF nonAscii->length() != 4 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 4 (I.J.i) — T[]: declare, high-water-mark append, read back, length.
+    METHOD func_I_J_i_valueArray() RETURNS boolean {
+        boolean ok = TRUE
+        int32[] a
+        a[a.length] = 10
+        a[a.length] = 20
+        a[a.length] = 30
+        IF a.length != 3 THEN { ok = FALSE }
+        IF a[0] != 10 THEN { ok = FALSE }
+        IF a[2] != 30 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 5 (I.J.i(h)) — a fixed array arrives with N live, default-initialized
+    // slots and no CREATE. Numeric primitives read zero.
+    METHOD func_I_J_i_fixedArray() RETURNS boolean {
+        boolean ok = TRUE
+        int32[4] f
+        IF f.length != 4 THEN { ok = FALSE }
+        IF f[0] != 0 THEN { ok = FALSE }
+        IF f[3] != 0 THEN { ok = FALSE }
+        f[2] = 7
+        IF f[2] != 7 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 6 (I.J.ii) — Array[T]: CREATE, append, subscript, length. The
+    // subscript is pipe-XOR, so a read is consumed as an IF condition; that is
+    // the language refusing to hand back a value it could not produce.
+    METHOD func_I_J_ii_array() RETURNS boolean {
+        boolean ok = TRUE
+        Array[int32] arr := CREATE Array[int32]()
+        $? := arr->append(11)
+        $? := arr->append(22)
+        IF arr->size() != 2 THEN { ok = FALSE }
+        IF arr[0] THEN {
+            REFERENCE int32 got =@ $=
+            IF got != 11 THEN { ok = FALSE }
+        }
+        ELSE { ok = FALSE }
+        IF arr[1] THEN {
+            REFERENCE int32 got2 =@ $=
+            IF got2 != 22 THEN { ok = FALSE }
+        }
+        ELSE { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // ── C. The contracts that make it a safe language ───────────────────────
+
+    // A pipe-XOR helper for case 7: exactly one side is ever populated.
+    METHOD lookup(boolean succeed) RETURNS (int32 value | STATUS s) {
+        IF succeed THEN {
+            value = 7
+            RETURN (value)
+        }
+        s = FAILURE("absent")
+        RETURN (s)
+    }
+
+    // Case 7 (I.M.i) — both arms taken; $RETURNED read only on the success arm.
+    METHOD func_I_M_i_pipeXor() RETURNS boolean {
+        boolean ok = TRUE
+        IF lookup(TRUE) THEN {
+            int32 got = $=
+            IF got != 7 THEN { ok = FALSE }
+        }
+        ELSE { ok = FALSE }
+
+        boolean tookFailure = FALSE
+        IF lookup(FALSE) THEN { ok = FALSE }
+        ELSE { tookFailure = TRUE }
+        IF NOT tookFailure THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // A STATUS helper for case 8.
+    METHOD attempt(boolean succeed) RETURNS STATUS {
+        IF succeed THEN {
+            RETURN (SUCCESS)
+        }
+        RETURN (FAILURE("deliberate"))
+    }
+
+    // Case 8 (I.M.i) — SUCCESS and FAILURE are distinguishable.
+    METHOD func_I_M_i_status() RETURNS boolean {
+        boolean ok = TRUE
+        STATUS good = attempt(TRUE)
+        STATUS bad = attempt(FALSE)
+        IF good IS FAILURE THEN { ok = FALSE }
+        IF NOT (bad IS FAILURE) THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 9 (I.F.ii(a.iii)) — THE MEMORY-SAFETY FLOOR. A bare + that overflows
+    // a fixed-width integer PANICs; it never silently wraps. A wrapped size is
+    // the classic exploit, which is why this is a language rule and not an
+    // optimisation setting. `&+` is the sanctioned, greppable way to ask for
+    // modular arithmetic on purpose.
+    METHOD func_I_F_ii_overflow() RETURNS boolean {
+        boolean ok = TRUE
+        int32 hi = 2147483647
+
+        boolean panicked = FALSE
+        TRY {
+            int32 boom = hi + 1
+            IF boom != 0 THEN { ok = ok }
+        }
+        RECOVER (MathError e) {
+            panicked = TRUE
+        }
+        IF NOT panicked THEN { ok = FALSE }
+
+        // The explicit wrap is defined, and lands on the minimum.
+        int32 wrapped = hi &+ 1
+        IF wrapped != -2147483648 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 10 (I.I.vii) — CLEANUP is DETERMINISTIC: it runs when the scope
+    // closes, in REVERSE construction order, on the ordinary path and on a
+    // PANIC unwind alike. That is what lets a resource be released without a
+    // garbage collector and without the programmer remembering to.
+    //
+    // The sink is a SHARED CLASS monitor, which is not incidental: a plain
+    // REFERENCE field is deliberately EMPTY inside CLEANUP (E2076, since the
+    // referent may already be gone), so the ONE field form that survives
+    // teardown is SHARED MUTABLE REFERENCE to a monitor (I.I.(c)).
+    METHOD func_I_I_vii_cleanup() RETURNS boolean {
+        boolean ok = TRUE
+        Counter c := CREATE Counter()
+
+        {
+            Guard g1 := CREATE Guard(1, c)
+            Guard g2 := CREATE Guard(2, c)
+        }
+        // Reverse construction order: g2 tears down first -> 2, then 1 -> 21.
+        IF c->value() != 21 THEN { ok = FALSE }
+
+        // The same on an unwind. A PANIC must not skip teardown.
+        TRY {
+            Guard g3 := CREATE Guard(3, c)
+            Guard g4 := CREATE Guard(4, c)
+            int32 hi = 2147483647
+            int32 boom = hi + 1
+            IF boom != 0 THEN { ok = ok }
+        }
+        RECOVER (MathError e) {
+            ok = ok
+        }
+        // 21 -> 4 -> 3 gives 2143: both torn down, still in reverse order.
+        IF c->value() != 2143 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // ── D. Compile-time dispatch ────────────────────────────────────────────
+
+    // Case 11 (I.K.ix) — WHEN K IMPLEMENTS narrows a type parameter at COMPILE
+    // TIME, and BOTH arms must be shown reachable. One instantiation cannot do
+    // that: a dispatch that always lands on the same branch proves nothing
+    // about the dispatch. So this exercises Holder[Tagged] (Labelled, takes
+    // the WHEN arm) against Holder[Plain] (not Labelled, takes the ELSE arm),
+    // and each is generated carrying only its own arm.
+    METHOD func_I_K_ix_whenImplements() RETURNS boolean {
+        boolean ok = TRUE
+
+        Tagged tg := CREATE Tagged()
+        Holder[Tagged] labelled := CREATE Holder[Tagged](tg)
+        String a := labelled->describe()
+        IF NOT a->equals("tagged") THEN { ok = FALSE }
+
+        Plain pl := CREATE Plain()
+        Holder[Plain] bare := CREATE Holder[Plain](pl)
+        String b := bare->describe()
+        IF NOT b->equals("unlabelled") THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // ── E. Everyday expression surface ──────────────────────────────────────
+
+    // Case 12 (I.F.vi) — format converts its arguments itself. There is no
+    // pre-conversion step, which is the whole point of the construct.
+    METHOD func_I_F_vi_format() RETURNS boolean {
+        boolean ok = TRUE
+        String name = "envzn"
+        int32 count = 3
+        float64 ratio = 0.5
+
+        String line := ("$1 has $2 at $3")->format(name, count, ratio)
+        IF NOT line->startsWith("envzn has 3 at 0.5") THEN { ok = FALSE }
+
+        // $$ is a literal dollar; the width spec pads.
+        String padded := ("[$1:5]")->format(count)
+        IF padded->length() != 7 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 13 (I.J.iii) — FOR IN over a T[] visits every element once, in order.
+    METHOD func_I_J_iii_forIn() RETURNS boolean {
+        boolean ok = TRUE
+        int32[] xs
+        xs[xs.length] = 2
+        xs[xs.length] = 4
+        xs[xs.length] = 6
+
+        int32 seen = 0
+        int32 total = 0
+        FOR x IN xs {
+            seen = seen + 1
+            total = total + x
+        }
+        IF seen != 3 THEN { ok = FALSE }
+        IF total != 12 THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    // Case 14 (I.D.viii) — INTO is TOTAL and AS is FALLIBLE, and the language
+    // will not let you confuse them. A widening conversion yields a plain
+    // value; a narrowing one yields (T | STATUS) and must be consumed as a
+    // condition, so an out-of-range narrowing cannot be read as a number.
+    METHOD func_I_D_viii_conversions() RETURNS boolean {
+        boolean ok = TRUE
+
+        int32 small = 1000
+        int64 wide = (small INTO int64)
+        IF wide != 1000 THEN { ok = FALSE }
+
+        // In range: the success arm.
+        int64 fits = 2000
+        IF (fits AS int32) THEN {
+            int32 got = $=
+            IF got != 2000 THEN { ok = FALSE }
+        }
+        ELSE { ok = FALSE }
+
+        // Out of range: the failure arm is taken, and no value is produced.
+        int64 tooBig = 5000000000
+        boolean refused = FALSE
+        IF (tooBig AS int32) THEN { ok = FALSE }
+        ELSE { refused = TRUE }
+        IF NOT refused THEN { ok = FALSE }
+        RETURN (ok)
+    }
+
+    METHOD start() RETURNS STATUS {
+        Tally t := CREATE Tally()
+
+        t->record("I.O printline", func_I_O_output())
+        t->record("I.D.vii String", func_I_D_vii_string())
+        t->record("I.J.i value array", func_I_J_i_valueArray())
+        t->record("I.J.i(h) fixed array", func_I_J_i_fixedArray())
+        t->record("I.J.ii Array[T]", func_I_J_ii_array())
+        t->record("I.M.i pipe-XOR", func_I_M_i_pipeXor())
+        t->record("I.M.i STATUS", func_I_M_i_status())
+        t->record("I.F.ii overflow PANICs", func_I_F_ii_overflow())
+        t->record("I.I.vii CLEANUP order", func_I_I_vii_cleanup())
+        t->record("I.K.ix WHEN K IMPLEMENTS", func_I_K_ix_whenImplements())
+        t->record("I.F.vi format", func_I_F_vi_format())
+        t->record("I.J.iii FOR IN", func_I_J_iii_forIn())
+        t->record("I.D.viii INTO / AS", func_I_D_viii_conversions())
+
+        IF t->report() THEN {
+            RETURN (SUCCESS)
+        }
+        RETURN (FAILURE("diagnostics level 1 failed"))
+    }
+}

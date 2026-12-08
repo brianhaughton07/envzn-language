@@ -1,0 +1,21 @@
+// interfaces.ev — mda's reserved INTERFACE declarations.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE mda
+
+/// IColumn — the type-erased face of a column. A `Column[T]` is homogeneous by
+/// element type, but the `Data` module's `DataFrame` holds an *ordered set* of
+/// columns of differing element types that reads as heterogeneous; it composes
+/// them as an `Array[IColumn]`. This interface is the null-and-length contract
+/// every column kind shares, independent of its element type — the surface a
+/// frame needs to report shape and count nulls without knowing the cell type.
+INTERFACE IColumn {
+    /// The number of cells (rows) in the column.
+    METHOD length() RETURNS int64
+    /// Whether the cell at `i` is null (reads the validity mask, never the cell).
+    METHOD isNull(int64 i) RETURNS boolean
+    /// The number of null cells.
+    METHOD nullCount() RETURNS int64
+}

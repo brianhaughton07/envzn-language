@@ -1,0 +1,401 @@
+// RequestReader.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// HTTP/1.1 request framing as a state machine fed one received piece at a
+// time (design §7.1) — the server-side mirror of ResponseReader. It reads
+// the request line, the header block, then a body framed by Content-Length
+// or Transfer-Encoding: chunked (none: no body), and hands complete requests
+// out in arrival order, so two pipelined requests in one piece come out as
+// two takeRequest() calls.
+//
+// Limits, each reported as the status the server answers with:
+//   - 431: the request line and headers exceed 8 KB (fixed, MAX_HEAD_BYTES);
+//   - 413: a Content-Length, or a chunked body so far, above maxBodyBytes —
+//          refused as soon as the header says so, before the body is read;
+//   - 400: a malformed request line or header, an unknown method, a bad
+//          chunk size, or an HTTP/1.1 request without Host.
+// After a framing error the reader is spent: the connection cannot be
+// trusted to say where the next request begins.
+//
+// One request is framed at a time, from the front of `raw`: takeRequest
+// cuts it off the front, and the next pipelined request is framed from
+// whatever follows. Leading blank lines before a request line are skipped
+// (RFC 7230 §3.5).
+CLASS RequestReader {
+    CONSTANT int64 MAX_HEAD_BYTES = 8192
+
+    PRIVATE DynamicByteBuffer raw
+    PRIVATE int64 maxBody
+
+    // The request at the front of `raw`, once its head is in.
+    PRIVATE boolean headParsed
+    PRIVATE int64 headScanFrom      // where the CR LF CR LF search resumes
+    PRIVATE HttpMethod method
+    PRIVATE String target
+    PRIVATE String version
+    PRIVATE Array[HttpHeader] headers
+    PRIVATE int64 bodyStart
+    PRIVATE int64 contentLength     // 0 when neither framing header is present
+    PRIVATE boolean chunked
+    PRIVATE int64 chunkCursor       // start of the next chunk-size line
+    PRIVATE int64 chunkedTotal      // body bytes the chunks so far carry
+    PRIVATE int64 messageEnd        // exclusive; meaningful once complete
+    PRIVATE boolean complete
+    PRIVATE boolean wantsContinue
+    PRIVATE boolean continueSent
+
+    PRIVATE int32 failure
+    PRIVATE String failureReason
+
+    INIT(int64 maxBodyBytes) {
+        .raw := CREATE DynamicByteBuffer()
+        .maxBody = maxBodyBytes
+        .headers := CREATE Array[HttpHeader]()
+        .method = HttpMethod.GET
+        .failure = 0
+        reset()
+    }
+
+    // Appends the next received piece and frames as far as the bytes allow.
+    // Ignored once the reader has failed.
+    MODIFY METHOD feed(REFERENCE ByteBuffer piece) {
+        IF .failure != 0 THEN { RETURN }
+        $? := .raw->append(piece)
+        advance()
+    }
+
+    // The peer closed its side. A request cut off part-way is a 400.
+    MODIFY METHOD finish() {
+        IF (.failure == 0) AND (NOT .complete) AND (.raw->size() > 0) THEN {
+            fail(400, "the request was cut off")
+        }
+    }
+
+    // TRUE when at least one whole request is buffered.
+    METHOD hasRequest() RETURNS boolean {
+        RETURN ((.failure == 0) AND .complete)
+    }
+
+    // Removes and returns the oldest whole request; FAILURE when none is
+    // complete (or the reader has failed).
+    MODIFY METHOD takeRequest() RETURNS (HttpRequest r | STATUS s) {
+        IF NOT hasRequest() THEN {
+            s = FAILURE("no complete request")
+            RETURN (s)
+        }
+        Array[HttpHeader] copied := CREATE Array[HttpHeader]()
+        FOR h IN .headers { copied->appendCopy(h) }
+        r := CREATE HttpRequest(.method, .target, .version, copied, body())
+        $? := .raw->dropFirst(.messageEnd)
+        reset()
+        advance()
+        RETURN (r)
+    }
+
+    // TRUE once the current request's head is in, it carries
+    // `Expect: 100-continue`, its body has not arrived, and noteContinueSent
+    // has not been called — the moment a server answers `100 Continue`.
+    METHOD needsContinue() RETURNS boolean {
+        RETURN ((((.failure == 0) AND .headParsed) AND (NOT .complete)) AND (.wantsContinue AND (NOT .continueSent)))
+    }
+
+    // The server has answered `100 Continue`; needsContinue turns FALSE.
+    MODIFY METHOD noteContinueSent() {
+        .continueSent = TRUE
+    }
+
+    // TRUE after a framing error; errorStatus() says which.
+    METHOD hasFailed() RETURNS boolean {
+        RETURN (.failure != 0)
+    }
+
+    // 400, 413 or 431 once hasFailed(); 0 before.
+    METHOD errorStatus() RETURNS int32 {
+        RETURN (.failure)
+    }
+
+    // A one-line reason for the failure ("request line is malformed").
+    METHOD errorReason() RETURNS String {
+        RETURN (.failureReason->clone())
+    }
+
+    // The bytes buffered after the requests taken so far. On a connection
+    // upgraded away from HTTP (a WebSocket 101) they belong to the new
+    // protocol, not to a next request.
+    METHOD remainder() RETURNS ByteBuffer {
+        RETURN (.raw->toByteBuffer())
+    }
+
+    // TRUE when bytes of a request not yet taken are buffered — what tells an
+    // idle keep-alive connection from one cut off mid-request.
+    METHOD hasPartial() RETURNS boolean {
+        RETURN (.raw->size() > 0)
+    }
+
+    // ---- the state machine ----------------------------------------------
+
+    // Forget the request just taken; the next one starts at raw[0].
+    PRIVATE MODIFY METHOD reset() {
+        .headParsed = FALSE
+        .headScanFrom = 0
+        .target = ""
+        .version = ""
+        .headers := CREATE Array[HttpHeader]()
+        .bodyStart = 0
+        .contentLength = 0
+        .chunked = FALSE
+        .chunkCursor = 0
+        .chunkedTotal = 0
+        .messageEnd = 0
+        .complete = FALSE
+        .wantsContinue = FALSE
+        .continueSent = FALSE
+    }
+
+    // Spends the reader: status is the answer the server sends, reason the
+    // line errorReason() reports.
+    PRIVATE MODIFY METHOD fail(int32 status, REFERENCE String reason) {
+        .failure = status
+        .failureReason := DUPLICATE reason
+    }
+
+    // Frames the request at the front of raw as far as the buffered bytes
+    // allow: the head once its blank line is in, then the body. Sets complete,
+    // or fails, or waits for more.
+    PRIVATE MODIFY METHOD advance() {
+        IF .complete OR (.failure != 0) THEN { RETURN }
+        IF NOT .headParsed THEN {
+            skipBlankLines()
+            int64 headerEnd = HttpBytes.indexOfCrlfCrlf(.raw, .headScanFrom)
+            IF headerEnd < 0 THEN {
+                IF .raw->size() > MAX_HEAD_BYTES THEN {
+                    fail(431, "the request line and headers exceed 8 KB")
+                }
+                // The run may straddle this piece and the next: rescan its last three bytes.
+                .headScanFrom = .raw->size() - 3
+                IF .headScanFrom < 0 THEN { .headScanFrom = 0 }
+                RETURN
+            }
+            IF (headerEnd + 4) > MAX_HEAD_BYTES THEN {
+                fail(431, "the request line and headers exceed 8 KB")
+                RETURN
+            }
+            IF NOT parseHead(headerEnd) THEN { RETURN }
+            .headParsed = TRUE
+        }
+        IF .chunked THEN {
+            advanceChunks()
+        }
+        ELSE IF (.raw->size() - .bodyStart) >= .contentLength THEN {
+            .messageEnd = .bodyStart + .contentLength
+            .complete = TRUE
+        }
+    }
+
+    // A client may send CR LF before a request line; it means nothing.
+    PRIVATE MODIFY METHOD skipBlankLines() {
+        WHILE ((.raw->size() >= 2) AND (.raw[0] == 0x0D)) AND (.raw[1] == 0x0A) DO {
+            $? := .raw->dropFirst(2)
+        }
+    }
+
+    // Walk chunk-size lines as far as the received bytes allow. The body
+    // ends at the zero chunk once its blank line (after any trailers) is in.
+    PRIVATE MODIFY METHOD advanceChunks() {
+        WHILE (NOT .complete) AND (.failure == 0) DO {
+            int64 lineEnd = HttpBytes.indexOfCrlf(.raw, .chunkCursor)
+            IF lineEnd < 0 THEN {
+                IF (.raw->size() - .chunkCursor) > MAX_HEAD_BYTES THEN { fail(400, "a chunk-size line is too long") }
+                RETURN
+            }
+            int64 size = HttpBytes.parseHexSize(.raw, .chunkCursor, lineEnd)
+            IF size < 0 THEN {
+                fail(400, "a chunk size is not hex")
+                RETURN
+            }
+            IF size == 0 THEN {
+                int64 trailerEnd = HttpBytes.indexOfCrlfCrlf(.raw, lineEnd)
+                IF trailerEnd < 0 THEN { RETURN }
+                .messageEnd = trailerEnd + 4
+                .complete = TRUE
+                RETURN
+            }
+            // Refused as soon as the chunk header says so, before its bytes.
+            IF size > (.maxBody - .chunkedTotal) THEN {
+                fail(413, "the chunked body exceeds the limit")
+                RETURN
+            }
+            int64 next = ((lineEnd + 2) + size) + 2
+            IF next > .raw->size() THEN { RETURN }
+            IF (.raw[next - 2] != 0x0D) OR (.raw[next - 1] != 0x0A) THEN {
+                fail(400, "a chunk does not end with CR LF")
+                RETURN
+            }
+            .chunkedTotal = .chunkedTotal + size
+            .chunkCursor = next
+        }
+    }
+
+    // The request line and header block are in [0, headerEnd). Fills the
+    // request's facts; FALSE (with the reader failed) when they are malformed.
+    PRIVATE MODIFY METHOD parseHead(int64 headerEnd) RETURNS boolean {
+        .bodyStart = headerEnd + 4
+        int64 lineEnd = HttpBytes.indexOfCrlf(.raw, 0)
+        IF NOT parseRequestLine(lineEnd) THEN { RETURN (FALSE) }
+        int64 lineStart = lineEnd + 2
+        WHILE lineStart < headerEnd DO {
+            int64 next = HttpBytes.indexOfCrlf(.raw, lineStart)
+            IF (next < 0) OR (next > headerEnd) THEN { next = headerEnd }
+            IF NOT parseHeaderLine(lineStart, next) THEN { RETURN (FALSE) }
+            lineStart = next + 2
+        }
+        RETURN (checkHead())
+    }
+
+    // `<METHOD> <target> HTTP/1.x`: exactly two single spaces.
+    PRIVATE MODIFY METHOD parseRequestLine(int64 lineEnd) RETURNS boolean {
+        int64 firstSpace = HttpBytes.indexOfByte(.raw, 0x20, 0, lineEnd)
+        int64 secondSpace = -1
+        IF firstSpace > 0 THEN { secondSpace = HttpBytes.indexOfByte(.raw, 0x20, firstSpace + 1, lineEnd) }
+        IF (secondSpace <= firstSpace + 1) OR (HttpBytes.indexOfByte(.raw, 0x20, secondSpace + 1, lineEnd) >= 0) THEN {
+            fail(400, "the request line is malformed")
+            RETURN (FALSE)
+        }
+        String name := HttpBytes.asciiRange(.raw, 0, firstSpace)
+        IF methodNamed(name) THEN { .method = $RETURNED }
+        ELSE {
+            fail(400, ("unknown method $1")->format(name))
+            RETURN (FALSE)
+        }
+        .target := HttpBytes.asciiRange(.raw, firstSpace + 1, secondSpace)
+        .version := HttpBytes.asciiRange(.raw, secondSpace + 1, lineEnd)
+        IF (NOT .version->equals("HTTP/1.1")) AND (NOT .version->equals("HTTP/1.0")) THEN {
+            fail(400, "the HTTP version is not 1.0 or 1.1")
+            RETURN (FALSE)
+        }
+        RETURN (TRUE)
+    }
+
+    // One `name: value` line. A folded line (leading space) or a name with
+    // space before its colon is refused (RFC 7230 §3.2.4).
+    PRIVATE MODIFY METHOD parseHeaderLine(int64 lineStart, int64 lineEnd) RETURNS boolean {
+        IF (.raw[lineStart] == 0x20) OR (.raw[lineStart] == 0x09) THEN {
+            fail(400, "a folded header line")
+            RETURN (FALSE)
+        }
+        IF HttpBytes.splitHeader(.raw, lineStart, lineEnd) THEN {
+            HttpHeader h := $RETURNED
+            String name := h->getKey()
+            IF name->isEmpty() OR (name->trimEnd()->length() != name->length()) THEN {
+                fail(400, "a header name is malformed")
+                RETURN (FALSE)
+            }
+            IF NOT noteFraming(name, h->getValue()) THEN { RETURN (FALSE) }
+            .headers->append(h)
+            RETURN (TRUE)
+        }
+        fail(400, "a header line has no colon")
+        RETURN (FALSE)
+    }
+
+    // The framing facts one header carries; FALSE (failed) when it is invalid.
+    PRIVATE MODIFY METHOD noteFraming(REFERENCE String key, REFERENCE String value) RETURNS boolean {
+        String lk := HttpBytes.asciiLower(key)
+        IF lk->equals("content-length") THEN {
+            IF value INTO int64 THEN {
+                int64 n = $RETURNED
+                boolean repeated = .contentLength > 0
+                IF (n < 0) OR (repeated AND (n != .contentLength)) THEN {
+                    fail(400, "Content-Length is invalid")
+                    RETURN (FALSE)
+                }
+                .contentLength = n
+            }
+            ELSE {
+                fail(400, "Content-Length is not a number")
+                RETURN (FALSE)
+            }
+        }
+        ELSE IF lk->equals("transfer-encoding") THEN {
+            IF NOT HttpBytes.asciiLower(value)->trim()->equals("chunked") THEN {
+                fail(400, "the only transfer coding accepted is chunked")
+                RETURN (FALSE)
+            }
+            .chunked = TRUE
+        }
+        ELSE IF lk->equals("expect") THEN {
+            .wantsContinue = HttpBytes.asciiLower(value)->trim()->equals("100-continue")
+        }
+        RETURN (TRUE)
+    }
+
+    // What the whole head says together: Host on HTTP/1.1, one framing, and
+    // a body within the limit — refused here, before the body is read.
+    PRIVATE MODIFY METHOD checkHead() RETURNS boolean {
+        IF .version->equals("HTTP/1.1") AND (countHeaders("host") != 1) THEN {
+            fail(400, "an HTTP/1.1 request needs exactly one Host")
+            RETURN (FALSE)
+        }
+        IF .chunked AND (.contentLength > 0) THEN {
+            fail(400, "both Content-Length and Transfer-Encoding")
+            RETURN (FALSE)
+        }
+        IF .contentLength > .maxBody THEN {
+            fail(413, "Content-Length exceeds the limit")
+            RETURN (FALSE)
+        }
+        .chunkCursor = .bodyStart
+        RETURN (TRUE)
+    }
+
+    // How many headers are named lowerName, compared case-insensitively.
+    PRIVATE METHOD countHeaders(REFERENCE String lowerName) RETURNS int64 {
+        int64 n = 0
+        FOR h IN .headers {
+            IF HttpBytes.equalsIgnoreCase(h.key, lowerName) THEN { n = n + 1 }
+        }
+        RETURN (n)
+    }
+
+    // The HttpMethod a request line names, case-sensitively as RFC 7230 says;
+    // FAILURE("unknown method") for any other token.
+    PRIVATE METHOD methodNamed(REFERENCE String name) RETURNS (HttpMethod m | STATUS s) {
+        IF name->equals("GET") THEN { m = HttpMethod.GET }
+        ELSE IF name->equals("HEAD") THEN { m = HttpMethod.HEAD }
+        ELSE IF name->equals("POST") THEN { m = HttpMethod.POST }
+        ELSE IF name->equals("PUT") THEN { m = HttpMethod.PUT }
+        ELSE IF name->equals("PATCH") THEN { m = HttpMethod.PATCH }
+        ELSE IF name->equals("DELETE") THEN { m = HttpMethod.DELETE }
+        ELSE IF name->equals("OPTIONS") THEN { m = HttpMethod.OPTIONS }
+        ELSE {
+            s = FAILURE("unknown method")
+            RETURN (s)
+        }
+        RETURN (m)
+    }
+
+    // The complete request's body: a Content-Length slice, or the chunks'
+    // payloads joined (framing already checked by advanceChunks).
+    PRIVATE METHOD body() RETURNS ByteBuffer {
+        IF NOT .chunked THEN {
+            RETURN (.raw->subBuffer(.bodyStart, .contentLength))
+        }
+        DynamicByteBuffer acc := CREATE()
+        int64 pos = .bodyStart
+        int64 size = 1
+        WHILE size > 0 DO {
+            int64 lineEnd = HttpBytes.indexOfCrlf(.raw, pos)
+            size = HttpBytes.parseHexSize(.raw, pos, lineEnd)
+            IF size > 0 THEN {
+                $? := acc->append(.raw->subBuffer(lineEnd + 2, size))
+                pos = ((lineEnd + 2) + size) + 2
+            }
+        }
+        RETURN (acc->toByteBuffer())
+    }
+}

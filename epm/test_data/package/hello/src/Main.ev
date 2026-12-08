@@ -1,0 +1,20 @@
+// Main.ev — the module `epm package` is tested with (P1b step 1b.13).
+//
+// Small on purpose, and linked against Regex on purpose: its package then ships
+// two Envzn libraries (libENVZN, libRegex) and declares one Homebrew one (pcre2),
+// which is every kind of library RuntimeCheck classifies.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE hello
+
+CLASS Main IMPLEMENTS TaskStarter {
+    METHOD start() RETURNS STATUS {
+        Regex::Regex greeting := CREATE Regex::Regex("^hello, [a-z]+$", "")
+        IF greeting->match("hello, world") THEN { Stdio->printline("hello, world") }
+        ELSE { Stdio->printline("no greeting") }
+        RETURN (SUCCESS)
+    }
+}

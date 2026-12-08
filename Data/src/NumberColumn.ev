@@ -1,0 +1,868 @@
+// NumberColumn.ev — one numeric column, `number`-valued to the user.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// "A number is a number" at the surface: a consumer reads `number` cells and
+// never juggles int-vs-float dtypes. Underneath the storage is HOMOGENEOUS and
+// DENSE — the whole column is `int64` XOR `float64`, chosen once at
+// construction. That backing is deliberate and does two things a `number` cell
+// could not: it is 8 bytes rather than a tagged union, and `int64`/`float64` are
+// both Comparable AND Hashable, so sortBy/groupBy and hash-join/dedup all work
+// over the backing — even though `number` itself is (by design) Comparable but
+// never Hashable, its equality being representation-dependent.
+//
+// `kind` is the KERNEL's `NumberKind` — the same tag a `number` already carries —
+// so `col->kind()` and `col->get(i)->kind()` speak one vocabulary.
+//
+// ROUND-TRIP FIDELITY: a column read from CSV keeps its `sourceText` and writes
+// back byte-identical (a `42` in a float column stays `42`, `42.50` stays
+// `42.50`). A column DERIVED by any transform has no source text and serializes
+// canonically. See DESIGN.md §7.5.
+//
+// Reductions (sum/mean/std/min/max) are DEFERRED to the AdvancedMath phase: the
+// Step-1 pipeline reads, preserves and writes numbers but never reduces them,
+// and AdvancedMath has no null-aware 1-D reduction seam yet.
+MODULE Data
+
+CLASS NumberColumn IMPLEMENTS IColumn {
+    PRIVATE String colName
+    PRIVATE mda::Column[int64] ints         // VALID iff this is an INTEGER column
+    PRIVATE mda::Column[float64] floats     // VALID iff this is a FLOAT column
+    PRIVATE mda::TextColumn sourceText      // EMPTY unless CSV-loaded (§7.5 fidelity)
+
+    // The int-xor-float discriminant IS the absence model: exactly one backing is
+    // present, the other EMPTY. No parallel enum tag to keep in sync — `kind()`
+    // reads the fact rather than a duplicate of it.
+
+    /// Adopt an integer backing. `src` is the original CSV text for byte-exact
+    /// round-trip, or EMPTY for a derived column.
+    INIT(REFERENCE String columnName, mda::Column[int64] backing, mda::TextColumn src) {
+        .colName := DUPLICATE columnName
+        .ints := backing
+        .floats = EMPTY
+        .sourceText := src
+    }
+
+    /// Adopt a float backing (same source-text contract).
+    INIT(REFERENCE String columnName, mda::Column[float64] backing, mda::TextColumn src) {
+        .colName := DUPLICATE columnName
+        .ints = EMPTY
+        .floats := backing
+        .sourceText := src
+    }
+
+    /// A derived INTEGER column from plain arrays: cell i is `values[i]` when
+    /// `present[i]`, else null. No source text.
+    INIT(REFERENCE String columnName, REFERENCE int64[] values, REFERENCE boolean[] present) {
+        .colName := DUPLICATE columnName
+        .ints := CREATE mda::Column[int64](values, packMask(present))
+        .floats = EMPTY
+        .sourceText = EMPTY
+    }
+
+    /// A derived FLOAT column from plain arrays (same contract).
+    INIT(REFERENCE String columnName, REFERENCE float64[] values, REFERENCE boolean[] present) {
+        .colName := DUPLICATE columnName
+        .ints = EMPTY
+        .floats := CREATE mda::Column[float64](values, packMask(present))
+        .sourceText = EMPTY
+    }
+
+    // Each accessor tests BOTH backings rather than inferring "ints EMPTY ⇒
+    // floats VALID": the invariant is ours, not the compiler's, so the closing
+    // UNREACHABLE! is where it is written down (and it diverges, satisfying
+    // definite-return).
+
+    // ── IColumn ──────────────────────────────────────────────────────────
+    METHOD length() RETURNS int64 {
+        IF .ints IS VALID THEN {
+            RETURN (.ints->length())
+        }
+        IF .floats IS VALID THEN {
+            RETURN (.floats->length())
+        }
+        UNREACHABLE! => "NumberColumn: neither backing is present"
+    }
+
+    METHOD name() RETURNS String {
+        RETURN (DUPLICATE .colName)
+    }
+
+    METHOD isNull(int64 i) RETURNS boolean {
+        IF .ints IS VALID THEN {
+            RETURN (.ints->isNull(i))
+        }
+        IF .floats IS VALID THEN {
+            RETURN (.floats->isNull(i))
+        }
+        UNREACHABLE! => "NumberColumn: neither backing is present"
+    }
+
+    METHOD nullCount() RETURNS int64 {
+        IF .ints IS VALID THEN {
+            RETURN (.ints->nullCount())
+        }
+        IF .floats IS VALID THEN {
+            RETURN (.floats->nullCount())
+        }
+        UNREACHABLE! => "NumberColumn: neither backing is present"
+    }
+
+    // ── the numeric surface ──────────────────────────────────────────────
+
+    /// Which backing this column holds — the kernel's own NumberKind, read off
+    /// which backing is present.
+    METHOD kind() RETURNS NumberKind {
+        IF .ints IS VALID THEN {
+            RETURN (NumberKind.INTEGER)
+        }
+        IF .floats IS VALID THEN {
+            RETURN (NumberKind.FLOAT)
+        }
+        UNREACHABLE! => "NumberColumn: neither backing is present"
+    }
+
+    /// Cell `i` as a `number` — the backing widens in implicitly (int64/float64
+    /// INTO number is total). The caller checks `isNull` first; a null cell
+    /// reads as the backing's zero.
+    METHOD get(int64 i) RETURNS number {
+        IF .ints IS VALID THEN {
+            REFERENCE int64 iv =@ .ints[i]
+            int64 rawInt = DUPLICATE iv
+            number ni = rawInt
+            RETURN (ni)
+        }
+        IF .floats IS VALID THEN {
+            REFERENCE float64 fv =@ .floats[i]
+            float64 rawFloat = DUPLICATE fv
+            number nf = rawFloat
+            RETURN (nf)
+        }
+        UNREACHABLE! => "NumberColumn: neither backing is present"
+    }
+
+    /// Whether this column carries its original CSV text (and so round-trips
+    /// byte-identically). FALSE for any derived column.
+    /// The raw int64 of an INTEGER column's cell — no `number` is built. Contract:
+    /// `kind() == NumberKind.INTEGER` and the cell is present.
+    METHOD int64At(int64 i) RETURNS int64 {
+        IF .ints IS VALID THEN {
+            REFERENCE int64 iv =@ .ints[i]
+            int64 raw = DUPLICATE iv
+            RETURN (raw)
+        }
+        PANIC DataError("NumberColumn.int64At: not an INTEGER column")
+    }
+
+    /// The cell as float64 — an INTEGER cell widened, a FLOAT cell as stored. No
+    /// `number` is built; the hot-loop accessor. Contract: the cell is present.
+    METHOD float64At(int64 i) RETURNS float64 {
+        RETURN (f64At(i))
+    }
+
+    METHOD hasSourceText() RETURNS boolean {
+        RETURN (.sourceText IS VALID)
+    }
+
+    /// Cell `i`'s original CSV text — only meaningful when `hasSourceText()`.
+    /// This is what `CsvSink` writes for an untransformed column, so a `42` in a
+    /// float column comes back `42` rather than `42.0`.
+    METHOD sourceTextAt(int64 i) RETURNS String {
+        IF .sourceText IS VALID THEN {
+            RETURN (.sourceText->get(i))
+        }
+        UNREACHABLE! => "NumberColumn.sourceTextAt: column has no source text (derived)"
+    }
+
+    // ── structural-transform contract (§7.6) ─────────────────────────────
+
+    /// Null, or (for a number) nothing more — a numeric cell is never blank.
+    METHOD isNullOrBlank(int64 i) RETURNS boolean {
+        RETURN (isNull(i))
+    }
+
+    /// Rebuild the int64 backing keeping only `keep`-flagged rows (keep-all = a
+    /// verbatim copy). Values read through the mirror subscript (Bug #298 rules
+    /// out `buffer()` on a template column), the mask re-packed for survivors.
+    PRIVATE METHOD rebuildInts(REFERENCE int64[] rows) RETURNS mda::Column[int64] {
+        IF .ints IS VALID THEN {
+            int64[] vals := CREATE(rows.length)
+            boolean[] present := CREATE(rows.length)
+            int64 m = rows.length
+            int64 j = 0
+            WHILE j < m DO {
+                int64 i = rows[j]
+                IF (i < 0) OR .ints->isNull(i) THEN {
+                    vals[vals.length] = 0
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    REFERENCE int64 v =@ .ints[i]
+                    int64 raw = DUPLICATE v
+                    vals[vals.length] = raw
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::Column[int64] out := CREATE mda::Column[int64](vals, packMask(present))
+            RETURN (out)
+        }
+        UNREACHABLE! => "NumberColumn.rebuildInts: int backing not present"
+    }
+
+    /// Rebuild the float64 backing keeping only `keep`-flagged rows.
+    PRIVATE METHOD rebuildFloats(REFERENCE int64[] rows) RETURNS mda::Column[float64] {
+        IF .floats IS VALID THEN {
+            float64[] vals := CREATE(rows.length)
+            boolean[] present := CREATE(rows.length)
+            int64 m = rows.length
+            int64 j = 0
+            WHILE j < m DO {
+                int64 i = rows[j]
+                IF (i < 0) OR .floats->isNull(i) THEN {
+                    vals[vals.length] = 0.0
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    REFERENCE float64 v =@ .floats[i]
+                    float64 raw = DUPLICATE v
+                    vals[vals.length] = raw
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::Column[float64] out := CREATE mda::Column[float64](vals, packMask(present))
+            RETURN (out)
+        }
+        UNREACHABLE! => "NumberColumn.rebuildFloats: float backing not present"
+    }
+
+    /// Rebuild the source-text column position-aligned with the value subset, so
+    /// a surviving row still writes back byte-exact. Only called when the column
+    /// carries source text (a CSV-loaded column).
+    PRIVATE METHOD rebuildSource(REFERENCE int64[] rows) RETURNS mda::TextColumn {
+        IF .sourceText IS VALID THEN {
+            RETURN (.sourceText->gather(rows))
+        }
+        UNREACHABLE! => "NumberColumn.rebuildSource: no source text present"
+    }
+
+    /// Non-owning REFERENCE to the CSV source text. Contract: `hasSourceText()`.
+    METHOD sourceRef() RETURNS REFERENCE mda::TextColumn {
+        IF .sourceText IS VALID THEN {
+            RETURN (.sourceText)
+        }
+        UNREACHABLE! => "NumberColumn.sourceRef: column has no source text (derived)"
+    }
+
+    /// Bit-pack a per-row present-flag list into an Arrow validity mask.
+    PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
+        int64 kept = present.length
+        uint8[] mask
+        int64 nb = (kept + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 j = 0
+        WHILE j < kept DO {
+            boolean bitOn = present[j]
+            IF bitOn THEN {
+                int64 bi = j RSHIFT 3
+                uint8 bit = one LSHIFT (j BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            j = j + 1
+        }
+        RETURN (mask)
+    }
+
+    /// The shared body of `withName`/`filterRows`: rebuild the live backing under
+    /// `keep`, carry the source text across when present (still byte-exact), and
+    /// wrap it under `newName`. A derived column (EMPTY source text) stays
+    /// derived. The int-xor-float invariant is ours; the closing UNREACHABLE! is
+    /// where it is written down.
+    PRIVATE METHOD rebuildAs(REFERENCE String newName, REFERENCE int64[] rows) RETURNS NumberColumn {
+        IF .ints IS VALID THEN {
+            mda::Column[int64] backing := rebuildInts(rows)
+            IF .sourceText IS VALID THEN {
+                mda::TextColumn src := rebuildSource(rows)
+                NumberColumn col := CREATE NumberColumn(newName, backing, src)
+                RETURN (col)
+            }
+            mda::TextColumn none = EMPTY
+            NumberColumn col := CREATE NumberColumn(newName, backing, none)
+            RETURN (col)
+        }
+        IF .floats IS VALID THEN {
+            mda::Column[float64] backing := rebuildFloats(rows)
+            IF .sourceText IS VALID THEN {
+                mda::TextColumn src := rebuildSource(rows)
+                NumberColumn col := CREATE NumberColumn(newName, backing, src)
+                RETURN (col)
+            }
+            mda::TextColumn none = EMPTY
+            NumberColumn col := CREATE NumberColumn(newName, backing, none)
+            RETURN (col)
+        }
+        UNREACHABLE! => "NumberColumn.rebuildAs: neither backing is present"
+    }
+
+    /// A fresh owned copy under `newName` — the name/set-transform seam.
+    METHOD withName(REFERENCE String newName) RETURNS IColumn {
+        RETURN (rebuildAs(newName, allRows()))
+    }
+
+    METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rowsFromKeep(keep)))
+    }
+
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; a `-1` row is a
+    /// null cell. Repeats and reorders are allowed — the gather seam every join,
+    /// sort and group-first rides.
+    METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rows))
+    }
+
+    /// The row list a `keep` mask denotes — every index whose flag is TRUE, in order.
+    PRIVATE METHOD rowsFromKeep(REFERENCE boolean[] keep) RETURNS int64[] {
+        int64[] rows := CREATE(keep.length)
+        int64 n = keep.length
+        int64 i = 0
+        WHILE i < n DO {
+            boolean take = keep[i]
+            IF take THEN {
+                rows[rows.length] = i
+            }
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    /// Every row, in order.
+    PRIVATE METHOD allRows() RETURNS int64[] {
+        int64[] rows := CREATE(length())
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            rows[rows.length] = i
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    // ── Reductions (Pandas Series aggregations). Simple null-skipping loops
+    // over the backing, accumulated in float64 (std/robust stats can still land
+    // later with AdvancedMath). Demand-driven by the DataPipeline Step-2 stats
+    // alternate.
+
+    /// Cell `i`'s value as float64 (int backing widens in). Caller checks isNull.
+    PRIVATE METHOD f64At(int64 i) RETURNS float64 {
+        IF .ints IS VALID THEN {
+            REFERENCE int64 iv =@ .ints[i]
+            int64 raw = DUPLICATE iv
+            RETURN (raw INTO float64)
+        }
+        IF .floats IS VALID THEN {
+            REFERENCE float64 fv =@ .floats[i]
+            float64 rawf = DUPLICATE fv
+            RETURN (rawf)
+        }
+        UNREACHABLE! => "NumberColumn: neither backing is present"
+    }
+
+    /// Count of non-null cells.
+    METHOD count() RETURNS int64 {
+        RETURN (length() - nullCount())
+    }
+
+    /// Sum of the non-null cells.
+    METHOD sum() RETURNS float64 {
+        float64 acc = 0.0
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT isNull(i) THEN {
+                acc = acc + f64At(i)
+            }
+            i = i + 1
+        }
+        RETURN (acc)
+    }
+
+    /// Arithmetic mean of the non-null cells; 0.0 if all null.
+    METHOD mean() RETURNS float64 {
+        int64 c = count()
+        IF c == 0 THEN {
+            RETURN (0.0)
+        }
+        RETURN (sum() / (c INTO float64))
+    }
+
+    /// Minimum non-null cell; 0.0 if all null.
+    METHOD minimum() RETURNS float64 {
+        float64 m = 0.0
+        boolean first = TRUE
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT isNull(i) THEN {
+                float64 v = f64At(i)
+                IF first OR (v < m) THEN {
+                    m = v
+                    first = FALSE
+                }
+            }
+            i = i + 1
+        }
+        RETURN (m)
+    }
+
+    /// Maximum non-null cell; 0.0 if all null.
+    METHOD maximum() RETURNS float64 {
+        float64 m = 0.0
+        boolean first = TRUE
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT isNull(i) THEN {
+                float64 v = f64At(i)
+                IF first OR (v > m) THEN {
+                    m = v
+                    first = FALSE
+                }
+            }
+            i = i + 1
+        }
+        RETURN (m)
+    }
+
+    /// Sample standard deviation of the non-null cells, Bessel-corrected
+    /// (ddof = 1); 0.0 when fewer than two cells are present.
+    ///
+    /// HERE RATHER THAN DELEGATED to `stats::Descriptive`, and that is a semantic
+    /// choice before it is a dependency one. `Descriptive.sampleVariance` takes a
+    /// DENSE `AdvancedMath::Vector` in which every slot is a value. A column
+    /// carries a validity mask, and `count()` here means PRESENT cells rather
+    /// than length — which is exactly why `mean()` divides by it. Calling out
+    /// would mean materialising a dense vector from a masked column, a copy, to
+    /// compute what one pass over the buffer we already own yields directly.
+    ///
+    /// The dependency it also avoids is the second reason, not the first: Data →
+    /// stats → AdvancedMath → Accelerate would link a BLAS framework into every
+    /// consumer of Data in exchange for one scalar. Note the distinction matters
+    /// because it survives a change in circumstances — a lighter `stats` would
+    /// reopen the dependency argument and would not touch the mask argument.
+    ///
+    /// `ddof = 1` is not a new decision. It is `Descriptive.sampleVariance`'s own
+    /// default (its header pins ddof=1 as the unbiased sample variance) and it is
+    /// pandas' default too, so a Data standard deviation agrees with both the
+    /// module next door and the library this is benchmarked against. numpy
+    /// defaults to 0; that disagreement is numpy's.
+    ///
+    /// TWO PASSES, not Welford. The mean is already a method, the data is in
+    /// cache after the first pass at these sizes, and a textbook two-pass is the
+    /// one a reader can check against the formula. Welford earns its complexity
+    /// on a streaming input, which a materialised column is not.
+    ///
+    /// The kernel's only square root is `Math.squareRoot`, which RETURNS COMPLEX
+    /// — it is the Math↔complex integration, so a negative input yields an
+    /// imaginary result rather than an error. A sum of squares divided by a
+    /// positive count cannot be negative, so the real component is the whole
+    /// answer here. `AdvancedMath.LinearAlgebra.squareRoot` returns `float64` but
+    /// reaches it through `FOREIGN::sqrt`, which needs `allows_foreign` — a
+    /// heavier change than this one function warrants.
+    METHOD std() RETURNS float64 {
+        int64 c = count()
+        IF c < 2 THEN {
+            RETURN (0.0)
+        }
+        float64 m = mean()
+        float64 acc = 0.0
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT isNull(i) THEN {
+                float64 d = f64At(i) - m
+                acc = acc + (d * d)
+            }
+            i = i + 1
+        }
+        float64 variance = acc / ((c - 1) INTO float64)
+        complex root = Math.squareRoot(variance)
+        number re = root->real()
+        RETURN (re INTO float64)
+    }
+    // ── cleaning ops (DESIGN_QUEUE #99, the LGD port) ───────────────────
+    // Each returns a NEW derived column under the same name (no source text);
+    // `DataFrame.withColumn(column)` installs it. A null stays null unless the op
+    // is `fillNull`. An INTEGER column stays INTEGER only while every value the op
+    // writes is whole (`number AS int64` succeeds); otherwise the whole result is
+    // FLOAT — the one-backing rule `appendColumn` follows.
+
+    /// A copy with every null replaced by `v` (pandas `fillna(v)`).
+    METHOD fillNull(number v) RETURNS NumberColumn {
+        int64 n = length()
+        IF .ints IS VALID THEN {
+            IF v AS int64 THEN {
+                int64 whole = $=
+                int64[] ivals := CREATE(n)
+                boolean[] ipresent := CREATE(n)
+                FOR i = 0 UNTIL n {
+                    IF isNull(i) THEN {
+                        ivals[ivals.length] = whole
+                    }
+                    ELSE {
+                        ivals[ivals.length] = int64At(i)
+                    }
+                    ipresent[ipresent.length] = TRUE
+                }
+                RETURN (derivedInts(ivals, ipresent))
+            }
+        }
+        float64 fill = v INTO float64
+        float64[] fvals := CREATE(n)
+        boolean[] fpresent := CREATE(n)
+        FOR i = 0 UNTIL n {
+            IF isNull(i) THEN {
+                fvals[fvals.length] = fill
+            }
+            ELSE {
+                fvals[fvals.length] = f64At(i)
+            }
+            fpresent[fpresent.length] = TRUE
+        }
+        RETURN (derivedFloats(fvals, fpresent))
+    }
+
+    /// Every present cell limited to `low..high` (pandas `clip(low, high)`).
+    /// `low` greater than `high` is a `DataError`.
+    METHOD clip(number low, number high) RETURNS NumberColumn {
+        IF (low INTO float64) > (high INTO float64) THEN {
+            PANIC DataError(("clip: low $1 is greater than high $2")->format(low, high))
+        }
+        RETURN (bounded(TRUE, low, TRUE, high))
+    }
+
+    /// Every present cell raised to at least `low` (pandas `clip(lower=low)`).
+    METHOD atLeast(number low) RETURNS NumberColumn {
+        RETURN (bounded(TRUE, low, FALSE, low))
+    }
+
+    /// Every present cell lowered to at most `high` (pandas `clip(upper=high)`).
+    METHOD atMost(number high) RETURNS NumberColumn {
+        RETURN (bounded(FALSE, high, TRUE, high))
+    }
+
+    /// The median of the present cells (pandas `median()`): `quantile(0.5)`.
+    METHOD median() RETURNS (float64 value | STATUS s) {
+        IF quantile(0.5) THEN {
+            value = $=
+            RETURN (value)
+        }
+        s = FAILURE("median: every cell is null")
+        RETURN (s)
+    }
+
+    /// The `q`-quantile of the present cells, interpolating linearly between the
+    /// two nearest ranks — pandas' default. FAILURE when every cell is null or
+    /// `q` is outside 0..1. Expected O(n): two selections, never a full sort.
+    METHOD quantile(float64 q) RETURNS (float64 value | STATUS s) {
+        IF (q < 0.0) OR (q > 1.0) THEN {
+            s = FAILURE(("quantile: q $1 is outside 0..1")->format(q))
+            RETURN (s)
+        }
+        float64[] present := CREATE(count())
+        int64 n = length()
+        FOR i = 0 UNTIL n {
+            IF NOT isNull(i) THEN {
+                present[present.length] = f64At(i)
+            }
+        }
+        int64 m = present.length
+        IF m == 0 THEN {
+            s = FAILURE("quantile: every cell is null")
+            RETURN (s)
+        }
+        float64 position = q * ((m - 1) INTO float64)
+        // The floor of `position` as a rank: the largest k in 0..m-1 with
+        // k <= position, by binary search (there is no float64 → int64 conversion).
+        int64 below = 0
+        int64 above = m - 1
+        WHILE below < above DO {
+            int64 mid = below + ((above - below + 1) / 2)
+            IF (mid INTO float64) <= position THEN {
+                below = mid
+            }
+            ELSE {
+                above = mid - 1
+            }
+        }
+        float64 low = selectRank(present, below)
+        IF below + 1 >= m THEN {
+            value = low
+            RETURN (value)
+        }
+        float64 high = selectRank(present, below + 1)
+        float64 fraction = position - (below INTO float64)
+        value = low + ((high - low) * fraction)
+        RETURN (value)
+    }
+
+    /// How many distinct present values the column holds (pandas `nunique()`).
+    /// O(n), hashed — see `Distinct`.
+    METHOD distinctCount() RETURNS int64 {
+        String own := DUPLICATE .colName
+        Distinct counter := CREATE()
+        RETURN (counter->count(withName(own)))
+    }
+
+    /// The shared body of `clip`/`atLeast`/`atMost`.
+    PRIVATE METHOD bounded(boolean hasLow, number low, boolean hasHigh, number high) RETURNS NumberColumn {
+        int64 n = length()
+        boolean wholeBounds = .ints IS VALID
+        int64 lowWhole = 0
+        int64 highWhole = 0
+        IF hasLow THEN {
+            IF low AS int64 THEN { lowWhole = $= } ELSE { wholeBounds = FALSE }
+        }
+        IF hasHigh THEN {
+            IF high AS int64 THEN { highWhole = $= } ELSE { wholeBounds = FALSE }
+        }
+        boolean[] keep := CREATE(n)
+        FOR i = 0 UNTIL n {
+            keep[keep.length] = NOT isNull(i)
+        }
+        IF wholeBounds THEN {
+            int64[] ivals := CREATE(n)
+            FOR i = 0 UNTIL n {
+                int64 iv = 0
+                IF keep[i] THEN {
+                    iv = int64At(i)
+                    IF hasLow AND (iv < lowWhole) THEN { iv = lowWhole }
+                    IF hasHigh AND (iv > highWhole) THEN { iv = highWhole }
+                }
+                ivals[ivals.length] = iv
+            }
+            RETURN (derivedInts(ivals, keep))
+        }
+        float64 lowF = low INTO float64
+        float64 highF = high INTO float64
+        float64[] fvals := CREATE(n)
+        FOR i = 0 UNTIL n {
+            float64 fv = 0.0
+            IF keep[i] THEN {
+                fv = f64At(i)
+                IF hasLow AND (fv < lowF) THEN { fv = lowF }
+                IF hasHigh AND (fv > highF) THEN { fv = highF }
+            }
+            fvals[fvals.length] = fv
+        }
+        RETURN (derivedFloats(fvals, keep))
+    }
+
+    /// The value of rank `k` (0-based) in `values`, reordering `values` in place
+    /// (Hoare quickselect, middle pivot). Contract: 0 <= k < values.length.
+    PRIVATE METHOD selectRank(MUTABLE REFERENCE float64[] values, int64 k) RETURNS float64 {
+        int64 left = 0
+        int64 right = values.length - 1
+        WHILE left < right DO {
+            float64 pivot = values[left + ((right - left) / 2)]
+            int64 i = left
+            int64 j = right
+            WHILE i <= j DO {
+                WHILE values[i] < pivot DO { i = i + 1 }
+                WHILE values[j] > pivot DO { j = j - 1 }
+                IF i <= j THEN {
+                    float64 swap = values[i]
+                    values[i] = values[j]
+                    values[j] = swap
+                    i = i + 1
+                    j = j - 1
+                }
+            }
+            IF k <= j THEN {
+                right = j
+            }
+            ELSE {
+                IF k >= i THEN {
+                    left = i
+                }
+                ELSE {
+                    RETURN (values[k])
+                }
+            }
+        }
+        RETURN (values[k])
+    }
+
+    PRIVATE METHOD derivedInts(REFERENCE int64[] vals, REFERENCE boolean[] present) RETURNS NumberColumn {
+        NumberColumn out := CREATE NumberColumn(.colName, vals, present)
+        RETURN (out)
+    }
+
+    PRIVATE METHOD derivedFloats(REFERENCE float64[] vals, REFERENCE boolean[] present) RETURNS NumberColumn {
+        NumberColumn out := CREATE NumberColumn(.colName, vals, present)
+        RETURN (out)
+    }
+
+    // ── concat seam ──────────────────────────────────────────────────────
+
+    /// This column's rows followed by `other`'s — the `DataFrame.concat` seam.
+    /// INTEGER + INTEGER stays INTEGER; any FLOAT side promotes the whole result
+    /// to FLOAT ("a number is a number" — the backing is chosen once, here).
+    METHOD appendColumn(REFERENCE IColumn otherCol) RETURNS NumberColumn {
+        WHEN otherCol IS NumberColumn {
+            int64 n = length()
+            int64 m = otherCol->length()
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                present[present.length] = NOT isNull(i)
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                present[present.length] = NOT otherCol->isNull(j)
+                j = j + 1
+            }
+            mda::TextColumn src := mergeSource(otherCol)
+            String nm := DUPLICATE .colName
+            boolean bothInt = (kind() == NumberKind.INTEGER) AND (otherCol->kind() == NumberKind.INTEGER)
+            IF bothInt THEN {
+                int64[] ivals := CREATE(n)
+                int64 a = 0
+                WHILE a < n DO {
+                    int64 v = 0
+                    IF NOT isNull(a) THEN {
+                        v = int64At(a)
+                    }
+                    ivals[ivals.length] = v
+                    a = a + 1
+                }
+                int64 b = 0
+                WHILE b < m DO {
+                    int64 w = 0
+                    IF NOT otherCol->isNull(b) THEN {
+                        w = otherCol->int64At(b)
+                    }
+                    ivals[ivals.length] = w
+                    b = b + 1
+                }
+                mda::Column[int64] ib := CREATE mda::Column[int64](ivals, packMask(present))
+                NumberColumn icol := CREATE NumberColumn(nm, ib, src)
+                RETURN (icol)
+            }
+            float64[] fvals := CREATE(n)
+            int64 c = 0
+            WHILE c < n DO {
+                float64 v = 0.0
+                IF NOT isNull(c) THEN {
+                    v = float64At(c)
+                }
+                fvals[fvals.length] = v
+                c = c + 1
+            }
+            int64 d = 0
+            WHILE d < m DO {
+                float64 w = 0.0
+                IF NOT otherCol->isNull(d) THEN {
+                    w = otherCol->float64At(d)
+                }
+                fvals[fvals.length] = w
+                d = d + 1
+            }
+            mda::Column[float64] fb := CREATE mda::Column[float64](fvals, packMask(present))
+            NumberColumn fcol := CREATE NumberColumn(nm, fb, src)
+            RETURN (fcol)
+        }
+        ELSE {
+            PANIC DataError("NumberColumn.appendColumn: the other column is not a NumberColumn")
+        }
+    }
+
+    /// Both sides' source text concatenated when BOTH carry it (§7.5 fidelity
+    /// survives a concat of two loaded columns); EMPTY otherwise.
+    PRIVATE METHOD mergeSource(REFERENCE IColumn otherCol) RETURNS mda::TextColumn {
+        WHEN otherCol IS NumberColumn {
+            mda::TextColumn none = EMPTY
+            IF NOT (.sourceText IS VALID) THEN {
+                RETURN (none)
+            }
+            IF NOT otherCol->hasSourceText() THEN {
+                RETURN (none)
+            }
+            IF .sourceText IS VALID THEN {
+                mda::TextColumn merged := .sourceText->concat(otherCol->sourceRef())
+                RETURN (merged)
+            }
+            RETURN (none)
+        }
+        ELSE {
+            PANIC DataError("NumberColumn.mergeSource: the other column is not a NumberColumn")
+        }
+    }
+
+    /// An mda text store from per-row strings + presence: a null row is a
+    /// zero-length slice with its validity bit clear.
+    PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
+        int64 n = vals.length
+        int64[] offsets
+        offsets[0] = 0
+        binary[] bytes
+        int64 i = 0
+        WHILE i < n DO {
+            boolean here = present[i]
+            IF here THEN {
+                REFERENCE String cell =@ vals[i]
+                ByteBuffer bb := cell INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bdata =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    bytes[bytes.length] = bdata[k]
+                    k = k + 1
+                }
+            }
+            offsets[i + 1] = bytes.length
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(offsets, bytes, packMask(present))
+        RETURN (store)
+    }
+
+    // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
+
+    /// Order cell `a` against cell `b` by VALUE: -1 before, 0 equal, 1 after.
+    /// Contract: both cells are present. A column has one uniform backing, so
+    /// this compares int64 to int64 or float64 to float64, never across.
+    METHOD compareRows(int64 a, int64 b) RETURNS int32 {
+        IF .ints IS VALID THEN {
+            int64 x = int64At(a)
+            int64 y = int64At(b)
+            IF x < y THEN {
+                RETURN (-1)
+            }
+            IF x > y THEN {
+                RETURN (1)
+            }
+            RETURN (0)
+        }
+        float64 fx = float64At(a)
+        float64 fy = float64At(b)
+        IF fx < fy THEN {
+            RETURN (-1)
+        }
+        IF fx > fy THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+}

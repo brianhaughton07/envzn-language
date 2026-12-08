@@ -1,0 +1,106 @@
+// UrlCodec.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// RFC 3986 percent-encoding, as a NAMESPACE of free functions in the shape of
+// the kernel codecs (`UrlCodec.encode(s)`, like `HexCodec.toHex(bb)`).
+//
+// encode     — a URL component. Only the unreserved set survives
+//              (`A-Z a-z 0-9 - . _ ~`); every other byte of the UTF-8 form
+//              becomes %XX with UPPERCASE hex. This is the exact encoding a
+//              SigV4 canonical request is signed over, so the output is a
+//              contract, not a convenience: `+` for space and lowercase hex
+//              are both signature mismatches. (S3's rule that a path is not
+//              double-encoded belongs to the Aws module, not here.)
+// encodePath — the same, keeping `/` as a segment separator.
+// decode     — the inverse. Fails on a `%` not followed by two hex digits and
+//              on bytes that do not reassemble into valid UTF-8; a `+` is a
+//              literal plus, because this is RFC 3986, not form encoding.
+NAMESPACE UrlCodec {
+    METHOD encode(REFERENCE String text) RETURNS String {
+        RETURN (encodeKeeping(text, FALSE))
+    }
+
+    METHOD encodePath(REFERENCE String text) RETURNS String {
+        RETURN (encodeKeeping(text, TRUE))
+    }
+
+    PRIVATE METHOD encodeKeeping(REFERENCE String text, boolean keepSlash) RETURNS String {
+        ByteBuffer bytes := text INTO ByteBuffer
+        DynamicString out := CREATE()
+        int64 n = bytes->size()
+        FOR (int64 i = 0; i < n; i++) {
+            binary b = bytes[i]
+            IF isUnreserved(b) OR (keepSlash AND (b == 0x2F)) THEN {
+                char32 c = b INTO char32
+                out->append(c)
+            }
+            ELSE {
+                out->append('%')
+                out->append(HexCodec.toHex(b))
+            }
+        }
+        RETURN (out->toString())
+    }
+
+    // The RFC 3986 §2.3 unreserved set: ALPHA / DIGIT / "-" / "." / "_" / "~".
+    PRIVATE METHOD isUnreserved(binary b) RETURNS boolean {
+        IF (b >= 0x41) AND (b <= 0x5A) THEN { RETURN (TRUE) }   // A-Z
+        IF (b >= 0x61) AND (b <= 0x7A) THEN { RETURN (TRUE) }   // a-z
+        IF (b >= 0x30) AND (b <= 0x39) THEN { RETURN (TRUE) }   // 0-9
+        RETURN ((((b == 0x2D) OR (b == 0x2E)) OR (b == 0x5F)) OR (b == 0x7E))
+    }
+
+    METHOD decode(REFERENCE String text) RETURNS (String result | STATUS s) {
+        ByteBuffer bytes := text INTO ByteBuffer
+        DynamicByteBuffer out := CREATE()
+        int64 n = bytes->size()
+        int64 i = 0
+        WHILE i < n DO {
+            binary b = bytes[i]
+            IF b == 0x25 THEN {
+                IF (i + 2) >= n THEN {
+                    s = FAILURE("percent-escape truncated")
+                    RETURN (s)
+                }
+                binary hi = bytes[i + 1]
+                binary lo = bytes[i + 2]
+                IF (NOT isHexDigit(hi)) OR (NOT isHexDigit(lo)) THEN {
+                    s = FAILURE("percent-escape is not two hex digits")
+                    RETURN (s)
+                }
+                binary decoded = (hexValue(hi) LSHIFT 4) BOR hexValue(lo)
+                $? := out->append(decoded)
+                i = i + 3
+            }
+            ELSE {
+                $? := out->append(b)
+                i = i + 1
+            }
+        }
+        ByteBuffer joined := out->toByteBuffer()
+        IF joined INTO String THEN {
+            result := $RETURNED
+            RETURN (result)
+        }
+        s = FAILURE("decoded bytes are not valid UTF-8")
+        RETURN (s)
+    }
+
+    PRIVATE METHOD isHexDigit(binary b) RETURNS boolean {
+        IF (b >= 0x30) AND (b <= 0x39) THEN { RETURN (TRUE) }
+        IF (b >= 0x41) AND (b <= 0x46) THEN { RETURN (TRUE) }
+        RETURN ((b >= 0x61) AND (b <= 0x66))
+    }
+
+    // The nibble for an ASCII hex digit; callers have checked isHexDigit.
+    PRIVATE METHOD hexValue(binary b) RETURNS binary {
+        IF b <= 0x39 THEN { RETURN (b - 0x30) }
+        IF b <= 0x46 THEN { RETURN ((b - 0x41) + 0x0A) }
+        RETURN ((b - 0x61) + 0x0A)
+    }
+}

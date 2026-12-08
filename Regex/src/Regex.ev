@@ -1,0 +1,399 @@
+// Regex.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Regex
+
+// PCRE2 is bound directly wherever the boundary allows. The five `ev_regex_*`
+// calls are the C functions in native/regex_native.c, each standing in for one
+// PCRE2 call the compiler cannot bind yet (see regex_native.h for which, and
+// the issue that removes it). All logic lives here and in MatchIterator.ev.
+
+FOREIGN_TYPE BIND (pcre2_code_8 *) Pcre2Code
+FOREIGN_TYPE BIND (pcre2_match_data_8 *) Pcre2MatchData
+FOREIGN_TYPE BIND (pcre2_general_context_8 *) Pcre2GeneralCtx
+FOREIGN_TYPE BIND (pcre2_match_context_8 *) Pcre2MatchCtx
+
+FOREIGN BIND CONSTANT uint32 PCRE2_UTF
+FOREIGN BIND CONSTANT uint32 PCRE2_UCP
+FOREIGN BIND CONSTANT uint32 PCRE2_CASELESS
+FOREIGN BIND CONSTANT uint32 PCRE2_MULTILINE
+FOREIGN BIND CONSTANT uint32 PCRE2_DOTALL
+FOREIGN BIND CONSTANT uint32 PCRE2_EXTENDED
+FOREIGN BIND CONSTANT uint32 PCRE2_INFO_CAPTURECOUNT
+FOREIGN BIND CONSTANT uint32 PCRE2_INFO_NAMECOUNT
+
+FOREIGN BIND ev_regex_compile(binary[] pattern, C.size_t length, uint32 options) RETURNS Pcre2Code
+FOREIGN BIND ev_regex_compileError(binary[] pattern, C.size_t length, uint32 options, LOAD binary[] buffer, C.size_t capacity, LOAD C.size_t errorOffset) RETURNS (int32 count)
+FOREIGN BIND ev_regex_info(Pcre2Code code, uint32 what) RETURNS uint32
+FOREIGN BIND ev_regex_nameAt(Pcre2Code code, uint32 index, LOAD binary[] buffer, C.size_t capacity) RETURNS (int32 count)
+FOREIGN BIND pcre2_substring_number_from_name_8(Pcre2Code code, binary[] name) RETURNS int32
+FOREIGN BIND pcre2_code_copy_8(Pcre2Code code) RETURNS Pcre2Code
+FOREIGN BIND pcre2_code_free_8(Pcre2Code code)
+FOREIGN BIND pcre2_match_data_create_from_pattern_8(Pcre2Code code, Pcre2GeneralCtx context) RETURNS Pcre2MatchData
+FOREIGN BIND pcre2_match_data_free_8(Pcre2MatchData matchData)
+FOREIGN BIND pcre2_match_8(Pcre2Code code, binary[] subject, C.size_t length, C.size_t startOffset, uint32 options, Pcre2MatchData matchData, Pcre2MatchCtx context) RETURNS int32
+
+/// A compiled regular expression (PCRE2 syntax) over `String` input.
+///
+/// Flags, any combination: `i` caseless · `m` multiline (`^`/`$` at line
+/// breaks) · `s` dotall (`.` matches a newline) · `x` extended (whitespace and
+/// `#` comments in the pattern) · `a` ASCII (`\d`, `\w`, `\b` and caseless
+/// matching follow ASCII only; without it they follow Unicode, so `\w` matches
+/// "é").
+///
+/// Input is always read as Unicode text: `.` matches one character, never one
+/// byte of one. Every position in and out is a character index.
+///
+/// A pattern that fails to compile is not an error to create: `getError()`
+/// says why, `match` is FALSE, the `find` family fails, and `replace` returns
+/// its input unchanged.
+CLASS Regex {
+    PRIVATE String source
+    PRIVATE String flags
+    PRIVATE String error
+    PRIVATE opaque code
+    PRIVATE boolean compiled
+    PRIVATE boolean released
+    PRIVATE int32 groups
+    PRIVATE String[] names
+
+    INIT(REFERENCE String pattern, REFERENCE String flagStr) {
+        .source := pattern->clone()
+        .flags := flagStr->clone()
+        .error := ""
+        .compiled = FALSE
+        .released = FALSE
+        .groups = 0
+        uint32 options = FOREIGN::PCRE2_UTF
+        IF NOT flagStr->contains("a") THEN {
+            options = options BOR FOREIGN::PCRE2_UCP
+        }
+        IF flagStr->contains("i") THEN {
+            options = options BOR FOREIGN::PCRE2_CASELESS
+        }
+        IF flagStr->contains("m") THEN {
+            options = options BOR FOREIGN::PCRE2_MULTILINE
+        }
+        IF flagStr->contains("s") THEN {
+            options = options BOR FOREIGN::PCRE2_DOTALL
+        }
+        IF flagStr->contains("x") THEN {
+            options = options BOR FOREIGN::PCRE2_EXTENDED
+        }
+        binary[] patternBytes = Utf8Bytes.bytesOf(pattern)
+        // TODO(gh #387): store `compiledCode` straight into `.code` once a typed
+        // local can be assigned to an opaque field. Until then the field takes a
+        // copy (a call result, which does lower) and the local is freed: one
+        // wasted pattern copy per CREATE. The local itself is needed, because
+        // IS VALID on it is the only NULL test (an opaque reads as loaded even
+        // when it holds NULL).
+        UNSAFE {
+            Pcre2Code compiledCode = FOREIGN::ev_regex_compile(patternBytes, patternBytes.length, options)
+            .compiled = compiledCode IS VALID
+            IF .compiled THEN {
+                .code = FOREIGN::pcre2_code_copy_8(compiledCode)
+                FOREIGN::pcre2_code_free_8(compiledCode)
+            }
+        }
+        IF .compiled THEN {
+            readGroups()
+        }
+        ELSE {
+            binary[] message = CREATE(256)
+            int64 errorOffset = 0
+            int32 length = FOREIGN::ev_regex_compileError(patternBytes, patternBytes.length, options, message, message.capacity, errorOffset)
+            int64 at = Utf8Bytes.charIndex(patternBytes, 0, 0, errorOffset)
+            .error := ("$1 (at pattern position $2)")->format(Utf8Bytes.decode(message), at)
+        }
+    }
+
+    /// TRUE iff the pattern matches anywhere in `input`.
+    METHOD match(REFERENCE String input) RETURNS (boolean result) {
+        result = FALSE
+        IF usable() THEN {
+            binary[] subject = Utf8Bytes.bytesOf(input)
+            int32 rc = -1
+            UNSAFE {
+                Pcre2GeneralCtx noGeneral
+                Pcre2MatchCtx noContext
+                Pcre2MatchData matchData = FOREIGN::pcre2_match_data_create_from_pattern_8(.code, noGeneral)
+                rc = FOREIGN::pcre2_match_8(.code, subject, subject.length, 0, 0, matchData, noContext)
+                FOREIGN::pcre2_match_data_free_8(matchData)
+            }
+            result = rc >= 0
+        }
+        RETURN (result)
+    }
+
+    /// The first match in `input`. FAILURE when there is none.
+    METHOD find(REFERENCE String input) RETURNS (Match m | STATUS s) {
+        IF find(input, 0) THEN {
+            m := $=
+            RETURN (m)
+        }
+        s = FAILURE("no match")
+        RETURN (s)
+    }
+
+    /// The first match that starts at or after character `fromIndex`. FAILURE
+    /// when there is none, or `fromIndex` is outside `0..input->length()`.
+    METHOD find(REFERENCE String input, int64 fromIndex) RETURNS (Match m | STATUS s) {
+        IF (fromIndex < 0) OR (fromIndex > input->length()) THEN {
+            s = FAILURE(("fromIndex $1 is outside the input (length $2)")->format(fromIndex, input->length()))
+            RETURN (s)
+        }
+        MatchIterator it := walk(input, fromIndex)
+        IF it->take() THEN {
+            m := $=
+            RETURN (m)
+        }
+        s = FAILURE("no match")
+        RETURN (s)
+    }
+
+    /// Every match in `input`, found lazily as the loop asks:
+    /// `FOR m IN re->matches(s) { … }`.
+    METHOD matches(REFERENCE String input) RETURNS (MatchSequence sequence) {
+        IF usable() THEN {
+            UNSAFE {
+                sequence := CREATE MatchSequence(.code, input, .names, .groups)
+            }
+        }
+        ELSE {
+            opaque none
+            UNSAFE {
+                sequence := CREATE MatchSequence(none, input, .names, .groups)
+            }
+        }
+        RETURN (sequence)
+    }
+
+    /// Every match in `input`, collected.
+    METHOD findAll(REFERENCE String input) RETURNS (Match[] all) {
+        MatchIterator it := walk(input, 0)
+        WHILE it->hasNext() DO {
+            IF it->take() THEN {
+                Match got := $=
+                all[all.length] := got
+            }
+        }
+        RETURN (all)
+    }
+
+    /// The pieces of `input` between matches. Every piece is kept, including
+    /// empty ones at either end, and capture groups are not spliced in: `,`
+    /// over "a,,b," gives ["a", "", "b", ""]. No match gives [input].
+    METHOD split(REFERENCE String input) RETURNS (String[] parts) {
+        int64 last = 0
+        MatchIterator it := walk(input, 0)
+        WHILE it->hasNext() DO {
+            IF it->take() THEN {
+                Match m := $=
+                parts[parts.length] := input->substring(last, m->start() - last)
+                last = m->end()
+            }
+        }
+        parts[parts.length] := input->substring(last, input->length() - last)
+        RETURN (parts)
+    }
+
+    /// `input` with every match replaced. In `replacement`, `$n` and `${n}`
+    /// insert group n, `${name}` inserts a named group, and `$$` is a literal
+    /// `$`. A group that does not exist or did not take part inserts nothing;
+    /// any other `$` is literal.
+    METHOD replace(REFERENCE String input, REFERENCE String replacement) RETURNS (String result) {
+        DynamicString out := CREATE()
+        int64 last = 0
+        MatchIterator it := walk(input, 0)
+        WHILE it->hasNext() DO {
+            IF it->take() THEN {
+                Match m := $=
+                $? = out->append(input->substring(last, m->start() - last))
+                expandInto(out, replacement, m)
+                last = m->end()
+            }
+        }
+        $? = out->append(input->substring(last, input->length() - last))
+        result := out->toString()
+        RETURN (result)
+    }
+
+    /// Group `groupIndex` of the first match in `input` (group 0 is the whole
+    /// match). FAILURE when the pattern does not match, the index is out of
+    /// range, or the group did not take part. A group that matched the empty
+    /// string is SUCCESS with "".
+    METHOD captureGroup(REFERENCE String input, int32 groupIndex) RETURNS (String group | STATUS s) {
+        IF find(input, 0) THEN {
+            Match m := $=
+            IF m->group(groupIndex) THEN {
+                group := $=
+                RETURN (group)
+            }
+        }
+        s = FAILURE("captureGroup: no match, or the group is out of range or did not take part")
+        RETURN (s)
+    }
+
+    /// The number of capture groups, not counting group 0.
+    METHOD groupCount() RETURNS (int32 count) {
+        count = .groups
+        RETURN (count)
+    }
+
+    /// The pattern's named groups, in group-number order.
+    METHOD groupNames() RETURNS (String[] named) {
+        FOR (int32 g = 1; g <= .groups; g++) {
+            IF NOT .names[g]->isEmpty() THEN {
+                named[named.length] := .names[g]->clone()
+            }
+        }
+        RETURN (named)
+    }
+
+    /// Free the compiled pattern now rather than when the Regex is dropped.
+    /// Safe to call twice. Sequences and iterators already made keep working:
+    /// they hold their own copy.
+    MODIFY METHOD close() {
+        IF usable() THEN {
+            UNSAFE {
+                FOREIGN::pcre2_code_free_8(.code)
+            }
+        }
+        .released = TRUE
+    }
+
+    METHOD getSource() RETURNS (String result) {
+        result := .source->clone()
+        RETURN (result)
+    }
+
+    /// Why the pattern failed to compile, or "" if it compiled.
+    METHOD getError() RETURNS (String result) {
+        result := .error->clone()
+        RETURN (result)
+    }
+
+    PRIVATE METHOD usable() RETURNS boolean {
+        RETURN (.compiled AND (NOT .released))
+    }
+
+    /// A walk over `input` from character `fromIndex`; empty when the pattern
+    /// is not usable.
+    PRIVATE METHOD walk(REFERENCE String input, int64 fromIndex) RETURNS (MatchIterator it) {
+        IF usable() THEN {
+            UNSAFE {
+                it := CREATE MatchIterator(.code, input, fromIndex, .names, .groups)
+            }
+        }
+        ELSE {
+            opaque none
+            UNSAFE {
+                it := CREATE MatchIterator(none, input, fromIndex, .names, .groups)
+            }
+        }
+        RETURN (it)
+    }
+
+    /// Fill `.groups` and `.names` (slot g holds group g's name, "" if unnamed).
+    PRIVATE MODIFY METHOD readGroups() {
+        uint32 captureCount = 0
+        uint32 nameCount = 0
+        UNSAFE {
+            captureCount = FOREIGN::ev_regex_info(.code, FOREIGN::PCRE2_INFO_CAPTURECOUNT)
+            nameCount = FOREIGN::ev_regex_info(.code, FOREIGN::PCRE2_INFO_NAMECOUNT)
+        }
+        IF captureCount AS int32 THEN {
+            .groups = $=
+        }
+        FOR (int32 g = 0; g <= .groups; g++) {
+            .names[.names.length] := ""
+        }
+        FOR (uint32 i = 0; i < nameCount; i++) {
+            binary[] buffer = CREATE(256)
+            int32 length = 0
+            int32 number = 0
+            UNSAFE {
+                length = FOREIGN::ev_regex_nameAt(.code, i, buffer, buffer.capacity)
+            }
+            String name := Utf8Bytes.decode(buffer)
+            binary[] cName = Utf8Bytes.cStringOf(name)
+            UNSAFE {
+                number = FOREIGN::pcre2_substring_number_from_name_8(.code, cName)
+            }
+            IF (number > 0) AND (number <= .groups) THEN {
+                .names[number] := name
+            }
+        }
+    }
+
+
+    /// Append `replacement` to `out`, expanding `$n`, `${n}`, `${name}`, `$$`.
+    PRIVATE METHOD expandInto(MUTABLE REFERENCE DynamicString out, REFERENCE String replacement, REFERENCE Match m) {
+        int64 n = replacement->length()
+        int64 i = 0
+        WHILE i < n DO {
+            char32 c = replacement[i]
+            IF (c != '$') OR (i + 1 >= n) THEN {
+                $? = out->append(c)
+                i = i + 1
+                CONTINUE
+            }
+            char32 next = replacement[i + 1]
+            IF next == '$' THEN {
+                $? = out->append(next)
+                i = i + 2
+                CONTINUE
+            }
+            IF CharClassifier.isDigit(next) THEN {
+                int64 j = i + 1
+                WHILE (j < n) AND CharClassifier.isDigit(replacement[j]) DO {
+                    j = j + 1
+                }
+                appendGroup(out, m, replacement->substring(i + 1, j - i - 1))
+                i = j
+                CONTINUE
+            }
+            IF next == '{' THEN {
+                int64 k = i + 2
+                WHILE (k < n) AND (replacement[k] != '}') DO {
+                    k = k + 1
+                }
+                IF k < n THEN {
+                    appendGroup(out, m, replacement->substring(i + 2, k - i - 2))
+                    i = k + 1
+                    CONTINUE
+                }
+            }
+            $? = out->append(c)
+            i = i + 1
+        }
+    }
+
+    /// Append group `ref` of `m`: a number if `ref` is all digits, else a name.
+    PRIVATE METHOD appendGroup(MUTABLE REFERENCE DynamicString out, REFERENCE Match m, REFERENCE String ref) {
+        IF ref INTO int32 THEN {
+            int32 number = $=
+            IF m->group(number) THEN {
+                String got := $=
+                $? = out->append(got)
+            }
+        }
+        ELSE {
+            IF m->group(ref) THEN {
+                String got2 := $=
+                $? = out->append(got2)
+            }
+        }
+    }
+
+    CLEANUP {
+        IF .compiled AND (NOT .released) THEN {
+            UNSAFE {
+                FOREIGN::pcre2_code_free_8(.code)
+            }
+        }
+    }
+}

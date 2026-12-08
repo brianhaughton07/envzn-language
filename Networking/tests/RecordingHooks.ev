@@ -1,0 +1,43 @@
+// RecordingHooks.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::ServerHooks
+ALIAS Networking::Endpoint
+
+// ServerTest's hooks: every call is written to a HookLog the test owns, and
+// admit refuses everyone when the log says so.
+CLASS RecordingHooks IMPLEMENTS ServerHooks {
+    PRIVATE SHARED MUTABLE REFERENCE HookLog log
+
+    INIT(MUTABLE REFERENCE HookLog l) {
+        .log =@ l
+    }
+
+    // Records the start and the bound port; never refuses to start.
+    MODIFY METHOD onStart(int32 boundPort) RETURNS STATUS {
+        .log->noteStart(boundPort)
+        RETURN (SUCCESS)
+    }
+
+    // FALSE for everyone while the log's refuseAll is set.
+    METHOD admit(REFERENCE Endpoint peer) RETURNS boolean {
+        RETURN (NOT .log->refuseAll())
+    }
+
+    // Counts the rejection.
+    MODIFY METHOD onRejected(REFERENCE Endpoint peer) {
+        .log->noteRejected()
+    }
+
+    MODIFY METHOD onAcceptFailure(REFERENCE String reason) { }        // not recorded: no test provokes one
+
+    // Records the stop and when it happened.
+    MODIFY METHOD onStop() {
+        .log->noteStop()
+    }
+}

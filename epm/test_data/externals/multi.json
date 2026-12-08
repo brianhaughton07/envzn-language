@@ -1,0 +1,18 @@
+{
+  "name": "fxMulti",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "foreign": { "headers": ["openssl/ssl.h"] },
+  "external-dependencies": [
+    {
+      "package": "openssl",
+      "version": ">=3.0",
+      "link": "library",
+      "form": "shared",
+      "libraries": ["ssl", "crypto"],
+      "headers": ["openssl/ssl.h"]
+    }
+  ]
+}

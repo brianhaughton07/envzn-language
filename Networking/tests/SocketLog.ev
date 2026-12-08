@@ -1,0 +1,29 @@
+// SocketLog.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// What the WebSocket test handlers saw, written on a session's worker and
+// read by the test on the main thread: the last close code onClose was given,
+// and whether a PushSocketHandler has attached its hub subscription — the
+// moment the test thread may publish. Atomics only, as HookLog.
+SHARED CLASS SocketLog IMPLEMENTS Shareable {
+    PRIVATE AtomicInt32 lastClose
+    PRIVATE AtomicBoolean attachedFlag
+
+    INIT() {
+        .lastClose := CREATE AtomicInt32(0)
+        .attachedFlag := CREATE AtomicBoolean(FALSE)
+    }
+
+    METHOD noteClose(int32 code) { .lastClose->store(code) }               // onClose's code
+    METHOD closeCode() RETURNS int32 { RETURN (.lastClose->load()) }       // the last one; 0 before any
+
+    METHOD noteAttached() { .attachedFlag->store(TRUE) }                   // a push handler attached
+    METHOD attached() RETURNS boolean { RETURN (.attachedFlag->load()) }   // TRUE once one has
+
+    METHOD shareableKind() RETURNS String { RETURN ("SocketLog") }         // Shareable: the type's name
+}

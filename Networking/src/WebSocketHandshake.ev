@@ -1,0 +1,128 @@
+// WebSocketHandshake.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The opening handshake, both sides (design §7.2, RFC 6455 §4).
+//
+// Server: validate() checks an upgrade request — GET, the configured path
+// (else 404), `Upgrade: websocket`, `Connection: Upgrade`,
+// `Sec-WebSocket-Version: 13`, a key that decodes to 16 bytes, and an Origin
+// the options allow (else 403); anything else wrong is 400. 0 means accept,
+// and acceptResponse is the 101 to send.
+//
+// Client: newClientKey (16 random bytes, base64), clientRequest (the GET
+// upgrade request), and checkResponse (a 101 whose Sec-WebSocket-Accept is
+// acceptKey(key); otherwise a FAILURE naming the status, e.g. "refused 404").
+//
+// Header names compare case-insensitively; the Upgrade and Connection
+// headers are token lists, so `Connection: keep-alive, Upgrade` upgrades.
+NAMESPACE WebSocketHandshake {
+
+    // base64(SHA-1(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")) — RFC 6455 §4.2.2.
+    METHOD acceptKey(REFERENCE String clientKey) RETURNS String {
+        DynamicString joined := CREATE()
+        joined->append(clientKey)
+        joined->append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+        ByteBuffer input := joined->toString() INTO ByteBuffer
+        IF OpenSsl.sha1(input) THEN {
+            ByteBuffer digest := $RETURNED
+            RETURN (Base64Codec.toBase64(digest))
+        }
+        RETURN ("")
+    }
+
+    // 0 to accept; else the status to refuse with: 400, 403 or 404.
+    METHOD validate(REFERENCE HttpRequest r, REFERENCE WebSocketOptions o) RETURNS int32 {
+        IF NOT r->getPath()->equals(o->getPath()) THEN { RETURN (404) }
+        IF r->getMethod() != HttpMethod.GET THEN { RETURN (400) }
+        IF NOT r->getVersion()->equals("HTTP/1.1") THEN { RETURN (400) }
+        IF NOT hasToken(r->getHeaderValue("Upgrade"), "websocket") THEN { RETURN (400) }
+        IF NOT hasToken(r->getHeaderValue("Connection"), "upgrade") THEN { RETURN (400) }
+        IF NOT r->getHeaderValue("Sec-WebSocket-Version")->trim()->equals("13") THEN { RETURN (400) }
+        IF NOT isClientKey(r->getHeaderValue("Sec-WebSocket-Key")) THEN { RETURN (400) }
+        IF NOT o->allowsOrigin(r->getHeaderValue("Origin")) THEN { RETURN (403) }
+        RETURN (0)
+    }
+
+    // `HTTP/1.1 101 Switching Protocols` with Upgrade, Connection and Sec-WebSocket-Accept.
+    METHOD acceptResponse(REFERENCE String clientKey) RETURNS ByteBuffer {
+        DynamicString head := CREATE()
+        head->append("HTTP/1.1 101 Switching Protocols\r\n")
+        head->append("Upgrade: websocket\r\n")
+        head->append("Connection: Upgrade\r\n")
+        head->append("Sec-WebSocket-Accept: ")
+        head->append(acceptKey(clientKey->trim()))
+        head->append("\r\n\r\n")
+        RETURN (head->toString() INTO ByteBuffer)
+    }
+
+    // A fresh Sec-WebSocket-Key: 16 random bytes, base64.
+    METHOD newClientKey() RETURNS String {
+        SecureRandom random := CREATE SecureRandom()
+        DynamicByteBuffer nonce := CREATE()
+        REPEAT 16 {
+            binary drawn = random->nextInt(256) BAND 0xFF
+            $? := nonce->append(drawn)
+        }
+        RETURN (Base64Codec.toBase64(nonce->toByteBuffer()))
+    }
+
+    // The client's GET upgrade request; origin "" sends no Origin header.
+    METHOD clientRequest(REFERENCE String hostHeader, REFERENCE String path, REFERENCE String key, REFERENCE String origin) RETURNS ByteBuffer {
+        // Appended in pieces: "$1: $2" reads the colon as a format spec (gh #289).
+        DynamicString head := CREATE()
+        head->append(("GET $1 HTTP/1.1\r\n")->format(path))
+        head->append("Host: ")
+        head->append(hostHeader)
+        head->append("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+        head->append("Sec-WebSocket-Key: ")
+        head->append(key)
+        head->append("\r\nSec-WebSocket-Version: 13\r\n")
+        IF NOT origin->isEmpty() THEN {
+            head->append("Origin: ")
+            head->append(origin)
+            head->append("\r\n")
+        }
+        head->append("\r\n")
+        RETURN (head->toString() INTO ByteBuffer)
+    }
+
+    // SUCCESS for a 101 that accepts key; FAILURE naming what is wrong ("refused 404").
+    METHOD checkResponse(REFERENCE HttpResponse response, REFERENCE String key) RETURNS STATUS {
+        int32 status = response->getStatusCode()
+        IF status != 101 THEN { RETURN (FAILURE(("refused $1")->format(status))) }
+        IF NOT hasToken(response->getHeaderValue("Upgrade"), "websocket") THEN {
+            RETURN (FAILURE("the 101 has no Upgrade: websocket"))
+        }
+        IF NOT hasToken(response->getHeaderValue("Connection"), "upgrade") THEN {
+            RETURN (FAILURE("the 101 has no Connection: Upgrade"))
+        }
+        IF NOT response->getHeaderValue("Sec-WebSocket-Accept")->trim()->equals(acceptKey(key)) THEN {
+            RETURN (FAILURE("Sec-WebSocket-Accept does not match the key"))
+        }
+        RETURN (SUCCESS)
+    }
+
+    // TRUE when the comma-separated header value lists token (lower case), in any case.
+    PRIVATE METHOD hasToken(REFERENCE String value, REFERENCE String token) RETURNS boolean {
+        String lowered := HttpBytes.asciiLower(value)
+        String[] parts := lowered->split(",")
+        FOR part IN parts {
+            IF part->trim()->equals(token) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    // A Sec-WebSocket-Key is base64 of exactly 16 bytes (§4.1).
+    PRIVATE METHOD isClientKey(REFERENCE String key) RETURNS boolean {
+        IF Base64Codec.fromBase64(key->trim()) THEN {
+            ByteBuffer nonce := $RETURNED
+            RETURN (nonce->size() == 16)
+        }
+        RETURN (FALSE)
+    }
+}

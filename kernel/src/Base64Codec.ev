@@ -1,0 +1,187 @@
+/* Base64Codec.ev 
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// Base64Codec.ev — base64 text<->bytes encoding (RFC 4648 standard alphabet).
+/// Parameterized, multi-form transforms — NOT AS/INTO operators — hosted in a
+/// NAMESPACE of free functions (no instance), called as `Base64Codec.toBase64(bb)`.
+
+NAMESPACE Base64Codec {
+
+    /// Base64 alphabet character for a 6-bit value (RFC 4648: A-Z a-z 0-9 + /).
+    PRIVATE METHOD base64DigitOf(int32 v) RETURNS int32 {
+        IF v < 26 THEN {
+            RETURN (0x41 + v)
+        }
+        IF v < 52 THEN {
+            RETURN (0x61 + (v - 26))
+        }
+        IF v < 62 THEN {
+            RETURN (0x30 + (v - 52))
+        }
+        IF v == 62 THEN {
+            RETURN (0x2B)
+        }
+        RETURN (0x2F)
+    }
+
+    /// Decode one base64 character. 0..63 for an alphabet character, -1 for an
+    /// invalid character, -2 for the padding character '=', -3 for whitespace.
+    PRIVATE METHOD base64ValueOf(binary c) RETURNS int32 {
+        IF (c >= 0x41) AND (c <= 0x5A) THEN {
+            RETURN ((c - 0x41) INTO int32)
+        }
+        IF (c >= 0x61) AND (c <= 0x7A) THEN {
+            RETURN (((c - 0x61) + 0x1A) INTO int32)
+        }
+        IF (c >= 0x30) AND (c <= 0x39) THEN {
+            RETURN (((c - 0x30) + 0x34) INTO int32)
+        }
+        IF c == 0x2B THEN {
+            RETURN (62)
+        }
+        IF c == 0x2F THEN {
+            RETURN (63)
+        }
+        IF c == 0x3D THEN {
+            RETURN (-2)
+        }
+        IF ((c == 0x20) OR (c == 0x09)) OR ((c == 0x0A) OR (c == 0x0D)) THEN {
+            RETURN (-3)
+        }
+        RETURN (-1)
+    }
+
+    /// ByteBuffer -> base64 String (RFC 4648 standard alphabet). Padding ('=')
+    /// is included so the output is always a multiple of 4 characters. No line
+    /// wrapping.
+    METHOD toBase64(REFERENCE ByteBuffer bb) RETURNS String {
+        DynamicString result := CREATE DynamicString()
+        int64 n = bb->size()
+        int64 i = 0
+        // Full 3-byte groups -> 4 base64 characters.
+        WHILE (i + 3) <= n DO {
+            int32 b0 = 0
+            int32 b1 = 0
+            int32 b2 = 0
+            b0 = bb[i] INTO int32
+            b1 = bb[i + 1] INTO int32
+            b2 = bb[i + 2] INTO int32
+            int32 triple = (b0 LSHIFT 16) BOR (b1 LSHIFT 8) BOR b2
+            char32 c0 = base64DigitOf((triple RSHIFT 18) BAND 0x3F) INTO char32
+            char32 c1 = base64DigitOf((triple RSHIFT 12) BAND 0x3F) INTO char32
+            char32 c2 = base64DigitOf((triple RSHIFT 6) BAND 0x3F) INTO char32
+            char32 c3 = base64DigitOf(triple BAND 0x3F) INTO char32
+            result->append(c0)
+            result->append(c1)
+            result->append(c2)
+            result->append(c3)
+            i = i + 3
+        }
+        // A trailing 1 or 2 bytes -> 2 or 3 characters plus '=' padding.
+        int64 remaining = n - i
+        char32 pad = 0x3D
+        IF remaining == 1 THEN {
+            int32 r0 = 0
+            r0 = bb[i] INTO int32
+            int32 triple = r0 LSHIFT 16
+            char32 c0 = base64DigitOf((triple RSHIFT 18) BAND 0x3F) INTO char32
+            char32 c1 = base64DigitOf((triple RSHIFT 12) BAND 0x3F) INTO char32
+            result->append(c0)
+            result->append(c1)
+            result->append(pad)
+            result->append(pad)
+        }
+        ELSE IF remaining == 2 THEN {
+            int32 r0 = 0
+            int32 r1 = 0
+            r0 = bb[i] INTO int32
+            r1 = bb[i + 1] INTO int32
+            int32 triple = (r0 LSHIFT 16) BOR (r1 LSHIFT 8)
+            char32 c0 = base64DigitOf((triple RSHIFT 18) BAND 0x3F) INTO char32
+            char32 c1 = base64DigitOf((triple RSHIFT 12) BAND 0x3F) INTO char32
+            char32 c2 = base64DigitOf((triple RSHIFT 6) BAND 0x3F) INTO char32
+            result->append(c0)
+            result->append(c1)
+            result->append(c2)
+            result->append(pad)
+        }
+        RETURN (result->toString())
+    }
+
+    /// Base64 String -> ByteBuffer (RFC 4648 standard alphabet). Standard '+/'
+    /// alphabet only (no URL-safe variant in V1). Padding required. Skips ASCII
+    /// whitespace. Pipe-XOR — FAILURE on any invalid character or wrong padding.
+    METHOD fromBase64(REFERENCE String s) RETURNS (ByteBuffer result | STATUS status) {
+        // E2082: the value slot must be populated before any RETURN.
+        result := CREATE ByteBuffer()
+        DynamicByteBuffer acc_out := CREATE DynamicByteBuffer()
+        int64 quadCount = 0     // characters collected in the current 4-group
+        int64 dataCount = 0     // non-padding characters in the current group
+        int32 acc = 0           // 24-bit accumulator for the current group
+        int64 padTotal = 0      // total '=' padding characters seen
+        ByteBuffer bytes := s INTO ByteBuffer
+        ByteBufferIterator it := bytes->iterator()
+        WHILE it->hasNext() DO {
+            IF it->nextValue() THEN {
+                binary c = $RETURNED
+                int32 v = base64ValueOf(c)
+                IF v == -3 THEN {
+                    // ASCII whitespace — skip it entirely.
+                }
+                ELSE IF v == -1 THEN {
+                    status = FAILURE("fromBase64: invalid character")
+                    RETURN (status)
+                }
+                ELSE {
+                    IF v == -2 THEN {
+                        // Padding contributes six zero bits.
+                        padTotal = padTotal + 1
+                        acc = acc LSHIFT 6
+                    }
+                    ELSE {
+                        IF padTotal > 0 THEN {
+                            status = FAILURE("fromBase64: data character after padding")
+                            RETURN (status)
+                        }
+                        acc = (acc LSHIFT 6) BOR v
+                        dataCount = dataCount + 1
+                    }
+                    quadCount = quadCount + 1
+                    IF quadCount == 4 THEN {
+                        IF dataCount < 2 THEN {
+                            status = FAILURE("fromBase64: malformed token sequence")
+                            RETURN (status)
+                        }
+                        // dataCount 2/3/4 yields 1/2/3 decoded bytes.
+                        acc_out->append(((acc RSHIFT 16) BAND 0xFF))
+                        IF dataCount >= 3 THEN {
+                            acc_out->append(((acc RSHIFT 8) BAND 0xFF))
+                        }
+                        IF dataCount == 4 THEN {
+                            acc_out->append((acc BAND 0xFF))
+                        }
+                        quadCount = 0
+                        dataCount = 0
+                        acc = 0
+                    }
+                }
+            }
+        }
+        IF quadCount != 0 THEN {
+            status = FAILURE("fromBase64: input length must be a multiple of 4 after stripping whitespace")
+            RETURN (status)
+        }
+        IF padTotal > 2 THEN {
+            status = FAILURE("fromBase64: too much padding")
+            RETURN (status)
+        }
+        result := acc_out->toByteBuffer()
+        RETURN (result)
+    }
+}

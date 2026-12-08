@@ -1,0 +1,253 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE regextest
+
+// Regression tests for the Regex module: compile, match, replace and
+// captureGroup (the original surface), and find, matches, findAll, split,
+// groups and Unicode (DESIGN_QUEUE #126, docs/specifications-drafted/
+// regex-126-design.md §7).
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        r->beginSection("compile, getSource, match")
+        Regex::Regex word := CREATE("^[a-z]+[0-9]+$", "")
+        r->expectString("getSource", word->getSource(), "^[a-z]+[0-9]+$")
+        r->expectString("getError is empty for a good pattern", word->getError(), "")
+        r->expectBool("match positive", word->match("hello123"), TRUE)
+        r->expectBool("match negative", word->match("HELLO"), FALSE)
+        Regex::Regex caseless := CREATE("^hello$", "i")
+        r->expectBool("flag i: caseless", caseless->match("HELLO"), TRUE)
+
+        r->beginSection("a pattern that fails to compile")
+        Regex::Regex bad := CREATE("[unclosed", "")
+        r->expectBool("match is FALSE", bad->match("anything"), FALSE)
+        r->expectBool("getError explains", bad->getError()->isEmpty(), FALSE)
+        IF bad->find("anything") THEN {
+            r->fail("find on a bad pattern", "expected FAILURE")
+        }
+        ELSE {
+            r->pass("find on a bad pattern is FAILURE")
+        }
+        r->expectString("replace returns its input", bad->replace("abc", "X"), "abc")
+
+        r->beginSection("replace")
+        Regex::Regex digits := CREATE("[0-9]+", "")
+        r->expectString("global", digits->replace("foo123bar456", "X"), "fooXbarX")
+        Regex::Regex pair := CREATE("(\\w+)-(\\d+)", "")
+        r->expectString("$2-$1 swaps", pair->replace("abc-123", "$2-$1"), "123-abc")
+        r->expectString("${2}x is group 2 then x", pair->replace("abc-123", "${2}x"), "123x")
+        Regex::Regex named := CREATE("(?<word>[a-z]+)", "")
+        r->expectString("${word}", named->replace("hi yo", "<${word}>"), "<hi> <yo>")
+        r->expectString("$$ is a literal $", digits->replace("a1", "$$"), "a$")
+        r->expectString("an unknown group inserts nothing", digits->replace("a1", "[$9]"), "a[]")
+        r->expectString("a trailing $ is literal", digits->replace("a1", "$"), "a$")
+        r->expectString("no match leaves the input", digits->replace("abc", "X"), "abc")
+
+        r->beginSection("captureGroup")
+        IF pair->captureGroup("abc-123", 1) THEN {
+            String got := $=
+            r->expectString("group 1", got, "abc")
+        }
+        ELSE {
+            r->fail("group 1", "expected SUCCESS")
+        }
+        IF pair->captureGroup("abc-123", 2) THEN {
+            String got2 := $=
+            r->expectString("group 2", got2, "123")
+        }
+        ELSE {
+            r->fail("group 2", "expected SUCCESS")
+        }
+        IF pair->captureGroup("hello world", 1) THEN {
+            r->fail("no match", "expected FAILURE")
+        }
+        ELSE {
+            r->pass("no match is FAILURE")
+        }
+        IF pair->captureGroup("abc-123", 9) THEN {
+            r->fail("out-of-range group", "expected FAILURE")
+        }
+        ELSE {
+            r->pass("out-of-range group is FAILURE")
+        }
+        Regex::Regex optional := CREATE("a(b*)c", "")
+        IF optional->captureGroup("ac", 1) THEN {
+            String got3 := $=
+            r->expectString("a group that matched empty is SUCCESS \"\"", got3, "")
+        }
+        ELSE {
+            r->fail("a group that matched empty", "expected SUCCESS \"\"")
+        }
+
+        r->beginSection("find")
+        IF digits->find("ab12cd345") THEN {
+            Regex::Match first := $=
+            r->expectString("text", first->text(), "12")
+            r->expectInt("start", first->start(), 2)
+            r->expectInt("end", first->end(), 4)
+        }
+        ELSE {
+            r->fail("find", "expected a match")
+        }
+        IF digits->find("ab12cd345", 4) THEN {
+            Regex::Match later := $=
+            r->expectString("fromIndex 4 finds 345", later->text(), "345")
+            r->expectInt("at 6", later->start(), 6)
+        }
+        ELSE {
+            r->fail("find from 4", "expected a match")
+        }
+        IF digits->find("abc") THEN {
+            r->fail("no match", "expected FAILURE")
+        }
+        ELSE {
+            r->pass("no match is FAILURE")
+        }
+        IF digits->find("abc", 9) THEN {
+            r->fail("fromIndex past the end", "expected FAILURE")
+        }
+        ELSE {
+            r->pass("fromIndex past the end is FAILURE")
+        }
+        IF digits->find("é: 2026-10") THEN {
+            Regex::Match accented := $=
+            r->expectInt("positions are characters, not bytes", accented->start(), 3)
+            r->expectInt("end is a character index", accented->end(), 7)
+        }
+        ELSE {
+            r->fail("non-ASCII find", "expected a match")
+        }
+
+        r->beginSection("groups")
+        Regex::Regex date := CREATE("(?<year>[0-9]{4})-([0-9]{2})(x)?", "")
+        r->expectInt("groupCount", date->groupCount(), 3)
+        String[] groupNames := date->groupNames()
+        r->expectInt("one named group", groupNames.length, 1)
+        r->expectString("its name", groupNames[0], "year")
+        IF date->find("on 2026-10") THEN {
+            Regex::Match d := $=
+            r->expectInt("Match groupCount", d->groupCount(), 3)
+            IF d->group(1) THEN {
+                String got4 := $=
+                r->expectString("group 1", got4, "2026")
+            }
+            ELSE { r->fail("group 1", "expected SUCCESS") }
+            IF d->group("year") THEN {
+                String got5 := $=
+                r->expectString("group year", got5, "2026")
+            }
+            ELSE { r->fail("group year", "expected SUCCESS") }
+            IF d->group(2) THEN {
+                String got6 := $=
+                r->expectString("group 2", got6, "10")
+            }
+            ELSE { r->fail("group 2", "expected SUCCESS") }
+            IF d->group(3) THEN { r->fail("group 3", "did not take part") } ELSE { r->pass("a group that did not take part is FAILURE") }
+            IF d->group(4) THEN { r->fail("group 4", "out of range") } ELSE { r->pass("an out-of-range group is FAILURE") }
+            IF d->group("nope") THEN { r->fail("group nope", "no such name") } ELSE { r->pass("an unknown name is FAILURE") }
+            IF d->groupStart(2) THEN {
+                int64 got7 = $=
+                r->expectInt("groupStart 2", got7, 8)
+            }
+            ELSE { r->fail("groupStart 2", "expected SUCCESS") }
+            IF d->groupEnd(2) THEN {
+                int64 got8 = $=
+                r->expectInt("groupEnd 2", got8, 10)
+            }
+            ELSE { r->fail("groupEnd 2", "expected SUCCESS") }
+        }
+        ELSE {
+            r->fail("groups find", "expected a match")
+        }
+
+        r->beginSection("findAll and empty matches")
+        Regex::Match[] all := digits->findAll("a1b22c333")
+        r->expectInt("three matches", all.length, 3)
+        IF all[2] IS VALID THEN { r->expectString("third", all[2]->text(), "333") }
+        ELSE { r->fail("third", "the third match is EMPTY") }
+        Regex::Regex stars := CREATE("a*", "")
+        Regex::Match[] empties := stars->findAll("baaa")
+        r->expectInt("a* over baaa: three matches", empties.length, 3)
+        IF (empties[0] IS VALID) AND (empties[1] IS VALID) AND (empties[2] IS VALID) THEN {
+            REFERENCE Regex::Match first =@ empties[0]
+            REFERENCE Regex::Match second =@ empties[1]
+            REFERENCE Regex::Match third =@ empties[2]
+            r->expectInt("\"\" at 0", first->start(), 0)
+            r->expectString("then aaa", second->text(), "aaa")
+            r->expectInt("then \"\" at 4", third->start(), 4)
+        }
+        ELSE { r->fail("a* over baaa", "a match is EMPTY") }
+
+        r->beginSection("FOR m IN matches")
+        Regex::Regex oneDigit := CREATE("[0-9]", "")
+        DynamicString seen := CREATE()
+        FOR m IN oneDigit->matches("x1y2z3") {
+            $? = seen->append(m->text())
+        }
+        r->expectString("lazy walk", seen->toString(), "123")
+
+        r->beginSection("split")
+        Regex::Regex comma := CREATE(",", "")
+        String[] parts := comma->split("a,,b,")
+        r->expectInt("a,,b, gives four pieces", parts.length, 4)
+        r->expectString("piece 0", parts[0], "a")
+        r->expectString("piece 1 is empty", parts[1], "")
+        r->expectString("piece 2", parts[2], "b")
+        r->expectString("trailing empty kept", parts[3], "")
+        String[] whole := comma->split("abc")
+        r->expectInt("no match gives one piece", whole.length, 1)
+        Regex::Regex nothing := CREATE("", "")
+        String[] chars := nothing->split("abc")
+        r->expectInt("empty pattern over abc gives five pieces", chars.length, 5)
+        r->expectString("piece 2 is b", chars[2], "b")
+        Regex::Regex xs := CREATE("x*", "")
+        String[] around := xs->split("axb")
+        r->expectInt("x* over axb gives five pieces", around.length, 5)
+        r->expectString("piece 3 is b", around[3], "b")
+
+        r->beginSection("Unicode")
+        Regex::Regex wordChars := CREATE("\\w+", "")
+        IF wordChars->find("café") THEN {
+            Regex::Match got9 := $=
+            r->expectString("\\w+ takes é by default", got9->text(), "café")
+        }
+        ELSE { r->fail("\\w+", "expected a match") }
+        Regex::Regex asciiWords := CREATE("\\w+", "a")
+        IF asciiWords->find("café") THEN {
+            Regex::Match got10 := $=
+            r->expectString("flag a: ASCII only", got10->text(), "caf")
+        }
+        ELSE { r->fail("\\w+ a", "expected a match") }
+        Regex::Regex accent := CREATE("é", "i")
+        r->expectBool("flag i folds É to é", accent->match("É"), TRUE)
+        Regex::Regex anyChar := CREATE(".", "")
+        Regex::Match[] dots := anyChar->findAll("é")
+        r->expectInt(". matches one character, not one byte", dots.length, 1)
+
+        r->beginSection("lifetime")
+        Regex::Regex shortLived := CREATE("[0-9]", "")
+        Regex::MatchSequence kept := shortLived->matches("1 2")
+        shortLived->close()
+        shortLived->close()
+        r->pass("close twice is safe")
+        r->expectBool("match after close is FALSE", shortLived->match("1"), FALSE)
+        int32 count = 0
+        FOR m IN kept {
+            count = count + 1
+        }
+        r->expectInt("a sequence outlives its closed Regex", count, 2)
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("regextest had failures"))
+        }
+        printline("regextest ok")
+        RETURN (SUCCESS)
+    }
+}

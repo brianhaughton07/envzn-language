@@ -1,0 +1,17 @@
+{
+  "name": "fxShared",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "pcre2",
+      "version": ">=10.30",
+      "link": "library",
+      "form": "shared",
+      "libraries": ["pcre2-8"],
+      "headers": ["pcre2.h"]
+    }
+  ]
+}

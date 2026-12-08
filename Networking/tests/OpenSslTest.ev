@@ -1,0 +1,89 @@
+// OpenSslTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Unit tests for Networking's OpenSsl namespace and TlsContext. No sockets:
+// the digests are checked against published vectors (FIPS 180 for "" and
+// "abc", RFC 6455 §1.3 for the WebSocket accept key), and the contexts only
+// load and refuse, which needs OpenSSL but never a peer.
+CLASS OpenSslTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("OpenSsl: sha1")
+        testSha1OfEmpty(r)
+        testSha1OfAbc(r)
+        testSha1OfTheRfc6455Example(r)
+        r->beginSection("OpenSsl: contexts")
+        testClientContextLoadsTheSystemTrustStore(r)
+        testMissingCaFileIsRefusedReadably(r)
+        testANewContextIsNotLoaded(r)
+        r->beginSection("OpenSsl: errors")
+        testLastErrorOnAnEmptyQueueIsJustTheLabel(r)
+    }
+
+    // The digest of text's UTF-8 bytes, in base64 — the form every vector
+    // below is published in. A failed digest reads as its message.
+    METHOD sha1Base64(REFERENCE String text) RETURNS String {
+        ByteBuffer input := text INTO ByteBuffer
+        IF Networking::OpenSsl.sha1(input) THEN {
+            ByteBuffer digest := $RETURNED
+            RETURN (Base64Codec.toBase64(digest))
+        }
+        ELSE {
+            String why := ("sha1 failed: $1")->format($ERR_MESSAGE)
+            RETURN (why)
+        }
+    }
+
+    METHOD testSha1OfEmpty(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("sha1 of the empty input", sha1Base64(""), "2jmj7l5rSw0yVb/vlWAYkK/YBwk=")
+    }
+
+    METHOD testSha1OfAbc(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("sha1 of abc", sha1Base64("abc"), "qZk+NkcGgWq6PiVxeFDCbJzQ2J0=")
+    }
+
+    // The client key from RFC 6455 §1.3 followed by the protocol's GUID;
+    // the result is the Sec-WebSocket-Accept value the RFC prints.
+    METHOD testSha1OfTheRfc6455Example(MUTABLE REFERENCE evTest::TestRunner r) {
+        String keyAndGuid = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        r->expectString("sha1 gives RFC 6455's accept key", sha1Base64(keyAndGuid), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    }
+
+    METHOD testClientContextLoadsTheSystemTrustStore(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::TlsContext context := CREATE()
+        r->expectStatusSuccess("a client context loads the system trust store", context->loadClient())
+        r->expectBool("it reports loaded", context->isLoaded(), TRUE)
+        r->expectBool("it is not a server context", context->isServer(), FALSE)
+    }
+
+    // The refusal must name the file, or a developer is left guessing which
+    // of their paths OpenSSL could not read.
+    METHOD testMissingCaFileIsRefusedReadably(MUTABLE REFERENCE evTest::TestRunner r) {
+        String missing = "/nonexistent/envzn-test-ca.pem"
+        Networking::TlsContext context := CREATE()
+        String why = ""
+        IF context->loadClientTrusting(missing) THEN { why = "loaded" }
+        ELSE { why := $ERR_MESSAGE }
+        r->expectBool("a missing CA file is refused, naming it", why->contains(missing), TRUE)
+        r->expectBool("the refused context is not loaded", context->isLoaded(), FALSE)
+    }
+
+    METHOD testANewContextIsNotLoaded(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::TlsContext context := CREATE()
+        r->expectBool("a new context is not loaded", context->isLoaded(), FALSE)
+    }
+
+    // The first call drains whatever earlier tests left on OpenSSL's
+    // per-thread queue; the second then sees it empty.
+    METHOD testLastErrorOnAnEmptyQueueIsJustTheLabel(MUTABLE REFERENCE evTest::TestRunner r) {
+        $? := Networking::OpenSsl.lastError("probe")
+        String line := Networking::OpenSsl.lastError("probe")
+        r->expectString("an empty queue gives the label alone", line, "probe")
+    }
+}

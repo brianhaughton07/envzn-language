@@ -1,0 +1,99 @@
+// WebSocketSession.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One WebSocket session as its handler sees it (design §7.2). send() queues
+// a message for the session loop to write; close() asks the loop to send a
+// close frame and end. attach() hands the session a hub subscription it then
+// owns: the loop drains it onto the connection, so a push from any thread is
+// written by the session's own worker — OpenSSL forbids concurrent read and
+// write on one SSL.
+//
+// The session is a local of WebSocketProtocol.serve() on that worker, so
+// nothing here is shared: the queue is a plain Queue, not a channel. A
+// handler's replies go out before anything the subscriptions hold, in the
+// order they were sent; at most outboxCapacity may wait at once.
+CLASS WebSocketSession {
+    PRIVATE Queue[WebSocketMessage] outgoing
+    PRIVATE int64 capacity
+    PRIVATE AttachedSubscription attached     // EMPTY until the first attach
+    PRIVATE boolean ended
+    PRIVATE int32 code
+    PRIVATE String reason
+
+    INIT(int64 outboxCapacity) {
+        .outgoing := CREATE Queue[WebSocketMessage]()
+        .capacity = outboxCapacity
+        .attached := EMPTY
+        .ended = FALSE
+        .code = 0
+        .reason = ""
+    }
+
+    // Queues m for the session loop; FAILURE once the session is closing or
+    // when outboxCapacity messages are already waiting.
+    MODIFY METHOD send(WebSocketMessage m) RETURNS STATUS {
+        IF NOT isOpen() THEN { RETURN (FAILURE("the session is closed")) }
+        IF .outgoing->size() >= .capacity THEN { RETURN (FAILURE("the session's outbox is full")) }
+        RETURN (.outgoing->enqueue(m))
+    }
+
+    // Takes a hub subscription; the session loop drains it until the session ends.
+    MODIFY METHOD attach(Subscription[WebSocketMessage] s) {
+        AttachedSubscription node := CREATE AttachedSubscription(s, .attached)
+        .attached := node
+    }
+
+    // Asks the session loop to send a close frame with code and reason, then
+    // end. The first request wins.
+    MODIFY METHOD close(int32 code, REFERENCE String reason) {
+        IF .code != 0 THEN { RETURN }
+        .code = code
+        .reason := DUPLICATE reason
+    }
+
+    // TRUE until close() is called or the session ends.
+    METHOD isOpen() RETURNS boolean {
+        RETURN ((NOT .ended) AND (.code == 0))
+    }
+
+    // The code close() asked for; 0 until then.
+    METHOD closeCode() RETURNS int32 {
+        RETURN (.code)
+    }
+
+    // The reason close() asked for; "" until then.
+    METHOD closeReason() RETURNS String {
+        RETURN (.reason->clone())
+    }
+
+    // The session loop's side ----------------------------------------------
+
+    // The next message to write: the handler's own sends first, then
+    // whatever a subscription holds. FAILURE when nothing is waiting.
+    INTERNAL MODIFY METHOD takeOutgoing() RETURNS (WebSocketMessage m | STATUS s) {
+        IF .outgoing->dequeue() THEN {
+            m := $RETURNED
+            RETURN (m)
+        }
+        IF .attached IS VALID THEN {
+            IF .attached->take() THEN {
+                m := $RETURNED
+                RETURN (m)
+            }
+        }
+        s = FAILURE("nothing to send")
+        RETURN (s)
+    }
+
+    // The session is over: sends fail from now on, and the subscriptions are
+    // dropped, which unsubscribes them from their hubs.
+    INTERNAL MODIFY METHOD end() {
+        .ended = TRUE
+        .attached := EMPTY
+    }
+}

@@ -1,0 +1,22 @@
+// diagnostics / src/Guard.ev — records its id into a monitor when scope closes.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+
+MODULE diagnostics
+
+CLASS Guard {
+    int32 id
+    PRIVATE SHARED MUTABLE REFERENCE Counter sink
+
+    INIT(int32 identifier, MUTABLE REFERENCE Counter c) {
+        .id = identifier
+        .sink =@ c
+    }
+
+    CLEANUP {
+        .sink->note(.id)
+    }
+}

@@ -1,0 +1,953 @@
+/*
+ JsonReader.ev — the streaming JSON reader: pushed (`read(sink)`) or pulled (the Reconstructor methods).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE Json
+
+// One reader, two ways in (serde-explicit-codecs design §4.3):
+//   * PUSH — `read(sink)` parses one whole value and pushes its events into any Serializer
+//     (the DOM builder, a writer, a recorder). Keys and strings go out as UTF-8 windows
+//     (putKeyBytes / putStringBytes), numbers as typed events where they fit.
+//   * PULL — a type's `reconstruct` asks for what it expects next: beginObject, nextField(type),
+//     readInt64, readString, … . No sink object, no event stream, no tree.
+//
+// The input is UTF-8 bytes, held once. One byte cursor; line and column are worked out only
+// when an error is reported (errorAt), so the hot path never tracks them. Numbers convert on
+// the bytes (an exact fast path, the kernel's text conversions only past it). The pull side
+// validates as strictly as the push side: a comma is required between members and elements
+// and refused anywhere else, and skipValue parses (and so validates) what it skips.
+
+FINAL CLASS JsonReader IMPLEMENTS Reconstructor {
+    INTERNAL binary[] text       // the input, UTF-8
+    INTERNAL int64 count         // number of bytes
+    INTERNAL int64 pos           // current byte index
+    INTERNAL binary[] unesc      // the decoded text of the last escaped string
+    INTERNAL int32[] fresh       // per open pull container: 1 until its first member is read
+    INTERNAL int64 depth         // open pull containers
+    INTERNAL int64 nextSlot      // where nextField starts looking: the slot after its last match
+
+    PRIVATE CONSTANT binary SPACE = 0x20
+    PRIVATE CONSTANT binary TAB = 0x09
+    PRIVATE CONSTANT binary LF = 0x0A
+    PRIVATE CONSTANT binary CR = 0x0D
+    PRIVATE CONSTANT binary QUOTE = 0x22
+    PRIVATE CONSTANT binary BACKSLASH = 0x5C
+    PRIVATE CONSTANT binary SLASH = 0x2F
+    PRIVATE CONSTANT binary LBRACE = 0x7B
+    PRIVATE CONSTANT binary RBRACE = 0x7D
+    PRIVATE CONSTANT binary LBRACKET = 0x5B
+    PRIVATE CONSTANT binary RBRACKET = 0x5D
+    PRIVATE CONSTANT binary COMMA = 0x2C
+    PRIVATE CONSTANT binary COLON = 0x3A
+    PRIVATE CONSTANT binary MINUS = 0x2D
+    PRIVATE CONSTANT binary PLUS = 0x2B
+    PRIVATE CONSTANT binary DOT = 0x2E
+    PRIVATE CONSTANT binary LOWER_E = 0x65
+    PRIVATE CONSTANT binary UPPER_E = 0x45
+    PRIVATE CONSTANT binary DIGIT_0 = 0x30
+    PRIVATE CONSTANT binary DIGIT_9 = 0x39
+    PRIVATE CONSTANT binary LOWER_T = 0x74
+    PRIVATE CONSTANT binary LOWER_F = 0x66
+    PRIVATE CONSTANT binary LOWER_N = 0x6E
+    PRIVATE CONSTANT binary LOWER_R = 0x72
+    PRIVATE CONSTANT binary LOWER_U = 0x75
+    PRIVATE CONSTANT binary LOWER_A = 0x61
+    PRIVATE CONSTANT binary LOWER_L = 0x6C
+    PRIVATE CONSTANT binary LOWER_S = 0x73
+    PRIVATE CONSTANT binary LOWER_B = 0x62
+    PRIVATE CONSTANT binary ASCII_LIMIT = 0x80
+
+    // The live constructor: the text, encoded to UTF-8 once.
+    INIT(REFERENCE String source) {
+        ByteBuffer utf8 := source INTO ByteBuffer
+        .text := CREATE(utf8->data())
+        .count = .text.length
+        .pos = 0
+        .unesc := CREATE(256)
+        .fresh := CREATE(16)
+        .nextSlot = 0
+        .depth = 0
+    }
+
+    // The byte form: the UTF-8 bytes are MOVED in — no copy, no decode.
+    INIT(binary[] utf8) {
+        .text := utf8
+        .count = .text.length
+        .pos = 0
+        .unesc := CREATE(256)
+        .fresh := CREATE(16)
+        .nextSlot = 0
+        .depth = 0
+    }
+
+    MODIFY METHOD read(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        STATUS st = parseValueInto(sink)
+        IF st IS FAILURE THEN { RETURN (st) }
+        // Inside a pulled container this is one member's value; at the top it is the document.
+        IF .depth > 0 THEN { RETURN (SUCCESS) }
+        skipWhitespace()
+        IF .pos < .count THEN { RETURN (errorAt("trailing content after JSON value")) }
+        RETURN (SUCCESS)
+    }
+
+    // The hot scans run on a LOCAL cursor and store `.pos` once: a byte read may alias a
+    // field, so a loop stepping the field itself cannot keep the cursor in a register.
+    PRIVATE MODIFY METHOD skipWhitespace() {
+        // A FOR, not a WHILE, so the compiler can prove every read in range once,
+        // ahead of the loop, instead of checking each byte.
+        int64 n = .text.length                                      // == .count; the array's own length, so A2-own elides the read
+        int64 p = n
+        int64 from = .pos
+        FOR i = from UNTIL n {
+            binary c = .text[i]
+            IF (c != SPACE) AND (c != TAB) AND (c != LF) AND (c != CR) THEN {
+                p = i
+                BREAK
+            }
+        }
+        .pos = p
+    }
+
+    PRIVATE MODIFY METHOD parseValueInto(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        skipWhitespace()
+        IF .pos >= .count THEN { RETURN (errorAt("unexpected end of input")) }
+        binary c = .text[.pos]
+        IF c == LBRACE THEN { RETURN (parseObjectInto(sink)) }
+        IF c == LBRACKET THEN { RETURN (parseArrayInto(sink)) }
+        IF c == QUOTE THEN {
+            IF scanString() THEN {
+                int64 off = $=[0]
+                int64 len = $=[1]
+                boolean decoded = $=[2]
+                IF decoded THEN { RETURN (sink->putStringBytes(.unesc, off, len)) }
+                RETURN (sink->putStringBytes(.text, off, len))
+            }
+            ELSE { RETURN (FAILURE($!)) }                          // the string's own error
+        }
+        IF (c == LOWER_T) OR (c == LOWER_F) THEN { RETURN (parseBoolInto(sink)) }
+        IF c == LOWER_N THEN { RETURN (parseNullInto(sink)) }
+        IF (c == MINUS) OR ((c >= DIGIT_0) AND (c <= DIGIT_9)) THEN { RETURN (parseNumberInto(sink)) }
+        RETURN (errorAt("unexpected character"))
+    }
+
+    PRIVATE MODIFY METHOD parseArrayInto(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        .pos = .pos + 1                                             // [
+        IF sink->beginArray() IS FAILURE THEN { RETURN (FAILURE("JsonReader: beginArray")) }
+        skipWhitespace()
+        IF (.pos < .count) AND (.text[.pos] == RBRACKET) THEN {
+            .pos = .pos + 1
+            RETURN (sink->endArray())
+        }
+        WHILE .pos < .count DO {
+            STATUS es = parseValueInto(sink)
+            IF es IS FAILURE THEN { RETURN (es) }
+            skipWhitespace()
+            IF .pos >= .count THEN { BREAK }
+            binary sep = .text[.pos]
+            .pos = .pos + 1
+            IF sep == RBRACKET THEN { RETURN (sink->endArray()) }
+            IF sep != COMMA THEN { RETURN (errorAt("expected ',' or ']' in array")) }
+        }
+        RETURN (errorAt("unterminated array"))
+    }
+
+    PRIVATE MODIFY METHOD parseObjectInto(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        .pos = .pos + 1                                             // {
+        IF sink->beginObject() IS FAILURE THEN { RETURN (FAILURE("JsonReader: beginObject")) }
+        skipWhitespace()
+        IF (.pos < .count) AND (.text[.pos] == RBRACE) THEN {
+            .pos = .pos + 1
+            RETURN (sink->endObject())
+        }
+        WHILE .pos < .count DO {
+            skipWhitespace()
+            IF (.pos >= .count) OR (.text[.pos] != QUOTE) THEN { RETURN (errorAt("expected string key")) }
+            IF scanString() THEN {
+                int64 off = $=[0]
+                int64 len = $=[1]
+                boolean decoded = $=[2]
+                STATUS ks = SUCCESS
+                IF decoded THEN { ks = sink->putKeyBytes(.unesc, off, len) }
+                ELSE { ks = sink->putKeyBytes(.text, off, len) }
+                IF ks IS FAILURE THEN { RETURN (FAILURE("JsonReader: putKey")) }
+            }
+            ELSE { RETURN (FAILURE($!)) }                          // the key's own error
+            skipWhitespace()
+            IF (.pos >= .count) OR (.text[.pos] != COLON) THEN { RETURN (errorAt("expected ':' after key")) }
+            .pos = .pos + 1
+            STATUS vs = parseValueInto(sink)
+            IF vs IS FAILURE THEN { RETURN (vs) }
+            skipWhitespace()
+            IF .pos >= .count THEN { BREAK }
+            binary sep = .text[.pos]
+            .pos = .pos + 1
+            IF sep == RBRACE THEN { RETURN (sink->endObject()) }
+            IF sep != COMMA THEN { RETURN (errorAt("expected ',' or '}' in object")) }
+        }
+        RETURN (errorAt("unterminated object"))
+    }
+
+    PRIVATE MODIFY METHOD parseBoolInto(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        IF .text[.pos] == LOWER_T THEN {
+            IF matchTrue() THEN { RETURN (sink->putBool(TRUE)) }
+            RETURN (errorAt("expected 'true'"))
+        }
+        IF matchFalse() THEN { RETURN (sink->putBool(FALSE)) }
+        RETURN (errorAt("expected 'false'"))
+    }
+
+    PRIVATE MODIFY METHOD parseNullInto(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        IF matchNull() THEN { RETURN (sink->putNull()) }
+        RETURN (errorAt("expected 'null'"))
+    }
+
+    PRIVATE MODIFY METHOD matchTrue() RETURNS boolean {
+        IF (.pos + 4) > .count THEN { RETURN (FALSE) }
+        IF (.text[.pos + 1] != LOWER_R) OR (.text[.pos + 2] != LOWER_U) OR (.text[.pos + 3] != LOWER_E) THEN { RETURN (FALSE) }
+        .pos = .pos + 4
+        RETURN (TRUE)
+    }
+
+    PRIVATE MODIFY METHOD matchFalse() RETURNS boolean {
+        IF (.pos + 5) > .count THEN { RETURN (FALSE) }
+        IF (.text[.pos + 1] != LOWER_A) OR (.text[.pos + 2] != LOWER_L) OR (.text[.pos + 3] != LOWER_S) OR (.text[.pos + 4] != LOWER_E) THEN { RETURN (FALSE) }
+        .pos = .pos + 5
+        RETURN (TRUE)
+    }
+
+    PRIVATE MODIFY METHOD matchNull() RETURNS boolean {
+        IF (.pos + 4) > .count THEN { RETURN (FALSE) }
+        IF (.text[.pos + 1] != LOWER_U) OR (.text[.pos + 2] != LOWER_L) OR (.text[.pos + 3] != LOWER_L) THEN { RETURN (FALSE) }
+        .pos = .pos + 4
+        RETURN (TRUE)
+    }
+
+    // ── numbers: scanned and converted on the bytes ───────────────────────
+
+    PRIVATE MODIFY METHOD parseNumberInto(MUTABLE REFERENCE Serializer sink) RETURNS STATUS {
+        int64 start = .pos
+        boolean isFlt = FALSE
+        int32 digits = 0
+        IF .text[.pos] == MINUS THEN { .pos = .pos + 1 }
+        WHILE .pos < .count DO {
+            binary c = .text[.pos]
+            IF (c >= DIGIT_0) AND (c <= DIGIT_9) THEN { digits = digits + 1 }
+            ELSE IF (c == DOT) OR (c == LOWER_E) OR (c == UPPER_E) THEN { isFlt = TRUE }
+            ELSE IF (c != PLUS) AND (c != MINUS) THEN { BREAK }
+            .pos = .pos + 1
+        }
+        IF digits == 0 THEN { RETURN (errorAt("expected digit in number")) }
+        // The common cases go out typed, with no `number` built.
+        IF (NOT isFlt) AND (digits <= 18) THEN { RETURN (sink->putInt64(strtoll(start, .pos))) }
+        IF isFlt AND strtodFast(start, .pos) THEN {
+            float64 fast = $=
+            RETURN (sink->putFloat64(fast))
+        }
+        IF numberAt(start, .pos, isFlt) THEN {
+            number n = $=
+            RETURN (sink->putNumber(n))
+        }
+        ELSE { RETURN (FAILURE($!)) }
+    }
+
+    // The token [from, to) as a `number`. An integer of 18 digits or fewer always fits
+    // int64; longer ones take the kernel's ladder (int64 → uint64 → float64).
+    PRIVATE METHOD numberAt(int64 from, int64 to, boolean isFlt) RETURNS (number value | STATUS status) {
+        IF NOT isFlt THEN {
+            String txt := numberText(from, to)
+            IF (txt INTO int64) THEN {
+                int64 i = $=
+                value = i
+                RETURN (value)
+            }
+            IF (txt INTO uint64) THEN {
+                uint64 u = $=
+                value = u
+                RETURN (value)
+            }
+        }
+        IF strtodFast(from, to) THEN {
+            float64 d = $=
+            value = d
+            RETURN (value)
+        }
+        IF slowFloat(from, to) THEN {
+            float64 d = $=
+            value = d
+            RETURN (value)
+        }
+        status = errorAt("invalid number")
+        RETURN (status)
+    }
+
+    PRIVATE METHOD strtoll(int64 from, int64 to) RETURNS int64 {
+        int64 i = from
+        boolean neg = FALSE
+        IF .text[i] == MINUS THEN {
+            neg = TRUE
+            i = i + 1
+        }
+        int64 v = 0
+        WHILE i < to DO {
+            v = (v * 10) + ((.text[i] - DIGIT_0) INTO int64)
+            i = i + 1
+        }
+        IF neg THEN { v = -v }
+        RETURN (v)
+    }
+
+    // Clinger's fast path: <= 15 significant digits and |exp10| <= 22 are both
+    // exact in binary64, so one IEEE multiply or divide is correctly rounded.
+    // FAILURE means "outside the fast path", not "malformed".
+    PRIVATE METHOD strtodFast(int64 from, int64 to) RETURNS (float64 value | STATUS status) {
+        int64 i = from
+        boolean neg = FALSE
+        IF .text[i] == MINUS THEN {
+            neg = TRUE
+            i = i + 1
+        }
+        int64 mant = 0
+        int32 digits = 0
+        int32 exp10 = 0
+        WHILE (i < to) AND (.text[i] >= DIGIT_0) AND (.text[i] <= DIGIT_9) DO {
+            IF digits < 18 THEN { mant = (mant * 10) + ((.text[i] - DIGIT_0) INTO int64) }
+            digits = digits + 1
+            i = i + 1
+        }
+        IF (i < to) AND (.text[i] == DOT) THEN {
+            i = i + 1
+            WHILE (i < to) AND (.text[i] >= DIGIT_0) AND (.text[i] <= DIGIT_9) DO {
+                IF digits < 18 THEN { mant = (mant * 10) + ((.text[i] - DIGIT_0) INTO int64) }
+                digits = digits + 1
+                exp10 = exp10 - 1
+                i = i + 1
+            }
+        }
+        IF (i < to) AND ((.text[i] == LOWER_E) OR (.text[i] == UPPER_E)) THEN {
+            i = i + 1
+            boolean expNeg = FALSE
+            IF (i < to) AND (.text[i] == MINUS) THEN {
+                expNeg = TRUE
+                i = i + 1
+            }
+            ELSE IF (i < to) AND (.text[i] == PLUS) THEN { i = i + 1 }
+            int32 e = 0
+            WHILE i < to DO {
+                IF e < 100000 THEN { e = (e * 10) + ((.text[i] - DIGIT_0) INTO int32) }
+                i = i + 1
+            }
+            IF expNeg THEN { e = -e }
+            exp10 = exp10 + e
+        }
+        IF (digits > 15) OR (exp10 < -22) OR (exp10 > 22) THEN {
+            status = FAILURE("outside the fast path")
+            RETURN (status)
+        }
+        float64 d = mant INTO float64
+        float64 scale = 1.0
+        int32 mag = exp10
+        IF mag < 0 THEN { mag = -mag }
+        FOR (int32 k = 0; k < mag; k++) { scale = scale * 10.0 }
+        IF exp10 < 0 THEN { d = d / scale }
+        ELSE { d = d * scale }
+        IF neg THEN { d = -d }
+        value = d
+        RETURN (value)
+    }
+
+    // The number's bytes as text, for the kernel's full conversions. Rare: only
+    // > 15-digit floats, |exp| > 22, and > 18-digit integers come here.
+    PRIVATE METHOD numberText(int64 from, int64 to) RETURNS String {
+        DynamicString t := CREATE DynamicString()
+        FOR (int64 j = from; j < to; j++) {
+            binary b = .text[j]
+            char32 c = b INTO char32
+            $? = t->append(c)
+        }
+        RETURN (t->toString())
+    }
+
+    PRIVATE METHOD slowFloat(int64 from, int64 to) RETURNS (float64 value | STATUS status) {
+        String txt := numberText(from, to)
+        IF (txt INTO float64) THEN {
+            value = $=
+            RETURN (value)
+        }
+        status = errorAt("invalid number")
+        RETURN (status)
+    }
+
+    // ── strings ─────────────────────────────────────────────────────────────
+
+    // The token at .pos (opening quote) as a window: (off, len, decoded). No escape →
+    // a window into the input (decoded = FALSE). Escapes → decoded into `unesc`
+    // (decoded = TRUE; valid until the next string).
+    PRIVATE MODIFY METHOD scanString() RETURNS (int64 off, int64 len, boolean decoded | STATUS status) {
+        int64 start = .pos + 1                                      // past the opening quote
+        // A FOR, not a WHILE, so the compiler can prove every read in range once,
+        // ahead of the loop. The byte after a backslash is escaped: it is skipped by
+        // `escaped`, since a FOR cannot step its own variable.
+        int64 n = .text.length                                      // == .count; the array's own length, so A2-own elides the read
+        int64 p = n
+        boolean plain = TRUE
+        boolean escaped = FALSE
+        FOR i = start UNTIL n {
+            binary c = .text[i]
+            IF escaped THEN {
+                escaped = FALSE
+                CONTINUE
+            }
+            IF c == QUOTE THEN {
+                p = i
+                BREAK
+            }
+            IF c == BACKSLASH THEN {
+                plain = FALSE
+                escaped = TRUE
+            }
+        }
+        .pos = p
+        IF .pos >= .count THEN {
+            status = errorAt("unterminated string")
+            RETURN (status)
+        }
+        int64 end = .pos
+        .pos = .pos + 1                                             // closing quote
+        IF plain THEN {
+            off = start
+            len = end - start
+            decoded = FALSE
+            RETURN (off, len, decoded)
+        }
+        STATUS ds = decodeInto(start, end)
+        IF ds IS FAILURE THEN {
+            status = ds
+            RETURN (status)
+        }
+        off = 0
+        len = .unesc.length
+        decoded = TRUE
+        RETURN (off, len, decoded)
+    }
+
+    // Escapes → UTF-8 bytes in `unesc` (\uXXXX encoded, surrogate pairs joined).
+    PRIVATE MODIFY METHOD decodeInto(int64 from, int64 to) RETURNS STATUS {
+        .unesc->clear()
+        int64 i = from
+        WHILE i < to DO {
+            binary c = .text[i]
+            IF c != BACKSLASH THEN {
+                .unesc[.unesc.length] = c
+                i = i + 1
+            }
+            ELSE {
+                IF (i + 1) >= to THEN { RETURN (errorAt("dangling escape")) }
+                binary e = .text[i + 1]
+                i = i + 2
+                IF (e == QUOTE) OR (e == BACKSLASH) OR (e == SLASH) THEN { .unesc[.unesc.length] = e }
+                ELSE IF e == LOWER_B THEN { .unesc[.unesc.length] = 0x08 }
+                ELSE IF e == LOWER_F THEN { .unesc[.unesc.length] = 0x0C }
+                ELSE IF e == LOWER_N THEN { .unesc[.unesc.length] = 0x0A }
+                ELSE IF e == LOWER_R THEN { .unesc[.unesc.length] = 0x0D }
+                ELSE IF e == LOWER_T THEN { .unesc[.unesc.length] = 0x09 }
+                ELSE IF e == LOWER_U THEN {
+                    int32 cp = hex4(i, to)
+                    IF cp < 0 THEN { RETURN (errorAt("bad \\u escape")) }
+                    i = i + 4
+                    IF (cp >= 0xD800) AND (cp <= 0xDBFF) AND ((i + 6) <= to) AND (.text[i] == BACKSLASH) AND (.text[i + 1] == LOWER_U) THEN {
+                        int32 lo = hex4(i + 2, to)
+                        IF (lo >= 0xDC00) AND (lo <= 0xDFFF) THEN {
+                            cp = 0x10000 + ((cp - 0xD800) * 1024) + (lo - 0xDC00)
+                            i = i + 6
+                        }
+                    }
+                    UTFCodec.appendScalarUTF8(.unesc, cp INTO char32)
+                }
+                ELSE { RETURN (errorAt("unknown escape")) }
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Four hex digits at [at, at + 4) as a code unit; -1 if any is not hex.
+    PRIVATE METHOD hex4(int64 at, int64 to) RETURNS int32 {
+        IF (at + 4) > to THEN { RETURN (-1) }
+        int32 v = 0
+        FOR (int64 k = 0; k < 4; k++) {
+            binary h = .text[at + k]
+            int32 d = h INTO int32
+            IF (d >= 48) AND (d <= 57) THEN { d = d - 48 }
+            ELSE IF (d >= 97) AND (d <= 102) THEN { d = d - 87 }
+            ELSE IF (d >= 65) AND (d <= 70) THEN { d = d - 55 }
+            ELSE { RETURN (-1) }
+            v = (v * 16) + d
+        }
+        RETURN (v)
+    }
+
+    // ── the pull surface (Reconstructor) ─────────────────────────────────────
+
+    // The container stack: one `fresh` flag per open pulled container, 1 until its first
+    // member is read, so a comma can be demanded between members and refused before the first.
+    PRIVATE MODIFY METHOD openContainer() {
+        IF .depth < .fresh.length THEN { .fresh[.depth] = 1 }
+        ELSE { .fresh[.fresh.length] = 1 }
+        .depth = .depth + 1
+    }
+
+    MODIFY METHOD beginObject() RETURNS STATUS {
+        skipWhitespace()
+        IF (.pos >= .count) OR (.text[.pos] != LBRACE) THEN { RETURN (errorAt("expected '{'")) }
+        .pos = .pos + 1
+        openContainer()
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD beginArray() RETURNS STATUS {
+        skipWhitespace()
+        IF (.pos >= .count) OR (.text[.pos] != LBRACKET) THEN { RETURN (errorAt("expected '['")) }
+        .pos = .pos + 1
+        openContainer()
+        RETURN (SUCCESS)
+    }
+
+    // The container a closing byte ends, for error messages only (built on the error path).
+    PRIVATE METHOD containerWord(binary close) RETURNS String {
+        IF close == RBRACKET THEN { RETURN ("array") }
+        RETURN ("object")
+    }
+
+    // Steps to the next member of the open container: TRUE with the cursor on it, FALSE (and
+    // the container closed) at `close`. Between members exactly one comma; none before the
+    // first, none before the close.
+    PRIVATE MODIFY METHOD nextMember(binary close) RETURNS (boolean more | STATUS status) {
+        IF .depth == 0 THEN {
+            status = errorAt("no open container")
+            RETURN (status)
+        }
+        skipWhitespace()
+        IF .pos >= .count THEN {
+            status = errorAt(("unterminated $1")->format(containerWord(close)))
+            RETURN (status)
+        }
+        int64 top = .depth - 1
+        IF .text[.pos] == close THEN {
+            .pos = .pos + 1
+            .depth = top
+            more = FALSE
+            RETURN (more)
+        }
+        IF .fresh[top] == 1 THEN {
+            IF .text[.pos] == COMMA THEN {
+                status = errorAt(("unexpected ',' in $1")->format(containerWord(close)))
+                RETURN (status)
+            }
+            .fresh[top] = 0
+        }
+        ELSE {
+            IF .text[.pos] != COMMA THEN {
+                status = errorAt(("expected ',' in $1")->format(containerWord(close)))
+                RETURN (status)
+            }
+            .pos = .pos + 1
+            skipWhitespace()
+            IF (.pos < .count) AND (.text[.pos] == close) THEN {
+                status = errorAt(("trailing ',' in $1")->format(containerWord(close)))
+                RETURN (status)
+            }
+        }
+        more = TRUE
+        RETURN (more)
+    }
+
+    // The slot in `type.dataFields` of the field the next key names; Fields.END_OF_OBJECT at
+    // the close; Fields.UNKNOWN_FIELD for a key the type does not have, with the cursor on its value (skipValue steps over it).
+    MODIFY METHOD nextField(REFERENCE Identity type) RETURNS (int32 index | STATUS status) {
+        IF nextMember(RBRACE) THEN {
+            boolean got = $=
+            IF NOT got THEN {
+                index = Fields.END_OF_OBJECT
+                RETURN (index)
+            }
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+        IF (.pos >= .count) OR (.text[.pos] != QUOTE) THEN {
+            status = errorAt("expected string key")
+            RETURN (status)
+        }
+        // FAST PATH — the key expected next, byte for byte, at the cursor. Keys almost
+        // always arrive in declared order, so the field after the last match is compared
+        // as raw bytes against the name's UTF-8 (Identity.fieldNameBytes) and, when it is
+        // there with its closing quote, the key is consumed without being scanned. A key
+        // that differs, or is spelled with an escape, falls through to the scan below.
+        int64 n = type.dataFields.length
+        int64 start = .nextSlot
+        IF start >= n THEN { start = 0 }
+        IF n > 0 THEN {
+            int64 ks = type.fieldNameStarts[start]
+            int64 kl = type.fieldNameStarts[start + 1] - ks
+            int64 first = .pos + 1
+            int64 close = first + kl
+            IF (close < .count) AND (.text[close] == QUOTE) THEN {
+                boolean same = TRUE
+                FOR j = 0 UNTIL kl {
+                    IF .text[first + j] != type.fieldNameBytes[ks + j] THEN {
+                        same = FALSE
+                        BREAK
+                    }
+                }
+                IF same THEN {
+                    .pos = close + 1
+                    skipWhitespace()
+                    IF (.pos >= .count) OR (.text[.pos] != COLON) THEN {
+                        status = errorAt("expected ':' after key")
+                        RETURN (status)
+                    }
+                    .pos = .pos + 1
+                    .nextSlot = start + 1
+                    IF (start AS int32) THEN {
+                        index = $=
+                        RETURN (index)
+                    }
+                    status = errorAt("field slot past int32")
+                    RETURN (status)
+                }
+            }
+        }
+        int64 off = 0
+        int64 len = 0
+        boolean decoded = FALSE
+        IF scanString() THEN {
+            off = $=[0]
+            len = $=[1]
+            decoded = $=[2]
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+        skipWhitespace()
+        IF (.pos >= .count) OR (.text[.pos] != COLON) THEN {
+            status = errorAt("expected ':' after key")
+            RETURN (status)
+        }
+        .pos = .pos + 1
+        // The search starts at the slot after the last match and wraps, so a key out of
+        // order is still found (an in-order key was taken by the fast path above).
+        FOR (int64 k = 0; k < n; k++) {
+            int64 f = start + k
+            IF f >= n THEN { f = f - n }
+            REFERENCE String name =@ type.dataFields[f].name
+            boolean hit = FALSE
+            IF decoded THEN { hit = keyMatches(.unesc, off, len, name) }
+            ELSE { hit = keyMatches(.text, off, len, name) }
+            IF hit THEN {
+                .nextSlot = f + 1
+                IF (f AS int32) THEN {
+                    index = $=
+                    RETURN (index)
+                }
+                status = errorAt("field slot past int32")
+                RETURN (status)
+            }
+        }
+        index = Fields.UNKNOWN_FIELD
+        RETURN (index)
+    }
+
+    // Does the UTF-8 window [off, off + len) spell `name`? ASCII names compare code point
+    // against byte in place; a non-ASCII name is encoded once and compared byte for byte.
+    PRIVATE METHOD keyMatches(REFERENCE binary[] src, int64 off, int64 len, REFERENCE String name) RETURNS boolean {
+        int64 n = name->length()
+        // A code point is at least one byte, so a name longer than the key cannot spell it.
+        IF n > len THEN { RETURN (FALSE) }
+        FOR (int64 i = 0; i < n; i++) {
+            char32 ch = name[i]
+            int64 c = ch INTO int64
+            IF c >= 128 THEN {
+                ByteBuffer utf8 := name INTO ByteBuffer
+                IF utf8->length() != len THEN { RETURN (FALSE) }
+                FOR (int64 j = 0; j < len; j++) {
+                    IF utf8[j] != src[off + j] THEN { RETURN (FALSE) }
+                }
+                RETURN (TRUE)
+            }
+            IF i >= len THEN { RETURN (FALSE) }
+            IF (src[off + i] INTO int64) != c THEN { RETURN (FALSE) }
+        }
+        RETURN (n == len)
+    }
+
+    MODIFY METHOD nextElement() RETURNS (boolean more | STATUS status) {
+        IF nextMember(RBRACKET) THEN {
+            more = $=
+            RETURN (more)
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+    }
+
+    // Steps over one whole value, whatever it is, parsing it (so a malformed value is an
+    // error here too) into a sink that keeps nothing.
+    MODIFY METHOD skipValue() RETURNS STATUS {
+        JsonDiscard nothing := CREATE JsonDiscard()
+        RETURN (parseValueInto(nothing))
+    }
+
+    MODIFY METHOD readNull() RETURNS boolean {
+        skipWhitespace()
+        IF (.pos < .count) AND (.text[.pos] == LOWER_N) THEN { RETURN (matchNull()) }
+        RETURN (FALSE)
+    }
+
+    MODIFY METHOD readBool() RETURNS (boolean v | STATUS status) {
+        skipWhitespace()
+        IF (.pos < .count) AND (.text[.pos] == LOWER_T) AND matchTrue() THEN {
+            v = TRUE
+            RETURN (v)
+        }
+        IF (.pos < .count) AND (.text[.pos] == LOWER_F) AND matchFalse() THEN {
+            v = FALSE
+            RETURN (v)
+        }
+        status = errorAt("expected a boolean")
+        RETURN (status)
+    }
+
+    MODIFY METHOD readInt64() RETURNS (int64 v | STATUS status) {
+        skipWhitespace()
+        int64 start = .pos
+        int64 p = start
+        int64 n = .count
+        boolean neg = FALSE
+        IF (p < n) AND (.text[p] == MINUS) THEN {
+            neg = TRUE
+            p = p + 1
+        }
+        // One pass scans and accumulates: up to 18 digits cannot overflow an int64.
+        int32 digits = 0
+        int64 acc = 0
+        WHILE p < n DO {
+            binary c = .text[p]
+            IF (c < DIGIT_0) OR (c > DIGIT_9) THEN { BREAK }
+            IF digits < 18 THEN { acc = (acc * 10) + ((c - DIGIT_0) INTO int64) }
+            digits = digits + 1
+            p = p + 1
+        }
+        .pos = p
+        IF digits == 0 THEN {
+            status = errorAt("expected an int64")
+            RETURN (status)
+        }
+        IF (.pos < .count) AND ((.text[.pos] == DOT) OR (.text[.pos] == LOWER_E) OR (.text[.pos] == UPPER_E)) THEN {
+            status = errorAt("expected an integer, got a float")
+            RETURN (status)
+        }
+        IF digits <= 18 THEN {
+            IF neg THEN { v = -acc } ELSE { v = acc }
+            RETURN (v)
+        }
+        String txt := numberText(start, .pos)
+        IF (txt INTO int64) THEN {
+            v = $=
+            RETURN (v)
+        }
+        status = errorAt("integer out of int64 range")
+        RETURN (status)
+    }
+
+    MODIFY METHOD readUint64() RETURNS (uint64 v | STATUS status) {
+        skipWhitespace()
+        int64 start = .pos
+        int32 digits = 0
+        WHILE .pos < .count DO {
+            binary c = .text[.pos]
+            IF (c < DIGIT_0) OR (c > DIGIT_9) THEN { BREAK }
+            digits = digits + 1
+            .pos = .pos + 1
+        }
+        IF digits == 0 THEN {
+            status = errorAt("expected a uint64")
+            RETURN (status)
+        }
+        IF (.pos < .count) AND ((.text[.pos] == DOT) OR (.text[.pos] == LOWER_E) OR (.text[.pos] == UPPER_E)) THEN {
+            status = errorAt("expected an integer, got a float")
+            RETURN (status)
+        }
+        String txt := numberText(start, .pos)
+        IF (txt INTO uint64) THEN {
+            v = $=
+            RETURN (v)
+        }
+        status = errorAt("integer out of uint64 range")
+        RETURN (status)
+    }
+
+    MODIFY METHOD readNumber() RETURNS (number v | STATUS status) {
+        skipWhitespace()
+        IF (.pos >= .count) OR ((.text[.pos] != MINUS) AND ((.text[.pos] < DIGIT_0) OR (.text[.pos] > DIGIT_9))) THEN {
+            status = errorAt("expected a number")
+            RETURN (status)
+        }
+        int64 start = .pos
+        boolean isFlt = FALSE
+        int32 digits = 0
+        IF .text[.pos] == MINUS THEN { .pos = .pos + 1 }
+        WHILE .pos < .count DO {
+            binary c = .text[.pos]
+            IF (c >= DIGIT_0) AND (c <= DIGIT_9) THEN { digits = digits + 1 }
+            ELSE IF (c == DOT) OR (c == LOWER_E) OR (c == UPPER_E) THEN { isFlt = TRUE }
+            ELSE IF (c != PLUS) AND (c != MINUS) THEN { BREAK }
+            .pos = .pos + 1
+        }
+        IF digits == 0 THEN {
+            status = errorAt("expected digit in number")
+            RETURN (status)
+        }
+        IF (NOT isFlt) AND (digits <= 18) THEN {
+            int64 i = strtoll(start, .pos)
+            v = i
+            RETURN (v)
+        }
+        IF numberAt(start, .pos, isFlt) THEN {
+            v = $=
+            RETURN (v)
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+    }
+
+    MODIFY METHOD readFloat64() RETURNS (float64 v | STATUS status) {
+        skipWhitespace()
+        int64 start = .pos
+        int64 p = start
+        int64 n = .count
+        int32 digits = 0
+        IF (p < n) AND (.text[p] == MINUS) THEN { p = p + 1 }
+        WHILE p < n DO {
+            binary c = .text[p]
+            IF (c >= DIGIT_0) AND (c <= DIGIT_9) THEN { digits = digits + 1 }
+            ELSE IF (c != DOT) AND (c != LOWER_E) AND (c != UPPER_E) AND (c != PLUS) AND (c != MINUS) THEN { BREAK }
+            p = p + 1
+        }
+        .pos = p
+        IF digits == 0 THEN {
+            status = errorAt("expected a number")
+            RETURN (status)
+        }
+        IF strtodFast(start, .pos) THEN {
+            v = $=
+            RETURN (v)
+        }
+        IF slowFloat(start, .pos) THEN {
+            v = $=
+            RETURN (v)
+        }
+        status = errorAt("invalid number")
+        RETURN (status)
+    }
+
+    MODIFY METHOD readString() RETURNS (String v | STATUS status) {
+        skipWhitespace()
+        IF (.pos >= .count) OR (.text[.pos] != QUOTE) THEN {
+            status = errorAt("expected a string")
+            RETURN (status)
+        }
+        IF scanString() THEN {
+            int64 off = $=[0]
+            int64 len = $=[1]
+            boolean decoded = $=[2]
+            IF decoded THEN {
+                IF utf8Text(.unesc, off, len) THEN {
+                    v := $=
+                    RETURN (v)
+                }
+            }
+            ELSE {
+                IF utf8Text(.text, off, len) THEN {
+                    v := $=
+                    RETURN (v)
+                }
+            }
+            status = errorAt("string is not valid UTF-8 text")
+            RETURN (status)
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+    }
+
+    // A UTF-8 window as a String, in one pass: every byte widens into a char32[], and the
+    // lowest and highest byte are kept as it goes (two reductions, which vectorize). A
+    // highest byte under 0x80 means the window was ASCII; a lowest byte at or above 0x20
+    // and a highest below 0x7F mean it holds no control byte and no DEL, so every byte is
+    // a code point the Tier-1 text rule admits and the array is adopted as the String.
+    // Any other window — non-ASCII, or ASCII carrying a control byte (tab and newline
+    // included, which the rule allows) — is decoded by the kernel's UTF-8 engine and held to the full rule
+    // (UTFCodec.decodeUTF8). A window that is not UTF-8 text is a FAILURE, never "".
+    PRIVATE METHOD utf8Text(REFERENCE binary[] src, int64 off, int64 n) RETURNS (String v | STATUS status) {
+        char32[] cps := CREATE(n)
+        binary low = 0xFF
+        binary high = 0x00
+        FOR i = 0 UNTIL n {
+            binary b = src[off + i]
+            IF b < low THEN { low = b }
+            IF b > high THEN { high = b }
+            cps[cps.length] = b INTO char32
+        }
+        IF (n == 0) OR ((high < 0x7F) AND (low >= 0x20)) THEN {
+            v := CREATE String(cps, n)
+            RETURN (v)
+        }
+        IF UTFCodec.decodeUTF8(src, off, n) THEN {
+            char32[] wide := $=
+            int64 m = wide.length
+            v := CREATE String(wide, m)
+            RETURN (v)
+        }
+        status = FAILURE("string is not valid UTF-8 text")
+        RETURN (status)
+    }
+
+    METHOD atEnd() RETURNS boolean {
+        RETURN (.pos >= .count)
+    }
+
+    // The live message — "Json parse error at line N, col M: …". Line and column
+    // are derived HERE, from the bytes before the cursor, so no advance ever
+    // tracks them. Columns count code points (a UTF-8 continuation byte, 10xxxxxx,
+    // does not start one), matching the live reader's char32 columns.
+    PRIVATE METHOD errorAt(REFERENCE String message) RETURNS STATUS {
+        int64 line = 1
+        int64 column = 1
+        int64 upto = .pos
+        IF upto > .count THEN { upto = .count }
+        FOR (int64 i = 0; i < upto; i++) {
+            binary b = .text[i]
+            IF b == LF THEN {
+                line = line + 1
+                column = 1
+            }
+            ELSE IF (b BAND 0xC0) != 0x80 THEN { column = column + 1 }
+        }
+        // The ": " is joined AFTER format: inside the template, `$2:` reads as a format
+        // spec ($N:<spec>) and eats it. (The live JsonReader has exactly that bug.)
+        DynamicString msg := CREATE DynamicString()
+        $? = msg->append(("Json parse error at line $1, col $2")->format(line, column))
+        $? = msg->append(": ")
+        $? = msg->append(message)
+        RETURN (FAILURE(msg->toString()))
+    }
+}

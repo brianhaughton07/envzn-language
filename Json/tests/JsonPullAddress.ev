@@ -1,0 +1,39 @@
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A nested pull-reconstruct target for JsonPullTest (read from JSON text): the child of JsonPullPerson,
+// reconstructed IN PLACE by its parent's reconstruct (design §4.4).
+MODULE JsonTest
+
+CLASS JsonPullAddress IMPLEMENTS Reconstructable {
+    String city
+    int64 zip
+
+    INIT() {
+        .city = ""
+        .zip = 0
+    }
+
+    MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        $? = source->beginObject()
+        REPEAT {
+            int32 i = 0
+            IF source->nextField(IDENTITY(JsonPullAddress)) THEN { i = $= } ELSE { RETURN (FAILURE($!)) }
+            IF i == Fields.END_OF_OBJECT THEN { BREAK }
+            IF i == 0 THEN {
+                IF source->readString() THEN { .city := $= } ELSE { RETURN (FAILURE("JsonPullAddress.city: not a string")) }
+            }
+            ELSE IF i == 1 THEN {
+                IF source->readInt64() THEN { .zip = $= } ELSE { RETURN (FAILURE("JsonPullAddress.zip: not an int64")) }
+            }
+            ELSE {
+                IF mode == ParseMode.STRICT THEN { RETURN (FAILURE("JsonPullAddress: unknown key")) }
+                $? = source->skipValue()
+            }
+        }
+        RETURN (RESTORE())
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS { RETURN (SUCCESS) }
+}

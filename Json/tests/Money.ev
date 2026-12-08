@@ -1,0 +1,52 @@
+// Money.ev — a type the serde tests use, from smokes_archived/serdeDecimalSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3E — the decimal128 cell. decimal128 is a value PRIMITIVE with no native JSON
+// shape, so it travels as its canonical decimal TEXT (never a float — a float
+// round-trip is lossy). Serialize ENCODES via `decimal128 INTO String` (total);
+// reconstruct DECODES via `String INTO decimal128` (fallible — a non-numeric
+// string is a decode FAILURE out of parse). A scalar field and an
+// Array[decimal128] both go through the encoded-scalar seam; the array walks with
+// FOR/IN + materialise (a value-array element can't feed a conversion directly).
+CLASS Money IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String label
+    INTERNAL decimal128 amount
+    INTERNAL Array[decimal128] history
+
+    INIT() {
+        .history := CREATE Array[decimal128]()
+    }
+
+    INIT(REFERENCE String l, decimal128 a) {
+        .label := DUPLICATE l
+        .amount = a
+        .history := CREATE Array[decimal128]()
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD addHistory(decimal128 d) RETURNS STATUS {
+        RETURN (.history->appendCopy(d))
+    }
+
+    METHOD getLabel() RETURNS String {
+        RETURN (.label)
+    }
+
+    METHOD historyCount() RETURNS int64 {
+        RETURN (.history->size())
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

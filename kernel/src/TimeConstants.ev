@@ -1,0 +1,56 @@
+/*
+ TimeConstants.ev — the fixed conversion factors between time units.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The fixed factors between time units, in one place.
+///
+/// These are not arbitrary tuning numbers — every one is a definition, fixed by
+/// the units themselves and unchanging. They lived as bare literals in
+/// `TimeDuration`, `DurationText` and `MeasuringTimer`, which meant the same
+/// `86400000` appeared in two files with nothing connecting them and nothing
+/// saying which unit pair it converted. A reader met `mag / 86400000` and had to
+/// count the zeroes to learn it was days.
+///
+/// Sibling of `HashConstants` and `NumericLimits` — a namespace whose whole
+/// content is named constants, reached as `TimeConstants.MS_PER_DAY`.
+NAMESPACE TimeConstants {
+
+    // ── milliseconds per unit ────────────────────────────────────────
+    // The `TimeDuration` substrate counts whole milliseconds, so these are the
+    // factors its arithmetic divides and multiplies by.
+
+    /// 1_000 — milliseconds in a second.
+    CONSTANT int64 MS_PER_SECOND = 1000
+
+    /// 60_000 — milliseconds in a minute (60 x MS_PER_SECOND).
+    CONSTANT int64 MS_PER_MINUTE = 60000
+
+    /// 3_600_000 — milliseconds in an hour (60 x MS_PER_MINUTE).
+    CONSTANT int64 MS_PER_HOUR = 3600000
+
+    /// 86_400_000 — milliseconds in a day (24 x MS_PER_HOUR). A NOMINAL day:
+    /// this is duration arithmetic, which knows nothing of leap seconds or of
+    /// the 23- and 25-hour days a DST transition produces. Calendar-aware
+    /// arithmetic belongs to `DateTime`, not here.
+    CONSTANT int64 MS_PER_DAY = 86400000
+
+    // ── sub-second factors ───────────────────────────────────────────
+    // `MeasuringTimer` reads a nanosecond clock and steps down through these
+    // to choose the unit it prints in.
+
+    /// 1_000 — nanoseconds in a microsecond.
+    CONSTANT int64 NS_PER_MICROSECOND = 1000
+
+    /// 1_000_000 — nanoseconds in a millisecond.
+    CONSTANT int64 NS_PER_MILLISECOND = 1000000
+
+    /// 1_000_000_000 — nanoseconds in a second.
+    CONSTANT int64 NS_PER_SECOND = 1000000000
+}

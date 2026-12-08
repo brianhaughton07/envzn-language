@@ -1,0 +1,39 @@
+// SecureHttpServer.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// HttpServer over TLS (design §5.1): the same protocol, a server-role
+// TlsContext's transport underneath.
+//
+// DEVIATION (gh #519): the design has SecureHttpServer EXTENDS SecureServer,
+// whose INIT(TlsContext) would be reached by SUPER(CREATE TlsTransport(tls)) — passing the owning
+// parameter on, which emits a copy of the handle (clang: call to deleted
+// constructor of '_ev_unique<TlsContext>'). So, as ProtocolServer does, it
+// extends Server and builds the transport inside SUPER(CREATE …). Back onto
+// SecureServer when #519 is fixed.
+CLASS SecureHttpServer EXTENDS Server {
+    PRIVATE Router routes
+    PRIVATE int64 maxBodyBytes
+
+    INIT(TlsContext tls, Router routes) {
+        SUPER(CREATE TlsTransport(tls))
+        .routes := routes
+        .maxBodyBytes = 1048576
+    }
+
+    // Before run: the largest request body this server reads.
+    MODIFY METHOD setMaxBodyBytes(int64 n) {
+        .maxBodyBytes = n
+    }
+
+    // Accept thread: an HttpProtocol over this connection's own clone of the
+    // routes, so handlers on different connections share nothing by accident.
+    PROTECTED METHOD newProtocol() RETURNS Protocol {
+        Protocol p := CREATE HttpProtocol(.routes->clone(), .maxBodyBytes)
+        RETURN (p)
+    }
+}

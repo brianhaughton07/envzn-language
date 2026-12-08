@@ -1,0 +1,23 @@
+// interfaces.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// The pluggable backend. A dev implements this to route logs anywhere (file,
+// db, remote). emit/flush/close are MODIFY because real sinks mutate (buffers,
+// file handles); they return STATUS — a logger must never throw on I/O failure.
+INTERFACE LogSink {
+    METHOD isEnabled(LogLevel level) RETURNS boolean
+    MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS
+    MODIFY METHOD flush() RETURNS STATUS
+    MODIFY METHOD close() RETURNS STATUS
+}
+
+// Record -> text. Separating encoders from sinks (Serilog-style) lets any sink
+// choose a text or JSON rendering.
+INTERFACE LogEncoder {
+    METHOD encode(REFERENCE LogRecord record) RETURNS String
+}

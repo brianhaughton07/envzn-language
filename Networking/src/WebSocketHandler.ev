@@ -1,0 +1,29 @@
+// WebSocketHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A WebSocket session's behaviour (design §7.2). The handler is per session:
+// WebSocketProtocol builds it from the factory as a local of serve() on the
+// session's worker (X12), so its own fields are the session's state (the
+// user, the subscriptions) and its callbacks may be MODIFY. A FAILURE from
+// onOpen or onMessage closes the session (1011).
+//
+// Every callback runs on the session's own worker, one at a time.
+INTERFACE WebSocketHandler {
+    // Called once, after the 101 has been sent and before any message. The
+    // upgrade request carries the path, query and headers; attach a hub
+    // subscription here with s->attach(...). A FAILURE closes with 1011.
+    MODIFY METHOD onOpen(MUTABLE REFERENCE WebSocketSession s, REFERENCE HttpRequest upgrade) RETURNS STATUS
+
+    // Called for each complete message (fragments already joined; pings
+    // answered for you). Reply through s. A FAILURE closes with 1011.
+    MODIFY METHOD onMessage(MUTABLE REFERENCE WebSocketSession s, REFERENCE WebSocketMessage m) RETURNS STATUS
+
+    // Called once when the session ends, however it ends, with the close
+    // code and reason that ended it (sent or received).
+    MODIFY METHOD onClose(int32 code, REFERENCE String reason)
+}

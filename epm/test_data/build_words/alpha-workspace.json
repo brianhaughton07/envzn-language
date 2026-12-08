@@ -1,0 +1,4 @@
+{
+  "description": "WS1 fixture: a workspace whose name is also a folder here, so `alpha` is ambiguous (design §20.2 rule 3).",
+  "members": ["one"]
+}

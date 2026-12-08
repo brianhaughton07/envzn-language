@@ -1,0 +1,14 @@
+{
+  "name": "hello",
+  "version": "1.4.0",
+  "target": "executable",
+  "entrypoint": "hello::Main::start",
+  "dependencies": [
+    { "name": "Regex" }
+  ],
+  "package": {
+    "description": "A friendly greeter, packaged by epm's own tests",
+    "license": "MIT",
+    "include": ["README.md", "LICENSE.md"]
+  }
+}

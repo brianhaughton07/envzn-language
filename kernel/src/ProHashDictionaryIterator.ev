@@ -1,0 +1,121 @@
+/*
+ ProHashDictionaryIterator.ev — the ReferenceIterator OF BinaryWord returned by
+ ProHashDictionary.iterator().
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Walks the ENTRY ARENA, yielding one `BinaryWord` per live entry.
+///
+/// WHY THE ARENA AND NOT THE BUCKETS. ProHash stores entries in flat parallel
+/// arrays and threads them into buckets — a chain when shallow, a red-black
+/// tree once a bucket passes the treeify threshold. Walking the buckets would
+/// mean two traversal shapes and a recursion for the tree tier; walking the
+/// arena is one linear pass that is correct for both, and it touches each array
+/// in order rather than chasing indices. Iteration order is arena order, which
+/// is neither insertion nor hash order — a dictionary promises no order, and
+/// this one says so rather than implying one it would have to keep.
+///
+/// Freed entries are recycled through `freeHead`, so a dead slot may sit
+/// anywhere in the arena; `entLive` is the only thing that decides.
+///
+/// Like its StringKeyed sibling, the window is one VALUE field re-assigned per
+/// step — no allocation per key.
+TEMPLATE: GIVEN TYPES V, H;
+            V IS Cloneable, PRIMITIVE (EXCEPT boolean);
+            H IS Hasher[BinaryWord]:
+FINAL CLASS ProHashDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF BinaryWord {
+
+    PRIVATE CONSTANT int8 ENTRY_LIVE = 1
+
+    PRIVATE REFERENCE binary[] keyPool
+    PRIVATE REFERENCE int64[] entOff
+    PRIVATE REFERENCE int64[] entLen
+    PRIVATE REFERENCE int8[] entLive
+    PRIVATE int64 arena
+    PRIVATE int64 pos
+    PRIVATE BinaryWord cur
+
+    INIT(REFERENCE binary[] pool, REFERENCE int64[] offs, REFERENCE int64[] lens,
+         REFERENCE int8[] live, int64 arenaSize) {
+        .keyPool =@ pool
+        .entOff =@ offs
+        .entLen =@ lens
+        .entLive =@ live
+        .arena = arenaSize
+        .pos = 0
+        .cur := CREATE BinaryWord(pool, 0, 0)
+        advanceToLive()
+    }
+
+    PRIVATE MODIFY METHOD advanceToLive() {
+        boolean settled = FALSE
+        WHILE NOT settled DO {
+            IF .pos >= .arena THEN {
+                settled = TRUE
+            }
+            ELSE {
+                IF .entLive[.pos] == ENTRY_LIVE THEN {
+                    settled = TRUE
+                }
+                ELSE {
+                    .pos = .pos + 1
+                }
+            }
+        }
+    }
+
+    PRIVATE MODIFY METHOD openWindow() {
+        .cur := CREATE BinaryWord(.keyPool, .entOff[.pos], .entLen[.pos])
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.pos < .arena)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        IF .pos >= .arena THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        openWindow()
+        value =@ .cur
+        .pos = .pos + 1
+        advanceToLive()
+        RETURN (value)
+    }
+
+    METHOD peek() RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        IF .pos >= .arena THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .cur
+        RETURN (value)
+    }
+
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        uint64 stepsTaken = 0
+        WHILE stepsTaken < n DO {
+            IF .pos >= .arena THEN {
+                s = FAILURE("skip past end")
+                RETURN (s)
+            }
+            .pos = .pos + 1
+            advanceToLive()
+            stepsTaken = stepsTaken + 1
+        }
+        IF .pos >= .arena THEN {
+            s = FAILURE("skip landed past end")
+            RETURN (s)
+        }
+        openWindow()
+        value =@ .cur
+        RETURN (value)
+    }
+}

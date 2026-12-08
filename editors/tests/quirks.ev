@@ -1,0 +1,20 @@
+// a line comment (NOT floor-division)
+
+MODULE quirks
+
+/// a doc comment (distinct scope from //)
+/* a block comment */
+CLASS Quirks IMPLEMENTS TaskStarter {
+    METHOD start() RETURNS STATUS {
+        int32 q := 7 ~/ 2          // ~/ is FLOOR-DIVISION, not a comment
+        String s = "single line"
+        String m := /"multi
+line string"/
+        char c = 'A'
+        int32 hex = 0xFF_00
+        int32 bin = 0b1010_1010
+        float64 f = 3.14
+        boolean b = q ?? q
+        RETURN (SUCCESS)
+    }
+}

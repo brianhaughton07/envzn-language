@@ -1,0 +1,42 @@
+{
+  "name": "Networking",
+  "version": "3.0.0",
+  "target": "shared_library",
+  "allows-foreign": true,
+  "dependencies": [],
+  "foreign": {
+    "headers": [
+      "sys/socket.h",
+      "sys/types.h",
+      "netdb.h",
+      "unistd.h",
+      "sys/time.h",
+      "fcntl.h",
+      "poll.h",
+      "errno.h",
+      "openssl/ssl.h",
+      "openssl/err.h",
+      "openssl/x509.h",
+      "openssl/x509_vfy.h",
+      "netinet/in.h",
+      "signal.h",
+      "pthread.h",
+      "openssl/evp.h"
+    ]
+  },
+  "buildFlags": {
+    "compiler": [
+      "-I${OPENSSL_PREFIX}/include"
+    ],
+    "linker": [
+      "-L${OPENSSL_PREFIX}/lib",
+      "-lssl",
+      "-lcrypto"
+    ]
+  },
+  "groups": {
+    "http": ["Http*"],
+    "socket": ["Socket*", "TLSSocket*"],
+    "errors": ["NetworkError*", "TlsError*"]
+  }
+}

@@ -1,0 +1,111 @@
+/*
+ RedBlackTreeDictionaryIterator.ev — forward, in-order key iterator for
+ RedBlackTreeDictionary (ARENA form). Yields keys in Comparable order (the
+ tree's natural order), each as a non-owning REFERENCE into the live arena.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Forward, in-order key iterator for RedBlackTreeDictionary (ARENA form). Yields keys in Comparable order (the tree's natural order), each as a non-owning REFERENCE into the live arena.
+///
+/// This holds an
+/// explicit index stack of the un-visited left spine and advances ONE step per
+/// next(): pop the top (the next in-order node), then push the left spine of its
+/// right child. O(n) total, O(h) space.
+///
+/// Per the iterator rules it holds NEITHER an iterator-typed field (Rule A /
+/// E1112) NOR an owning class field (Rule B / E1113); a mutation-locked REFERENCE
+/// to the arena array plus primitive cursors and an `int64[]` stack (a value-typed
+/// storage shorthand — exempt from Rule B) are all permitted. The per-node key is
+/// bound DIRECTLY to the node's INTERNAL `key` field (`value =@ nd.key`), never via
+/// an accessor (whose inlining into a `=@` bind would copy the move-only key —
+/// the key-bind gotcha shared with HashBucketIterator).
+///
+/// Parameterised over [K, V] (V needed to name RBNode[K, V]); H is irrelevant.
+TEMPLATE: GIVEN TYPES K, V;
+            K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]),
+                  PRIMITIVE(EXCEPT opaque,boolean,complex);
+            V IS Cloneable, PRIMITIVE (EXCEPT boolean):
+FINAL CLASS RedBlackTreeDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
+
+    // Mutation-locked REFERENCE to the source dictionary's arena array.
+    PRIVATE REFERENCE RBNode[K, V][] arena_ref
+    // The un-visited left spine: indices whose key is still pending, deepest last.
+    PRIVATE int64[] stack
+    PRIVATE int64 sp
+
+    INIT(REFERENCE RBNode[K, V][] arena, int64 root, int64 count) {
+        .arena_ref =@ arena
+        .sp = 0
+        pushLeftSpine(root)
+    }
+
+    // Push idx and all its left descendants onto the stack (deepest on top).
+    PRIVATE MODIFY METHOD pushLeftSpine(int64 idx) {
+        int64 cur = idx
+        WHILE cur != -1 DO {
+            .stack[.sp] = cur
+            .sp = .sp + 1
+            REFERENCE RBNode[K, V] nd =@ .arena_ref[cur]
+            cur = nd->getLeft()
+        }
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.sp > 0)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE K value | STATUS s) {
+        IF .sp <= 0 THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        .sp = .sp - 1
+        int64 top = .stack[.sp]
+        REFERENCE RBNode[K, V] nd =@ .arena_ref[top]
+        value =@ nd.key
+        int64 r = nd->getRight()
+        pushLeftSpine(r)
+        RETURN (value)
+    }
+
+    METHOD peek() RETURNS (REFERENCE K value | STATUS s) {
+        IF .sp <= 0 THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        int64 top = .stack[.sp - 1]
+        REFERENCE RBNode[K, V] nd =@ .arena_ref[top]
+        value =@ nd.key
+        RETURN (value)
+    }
+
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K value | STATUS s) {
+        uint32 taken = 0
+        WHILE taken < n DO {
+            IF .sp <= 0 THEN {
+                s = FAILURE("skip past end")
+                RETURN (s)
+            }
+            .sp = .sp - 1
+            int64 top = .stack[.sp]
+            REFERENCE RBNode[K, V] nd =@ .arena_ref[top]
+            int64 r = nd->getRight()
+            pushLeftSpine(r)
+            taken = taken + 1
+        }
+        IF .sp <= 0 THEN {
+            s = FAILURE("skip landed past end")
+            RETURN (s)
+        }
+        int64 cur = .stack[.sp - 1]
+        REFERENCE RBNode[K, V] nd =@ .arena_ref[cur]
+        value =@ nd.key
+        RETURN (value)
+    }
+}

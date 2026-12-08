@@ -1,0 +1,328 @@
+// Resolver.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Resolver {
+    String baseDir       // project root (normally ".")
+    String cacheDir      // where remote packages land after fetch (global or local)
+    INTERNAL ResolvedDep[] graphNodes   // resolveGraph output: the flat graph (one node per name)
+    INTERNAL String lastError           // resolveGraph diagnostic on FAILURE (conflict/cycle/unresolved)
+    INTERNAL String matchedVersion      // concrete version of the last validated candidate (vs the range)
+
+    INIT(REFERENCE String baseDir, REFERENCE String cacheDir) {
+        .baseDir := DUPLICATE baseDir
+        .cacheDir := DUPLICATE cacheDir
+        .lastError = ""
+        .matchedVersion = ""
+    }
+
+    // Resolve one PackageRef. Local-only (Phase 4) — does not fetch remotes.
+    // Returns ResolvedDep with found=FALSE and source="not_found" if nothing matched.
+    //
+    // `anchorDir` is the folder of the manifest that DECLARED this ref, and it is
+    // what a declared `path` resolves against. For the root module's own deps it
+    // IS `baseDir`, so direct dependencies resolve exactly as before; for a
+    // dependency's own deps it is that dependency's folder.
+    //
+    // It used to be `baseDir` for every ref at every depth. That is correct only
+    // while packages are siblings — `Data` declares `../mda`, and from a sibling
+    // consumer `../mda` happens to name the same directory. One level down it does
+    // not: resolving `Data`'s `../mda` from `Data/tests` asks for `Data/mda`, and
+    // the repo's own `Data/tests`, `mlearn/tests`, `quant/tests` and `stats/tests`
+    // could not be resolved at all. A path in a manifest means "relative to me" —
+    // which is what the compiler has always done (`_resolve_dep_path`, compiler/driver/dependencies.py).
+    //
+    // Only the declared-path branch moves. The four candidate searches below stay
+    // on `baseDir`/`cacheDir`: those are PROJECT roots, not manifest-relative, and
+    // repointing them would change path-less resolution — a separate decision.
+    MODIFY METHOD resolve(REFERENCE PackageRef ref, REFERENCE String anchorDir) RETURNS (ResolvedDep result) {
+        // Manifest-declared local path: the path IS the answer. On a match,
+        // `.matchedVersion` holds the candidate's concrete version (vs ref.version
+        // which is the range) — that is what the resolved node / lockfile pins.
+        IF NOT ref.path->equals("") THEN {
+            String fullPath := joinPath(anchorDir, ref.path)
+            IF validateCandidate(fullPath, ref.name, ref.version) THEN {
+                result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), fullPath, "path", TRUE)
+                RETURN (result)
+            }
+            result := fromEnvznRoot(ref)
+            RETURN (result)
+        }
+
+        // Remote ref — 4-step local-first search before Phase 5 would fetch.
+        String c1 := joinPath(.baseDir, ref.name)
+        IF validateCandidate(c1, ref.name, ref.version) THEN {
+            result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c1, "local", TRUE)
+            RETURN (result)
+        }
+        String c2 := joinPath(joinPath(.baseDir, "lib"), ref.name)
+        IF validateCandidate(c2, ref.name, ref.version) THEN {
+            result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c2, "lib", TRUE)
+            RETURN (result)
+        }
+        String c3 := joinPath(joinPath(.baseDir, "bin"), ref.name)
+        IF validateCandidate(c3, ref.name, ref.version) THEN {
+            result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c3, "bin", TRUE)
+            RETURN (result)
+        }
+        String c4 := joinPath(.cacheDir, ("$1@$2")->format(ref.name, ref.version))
+        IF validateCandidate(c4, ref.name, ref.version) THEN {
+            result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), c4, "cache", TRUE)
+            RETURN (result)
+        }
+
+        result := fromEnvznRoot(ref)
+        RETURN (result)
+    }
+
+    // ENVZN_ROOT — THE LAST RESORT (Brian, 2026-09-27). An ABSOLUTE path to an
+    // Envzn tree, read only after every relative lookup above has failed. Two
+    // places under it: the module's own folder (`<root>/<name>/<name>.json`), then
+    // the flat staged interface in `<root>/lib/` (`<root>/lib/<name>.json`, the
+    // layout `make install` and epm staging write). A relative value is ignored:
+    // a fallback that depends on where epm was started is not a fallback.
+    METHOD envznRoot() RETURNS (String root) {
+        root = ""
+        IF (System->getenv("ENVZN_ROOT")) THEN {
+            String e := $=
+            IF e->length() > 0 THEN {
+                char32 first
+                first = e[0]
+                IF first == '/' THEN { root := e->clone() }
+            }
+        }
+        RETURN (root)
+    }
+
+    MODIFY METHOD fromEnvznRoot(REFERENCE PackageRef ref) RETURNS (ResolvedDep result) {
+        String root := envznRoot()
+        IF root->length() > 0 THEN {
+            String r1 := joinPath(root, ref.name)
+            IF validateCandidate(r1, ref.name, ref.version) THEN {
+                result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), r1, "envzn_root", TRUE)
+                RETURN (result)
+            }
+            String r2 := joinPath(root, "lib")
+            IF validateCandidate(r2, ref.name, ref.version) THEN {
+                result := CREATE ResolvedDep(ref.name->clone(), .matchedVersion->clone(), r2, "envzn_root_lib", TRUE)
+                RETURN (result)
+            }
+        }
+        result := CREATE ResolvedDep(ref.name->clone(), ref.version->clone(), "", "not_found", FALSE)
+        RETURN (result)
+    }
+
+    // Build the list of paths the resolver tried (for actionable error messages
+    // when resolve() returns not_found). Mirrors the order inside resolve().
+    METHOD triedPathsFor(REFERENCE PackageRef ref, REFERENCE String anchorDir) RETURNS (String[] result) {
+        IF NOT ref.path->equals("") THEN {
+            result[result.length] := joinPath(anchorDir, ref.path)
+        }
+        ELSE {
+            result[result.length] := joinPath(.baseDir, ref.name)
+            result[result.length] := joinPath(joinPath(.baseDir, "lib"), ref.name)
+            result[result.length] := joinPath(joinPath(.baseDir, "bin"), ref.name)
+            result[result.length] := joinPath(.cacheDir, ("$1@$2")->format(ref.name, ref.version))
+        }
+        String root := envznRoot()
+        IF root->length() > 0 THEN {
+            result[result.length] := joinPath(root, ref.name)
+            result[result.length] := joinPath(joinPath(root, "lib"), ("$1.json")->format(ref.name))
+        }
+        ELSE {
+            result[result.length] := "(ENVZN_ROOT unset or not absolute — set it to an Envzn tree as a last resort)"
+        }
+        RETURN (result)
+    }
+
+    // Simple path join: "a" + "/" + "b", stripping a trailing slash on `a` if any.
+    //
+    // An ABSOLUTE `b` is already the answer and is returned untouched. Joining it
+    // produced `./​/Users/...`, which resolves to nothing, so a manifest written
+    // with an absolute `"path"` failed with "NOT FOUND (no gitUrl; tried local
+    // paths)" while the identical manifest with a relative path worked. Every
+    // in-repo module uses the relative form, which is why this went unnoticed.
+    METHOD joinPath(REFERENCE String a, REFERENCE String b) RETURNS (String result) {
+        IF a->length() == 0 THEN {
+            result := b->clone()
+            RETURN (result)
+        }
+        IF b->length() > 0 THEN {
+            char32 first
+            first = b[0]
+            IF first == '/' THEN {
+                result := b->clone()
+                RETURN (result)
+            }
+        }
+        char32 last
+        last = a[a->length() - 1]
+        IF last == '/' THEN {
+            result := ("$1$2")->format(a, b)
+        }
+        ELSE {
+            result := ("$1/$2")->format(a, b)
+        }
+        RETURN (result)
+    }
+
+    // ── Transitive graph resolution (Phase 3) ─────────────────────────────────
+
+    // Resolve the full transitive dependency graph from a root manifest's deps.
+    // On SUCCESS, the flat resolved graph (one node per package name) is in the
+    // `graphNodes` field; on FAILURE, `lastError` holds the conflict / cycle /
+    // unresolved diagnostic. (A whole value-array can't be returned — E2063 — so
+    // the graph is exposed as a field, per the EPM stash-into-fields convention.)
+    // Local-only: each name resolves to the single on-disk version, which must
+    // satisfy EVERY requirer's range (degenerate unification — Phase 4 generalises
+    // to multi-version selection). Assumes a fresh Resolver (graphNodes empty).
+    MODIFY METHOD resolveGraph(REFERENCE Manifest root) RETURNS STATUS {
+        .lastError = ""
+        String[] rootAncestors
+        FOR i = 0 UNTIL root.dependencies.length {
+            PackageRef ref = root.dependencies[i]
+            STATUS s = visit("(root)", ref, rootAncestors, .baseDir)
+            IF s IS FAILURE THEN {
+                RETURN (s)
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    // DFS visit of one dependency edge. `ancestors` = the names on the current
+    // path from the root (for cycle detection — no mutable stack, each level gets
+    // a fresh extended copy). Appends newly-resolved nodes to .graphNodes.
+    MODIFY METHOD visit(REFERENCE String requirer, REFERENCE PackageRef ref, REFERENCE String[] ancestors, REFERENCE String anchorDir) RETURNS STATUS {
+        IF ancestorsContain(ancestors, ref.name) THEN {
+            .lastError := ("dependency cycle: '$1' depends transitively on itself (via '$2')")->format(ref.name, requirer)
+            RETURN (FAILURE(.lastError))
+        }
+        // Already resolved elsewhere in the graph: the chosen version must satisfy
+        // this requirer's range too, else the constraints are unsatisfiable.
+        int64 idx = nodeIndex(ref.name)
+        IF idx >= 0 THEN {
+            ResolvedDep existing = .graphNodes[idx]
+            Semver sv := CREATE()
+            boolean okSat = FALSE
+            IF sv->satisfies(existing.version, ref.version) THEN { okSat = $= }
+            IF okSat THEN {
+                RETURN (SUCCESS)
+            }
+            .lastError := ("version conflict for '$1': resolved $2, but '$3' requires '$4'")->format(ref.name, existing.version, requirer, ref.version)
+            RETURN (FAILURE(.lastError))
+        }
+        // First requirer of this name: resolve a satisfying on-disk candidate.
+        ResolvedDep node = resolve(ref, anchorDir)
+        IF NOT node.found THEN {
+            .lastError := ("cannot resolve '$1@$2' (required by '$3') — no satisfying candidate")->format(ref.name, ref.version, requirer)
+            RETURN (FAILURE(.lastError))
+        }
+        String nodePath := node.path->clone()      // capture before the append consumes `node`
+        // Recurse into the resolved module's own dependencies FIRST, and append
+        // this node only afterwards. That makes `.graphNodes` a POST-order walk,
+        // which IS a topological build order: every node appears after everything
+        // it depends on, so a consumer builds it by walking FORWARD.
+        //
+        // It used to append here, before recursing — pre-order — and the consumer
+        // reversed the list. Reversing a pre-order is a valid topological order
+        // for a TREE and wrong for a DIAMOND, because a shared node is recorded at
+        // its shallowest visit:
+        //
+        //     mlearn -> {AdvancedMath, stats},  stats -> AdvancedMath
+        //     pre-order  [mlearn, AdvancedMath, stats]
+        //     reversed   [stats, AdvancedMath, mlearn]   <- stats first: cannot link
+        //     post-order [AdvancedMath, stats]           <- correct
+        //
+        // Measured as `ld: library 'AdvancedMath' not found`. The repo's own
+        // data-science chain is a diamond, so this was not a corner case; the
+        // hand-ordered `make bootstrap` sequence had been masking it.
+        //
+        // Appending late cannot cause a double-append or non-termination: a node
+        // re-reached while still on the stack is an ANCESTOR, and `ancestorsContain`
+        // rejects it as a cycle before `nodeIndex` is ever consulted.
+        Manifest childM := CREATE()
+        String childPath := ("$1/$2.json")->format(nodePath, ref.name)
+        childM->read(childPath)
+        String[] childAncestors
+        FOR a = 0 UNTIL ancestors.length {
+            childAncestors[childAncestors.length] := ancestors[a]->clone()
+        }
+        childAncestors[childAncestors.length] := ref.name->clone()
+        FOR j = 0 UNTIL childM.dependencies.length {
+            PackageRef childRef = childM.dependencies[j]
+            // `nodePath` — the folder this child's manifest was just read from — is
+            // the anchor for ITS declared paths. This is the whole fix.
+            STATUS cs = visit(ref.name, childRef, childAncestors, nodePath)
+            IF cs IS FAILURE THEN {
+                RETURN (cs)
+            }
+        }
+        .graphNodes[.graphNodes.length] := node
+        RETURN (SUCCESS)
+    }
+
+    // Index of an already-resolved node by name, or -1.
+    METHOD nodeIndex(REFERENCE String name) RETURNS (int64 idx) {
+        FOR i = 0 UNTIL .graphNodes.length {
+            IF .graphNodes[i].name->equals(name) THEN {
+                idx = i
+                RETURN (idx)
+            }
+        }
+        idx = -1
+        RETURN (idx)
+    }
+
+    METHOD ancestorsContain(REFERENCE String[] ancestors, REFERENCE String name) RETURNS (boolean found) {
+        FOR i = 0 UNTIL ancestors.length {
+            IF ancestors[i]->equals(name) THEN {
+                found = TRUE
+                RETURN (found)
+            }
+        }
+        found = FALSE
+        RETURN (found)
+    }
+
+    // Check that `folder` is a directory whose <name>.json matches `name` and
+    // whose concrete version SATISFIES the requested range `version` (Phase 2 —
+    // via Semver, not exact string-equals; a bare range is caret, §4). The name
+    // is the resolution target, so it is known here. A candidate whose own
+    // version is unparseable, or a malformed range, is rejected (not satisfied).
+    MODIFY METHOD validateCandidate(REFERENCE String folder, REFERENCE String name, REFERENCE String version) RETURNS (boolean ok) {
+        Path p := CREATE(folder)
+        IF NOT p->isDirectory() THEN {
+            ok = FALSE
+            RETURN (ok)
+        }
+        String manifestPath := joinPath(folder, ("$1.json")->format(name))
+        Path mp := CREATE(manifestPath)
+        IF NOT mp->exists() THEN {
+            ok = FALSE
+            RETURN (ok)
+        }
+        String src := mp->readText()
+        JsonParser j := CREATE()
+        JsonValue root := j->parse(src)
+        String mName = ""
+        String mVer = ""
+        FOR i = 0 UNTIL root.fieldNames.length {
+            IF root.fieldNames[i]->equals("name") THEN { mName := root.fieldValues[i].strVal->clone() }
+            IF root.fieldNames[i]->equals("version") THEN { mVer  := root.fieldValues[i].strVal->clone() }
+        }
+        IF NOT mName->equals(name) THEN {
+            ok = FALSE
+            RETURN (ok)
+        }
+        boolean verOk = FALSE
+        Semver sv := CREATE()
+        IF sv->satisfies(mVer, version) THEN { verOk = $= }
+        IF verOk THEN { .matchedVersion := mVer->clone() }   // pin the concrete version, not the range
+        ok = verOk
+        RETURN (ok)
+    }
+}

@@ -1,0 +1,34 @@
+// RequestTally.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// A count shared by every clone of a CountingHandler, across connections
+// and worker threads: the cross-connection state of X6. Atomics only, raised
+// by compare-and-swap (the kernel has no fetchAdd).
+SHARED CLASS RequestTally IMPLEMENTS Shareable {
+    PRIVATE AtomicInt64 n
+
+    INIT() {
+        .n := CREATE AtomicInt64(0)
+    }
+
+    // Adds one and returns the new total.
+    METHOD add() RETURNS int64 {
+        boolean done = FALSE
+        int64 next = 0
+        WHILE NOT done DO {
+            int64 seen = .n->load()
+            next = seen + 1
+            done = .n->compareExchange(seen, next)
+        }
+        RETURN (next)
+    }
+
+    METHOD total() RETURNS int64 { RETURN (.n->load()) }                   // requests counted so far
+
+    METHOD shareableKind() RETURNS String { RETURN ("RequestTally") }      // Shareable: the type's name
+}

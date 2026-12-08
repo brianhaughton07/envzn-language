@@ -1,0 +1,94 @@
+/*
+ NumericLimits.ev — NAMESPACE of the numeric limits and layout constants.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// NAMESPACE of the numeric limits and the layout constants the conversion
+/// hosts read.
+///
+/// A conversion body used to spell its bounds as literals — `v > 127`,
+/// `v > 0x7F`, `iv > 9223372036854775807` — and a literal's type was decided
+/// twice, once by the analyzer and once by the emitter's magnitude ladder
+/// (gh #268). A CONSTANT has one declared type, so a bound read from here
+/// arrives typed exactly once. The four conversion hosts
+/// (`PrimitiveConversions`, `NumberConversions`, `DecimalConversions`,
+/// `ComplexConversions`) contain no numeric literal at all; every value they
+/// compare against or count with is a member of this namespace, reached as
+/// `NumericLimits.INT8_MAX`.
+///
+/// The `<stdint.h>` limits keep the names C gave them and are BOUND, not
+/// declared: `INT8_MIN` is a macro, so a member of that name would be
+/// rewritten by the preprocessor before clang saw a declaration. The bind
+/// mechanism of §17 reads each macro once into a member of this namespace
+/// (I.K.ii.d). Everything else here is an ordinary CONSTANT, typed as the
+/// site that reads it needs — a `binary` mask for a byte extraction, an
+/// `int32` bias for an `int32` exponent, a `float64` bound for a float
+/// range check — so no site casts.
+NAMESPACE NumericLimits {
+
+    // ── The fixed-width integer limits, bound from <stdint.h> ─────────────
+    FOREIGN BIND CONSTANT int8 INT8_MIN
+    FOREIGN BIND CONSTANT int8 INT8_MAX
+    FOREIGN BIND CONSTANT int16 INT16_MIN
+    FOREIGN BIND CONSTANT int16 INT16_MAX
+    FOREIGN BIND CONSTANT int32 INT32_MIN
+    FOREIGN BIND CONSTANT int32 INT32_MAX
+    FOREIGN BIND CONSTANT int64 INT64_MIN
+    FOREIGN BIND CONSTANT int64 INT64_MAX
+    FOREIGN BIND CONSTANT uint8 UINT8_MAX
+    FOREIGN BIND CONSTANT uint16 UINT16_MAX
+    FOREIGN BIND CONSTANT uint32 UINT32_MAX
+    FOREIGN BIND CONSTANT uint64 UINT64_MAX
+
+    // ── The 128-bit limits: C has no macro for these ──────────────────────
+    CONSTANT int128 INT128_MIN = -170141183460469231731687303715884105728
+    CONSTANT int128 INT128_MAX = 170141183460469231731687303715884105727
+
+    // ── Unicode bounds ────────────────────────────────────────────────────
+    CONSTANT uint32 CODE_POINT_MAX = 0x10FFFF        // the last Unicode scalar value
+    CONSTANT uint16 SURROGATE_FIRST = 0xD800         // the UTF-16 surrogate range,
+    CONSTANT uint16 SURROGATE_LAST = 0xDFFF          // never a scalar value
+
+    // ── The same bounds as float64, for a float range check ───────────────
+    CONSTANT float64 INT32_MIN_F64 = -2147483648.0
+    CONSTANT float64 INT32_MAX_F64 = 2147483647.0
+    CONSTANT float64 UINT8_MAX_F64 = 255.0
+    CONSTANT float64 UINT16_MAX_F64 = 65535.0
+    CONSTANT float64 CODE_POINT_MAX_F64 = 1114111.0
+
+    // ── Zero, one and ten, typed per width ────────────────────────────────
+    CONSTANT int32 INT32_ZERO = 0
+    CONSTANT int32 INT32_ONE = 1
+    CONSTANT int64 INT64_ZERO = 0
+    CONSTANT int64 INT64_ONE = 1
+    CONSTANT uint64 UINT64_ZERO = 0
+    CONSTANT uint64 UINT64_ONE = 1
+    CONSTANT int128 INT128_ZERO = 0
+    CONSTANT int128 INT128_ONE = 1
+    CONSTANT int128 INT128_TEN = 10
+    CONSTANT float64 FLOAT64_ZERO = 0.0
+    CONSTANT float64 FLOAT64_TEN = 10.0
+
+    // ── Byte and bit layout ───────────────────────────────────────────────
+    CONSTANT binary BYTE_MASK = 0xFF                 // the low octet of a wider word
+    CONSTANT int64 BITS_PER_BYTE = 8
+    CONSTANT int64 BYTES_PER_HALF = 8                // one 64-bit half of a 128-bit value
+    CONSTANT int64 LAST_BYTE_INDEX = 7               // the last of those eight bytes
+    CONSTANT int64 HALF_WIDTH_BITS = 64              // the shift between the two halves
+
+    // ── The decimal128 bit layout (IEEE 754-2008, sign | exponent | coefficient)
+    CONSTANT int32 DECIMAL128_EXPONENT_BIAS = 6176   // added to the exponent before packing
+    CONSTANT int64 DECIMAL128_EXPONENT_SHIFT = 49    // the biased exponent's bit position
+    CONSTANT int64 DECIMAL128_SIGN_SHIFT = 63        // the sign bit's position in the high half
+
+    // ── The characters a decimal rendering writes ─────────────────────────
+    CONSTANT char DIGIT_ZERO = '0'
+    CONSTANT char DECIMAL_POINT = '.'
+    CONSTANT char MINUS_SIGN = '-'
+}

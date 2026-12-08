@@ -1,0 +1,5 @@
+lib/libmlearn.dylib:
+	@rpath/libmlearn.dylib (compatibility version 0.0.0, current version 0.0.0)
+	@rpath/libENVZN.dylib (compatibility version 0.0.0, current version 0.0.0)
+	/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate (compatibility version 1.0.0, current version 4.0.0)
+	/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1359.0.0)

@@ -1,0 +1,50 @@
+/*
+ AtomicUint32.ev — INTERNAL kernel class wrapping a single lock-free
+ atomic uint32. Part of the concrete-types-per-T
+ atomic family. See AtomicBoolean.ev for the design rationale.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_atomic_u32_create(uint32 initial) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_atomic_u32_destroy(UNSAFE.HANDLE h)
+FOREIGN BIND ev_atomic_u32_load(UNSAFE.HANDLE h) RETURNS uint32
+FOREIGN BIND ev_atomic_u32_store(UNSAFE.HANDLE h, uint32 v)
+FOREIGN BIND ev_atomic_u32_cas(UNSAFE.HANDLE h, uint32 expected, uint32 desired) RETURNS boolean
+
+
+/// INTERNAL kernel class wrapping a single lock-free atomic uint32. 
+///
+/// Shares the C `ev_atomic_u32_*` machinery with AtomicChar (char ≡
+/// uint32 code point) — separate Envzn types, same underlying C shim.
+CLASS AtomicUint32 {
+
+    PRIVATE UNSAFE.HANDLE native
+
+    INIT(uint32 initialValue) {
+        .native = FOREIGN::ev_atomic_u32_create(initialValue)
+    }
+
+    CLEANUP {
+        FOREIGN::ev_atomic_u32_destroy(.native)
+    }
+
+    METHOD load() RETURNS uint32 {
+        uint32 current = FOREIGN::ev_atomic_u32_load(.native)
+        RETURN (current)
+    }
+
+    METHOD store(uint32 newValue) {
+        FOREIGN::ev_atomic_u32_store(.native, newValue)
+    }
+
+    METHOD compareExchange(uint32 expected, uint32 desired) RETURNS boolean {
+        boolean swapped = FOREIGN::ev_atomic_u32_cas(.native, expected, desired)
+        RETURN (swapped)
+    }
+}

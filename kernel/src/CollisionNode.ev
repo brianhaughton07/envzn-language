@@ -1,0 +1,171 @@
+/*
+ CollisionNode.ev 
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+ */
+
+MODULE ENVZN
+
+/// CollisionNode.ev — one (key, value, cachedHash) cell, as a VALUE CLASS so the
+/// hash bucket stores it INLINE (no per-entry heap node). This is the Phase-1 dict-
+/// rebuild substrate replacing the heap-allocated `ChainedHashEntry`: a `HashBucket`
+/// holds CollisionNodes by value (two inline slots + a contiguous spill), and an
+/// `Array[CollisionNode[K,V]]` lowers to inline storage — `_ValueArray` when K,V are
+/// primitive (the trivially-copyable C-class path), `_ObjectArray`-by-value when K is
+/// a class (e.g. a String key → owning handle field, the managed value-class form
+/// the compiler deep-copies).
+///
+/// The key's hash is cached at insert (idea from libdict): a resize re-buckets via
+/// the cached hash without re-hashing keys, and a lookup rejects on the uint64 hash
+/// before the (possibly expensive) key compare.
+///
+/// K IS (Hashable AND Equatable); V is Cloneable / primitive. IMPLEMENTS Cloneable so
+/// a node can be an `Array[CollisionNode]` element (whose clone() the bucket needs).
+///
+/// See: HashBucket.ev (the holder), ChainedHashDictionary.ev (the consumer),
+/// ENVZN_CONSTITUTION.md §I.J.vi (VALUE CLASS). (Replaces the old heap-class
+/// ChainedHashEntry, removed in the Phase-2 dict rebuild.)
+
+/// CollisionNode[K, V, HASH] — a (key, value, cachedHash) bucket cell, value-typed.
+/// HASH is the cached-hash width: `uint64` for ChainedHashDictionary (FNV), `uint128`
+/// for ProHashDictionary (SipHash-2-4-128). Parameterising the width keeps the common
+/// int-key node tight (16 B at uint64 — 4 nodes/cache line) while letting the Pro
+/// table keep its full 128-bit digest for the cheap pre-compare reject.
+TEMPLATE: GIVEN TYPES K, V, HASH;
+            K IS (Hashable AND Equatable[K] AND Comparable[K] AND Cloneable), 
+                  PRIMITIVE(EXCEPT boolean, opaque, complex);
+            V IS Cloneable, PRIMITIVE (EXCEPT boolean);
+            HASH IS int32, int64, int128, uint32, uint64, uint128:
+VALUE CLASS CollisionNode[K, V, HASH] IMPLEMENTS Cloneable,
+                                                 Comparable OF CollisionNode[K, V, HASH],
+                                                 Equatable OF CollisionNode[K, V, HASH] {
+
+    INTERNAL K key
+    INTERNAL V value
+    INTERNAL HASH cachedHash
+    PRIVATE boolean valid
+
+    /// An empty node: key and value at their types' defaults, and not valid. What
+    /// an array slot holds before a node is written to it (I.J.vi, E1159); `.valid`
+    /// is what says it holds nothing.
+    INIT() {
+        K noKey
+        V noValue
+        .key := noKey
+        .value := noValue
+        .valid = FALSE
+    }
+
+    INIT(K k, V v, HASH h) {
+        .key := k
+        .value := v
+        .cachedHash = h
+        .valid = TRUE
+    }
+
+    /// The cached hash of this node's key (used by resize re-bucketing and the
+    /// pre-compare reject in lookup).
+    METHOD hashValue() RETURNS HASH {
+        RETURN (.cachedHash)
+    }
+
+    /// TRUE if this node matches both the query hash and the query key. The cached
+    /// HASH is checked first (cheap reject); only on a hash hit is identity confirmed
+    /// via Equatable (class keys) or `==` (primitive keys) — the design doc's "compare
+    /// hash first, confirm key" step. Backs every lookup/insert/remove scan.
+    METHOD matches(HASH h, REFERENCE K other) RETURNS boolean {
+        IF NOT .valid THEN {
+            PANIC EmptyHandleError(".key is EMPTY")
+        } 
+        IF NOT (.cachedHash == h) THEN {
+            RETURN (FALSE)
+        }
+        WHEN K IMPLEMENTS Equatable[K] {
+            RETURN (.key->equals(other))
+        } ELSE {
+            RETURN (.key == other)
+        }
+    }
+
+    /// Replace the stored value in place — backs insert-over-existing-key (the
+    /// key and cached hash are unchanged).
+    MODIFY METHOD setValue(V v) {
+        .value := v
+    }
+
+    /// A clone of the stored value — backs by-value lookup.
+    METHOD valueClone() RETURNS V {
+        IF NOT .valid THEN {
+            PANIC EmptyHandleError(".value is EMPTY")
+        } 
+        V v2 := DUPLICATE .value
+        RETURN (v2)
+    }
+
+    /// A clone of the stored key — backs keys().
+    METHOD keyClone() RETURNS K {
+        IF NOT .valid THEN {
+            PANIC EmptyHandleError(".key is EMPTY")
+        } 
+        K k2 := DUPLICATE .key
+        RETURN (k2)
+    }
+
+    /// Move the stored key and value out — backs HashBucket.removeEntry. The
+    /// node is being evicted, so both halves are handed to the caller rather
+    /// than copied and destroyed ("move in => move out"). The node is left
+    /// invalidated: the compiler lets its caller remove or overwrite it, never
+    /// read it (E3026), and the evicting `remove(pos)` must follow in the same
+    /// method. INTERNAL because a caller in another module could not see that.
+    INTERNAL MODIFY METHOD takeOut() RETURNS (K k,V v) {
+        k := .key
+        v := .value
+        .valid = FALSE
+        RETURN (k,v)
+    }
+
+    /// Deep copy — key and value cloned, cached hash carried across.
+    METHOD clone() RETURNS CollisionNode[K, V, HASH] {
+        IF NOT .valid THEN {
+            PANIC EmptyHandleError(".key is EMPTY")
+        } 
+        K k2 := DUPLICATE .key
+        V v2 := DUPLICATE .value
+        CollisionNode[K, V, HASH] result := CREATE CollisionNode[K, V, HASH](k2, v2, .cachedHash)
+        RETURN (result)
+    }
+
+    // for Equatable Interface
+    METHOD equals(REFERENCE CollisionNode[K, V, HASH] other) RETURNS boolean {
+        IF NOT .valid THEN {
+            PANIC EmptyHandleError(".key is EMPTY")
+        } 
+        WHEN K IMPLEMENTS Equatable[K] {
+            // An empty node's key is EMPTY (INIT()), and an empty node equals no key.
+            IF other.key IS NOT VALID THEN {
+                RETURN (FALSE)
+            }
+            RETURN (.key->equals(other.key))
+        } ELSE {
+            RETURN (.key == other.key)
+        }
+    }
+
+    // for Comparable Interface
+    METHOD isLessThan(REFERENCE CollisionNode[K, V, HASH] other) RETURNS boolean {
+        IF NOT .valid THEN {
+            PANIC EmptyHandleError(".key is EMPTY")
+        }  
+        WHEN K IMPLEMENTS Comparable[K] {
+            // An empty node's key is EMPTY (INIT()), and nothing is less than it.
+            IF other.key IS NOT VALID THEN {
+                RETURN (FALSE)
+            }
+            RETURN (.key->isLessThan(other.key))
+        } ELSE {
+            RETURN (.key < other.key)
+        }
+    }
+}

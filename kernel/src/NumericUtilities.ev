@@ -1,0 +1,230 @@
+// NumericUtilities.ev — deliberate, unchecked numeric casts. These are NOT
+// AS/INTO conversions: a checked `int64 AS int32` (range-checked, fallible)
+// already owns that (source, target) pair, whereas these are the *explicit*
+// total forms the kernel's numeric code relies on — taking the low bits of a
+// wider value, reinterpreting a sign, saturating, or truncating a float toward
+// zero. They lose data by design (no STATUS). Hosted in a NAMESPACE of free
+// functions (no instance); called as `NumericUtilities.truncateToUint64(v)`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// One CHECKED exception: `exactScaledInt128` (the shared extraction behind every
+// `decimal128 AS int*/uint*`) is fallible — evaluating mantissa × 10^power as an
+// exact integer can legitimately fail (a remainder, or int128 overflow), so it
+// returns a STATUS. The unchecked-cast character above still describes the rest.
+
+MODULE ENVZN
+
+FOREIGN BIND ev_convert_f64_to_bits(float64 v) RETURNS uint64
+FOREIGN BIND ev_convert_f32_to_i32(float32 v) RETURNS int32
+FOREIGN BIND ev_convert_f64_to_i32(float64 v) RETURNS int32
+// Same-width integer reinterprets. This host is emitted BEFORE
+// `PrimitiveConversions`, so `AS`/`INTO` are undeclared identifiers here — the
+// lowest-level sign cross cannot be written in terms of the conversion registry
+// that sits on top of it. So it binds the floor directly. (2026-08-25.)
+FOREIGN BIND ev_convert_u32_to_i32(uint32 v) RETURNS int32
+FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
+
+NAMESPACE NumericUtilities {
+
+    /// The hash-stable bit pattern of a float — the value's IEEE-754 binary64
+    /// encoding, with one canonicalisation.
+    ///
+    /// A hasher may not simply widen a float into a word: that truncates the
+    /// mantissa, so two distinct values collide. It takes the BITS instead, which
+    /// is exact and injective — a float32 key widens into binary64 losslessly
+    /// first, so both widths share this one path.
+    ///
+    /// `-0.0` is the single case where bits and equality disagree: IEEE says
+    /// `-0.0 == 0.0`, so the two MUST hash alike or a dictionary loses a key it
+    /// was handed. Both encodings therefore map to 0.
+    ///
+    /// NaN needs no special case and gets none: it is equal to nothing, itself
+    /// included, so no equal pair can hash differently. The consequence is worth
+    /// stating plainly — a NaN inserted as a key can never be looked up again.
+    /// That is IEEE's rule, not this function's.
+    METHOD floatHashBits(float64 v) RETURNS uint64 {
+        uint64 bits = FOREIGN::ev_convert_f64_to_bits(v)
+        IF v == 0.0 THEN {
+            bits = 0
+        }
+        RETURN (bits)
+    }
+
+    /// Saturating cast uint32 -> int32 (clamps anything above INT32_MAX).
+    METHOD toInt32(uint32 v) RETURNS int32 {
+        int32 result = 0
+        IF v > NumericLimits.INT32_MAX THEN {
+            result = NumericLimits.INT32_MAX
+        }
+        ELSE {
+            result = FOREIGN::ev_convert_u32_to_i32(v)
+        }
+        RETURN (result)
+    }
+
+    /// Low 64 bits of a 128-bit unsigned value.
+    METHOD truncateToUint64(uint128 v) RETURNS uint64 {
+        uint64 result = 0
+        result = v BAND 0xFFFFFFFFFFFFFFFF
+        RETURN (result)
+    }
+
+    /// Low 64 bits of a 128-bit SIGNED value (bit-reinterpret; no range check).
+    /// The signed sibling of the uint128 form — used by decimal128's cohort hash
+    /// and by `number`'s int64↔uint64 reinterpret paths.
+    METHOD truncateToUint64(int128 v) RETURNS uint64 {
+        uint64 result = 0
+        result = v BAND 0xFFFFFFFFFFFFFFFF
+        RETURN (result)
+    }
+
+    /// Reinterpret a signed int64 as uint64 (value-preserving for the non-negative
+    /// inputs callers guarantee; bit-reinterpret otherwise). The int64 sibling of
+    /// `toUint64(int32)` — `number AS uint64` uses it instead of an inline narrow.
+    METHOD toUint64(int64 v) RETURNS uint64 {
+        uint64 result = 0
+        // A full-width mask IS the reinterpretation: `BAND` takes the NARROWER
+        // operand's type, and when the two are the same width but differ in sign
+        // the unsigned reading is the accurate one (the result of `x BAND 0xFF..F`
+        // cannot be negative). So this states the bits kept AND lands unsigned,
+        // with no cast and no conversion operator. (2026-08-25, replacing
+        // `result = v`, which was a SILENT sign cross.)
+        result = v BAND 0xFFFFFFFFFFFFFFFF
+        RETURN (result)
+    }
+
+    /// Low 32 bits of a 64-bit unsigned value.
+    METHOD truncateToUint32(uint64 v) RETURNS uint32 {
+        RETURN (v BAND 0xFFFFFFFF)
+    }
+
+    /// Low 32 bits of a 64-bit signed value, WRAPPING into int32's range.
+    ///
+    /// Spelled out rather than cast (2026-08-25). `BAND` states which bits are
+    /// kept and narrows the type to uint32; the sign is then applied by
+    /// arithmetic, because the top half of uint32 has no int32 counterpart and
+    /// `AS` correctly refuses it. Masking the sign bit off first makes the `AS`
+    /// total — it can never fail — and subtracting the bias reproduces two's
+    /// complement exactly, in Envzn, with nothing reinterpreted behind the
+    /// developer's back.
+    METHOD truncateToInt32(int64 v) RETURNS int32 {
+        // `BAND` states the bits kept and lands on uint32; the floor reinterprets
+        // that width as signed. Two steps, each one thing, and no cast in Envzn.
+        int32 signedValue = FOREIGN::ev_convert_u32_to_i32(v BAND 0xFFFFFFFF)
+        RETURN (signedValue)
+    }
+
+    /// Low 32 bits of a 64-bit unsigned value, WRAPPING into int32's range.
+    /// The unsigned-source sibling of the int64 form above; same construction.
+    METHOD truncateToInt32(uint64 v) RETURNS int32 {
+        // `BAND` states the bits kept and lands on uint32; the floor reinterprets
+        // that width as signed. Two steps, each one thing, and no cast in Envzn.
+        int32 signedValue = FOREIGN::ev_convert_u32_to_i32(v BAND 0xFFFFFFFF)
+        RETURN (signedValue)
+    }
+
+    /// Truncate a float toward zero into int32 (no NaN / range check — the
+    /// caller is responsible for validating the value first).
+    ///
+    /// FOREIGN BIND, not an Envzn expression (Brian, 2026-08-24). There is no
+    /// total float->int spelling in the language and this host cannot reach the
+    /// one fallible form: `NumericUtilities` is emitted BEFORE
+    /// `PrimitiveConversions`, so `AS`/`INTO` are undeclared identifiers here.
+    /// `TRUNCATE` refuses a float source correctly — round-toward-zero is not a
+    /// bit chop. The shim sits beside `ev_convert_f64_to_bits`, which this file
+    /// already binds, so the pattern is the file's own.
+    METHOD truncateToInt32(float32 v) RETURNS int32 {
+        int32 truncated = FOREIGN::ev_convert_f32_to_i32(v)
+        RETURN (truncated)
+    }
+
+    METHOD truncateToInt32(float64 v) RETURNS int32 {
+        int32 truncated = FOREIGN::ev_convert_f64_to_i32(v)
+        RETURN (truncated)
+    }
+
+    /// A signed int32 read as uint64 — value-preserving for the non-negative
+    /// inputs callers guarantee. A NEGATIVE input does not survive: it maps into
+    /// the top of the unsigned range (-1 becomes 18446744073709551615), so the
+    /// sign is lost rather than the bits reinterpreted.
+    METHOD toUint64(int32 v) RETURNS uint64 {
+        uint64 result = 0
+        // Widen with the SIGN first, then reinterpret at full width. The widen
+        // is implicit (int32 -> int64 is same-sign, so no conversion is owed);
+        // the 64-bit mask then crosses to unsigned exactly as `toUint64(int64)`
+        // does. A single `v BAND 0xFF..F` would NOT work — BAND takes the
+        // NARROWER operand, so it would land back on int32.
+        int64 wide = v
+        result = wide BAND 0xFFFFFFFFFFFFFFFF
+        RETURN (result)
+    }
+
+    /// A uint64 read as int64 — value-preserving for values <= INT64_MAX, which
+    /// callers guarantee. Above that the value wraps negative. The inverse of
+    /// `toUint64(int64)`. It also underpins the `uint64 INTO int128` conversion
+    /// (PrimitiveConversions), which splits the magnitude across two toInt64 calls
+    /// to widen positively — the direct cross-sign assign is not itself a widen.
+    METHOD toInt64(uint64 v) RETURNS int64 {
+        int64 result = 0
+        // The mirror of `toUint64` above. uint64's top half has no int64
+        // counterpart, so this is a REINTERPRETATION, not a range check — and it
+        // binds the floor rather than `AS` because this host is emitted before
+        // `PrimitiveConversions`. (2026-08-25, replacing `v TRUNCATE int64`.)
+        result = FOREIGN::ev_convert_u64_to_i64(v)
+        RETURN (result)
+    }
+
+    /// Exact integer value of `mantissa × 10^power` as int128, or FAILURE when the
+    /// result is not an exact integer (power < 0 leaving a remainder) or its
+    /// magnitude exceeds int128. The shared extraction behind every `decimal128 AS
+    /// int*/uint*`; each caller range-checks the int128 against its own width.
+    METHOD exactScaledInt128(int128 mantissa, int32 power) RETURNS (int128 value | STATUS status) {
+        IF mantissa == 0 THEN {
+            value = 0
+            RETURN (value)
+        }
+        IF power >= 0 THEN {
+            // mantissa × 10^power — guard the int128 multiply: a result past 38
+            // digits overflows int128 (and is out of every target int type anyway).
+            int32 dc = 1
+            int128 tmp = mantissa
+            IF tmp < 0 THEN {
+                tmp = 0 - tmp
+            }
+            WHILE tmp >= 10 DO {
+                tmp = tmp ~/ 10
+                dc = dc + 1
+            }
+            IF (dc + power) > 38 THEN {
+                status = FAILURE("exactScaledInt128: value out of int128 range")
+                RETURN (status)
+            }
+            int128 p = 1
+            int32 k = 0
+            WHILE k < power DO {
+                p = p * 10
+                k = k + 1
+            }
+            value = mantissa * p
+            RETURN (value)
+        }
+        int32 f = 0 - power
+        int128 p = 1
+        int32 k = 0
+        WHILE k < f DO {
+            p = p * 10
+            k = k + 1
+        }
+        int128 q = mantissa ~/ p
+        int128 r = mantissa - q * p
+        IF r != 0 THEN {
+            status = FAILURE("exactScaledInt128: value is not an exact integer")
+            RETURN (status)
+        }
+        value = q
+        RETURN (value)
+    }
+}

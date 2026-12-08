@@ -1,0 +1,51 @@
+// RowIterator.ev — a concrete `ObjectIterator OF Row` so `FOR row IN frame`
+// yields a `Row` VIEW per index (Bug #331). A frame stores columns, not rows,
+// so the iterator OWNS one `Row` in a materialised slot, REPOSITIONS it each
+// advance, and hands back a non-owning REFERENCE into it (read-only navigation;
+// the reference is valid until the next advance).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// The Row is built ONCE (in INIT, from the plain `IColumn[]` param — which
+// lowers to a const reference, the `ArrayIterator(.data)` convention) and then
+// only its cursor moves via `atRow`; the iterator never re-passes a reference
+// field, so there is no borrow-ABI seam.
+MODULE Data
+
+FINAL CLASS RowIterator IMPLEMENTS ObjectIterator OF Row {
+    PRIVATE int64 total
+    PRIVATE int64 cursor
+    PRIVATE Row current
+
+    INIT(REFERENCE IColumn[] columns, int64 n) {
+        .total = n
+        .cursor = 0
+        .current := CREATE Row(columns, 0)
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursor < .total)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE Row value | STATUS s) {
+        IF .cursor >= .total THEN {
+            s = FAILURE("RowIterator: end of iteration")
+            RETURN (s)
+        }
+        .current->atRow(.cursor)
+        .cursor = .cursor + 1
+        value =@ .current
+        RETURN (value)
+    }
+
+    METHOD peek() RETURNS (REFERENCE Row value | STATUS s) {
+        IF .cursor >= .total THEN {
+            s = FAILURE("RowIterator: end of iteration")
+            RETURN (s)
+        }
+        value =@ .current
+        RETURN (value)
+    }
+}

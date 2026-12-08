@@ -1,0 +1,170 @@
+// Socket.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A TCP client socket. Every C call it makes goes through the Posix
+// namespace (design §2.3: Posix.ev and OpenSsl.ev are the only files that
+// bind C), so this class is pure Envzn: it holds the descriptor and the
+// timeouts, and closes the descriptor when it is dropped.
+CLASS Socket {
+    String host
+    int32 port
+    int32 fd
+    int32 connectTimeoutMillis   // 0 = the kernel's own limit (minutes)
+    int32 ioTimeoutMillis        // 0 = block forever on send / receive
+
+    INIT(REFERENCE String hostname, int32 portnum) {
+        .host := DUPLICATE hostname
+        .port = portnum
+        .fd = -1
+        .connectTimeoutMillis = 0
+        .ioTimeoutMillis = 0
+    }
+
+    // A Socket over a descriptor that is already connected — what
+    // ListenSocket.accept hands back, and what a client holding a
+    // Posix.connectTo descriptor wraps. The Socket owns it from here: its
+    // CLEANUP closes it.
+    INIT(int32 connectedFd) {
+        .host = ""
+        .port = 0
+        .fd = connectedFd
+        .connectTimeoutMillis = 0
+        .ioTimeoutMillis = 0
+    }
+
+    // Set before connect(): the connect deadline covers every address the
+    // host resolves to together, and the I/O timeout bounds each send and
+    // receive once connected.
+    MODIFY METHOD setTimeouts(int32 connectMillis, int32 ioMillis) {
+        .connectTimeoutMillis = connectMillis
+        .ioTimeoutMillis = ioMillis
+    }
+
+    // "connect timed out" when the deadline passed; otherwise the reason the
+    // last address refused, as the kernel words it.
+    MODIFY METHOD connect() RETURNS (STATUS result) {
+        IF Posix.connectTo(.host, .port, .connectTimeoutMillis) THEN { .fd = $RETURNED }
+        ELSE {
+            result = FAILURE($ERR_MESSAGE)
+            RETURN (result)
+        }
+        IF .ioTimeoutMillis > 0 THEN {
+            $? := Posix.setTimeouts(.fd, .ioTimeoutMillis, .ioTimeoutMillis)
+        }
+        result = SUCCESS
+        RETURN (result)
+    }
+
+    // Bound the next receive to `millis`, on the live socket. A caller with a
+    // total deadline shortens each read to what is left of it. The send
+    // timeout stays what connect() set.
+    METHOD setReadTimeout(int32 millis) {
+        IF (.fd >= 0) AND (millis >= 0) THEN {
+            // 0 = no limit. The receive limit only: a Socket built over a descriptor never
+            // learned its send limit, so re-sending one here would clear it.
+            $? := Posix.setReceiveTimeout(.fd, millis)
+        }
+    }
+
+    // Writes the first length bytes of data, all of them or a FAILURE;
+    // "socket not connected" before connect().
+    METHOD send(REFERENCE binary[] data, int32 length) RETURNS (STATUS result) {
+        IF .fd < 0 THEN {
+            result = FAILURE("socket not connected")
+            RETURN (result)
+        }
+        result = Posix.send(.fd, data, length)
+        RETURN (result)
+    }
+
+    // Reads to end of stream.
+    METHOD receive() RETURNS (ByteBuffer result | STATUS s) {
+        IF .fd < 0 THEN {
+            s = FAILURE("socket not connected")
+            RETURN (s)
+        }
+        binary[] acc
+        binary[] scratch := CREATE(8192)
+        boolean done = FALSE
+        WHILE NOT done DO {
+            IF Posix.recvInto(.fd, scratch) THEN {
+                int32 got := $RETURNED
+                IF got == 0 THEN { done = TRUE }
+                ELSE {
+                    FOR i = 0 UNTIL got { acc[acc.length] = scratch[i] }
+                }
+            }
+            ELSE {
+                String why := $ERR_MESSAGE
+                IF why->equals("timed out") THEN { s = FAILURE("receive timed out") }
+                ELSE { s = FAILURE("tcp recv failed") }
+                RETURN (s)
+            }
+        }
+        result := CREATE ByteBuffer(acc)
+        RETURN (result)
+    }
+
+    // One read of at most 8 KB; an empty buffer at end of stream. A read
+    // that outlasts the I/O timeout is FAILURE("receive timed out").
+    METHOD receiveSome() RETURNS (ByteBuffer b | STATUS s) {
+        IF .fd < 0 THEN {
+            s = FAILURE("socket not connected")
+            RETURN (s)
+        }
+        // recv names its return `count`, so scratch comes back holding
+        // exactly the bytes read (0 at end of stream).
+        binary[] scratch := CREATE(8192)
+        IF Posix.recvInto(.fd, scratch) THEN { }
+        ELSE {
+            String why := $ERR_MESSAGE
+            IF why->equals("timed out") THEN { s = FAILURE("receive timed out") }
+            ELSE { s = FAILURE(why) }
+            RETURN (s)
+        }
+        b := CREATE ByteBuffer(scratch)
+        RETURN (b)
+    }
+
+    // TRUE when bytes (or end of stream) can be read within millis.
+    METHOD waitReadable(int32 millis) RETURNS boolean {
+        RETURN (Posix.waitReadable(.fd, millis))
+    }
+
+    // The far end's numeric address and port; host "unknown", port 0 when
+    // it cannot be read — an IPv6 peer does not fit the address buffer (F5).
+    METHOD peer() RETURNS Endpoint {
+        IF Posix.peerOf(.fd) THEN {
+            Endpoint known := $RETURNED
+            RETURN (known)
+        }
+        Endpoint unknown
+        unknown.host = "unknown"
+        unknown.port = 0
+        RETURN (unknown)
+    }
+
+    // Closes the descriptor now; safe to call twice, and CLEANUP then has nothing to do.
+    MODIFY METHOD close() {
+        Posix.closeFd(.fd)
+        .fd = -1
+    }
+
+    // A pooled connection can outlive the request that opened it, so the
+    // descriptor must not depend on someone remembering to close(). F14: a
+    // CLEANUP may call a namespace method.
+    CLEANUP {
+        Posix.closeFd(.fd)
+    }
+
+    // The descriptor, or -1 when not connected or closed.
+    METHOD getFd() RETURNS (int32 result) {
+        result = .fd
+        RETURN (result)
+    }
+}

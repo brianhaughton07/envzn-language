@@ -1,0 +1,274 @@
+// FloatBigInt.ev — L0 of the exact decimal→float64 parser.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A mutable, fixed-capacity unsigned big integer over base-2^32 limbs
+// (little-endian: limbs[0] is least significant). This is the substrate the
+// tier-3 correctly-rounded parse path stands on: build the significand from
+// decimal digits (mulAddSmall), scale it by powers of two (shiftLeftBits),
+// and compare/add/subtract exact values during binary long-division mantissa
+// extraction. Every operation here is a PURE integer function verifiable
+// against a Python `int` oracle — that is the whole point of isolating L0.
+//
+// Precondition on the arithmetic: all values are non-negative; subBig requires
+// self >= other; mulAddSmall requires mul >= 1 (leading zeros are never
+// introduced under that precondition, so `used` stays normalized).
+//
+// Capacity: 768 decimal digits (~2552 bits) scaled by up to ~2^1074 gives a
+// worst case well under 200 limbs (6400 bits). MAX_LIMBS = 200 is the fixed
+// ceiling; overflow past it is a can't-happen for validated inputs.
+
+MODULE ENVZN
+
+FINAL CLASS FloatBigInt {
+
+    /// 10^9 — the decimal limb base. Chosen so a limb times 10 still fits a
+    /// uint32 lane during multiply-add.
+    /// uint32 because that is the lane `mulAddSmall` multiplies in — 10^9
+    /// fits a uint32 with room for the times-ten step, which is why this
+    /// base was chosen.
+    PRIVATE CONSTANT uint32 LIMB_BASE = 1000000000
+    /// 2^32 — the borrow base when a 32-bit lane subtraction goes negative.
+    PRIVATE CONSTANT uint64 BORROW_BASE = 4294967296
+
+    CONSTANT int32 MAX_LIMBS = 200
+
+    INTERNAL uint32[] limbs
+    INTERNAL int32    used
+
+    INIT() {
+        // Materialize the full fixed capacity once (high-water writes extend
+        // by one each step), so every later index write is an in-range replace.
+        FOR i = 0 TO MAX_LIMBS - 1 {
+            .limbs[i] = 0
+        }
+        .used = 0
+    }
+
+    METHOD isZero() RETURNS boolean {
+        RETURN (.used == 0)
+    }
+
+    /// Set to a value that fits in 64 bits.
+    MODIFY METHOD setSmall(uint64 v) {
+        uint32 lo = v BAND 0xFFFFFFFF
+        uint32 hi = (v RSHIFT 32) BAND 0xFFFFFFFF
+        IF (v == 0) THEN {
+            .used = 0
+            RETURN
+        }
+        .limbs[0] = lo
+        IF (hi == 0) THEN {
+            .used = 1
+            RETURN
+        }
+        .limbs[1] = hi
+        .used = 2
+    }
+
+    /// self := self * mul + add   (mul, add each fit in 32 bits; mul >= 1).
+    MODIFY METHOD mulAddSmall(uint32 mul, uint32 add) {
+        uint64 carry = add                  // implicit uint32→uint64 widen (no
+        uint64 m64   = mul                  // conversion-host edge — see header note)
+        int32 i = 0
+        WHILE (i < .used) DO {
+            uint32 cur = .limbs[i]
+            uint64 cw = cur
+            uint64 prod = (cw * m64) + carry
+            .limbs[i] = prod BAND 0xFFFFFFFF
+            carry = prod RSHIFT 32
+            i = i + 1
+        }
+        WHILE (carry != 0) DO {
+            .limbs[i] = carry BAND 0xFFFFFFFF
+            carry = carry RSHIFT 32
+            .used = i + 1
+            i = i + 1
+        }
+    }
+
+    /// 10^e for e in 0..8 (fits uint32; e<=8 keeps it under 10^9 < 2^32).
+    METHOD pow10Small(int32 e) RETURNS uint32 {
+        uint32 p = 1
+        FOR i = 1 TO e {
+            p = p * 10
+        }
+        RETURN (p)
+    }
+
+    /// self := self * 10^k   (k >= 0). Chunked by 10^9 per pass (the largest
+    /// power of ten a uint32 multiplier holds), then a final <10^9 remainder.
+    MODIFY METHOD mulPow10(int32 k) {
+        IF (.used == 0) THEN { RETURN }
+        int32 rem = k
+        WHILE (rem >= 9) DO {
+            mulAddSmall(LIMB_BASE, 0)
+            rem = rem - 9
+        }
+        IF (rem > 0) THEN {
+            uint32 p = pow10Small(rem)
+            mulAddSmall(p, 0)
+        }
+    }
+
+    /// self := 10^k   (k >= 0). The denominator-construction path.
+    MODIFY METHOD setPow10(int32 k) {
+        setSmall(1)
+        mulPow10(k)
+    }
+
+    /// self := self * 2^n
+    MODIFY METHOD shiftLeftBits(int32 n) {
+        IF (.used == 0) THEN { RETURN }
+        IF (n == 0) THEN { RETURN }
+        int32 limbShift = n / 32
+        int32 bitShift  = n % 32
+        int32 oldUsed = .used
+        int32 extra = 0
+        IF (bitShift != 0) THEN { extra = 1 }
+        int32 newUsed = oldUsed + limbShift + extra
+        // Write top-down; every source index read is < the write frontier, so
+        // the in-place shift never clobbers a limb it still needs.
+        int32 dst = newUsed - 1
+        WHILE (dst >= 0) DO {
+            uint32 val = 0
+            IF (bitShift == 0) THEN {
+                int32 src = dst - limbShift
+                IF (src >= 0) AND (src < oldUsed) THEN {
+                    val = .limbs[src]
+                }
+            }
+            ELSE {
+                int32 srcHi = dst - limbShift
+                int32 srcLo = dst - limbShift - 1
+                uint32 hipart = 0
+                uint32 lopart = 0
+                IF (srcHi >= 0) AND (srcHi < oldUsed) THEN {
+                    uint32 h = .limbs[srcHi]
+                    hipart = h LSHIFT bitShift
+                }
+                IF (srcLo >= 0) AND (srcLo < oldUsed) THEN {
+                    uint32 l = .limbs[srcLo]
+                    lopart = l RSHIFT (32 - bitShift)
+                }
+                val = hipart BOR lopart
+            }
+            .limbs[dst] = val
+            dst = dst - 1
+        }
+        .used = newUsed
+        WHILE (.used > 0) AND (.limbs[.used - 1] == 0) DO {
+            .used = .used - 1
+        }
+    }
+
+    /// Append a limb as the new most-significant limb (internal builder for
+    /// cloning self into a scratch value without passing SELF).
+    MODIFY METHOD appendLimbHi(uint32 v) {
+        .limbs[.used] = v
+        .used = .used + 1
+    }
+
+    /// Number of significant bits (0 for zero). floor(log2(self)) + 1.
+    METHOD bitLength() RETURNS int32 {
+        IF (.used == 0) THEN { RETURN (0) }
+        uint32 top = .limbs[.used - 1]
+        int32 bits = 0
+        WHILE (top != 0) DO {
+            top = top RSHIFT 1
+            bits = bits + 1
+        }
+        RETURN (((.used - 1) * 32) + bits)
+    }
+
+    /// A fresh independent copy of self (reads own limbs, builds the copy through
+    /// its own appendLimbHi — never passes SELF).
+    METHOD cloneBig() RETURNS FloatBigInt {
+        FloatBigInt c := CREATE FloatBigInt()
+        int32 i = 0
+        WHILE (i < .used) DO {
+            uint32 limb = .limbs[i]
+            c->appendLimbHi(limb)
+            i = i + 1
+        }
+        RETURN (c)
+    }
+
+    /// Ordering vs another big int: -1 (self < other), 0 (equal), 1 (self > other).
+    METHOD cmp(REFERENCE FloatBigInt other) RETURNS int32 {
+        int32 ou = other.used
+        IF (.used < ou) THEN { RETURN (0 - 1) }
+        IF (.used > ou) THEN { RETURN (1) }
+        int32 i = .used - 1
+        WHILE (i >= 0) DO {
+            uint32 a = .limbs[i]
+            uint32 b = other.limbs[i]
+            IF (a < b) THEN { RETURN (0 - 1) }
+            IF (a > b) THEN { RETURN (1) }
+            i = i - 1
+        }
+        RETURN (0)
+    }
+
+    /// self := self + other
+    MODIFY METHOD addBig(REFERENCE FloatBigInt other) {
+        int32 ou = other.used
+        int32 maxu = .used
+        IF (ou > maxu) THEN { maxu = ou }
+        uint64 carry = 0
+        int32 i = 0
+        WHILE (i < maxu) DO {
+            uint64 a = 0
+            uint64 b = 0
+            IF (i < .used) THEN {
+                uint32 av = .limbs[i]
+                a = av
+            }
+            IF (i < ou) THEN {
+                uint32 bv = other.limbs[i]
+                b = bv
+            }
+            uint64 s = a + b + carry
+            .limbs[i] = s BAND 0xFFFFFFFF
+            carry = s RSHIFT 32
+            i = i + 1
+        }
+        .used = maxu
+        IF (carry != 0) THEN {
+            .limbs[maxu] = carry BAND 0xFFFFFFFF
+            .used = maxu + 1
+        }
+    }
+
+    /// self := self - other   (precondition: self >= other)
+    MODIFY METHOD subBig(REFERENCE FloatBigInt other) {
+        int32 ou = other.used
+        uint64 borrow = 0
+        int32 i = 0
+        WHILE (i < .used) DO {
+            uint32 av = .limbs[i]
+            uint64 a = av
+            uint64 b = 0
+            IF (i < ou) THEN {
+                uint32 bv = other.limbs[i]
+                b = bv
+            }
+            uint64 sub = b + borrow
+            IF (a >= sub) THEN {
+                .limbs[i] = (a - sub) BAND 0xFFFFFFFF
+                borrow = 0
+            }
+            ELSE {
+                uint64 wrapped = (a + BORROW_BASE) - sub
+                .limbs[i] = wrapped BAND 0xFFFFFFFF
+                borrow = 1
+            }
+            i = i + 1
+        }
+        WHILE (.used > 0) AND (.limbs[.used - 1] == 0) DO {
+            .used = .used - 1
+        }
+    }
+}

@@ -1,0 +1,5 @@
+first_name,last_name,full_name,work_email,linkedin_profile,location
+Laura,Williams,Laura Williams,laura@acme.com,linkedin.com/in/laura,"Boston, MA"
+Bob,Martin-Jones,Bob Martin-Jones,bob@beta.io,linkedin.com/in/bob,"Austin, TX"
+Maria,,Maria Doe,maria@gamma.org,linkedin.com/in/maria,"Denver, CO"
+J.,Smith,J. Smith,jsmith@delta.com,linkedin.com/in/jsmith,"Seattle, WA"

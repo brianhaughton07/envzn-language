@@ -1,0 +1,907 @@
+/*
+ UTFCodec.ev — Unicode Transformation Format codec + scalar validity.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// The kernel's own UTF-8 engine (kernel/native/EV_utf_simd.c) behind its window layer,
+// kernel/native/EV_utf_native.c, which applies
+// the window offset and returns the count produced, or -1 on invalid input.
+FOREIGN BIND ev_utf8_to_utf32(binary[] src, C.size_t srclen, int64 off, int64 n, LOAD char32[] dst, C.size_t dstcap) RETURNS (C.ssize_t count)
+FOREIGN BIND ev_utf8_length_from_utf32(char32[] src, C.size_t srclen, int64 off, int64 n) RETURNS int64
+FOREIGN BIND ev_utf32_to_utf8(char32[] src, C.size_t srclen, int64 off, int64 n, LOAD binary[] dst, C.size_t dstcap) RETURNS (C.ssize_t count)
+
+
+/// Unicode Transformation Format codec + scalar validity.
+///
+/// UTFCodec is a stateless NAMESPACE: never instantiated, reached via
+/// `UTFCodec.methodName(args)`. It hosts free functions plus the private
+/// CONSTANT lookup tables (and the CharClass / State enums + FirstUnitInfo
+/// struct they are built from) the transcoders walk.
+///
+/// PURPOSE
+/// -------
+/// The single home for transcoding between the three UTF encodings
+/// (UTF-8 / UTF-16 / UTF-32), plus the predicates that decide whether
+/// a code point is a legal Unicode scalar and whether it is admissible
+/// as text. The Converter and Codec classes and `DynamicString` (via
+/// `DynamicString.append`) are the user-facing bridges to the String / ByteBuffer types; they
+/// marshal char[] arrays in/out and call UTFCodec for the actual
+/// transcoding. UTFCodec itself has *no* dependency on `String`,
+/// `DynamicString`, `ByteBuffer`, or `DynamicByteBuffer` — it works
+/// purely in terms of `char8[]` / `char16[]` / `char32[]` and the two
+/// scalar-validity predicates over `char`. That keeps UTFCodec below
+/// every text/byte class in the kernel dependency order.
+///
+/// The class is named for the UTF *family* (UTF-8 / UTF-16 / UTF-32).
+/// Every transcoder is named `encodeTo<TARGET>(<SOURCE>[] source) ->
+/// (<TARGET>[] | STATUS)` — the destination encoding is in the method
+/// name; the source is in the argument width. The full 3×3 matrix
+/// minus the identity diagonal is implemented (6 methods).
+///
+/// CODE POINT vs CODE UNIT
+/// ------------------------
+/// `char32` is a Unicode code point (U+0000..U+10FFFF, lowering to
+/// char32_t). `char8` is a UTF-8 code unit (8-bit, char8_t). `char16`
+/// is a UTF-16 code unit (16-bit, char16_t). Code-unit arrays in
+/// char8[] / char16[] form may need multi-unit grouping to recover a
+/// code point — UTF-8 lead+continuation bytes for `encodeToUTF32(char8[])`,
+/// surrogate pairs for `encodeToUTF32(char16[])`.
+///
+/// LOOKUP TABLES (utf_utils-style DFA)
+/// -----------------------------------
+/// Four PRIVATE CONSTANT tables back a single-table DFA decoder
+/// (currently dormant — the linear `decode` below is what runs today).
+/// The DFA shape follows Bob Steagall's utf_utils paper:
+///
+///   firstUnitTable[256]   — for each possible first byte, the masked
+///                            code-point bits + the next DFA state.
+///   octetCategory[256]    — CharClass tag for every byte value, used
+///                            by continuation-byte transition lookup.
+///   transitions[108]      — 9 states × 12 CharClass categories →
+///                            next State. Index = (state + category).
+///   firstOctetMask[12]    — per-CharClass mask of the first byte's
+///                            code-point bits (e.g. 0x1F for the
+///                            5-bit lead in a 2-byte sequence).
+///
+/// VALIDITY — TWO PREDICATES
+/// -------------------------
+///   - `isValid(char)`            — is the code point a legal Unicode
+///                                  scalar value (<= U+10FFFF, not a
+///                                  UTF-16 surrogate).
+///   - `isStringSafeCodePoint(char)` — stricter: a scalar that is also
+///                                  admissible as text. Rejects the 66
+///                                  noncharacters and the non-whitespace
+///                                  C0/C1 control bytes. This is the
+///                                  invariant `DynamicString` enforces on
+///                                  every append, so a text value can
+///                                  never accumulate non-text content.
+///
+/// STATUS: first version, written 2026-05-18 as part of the four-form
+/// text/binary dig-out. Carries the UTF-8 encode/decode that previously
+/// lived on Convert (`encodeUtf8` / `decodeUtf8`), now with the scalar-
+/// validity checks (overlong / surrogate / out-of-range) folded into
+/// `decode`. The DFA lookup tables landed 2026-05-25 — they are dormant
+/// storage until a DFA-based decode rewrite replaces the current linear
+/// form.
+NAMESPACE UTFCodec {
+
+    /// LOOKUP-TABLE TYPE FAMILY
+    /// (Class-scoped PRIVATE — invisible outside this class.)
+
+    PRIVATE ENUM CharClass {
+        ILLEGAL = 0,                // C0..C1, F5..FF — illegal octets
+        ASCII,                      // 00..7F          — ASCII leading byte range
+        CONTINUE_RANGE_1,           // 80..8F          — continuing beyond ASCII, range 1
+        CONTINUE_RANGE_2,           // 90..9F          — continuing beyond ASCII, range 2
+        CONTINUE_RANGE_3,           // A0..BF          — continuing beyond ASCII, range 3
+        LEADING_2BYTES_RANGE_A,     // C2..DF          — leading 2-byte range A
+        LEADING_3BYTES_RANGE_A,     // E0              — leading 3-byte range A
+        LEADING_3BYTES_RANGE_B,     // E1..EC, EE..EF  — leading 3-byte range B
+        LEADING_3BYTES_RANGE_C,     // ED              — leading 3-byte range C
+        LEADING_4BYTES_RANGE_A,     // F0              — leading 4-byte range A
+        LEADING_4BYTES_RANGE_B,     // F1..F3          — leading 4-byte range B
+        LEADING_4BYTES_RANGE_C      // F4              — leading 4-byte range C
+        // ↑ Values are 0..11. The DFA index `transitions[state + cat]`
+        // requires this 0-based layout — `state` is a multiple of 12
+        // (BEGIN=0, ERROR=12, CONTINUE1=24, …), and `cat` indexes
+        // within the 12-cell block. With the default `start at 1` enum
+        // rule that would shift to 1..12 and corrupt every lookup.
+    }
+
+    PRIVATE ENUM State {
+        BEGIN = 0,                      // start
+        ERROR = 12,                     // invalid sequence
+        CONTINUE1 = 24,                 // continue state 1
+        CONTINUE2 = 36,                 // continue state 2
+        CONTINUE3 = 48,                 // continue state 3
+        PARTIAL_3BYTE_SEQUENCE_A = 60,  // partial 3-byte sequence, state A
+        PARTIAL_3BYTE_SEQUENCE_B = 72,  // partial 3-byte sequence, state B
+        PARTIAL_4BYTE_SEQUENCE_A = 84,  // partial 4-byte sequence, state A
+        PARTIAL_4BYTE_SEQUENCE_B = 96,  // partial 4-byte sequence, state B
+        END = 0                         // start and end share the value 0
+    }
+
+    PRIVATE STRUCT FirstUnitInfo {
+        uint8 firstOctet
+        State nextState
+    }
+
+    /// LOOKUP TABLES
+    /// (PRIVATE CONSTANT — emitted as static constexpr `_ValueArrayConst`
+    /// inside the C++ class, no runtime cost.)
+
+    PRIVATE CONSTANT FirstUnitInfo[256] firstUnitTable = [
+        FirstUnitInfo(0x00, State.BEGIN),  // 0x00
+        FirstUnitInfo(0x01, State.BEGIN),  // 0x01
+        FirstUnitInfo(0x02, State.BEGIN),  // 0x02
+        FirstUnitInfo(0x03, State.BEGIN),  // 0x03
+        FirstUnitInfo(0x04, State.BEGIN),  // 0x04
+        FirstUnitInfo(0x05, State.BEGIN),  // 0x05
+        FirstUnitInfo(0x06, State.BEGIN),  // 0x06
+        FirstUnitInfo(0x07, State.BEGIN),  // 0x07
+        FirstUnitInfo(0x08, State.BEGIN),  // 0x08
+        FirstUnitInfo(0x09, State.BEGIN),  // 0x09
+        FirstUnitInfo(0x0A, State.BEGIN),  // 0x0A
+        FirstUnitInfo(0x0B, State.BEGIN),  // 0x0B
+        FirstUnitInfo(0x0C, State.BEGIN),  // 0x0C
+        FirstUnitInfo(0x0D, State.BEGIN),  // 0x0D
+        FirstUnitInfo(0x0E, State.BEGIN),  // 0x0E
+        FirstUnitInfo(0x0F, State.BEGIN),  // 0x0F
+
+        FirstUnitInfo(0x10, State.BEGIN),  // 0x10
+        FirstUnitInfo(0x11, State.BEGIN),  // 0x11
+        FirstUnitInfo(0x12, State.BEGIN),  // 0x12
+        FirstUnitInfo(0x13, State.BEGIN),  // 0x13
+        FirstUnitInfo(0x14, State.BEGIN),  // 0x14
+        FirstUnitInfo(0x15, State.BEGIN),  // 0x15
+        FirstUnitInfo(0x16, State.BEGIN),  // 0x16
+        FirstUnitInfo(0x17, State.BEGIN),  // 0x17
+        FirstUnitInfo(0x18, State.BEGIN),  // 0x18
+        FirstUnitInfo(0x19, State.BEGIN),  // 0x19
+        FirstUnitInfo(0x1A, State.BEGIN),  // 0x1A
+        FirstUnitInfo(0x1B, State.BEGIN),  // 0x1B
+        FirstUnitInfo(0x1C, State.BEGIN),  // 0x1C
+        FirstUnitInfo(0x1D, State.BEGIN),  // 0x1D
+        FirstUnitInfo(0x1E, State.BEGIN),  // 0x1E
+        FirstUnitInfo(0x1F, State.BEGIN),  // 0x1F
+
+        FirstUnitInfo(0x20, State.BEGIN),  // 0x20
+        FirstUnitInfo(0x21, State.BEGIN),  // 0x21
+        FirstUnitInfo(0x22, State.BEGIN),  // 0x22
+        FirstUnitInfo(0x23, State.BEGIN),  // 0x23
+        FirstUnitInfo(0x24, State.BEGIN),  // 0x24
+        FirstUnitInfo(0x25, State.BEGIN),  // 0x25
+        FirstUnitInfo(0x26, State.BEGIN),  // 0x26
+        FirstUnitInfo(0x27, State.BEGIN),  // 0x27
+        FirstUnitInfo(0x28, State.BEGIN),  // 0x28
+        FirstUnitInfo(0x29, State.BEGIN),  // 0x29
+        FirstUnitInfo(0x2A, State.BEGIN),  // 0x2A
+        FirstUnitInfo(0x2B, State.BEGIN),  // 0x2B
+        FirstUnitInfo(0x2C, State.BEGIN),  // 0x2C
+        FirstUnitInfo(0x2D, State.BEGIN),  // 0x2D
+        FirstUnitInfo(0x2E, State.BEGIN),  // 0x2E
+        FirstUnitInfo(0x2F, State.BEGIN),  // 0x2F
+
+        FirstUnitInfo(0x30, State.BEGIN),  // 0x30
+        FirstUnitInfo(0x31, State.BEGIN),  // 0x31
+        FirstUnitInfo(0x32, State.BEGIN),  // 0x32
+        FirstUnitInfo(0x33, State.BEGIN),  // 0x33
+        FirstUnitInfo(0x34, State.BEGIN),  // 0x34
+        FirstUnitInfo(0x35, State.BEGIN),  // 0x35
+        FirstUnitInfo(0x36, State.BEGIN),  // 0x36
+        FirstUnitInfo(0x37, State.BEGIN),  // 0x37
+        FirstUnitInfo(0x38, State.BEGIN),  // 0x38
+        FirstUnitInfo(0x39, State.BEGIN),  // 0x39
+        FirstUnitInfo(0x3A, State.BEGIN),  // 0x3A
+        FirstUnitInfo(0x3B, State.BEGIN),  // 0x3B
+        FirstUnitInfo(0x3C, State.BEGIN),  // 0x3C
+        FirstUnitInfo(0x3D, State.BEGIN),  // 0x3D
+        FirstUnitInfo(0x3E, State.BEGIN),  // 0x3E
+        FirstUnitInfo(0x3F, State.BEGIN),  // 0x3F
+
+        FirstUnitInfo(0x40, State.BEGIN),  // 0x40
+        FirstUnitInfo(0x41, State.BEGIN),  // 0x41
+        FirstUnitInfo(0x42, State.BEGIN),  // 0x42
+        FirstUnitInfo(0x43, State.BEGIN),  // 0x43
+        FirstUnitInfo(0x44, State.BEGIN),  // 0x44
+        FirstUnitInfo(0x45, State.BEGIN),  // 0x45
+        FirstUnitInfo(0x46, State.BEGIN),  // 0x46
+        FirstUnitInfo(0x47, State.BEGIN),  // 0x47
+        FirstUnitInfo(0x48, State.BEGIN),  // 0x48
+        FirstUnitInfo(0x49, State.BEGIN),  // 0x49
+        FirstUnitInfo(0x4A, State.BEGIN),  // 0x4A
+        FirstUnitInfo(0x4B, State.BEGIN),  // 0x4B
+        FirstUnitInfo(0x4C, State.BEGIN),  // 0x4C
+        FirstUnitInfo(0x4D, State.BEGIN),  // 0x4D
+        FirstUnitInfo(0x4E, State.BEGIN),  // 0x4E
+        FirstUnitInfo(0x4F, State.BEGIN),  // 0x4F
+
+        FirstUnitInfo(0x50, State.BEGIN),  // 0x50
+        FirstUnitInfo(0x51, State.BEGIN),  // 0x51
+        FirstUnitInfo(0x52, State.BEGIN),  // 0x52
+        FirstUnitInfo(0x53, State.BEGIN),  // 0x53
+        FirstUnitInfo(0x54, State.BEGIN),  // 0x54
+        FirstUnitInfo(0x55, State.BEGIN),  // 0x55
+        FirstUnitInfo(0x56, State.BEGIN),  // 0x56
+        FirstUnitInfo(0x57, State.BEGIN),  // 0x57
+        FirstUnitInfo(0x58, State.BEGIN),  // 0x58
+        FirstUnitInfo(0x59, State.BEGIN),  // 0x59
+        FirstUnitInfo(0x5A, State.BEGIN),  // 0x5A
+        FirstUnitInfo(0x5B, State.BEGIN),  // 0x5B
+        FirstUnitInfo(0x5C, State.BEGIN),  // 0x5C
+        FirstUnitInfo(0x5D, State.BEGIN),  // 0x5D
+        FirstUnitInfo(0x5E, State.BEGIN),  // 0x5E
+        FirstUnitInfo(0x5F, State.BEGIN),  // 0x5F
+
+        FirstUnitInfo(0x60, State.BEGIN),  // 0x60
+        FirstUnitInfo(0x61, State.BEGIN),  // 0x61
+        FirstUnitInfo(0x62, State.BEGIN),  // 0x62
+        FirstUnitInfo(0x63, State.BEGIN),  // 0x63
+        FirstUnitInfo(0x64, State.BEGIN),  // 0x64
+        FirstUnitInfo(0x65, State.BEGIN),  // 0x65
+        FirstUnitInfo(0x66, State.BEGIN),  // 0x66
+        FirstUnitInfo(0x67, State.BEGIN),  // 0x67
+        FirstUnitInfo(0x68, State.BEGIN),  // 0x68
+        FirstUnitInfo(0x69, State.BEGIN),  // 0x69
+        FirstUnitInfo(0x6A, State.BEGIN),  // 0x6A
+        FirstUnitInfo(0x6B, State.BEGIN),  // 0x6B
+        FirstUnitInfo(0x6C, State.BEGIN),  // 0x6C
+        FirstUnitInfo(0x6D, State.BEGIN),  // 0x6D
+        FirstUnitInfo(0x6E, State.BEGIN),  // 0x6E
+        FirstUnitInfo(0x6F, State.BEGIN),  // 0x6F
+
+        FirstUnitInfo(0x70, State.BEGIN),  // 0x70
+        FirstUnitInfo(0x71, State.BEGIN),  // 0x71
+        FirstUnitInfo(0x72, State.BEGIN),  // 0x72
+        FirstUnitInfo(0x73, State.BEGIN),  // 0x73
+        FirstUnitInfo(0x74, State.BEGIN),  // 0x74
+        FirstUnitInfo(0x75, State.BEGIN),  // 0x75
+        FirstUnitInfo(0x76, State.BEGIN),  // 0x76
+        FirstUnitInfo(0x77, State.BEGIN),  // 0x77
+        FirstUnitInfo(0x78, State.BEGIN),  // 0x78
+        FirstUnitInfo(0x79, State.BEGIN),  // 0x79
+        FirstUnitInfo(0x7A, State.BEGIN),  // 0x7A
+        FirstUnitInfo(0x7B, State.BEGIN),  // 0x7B
+        FirstUnitInfo(0x7C, State.BEGIN),  // 0x7C
+        FirstUnitInfo(0x7D, State.BEGIN),  // 0x7D
+        FirstUnitInfo(0x7E, State.BEGIN),  // 0x7E
+        FirstUnitInfo(0x7F, State.BEGIN),  // 0x7F
+
+        FirstUnitInfo(0x00, State.ERROR),  // 0x80
+        FirstUnitInfo(0x01, State.ERROR),  // 0x81
+        FirstUnitInfo(0x02, State.ERROR),  // 0x82
+        FirstUnitInfo(0x03, State.ERROR),  // 0x83
+        FirstUnitInfo(0x04, State.ERROR),  // 0x84
+        FirstUnitInfo(0x05, State.ERROR),  // 0x85
+        FirstUnitInfo(0x06, State.ERROR),  // 0x86
+        FirstUnitInfo(0x07, State.ERROR),  // 0x87
+        FirstUnitInfo(0x08, State.ERROR),  // 0x88
+        FirstUnitInfo(0x09, State.ERROR),  // 0x89
+        FirstUnitInfo(0x0A, State.ERROR),  // 0x8A
+        FirstUnitInfo(0x0B, State.ERROR),  // 0x8B
+        FirstUnitInfo(0x0C, State.ERROR),  // 0x8C
+        FirstUnitInfo(0x0D, State.ERROR),  // 0x8D
+        FirstUnitInfo(0x0E, State.ERROR),  // 0x8E
+        FirstUnitInfo(0x0F, State.ERROR),  // 0x8F
+
+        FirstUnitInfo(0x10, State.ERROR),  // 0x90
+        FirstUnitInfo(0x11, State.ERROR),  // 0x91
+        FirstUnitInfo(0x12, State.ERROR),  // 0x92
+        FirstUnitInfo(0x13, State.ERROR),  // 0x93
+        FirstUnitInfo(0x14, State.ERROR),  // 0x94
+        FirstUnitInfo(0x15, State.ERROR),  // 0x95
+        FirstUnitInfo(0x16, State.ERROR),  // 0x96
+        FirstUnitInfo(0x17, State.ERROR),  // 0x97
+        FirstUnitInfo(0x18, State.ERROR),  // 0x98
+        FirstUnitInfo(0x19, State.ERROR),  // 0x99
+        FirstUnitInfo(0x1A, State.ERROR),  // 0x9A
+        FirstUnitInfo(0x1B, State.ERROR),  // 0x9B
+        FirstUnitInfo(0x1C, State.ERROR),  // 0x9C
+        FirstUnitInfo(0x1D, State.ERROR),  // 0x9D
+        FirstUnitInfo(0x1E, State.ERROR),  // 0x9E
+        FirstUnitInfo(0x1F, State.ERROR),  // 0x9F
+
+        FirstUnitInfo(0x20, State.ERROR),  // 0xA0
+        FirstUnitInfo(0x21, State.ERROR),  // 0xA1
+        FirstUnitInfo(0x22, State.ERROR),  // 0xA2
+        FirstUnitInfo(0x23, State.ERROR),  // 0xA3
+        FirstUnitInfo(0x24, State.ERROR),  // 0xA4
+        FirstUnitInfo(0x25, State.ERROR),  // 0xA5
+        FirstUnitInfo(0x26, State.ERROR),  // 0xA6
+        FirstUnitInfo(0x27, State.ERROR),  // 0xA7
+        FirstUnitInfo(0x28, State.ERROR),  // 0xA8
+        FirstUnitInfo(0x29, State.ERROR),  // 0xA9
+        FirstUnitInfo(0x2A, State.ERROR),  // 0xAA
+        FirstUnitInfo(0x2B, State.ERROR),  // 0xAB
+        FirstUnitInfo(0x2C, State.ERROR),  // 0xAC
+        FirstUnitInfo(0x2D, State.ERROR),  // 0xAD
+        FirstUnitInfo(0x2E, State.ERROR),  // 0xAE
+        FirstUnitInfo(0x2F, State.ERROR),  // 0xAF
+
+        FirstUnitInfo(0x30, State.ERROR),  // 0xB0
+        FirstUnitInfo(0x31, State.ERROR),  // 0xB1
+        FirstUnitInfo(0x32, State.ERROR),  // 0xB2
+        FirstUnitInfo(0x33, State.ERROR),  // 0xB3
+        FirstUnitInfo(0x34, State.ERROR),  // 0xB4
+        FirstUnitInfo(0x35, State.ERROR),  // 0xB5
+        FirstUnitInfo(0x36, State.ERROR),  // 0xB6
+        FirstUnitInfo(0x37, State.ERROR),  // 0xB7
+        FirstUnitInfo(0x38, State.ERROR),  // 0xB8
+        FirstUnitInfo(0x39, State.ERROR),  // 0xB9
+        FirstUnitInfo(0x3A, State.ERROR),  // 0xBA
+        FirstUnitInfo(0x3B, State.ERROR),  // 0xBB
+        FirstUnitInfo(0x3C, State.ERROR),  // 0xBC
+        FirstUnitInfo(0x3D, State.ERROR),  // 0xBD
+        FirstUnitInfo(0x3E, State.ERROR),  // 0xBE
+        FirstUnitInfo(0x3F, State.ERROR),  // 0xBF
+
+        FirstUnitInfo(0xC0, State.ERROR),  // 0xC0
+        FirstUnitInfo(0xC1, State.ERROR),  // 0xC1
+        FirstUnitInfo(0x02, State.CONTINUE1),  // 0xC2
+        FirstUnitInfo(0x03, State.CONTINUE1),  // 0xC3
+        FirstUnitInfo(0x04, State.CONTINUE1),  // 0xC4
+        FirstUnitInfo(0x05, State.CONTINUE1),  // 0xC5
+        FirstUnitInfo(0x06, State.CONTINUE1),  // 0xC6
+        FirstUnitInfo(0x07, State.CONTINUE1),  // 0xC7
+        FirstUnitInfo(0x08, State.CONTINUE1),  // 0xC8
+        FirstUnitInfo(0x09, State.CONTINUE1),  // 0xC9
+        FirstUnitInfo(0x0A, State.CONTINUE1),  // 0xCA
+        FirstUnitInfo(0x0B, State.CONTINUE1),  // 0xCB
+        FirstUnitInfo(0x0C, State.CONTINUE1),  // 0xCC
+        FirstUnitInfo(0x0D, State.CONTINUE1),  // 0xCD
+        FirstUnitInfo(0x0E, State.CONTINUE1),  // 0xCE
+        FirstUnitInfo(0x0F, State.CONTINUE1),  // 0xCF
+
+        FirstUnitInfo(0x10, State.CONTINUE1),  // 0xD0
+        FirstUnitInfo(0x11, State.CONTINUE1),  // 0xD1
+        FirstUnitInfo(0x12, State.CONTINUE1),  // 0xD2
+        FirstUnitInfo(0x13, State.CONTINUE1),  // 0xD3
+        FirstUnitInfo(0x14, State.CONTINUE1),  // 0xD4
+        FirstUnitInfo(0x15, State.CONTINUE1),  // 0xD5
+        FirstUnitInfo(0x16, State.CONTINUE1),  // 0xD6
+        FirstUnitInfo(0x17, State.CONTINUE1),  // 0xD7
+        FirstUnitInfo(0x18, State.CONTINUE1),  // 0xD8
+        FirstUnitInfo(0x19, State.CONTINUE1),  // 0xD9
+        FirstUnitInfo(0x1A, State.CONTINUE1),  // 0xDA
+        FirstUnitInfo(0x1B, State.CONTINUE1),  // 0xDB
+        FirstUnitInfo(0x1C, State.CONTINUE1),  // 0xDC
+        FirstUnitInfo(0x1D, State.CONTINUE1),  // 0xDD
+        FirstUnitInfo(0x1E, State.CONTINUE1),  // 0xDE
+        FirstUnitInfo(0x1F, State.CONTINUE1),  // 0xDF
+
+        FirstUnitInfo(0x00, State.PARTIAL_3BYTE_SEQUENCE_A),  // 0xE0
+        FirstUnitInfo(0x01, State.CONTINUE2),  // 0xE1
+        FirstUnitInfo(0x02, State.CONTINUE2),  // 0xE2
+        FirstUnitInfo(0x03, State.CONTINUE2),  // 0xE3
+        FirstUnitInfo(0x04, State.CONTINUE2),  // 0xE4
+        FirstUnitInfo(0x05, State.CONTINUE2),  // 0xE5
+        FirstUnitInfo(0x06, State.CONTINUE2),  // 0xE6
+        FirstUnitInfo(0x07, State.CONTINUE2),  // 0xE7
+        FirstUnitInfo(0x08, State.CONTINUE2),  // 0xE8
+        FirstUnitInfo(0x09, State.CONTINUE2),  // 0xE9
+        FirstUnitInfo(0x0A, State.CONTINUE2),  // 0xEA
+        FirstUnitInfo(0x0B, State.CONTINUE2),  // 0xEB
+        FirstUnitInfo(0x0C, State.CONTINUE2),  // 0xEC
+        FirstUnitInfo(0x0D, State.PARTIAL_3BYTE_SEQUENCE_B),  // 0xED
+        FirstUnitInfo(0x0E, State.CONTINUE2),  // 0xEE
+        FirstUnitInfo(0x0F, State.CONTINUE2),  // 0xEF
+
+        FirstUnitInfo(0x00, State.PARTIAL_4BYTE_SEQUENCE_A),  // 0xF0
+        FirstUnitInfo(0x01, State.CONTINUE3),  // 0xF1
+        FirstUnitInfo(0x02, State.CONTINUE3),  // 0xF2
+        FirstUnitInfo(0x03, State.CONTINUE3),  // 0xF3
+        FirstUnitInfo(0x04, State.PARTIAL_4BYTE_SEQUENCE_B),  // 0xF4
+        FirstUnitInfo(0x05, State.ERROR),  // 0xF5
+        FirstUnitInfo(0x06, State.ERROR),  // 0xF6
+        FirstUnitInfo(0x07, State.ERROR),  // 0xF7
+        FirstUnitInfo(0x00, State.ERROR),  // 0xF8
+        FirstUnitInfo(0x01, State.ERROR),  // 0xF9
+        FirstUnitInfo(0x02, State.ERROR),  // 0xFA
+        FirstUnitInfo(0x03, State.ERROR),  // 0xFB
+        FirstUnitInfo(0x04, State.ERROR),  // 0xFC
+        FirstUnitInfo(0x05, State.ERROR),  // 0xFD
+        FirstUnitInfo(0x06, State.ERROR),  // 0xFE
+        FirstUnitInfo(0x07, State.ERROR)  // 0xFF
+    ]
+
+    PRIVATE CONSTANT CharClass[256] octetCategory = [
+        // 0x00..0x0F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+        // 0x10..0x1F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+        // 0x20..0x2F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+        // 0x30..0x3F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+
+        // 0x40..0x4F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+        // 0x50..0x5F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+        // 0x60..0x6F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+        // 0x70..0x7F
+        CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII, CharClass.ASCII,
+
+        // 0x80..0x8F
+        CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1, CharClass.CONTINUE_RANGE_1,
+        // 0x90..0x9F
+        CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2, CharClass.CONTINUE_RANGE_2,
+        // 0xA0..0xAF
+        CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3,
+        // 0xB0..0xBF
+        CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3, CharClass.CONTINUE_RANGE_3,
+
+        // 0xC0..0xCF
+        CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A,
+        // 0xD0..0xDF
+        CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A, CharClass.LEADING_2BYTES_RANGE_A,
+        // 0xE0..0xEF
+        CharClass.LEADING_3BYTES_RANGE_A, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_C, CharClass.LEADING_3BYTES_RANGE_B, CharClass.LEADING_3BYTES_RANGE_B,
+        // 0xF0..0xFF
+        CharClass.LEADING_4BYTES_RANGE_A, CharClass.LEADING_4BYTES_RANGE_B, CharClass.LEADING_4BYTES_RANGE_B, CharClass.LEADING_4BYTES_RANGE_B, CharClass.LEADING_4BYTES_RANGE_C, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL, CharClass.ILLEGAL
+    ]
+
+    PRIVATE CONSTANT State[108] transitions = [
+        // BEGIN — applied to each of the 12 CharClass categories
+        State.ERROR, State.END, State.ERROR, State.ERROR, State.ERROR, State.CONTINUE1, State.PARTIAL_3BYTE_SEQUENCE_A, State.CONTINUE2, State.PARTIAL_3BYTE_SEQUENCE_B, State.PARTIAL_4BYTE_SEQUENCE_A, State.CONTINUE3, State.PARTIAL_4BYTE_SEQUENCE_B,
+        // ERROR — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // CONTINUE1 — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.END, State.END, State.END, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // CONTINUE2 — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.CONTINUE1, State.CONTINUE1, State.CONTINUE1, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // CONTINUE3 — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.CONTINUE2, State.CONTINUE2, State.CONTINUE2, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // P3A — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.CONTINUE1, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // P3B — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.CONTINUE1, State.CONTINUE1, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // P4A — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.ERROR, State.CONTINUE2, State.CONTINUE2, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR,
+        // P4B — applied to each of the 12 CharClass categories
+        State.ERROR, State.ERROR, State.CONTINUE2, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR, State.ERROR
+    ]
+
+    PRIVATE CONSTANT uint8[12] firstOctetMask = [
+        0xFF,    // ILLEGAL
+        0x7F,    // ASCII
+        0x3F,    // CONTINUE_RANGE_1
+        0x3F,    // CONTINUE_RANGE_2
+        0x3F,    // CONTINUE_RANGE_3
+        0x1F,    // LEADING_2BYTES_RANGE_A
+        0x0F,    // LEADING_3BYTES_RANGE_A
+        0x0F,    // LEADING_3BYTES_RANGE_B
+        0x0F,    // LEADING_3BYTES_RANGE_C
+        0x07,    // LEADING_4BYTES_RANGE_A
+        0x07,    // LEADING_4BYTES_RANGE_B
+        0x07    // LEADING_4BYTES_RANGE_C
+    ]
+
+    /// DFA-BASED BULK DECODE — UTF-8 code units -> UTF-32 code points
+
+    /// Decode a full UTF-8 buffer (char8[] code units) into a char32[]
+    /// of code points using the four LOOKUP TABLES above (utf_utils-
+    /// style single-DFA decoder). Pipe-XOR: SUCCESS yields the
+    /// codepoints buffer; FAILURE on the first malformed lead unit,
+    /// truncated sequence, bad continuation unit, or DFA-detected
+    /// illegal form (overlong, surrogate, beyond U+10FFFF — all baked
+    /// into the transitions[] mapping).
+    ///
+    /// Input / output are both bare value-array storage shorthand —
+    /// no String / ByteBuffer / DynamicString / Array[T] dependency.
+    /// UTFCodec sits below the String family in the kernel
+    /// dependency order.
+    ///
+    /// Algorithm:
+    ///   1. firstUnitTable[u] -> (firstOctet bits, nextState).
+    ///      ASCII units (0x00..0x7F) return nextState=BEGIN with
+    ///      cp == u, so the ASCII path is one table read + one write.
+    ///   2. For multi-unit leads, nextState moves into a CONTINUEn /
+    ///      PARTIAL_*_SEQUENCE_* state. The continuation loop reads
+    ///      successive code units, accumulates 6 bits per unit into
+    ///      cp, and advances state via
+    ///        transitions[currentState + octetCategory[contUnit]].
+    ///      Loop exits when state returns to BEGIN/END (= 0; code
+    ///      point complete) or ERROR (malformed).
+    ///   3. Result built via the value-array HWM-write proxy —
+    ///      `result[outCount] = cp` grows the buffer when outCount
+    ///      equals result.length.
+    METHOD encodeToUTF32(REFERENCE char8[] source) RETURNS (char32[] codepoints | STATUS status) {
+        char32[] result := CREATE(source.length)
+        int32 outCount = 0
+        int32 i = 0
+        int64 n = source.length
+
+        WHILE i < n DO {
+            char8 firstUnit = source[i]
+
+            // Lead-unit lookup: get masked code-point bits + initial DFA state.
+            FirstUnitInfo info = firstUnitTable[(firstUnit INTO int32)]
+            State currentState = info.nextState
+            char32 cp = info.firstOctet INTO char32
+
+            IF currentState == State.ERROR THEN {
+                status = FAILURE("encodeToUTF32: invalid UTF-8 lead code unit")
+                RETURN (status)
+            }
+
+            IF currentState == State.BEGIN THEN {
+                // ASCII fast path — single code unit, code point complete.
+                result[outCount] = cp
+                outCount = outCount + 1
+                i = i + 1
+            }
+            ELSE {
+                // Multi-unit sequence — consume continuation units via DFA.
+                int32 j = 1
+                WHILE (currentState != State.BEGIN) AND (currentState != State.ERROR) DO {
+                    IF (i + j) >= n THEN {
+                        status = FAILURE("encodeToUTF32: truncated UTF-8 sequence")
+                        RETURN (status)
+                    }
+                    char8 contUnit = source[i + j]
+
+                    cp = ((cp LSHIFT 6) BOR (contUnit BAND 0x3F)) INTO char32
+
+                    CharClass cat = octetCategory[(contUnit INTO int32)]
+
+                    // Index arithmetic for the DFA transition table: each
+                    // enum's integer is read with `.value` (I.K.viii(a)) and
+                    // widened into an int32, so the sum is plain integer
+                    // arithmetic. transitions[] returns State, assigned back
+                    // to State (same type, no conversion).
+                    int32 stateVal = currentState.value
+                    int32 catVal = cat.value
+                    currentState = transitions[stateVal + catVal]
+
+                    j = j + 1
+                }
+
+                IF currentState == State.ERROR THEN {
+                    status = FAILURE("encodeToUTF32: malformed UTF-8 sequence")
+                    RETURN (status)
+                }
+
+                result[outCount] = cp
+                outCount = outCount + 1
+                i = i + j
+            }
+        }
+
+        codepoints = result
+        RETURN (codepoints)
+    }
+
+
+    /// UTF-8 ENCODE — the one encoder. Every UTF-8 encoder in the kernel and its
+    /// modules ends here: `appendUTF8` for a window of code points, `appendScalarUTF8`
+    /// for one. String windows arrive through `TextEncoding` (this namespace orders
+    /// before String and cannot name it). Both append to a `binary[]`, the buffer every
+    /// caller writes into. PRECONDITION: every code point is a Unicode scalar, as a
+    /// String's are by construction; `encodeToUTF8` checks a raw array before calling.
+    /// The widths follow RFC 3629:
+    ///   < 0x80    → 1 byte    (0xxxxxxx)
+    ///   < 0x800   → 2 bytes   (110xxxxx 10xxxxxx)
+    ///   < 0x10000 → 3 bytes   (1110xxxx 10xxxxxx 10xxxxxx)
+    ///   else      → 4 bytes   (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
+    METHOD appendUTF8(MUTABLE REFERENCE binary[] dst, REFERENCE char32[] src, int64 off, int64 n) {
+        // At least one byte per code point, so an ASCII window never regrows.
+        dst->reserve(dst.length + n)
+        FOR i = 0 UNTIL n {
+            appendScalarUTF8(dst, src[off + i])
+        }
+    }
+
+    /// The same UTF-8 as `appendUTF8`, through the C engine, for a caller that starts from
+    /// an EMPTY buffer — `dst` is filled from index 0, never appended to. The length is
+    /// measured first so `dst` is sized exactly. FAILURE on a non-empty `dst`, a window
+    /// out of range, or a code point that is not a Unicode scalar.
+    METHOD fillUTF8(MUTABLE REFERENCE binary[] dst, REFERENCE char32[] src, int64 off, int64 n) RETURNS STATUS {
+        IF dst.length != 0 THEN {
+            RETURN (FAILURE("fillUTF8: the buffer is not empty"))
+        }
+        int64 len = -1
+        UNSAFE { len = FOREIGN::ev_utf8_length_from_utf32(src, src.length, off, n) }
+        IF len < 0 THEN {
+            RETURN (FAILURE("fillUTF8: window out of range"))
+        }
+        dst->reserve(len)
+        int64 got = -1
+        UNSAFE { got = FOREIGN::ev_utf32_to_utf8(src, src.length, off, n, dst, len) }
+        IF got < 0 THEN {
+            RETURN (FAILURE("fillUTF8: code point is not a Unicode scalar"))
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// One code point's UTF-8 appended to `dst` (see appendUTF8).
+    METHOD appendScalarUTF8(MUTABLE REFERENCE binary[] dst, char32 c) {
+        uint32 cp = c INTO uint32
+        IF cp < 128 THEN {
+            dst[dst.length] = octet(cp)
+        }
+        ELSE IF cp < 2048 THEN {
+            dst[dst.length] = octet(192 BOR (cp RSHIFT 6))
+            dst[dst.length] = octet(128 BOR (cp BAND 63))
+        }
+        ELSE IF cp < 65536 THEN {
+            dst[dst.length] = octet(224 BOR (cp RSHIFT 12))
+            dst[dst.length] = octet(128 BOR ((cp RSHIFT 6) BAND 63))
+            dst[dst.length] = octet(128 BOR (cp BAND 63))
+        }
+        ELSE {
+            dst[dst.length] = octet(240 BOR (cp RSHIFT 18))
+            dst[dst.length] = octet(128 BOR ((cp RSHIFT 12) BAND 63))
+            dst[dst.length] = octet(128 BOR ((cp RSHIFT 6) BAND 63))
+            dst[dst.length] = octet(128 BOR (cp BAND 63))
+        }
+    }
+
+    // The low 8 bits of `v` as an octet.
+    PRIVATE METHOD octet(uint32 v) RETURNS binary {
+        RETURN (((v BAND 0xFF) INTO char8) INTO binary)
+    }
+
+
+    /// BULK TRANSCODE — char32[] → char8[] (codepoints → UTF-8 bytes)
+
+    /// Encode an array of UTF-32 codepoints into a UTF-8 byte stream.
+    /// Pipe-XOR: SUCCESS yields the byte buffer; FAILURE on the first
+    /// codepoint that's beyond U+10FFFF or in the UTF-16 surrogate
+    /// block. The array is checked first, then encoded by `appendUTF8`.
+    METHOD encodeToUTF8(REFERENCE char32[] source) RETURNS (char8[] bytes | STATUS status) {
+        int64 n = source.length
+        FOR i = 0 UNTIL n {
+            char32 cp = source[i]
+            IF cp > 0x10FFFF THEN {
+                status = FAILURE("encodeToUTF8: codepoint beyond U+10FFFF")
+                RETURN (status)
+            }
+            IF (cp >= 0xD800) AND (cp <= 0xDFFF) THEN {
+                status = FAILURE("encodeToUTF8: UTF-16 surrogate is not a valid scalar")
+                RETURN (status)
+            }
+        }
+        binary[] out := CREATE()
+        $? = fillUTF8(out, source, 0, n)
+        char8[] result := CREATE(out.length)
+        FOR i = 0 UNTIL out.length {
+            result[result.length] = out[i] INTO char8
+        }
+        bytes = result
+        RETURN (bytes)
+    }
+
+
+    /// UTF-8 DECODE — a window of bytes as code points, through the C engine. One call
+    /// decodes and validates (overlong, surrogate, out-of-range and truncated
+    /// sequences all fail); every code point is then held to the Tier-1 text rule,
+    /// so the result can be adopted as a String's storage. FAILURE on either.
+    METHOD decodeUTF8(REFERENCE binary[] src, int64 off, int64 n) RETURNS (char32[] codepoints | STATUS status) {
+        char32[] cps := CREATE(n)
+        int64 got = -1
+        UNSAFE { got = FOREIGN::ev_utf8_to_utf32(src, src.length, off, n, cps, n) }
+        IF got < 0 THEN {
+            status = FAILURE("decodeUTF8: invalid UTF-8")
+            RETURN (status)
+        }
+        FOR i = 0 UNTIL got {
+            IF NOT isStringSafeCodePoint(cps[i]) THEN {
+                status = FAILURE("decodeUTF8: code point is not admissible as text")
+                RETURN (status)
+            }
+        }
+        codepoints := cps
+        RETURN (codepoints)
+    }
+
+    /// BULK TRANSCODE — char32[] → char16[] (codepoints → UTF-16 units)
+
+    /// Encode an array of UTF-32 codepoints into a UTF-16 code unit
+    /// stream. BMP codepoints (< U+10000) emit one char16. Supplementary
+    /// plane codepoints (U+10000..U+10FFFF) emit a surrogate pair —
+    /// high in [0xD800, 0xDBFF], low in [0xDC00, 0xDFFF]. Pipe-XOR:
+    /// FAILURE on a codepoint that's beyond U+10FFFF or in the surrogate
+    /// block (raw surrogate codepoints are not legal scalar values).
+    METHOD encodeToUTF16(REFERENCE char32[] source) RETURNS (char16[] units | STATUS status) {
+        char16[] result
+        int32 outCount = 0
+        int64 n = source.length
+
+        FOR i = 0 UNTIL n {
+            char32 cp = source[i]
+            IF cp > 0x10FFFF THEN {
+                status = FAILURE("encodeToUTF16: codepoint beyond U+10FFFF")
+                RETURN (status)
+            }
+            IF (cp >= 0xD800) AND (cp <= 0xDFFF) THEN {
+                status = FAILURE("encodeToUTF16: UTF-16 surrogate is not a valid scalar")
+                RETURN (status)
+            }
+
+            IF cp < 0x10000 THEN {
+                uint16 unit = cp BAND 0xFFFF
+                result[outCount] = unit INTO char16
+                outCount = outCount + 1
+            }
+            ELSE {
+                int32 adj = cp - '\U00010000'
+                // Surrogates are 16-bit by construction (0xD800..0xDFFF), but the
+                // arithmetic is int32 — so the width is taken explicitly and the
+                // char conversion stated. A cross-kind store is never implicit.
+                uint16 high = (0xD800 BOR (adj RSHIFT 10)) BAND 0xFFFF
+                uint16 low = (0xDC00 BOR (adj BAND 0x3FF)) BAND 0xFFFF
+                result[outCount] = high INTO char16
+                outCount = outCount + 1
+                result[outCount] = low INTO char16
+                outCount = outCount + 1
+            }
+        }
+
+        units = result
+        RETURN (units)
+    }
+
+
+    /// BULK TRANSCODE — char16[] → char32[] (UTF-16 units → codepoints)
+
+    /// Decode a UTF-16 code unit stream into UTF-32 codepoints, pairing
+    /// surrogate halves into supplementary-plane codepoints. Pipe-XOR:
+    /// FAILURE on an unpaired surrogate (low surrogate without a
+    /// preceding high, or high surrogate without a following low).
+    METHOD encodeToUTF32(REFERENCE char16[] source) RETURNS (char32[] codepoints | STATUS status) {
+        char32[] result := CREATE(source.length)
+        int32 outCount = 0
+        int32 i = 0
+        int64 n = source.length
+
+        WHILE i < n DO {
+            char16 unit = source[i]
+            IF (unit < 0xD800) OR (unit > 0xDFFF) THEN {
+                // BMP code unit — direct copy. The widening is stated: a cross-char
+                // conversion is never implicit, even when it is lossless.
+                result[outCount] = unit INTO char32
+                outCount = outCount + 1
+                i = i + 1
+            }
+            ELSE IF unit >= 0xDC00 THEN {
+                // Unpaired low surrogate
+                status = FAILURE("encodeToUTF32(char16[]): unpaired low surrogate")
+                RETURN (status)
+            }
+            ELSE {
+                // High surrogate — expect low surrogate as next unit
+                IF (i + 1) >= n THEN {
+                    status = FAILURE("encodeToUTF32(char16[]): truncated surrogate pair")
+                    RETURN (status)
+                }
+                char16 low = source[i + 1]
+                IF (low < 0xDC00) OR (low > 0xDFFF) THEN {
+                    status = FAILURE("encodeToUTF32(char16[]): high surrogate not followed by low surrogate")
+                    RETURN (status)
+                }
+                int32 highBits = ((unit - 0xD800) INTO int32)
+                int32 lowBits = ((low - 0xDC00) INTO int32)
+                char32 cp = (0x10000 + ((highBits LSHIFT 10) BOR lowBits)) INTO char32
+                result[outCount] = cp
+                outCount = outCount + 1
+                i = i + 2
+            }
+        }
+
+        codepoints = result
+        RETURN (codepoints)
+    }
+
+
+    /// BULK TRANSCODE — char16[] → char8[] (UTF-16 → UTF-8)
+    ///
+    /// Composition: decode UTF-16 → codepoints → encode codepoints as
+    /// UTF-8. The chain propagates STATUS from either step.
+    METHOD encodeToUTF8(REFERENCE char16[] source) RETURNS (char8[] bytes | STATUS status) {
+        IF encodeToUTF32(source) THEN {
+            char32[] cps = $RETURNED
+            IF encodeToUTF8(cps) THEN {
+                bytes = $RETURNED
+                RETURN (bytes)
+            }
+            ELSE {
+                status = FAILURE("encodeToUTF8(char16[]): codepoint-to-UTF-8 step failed")
+                RETURN (status)
+            }
+        }
+        ELSE {
+            status = FAILURE("encodeToUTF8(char16[]): UTF-16-to-codepoint step failed")
+            RETURN (status)
+        }
+    }
+
+
+    /// BULK TRANSCODE — char8[] → char16[] (UTF-8 → UTF-16)
+    ///
+    /// Composition: decode UTF-8 → codepoints → encode codepoints as
+    /// UTF-16. The chain propagates STATUS from either step.
+    METHOD encodeToUTF16(REFERENCE char8[] source) RETURNS (char16[] units | STATUS status) {
+        IF encodeToUTF32(source) THEN {
+            char32[] cps = $RETURNED
+            IF encodeToUTF16(cps) THEN {
+                units = $RETURNED
+                RETURN (units)
+            }
+            ELSE {
+                status = FAILURE("encodeToUTF16(char8[]): codepoint-to-UTF-16 step failed")
+                RETURN (status)
+            }
+        }
+        ELSE {
+            status = FAILURE("encodeToUTF16(char8[]): UTF-8-to-codepoint step failed")
+            RETURN (status)
+        }
+    }
+
+
+    /// VALIDITY PREDICATES
+
+    /// TRUE when `c` is a legal Unicode scalar value: in range
+    /// U+0000..U+10FFFF and not a UTF-16 surrogate half.
+    METHOD isValid(char c) RETURNS boolean {
+        IF c > 0x10FFFF THEN {
+            RETURN (FALSE)
+        }
+        IF (c >= 0xD800) AND (c <= 0xDFFF) THEN {
+            RETURN (FALSE)
+        }
+        RETURN (TRUE)
+    }
+
+    /// TRUE when `c` is admissible as text — a legal scalar value that
+    /// is also not a noncharacter and not a junk control byte. This is
+    /// the Tier-1 text rule: `DynamicString.append(char)` rejects
+    /// every code point that fails it, so no text value can carry
+    /// non-text content.
+    ///
+    /// Allowed control bytes are the text whitespace set only — tab
+    /// (U+0009), LF (U+000A), VT (U+000B), FF (U+000C), CR (U+000D),
+    /// and NEL (U+0085); every other C0/C1 control and U+007F (DEL)
+    /// is rejected. VT/FF/NEL are kept because they are line
+    /// separators (see splitLines).
+    METHOD isStringSafeCodePoint(char c) RETURNS boolean {
+        IF NOT isValid(c) THEN {
+            RETURN (FALSE)
+        }
+        // Noncharacters — U+FDD0..U+FDEF, and U+xFFFE / U+xFFFF in
+        // every plane (low 16 bits == 0xFFFE or 0xFFFF).
+        IF (c >= 0xFDD0) AND (c <= 0xFDEF) THEN {
+            RETURN (FALSE)
+        }
+        IF (c BAND 0xFFFE) == 0xFFFE THEN {
+            RETURN (FALSE)
+        }
+        // C0 controls — allow only the text whitespace set, which is
+        // the contiguous range U+0009..U+000D (tab, LF, VT, FF, CR).
+        IF c < 0x20 THEN {
+            IF (c >= 0x09) AND (c <= 0x0D) THEN {
+                RETURN (TRUE)
+            }
+            RETURN (FALSE)
+        }
+        IF c == 0x7F THEN {
+            RETURN (FALSE)
+        }
+        // C1 controls — allow only NEL (next line).
+        IF (c >= 0x80) AND (c <= 0x9F) THEN {
+            IF c == 0x85 THEN {
+                RETURN (TRUE)
+            }
+            RETURN (FALSE)
+        }
+        RETURN (TRUE)
+    }
+
+}

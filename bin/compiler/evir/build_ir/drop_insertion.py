@@ -1,0 +1,1706 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/evir/build_ir/drop_insertion.py — the IrDrop scope-exit pass.
+#
+# The Data Science Group, LLC (c) 2026
+# Designed and Authored by Brian Haughton
+# SPDX-License-Identifier: MIT
+#
+# ── Purpose ──────────────────────────────────────────────────────────────────
+#   Inserts IrDrop scope-exit markers into lowered method/init/cleanup bodies —
+#   the canonical scope-exit anchor the design's Layer-1 CFG needs (memory-safety
+#   design D3): borrow RELEASE points (Layer-2 loan liveness) and owned-value DROP
+#   points (V3/LLVM RAII, leak cleanup on unwind). One home shared by all
+#   consumers, per the locked decision.
+#
+#   At the END of each lexical scope (statement-list body), it appends an IrDrop
+#   for each DROPPABLE local declared in that scope — a borrow binding (`=@`,
+#   AssignKind.REFBIND) or an owned class handle (TypeKind.CLASS) — in stack-pop
+#   (reverse-declaration) order. It recurses into every nested scope (IF arms,
+#   loop bodies, MATCH arms, TRY body/catches/finally, CONCURRENT/PARALLEL/
+#   SYNCHRONIZED/UNSAFE/bare blocks).
+#
+#   INERT to emit: the V2 C++ backend renders a DROP-FREE view — every production
+#   emit entry (`cxx_emit/driver.py`, `cxx_emit/kernel_emit.py`) calls
+#   `strip_module_drops` right before `IrEmitter`, so golden output stays
+#   byte-identical (the load-bearing gate). build_ir keeps the drops for verify +
+#   V3/LLVM; V3 emit consumes them instead of stripping. (A per-node `_s_IrDrop`
+#   that emits "" is NOT sufficient — other body-emit paths join statements and an
+#   empty string becomes a blank line; stripping upstream is the robust choke.)
+#
+#   SCOPE (Part 2, 2026-08-25): EXIT-PRECISE placement. A RETURN / BREAK / CONTINUE
+#   carries the drops for every scope it LEAVES, innermost-first and reverse-
+#   declaration within each — so the ordering rule of I.I(d) holds across nested
+#   scopes, not merely within one. Three pieces:
+#
+#     the TERMINATOR TABLE (`_frames_to_unwind`) — which scopes a jump leaves,
+#       including the labelled forms, and the two RETURN BARRIERS (`IrParallel`,
+#       `IrLambda`) whose body returns from a lambda rather than the method.
+#     TRAILING SUPPRESSION — a scope that ENDS in a terminator does not also get
+#       its textual-end drops: the exit above already emitted them, in the right
+#       place. Keyed on "this scope ends in a terminator", never on "a drop follows
+#       a return somewhere" — a drop after an IF that merely CONTAINS a return is
+#       still reachable on the fall-through path (Brian, 2026-08-23).
+#     MOVE-OUT EXCLUSION — a local whose ownership has left (`:=`, a MOVE param, or
+#       a RETURN of the local) must not be dropped; that is a use-after-free, an
+#       I.A floor breach.
+#
+#   `IrPanic` deliberately carries NO drops (RULED 2026-08-24): the landing pad owns
+#   the exceptional edge and derives its set from the same scope stack, so emitting
+#   here as well would be a double free.
+#
+#   THE LANDING PADS (try-panic-recover-design.md §6, EH staging step 3, 2026-09-24)
+#   discharge I.I(d)'s "exception unwinding" clause. Every statement is stamped with
+#   the `pad_id` of the drops an exception raised INSIDE it would owe, and each body's
+#   distinct pads land in a table on its carrier (`cleanup_pads`). Not new analysis:
+#   the fifth row of `_frames_to_unwind`, over the same stack, same reverse-declaration
+#   order, same MOVE-OUT exclusion. Four rulings (Brian, 2026-09-24):
+#     WHICH STATEMENTS — any whose live set is non-empty after its own moves, not
+#       "any that can throw": that would be a nothrow analysis, which L9 forbids.
+#     TRY IS A BOUNDARY — a pad inside a TRY body / RECOVER / FINALLY stops at the
+#       TRY; the backend chains to the `IrTry`'s OWN pad for the outer locals. Walking
+#       past it would drop locals a RECOVER keeps alive — a use-after-free.
+#     BARRIERS — a lambda / PARALLEL body stops where RETURN stops; its pads live in
+#       the enclosing method's table, the only carrier there is.
+#     IDENTITY — dedup on the DECLARATION, never the name: sibling IF arms may each
+#       declare their own `w`, and a pad shared on the name frees the wrong one.
+#
+#   Still INERT to V2 emit: `strip_module_drops` runs before `IrEmitter` either way.
+# ─────────────────────────────────────────────────────────────────────────────
+"""IrDrop scope-exit insertion — the borrow-release / owned-drop anchor."""
+
+from __future__ import annotations
+
+import dataclasses as dc
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
+
+from .. import nodes as ir
+from compiler.common.dataclass_fields import fields_of, is_dataclass
+from ..ir_walker import child_field_names, iter_nodes, map_exprs
+from ..shape_queries import (
+    arg_borrowed,
+    arg_moved_names,
+    index_methods,
+    is_owning_handle,
+    moved_source_name,
+    resolve_params,
+    returned_names,
+)
+from compiler.common.method_symbol import method_symbol, type_name_hash
+from compiler.common.resolved_type import RefShape, TypeKind, ValueShape
+
+if TYPE_CHECKING:
+    from ..module import IrModule
+
+
+# ── PIPE SLOTS ARE IMPLICIT LOCALS (translate REQUEST_pipe_returned_ownership.md) ─
+# Brian, 2026-10-22: an owned `$RETURNED` behaves like a local declared at the top of
+# the success branch (the THEN of a pipe IF — the ELSE under `IF NOT` — or the body
+# of a pipe WHILE) and going out of scope at that branch's end. So it rides the same
+# frame as a declared local: every exit and every pad owes its drop unless the
+# branch moved it, and the branch moves it by reading it — the slot is consumed on
+# its first read (E6061), and E6109 leaves a binding as the only read there is. The
+# FAILURE branch owes nothing: its value slot is EMPTY (Brian, 2026-10-27).
+@dataclass(frozen=True)
+class _SlotLet(ir.IrLet):
+    """A pipe slot standing in a frame as a local. Never emitted — it only gives the
+    slot a place in `frame.lets`, so its drop is `IrDrop(var=temp, slot_index=i)`."""
+
+    temp_name: str = ""
+    slot_index: int = 0
+
+
+# A SYNCHRONIZED block's LOCK is the same kind of obligation (translate request
+# synchronized_release, 2026-10-28): taken at entry, before anything the block
+# declares, and owed on every way out. So it stands first in the block's frame as
+# an implicit local, and every rule above places its release exactly where it
+# places a drop: the block's end, an exit that leaves it, and every pad inside
+# it, after the block's own locals and before the enclosing scope's.
+@dataclass(frozen=True)
+class _LockLet(ir.IrLet):
+    """A SYNCHRONIZED block's lock standing in its frame as a local. Never
+    emitted; its "drop" is the `IrSynchRelease` of block `sync_id`."""
+
+    sync_id: int = 0
+    release_symbol: str | None = None
+
+
+def _lock_let(s) -> "_LockLet":
+    # Every concrete IrExpr carries `type` (nodes.IrExpr); the base cannot declare it.
+    t = getattr(s.mutex, "type")
+    return _LockLet(
+        name=f"$sync{s.sync_id}",
+        type=t,
+        init=ir.IrEmpty(type=t, span=s.span),
+        kind=ir.AssignKind.VALUE,
+        span=s.span,
+        sync_id=s.sync_id,
+        release_symbol=s.release_symbol,
+    )
+
+
+def _slot_key(temp: str, i: int) -> str:
+    return f"{temp}[{i}]"
+
+
+def _slot_lets(s) -> tuple:
+    """The implicit locals of a pipe statement's success branch: one per owned slot."""
+    # `init` is never read for a slot (it is not emitted); EMPTY of the slot's type
+    # fills the required field honestly rather than with a None it does not admit.
+    return tuple(
+        _SlotLet(
+            name=_slot_key(s.temp_name, i),
+            type=t,
+            init=ir.IrEmpty(type=t, span=s.span),
+            kind=ir.AssignKind.DEEP,
+            span=s.span,
+            temp_name=s.temp_name,
+            slot_index=i,
+        )
+        for i, (t, owns) in enumerate(zip(s.slot_types, s.slot_owns))
+        if owns
+    )
+
+
+def _slot_reads(s) -> set:
+    """The pipe slots statement `s` reads in its OWN expressions — never in a nested
+    statement, which is walked as its own statement."""
+    out: set = set()
+
+    def walk(v) -> None:
+        if isinstance(v, ir.IrStmt) and v is not s:
+            return
+        if isinstance(v, ir.IrPipeRead):
+            if v.slot_kind is ir.PipeSlotKind.SLOT:
+                out.add(_slot_key(v.temp_name, v.slot_index))
+            return
+        if isinstance(v, (tuple, list)):
+            for item in v:
+                walk(item)
+        elif is_dataclass(v) and not isinstance(v, type):
+            # Only the fields that can hold an IR node; no pipe read is in the type layer.
+            for field_name in child_field_names(type(v)):
+                walk(getattr(v, field_name, None))
+
+    walk(s)
+    return out
+
+
+def _droppable(let: "ir.IrLet") -> bool:
+    """True if `let` names something with a scope-exit action. TWO different jobs
+    under one predicate, and they mean different things downstream:
+
+      a BORROW BINDING (`=@`) -> a RELEASE marker, not a teardown. It owns nothing,
+        so there is nothing to destroy; `verify/loan_flow` pops it from the live-loan
+        set, and the LLVM dictionary translates it to the EMPTY string.
+      an OWNING HANDLE       -> a real teardown (`IrDrop+IrClass`: null-check, call
+        the class `_drop`, free).
+
+    Widened 2026-08-24 from a bare `kind == CLASS`, which missed INTERFACE.
+    `cxx_emit/type_lowering.py:196-197` routes CLASS and INTERFACE through the SAME
+    `_owning_handle` call, so an interface-typed local owns heap and owed a drop it
+    never got — invisible under C++ (RAII frees it), a leak under LLVM. INTERFACE is
+    not a second kind to enumerate; it IS a heap class, which is why the predicate
+    now asks that question instead of naming kinds. A VALUE_CLASS stays out: it is
+    stored inline and owns no handle, so a drop would be a SECOND owner."""
+    if let.kind == ir.AssignKind.REFBIND:
+        return True
+    # A method-body CONSTANT owes no teardown. `CONSTANT T[]` lowers to static
+    # constant data — no growth block and no drop (design §9) — so a marker here
+    # would ask the backend to free something it never allocated.
+    if getattr(let, "is_constant", False):
+        return False
+    return is_owning_handle(let.type)
+
+
+# ── objects held by a STACK STRUCT (Brian, 2026-09-28) ───────────────────────
+# A struct is a value on the stack: its own storage goes with the frame and owes
+# no drop. But an object put into one of its fields by `:=` — directly, or as an
+# argument to the struct's CREATE, which stores it — is OWNED by that struct, and
+# that OBJECT is dropped when the struct goes out of scope: one `IrDrop
+# <struct>.<field>` per owning field. A struct that is itself moved away took its
+# objects with it; a field moved out of it is the new owner's to drop.
+def _struct_decl(t, idx):
+    if t is None or getattr(t, "is_wrapper", False) or t.kind is not TypeKind.STRUCT:
+        return None
+    name = getattr(getattr(t, "decl", None), "name", None)
+    found = idx.get(("<struct>", name)) if name else None
+    return found[0] if found else None
+
+
+def _owned_paths(prefix: str, t, idx, depth: int = 0) -> list:
+    """`[(path, type)]` for every owning object a stack struct of type `t` holds,
+    recursing through inline struct fields (`d.inner.name`) and binding a generic
+    struct's type parameters to this instantiation's arguments."""
+    st = _struct_decl(t, idx)
+    if st is None or depth > 8:
+        return []
+    bound = dict(zip(getattr(st, "type_params", ()) or (), getattr(t, "args", ()) or ()))
+    out: list = []
+    for f in getattr(st, "fields", ()) or ():
+        if (
+            getattr(f, "is_constant", False)
+            or getattr(f, "ref_shape", RefShape.NONE) is not RefShape.NONE
+        ):
+            continue  # a reference field owns nothing
+        ft = f.type
+        if ft is not None and ft.kind is TypeKind.TYPE_PARAM:
+            ft = bound.get(getattr(getattr(ft, "decl", None), "name", None), ft)
+        path = f"{prefix}.{f.name}"
+        if is_owning_handle(ft):
+            out.append((path, ft))
+        elif ft is not None and ft.kind is TypeKind.STRUCT:
+            out.extend(_owned_paths(path, ft, idx, depth + 1))
+    return out
+
+
+def _holds_objects(let, idx) -> bool:
+    """A stack struct local that owns at least one object — a frame entry."""
+    return (
+        let.kind is not ir.AssignKind.REFBIND
+        and not getattr(let, "is_constant", False)
+        and bool(_owned_paths(let.name, let.type, idx))
+    )
+
+
+# A VALUE LOCAL THAT IS BORROWED GETS A SCOPE-END MARKER (Brian, 2026-10-24).
+# A VALUE CLASS, a stack struct or a primitive lives inline in the frame and owes
+# no teardown, so `_droppable` leaves it out — a drop of one would be a SECOND
+# owner. But a `=@` can borrow one (`REFERENCE Arithmetic[int64] ar =@ ac`, with
+# `Acc[T]` a VALUE CLASS), and the reference walk proves a borrow safe by finding
+# its owner's END: with no `IrDrop` there was no end to compare against, and the
+# walk — which now refuses what it cannot prove — refused six correct sites in
+# smokes/templates (E3046). The marker is the precedent a borrow's own `IrDrop`
+# already set: not a teardown but a position, "this name's storage ends here".
+# Its TYPE says which: a value type has nothing to free, so a backend owes no
+# code for it (C++ renders the existing `// IrDrop` comment; LLVM, nothing).
+#
+# Only a local some `=@` in the body actually borrows gets one. Every other value
+# local would carry a marker nothing reads.
+def _borrow_root(e):
+    """The local a borrow expression starts from, through field and index paths
+    and the wrappers a bind can put round it (an upcast to an interface is an
+    `IrCoerce`; `&x` an `IrAddressOf`)."""
+    while True:
+        if isinstance(
+            e, (ir.IrFieldRead, ir.IrIndex, ir.IrMultiIndex, ir.IrProvenReadAt, ir.IrProvenWriteAt)
+        ):
+            e = e.obj
+        elif isinstance(e, ir.IrElementRef):
+            e = e.recv
+        elif isinstance(e, ir.IrCoerce):
+            e = e.value
+        elif isinstance(e, (ir.IrAddressOf, ir.IrDeref, ir.IrRefOf, ir.IrMutRefCast)):
+            e = e.inner
+        else:
+            break
+    return e.name if isinstance(e, ir.IrVarRef) and e.binding is ir.Binding.LOCAL else None
+
+
+def _lent_values(body) -> frozenset:
+    """The locals a `=@` in `body` may borrow. A borrow of a CALL's result — bound
+    directly, or through a pipe slot `=@ $=` — may borrow the call's receiver or
+    any of its arguments (the callee's summary says which, and the walk reads it),
+    so all of their roots are marked: a marker on a local the borrow turns out not
+    to reach costs a comment, and a missing one is a refused build."""
+    refs: list = []
+    pipes: dict = {}
+    for top in body or ():
+        for n in iter_nodes(top):
+            if isinstance(n, (ir.IrPipeIf, ir.IrPipeWhile)):
+                pipes[n.temp_name] = n.call
+            init = (
+                n.init
+                if isinstance(n, ir.IrLet)
+                else n.value
+                if isinstance(n, ir.IrAssign)
+                else None
+            )
+            if init is not None and n.kind is ir.AssignKind.REFBIND:
+                refs.append(init)
+    out: set = set()
+    for init in refs:
+        src = pipes.get(init.temp_name) if isinstance(init, ir.IrPipeRead) else init
+        calls = [src] if isinstance(src, (ir.IrCall, ir.IrCreate)) else []
+        for e in (
+            [getattr(c, "recv", None) for c in calls]
+            + [a for c in calls for a in (c.args or ())]
+            + [src]
+        ):
+            root = _borrow_root(e) if e is not None else None
+            if root is not None:
+                out.add(root)
+    return frozenset(out)
+
+
+def _marks_scope(let, ctx) -> bool:
+    """A non-owning, non-borrow local that some `=@` in this body borrows."""
+    return (
+        let.kind is not ir.AssignKind.REFBIND
+        and not getattr(let, "is_constant", False)
+        and let.name in ctx.lent
+        and not _droppable(let)
+    )
+
+
+def _field_path(e) -> str | None:
+    """`d.name` / `d.inner.name` for a field read rooted at a bare local."""
+    parts = []
+    while isinstance(e, ir.IrFieldRead):
+        parts.append(e.field)
+        e = e.obj
+    if parts and isinstance(e, ir.IrVarRef):
+        return ".".join([e.name] + parts[::-1])
+    return None
+
+
+# ── WHAT A DROP CALLS (translate request drop_symbol; Brian, 2026-10-28) ──────
+# Stated where the drop is made, because only here is a borrow's RELEASE told apart
+# from an owner's TEARDOWN — both are an IrDrop of a class-typed name, and reading the
+# type alone would hand a borrow a `_drop` and free what it never owned.
+def _drop(var: str, t, span, *, owns: bool = True, slot_index: int | None = None):
+    """An IrDrop with its call stated: the class's `_drop` for an owned heap object;
+    nothing for a borrow, a native array (the substrate frees it), a value or a
+    storage marker; and nothing-but-dispatch for an INTERFACE value, whose teardown
+    is its concrete class's."""
+    sym, dispatch = None, False
+    if owns and t is not None and is_owning_handle(t):
+        if t.kind is TypeKind.INTERFACE:
+            dispatch = True
+        elif t.kind is TypeKind.CLASS and t.decl is not None:
+            sym = method_symbol(t.decl, "_drop", (), ())
+    return ir.IrDrop(
+        var=var, type=t, span=span, slot_index=slot_index, drop_symbol=sym, drop_dispatch=dispatch
+    )
+
+
+def _drops_for(let, skip, idx, span, marked: bool = False) -> list:
+    """The drops `let` owes at an exit: itself, or — for a stack struct — each
+    object it still holds. `skip` holds whole names and field paths already
+    moved out."""
+    if let.kind is not ir.AssignKind.REFBIND and let.name in skip:
+        return []
+    if isinstance(let, _SlotLet):
+        return [_drop(let.temp_name, let.type, span, slot_index=let.slot_index)]
+    if isinstance(let, _LockLet):
+        return [
+            ir.IrSynchRelease(sync_id=let.sync_id, release_symbol=let.release_symbol, span=span)
+        ]
+    if _droppable(let):
+        return [_drop(let.name, let.type, span, owns=let.kind is not ir.AssignKind.REFBIND)]
+    held = [
+        _drop(path, t, span)
+        for path, t in _owned_paths(let.name, let.type, idx)
+        if not any(path == m or path.startswith(m + ".") for m in skip)
+    ]
+    if marked:
+        # the objects a struct holds go first, then the marker for its own storage,
+        # which calls nothing: the frame owns the bytes
+        held.append(_drop(let.name, let.type, span, owns=False))
+    return held
+
+
+def _moved_field_args(call, idx) -> set:
+    """Field paths (`d.name`) handed to a call that TAKES them: a owning parameter,
+    or a struct CREATE, which stores every argument."""
+    args = tuple(getattr(call, "args", ()) or ())
+    paths = [(i, _field_path(a)) for i, a in enumerate(args)]
+    paths = [(i, p) for i, p in paths if p]
+    if not paths:
+        return set()
+    if isinstance(call, ir.IrCreate):
+        cname = getattr(call.cls, "name", None)
+        if ("<struct>", cname) in idx:
+            return {p for _, p in paths}
+        cands = [m for m in idx.get((cname, "<init>")) or () if len(m.params) == len(args)]
+        return {
+            p for i, p in paths if cands and all(getattr(m.params[i], "owns", False) for m in cands)
+        }
+    params = resolve_params(call.callee, idx) if isinstance(call, ir.IrCall) else None
+    return {
+        p
+        for i, p in paths
+        if params is not None and i < len(params) and getattr(params[i], "owns", False)
+    }
+
+
+def _returned_field_paths(s) -> set:
+    vals: tuple = ()
+    if isinstance(s, ir.IrReturn):
+        vals = (s.value,) if s.value is not None else ()
+    elif isinstance(s, ir.IrMultiReturn):
+        vals = tuple(s.values or ())
+    return {p for p in (_field_path(v) for v in vals) if p}
+
+
+def _map_lambdas(e, fn):
+    """Return `e` with every nested `IrLambda`'s `body_stmts` mapped through `fn`.
+
+    A LAMBDA is an EXPRESSION (`IrLambda(IrExpr)`), so `_rebuild_nested` below —
+    which maps statement bodies — cannot reach it. Its block body is a real scope
+    that can declare an owning local:
+
+        xs->map(LAMBDA(x) { Widget w := CREATE Widget()  ... RETURN (y) })
+
+    verified reachable 2026-08-24; it emits `_ev_unique<Widget> w = ...` INSIDE the
+    C++ lambda. RAII frees it there, so the C++ backend never noticed; under LLVM,
+    with no drop, it leaks. Reachability is the criterion — the corpus happening to
+    contain no such lambda today is not a reason to leave it.
+
+    Generic over dataclass fields rather than a per-node-type table: a lambda can
+    sit under ANY expression field of ANY statement (twenty statement nodes carry
+    one), and an enumerated table is the drift this file's `_rebuild_nested` comment
+    already warns about. Descends through `Ir*` values only, and STOPS at statements
+    — a statement body is `_rebuild_nested`'s job, and descending into one here
+    would process it twice.
+
+    Returns `e` ITSELF when nothing changed, so a body with no lambda keeps node
+    identity and the emitted output cannot move."""
+    if isinstance(e, ir.IrLambda):
+        inner = _map_lambdas(e.body_expr, fn) if e.body_expr is not None else None
+        # F2 — a LAMBDA body is a RETURN BARRIER: `RETURN` inside it returns from
+        # the lambda, so it must not unwind the enclosing method's frames.
+        body = fn(e.body_stmts, _BARRIER) if e.body_stmts else e.body_stmts
+        if inner is e.body_expr and body is e.body_stmts:
+            return e
+        return dc.replace(e, body_expr=inner, body_stmts=body)
+    if not is_dataclass(e) or not type(e).__name__.startswith("Ir"):
+        return e  # ResolvedType / Span / TypeId — no lambdas
+    edits = {}
+    # Only the fields that can hold an IR node; a lambda is never in the type layer.
+    for field_name in child_field_names(type(e)):
+        v = getattr(e, field_name, None)
+        # SKIP nested STATEMENTS — a statement body is `_rebuild_nested`'s job and
+        # it has already mapped them; descending here would process them twice.
+        # The skip is on the FIELD VALUE, never on `e` itself: `_rebuild_nested`
+        # calls this WITH a statement, so guarding the entry point would make the
+        # whole walk a no-op (it did, until this was fixed).
+        if isinstance(v, ir.IrStmt):
+            continue
+        if isinstance(v, tuple):
+            if v and isinstance(v[0], ir.IrStmt):
+                continue  # a body tuple
+            nv = tuple(_map_lambdas(x, fn) for x in v)
+            if any(a is not b for a, b in zip(nv, v)):
+                edits[field_name] = nv
+        elif is_dataclass(v):
+            nv = _map_lambdas(v, fn)
+            if nv is not v:
+                edits[field_name] = nv
+    return dc.replace(e, **edits) if edits else e
+
+
+class _Region(NamedTuple):
+    """What KIND of scope a nested body is — the four facts the terminator table
+    asks about. Carried from `_rebuild_nested`, which is the only place that knows
+    which field of which node a body came from."""
+
+    label: str | None = None  # #69 `LABEL <name>` — the labelled jump target
+    is_loop_body: bool = False  # a bare CONTINUE stops here
+    is_break_stop: bool = False  # a bare BREAK stops here
+    is_ret_barrier: bool = False  # a RETURN here returns from a LAMBDA, not the method
+    is_try_region: bool = False  # an EXCEPTION here is dispatched by the enclosing TRY
+    # A TRY BODY only (never its RECOVER / FINALLY, whose TRY does not catch what
+    # they raise): the `_Handler` a pad stopping here catches with.
+    handler: "_Handler | None" = None
+    # The SUCCESS body of a pipe statement: the owned slots it owns as implicit
+    # locals declared at its top (`_slot_lets`).
+    slot_lets: tuple = ()
+
+
+class _Handler(NamedTuple):
+    """What a pad stopping at a TRY body needs to say it catches."""
+
+    catches: tuple  # IrCatchClause, the TRY's RECOVERs in source order
+    on_no_match: int | None  # the IrTry statement's own pad_id
+    span: object  # the first RECOVER's
+    catch_all: bool = False  # the TRY handles every unwind (IrMain's)
+
+
+_PLAIN = _Region()
+_LOOP = _Region(is_loop_body=True, is_break_stop=True)
+# F1 — `IrParallel` lowers to `spawn([&]{ ... })`, so a RETURN inside returns from
+# the LAMBDA. Dropping the enclosing method's locals there frees the calling
+# thread's stack out from under it. `IrConcurrent` is NOT a barrier.
+_BARRIER = _Region(is_ret_barrier=True)
+# A TRY body, each RECOVER body and the FINALLY body: an exception raised inside is
+# the TRY's to dispatch, so a pad stops here. Invisible to every jump row.
+_TRY = _Region(is_try_region=True)
+
+
+class _Frame:
+    """One lexical scope on the walk stack. `lets` grows as the scan passes each
+    declaration, so a jump only ever unwinds what has actually been declared
+    ABOVE it — which is what makes a single linear pass correct here."""
+
+    __slots__ = ("region", "lets", "decls", "serial")
+
+    def __init__(self, region: _Region, serial: int = 0):
+        self.region = region
+        self.lets: list = []
+        # A per-body serial for each entry of `lets`, parallel to it: the pad's dedup
+        # identity for a DECLARATION. Not the name (sibling scopes reuse names) and
+        # not `id()` (test_nid_grep_zero keeps object identity out of the compiler).
+        self.decls: list[int] = []
+        # Distinguishes two TRY regions (or two lambda bodies) whose live sets are
+        # equal: their pads dispatch differently, so they must not dedup together.
+        self.serial = serial
+
+
+class _Ctx:
+    """Per-BODY walk state. `moved` is method-scoped and accumulates linearly.
+
+    Deliberately not per-frame and not per-path. Branch merging is a linear scan,
+    so a move anywhere poisons the name for every LATER exit — including exits on
+    paths where the move did not happen, and including a sibling scope that
+    declares its own local of the same name. That over-suppresses, and
+    over-suppression is a LEAK while under-suppression is a USE-AFTER-FREE. The
+    two errors are not symmetric, so the conservative direction is the only one
+    available until per-local drop flags exist (named as Part 3)."""
+
+    __slots__ = (
+        "idx",
+        "moved",
+        "pads",
+        "frames",
+        "lets",
+        "temps",
+        "tries",
+        "rets",
+        "syncs",
+        "lent",
+    )
+
+    def __init__(self, idx):
+        self.idx = idx
+        self.moved: set[str] = set()
+        # The body's pad table, keyed on (stop frame, declarations) — see `_pad_for`.
+        self.pads: dict = {}
+        self.frames = 0
+        self.lets = 0
+        self.temps = 0  # the next `$t<n>` — one counter per body
+        self.tries = 0  # the next `IrTry.try_id` — one counter per body
+        self.rets = 0  # the next `_ev_ret<n>` (`_split_return`) — one per body
+        self.syncs = 0  # the next `IrSynchronized.sync_id` — one counter per body
+        self.lent: frozenset = frozenset()  # value locals a `=@` borrows (`_lent_values`)
+
+    def note_moves(self, s) -> None:
+        """Record every ownership transfer this statement performs."""
+        n = moved_source_name(s)  # `:=` of a bare owning local
+        if n:
+            self.moved.add(n)
+        self.moved |= _slot_reads(s)  # a pipe slot is consumed by its read
+        # `x := d.name` moves ONE object out of a stack struct.
+        if getattr(s, "is_move", False):
+            src = s.init if isinstance(s, ir.IrLet) else getattr(s, "value", None)
+            fp = _field_path(src)
+            if fp:
+                self.moved.add(fp)
+        for call in _iter_calls(s):
+            if not getattr(call, "is_foreign", False):
+                self.moved |= _moved_field_args(call, self.idx)
+        for call in _iter_calls(s):
+            # A FOREIGN call CANNOT take ownership, so its arguments are never
+            # moved and their drops must survive.
+            #
+            # Without this the conservative rule below suppresses them: a
+            # `FOREIGN::` callee never resolves, so every argument lands in
+            # `unknown` and is read as possibly-moved. That was harmless while
+            # arrays were not droppable — it is not now. `Stdio.readByte` is the
+            # shape: `char8[] slot = CREATE(1)` handed to `FOREIGN::read(0, slot, 1)`
+            # as a BORROW, still owned by the frame, owed a free at both returns.
+            # Under C++ the drop is stripped and nothing notices; under LLVM every
+            # FFI buffer in the kernel leaks.
+            #
+            # Safe as a blanket rule because ownership cannot cross the boundary:
+            # there is no owning param on any `FOREIGN BIND` in the kernel, and a C
+            # function has no way to release an Envzn value. If a bind ever needs
+            # to consume one, that is a language decision (and a diagnostic), not
+            # something this pass should infer from an unresolved callee.
+            if getattr(call, "is_foreign", False):
+                continue
+            mv, unknown = arg_moved_names(call, self.idx)
+            # `unknown` joins `moved`: an unresolvable callee (a free function,
+            # `IrCreate`) yields no verdict, and the safe reading of "no verdict"
+            # is POSSIBLY MOVED. Leaks, never corrupts.
+            self.moved |= mv | unknown
+
+
+def _iter_calls(s):
+    """Every `IrCall` / `IrCreate` in this statement's own EXPRESSIONS.
+
+    Stops at nested statements for the same reason `_map_lambdas` does: a nested
+    body is visited in its own right, and descending here would double-count its
+    moves into the enclosing frame."""
+    seen: list = []
+
+    def walk(e):
+        if isinstance(e, (ir.IrCall, ir.IrCreate)):
+            seen.append(e)
+        if not is_dataclass(e) or not type(e).__name__.startswith("Ir"):
+            return
+        # Only the fields that can hold an IR node; a call is never in the type layer.
+        for field_name in child_field_names(type(e)):
+            v = getattr(e, field_name, None)
+            if isinstance(v, ir.IrStmt):
+                continue
+            if isinstance(v, tuple):
+                if v and isinstance(v[0], ir.IrStmt):
+                    continue
+                for x in v:
+                    walk(x)
+            elif is_dataclass(v):
+                walk(v)
+
+    walk(s)
+    return seen
+
+
+# The fifth question `_frames_to_unwind` answers: not a statement, but "an exception
+# raised here".
+_EXCEPTION = object()
+
+_TERMINATORS = (
+    ir.IrReturn,
+    ir.IrMultiReturn,
+    ir.IrBreak,
+    ir.IrContinue,
+    ir.IrPanic,
+    ir.IrUnreachable,
+)
+
+
+def _frames_to_unwind(stack, s) -> list:
+    """Indices into `stack`, INNERMOST FIRST, of the scopes this terminator leaves.
+
+    The table (design `lucky-wibbling-cocke.md`, RULED 2026-08-24):
+
+      IrReturn / IrMultiReturn  all, stopping at the first `is_ret_barrier`
+      IrBreak(None)             up to and including the nearest `is_break_stop`
+      IrBreak(L)                up to and including the frame labelled L
+      IrContinue(None)          up to and including the nearest `is_loop_body`
+      IrContinue(L)             up to and including the body frame of loop L
+      IrUnreachable             none — it aborts without unwinding
+      IrPanic                   none — the LANDING PAD owns the exceptional edge
+      _EXCEPTION (the pad)      all, stopping at the first `is_ret_barrier` or
+                                `is_try_region`
+
+    A jump whose target is not on the stack unwinds NOTHING rather than guessing:
+    a wrong frame count is a double free or a leak, and an unresolved label is a
+    front-end question (E4036/E4037), not this pass's to answer."""
+    if s is _EXCEPTION:
+        out = []
+        for i in range(len(stack) - 1, -1, -1):
+            out.append(i)
+            r = stack[i].region
+            if r.is_ret_barrier or r.is_try_region:
+                break
+        return out
+    if isinstance(s, (ir.IrPanic, ir.IrUnreachable)):
+        return []
+    if isinstance(s, (ir.IrReturn, ir.IrMultiReturn)):
+        out = []
+        for i in range(len(stack) - 1, -1, -1):
+            out.append(i)
+            if stack[i].region.is_ret_barrier:
+                break
+        return out
+    if isinstance(s, ir.IrBreak):
+        stops = (lambda r: r.is_break_stop) if s.label is None else (lambda r: r.label == s.label)
+    elif isinstance(s, ir.IrContinue):
+        stops = (lambda r: r.is_loop_body) if s.label is None else (lambda r: r.label == s.label)
+    else:
+        return []
+    out, found = [], False
+    for i in range(len(stack) - 1, -1, -1):
+        out.append(i)
+        if stops(stack[i].region):
+            found = True
+            break
+    return out if found else []
+
+
+# A RETURN'S VALUE IS EVALUATED AT THE RETURN, and the drops it owes sit in front
+# of it, so a value that READS a dropped local reads freed memory (gh #483):
+#
+#     ByteBuffer utf8 := name INTO ByteBuffer
+#     REFERENCE binary[] nb =@ utf8->data()
+#     RETURN (keyBytesAre(id, nb, 0, nb.length))   -> drop nb, drop utf8, ret <call>
+#
+# `returned_names` only spares a local the value IS, not one it reads. C++ never
+# showed it — clang builds the return value before the destructors run — but the
+# EvIR said otherwise, and an LLVM backend reads the EvIR. The fix is the order
+# C++ already has: the value goes into a local of its own, then the drops, then
+# the return of that local, which `returned_names` spares. Only a value that reads
+# something the exit drops is split, so every other RETURN is unchanged.
+def _reads_dropped(vals, drops) -> bool:
+    roots = {d.var.split(".", 1)[0] for d in drops}
+    if not roots:
+        return False
+    for v in vals:
+        for n in iter_nodes(v):
+            if (
+                isinstance(n, ir.IrVarRef)
+                and n.name in roots
+                and n.binding in (ir.Binding.LOCAL, ir.Binding.PARAM)
+            ):
+                return True
+    return False
+
+
+def _drops_field_root(v, drops) -> bool:
+    """`v` is a by-value field path (`r.size`) and the exit drops its root `r`, or
+    an ancestor of its path — not merely a sibling field."""
+    path = _field_path(v)
+    if path is None or is_owning_handle(getattr(v, "type", None)):
+        return False
+    return any(
+        d.var == path.split(".", 1)[0] or path.startswith(d.var + ".")
+        for d in drops
+        if d.var != path
+    )
+
+
+def _settled(v) -> bool:
+    """Is `v` unchanged by anything another thread does once a lock is released?
+    A literal, or a read of a local or a by-value parameter; anything else may
+    read what the lock guards."""
+    if isinstance(v, ir.IrVarRef):
+        return (
+            v.binding in (ir.Binding.LOCAL, ir.Binding.PARAM)
+            and getattr(v, "value_shape", None) is not ValueShape.BORROW
+        )
+    return all(
+        type(n).__name__.endswith("Lit") or isinstance(n, (ir.IrEmpty, ir.IrNone))
+        for n in iter_nodes(v)
+    )
+
+
+def _split_return(stack, s, ctx) -> tuple:
+    """`(let, ret)` hoisting a terminator's value out ahead of its drops, or `()`
+    when it reads nothing the exit drops. A MULTIRETURN splits each value that
+    needs it, in order, into its own local."""
+    vals = (
+        (s.value,)
+        if isinstance(s, ir.IrReturn) and s.value is not None
+        else tuple(s.values or ())
+        if isinstance(s, ir.IrMultiReturn)
+        else ()
+    )
+    rows = _exit_drops(stack, s, ctx)
+    drops = [d for d in rows if isinstance(d, ir.IrDrop)]
+    # A RELEASE on this exit: the value must be read while the lock is still held,
+    # so anything that is not settled once the lock goes is hoisted too, as C++
+    # computes a return value inside its lock guard's scope.
+    releases = any(isinstance(d, ir.IrSynchRelease) for d in rows)
+    # A value that IS a local, or a field path of one, is already spared by the
+    # skip set (`returned_names` / `_returned_field_paths`): nothing to split —
+    # EXCEPT a field path whose ROOT (or an ancestor path) the exit still drops,
+    # read by value. `RETURN (r.size)` spares the path `r.size`, but `IrDrop r`
+    # stayed in front of it, so the IR read `r` after its own drop; under
+    # last-use liveness that drop ended the borrow `r` early and an E6048 on
+    # `.part := …` between the bind and the RETURN was lost (gh #483 follow-up,
+    # compiler-battery/e6048_selfFieldMutatedWhileBorrowed). An OWNING field is
+    # moved out by the RETURN, which is what the path skip already handles.
+    split = [
+        (
+            not isinstance(v, ir.IrVarRef)
+            and (_field_path(v) is None or _drops_field_root(v, drops))
+            and _reads_dropped((v,), drops)
+        )
+        or (releases and not _settled(v))
+        for v in vals
+    ]
+    if not any(split):
+        return ()
+    lets: list = []
+    new_vals: list = []
+    for v, needs in zip(vals, split):
+        if not needs:
+            new_vals.append(v)
+            continue
+        name = f"_ev_ret{ctx.rets}"
+        ctx.rets += 1
+        # Every concrete IrExpr carries `type` and `span`; the base cannot declare
+        # them (nodes.IrExpr), so they are read the way the base allows.
+        vt, vs = getattr(v, "type"), getattr(v, "span")
+        lets.append(ir.IrLet(name=name, type=vt, init=v, kind=ir.AssignKind.VALUE, span=s.span))
+        new_vals.append(ir.IrVarRef(name=name, type=vt, span=vs))
+    if isinstance(s, ir.IrReturn):
+        return tuple(lets), dc.replace(s, value=new_vals[0])
+    return tuple(lets), dc.replace(s, values=tuple(new_vals))
+
+
+def _exit_drops(stack, s, ctx, leaves=None) -> list:
+    """The drops a terminator owes, innermost scope first and reverse-declaration
+    within each — I.I(d)'s ordering rule, applied across the scopes the jump leaves
+    rather than only within one."""
+    skip = set(ctx.moved) | returned_names(s) | _returned_field_paths(s)
+    out: list = []
+    for i in _frames_to_unwind(stack, s) if leaves is None else leaves:
+        for let in reversed(stack[i].lets):
+            if not _droppable(let):  # a stack struct: its objects
+                out.extend(_drops_for(let, skip, ctx.idx, s.span, _marks_scope(let, ctx)))
+                continue
+            # A BORROW BINDING is never move-excluded. It owns nothing, so it
+            # cannot be moved out — and its `IrDrop` is not a teardown at all but
+            # the RELEASE marker `verify/loan_flow` pops the live loan on. Letting
+            # the move set reach it would keep a loan alive past its scope and make
+            # the borrow checker MORE permissive, which is the one direction a
+            # memory-safety pass must never drift. (3 kernel sites, found by the
+            # drop audit: `String.view`/`ByteBuffer.view`/`StringView.view`.)
+            if let.kind is not ir.AssignKind.REFBIND and let.name in skip:
+                continue
+            if isinstance(let, (_SlotLet, _LockLet)):  # a pipe slot / a lock: named apart
+                out.extend(_drops_for(let, skip, ctx.idx, s.span))
+                continue
+            out.append(
+                _drop(let.name, let.type, s.span, owns=let.kind is not ir.AssignKind.REFBIND)
+            )
+    return out
+
+
+# ── STATEMENT TEMPORARIES ────────────────────────────────────────────────────
+# An OWNING value built inside an expression and only LENT there has no name, so
+# nothing above can drop it: every drop in this file is keyed on an `IrLet`. The
+# shapes are ordinary —
+#
+#     RETURN (("-")->concat(digits))        a literal as the RECEIVER
+#     s->startsWith("--")                    a literal to a REFERENCE parameter
+#     makeName()->length()                   a call's result, used and gone
+#
+# — and C++ destroys each at the end of its full expression without being asked.
+#
+# WHAT IS A TEMPORARY. A FRESH owning value (not a read of something that already
+# has an owner) sitting in a position that BORROWS it. The positions are a closed
+# list, and each is a rule the compiler already holds:
+#
+#     IrCall.recv                the receiver is borrowed for the call
+#     IrCall.args / IrCreate.args   when the callee's PARAMETER does not own
+#                                (`shape_queries.arg_borrowed` — the same `owns`
+#                                stamp `arg_moved_names` reads for a named local)
+#     IrGetPointee / IrAddressOf the node IS "an owner, lent as a pointer"
+#     IrStatusLit.msg, IrAssert.message, IrPanic.args
+#                                a message is copied out of, never kept (Brian,
+#                                2026-10-13)
+#     IrExprStmt.expr            a result nobody took
+#
+# EVERYWHERE ELSE IS "NOT OURS TO DROP" — an initializer, an assigned or returned
+# value, an owning argument, an array element, and every position this list does
+# not name. (An array literal's elements but the last are HELD — `_holds` — named
+# and in the statement's pad, never in a `temp_drops`: the array owns them on the
+# normal path, and nothing does if a later element unwinds.) That default is deliberate and it is the same one the rest of the
+# file takes: a temporary missed here LEAKS; one dropped that something else also
+# owns is a DOUBLE FREE. Only the first is survivable, so only a position known to
+# borrow yields a drop.
+#
+# ORDER. Creation order is evaluation order — a node's operands before the node,
+# fields in declaration order (`recv` before `args`) — and the drops are its
+# reverse, as for a scope.
+#
+# A LAMBDA is a barrier: a temporary inside its body belongs to the call that runs
+# the body, not to the statement that merely builds the closure. Its block body is
+# walked as a body of its own (`_map_lambdas`); an EXPRESSION-bodied lambda's
+# temporaries are not stamped yet (a leak, and a short list — see the audit).
+_NOT_FRESH = tuple(
+    c
+    for c in (
+        getattr(ir, n, None)
+        for n in (
+            "IrVarRef",
+            "IrFieldRead",
+            "IrSelf",
+            "IrIndex",
+            "IrMultiIndex",
+            "IrProvenReadAt",
+            "IrProvenWriteAt",
+            "IrElementRef",
+            "IrPipeRead",
+            "IrNone",
+            "IrLambda",
+        )
+    )
+    if c is not None
+)
+
+# Statements whose own expression fields are evaluated on a path that never
+# reaches "after the statement": the message is built, then the frame unwinds.
+# Their temporaries are the PAD's alone.
+_NO_NORMAL_PATH = (ir.IrPanic, ir.IrAssert)
+
+
+def _is_message_read(e) -> bool:
+    """`$!`: a STATUS message read. Unlike a value slot, which the pipe temp owns, it
+    BUILDS a String at the read (C++ `_string_from_utf8(…message)`, LLVM a heap String),
+    so it is a fresh owner like a call result (translate request pipe_message_temp)."""
+    return isinstance(e, ir.IrPipeRead) and e.slot_kind is ir.PipeSlotKind.STATUS_MSG
+
+
+def _is_fresh_owner(e) -> bool:
+    return (
+        isinstance(e, ir.IrExpr)
+        and (not isinstance(e, _NOT_FRESH) or _is_message_read(e))
+        and getattr(e, "value_shape", None) is ValueShape.OWNING
+        and is_owning_handle(getattr(e, "type", None))
+    )
+
+
+def _lends(parent, fname: str, i, idx) -> bool:
+    """Does `parent` only BORROW the value in its field `fname` (element `i`)?"""
+    if isinstance(parent, ir.IrCall):
+        if fname == "recv":
+            return True
+        return fname == "args" and arg_borrowed(parent, i, idx)
+    if isinstance(parent, ir.IrCreate):
+        return fname == "args" and arg_borrowed(parent, i, idx)
+    if isinstance(parent, (ir.IrGetPointee, ir.IrAddressOf)):
+        return fname == "inner"
+    if isinstance(parent, ir.IrStatusLit):
+        # A LITERAL message builds no String on either backend: LLVM copies the
+        # constant's bytes into the STATUS's inline field, C++ passes it as a
+        # `const char*` (`_STATUS_FAILURE`). Nothing exists to drop, so it is no
+        # temporary (Brian, 2026-10-13; translate request status_message_stamps).
+        # A computed message (a call, a `format`) is one, and keeps its stamps.
+        # `FAILURE($!)` RELAYS the message: both backends copy its 128 bytes into the new
+        # STATUS and build no String, so a bare `$!` there is no temporary either.
+        return (
+            fname == "msg"
+            and not isinstance(parent.msg, ir.IrStringLit)
+            and not _is_message_read(parent.msg)
+        )
+    return False
+
+
+def _root_lends(stmt, fname: str) -> bool:
+    """The same question for a statement's own expression field."""
+    return (
+        (isinstance(stmt, ir.IrExprStmt) and fname == "expr")
+        or (isinstance(stmt, ir.IrAssert) and fname == "message")
+        or (isinstance(stmt, ir.IrPanic) and fname == "args")
+    )
+
+
+def _holds(parent, fname: str, i, n: int) -> bool:
+    """Is element `i` of `parent`'s field `fname` (of `n`) owned by NOBODY while
+    later work in the same expression can still unwind? An array literal's
+    elements are, all but the last: each moves into the array, but the array is
+    not built until the last one is (translate request array_literal_unwind,
+    2026-10-28). The last is built at the point the literal completes, so nothing
+    after it can strand it."""
+    return isinstance(parent, ir.IrArrayLit) and fname == "elements" and i < n - 1
+
+
+def _name_temps(e, lent: bool, ctx, made: list, held: bool = False):
+    """`e` with every temporary in its subtree named, in creation order; each one is
+    appended to `made` as `(IrDrop, on_normal_path)`. Identity-preserving: an
+    expression holding no temporary comes back as the same object.
+
+    A HELD value (`_holds`) is named the same way, but it is dropped only if the
+    expression unwinds: on the normal path it has an owner by the time the
+    expression ends, so no `temp_drops` names it."""
+    if isinstance(e, ir.IrLambda) or not isinstance(e, ir.IrExpr):
+        return e
+    edits = {}
+    for f in fields_of(e):
+        v = getattr(e, f.name)
+        if isinstance(v, ir.IrExpr):
+            nv = _name_temps(v, _lends(e, f.name, None, ctx.idx), ctx, made)
+            if nv is not v:
+                edits[f.name] = nv
+        elif isinstance(v, tuple) and v and isinstance(v[0], ir.IrExpr):
+            nv = tuple(
+                _name_temps(
+                    x, _lends(e, f.name, i, ctx.idx), ctx, made, _holds(e, f.name, i, len(v))
+                )
+                for i, x in enumerate(v)
+            )
+            if any(a is not b for a, b in zip(nv, v)):
+                edits[f.name] = nv
+    if (lent or held) and _is_fresh_owner(e):
+        name = f"$t{ctx.temps}"
+        ctx.temps += 1
+        made.append((_drop(name, e.type, e.span), lent))  # a temporary is a fresh owner
+        edits["temp"] = name
+    return dc.replace(e, **edits) if edits else e
+
+
+def _stamp_root(e, lent: bool, ctx, temps: list, normal: bool):
+    """One FULL EXPRESSION: name its temporaries and, on the normal path, hang
+    their drops on the root in reverse creation order. Every one of them, held
+    or lent, is a row of the statement's pad (`temps`)."""
+    made: list = []
+    e = _name_temps(e, lent, ctx, made)
+    if not made:
+        return e
+    temps.extend(d for d, _ in made)
+    ends = tuple(reversed([d for d, on_normal in made if on_normal]))
+    return dc.replace(e, temp_drops=ends) if normal and ends else e
+
+
+def _stamp_temps(node, ctx, temps: list, stmt=None):
+    """`node` (a statement, or a clause/arm/slot record inside one) with every one
+    of its OWN full expressions stamped. Generic over dataclass fields for the
+    reason `_map_lambdas` is; STOPS at nested statements — a body is a scope of its
+    own and its statements are stamped when the walk reaches them."""
+    stmt = node if stmt is None else stmt
+    normal = not isinstance(stmt, _NO_NORMAL_PATH)
+    edits = {}
+    for f in fields_of(node):
+        v = getattr(node, f.name)
+        if isinstance(v, ir.IrExpr):
+            nv = _stamp_root(v, node is stmt and _root_lends(stmt, f.name), ctx, temps, normal)
+        elif isinstance(v, tuple) and v and not isinstance(v[0], ir.IrStmt):
+            nv = tuple(
+                _stamp_root(x, node is stmt and _root_lends(stmt, f.name), ctx, temps, normal)
+                if isinstance(x, ir.IrExpr)
+                else (
+                    _stamp_temps(x, ctx, temps, stmt)
+                    if is_dataclass(x)
+                    and type(x).__name__.startswith("Ir")
+                    and not isinstance(x, (ir.IrStmt, ir.IrCleanupPad))
+                    else x
+                )
+                for x in v
+            )
+            if not any(a is not b for a, b in zip(nv, v)):
+                nv = v
+        else:
+            continue
+        if nv is not v:
+            edits[f.name] = nv
+    return dc.replace(node, **edits) if edits else node
+
+
+def _clear_temps(node):
+    """The inverse of `_stamp_temps`, for the drop-free and pad-free views: every
+    `temp` / `temp_drops` under `node`'s own expressions back to unset."""
+
+    def clear(e):
+        if e.temp is not None or e.temp_drops:
+            return dc.replace(e, temp=None, temp_drops=())
+        return e
+
+    edits = {}
+    for f in fields_of(node):
+        v = getattr(node, f.name)
+        if isinstance(v, ir.IrExpr):
+            nv = map_exprs(v, clear)
+        elif isinstance(v, tuple) and v and not isinstance(v[0], ir.IrStmt):
+            nv = tuple(
+                map_exprs(x, clear)
+                if isinstance(x, ir.IrExpr)
+                else (
+                    _clear_temps(x)
+                    if is_dataclass(x)
+                    and type(x).__name__.startswith("Ir")
+                    and not isinstance(x, (ir.IrStmt, ir.IrCleanupPad))
+                    else x
+                )
+                for x in v
+            )
+            if not any(a is not b for a, b in zip(nv, v)):
+                nv = v
+        else:
+            continue
+        if nv is not v:
+            edits[f.name] = nv
+    return dc.replace(node, **edits) if edits else node
+
+
+def _pad_for(stack, ctx, temps=()) -> int | None:
+    """The `pad_id` for an exception raised at this point, or None when the unwinder
+    has nothing to do here.
+
+    Called AFTER the statement's own moves are noted: a local moved into the call that
+    raises is the callee's to drop, never the pad's. `returned_names` is deliberately
+    NOT excluded — a RETURN's value is still the frame's while its expression runs.
+
+    BORROWS STAY OUT. A `=@` drop is loan_flow's release marker, not a teardown; in a
+    pad it would make a borrow-only frame owe a landing pad with nothing to do, which
+    §4's filter says it must not.
+
+    Inside a TRY region the pad exists even when EMPTY — the RECOVER / FINALLY is the
+    work the unwinder has to do. Anywhere else, an empty set is None: a plain `call`."""
+    leaves = _frames_to_unwind(stack, _EXCEPTION)
+    live = [
+        (serial, let)
+        for i in leaves
+        for serial, let in zip(reversed(stack[i].decls), reversed(stack[i].lets))
+        if let.kind is not ir.AssignKind.REFBIND
+        and let.name not in ctx.moved
+        and _drops_for(let, ctx.moved, ctx.idx, let.span)
+    ]  # no marker: a pad has no work for one
+    lets = [let for _serial, let in live]
+    stop = stack[leaves[-1]] if leaves else None
+    in_try = stop is not None and stop.region.is_try_region
+    if not lets and not in_try and not temps:
+        return None
+    # Identity is the DECLARATION (its per-body serial), plus the frame the walk
+    # stopped at when that frame dispatches or belongs to another function. Equal
+    # key => same landing pad, exactly clang's dedup.
+    bound = (
+        stop.serial
+        if stop is not None and (stop.region.is_try_region or stop.region.is_ret_barrier)
+        else None
+    )
+    # A statement's TEMPORARIES are part of what an exception raised inside it
+    # owes, and they are the newest things alive, so they lead the row — reverse
+    # creation, then the locals as before. Their names are unique in the body, so a
+    # statement with temporaries never shares a pad; one without is keyed exactly
+    # as it always was.
+    key = (bound, tuple(serial for serial, _let in live), tuple(t.var for t in temps))
+    pad = ctx.pads.get(key)
+    if pad is None:
+        drops = tuple(reversed(temps)) + tuple(
+            d for let in lets for d in _drops_for(let, ctx.moved, ctx.idx, let.span)
+        )
+        h = stop.region.handler if (in_try and stop is not None) else None
+        pad = ir.IrCleanupPad(pad_id=len(ctx.pads), drops=drops)
+        if h is not None:
+            # A CATCH pad. Its drops are the TRY body's own locals (the walk stopped
+            # at the TRY), which die before a handler runs and before the exception
+            # moves on alike — so `handler_drops` is the same set, written out.
+            pad = dc.replace(
+                pad,
+                catches=h.catches,
+                handler_drops=drops,
+                on_no_match=h.on_no_match,
+                span=h.span,
+                catch_all=h.catch_all,
+            )
+        ctx.pads[key] = pad
+    return pad.pad_id
+
+
+def _rebuild_nested(s, fn):
+    """Return `s` with each of its nested scope-bodies mapped through `fn` (a
+    body-tuple → body-tuple transform). Optional bodies keep None as None (an
+    absent ELSE / default / finally is not an empty one). Leaf statements pass
+    through unchanged. Shared by both insert and strip so the node coverage lives
+    in one place.
+
+    EVERY path exits through `_map_lambdas`, because a lambda's block body is a
+    scope too and it hides in an EXPRESSION — `IrIf`'s clause conditions,
+    `IrLoop`'s iterable, `IrMatch`'s subject, a call argument. Handling only the
+    statement bodies would reach the scopes the parser indents and miss the ones a
+    lambda introduces."""
+
+    def opt(b, region=_PLAIN):
+        return None if b is None else fn(b, region)
+
+    if isinstance(s, ir.IrIf):
+        out = dc.replace(
+            s,
+            clauses=tuple(dc.replace(c, body=fn(c.body, _PLAIN)) for c in s.clauses),
+            else_body=opt(s.else_body),
+        )
+    elif isinstance(s, ir.IrPipeIf):
+        # The success arm owns the slots: the THEN, or the ELSE under `IF NOT`.
+        win = _PLAIN._replace(slot_lets=_slot_lets(s))
+        out = dc.replace(
+            s,
+            then_body=fn(s.then_body, _PLAIN if s.negated else win),
+            else_body=opt(s.else_body, win if s.negated else _PLAIN),
+        )
+    elif isinstance(s, ir.IrPipeWhile):
+        body_region = _LOOP if s.negated else _LOOP._replace(slot_lets=_slot_lets(s))
+        out = dc.replace(s, body=fn(s.body, body_region))
+    elif isinstance(s, ir.IrWhenImplements):
+        out = dc.replace(s, then_body=fn(s.then_body, _PLAIN), else_body=fn(s.else_body, _PLAIN))
+    elif isinstance(s, (ir.IrLoop, ir.IrNdForEach)):
+        # A loop body stops a bare BREAK and a bare CONTINUE, and carries the #69
+        # label a jump can name explicitly.
+        out = dc.replace(s, body=fn(s.body, _LOOP._replace(label=getattr(s, "label", None))))
+    elif isinstance(s, ir.IrParallel):
+        out = dc.replace(s, body=fn(s.body, _BARRIER))
+    elif isinstance(s, ir.IrBlock):
+        # A labelled BLOCK is a labelled-BREAK target but NOT a bare-break stop —
+        # `BREAK` with no label names a loop, never a block.
+        out = dc.replace(s, body=fn(s.body, _Region(label=getattr(s, "label", None))))
+    elif isinstance(s, ir.IrSynchronized):
+        held = _PLAIN._replace(slot_lets=(_lock_let(s),)) if s.sync_id is not None else _PLAIN
+        out = dc.replace(s, body=fn(s.body, held))
+    elif isinstance(s, (ir.IrConcurrent, ir.IrUnsafe)):
+        out = dc.replace(s, body=fn(s.body, _PLAIN))
+    elif isinstance(s, ir.IrMatch):
+        out = dc.replace(
+            s,
+            arms=tuple(dc.replace(a, body=fn(a.body, _PLAIN)) for a in s.arms),
+            default_body=opt(s.default_body),
+        )
+    elif isinstance(s, ir.IrTry):
+        # F4 — `IrRecover.bind_name` is NOT a frame local: `catch (E& name)` borrows
+        # the EH runtime's object and owes no teardown. It is a field on the clause,
+        # not an `IrLet` in the body, so it stays out of every frame by construction.
+        #
+        # All three bodies are `_TRY` regions: a pad inside one stops at the TRY.
+        # Only the BODY's catches with the RECOVERs; a stamped TRY says so.
+        out = dc.replace(
+            s,
+            body=fn(s.body, _TRY._replace(handler=_handler(s))),
+            catches=tuple(dc.replace(c, body=fn(c.body, _TRY)) for c in s.catches),
+            finally_body=opt(s.finally_body, _TRY),
+            catch_all=opt(s.catch_all, _TRY),
+        )
+    elif isinstance(s, (ir.IrSnapshot, ir.IrAssert, ir.IrUnreachable, ir.IrStacktrace)) and s.dump:
+        # The debug dump (snapshot-stacktrace-c-design §4.2) is a scope of its own: the
+        # Strings its calls build are temporaries it owes drops for, as any body does
+        # (Brian, 2026-11-12). It holds no jump, so a plain region.
+        out = dc.replace(s, dump=fn(s.dump, _PLAIN))
+    else:
+        out = s
+    return _map_lambdas(out, fn)
+
+
+def _handler(s) -> "_Handler | None":
+    """The catch facts of a stamped IrTry (None before `_insert_body` numbers it,
+    and on the strip / unstamp walks, which clear the number first)."""
+    if s.try_id is None or not (s.catches or s.catch_all is not None):
+        return None
+    return _Handler(
+        catches=tuple(
+            ir.IrCatchClause(
+                error_type=c.error_type,
+                try_id=s.try_id,
+                index=i,
+                name_hash=type_name_hash(c.error_type),
+            )
+            for i, c in enumerate(s.catches)
+        ),
+        on_no_match=s.pad_id,
+        span=s.catches[0].span if s.catches else s.span,
+        catch_all=s.catch_all is not None,
+    )
+
+
+def _owned_param_lets(params, span=None) -> list:
+    """An OWNED parameter (plain non-blittable) is a local of the callee:
+    it arrives owned and must be dropped at every exit unless it is moved on or
+    returned (param-modes Phase 2). Seeded as a synthetic declaration in the
+    method's outermost scope, so every exit, pad and move rule a local gets
+    applies to it unchanged. A `REFERENCE` parameter is a borrow: never.
+
+    `IrParam` carries no span of its own, so the declaration — and every drop
+    derived from it — is located at the METHOD that owns the parameter (`span`).
+    Without it the drop had an empty span, which the `.evir` span-completeness
+    gate rightly rejects."""
+    out = []
+    for p in params or ():
+        if getattr(p, "owns", False) and getattr(p, "ref_shape", None) in (None, RefShape.NONE):
+            out.append(
+                ir.IrLet(
+                    name=p.name,
+                    type=p.type,
+                    init=ir.IrVarRef(name=p.name, binding=ir.Binding.PARAM, type=p.type),
+                    span=getattr(p, "span", None) or span or ir.Span(),
+                )
+            )
+    return out
+
+
+def _insert_body(stmts, region=_PLAIN, stack=None, ctx=None, params=(), params_span=None) -> tuple:
+    """One scope. Emits the drops each TERMINATOR owes for the scopes it leaves,
+    then — unless the scope itself ends in a terminator — the textual-end drops for
+    what this scope declared, in reverse-declaration order.
+
+    The defaults make this callable on a bare body (the unit tests do). An EMPTY
+    method index is the honest default for a caller that has none: every callee
+    then fails to resolve, so `arg_moved_names` reports its arguments UNKNOWN and
+    the pass suppresses their drops — conservative, which is the safe direction."""
+    stack = [] if stack is None else stack
+    ctx = _Ctx({}) if ctx is None else ctx
+    ctx.frames += 1
+    frame = _Frame(region, ctx.frames)
+    for let in _owned_param_lets(params, params_span):
+        if _droppable(let) or _holds_objects(let, ctx.idx):
+            ctx.lets += 1
+            frame.lets.append(let)
+            frame.decls.append(ctx.lets)
+    for let in region.slot_lets:
+        ctx.moved.discard(let.name)  # each entry to the branch owns afresh
+        ctx.lets += 1
+        frame.lets.append(let)
+        frame.decls.append(ctx.lets)
+    stack = stack + [frame]
+    sub = lambda body, r: _insert_body(body, r, stack, ctx)  # noqa: E731
+    out: list = []
+    unwound_here = False
+    work = list(stmts or ())
+    while work:
+        s = work.pop(0)
+        # Linear scan: a move recorded HERE poisons every LATER exit, which is what
+        # makes a single pass leak-safe. Noted before the exit below so a RETURN
+        # whose own value expression moves a local sees that move.
+        ctx.note_moves(s)
+        # gh #483: a RETURN whose value reads what its exit drops is split into
+        # `_ev_ret<n> = value; RETURN (_ev_ret<n>)`, and both go round this loop as
+        # ordinary statements. Checked after its moves are noted, so a local the
+        # value moves out (and so is not dropped) does not force a split.
+        if isinstance(s, (ir.IrReturn, ir.IrMultiReturn)):
+            split = _split_return(stack, s, ctx)
+            if split:
+                work[:0] = [*split[0], split[1]]
+                continue
+        # A DECLARATION IS A FRESH BINDING. `moved` is keyed by name, so a local
+        # moved in one scope used to poison a SIBLING scope's own local of the same
+        # name — `int64 want` passed to `insert` in one loop left the next loop's
+        # `String want` without a drop (intKeyedDictSmoke). Whatever an earlier
+        # binding of this name did, this one starts owned.
+        if isinstance(s, ir.IrLet):
+            ctx.moved.discard(s.name)
+        # `IF NOT call() THEN {…}` with no ELSE: SUCCESS is the implicit arm, and an
+        # owned slot is dropped there, so it gets a body (`_strip_body` turns a
+        # drops-only body back into None for the C++ view).
+        if isinstance(s, ir.IrPipeIf) and s.negated and s.else_body is None and any(s.slot_owns):
+            s = dc.replace(s, else_body=())
+        # THE UNWIND STAMP — before recursing, so a compound statement's pad covers
+        # its own expressions (a condition, an iterable) in the scope they run in.
+        # `IrUnreachable` aborts without unwinding; an `IrDrop` is never input here.
+        if isinstance(s, ir.IrStmt) and not isinstance(s, ir.IrUnreachable):
+            # The statement's own temporaries first: they are in its pad.
+            temps: list = []
+            s = _stamp_temps(s, ctx, temps)
+            pid = _pad_for(stack, ctx, tuple(temps))
+            if pid is not None:
+                s = dc.replace(s, pad_id=pid)
+        if isinstance(s, ir.IrTry):
+            # Numbered after its own stamp, so `on_no_match` (its pad_id) is known
+            # when `_rebuild_nested` hands its body the handler.
+            s = dc.replace(s, try_id=ctx.tries)
+            ctx.tries += 1
+        if isinstance(s, ir.IrSynchronized):
+            # Numbered after its own stamp: the block's pad covers evaluating the
+            # mutex, before the lock is held, so it owes no release.
+            s = dc.replace(s, sync_id=ctx.syncs)
+            ctx.syncs += 1
+        if isinstance(s, _TERMINATORS):
+            leaves = _frames_to_unwind(stack, s)
+            out.extend(_exit_drops(stack, s, ctx, leaves))
+            out.append(_rebuild_nested(s, sub))
+            # Did THAT terminator carry THIS frame's set? Only then may the
+            # textual-end copy be suppressed. See the note below.
+            unwound_here = (len(stack) - 1) in leaves
+            continue
+        unwound_here = False
+        if isinstance(s, _BRANCHING):
+            s = _insert_branching(s, stack, ctx)
+        else:
+            s = _rebuild_nested(s, sub)
+        out.append(s)
+        if isinstance(s, ir.IrPipeWhile) and s.negated:
+            # `WHILE NOT call()` EXITS on success: no branch can bind the value, so
+            # it is dropped as the loop ends. A BREAK leaves on FAILURE, where the
+            # slot is EMPTY and its drop is the null check's no-op.
+            for let in _slot_lets(s):
+                out.extend(_drops_for(let, ctx.moved, ctx.idx, s.span))
+        if isinstance(s, ir.IrLet) and (
+            _droppable(s) or _holds_objects(s, ctx.idx) or _marks_scope(s, ctx)
+        ):
+            ctx.lets += 1
+            frame.lets.append(s)
+            frame.decls.append(ctx.lets)
+    # TRAILING SUPPRESSION (Brian, 2026-08-23), reproduced rather than reinvented:
+    # keyed on "this scope ENDS in a terminator", never on "a drop follows a return
+    # somewhere" — a drop after an IF that merely CONTAINS a return is still
+    # reachable on the fall-through path and must stay.
+    #
+    # SHARPENED to "ends in a terminator THAT UNWOUND THIS FRAME". The weaker test
+    # deleted drops outright: a scope ending in `PANIC` (which carries no drops —
+    # the landing pad owns that edge) or in a jump whose label is not on the stack
+    # unwinds NOTHING, so suppressing there removes the only copy. Measured on the
+    # kernel: 91 owning locals lost their drop entirely, which is a LEAK, and the
+    # audit's `droppable_never_dropped` went 0 -> 91 saying exactly that. The
+    # suppression is correct ONLY because the exit emitted this frame's set; the
+    # condition must therefore test that it did, not merely that a terminator sits
+    # there. (This is why translate's own EARLY_EXITS triple excludes IrPanic.)
+    if not unwound_here:
+        for let in reversed(frame.lets):
+            # MOVE-OUT EXCLUSION APPLIES HERE TOO. It did not until 2026-08-26,
+            # and the omission was a DOUBLE FREE: a local moved into a `CREATE`
+            # that then falls off the end of its scope was dropped anyway, by the
+            # owner that no longer owned it.
+            #
+            # It hid because the kernel's move-outs almost all RETURN, so the
+            # scope ends in a terminator, trailing suppression removes this copy,
+            # and the exit path — which DID filter — was the only one that ran.
+            # A method that moves and then simply ends had no such cover.
+            #
+            # Borrows are exempt for the same reason as at an exit: a `=@` owns
+            # nothing, cannot be moved, and its drop is loan_flow's release marker.
+            if let.kind is not ir.AssignKind.REFBIND and let.name in ctx.moved:
+                continue
+            out.extend(_drops_for(let, ctx.moved, ctx.idx, let.span, _marks_scope(let, ctx)))
+    return tuple(out)
+
+
+# PATH-SENSITIVE MOVES AT A BRANCH (2026-09-28). `ctx.moved` used to accumulate
+# linearly across a whole body, so a local moved on ONE arm lost its drop on EVERY
+# path — `r1` moved into `CREATE ResolvedDep(..)` then RETURNed on the success arm
+# leaked on the fall-through. That is a leak under LLVM, and for the reference walk
+# an owner with no end to compare against. Each arm now starts from the moves made
+# BEFORE the branch; only arms that FALL THROUGH reach the join; and a local moved
+# on some falling-through arms but not others is dropped at the end of each arm
+# that kept it. After the join it may have been moved, so it is dead anyway —
+# dropping it early on the arms that still own it is exact, and needs no runtime
+# drop flag. Loops and TRY keep the linear rule (a move inside them stays
+# conservative: a possible leak, never a double free).
+_BRANCHING = (ir.IrIf, ir.IrPipeIf, ir.IrMatch, ir.IrWhenImplements)
+
+
+def _falls_through(body) -> bool:
+    """False when the arm's last statement leaves it (RETURN / BREAK / CONTINUE /
+    PANIC / UNREACHABLE) — that arm never reaches the join."""
+    return not (body and isinstance(body[-1], _TERMINATORS))
+
+
+def _has_implicit_arm(s) -> bool:
+    """An IF / pipe-IF with no ELSE, or a MATCH with no DEFAULT, also reaches the
+    join WITHOUT running any arm."""
+    if isinstance(s, (ir.IrIf, ir.IrPipeIf)):
+        return s.else_body is None
+    if isinstance(s, ir.IrMatch):
+        return s.default_body is None
+    return False
+
+
+def _insert_branching(s, stack, ctx):
+    pre = set(ctx.moved)
+    arms: list = []  # [result tuple, moved set, is_arm]
+
+    def run(body, region):
+        if region.is_ret_barrier:  # a lambda body in a condition: not an arm
+            res = _insert_body(body, region, stack, ctx)
+            arms.append([res, None, False])
+            return res
+        ctx.moved = set(pre)
+        res = _insert_body(body, region, stack, ctx)
+        arms.append([res, set(ctx.moved), True])
+        return res
+
+    _rebuild_nested(s, run)
+    joins = [m for res, m, is_arm in arms if is_arm and _falls_through(res)]
+    if _has_implicit_arm(s):
+        joins.append(set(pre))
+    if not joins:  # every arm leaves: the join is unreachable
+        ctx.moved = pre.union(*[m for _r, m, a in arms if a])
+        joined_all = ctx.moved
+    else:
+        joined_all = set().union(*joins)
+        ctx.moved = joined_all
+    # Locals of an ENCLOSING scope moved on some falling-through arms only — a
+    # whole local, or one object held in a stack struct's field (`d.name`).
+    outer = {
+        let.name: let for fr in stack for let in fr.lets if let.kind is not ir.AssignKind.REFBIND
+    }
+    paths = {
+        p: (t, let.span)
+        for let in outer.values()
+        if not _droppable(let)
+        for p, t in _owned_paths(let.name, let.type, ctx.idx)
+    }
+    conditional = {n for n in joined_all - pre if n in outer or n in paths} if joins else set()
+
+    def owed_drops(names, kept_moved):
+        """The drops an arm owes for `names` it did NOT move: a whole local, the
+        objects a whole stack struct still holds, or one field's object."""
+        out: list = []
+        for n in sorted(names):
+            if n in kept_moved:
+                continue
+            if n in outer:
+                out.extend(
+                    _drops_for(
+                        outer[n], kept_moved, ctx.idx, outer[n].span, _marks_scope(outer[n], ctx)
+                    )
+                )
+            elif n.split(".", 1)[0] not in names or n.split(".", 1)[0] in kept_moved:
+                t, span = paths[n]
+                out.append(_drop(n, t, span))
+        return tuple(out)
+
+    it = iter(arms)
+
+    def replay(body, region):
+        res, moved, is_arm = next(it)
+        if not is_arm or not _falls_through(res):
+            return res
+        return res + owed_drops(conditional, moved)
+
+    out = _rebuild_nested(s, replay)
+    # The IMPLICIT arm (an IF / pipe-IF with no ELSE, a MATCH with no DEFAULT)
+    # reaches the join too, still owning everything it did before the branch. A
+    # conditional move therefore owes its drops THERE as well, and that path has
+    # no body to put them in — so it gets one, holding only those drops.
+    # `_strip_body` turns a drops-only body back into None, so the C++ backend's
+    # view is unchanged.
+    drops = owed_drops({n for n in conditional if n not in pre}, pre)
+    if _has_implicit_arm(s) and drops:
+        if isinstance(out, ir.IrMatch):
+            out = dc.replace(out, default_body=drops)
+        else:
+            out = dc.replace(out, else_body=drops)
+    return out
+
+
+def _strip_body(stmts, region=None) -> tuple:
+    """The inverse of `_insert_body`: drop every IrDrop node, recursing into nested
+    scopes. Leaves the body structurally identical to its pre-insertion form. Takes
+    `region` only to share `_rebuild_nested`'s callback shape with insert — the
+    node coverage must never fork between the two directions."""
+    out: list = []
+    for s in stmts or ():
+        if isinstance(s, (ir.IrDrop, ir.IrSynchRelease)):
+            continue
+        if isinstance(s, ir.IrStmt) and s.pad_id is not None:
+            s = dc.replace(s, pad_id=None)  # the unwind stamp goes with the drops
+        if isinstance(s, ir.IrTry) and s.try_id is not None:
+            s = dc.replace(s, try_id=None)  # ... and the TRY's number with the pads
+        if isinstance(s, ir.IrSynchronized) and s.sync_id is not None:
+            s = dc.replace(s, sync_id=None)  # ... and the block's, with its releases
+        s = _clear_temps(s)  # ...and so do the temporaries
+        out.append(_undo_synth_arm(s, _rebuild_nested(s, _strip_body)))
+    return tuple(out)
+
+
+def _undo_synth_arm(before, after):
+    """An ELSE / DEFAULT holding ONLY drops was synthesized by `_insert_branching`
+    for a conditional move on the implicit arm; it had no body in the source, so
+    stripping returns it to None. Source cannot produce a drops-only body."""
+    if isinstance(before, (ir.IrIf, ir.IrPipeIf)):
+        eb = before.else_body
+        if eb and all(isinstance(x, ir.IrDrop) for x in eb):
+            return dc.replace(after, else_body=None)
+    elif isinstance(before, ir.IrMatch):
+        db = before.default_body
+        if db and all(isinstance(x, ir.IrDrop) for x in db):
+            return dc.replace(after, default_body=None)
+    return after
+
+
+def _map_module_bodies(module: "IrModule", fn) -> "IrModule":
+    """Map every body through `fn(body, declaration)`, which returns `(body, pads)`
+    (the declaration is None for a class CLEANUP block; insert reads its owned
+    parameters from it, strip and unstamp ignore it); the pads land on the
+    body's carrier. Strip returns `()`, so clearing the table rides on the SAME walk
+    that clears the drops — one edit, both directions, never split."""
+
+    def carry(node):
+        body, pads = fn(node.body, node)
+        return dc.replace(node, body=body, cleanup_pads=pads)
+
+    new_classes = []
+    for c in module.classes:
+        cleanup, cleanup_pads = fn(c.cleanup, None)
+        new_classes.append(
+            dc.replace(
+                c,
+                init=carry(c.init) if c.init is not None else None,
+                extra_inits=tuple(carry(ii) for ii in c.extra_inits),
+                methods=tuple(carry(m) for m in c.methods),
+                cleanup=cleanup,
+                cleanup_pads=cleanup_pads,
+            )
+        )
+    # NAMESPACE free functions and CONVERSIONS operator/helper bodies are method
+    # bodies too, and were reached by neither direction until 2026-08-24 — an owning
+    # local in `HexCodec.encode` or a `TextConverter` operator got no drop at all.
+    #
+    # Extending INSERT and STRIP together is what makes this safe: they share this
+    # function, and `kernel_emit` reads namespace/conversion bodies off the STRIPPED
+    # module, so a one-sided extension leaks a stray `#line` + blank per drop into
+    # the emitted headers. One edit, both directions, never split.
+    new_ns = tuple(
+        dc.replace(n, methods=tuple(carry(m) for m in n.methods))
+        for n in (getattr(module, "namespaces", ()) or ())
+    )
+    new_cv = tuple(
+        dc.replace(
+            cv,
+            operators=tuple(carry(o) for o in (cv.operators or ())),
+            helpers=tuple(carry(h) for h in (cv.helpers or ())),
+        )
+        for cv in (getattr(module, "conversions", ()) or ())
+    )
+    # The program entry is a body too (translate request entry_main): its drops and
+    # pads are stamped, and cleared, exactly as a method's.
+    main = getattr(module, "main", None)
+    # So is a raw thread's C entry (§12.3), the same shape.
+    thread_entry = getattr(module, "thread_entry", None)
+    return dc.replace(
+        module,
+        classes=tuple(new_classes),
+        namespaces=new_ns,
+        conversions=new_cv,
+        main=carry(main) if main is not None else None,
+        thread_entry=carry(thread_entry) if thread_entry is not None else None,
+    )
+
+
+def insert_module_drops(module: "IrModule", deps: tuple = ()) -> "IrModule":
+    """Return `module` with IrDrop scope-exit markers inserted into every INIT /
+    method / cleanup body of every class (for verify's loan-release + V3 RAII).
+
+    DEPS ARE PART OF THE INDEX, and leaving them out was a leak (2026-09-22).
+    `arg_moved_names` resolves a CREATE through this index and, finding nothing,
+    returns "no verdict" — which `_Ctx.note_moves` must read as POSSIBLY MOVED,
+    so the argument's drop is suppressed. Inside a module that is not the kernel
+    that hit EVERY kernel CREATE: `CREATE String(orig)` over
+    `INIT(REFERENCE char32[])` COPIES its argument, `orig` is still owned by the
+    frame, and its teardown was dropped on the floor. Measured over the corpus:
+    90 `droppable_never_dropped` rows, ALL of them in smokes, ZERO in the kernel
+    — the kernel's own classes are in its own module, so it was the one build
+    where the lookup could succeed.
+
+    The analyzer has always known this. `analyze/callsite_conformance.py` checks
+    every CREATE against its INIT — name, arity, argument types — with
+    `dep_programs` in its index. This pass simply was not handed the same deps,
+    two stages later, and guessed where it could have looked."""
+    idx = index_methods((module, *deps))
+
+    # A FRESH `_Ctx` per body: `moved` is method-scoped, so one body's transfers
+    # must not suppress another body's drops — and the pad table is per body too.
+    def one(body, node=None):
+        ctx = _Ctx(idx)
+        ctx.lent = _lent_values(body)
+        out = _insert_body(
+            body,
+            _PLAIN,
+            [],
+            ctx,
+            params=getattr(node, "params", ()) or (),
+            params_span=getattr(node, "span", None),
+        )
+        return out, tuple(ctx.pads.values())
+
+    return _map_module_bodies(module, one)
+
+
+def strip_module_drops(module: "IrModule") -> "IrModule":
+    """Return `module` with every IrDrop removed — the V2-emit view. build_ir
+    inserts drops (verify consumes them); the V2 C++ emitter has no use for them
+    (clang's destructors do RAII), so it renders a drop-free module → emit stays
+    byte-identical. When V3/LLVM lands, emit consumes the drops instead of
+    stripping them."""
+    return _map_module_bodies(module, lambda body, _node: (_strip_body(body), ()))
+
+
+def unstamp_module_pads(module: "IrModule") -> "IrModule":
+    """The C++ backend's view (2026-09-28): KEEP every IrDrop — the emitter
+    renders each as a `// IrDrop <name>` comment so the drop set can be counted
+    and reviewed in the emitted C++ — but clear the unwind-pad stamps
+    (`pad_id`, `cleanup_pads`), which only an LLVM backend consumes; clang's
+    exception tables already own that edge."""
+    return _map_module_bodies(module, lambda body, _node: (_unstamp_body(body), ()))
+
+
+def _unstamp_body(stmts, region=None) -> tuple:
+    out: list = []
+    for s in stmts or ():
+        if isinstance(s, ir.IrStmt) and not isinstance(s, ir.IrDrop) and s.pad_id is not None:
+            s = dc.replace(s, pad_id=None)
+        if isinstance(s, ir.IrTry) and s.try_id is not None:
+            s = dc.replace(s, try_id=None)
+        if not isinstance(s, ir.IrDrop):
+            s = _clear_temps(s)
+        out.append(s if isinstance(s, ir.IrDrop) else _rebuild_nested(s, _unstamp_body))
+    return tuple(out)

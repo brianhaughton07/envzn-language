@@ -1,0 +1,15 @@
+# epm selftest build-words test_data/build_words ./alpha one/ ../x test tests alpha beta envzn one nosuch foo.ev
+./alpha: path
+one/: path
+../x: path
+test: test
+tests: test
+alpha: ambiguous (folder ./alpha and alpha-workspace.json)
+beta: workspace beta-workspace.json
+envzn: workspace envzn-workspace.json
+one: module
+nosuch: module
+foo.ev: module
+# epm selftest build-words test_data/build_words/one alpha beta
+alpha: workspace alpha-workspace.json
+beta: workspace beta-workspace.json

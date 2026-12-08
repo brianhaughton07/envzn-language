@@ -1,0 +1,3479 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Main IMPLEMENTS TaskStarterWithOptions OF EpmOptions {
+
+    // ── Build command ────────────────────────────────────────────────────────────
+    //
+    //   epm build [--dev|--prod|--optimized] [--emit=cxx|llvm] [<target>…]   module folders or .ev files
+    //   epm build test                        this module's ./tests folder
+    //   epm build <workspace>                 every member of <workspace>-workspace.json
+    //
+    // A workspace word (`epm build envzn`, design §20; it replaced `--all
+    // [--workspace]`) is the answer to "rebuild everything after a git pull or an
+    // accidental `rm -rf`" — the job the per-module Makefile targets used to do
+    // (design §3.1a). It NEVER builds the toolchain: the kernel, Networking and
+    // epm are `make bootstrap`'s, always, because epm links the first two and so
+    // cannot build them. Rebuilding the world is two commands, and that is the
+    // toolchain/package split made visible:
+    //
+    //     make bootstrap && epm build envzn
+    /// A C library changed since ./install.sh recorded it (`brew upgrade`): a WARNING,
+    /// printed once per `epm build`, never a failure (Brian, 2026-10-20). The same check
+    /// make's `[tool   ]` step runs: epm/tools/lib_versions.py over build/libraries.mk.
+    METHOD warnChangedLibraries(REFERENCE String selfPath) RETURNS boolean {
+        Toolchain tc := CREATE Toolchain()
+        String evbuild := tc->findEvbuild(selfPath)
+        IF evbuild->length() == 0 THEN { RETURN (FALSE) }
+        Path tools := CREATE Path(evbuild)
+        Path root := tools->parent()->parent()->parent()
+        String[] a
+        a[a.length] := tools->parent()->join("lib_versions.py")->toString()
+        a[a.length] := "check"
+        a[a.length] := root->join("build")->join("libraries.mk")->toString()
+        ProcessResult r = Process->run("python3", a)
+        IF r.out->length() > 0 THEN { Stdio->print(r.out) }
+        RETURN (r.out->length() > 0)
+    }
+
+    METHOD runBuild(REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 0
+        $? = warnChangedLibraries(selfPath)
+        // The options are declared in epm.json; the notes on what each is for:
+        //
+        // `--verbose` shows the compiler's own [clang] command lines, for every
+        // dependency as well as the module itself. By default they are hidden:
+        // they are transparency output aimed at a compiler developer (#34 Layer
+        // C), and two ~300-character lines per target is not what a package
+        // manager should put in front of someone running `epm build`.
+        //
+        // Errors and warnings are NEVER hidden. The compiler puts its [clang]
+        // echo and "build successful" on STDOUT and everything diagnostic on
+        // STDERR, so the split is exactly stdout-is-noise / stderr-is-signal.
+        // `--force` rebuilds everything this invocation touches, skipping BOTH
+        // staleness layers — the compiler's whole-module gate and epm's own
+        // per-object one. It exists because a timestamp can lie: a clock skew, a
+        // restored file, a header edited by a tool that preserves mtimes. When
+        // the answer looks wrong, the useful escape is one that trusts nothing,
+        // not one that re-asks the same question.
+        // Forwarded to the compiler's EMIT, not to a compile flag. It is
+        // here rather than in the profile because the two are orthogonal:
+        // a build can be prod AND no-inline, and run_inline_tests.sh asks
+        // for exactly one axis at a time.
+        // Forwarded to the compiler, never assumed. It suppresses info and
+        // warning output, which is the developer's call to make and not
+        // epm's — epm passing it unconditionally is what silently hid every
+        // compiler warning in every build that went through it.
+        // `--jobs N` builds independent workspace members concurrently. Default 1
+        // — the serial path is unchanged and stays the default, because a build
+        // system that reorders work by default is one whose output you cannot
+        // trust to be the same twice. Opt in, and even then the TRANSCRIPT is
+        // identical: workers capture, the scheduler prints in member order.
+        // The PROFILE, spelled the same word it is spelled everywhere else.
+        // A module a developer is working on defaults to `dev` (-g); the
+        // toolchain and the test harnesses want `prod` (-O3 -march=native)
+        // and say so. Nothing is inferred from where a file happens to live.
+        // Optimised code, DEBUG semantics — what a test corpus wants. See
+        // isReleasePosture for why these are two questions and not one.
+
+        IF options.explain THEN {
+            Stdio->printline("epm build: --explain is reserved for future use")
+            code = 0
+            RETURN (code)
+        }
+
+        int32 profiles = 0
+        IF options.dev THEN { profiles = profiles + 1 }
+        IF options.prod THEN { profiles = profiles + 1 }
+        IF options.optimized THEN { profiles = profiles + 1 }
+        IF profiles > 1 THEN {
+            Stdio->printline("epm build: choose one of --dev, --prod or --optimized")
+            code = 2
+            RETURN (code)
+        }
+        String variant := "dev"
+        IF options.prod THEN { variant := "prod" }
+        ELSE IF options.optimized THEN { variant := "optimized" }
+
+        // The emitter, checked against the one that built lib/ before anything
+        // is compiled: a mixed build can start nowhere else (LLVM L3).
+        String emit := emitName(options.emit)
+        IF refuseEmitMismatch("build", emit, selfPath) THEN {
+            code = 1
+            RETURN (code)
+        }
+
+        // Never forwarded to evc, whose `--debug` means instrumentation, not a
+        // debugger (design §5, C11). Accepted now so the spelling is reserved.
+        IF options.debug THEN {
+            Stdio->printlineErr("epm: --debug is reserved for the debugger (DESIGN_QUEUE #61) and does nothing yet")
+        }
+        IF options.profiler THEN {
+            Stdio->printlineErr("epm: --profiler is reserved for the profiler (DESIGN_QUEUE #62) and does nothing yet")
+        }
+
+        boolean verbose = options.verbose
+        boolean force = options.force
+        boolean noInline = options.noInline
+        boolean quiet = options.quiet
+        int64 jobs = options.jobs
+
+        // Each word is classified once, up front (design §20.2), so the one
+        // refusal a word can earn — ambiguous, exit 2 — comes before the
+        // `[tool]` line and before anything is built.
+        String[] words
+        boolean[] isWorkspace
+        FOR t = 0 UNTIL options.targets.length {
+            REFERENCE String target =@ options.targets[t]
+            // An EMPTY word is dropped — a shell passes one for an unset
+            // `"$mode"` (run_inline_tests.sh does), and it is never a folder
+            // anyone meant.
+            IF target->length() == 0 THEN { CONTINUE }
+            WordKind kind = BuildWord.classify(target, ".")
+            MATCH kind {
+                WHEN wordAMBIGUOUS: {
+                    Stdio->printline(BuildWord.ambiguityMessage("build", target))
+                    code = 2
+                    RETURN (code)
+                }
+                // `test` names THIS module's ./tests folder, which is itself a
+                // module — its own manifest and Main.ev, already declaring its
+                // parent and evTest as dependencies. So this is `epm build
+                // ./tests` under a name that reads right, and the resolver
+                // orders it for free. Both spellings: the folder is `tests/`, so
+                // the plural is at least as natural to type as the singular.
+                WHEN wordTEST: {
+                    words[words.length] := "./tests"
+                    isWorkspace[isWorkspace.length] = FALSE
+                }
+                // A workspace word builds every member of `<word>-workspace.json`
+                // (it replaced two removed flags, design §20 W1).
+                WHEN wordWORKSPACE: {
+                    words[words.length] := DUPLICATE target
+                    isWorkspace[isWorkspace.length] = TRUE
+                }
+                WHEN wordPATH: {
+                    words[words.length] := DUPLICATE target
+                    isWorkspace[isWorkspace.length] = FALSE
+                }
+                WHEN wordMODULE: {
+                    words[words.length] := DUPLICATE target
+                    isWorkspace[isWorkspace.length] = FALSE
+                }
+            }
+        }
+        IF words.length == 0 THEN {
+            words[words.length] := "."
+            isWorkspace[isWorkspace.length] = FALSE
+        }
+
+        // Once per invocation, after every refusal and before any progress line
+        // — never per module or per worker (design §23.3). The folder it reads
+        // the toolchain from is the first module word, or `.` when every word
+        // is a workspace.
+        IF NOT quiet THEN {
+            String toolFolder = "."
+            FOR k = 0 UNTIL words.length {
+                IF NOT isWorkspace[k] THEN {
+                    toolFolder := DUPLICATE words[k]
+                    BREAK
+                }
+            }
+            Stdio->printline(toolLine(toolFolder, variant, emit, selfPath))
+        }
+
+        // One ledger across every word, so `epm build envzn finance` builds a
+        // shared dependency once, and `epm build envzn Json` builds Json once.
+        BuildLedger ledger := CREATE()
+        FOR k = 0 UNTIL words.length {
+            IF isWorkspace[k] THEN {
+                code = buildWorkspace(words[k], variant, verbose, force, noInline, emit, quiet, jobs, selfPath, ledger)
+            }
+            ELSE IF isSingleFileTarget(words[k]) THEN {
+                code = buildSingleTarget(words[k], variant, verbose, noInline, emit, quiet, force,
+                                         options.entry, selfPath)
+            }
+            // A folder with no manifest is not an empty module, it is a wrong
+            // path — refuse it here rather than let buildTarget report a
+            // successful build of nothing (gh #294).
+            ELSE IF manifestMissing("build", words[k]) THEN {
+                code = 1
+                RETURN (code)
+            }
+            ELSE {
+                code = buildTarget(words[k], variant, verbose, force, noInline, emit, quiet, selfPath, ledger)
+            }
+            IF code != 0 THEN { RETURN (code) }
+        }
+        RETURN (code)
+    }
+
+    /// Build every member of `<wsName>-workspace.json`, found by walking up from
+    /// the current directory.
+    ///
+    /// Members are a SET, not a sequence: each member's dependency graph is
+    /// resolved and every module is built at most once, tracked by name in
+    /// `.builtNames`. So `Data` listing `mda` and `Regex` as dependencies costs
+    /// nothing extra when those are also members — whichever comes first wins and
+    /// the rest are skipped. The file therefore never encodes build order, which
+    /// is the accumulation problem the per-module make targets had.
+    /// The `[tool]` line (design §23.3, T3/T6): the staged kernel's version, epm's, evc's public
+    /// version, the EvIR schema hash, the C toolchain make prints, the profile
+    /// and the emitter. A fact that cannot be read prints `?` and the build goes
+    /// on — the line describes the build, it never gates it.
+    /// epm's own version, as the build that produced this binary stamped it: the
+    /// `version` of its `buildinfo.json`, which is the manifest's version exactly
+    /// (Constitution I.O(h)) — so epm keeps no copy of its own to fall out of date.
+    /// A dev binary (`epm/build/epm`) has the file beside it; an installed `bin/epm`
+    /// finds `<root>/epm/build/buildinfo.json` the way `findEvbuild` finds the tools.
+    /// "" when there is none.
+    METHOD epmVersion(REFERENCE String selfPath) RETURNS (String version) {
+        version = ""
+        IF selfPath->length() == 0 THEN { RETURN (version) }
+        Path self := CREATE(selfPath)
+        Path dir := self->parent()
+        String infoPath = ""
+        Path beside := dir->join("buildinfo.json")
+        IF beside->exists() THEN { infoPath := beside->toString() }
+        int64 hops = 0
+        WHILE (infoPath->length() == 0) AND (hops < 4) DO {
+            Path cand := dir->join("epm")->join("build")->join("buildinfo.json")
+            IF cand->exists() THEN { infoPath := cand->toString() }
+            dir := dir->parent()
+            hops = hops + 1
+        }
+        IF infoPath->length() == 0 THEN { RETURN (version) }
+        Manifest info := CREATE()
+        info->read(infoPath)
+        version := info->topLevelString("version")
+        RETURN (version)
+    }
+
+    METHOD toolLine(REFERENCE String folder, REFERENCE String variant, REFERENCE String emit, REFERENCE String selfPath) RETURNS String {
+        Builder finder := CREATE("", selfPath)
+        String script := finder->findCompilerScript(folder, selfPath)
+        // `evc 0.8.3646  (v1.0-…)` → `0.8.3646`. Not `--buildinfo`, whose
+        // version is the internal compiler number.
+        String evcVersion := secondWord(evcAnswer(script, "--version"))
+        // EvIR has no version number by design; its identity is the schema hash.
+        String evirHash := evcAnswer(script, "--schema-hash")
+        IF evirHash->length() > 8 THEN { evirHash := evirHash->substring(0, 8) }
+        String profileWanted = "dev"
+        IF isProdProfile(variant) THEN { profileWanted := "prod" }
+        Toolchain tc := CREATE Toolchain()
+        String noLib = ""
+        String driver = ""
+        IF tc->load(selfPath, profileWanted, noLib) AND (tc->cxxPath()->length() > 0) THEN {
+            Path cxx := CREATE Path(tc->cxxPath())
+            driver := cxx->basename()
+        }
+        String facts := ("epm $1 · evc $2 · evir $3 · $4$: $5 $6, $7 · $8 · emit $9")->format(
+            orUnknown(epmVersion(selfPath)), orUnknown(evcVersion), orUnknown(evirHash), orUnknown(tc->track()),
+            orUnknown(driver), orUnknown(tc->cxxVersion()), orUnknown(tc->ldVersion()), variant, emit)
+        // The staged kernel first: the version a build links against, read from the
+        // VERSION line of lib/ENVZN.headers as the package receipt reads it.
+        Packager packager := CREATE Packager(selfPath)
+        String withKernel := ("kernel $1 · $2")->format(orUnknown(packager->kernelVersion()), facts)
+        RETURN (StepLine.line("tool", withKernel))
+    }
+
+    /// evc's trimmed stdout for one query flag, or "" when there is no compiler
+    /// or the query failed.
+    PRIVATE METHOD evcAnswer(REFERENCE String script, REFERENCE String flag) RETURNS (String answer) {
+        answer = ""
+        IF script->length() == 0 THEN { RETURN (answer) }
+        String[] a
+        a[a.length] := script->clone()
+        a[a.length] := flag->clone()
+        ProcessResult r = Process->run("python3", a)
+        IF r.exitCode == 0 THEN { answer := r.out->trim() }
+        RETURN (answer)
+    }
+
+    PRIVATE METHOD secondWord(REFERENCE String text) RETURNS (String word) {
+        word = ""
+        String[] words := text->split(" ")
+        IF words.length > 1 THEN { word := words[1]->clone() }
+        RETURN (word)
+    }
+
+    PRIVATE METHOD orUnknown(REFERENCE String value) RETURNS (String shown) {
+        shown = "?"
+        IF value->length() > 0 THEN { shown := value->clone() }
+        RETURN (shown)
+    }
+
+    /// One build's progress: its recorded step lines, or `[current] <name>` when
+    /// it recorded none — so every module a build touched is accounted for (T4).
+    /// Nothing at all under `--quiet`.
+    METHOD printSteps(REFERENCE String[] lines, REFERENCE String name, boolean quiet) {
+        IF NOT quiet THEN {
+            IF lines.length == 0 THEN { Stdio->printline(StepLine.line("current", name)) }
+            ELSE {
+                FOR i = 0 UNTIL lines.length { Stdio->printline(lines[i]) }
+            }
+        }
+    }
+
+    /// Does this variant compile with the PROD profile?
+    ///
+    /// `--prod` and `--optimized` ask for it; everything else is `dev`. One
+    /// predicate, because the question "is this optimised" was once answered in
+    /// four places. (`--dist` also implied it until `epm package` replaced it.)
+    METHOD isProdProfile(REFERENCE String variant) RETURNS boolean {
+        IF variant->equals("prod") THEN { RETURN (TRUE) }
+        RETURN (variant->equals("optimized"))
+    }
+
+    /// Does this variant emit in RELEASE posture?
+    ///
+    /// A SECOND question, and the one that is easy to miss. Optimisation is a
+    /// compile-line fact; posture changes what is EMITTED — non-always_on ASSERT
+    /// is stripped and `WHEN Build IS RELEASE` becomes the live arm. `-prod`
+    /// answers yes to both, which is right for something you ship and wrong for
+    /// something you test: a corpus should run optimised code AND still exercise
+    /// the assertions it exists to exercise.
+    ///
+    /// `optimized` is exactly that gap. It is what the smoke suite had by
+    /// accident before the profile became explicit, and it is now askable.
+    METHOD isReleasePosture(REFERENCE String variant) RETURNS boolean {
+        RETURN (variant->equals("prod"))
+    }
+
+    /// The emitter's name as evc spells it. An enum is never formatted (E9028),
+    /// so the word comes from a MATCH.
+    METHOD emitName(EmitTarget e) RETURNS (String name) {
+        name = "cxx"
+        MATCH e {
+            WHEN cxx: { name = "cxx" }
+            WHEN llvm: { name = "llvm" }
+        }
+        RETURN (name)
+    }
+
+    /// Refuse a build whose emitter differs from the one that built `lib/`.
+    ///
+    /// LLVM L3: one emitter builds everything, the kernel included. The staged
+    /// kernel was built by make, and its stamp `lib/ENVZN.emit` says which
+    /// emitter make used; a module emitted by the other one would link against
+    /// a kernel it does not match. This is the one place a mixed build could
+    /// start, so it is refused here, naming the command that fixes it.
+    METHOD refuseEmitMismatch(REFERENCE String cmd, REFERENCE String want, REFERENCE String selfPath) RETURNS boolean {
+        Builder probe := CREATE("", selfPath)
+        String staged := probe->stagedEmitter()
+        IF staged->equals(want) THEN { RETURN (FALSE) }
+        Stdio->printline(("epm $1$: lib/ was built with the $2 emitter, and this build asks for $3; one emitter builds everything (kernel included). Run: make bootstrap EMIT=$3")->format(cmd, staged, want))
+        RETURN (TRUE)
+    }
+
+    /// Is the kernel STAGED? Three artifacts, each needed by a different
+    /// stage of a module build, and all three staged by `make install`:
+    /// `ENVZN.headers` (the surface the module is CHECKED against),
+    /// `ENVZN.evir` (the sidecar the whole-program memory-safety walk reads)
+    /// and the kernel library (what the module LINKS), named by the toolchain.
+    ///
+    /// epm never builds the kernel, so it can say this before starting the
+    /// compiler at all. It matters that it does: with `ENVZN.headers` absent
+    /// the compiler fell back to a hardcoded 26-name symbol list and reported
+    /// E2111 / E2051 / E2103 against correct module code — four lies about the
+    /// developer's program for one missing file (2026-09-22).
+    METHOD kernelStagingOk(REFERENCE String selfPath) RETURNS (boolean ok) {
+        ok = TRUE
+        Builder probe := CREATE("", selfPath)
+        Toolchain tc := CREATE Toolchain()
+        String noLib = ""
+        IF NOT tc->load(selfPath, "", noLib) THEN {
+            Stdio->printline(tc->error())
+            ok = FALSE
+            RETURN (ok)
+        }
+        String kernelName = "ENVZN"
+        String libFile := tc->libraryFile(kernelName)
+        String kernelLib := probe->kernelStagedPath(libFile)
+        String headers := probe->kernelStagedPath("ENVZN.headers")
+        String evir := probe->kernelStagedPath("ENVZN.evir")
+        IF (kernelLib->length() > 0) AND (headers->length() > 0) AND (evir->length() > 0) THEN {
+            RETURN (ok)
+        }
+        ok = FALSE
+        Stdio->printline("epm build: the toolchain is not staged — epm builds modules, never the kernel.")
+        IF kernelLib->length() == 0 THEN {
+            Stdio->printline(("  missing  lib/$1   what a module links")->format(libFile))
+        }
+        IF headers->length() == 0 THEN {
+            Stdio->printline("  missing  lib/ENVZN.headers    the surface a module is checked against")
+        }
+        IF evir->length() == 0 THEN {
+            Stdio->printline("  missing  lib/ENVZN.evir       the sidecar the memory-safety walk reads")
+        }
+        Stdio->printline("  the kernel, Networking and epm are built by make, not by epm:")
+        Stdio->printline("      make install        # kernel only")
+        Stdio->printline("      make bootstrap      # kernel + Networking + epm")
+        RETURN (ok)
+    }
+
+    METHOD buildWorkspace(REFERENCE String wsName, REFERENCE String variant, boolean verbose, boolean force, boolean noInline, REFERENCE String emit, boolean quiet, int64 jobs, REFERENCE String selfPath,
+                          MUTABLE REFERENCE BuildLedger ledger) RETURNS (int32 code) {
+        code = 0
+        Workspace ws := CREATE()
+        IF NOT ws->find(".", wsName) THEN {
+            Stdio->printline(("epm build: no $1-workspace.json found here or above")->format(wsName))
+            Stdio->printline("  a workspace file lists the modules to build:")
+            Stdio->printline("      { \"members\": [\"Json\", \"mda\", \"Data\"] }")
+            code = 1
+            RETURN (code)
+        }
+        ws->read(ws.filePath)
+        IF ws.members.length == 0 THEN {
+            Stdio->printline(("epm build: $1 names no members")->format(ws.filePath))
+            code = 1
+            RETURN (code)
+        }
+        // The toolchain is make's, and a workspace build must say so rather than fail deep
+        // inside clang with a missing ENVZN.headers. Checking here also keeps the
+        // promise of §2.2: epm never shells out to make, it just points at it.
+        IF NOT kernelStagingOk(selfPath) THEN {
+            code = 1
+            RETURN (code)
+        }
+        Builder probe := CREATE("", selfPath)
+        // #34 §3.1c RULE 3 — a compiler change invalidates every member at once,
+        // so the response is one workspace-scoped sweep rather than a per-module
+        // decision. The compiler also treats its own sources as an input, so
+        // correctness does not rest on this; what the sweep adds is the REMOVAL of
+        // artifacts emitted by the previous compiler — above all inside the package
+        // cache, where a remote dependency is built in place and would otherwise
+        // keep C++ that disagrees with what the new compiler emits.
+        String compilerScript := probe->findCompilerScript(ws.rootDir, selfPath)
+        int64 pyNewest = newestCompilerSource(compilerScript)
+        IF pyNewest > 0 THEN {
+            boolean compilerMoved = FALSE
+            FOR k = 0 UNTIL ws.members.length {
+                int64 built = lastBuiltAt(ws->memberPath(k))
+                IF built > 0 THEN {
+                    IF pyNewest > built THEN { compilerMoved = TRUE }
+                }
+            }
+            IF compilerMoved THEN {
+                Stdio->printline("epm: the compiler changed since these were built — cleaning everything")
+                Toolchain stc := CREATE Toolchain()
+                String noLib = ""
+                IF NOT stc->load(selfPath, "", noLib) THEN {
+                    Stdio->printline(stc->error())
+                    code = 1
+                    RETURN (code)
+                }
+                FOR k = 0 UNTIL ws.members.length {
+                    $? := sweepModule(ws->memberPath(k), TRUE, stc)
+                }
+                Path cache := CREATE(cfgCacheDir(ws.rootDir))
+                IF cache->isDirectory() THEN {
+                    $? := cache->remove()
+                    Stdio->printline("epm: removed the package cache (it holds artifacts built by the old compiler)")
+                }
+            }
+        }
+        Stdio->printline(("epm: workspace $1 — $2 members")->format(wsName, ws.members.length))
+        IF jobs > 1 THEN {
+            code = buildWorkspaceParallel(ws, wsName, variant, verbose, noInline, emit, quiet, force, jobs, selfPath, ledger)
+            RETURN (code)
+        }
+        // The ledger is the invocation's, shared with every other word, so a
+        // member an earlier word already built is skipped here too. The summary
+        // counts what THIS workspace added.
+        int64 before = ledger->count()
+        FOR k = 0 UNTIL ws.members.length {
+            IF ledger->has(ws.members[k]) THEN {
+                // Already built as an earlier member's dependency.
+                CONTINUE
+            }
+            String folder := ws->memberPath(k)
+            code = buildTarget(folder, variant, verbose, force, noInline, emit, quiet, selfPath, ledger)
+            IF code != 0 THEN {
+                Stdio->printline(("epm build: workspace member '$1' failed")->format(ws.members[k]))
+                RETURN (code)
+            }
+        }
+        Stdio->printline(("epm: workspace $1 built — $2 modules")->format(wsName, ledger->count() - before))
+        RETURN (code)
+    }
+
+    /// Build the workspace in DEPENDENCY WAVES, several members at a time.
+    ///
+    /// A wave is every not-yet-built member whose in-workspace dependencies are
+    /// all built. `mlearn` names `AdvancedMath` and `stats`, so it cannot appear
+    /// until both have; `Json`, `mda`, `Regex` and `money` name nothing and all
+    /// appear in wave 1. The edges are read from each member's own manifest —
+    /// the dependency tree is stated, never inferred from the member ORDER in the
+    /// workspace file, which is just a list and carries no ordering promise.
+    ///
+    /// Only in-workspace edges gate a wave. A dependency OUTSIDE the workspace is
+    /// not something this run builds, so waiting on it would wait forever; it is
+    /// resolved from `lib/` exactly as the serial path resolves it.
+    ///
+    /// Progress is guaranteed by construction: if a pass adds nothing while
+    /// members remain, the remaining edges form a cycle (or name a member that
+    /// does not exist), and that is reported rather than spun on.
+    METHOD buildWorkspaceParallel(REFERENCE Workspace ws, REFERENCE String wsName, REFERENCE String variant, boolean verbose, boolean noInline, REFERENCE String emit, boolean quiet,
+                                  boolean force, int64 jobs, REFERENCE String selfPath, MUTABLE REFERENCE BuildLedger ledger) RETURNS (int32 code) {
+        code = 0
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(ws.rootDir))
+        boolean prod = isProdProfile(variant)
+        boolean release = isReleasePosture(variant)
+
+        // Edges + per-member facts, read once on this thread. Nothing below
+        // writes them, which is what makes them safe to share with every worker.
+        String[] names
+        boolean[] stages
+        int64[] depLen
+
+        // Widest dependency list in the workspace, so the edge table can be one
+        // dense N-D array rather than a nest. Read in its own pass: an N-D array's
+        // extents are fixed at declaration, so the width has to be known first.
+        int64 memberCount = ws.members.length
+        int64 widest = 1
+        FOR k = 0 UNTIL memberCount {
+            Manifest mm := CREATE()
+            String mmp := mm->findManifestPath(ws->memberPath(k))
+            IF mmp->length() > 0 THEN {
+                mm->read(mmp)
+                IF mm.dependencies.length > widest THEN { widest = mm.dependencies.length }
+            }
+        }
+
+        // The edge table: row = member, column = one declared dependency NAME.
+        // Every cell is written before any is read — an object-element N-D array
+        // is not default-initialized, and reading a slot that was never assigned
+        // is a null dereference with no diagnostic in front of it.
+        String[memberCount, widest] depName
+        FOR c = 0 UNTIL widest {
+            FOR r = 0 UNTIL memberCount { depName[r, c] := "" }
+        }
+
+        FOR k = 0 UNTIL memberCount {
+            Manifest m := CREATE()
+            String mp := m->findManifestPath(ws->memberPath(k))
+            String nm = ""
+            boolean st = FALSE
+            int64 n = 0
+            IF mp->length() > 0 THEN {
+                m->read(mp)
+                nm := m->topLevelString("name")
+                st = m->topLevelString("target")->equals("shared_library")
+                FOR d = 0 UNTIL m.dependencies.length {
+                    depName[k, d] := m.dependencies[d].name->clone()
+                    n = n + 1
+                }
+            }
+            depLen[depLen.length] = n
+            IF nm->length() == 0 THEN { nm := ws.members[k]->clone() }
+            names[names.length] := nm
+            stages[stages.length] = st
+        }
+
+        // A member an earlier word of this invocation already built (the
+        // ledger is shared across words) starts out built, so it gates nothing
+        // and is not built again.
+        boolean[] built
+        int64 remaining = ws.members.length
+        FOR k = 0 UNTIL ws.members.length {
+            boolean already = ledger->has(names[k])
+            built[built.length] = already
+            IF already THEN { remaining = remaining - 1 }
+        }
+        int64 waveNo = 0
+        int64 total = 0
+
+        WHILE remaining > 0 DO {
+            int64[] wave
+            FOR k = 0 UNTIL ws.members.length {
+                IF built[k] THEN { CONTINUE }
+                boolean ready = TRUE
+                FOR d = 0 UNTIL depLen[k] {
+                    REFERENCE String want =@ depName[k, d]
+                    // Only an edge to another MEMBER gates the wave. A dependency
+                    // outside the workspace is not this run's to build.
+                    FOR j = 0 UNTIL names.length {
+                        IF names[j]->equals(want) THEN {
+                            IF NOT built[j] THEN { ready = FALSE }
+                        }
+                    }
+                }
+                IF ready THEN { wave[wave.length] = k }
+            }
+            IF wave.length == 0 THEN {
+                Stdio->printline("epm build: dependency cycle among workspace members — nothing became eligible")
+                FOR k = 0 UNTIL ws.members.length {
+                    IF NOT built[k] THEN { Stdio->printline(("      still waiting: $1")->format(names[k])) }
+                }
+                code = 1
+                RETURN (code)
+            }
+            waveNo = waveNo + 1
+
+            int64 width = jobs
+            IF width > wave.length THEN { width = wave.length }
+            Stdio->printline(("epm: wave $1 — $2 module(s), $3 at a time")->format(waveNo, wave.length, width))
+
+            ModuleWorker mw := CREATE(cfg.compiler, selfPath, prod, release, force, noInline, emit, quiet)
+            FOR w = 0 UNTIL wave.length {
+                mw->addItem(ws->memberPath(wave[w]), names[wave[w]], stages[wave[w]])
+            }
+            // Both channels are sized to the WHOLE wave. The results channel
+            // especially: nothing drains it until the scope has joined, so a
+            // capacity below the wave size would block the last worker inside a
+            // scope that cannot exit until that worker returns — a deadlock built
+            // out of two correct pieces.
+            // Both channels are sized to the WHOLE wave — no narrowing, since
+            // `Channel` states its capacity in int64 like every other count.
+            int64 cap = wave.length
+            Channel[int64] work := CREATE Channel[int64](cap, BackpressurePolicy.BLOCK)
+            Channel[BuildOutcome] done := CREATE Channel[BuildOutcome](cap, BackpressurePolicy.BLOCK)
+            FOR w = 0 UNTIL wave.length { $? := work->send(w) }
+            work->close()
+
+            CONCURRENT {
+                FOR t = 0 UNTIL width {
+                    // Every task runs the same call. The by-reference capture of
+                    // `t` is harmless precisely because nothing here reads it.
+                    PARALLEL { $? := mw->claim(work, done) }
+                }
+            }
+            done->close()
+
+            // Report in MEMBER order, not completion order.
+            BuildOutcome[] got
+            FOR w = 0 UNTIL wave.length { got[got.length] := CREATE BuildOutcome() }
+            WHILE done->receive() DO {
+                BuildOutcome o := $=
+                got[o->at()] := o
+            }
+            int32 firstBad = 0
+            FOR w = 0 UNTIL wave.length {
+                REFERENCE BuildOutcome o =@ got[w]
+                IF verbose AND (o->stdoutText()->length() > 0) THEN { Stdio->printline(o->stdoutText()) }
+                IF o->stderrText()->length() > 0 THEN { Stdio->printline(o->stderrText()) }
+                IF o->exitCode() == 0 THEN {
+                    printSteps(o->stepLines(), o->moduleName(), quiet)
+                    built[wave[w]] = TRUE
+                    ledger->mark(names[wave[w]])
+                    total = total + 1
+                }
+                ELSE IF firstBad == 0 THEN { firstBad = o->exitCode() }
+                IF o->note()->length() > 0 THEN { Stdio->printline(("epm: $1")->format(o->note())) }
+            }
+            IF firstBad != 0 THEN {
+                Stdio->printline("epm build: a workspace member failed")
+                code = firstBad
+                RETURN (code)
+            }
+            remaining = remaining - wave.length
+        }
+        Stdio->printline(("epm: workspace $1 built — $2 modules")->format(wsName, total))
+        RETURN (code)
+    }
+
+    /// The configured package-cache directory for a workspace root.
+    METHOD cfgCacheDir(REFERENCE String rootDir) RETURNS (String result) {
+        Config c := CREATE()
+        c->read(("$1/.epmrc")->format(rootDir))
+        result := c.cacheDir->clone()
+        RETURN (result)
+    }
+
+    /// The newest mtime among the compiler's own `.py` sources, or -1 when the
+    /// package cannot be located.
+    METHOD newestCompilerSource(REFERENCE String compilerScript) RETURNS (int64 newest) {
+        newest = -1
+        IF compilerScript->length() == 0 THEN { RETURN (newest) }
+        Path script := CREATE(compilerScript)
+        Path pkg := script->parent()->join("compiler")
+        IF NOT pkg->isDirectory() THEN { RETURN (newest) }
+        newest = newestPythonIn(pkg->toString(), 0)
+        RETURN (newest)
+    }
+
+    /// Newest `.py` mtime under `dirPath`, recursively. Depth-bounded for the same
+    /// reason the compiler-discovery walk is: a fixed ceiling cannot spin on a
+    /// filesystem that reports an odd tree.
+    METHOD newestPythonIn(REFERENCE String dirPath, int32 depth) RETURNS (int64 newest) {
+        newest = -1
+        IF depth > 6 THEN { RETURN (newest) }
+        Path d := CREATE(dirPath)
+        IF NOT d->isDirectory() THEN { RETURN (newest) }
+        IF d->listFiles() THEN {
+            Array[Path] entries := $=
+            FOR i = 0 UNTIL entries->size() {
+                REFERENCE Path f =@ entries[i]
+                IF f->isDirectory() THEN {
+                    int64 sub := newestPythonIn(f->toString(), depth + 1)
+                    IF sub > newest THEN { newest = sub }
+                }
+                ELSE {
+                    String ext := f->extension()
+                    IF ext->equals(".py") THEN {
+                        IF f->modifiedAt() THEN {
+                            int64 t := $=
+                            IF t > newest THEN { newest = t }
+                        }
+                    }
+                }
+            }
+        }
+        RETURN (newest)
+    }
+
+    /// When this member was last built successfully, or -1 if never.
+    ///
+    /// `buildinfo.json` is written by the compiler on every successful build, into
+    /// the module's artifact dir — `build/` for a src/-layout module, the module
+    /// root for a flat one. It is the one file that means exactly "a build of this
+    /// module finished", which is the timestamp rule 3 needs.
+    /// When a build of this module last FINISHED, or -1 if it never has.
+    ///
+    /// The `.buildstamp` first, because it is the only artifact both build paths
+    /// write. `buildinfo.json` is written by the compiler's full path — after the
+    /// link — and never by `--emit-only`, so on the plan path it does not come
+    /// back after a sweep removes it. Reading it alone therefore answered "never
+    /// built" forever: every run decided the compiler had moved, swept, rebuilt,
+    /// and left the same answer behind for the next one. It kept working only
+    /// while the sweep was broken and removed nothing.
+    ///
+    /// buildinfo.json stays as the fallback for a tree built before stamps
+    /// existed, and the root is checked after `build/` for the flat layout.
+    METHOD lastBuiltAt(REFERENCE String moduleFolder) RETURNS (int64 when) {
+        when = newestStamp(("$1/build")->format(moduleFolder))
+        IF when >= 0 THEN { RETURN (when) }
+        when = newestStamp(moduleFolder)
+        IF when >= 0 THEN { RETURN (when) }
+        Path a := CREATE(("$1/build/buildinfo.json")->format(moduleFolder))
+        IF a->modifiedAt() THEN {
+            when = $=
+            RETURN (when)
+        }
+        Path b := CREATE(("$1/buildinfo.json")->format(moduleFolder))
+        IF b->modifiedAt() THEN { when = $= }
+        RETURN (when)
+    }
+
+    /// Newest `*.buildstamp` mtime in `dirPath`, or -1 when there is none.
+    /// Found by extension rather than by name: the caller has a folder, and a
+    /// module's name is not always its directory's.
+    PRIVATE METHOD newestStamp(REFERENCE String dirPath) RETURNS (int64 when) {
+        when = -1
+        Path dir := CREATE(dirPath)
+        IF NOT dir->isDirectory() THEN { RETURN (when) }
+        IF dir->listFiles() THEN {
+            Array[Path] files := $=
+            int64 filesLen = files->size()
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path f =@ files[i]
+                String ext := f->extension()
+                IF (ext->equals(".buildstamp")) OR (ext->equals("buildstamp")) THEN {
+                    IF f->modifiedAt() THEN {
+                        int64 m := $=
+                        IF m > when THEN { when = m }
+                    }
+                }
+            }
+        }
+        RETURN (when)
+    }
+
+    /// Build ONE module folder: its dependency graph first, then the module.
+    /// `ledger` records what this invocation has already compiled, so a module
+    /// reached twice is built once (see BuildLedger).
+    /// A target ending in `.ev` is ONE FILE, not a module.
+    ///
+    /// `epm build path/to/One.ev` is the `--single` shape: no manifest, no
+    /// dependencies, no staging. It is dispatched here rather than inside
+    /// buildTarget because everything buildTarget does first — find the
+    /// manifest, resolve the graph, check the lock file — presumes a module, and
+    /// a single file has none of it.
+    METHOD buildSingleTarget(REFERENCE String evPath, REFERENCE String variant, boolean verbose, boolean noInline, REFERENCE String emit, boolean quiet,
+                             boolean force, REFERENCE String entry, REFERENCE String selfPath) RETURNS (int32 code) {
+        Config cfg := CREATE()
+        Path ev := CREATE Path(evPath)
+        cfg->read(("$1/.epmrc")->format(ev->parent()->toString()))
+        Builder b := CREATE(cfg.compiler, selfPath)
+        b->setForce(force)
+        b->setNoInline(noInline)
+        b->setEmit(emit)
+        b->setQuiet(quiet)
+        b->setEntry(entry)
+        b->clearSteps()
+        code = b->buildSingleFile(evPath, isReleasePosture(variant), selfPath)
+        IF verbose AND (b.lastCompilerOut->length() > 0) THEN { Stdio->printline(b.lastCompilerOut) }
+        IF b.lastCompilerErr->length() > 0 THEN { Stdio->printline(b.lastCompilerErr) }
+        IF code == 0 THEN { printSteps(b->stepLines(), ev->stem(), quiet) }
+        ELSE IF b.lastMessage->length() > 0 THEN {
+            Stdio->printline(("epm: $1")->format(b.lastMessage))
+        }
+        RETURN (code)
+    }
+
+    METHOD isSingleFileTarget(REFERENCE String target) RETURNS boolean {
+        Path p := CREATE Path(target)
+        IF p->isDirectory() THEN { RETURN (FALSE) }
+        RETURN (target->endsWith(".ev"))
+    }
+
+    METHOD buildTarget(REFERENCE String moduleFolder, REFERENCE String variant, boolean verbose, boolean force, boolean noInline, REFERENCE String emit, boolean quiet, REFERENCE String selfPath,
+                       MUTABLE REFERENCE BuildLedger ledger) RETURNS (int32 code) {
+        code = 0
+        // Before the compiler is started, not after it has failed deep inside a
+        // module: the kernel must be staged. See `kernelStagingOk`.
+        IF NOT kernelStagingOk(selfPath) THEN {
+            code = 1
+            RETURN (code)
+        }
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(moduleFolder))
+        Builder b := CREATE(cfg.compiler, selfPath)
+        b->setForce(force)
+        b->setNoInline(noInline)
+        b->setEmit(emit)
+        b->setQuiet(quiet)
+
+        // Phase 6 — install-first: resolve this module's dependency graph and
+        // build each dep in dependency order, staging it into lib/ (--install)
+        // so the module links it. `graphNodes` is POST-order — every node follows
+        // everything it depends on — so walking it FORWARD is already the build
+        // order. (It was reversed here, against a pre-order list, which is right
+        // for a chain and wrong for a diamond; see Resolver.visit.)
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        IF mpath->length() > 0 THEN {
+            m->read(mpath)
+            // The toolchain is make's (§3.1a): epm links libENVZN and libNetworking,
+            // so it cannot build them or itself. Say so before the resolver fails
+            // to find a Networking package that was never meant to be one.
+            String modName := m->topLevelString("name")
+            IF modName->equals("epm") OR modName->equals("Networking") OR modName->equals("ENVZN") THEN {
+                Stdio->printline(("epm build: $1 is part of the toolchain — epm builds packages, never the toolchain itself.")->format(modName))
+                Stdio->printline("  the kernel, Networking and epm are built by make:")
+                Stdio->printline("      make bootstrap      # kernel + Networking + epm")
+                code = 1
+                RETURN (code)
+            }
+            Resolver rs := CREATE(moduleFolder, cfg.cacheDir)
+            STATUS gs = rs->resolveGraph(m)
+            IF gs IS FAILURE THEN {
+                Stdio->printline(("epm build: $1")->format(rs.lastError))
+                code = 1
+                RETURN (code)
+            }
+            // Phase 8.4 — DISCLOSURE, printed before evc is invoked for this
+            // target or any of its dependencies. The design's answer to the
+            // header-version hazard is that the developer is the detector, which
+            // only works if the facts are in front of them on every build.
+            String[] extCc
+            String[] extLd
+            code = reportExternals(moduleFolder, rs.graphNodes, selfPath, cfg, extCc, extLd, quiet)
+            IF code != 0 THEN { RETURN (code) }
+            // Phase 8.5 — OFF by default. The flags are resolved and reported
+            // either way; this switch decides whether they reach clang. It
+            // mirrors `EV_EPM_NATIVE_BUILD`, which is the escape hatch the
+            // plan-driven build path kept while it was proven.
+            IF externalsEnabled() THEN { b->setExternalFlags(extCc, extLd) }
+            boolean prodDep = isProdProfile(variant)
+            boolean relDep = isReleasePosture(variant)
+            FOR i = 0 UNTIL rs.graphNodes.length {
+                ResolvedDep d = rs.graphNodes[i]
+                IF d.found THEN {
+                    // Built already, in this same invocation, as another target's
+                    // dependency or as a workspace member in its own right — only
+                    // the compile is skipped.
+                    IF ledger->has(d.name) THEN { CONTINUE }
+                    b->clearSteps()
+                    int32 dc = b->invokeCompiler(d.path, TRUE, prodDep, relDep)
+                    // A dependency's compiler output was previously discarded
+                    // outright, so `mda` and `Regex` built invisibly while the
+                    // module's own build printed in full — and on failure the
+                    // dependency's output surfaced under the MODULE's banner,
+                    // attributed to the wrong build.
+                    IF verbose AND (b.lastCompilerOut->length() > 0) THEN { Stdio->printline(b.lastCompilerOut) }
+                    IF b.lastCompilerErr->length() > 0 THEN { Stdio->printline(b.lastCompilerErr) }
+                    IF dc != 0 THEN {
+                        IF b.lastCompilerErr->length() > 0 THEN { Stdio->printline(b.lastCompilerErr) }
+                        Stdio->printline(("epm build: dependency '$1' failed")->format(d.name))
+                        code = dc
+                        RETURN (code)
+                    }
+                    printSteps(b->stepLines(), d.name, quiet)
+                    ledger->mark(d.name)
+                }
+            }
+        }
+
+        // The module's own steps start here; its dependencies' were printed above.
+        b->clearSteps()
+        // A LIBRARY stages itself into lib/ so the next module can link it —
+        // exactly what every deleted per-module make target did with
+        // `--install`. An executable stages nothing: it is the end of a chain,
+        // and installing a user's application into the toolchain's lib/ would
+        // be wrong.
+        boolean stage = m->topLevelString("target")->equals("shared_library")
+        code = b->buildDev(moduleFolder, stage, isProdProfile(variant), isReleasePosture(variant))
+        IF verbose AND (b.lastCompilerOut->length() > 0) THEN { Stdio->printline(b.lastCompilerOut) }
+        IF b.lastCompilerErr->length() > 0 THEN { Stdio->printline(b.lastCompilerErr) }
+        // The steps the build took, or `[current]` when it took none (§23.3).
+        IF code == 0 THEN {
+            Path folderPath := CREATE Path(moduleFolder)
+            String shownName := folderPath->basename()
+            // Record THIS module under its manifest name, so a later workspace
+            // member that depends on it skips the recompile.
+            IF mpath->length() > 0 THEN {
+                String selfName := m->topLevelString("name")
+                IF selfName->length() > 0 THEN {
+                    ledger->mark(selfName)
+                    shownName := selfName->clone()
+                }
+            }
+            printSteps(b->stepLines(), shownName, quiet)
+            IF b.lastMessage->length() > 0 THEN { Stdio->printline(("epm: $1")->format(b.lastMessage)) }
+        }
+        ELSE IF b.lastMessage->length() > 0 THEN {
+            Stdio->printline(("epm: $1")->format(b.lastMessage))
+        }
+        RETURN (code)
+    }
+
+    // ── Package command: epm package [<folder>] (P1b, design §6) ─────────────
+
+    /// Build the module for the host target and package it under dist/: the
+    /// checks first, then a forced prod build through `buildTarget`, then the six
+    /// packaging steps (Packager). Exit 1 on any refusal or failure.
+    METHOD runPackage(REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 1
+        IF NOT formatIsBuilt(options.format) THEN { RETURN (code) }
+        String folder := absoluteFolder(options.folder)
+        Manifest m := CREATE()
+        IF NOT packageable(folder, m) THEN { RETURN (code) }
+        String emit := emitName(options.emit)
+        IF refuseEmitMismatch("package", emit, selfPath) THEN { RETURN (code) }
+        String variant = "prod"
+        IF NOT options.quiet THEN { Stdio->printline(toolLine(folder, variant, emit, selfPath)) }
+        // Forced: staleness is timestamps, not flags, so objects a dev build left
+        // would otherwise be linked into a prod package.
+        BuildLedger ledger := CREATE()
+        code = buildTarget(folder, variant, options.verbose, TRUE, FALSE, emit, options.quiet, selfPath, ledger)
+        IF code != 0 THEN { RETURN (code) }
+        code = packageBuilt(folder, m, emit, options, selfPath)
+        RETURN (code)
+    }
+
+    /// TRUE for the formats P1b builds (tarball); any other is refused, saying
+    /// which phase brings it.
+    METHOD formatIsBuilt(PackageFormat format) RETURNS boolean {
+        MATCH format {
+            WHEN tarball: { RETURN (TRUE) }
+            WHEN oci: { Stdio->printline("epm package: --format oci is not built yet (P5, Linux only)") }
+            WHEN source: { Stdio->printline("epm package: --format source is not built yet (P3: epm publish --tag)") }
+            WHEN all: { Stdio->printline("epm package: --format all is not built yet; only tarball is") }
+        }
+        RETURN (FALSE)
+    }
+
+    /// The module folder as an absolute path ("." when none was given), so the
+    /// staged tree and the receipt never depend on the current directory.
+    METHOD absoluteFolder(REFERENCE String given) RETURNS String {
+        String folder := given->clone()
+        IF folder->length() == 0 THEN { folder := "." }
+        Path p := CREATE Path(folder)
+        IF p->resolve() THEN {
+            Path abs := $RETURNED
+            folder := abs->toString()
+        }
+        RETURN (folder)
+    }
+
+    /// Reads the manifest into `m` and refuses, with one line, what cannot be
+    /// packaged: no manifest, no name or version, a library (it publishes as
+    /// source, P3), or an `include` that cannot ship (Manifest.checkInclude).
+    METHOD packageable(REFERENCE String folder, MUTABLE REFERENCE Manifest m) RETURNS boolean {
+        String mpath := m->findManifestPath(folder)
+        IF mpath->length() == 0 THEN {
+            Stdio->printline(("epm package: no module manifest in $1")->format(folder))
+            RETURN (FALSE)
+        }
+        m->read(mpath)
+        String name := m->topLevelString("name")
+        IF name->isEmpty() OR m->topLevelString("version")->isEmpty() THEN {
+            Stdio->printline("epm package: the manifest needs a name and a version")
+            RETURN (FALSE)
+        }
+        IF NOT m->topLevelString("target")->equals("executable") THEN {
+            Stdio->printline(("epm package: $1 is a library; a library publishes as source (epm publish --tag, P3)")->format(name))
+            RETURN (FALSE)
+        }
+        STATUS includes = m->checkInclude(folder)
+        MATCH includes {
+            WHEN SUCCESS: { RETURN (TRUE) }
+            WHEN PARTIAL_SUCCESS(msg): { RETURN (TRUE) }
+            WHEN FAILURE(msg): { Stdio->printline(("epm package: $1")->format(msg)) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// The packaging after the build: Packager's six steps, then its progress
+    /// lines, any warning, and the tarball's path (or, with --json, the receipt).
+    METHOD packageBuilt(REFERENCE String folder, REFERENCE Manifest m, REFERENCE String emit,
+                        REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 1
+        String[] extCc
+        String[] extLd
+        externalFlags(folder, selfPath, extCc, extLd)
+        Builder finder := CREATE("", selfPath)
+        String evcVersion := secondWord(evcAnswer(finder->findCompilerScript(folder, selfPath), "--version"))
+        String name := m->topLevelString("name")
+        Packager p := CREATE Packager(selfPath)
+        IF p->packageModule(folder, m, extLd, emit, epmVersion(selfPath), evcVersion) THEN {
+            String tarball := $RETURNED
+            printSteps(p->stepLines(), name, options.quiet)
+            // Bound first: a FOR over a call's result mis-emits (gh #584).
+            String[] warnings := p->warningLines()
+            FOR w IN warnings { Stdio->printline(w) }
+            IF options.json THEN {
+                // The receipt sits beside the tarball: <stage>.tar.gz → <stage>.receipt.json.
+                Path receipt := CREATE Path(("$1.receipt.json")->format(tarball->substring(0, tarball->length() - 7)))
+                Stdio->printline(receipt->readText())
+            }
+            ELSE { Stdio->printline(("epm package: $1")->format(tarball)) }
+            code = 0
+        }
+        ELSE {
+            String why := $ERR_MESSAGE
+            String[] done := p->stepLines()
+            IF done.length > 0 THEN { printSteps(done, name, options.quiet) }
+            Stdio->printline(why)
+        }
+        RETURN (code)
+    }
+
+    // ── Clean command: epm clean <moduleFolder> | <workspace> | --cache ──────
+    //
+    //   epm clean <module>      — build outputs only. Safe to run without thinking.
+    //   epm clean <workspace>   — the same, for every member of the workspace.
+    //   epm clean --cache       — the package cache.
+    //
+    // Artifacts land in `<module>/build/` for a library and beside the sources
+    // for an executable, so BOTH are swept. Looking only at the module root is
+    // why `epm clean Data` reported "removed 0" while leaving every .cpp, .o and
+    // .dylib in place.
+
+    /// Delete build artifacts directly inside `dirPath`. Returns the count.
+    ///
+    /// `Path->extension()` returns the extension WITH its leading dot (".cpp") —
+    /// `pathSmoke` asserts exactly that and `Path.ev` slices from the dot. This
+    /// compared against "cpp" and so matched NOTHING: clean has never removed a
+    /// source artifact. Both spellings are accepted, as `Manifest` already does,
+    /// so the code is right whichever belief a reader arrives with.
+    /// Sweep a MODULE — both places its artifacts can live.
+    ///
+    /// A library emits into `<module>/build/` and an executable emits beside its
+    /// sources, so a sweep that looks in one place cleans half the layouts and
+    /// reports a confident number for the half it saw. That already cost once:
+    /// `epm clean Data` said "removed 0" while every .cpp, .o and .dylib sat in
+    /// `build/`. The fix went into `runClean` and NOT into the compiler-changed
+    /// sweep, which kept passing the module root alone — so "the compiler
+    /// changed, cleaning everything" removed nothing at all, and a build that
+    /// then found the module current printed `build successful` having done
+    /// nothing. The message was the only part that worked.
+    ///
+    /// Both callers go through here now, so there is no longer a version of this
+    /// that can be given one directory. (2026-09-04.)
+    METHOD sweepModule(REFERENCE String moduleFolder, boolean regenerable, REFERENCE Toolchain tc) RETURNS (int32 removed) {
+        // The module's NAME, because two of the extensions a build produces are
+        // also extensions a developer WRITES. See sweepArtifacts.
+        Manifest mf := CREATE()
+        String mp := mf->findManifestPath(moduleFolder)
+        String name = ""
+        IF mp->length() > 0 THEN {
+            mf->read(mp)
+            name := mf->topLevelString("name")
+        }
+        IF name->length() == 0 THEN {
+            Path f := CREATE(moduleFolder)
+            name := f->basename()
+        }
+        removed = sweepArtifacts(moduleFolder, name, regenerable, tc)
+        removed = removed + sweepArtifacts(("$1/build")->format(moduleFolder), name, regenerable, tc)
+        RETURN (removed)
+    }
+
+    /// Remove one directory's build artifacts.
+    ///
+    /// `.o`, `.dylib`, `.so` and `.d` go by EXTENSION: none of them is ever a
+    /// thing a person wrote, in any layout.
+    ///
+    /// `.cpp` and `.hpp` go by NAME — `<module>.cpp` and `<module>.hpp`, the two
+    /// files the emitter produces — because those extensions are also what a
+    /// developer writes. In a src/-layout module that distinction is free, since
+    /// hand-written natives live in `native/` and the sweep never looks there.
+    /// In a FLAT module they share one directory with the emitted output, and
+    /// matching on the extension alone deleted `smokes/foreignSurfaceSmoke/
+    /// native.hpp` — a tracked, hand-written FOREIGN surface — as an "artifact".
+    /// Recoverable from git, which is not the same as acceptable: a clean
+    /// command that removes source is not a clean command. (2026-09-04.)
+    PRIVATE METHOD sweepArtifacts(REFERENCE String dirPath, REFERENCE String moduleName, boolean regenerable, REFERENCE Toolchain tc) RETURNS (int32 removed) {
+        removed = 0
+        // The shared-library extension THIS platform builds, from build-config.json.
+        String libExt := tc->libraryExt()
+        String dotLibExt := (".$1")->format(libExt)
+        Path dir := CREATE(dirPath)
+        IF NOT dir->isDirectory() THEN { RETURN (removed) }
+        IF dir->listFiles() THEN {
+            Array[Path] files := $RETURNED
+            int64 filesLen = files->size()
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path f =@ files[i]
+                String ext := f->extension()
+                boolean hit = FALSE
+                String fname := f->basename()
+                // The emitted translation unit and its header, by name.
+                IF fname->equals(("$1.cpp")->format(moduleName)) THEN { hit = TRUE }
+                IF fname->equals(("$1.hpp")->format(moduleName)) THEN { hit = TRUE }
+                // ...and the SINGLE-FILE shape. `evc --single One.ev` emits
+                // `One.cpp` beside the source, named after the FILE rather than
+                // the module — there is no manifest and no module name to anchor
+                // to. The tell is the sibling: an emitted `X.cpp` has an `X.ev`
+                // next to it, and a hand-written `native.cpp` does not. That is
+                // what separates the two without a marker line, and it stays
+                // right in a flat module where both live in one directory.
+                String stem := f->stem()
+                IF (ext->equals(".cpp")) OR (ext->equals("cpp")) THEN {
+                    Path ev := CREATE Path(("$1/$2.ev")->format(dirPath, stem))
+                    IF ev->exists() THEN { hit = TRUE }
+                }
+                IF (ext->equals(".hpp")) OR (ext->equals("hpp")) THEN {
+                    Path ev := CREATE Path(("$1/$2.ev")->format(dirPath, stem))
+                    IF ev->exists() THEN { hit = TRUE }
+                }
+                // `--single` links with no `-o`, so the binary lands as `a.out`
+                // in whatever directory the compiler was run from. A dropping by
+                // any reading, and one the repo already lists as such.
+                IF fname->equals("a.out") THEN { hit = TRUE }
+                IF (ext->equals(".d")) OR (ext->equals("d")) THEN { hit = TRUE }
+                IF (ext->equals(".o")) OR (ext->equals("o")) THEN { hit = TRUE }
+                IF (ext->equals(dotLibExt)) OR (ext->equals(libExt)) THEN { hit = TRUE }
+                // Regenerable but not build OUTPUT: the emitted interface, the IR
+                // sidecar, the provenance record. `clean` leaves them so a
+                // consumer that already resolved against this module keeps
+                // working; only the compiler-changed sweep takes them.
+                IF regenerable THEN {
+                    IF (ext->equals(".headers")) OR (ext->equals("headers")) THEN { hit = TRUE }
+                    IF (ext->equals(".evir")) OR (ext->equals("evir")) THEN { hit = TRUE }
+                    IF (ext->equals(".buildstamp")) OR (ext->equals("buildstamp")) THEN { hit = TRUE }
+                    IF (ext->equals(".sources")) OR (ext->equals("sources")) THEN { hit = TRUE }
+                    IF fname->equals("buildinfo.json") THEN { hit = TRUE }
+                    // The plan describes a build that no longer exists.
+                    IF fname->equals("module_plan.json") THEN { hit = TRUE }
+                }
+                IF hit THEN {
+                    f->remove()
+                    removed = removed + 1
+                }
+            }
+        }
+        RETURN (removed)
+    }
+
+    /// `epm plan <module>` — the READ SIDE of phase 4.
+    ///
+    /// Loads `module_plan.json` (what evc emitted and what it needs) and prints
+    /// the commands epm WOULD issue. Nothing is executed, nothing is written:
+    /// evc's own path is still the live one, so the printed argv can be diffed
+    /// against what evc actually runs while both exist.
+    ///
+    /// Toolchain and flag POLICY are NOT in the plan and are not read here. They
+    /// come from `epm/build-config.json` via `epm/tools/evbuild.py` — the single
+    /// definition make and epm share.
+    METHOD runPlan(REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 code) {
+        String folder := DUPLICATE options.folder
+        IF folder->length() == 0 THEN { folder := "." }
+        boolean execute = options.execute
+        String wantProfile := DUPLICATE options.profile
+        // plan never starts evc, but what it shows must be what a build with
+        // the same `--emit` would run, and that build would be refused.
+        String emit := emitName(options.emit)
+        IF refuseEmitMismatch("plan", emit, selfPath) THEN {
+            code = 1
+            RETURN (code)
+        }
+        String outDir := ("$1/build")->format(folder)
+        Path probe := CREATE Path(("$1/module_plan.json")->format(outDir))
+        IF NOT probe->exists() THEN {
+            // A FLAT module (smokes, negatives) emits beside its sources.
+            outDir := folder->clone()
+        }
+        BuildPlan plan := CREATE BuildPlan()
+        IF NOT plan->load(outDir) THEN {
+            printline(("epm: no module_plan.json under $1 — build the module first")->format(folder))
+            code = 1
+            RETURN (code)
+        }
+        // The library filename comes from the toolchain's own libExt, so a
+        // platform port changes build-config.json and nothing here.
+        Toolchain tc := CREATE Toolchain()
+        String libName := plan->name()
+        tc->wantMainStack(plan->threadStackBytes())
+        IF NOT tc->load(selfPath, wantProfile, libName) THEN {
+            printline(tc->error())
+            code = 1
+            RETURN (code)
+        }
+        String libFile := tc->libraryFile(libName)
+
+        // After plan's refusals, before any other line (design §23.3).
+        IF NOT options.quiet THEN {
+            String planVariant = "dev"
+            IF wantProfile->length() > 0 THEN { planVariant := wantProfile->clone() }
+            printline(toolLine(folder, planVariant, emit, selfPath))
+        }
+        printline(("plan: $1 ($2), $3 unit(s)  ·  toolchain profile: $4")->format(
+            plan->name(), plan->targetKind(), plan->unitCount(), tc->profileName()))
+        printline("")
+
+        // External-dependency flags, composed HERE as well as in
+        // `Builder.compileAndLink`. The two sites assemble the same argv
+        // independently, so a flag source added to one alone makes `epm plan`
+        // disagree with `epm build` — and this verb exists precisely so a
+        // developer can read what `epm build` is about to run.
+        String[] extCc
+        String[] extLd
+        externalFlags(folder, selfPath, extCc, extLd)
+
+        String[] inc := plan->includeFlags()
+        int64 i = 0
+        WHILE i < plan->unitCount() DO {
+            IF plan->unitAt(i) THEN {
+                BuildUnit u := $=
+                // POLICY from the toolchain, FACTS from the plan — composed here
+                // and nowhere else. epm constructs no flag of its own.
+                String[] cmd := tc->compilePrefix(u->language())
+                FOR k = 0 UNTIL inc.length { cmd[cmd.length] := inc[k]->clone() }
+                String[] mfc := plan->manifestCompilerFlags()
+                FOR k = 0 UNTIL mfc.length { cmd[cmd.length] := mfc[k]->clone() }
+                FOR k = 0 UNTIL extCc.length { cmd[cmd.length] := extCc[k]->clone() }
+                cmd[cmd.length] := u->sourcePath()
+                cmd[cmd.length] := "-o"
+                cmd[cmd.length] := u->objectPath()
+                Path unitSource := CREATE Path(u->sourcePath())
+                printline(StepLine.line(StepLine.tagForLanguage(u->language()), unitSource->basename()))
+                IF execute THEN {
+                    IF NOT runStep(cmd) THEN {
+                        printline("  FAILED — see output above")
+                        code = 1
+                        RETURN (code)
+                    }
+                }
+                ELSE {
+                    printline(("    $1")->format(joinArgs(cmd)))
+                }
+            }
+            i = i + 1
+        }
+        printline("")
+        // The one link composition, shared with `epm build` (Builder.linkCommand).
+        Builder linker := CREATE("", selfPath)
+        String[] noExtra
+        String[] link := linker->linkCommand(tc, plan, extLd, noExtra, FALSE)
+        Path planOutput := CREATE Path(plan->outputPath())
+        printline(StepLine.line("link", planOutput->basename()))
+        IF execute THEN {
+            IF NOT runStep(link) THEN {
+                printline("  FAILED — see output above")
+                code = 1
+                RETURN (code)
+            }
+            printline("")
+            printline(("  built: $1")->format(plan->outputPath()))
+        }
+        ELSE {
+            printline(("    $1")->format(joinArgs(link)))
+            printline("")
+            printline("  (dry run — pass --execute to run these; evc's path is still the default)")
+        }
+        code = 0
+        RETURN (code)
+    }
+
+    /// The external libraries' compile and link flags for the module in
+    /// `folder`, as `epm build` resolves them (empty when EV_EPM_EXTERNALS=0).
+    METHOD externalFlags(REFERENCE String folder, REFERENCE String selfPath, MUTABLE REFERENCE String[] extCc, MUTABLE REFERENCE String[] extLd) {
+        IF NOT externalsEnabled() THEN { RETURN }
+        Config pcfg := CREATE()
+        pcfg->read(("$1/.epmrc")->format(folder))
+        Manifest pm := CREATE()
+        String pmp := pm->findManifestPath(folder)
+        IF pmp->length() == 0 THEN { RETURN }
+        pm->read(pmp)
+        Resolver prs := CREATE(folder, pcfg.cacheDir)
+        STATUS pgs = prs->resolveGraph(pm)
+        IF pgs IS SUCCESS THEN {
+            $? = reportExternals(folder, prs.graphNodes, selfPath, pcfg, extCc, extLd, FALSE)
+        }
+    }
+
+    /// Render an argv list for display. Display only — the real executor will
+    /// pass the list to Process->run, never a joined string, so no quoting rule
+    /// is ever load-bearing.
+    METHOD joinArgs(REFERENCE String[] args) RETURNS String {
+        DynamicString out := CREATE DynamicString()
+        FOR i = 0 UNTIL args.length {
+            IF i > 0 THEN { $? := out->append(" ") }
+            $? := out->append(args[i])
+        }
+        RETURN (out->toString())
+    }
+
+    /// Run one composed step. The argv LIST is passed straight to Process->run —
+    /// never a joined string — so no quoting rule is ever load-bearing.
+    METHOD runStep(REFERENCE String[] cmd) RETURNS boolean {
+        IF cmd.length == 0 THEN { RETURN (FALSE) }
+        String exe := cmd[0]->clone()
+        String[] args
+        FOR i = 1 UNTIL cmd.length { args[args.length] := cmd[i]->clone() }
+        ProcessResult r = Process->run(exe, args)
+        IF r.out->length() > 0 THEN { printline(r.out) }
+        IF r.err->length() > 0 THEN { printline(r.err) }
+        RETURN (r.exitCode == 0)
+    }
+
+    /// `epm clean <module>` · `epm clean <workspace>` · `epm clean --cache`
+    ///
+    /// A SUBJECT IS REQUIRED. It used to default to `"."`, so a bare `epm clean`
+    /// swept artifacts, the binary and dist/ out of whatever directory you
+    /// happened to be standing in — silently, and with no way to tell it was
+    /// about to. (2026-09-04.)
+    ///
+    /// A workspace word (`epm clean finance`) cleans EVERY MEMBER of
+    /// `<word>-workspace.json`; it replaced `clean all` and its workspace flag
+    /// (design §20, W1), and the word is classified exactly as `build` does it,
+    /// so a folder and a workspace of one name are refused (exit 2). The cache
+    /// is its own subject (`--cache`), never implied.
+    ///
+    /// A workspace clean is WORKSPACE-SCOPED, never repo-scoped, and never
+    /// touches the bootstrap closure: kernel, Networking and epm belong to
+    /// `make clean`, because epm links two of them and cannot build what it
+    /// links. The two cleans therefore do not overlap.
+    METHOD runClean(REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 code) {
+        String subject := DUPLICATE options.subject
+        boolean cacheOnly = options.cache
+
+        IF cacheOnly AND (subject->length() == 0) THEN {
+            code = cleanCache(".")
+            RETURN (code)
+        }
+        IF subject->length() == 0 THEN {
+            Stdio->printline("usage: epm clean <module> | epm clean <workspace> | epm clean --cache")
+            Stdio->printline("  a subject is required — `epm clean` will not clean the current directory")
+            code = 2
+            RETURN (code)
+        }
+
+        // Rule 3 comes before the toolchain is read, so an ambiguous word is
+        // refused with nothing else said. `test`/`tests` stays the literal
+        // folder name here, as it always was for clean.
+        WordKind kind = BuildWord.classify(subject, ".")
+        IF kind == WordKind.wordAMBIGUOUS THEN {
+            Stdio->printline(BuildWord.ambiguityMessage("clean", subject))
+            code = 2
+            RETURN (code)
+        }
+
+        // Which files are BUILT libraries is the platform's answer, from
+        // build-config.json — not a list of extensions written here.
+        Toolchain ctc := CREATE Toolchain()
+        String noLib = ""
+        IF NOT ctc->load(selfPath, "", noLib) THEN {
+            Stdio->printline(ctc->error())
+            code = 1
+            RETURN (code)
+        }
+
+        IF kind == WordKind.wordWORKSPACE THEN {
+            Workspace ws := CREATE()
+            IF NOT ws->find(".", subject) THEN {
+                Stdio->printline(("epm clean: no $1-workspace.json found here or above")->format(subject))
+                code = 1
+                RETURN (code)
+            }
+            ws->read(ws.filePath)
+            IF ws.members.length == 0 THEN {
+                Stdio->printline(("epm clean: $1 names no members")->format(ws.filePath))
+                code = 1
+                RETURN (code)
+            }
+            // One `[clean  ]` line per member, in member order (design §23.3), as
+            // make prints one per subject.
+            FOR k = 0 UNTIL ws.members.length {
+                String member := ws->memberPath(k)
+                int64 removed = cleanOne(member, ctc)
+                Path memberPath := CREATE Path(member)
+                Stdio->printline(StepLine.line("clean", ("$1$: $2 artifact(s)")->format(memberPath->basename(), removed)))
+            }
+            IF cacheOnly THEN { $? := cleanCache(".") }
+            code = 0
+            RETURN (code)
+        }
+
+        Path folder := CREATE(subject)
+        IF NOT folder->isDirectory() THEN {
+            Stdio->printline(("epm clean: not a directory: $1")->format(subject))
+            code = 1
+            RETURN (code)
+        }
+        int64 n = cleanOne(subject, ctc)
+        Stdio->printline(StepLine.line("clean", ("$1$: $2 artifact(s)")->format(subject, n)))
+        IF cacheOnly THEN { $? := cleanCache(subject) }
+        code = 0
+        RETURN (code)
+    }
+
+    /// Sweep one module folder: artifacts, its build/ dir, the binary the
+    /// manifest names, and dist/.
+    METHOD cleanOne(REFERENCE String moduleFolder, REFERENCE Toolchain tc) RETURNS (int64 removed) {
+        removed = 0
+        removed = removed + sweepModule(moduleFolder, FALSE, tc)
+        Manifest mf := CREATE()
+        String mpath := mf->findManifestPath(moduleFolder)
+        IF mpath->length() > 0 THEN {
+            mf->read(mpath)
+            String name := mf->topLevelString("name")
+            String target := mf->topLevelString("target")
+            String binName = ""
+            IF target->equals("shared_library") THEN { binName := tc->libraryFile(name) }
+            ELSE { binName := name->clone() }
+            Path binary := CREATE(("$1/$2")->format(moduleFolder, binName))
+            IF binary->exists() THEN {
+                binary->remove()
+                removed = removed + 1
+            }
+            Path binary2 := CREATE(("$1/build/$2")->format(moduleFolder, binName))
+            IF binary2->exists() THEN {
+                binary2->remove()
+                removed = removed + 1
+            }
+        }
+        // The C signature catalog is regenerated in seconds, and a stale one hides a
+        // binding from the check (a FOREIGN_TYPE added since it was made reads as
+        // unknown), so a clean takes it too.
+        Path catalog := CREATE(("$1/build/c-catalog.json")->format(moduleFolder))
+        IF catalog->exists() THEN {
+            catalog->remove()
+            removed = removed + 1
+        }
+        Path distDir := CREATE(("$1/dist")->format(moduleFolder))
+        IF distDir->isDirectory() THEN {
+            distDir->remove()
+            removed = removed + 1
+        }
+        RETURN (removed)
+    }
+
+    /// The package cache — its OWN subject (`--cache`), never implied by another.
+    METHOD cleanCache(REFERENCE String anchor) RETURNS (int32 code) {
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(anchor))
+        Path cache := CREATE(cfg.cacheDir)
+        IF cache->isDirectory() THEN {
+            cache->remove()
+            Stdio->printline(StepLine.line("clean", ("cache: $1")->format(cfg.cacheDir)))
+        }
+        ELSE {
+            Stdio->printline(StepLine.line("clean", ("cache: none at $1")->format(cfg.cacheDir)))
+        }
+        code = 0
+        RETURN (code)
+    }
+
+    // ── #34 Layer B — consent for a dependency's build flags ────────────────
+    //
+    // Layer A (compiler, E9051) bans the flags that execute code, for every
+    // build. Layer B covers what is left: -I / -L / -l / -D are legitimate and
+    // unavoidable — they are how a module names a system library — so they are
+    // gated by WHO DECLARED THEM, not by what they say. There is no way to
+    // validate `-L/some/path` by inspection; the question is never "is this
+    // well-formed" but "do I trust the party who wrote it".
+    //
+    // That question only has meaning where a dependency is a concept, which is
+    // here and not in the compiler (which must also build with no epm at all).
+    // So: a ROOT manifest is trusted silently — it is your own project — and a
+    // DEPENDENCY manifest needs consent, recorded in epm.lock.
+    //
+    // The lockfile IS the consent record, which is what makes CI work without a
+    // prompt: it reads the committed lock and only fails when a dependency's
+    // flag set CHANGED since approval. Same shape as `npm ci` against
+    // `package-lock.json`.
+
+    /// The build flags a resolved dependency declares. Empty when it declares
+    /// none, or when its manifest cannot be found (which the resolver has
+    /// already reported).
+    METHOD depDeclaredFlags(REFERENCE String depPath) RETURNS (String[] result) {
+        Manifest dm := CREATE()
+        String mp := dm->findManifestPath(depPath)
+        IF mp->length() == 0 THEN { RETURN (result) }
+        dm->read(mp)
+        result := dm->buildFlagList()
+        RETURN (result)
+    }
+
+
+    // Extract the package name from a git URL: "github.com/user/repo[.git]" → "repo".
+    METHOD extractNameFromGitUrl(REFERENCE String gitUrl) RETURNS (String name) {
+        String s := gitUrl->clone()
+        // Search needles materialised as char32[] (StringView's element type).
+        String gitLit   := ".git"
+        String slashLit := "/"
+        char32[] slashN := slashLit->view(0, slashLit->length())->copy()
+        IF s->view(0, s->length())->endsWith(gitLit->view(0, gitLit->length())->copy()) THEN { s := s->substring(0, s->length() - 4) }
+        IF s->view(0, s->length())->endsWith(slashN) THEN { s := s->substring(0, s->length() - 1) }
+        int64 slash
+        IF s->view(0, s->length())->lastIndexOf(slashN) THEN {
+            slash = $=
+        }
+        ELSE {
+            name := s
+            RETURN (name)
+        }
+        name := s->substring(slash + 1, s->length() - (slash + 1))
+        RETURN (name)
+    }
+
+    // Fetch+extract one remote dep into the cache.
+    // Pipe-XOR: SUCCESS yields the cache path; FAILURE on resolve/download/extract error.
+    METHOD installRemote(REFERENCE PackageRef ref, REFERENCE String tag, REFERENCE String cacheDir) RETURNS (String installedPath | STATUS result) {
+        Fetcher f := CREATE()
+        String tarPath = ""
+        IF f->downloadTarball(ref.gitUrl, tag, cacheDir) THEN {
+            tarPath := $=
+        }
+        ELSE {
+            result = FAILURE($!)
+            RETURN (result)
+        }
+        String destDir := ("$1/$2@$3")->format(cacheDir, ref.name, tag)
+        STATUS s3 := f->extractTarball(tarPath, destDir)
+        IF s3 IS FAILURE THEN {
+            result = s3
+            RETURN (result)
+        }
+        installedPath := destDir
+        RETURN (installedPath)
+    }
+
+    /// Whether `folder` has no readable module manifest — and if so, say so.
+    ///
+    /// A folder with no manifest used to read as a module with ZERO dependencies,
+    /// so `epm install bogus` printed `0 ok, 0 fetched, 0 failed` and exited 0 —
+    /// a typo, a wrong relative path and a clean install were indistinguishable
+    /// (gh #294). The argument these verbs take is a module FOLDER, not a package
+    /// name, so the message says that outright: reaching for `epm install Regex`
+    /// is the natural wrong guess.
+    ///
+    /// No `$N:` in these format strings — a colon straight after a placeholder is
+    /// read as a format spec and swallowed (gh #289).
+    METHOD manifestMissing(REFERENCE String verb, REFERENCE String folder) RETURNS (boolean missing) {
+        missing = FALSE
+        Manifest probe := CREATE()
+        String mp := probe->findManifestPath(folder)
+        IF mp->length() > 0 THEN {
+            RETURN (missing)
+        }
+        Stdio->printline(("epm $1 failed - no module manifest in '$2'")->format(verb, folder))
+        Stdio->printline("  expected a <name>.json carrying a matching \"name\" and \"version\".")
+        Stdio->printline(("  note - `epm $1` takes a module FOLDER, not a package name.")->format(verb))
+        missing = TRUE
+        RETURN (missing)
+    }
+
+    METHOD runInstall(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String moduleFolder := DUPLICATE options.folder
+        IF moduleFolder->length() == 0 THEN { moduleFolder := "." }
+        code = installModule(moduleFolder)
+        RETURN (code)
+    }
+
+    METHOD installModule(REFERENCE String moduleFolder) RETURNS (int32 code) {
+        IF manifestMissing("install", moduleFolder) THEN {
+            code = 1
+            RETURN (code)
+        }
+
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        m->read(mpath)
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(moduleFolder))
+        Resolver rs := CREATE(moduleFolder, cfg.cacheDir)
+        // `newLock` is built fresh from this resolution and is what gets written.
+        // Appending to a lock just read would duplicate every entry on a second
+        // install, since `write` re-emits `.entries` wholesale.
+        LockFile newLock := CREATE()
+
+        int32 ok = 0
+        int32 fetched = 0
+        int32 failed = 0
+        FOR i = 0 UNTIL m.dependencies.length {
+            PackageRef ref = m.dependencies[i]
+            // `install` walks the ROOT manifest's own deps, so the declaring
+            // manifest is the module itself and its folder is the anchor.
+            ResolvedDep r := rs->resolve(ref, moduleFolder)
+            IF r.found THEN {
+                Stdio->printline(StepLine.line("install", ("$1@$2 -> $3 at $4")->format(ref.name, ref.version, r.source, r.path)))
+                // A dependency's declared build flags are RECORDED in the lock,
+                // not gated on. The approval gate (#34 Layer B) was removed
+                // 2026-09-12: it defended against a dependency injecting clang
+                // flags into your build, a threat that arrives with REMOTE
+                // packages, while every dependency in this repo resolves by local
+                // path. Its only effect was to make a developer approve their own
+                // code, once per consuming module — which is how a benchmark port
+                // silently became unbuildable. When it returns it gets its own
+                // verb (`epm allow`), so consent is a deliberate act rather than a
+                // side effect of installing.
+                String[] declared := depDeclaredFlags(r.path)
+                // Record the path AS DECLARED, not as resolved. The resolved one
+                // is relative to the invocation, so `epm install` inside Data/
+                // wrote "./../mda" while `epm install Data` from the repo root
+                // wrote "Data/../mda" — the same dependency, and a committed
+                // lockfile that churns based on which directory you happened to
+                // be in. The declared path is also the portable one: an absolute
+                // resolved path would be wrong on anyone else's machine.
+                // (Nothing reads this field back; it is a record.)
+                String recPath := ref.path->clone()
+                IF recPath->length() == 0 THEN { recPath := r.path->clone() }
+                LockEntry pe := CREATE LockEntry(ref.name->clone(), r.version->clone(), "path", recPath, "", "", declared)
+                newLock->addEntry(pe)
+                ok = ok + 1
+            }
+            ELSE IF ref.gitUrl->length() == 0 THEN {
+                Stdio->printline(("  $1@$2 NOT FOUND (no gitUrl; tried local paths)")->format(ref.name, ref.version))
+                failed = failed + 1
+            }
+            ELSE {
+                // Remote dep: select the highest tag satisfying the range, fetch,
+                // extract, and lock the CONCRETE version + commit SHA.
+                Fetcher fr := CREATE()
+                String[] remoteFlags
+                Tag chosen = CREATE Tag("", "")
+                boolean gotTag = FALSE
+                IF fr->resolveVersion(ref.gitUrl, ref.version) THEN {
+                    chosen = $=
+                    gotTag = TRUE
+                }
+                ELSE {
+                    Stdio->printline(("  $1@$2 — no satisfying tag: $3")->format(ref.name, ref.version, $!))
+                }
+                IF NOT gotTag THEN {
+                    failed = failed + 1
+                }
+                ELSE {
+                    Stdio->printline(StepLine.line("fetch", ("$1 $2 from $3")->format(ref.name, chosen.name, ref.gitUrl)))
+                    IF installRemote(ref, chosen.name, cfg.cacheDir) THEN {
+                        String destPath := $=
+                        Stdio->printline(StepLine.line("install", ("$1 $2 -> $3")->format(ref.name, chosen.name, destPath)))
+                        LockEntry le := CREATE LockEntry(ref.name->clone(), chosen.name->clone(), "git", "", ref.gitUrl->clone(), chosen.commitSha->clone(), remoteFlags)
+                        newLock->addEntry(le)
+                        fetched = fetched + 1
+                    }
+                    ELSE {
+                        Stdio->printline(("  FAILED: $1")->format($!))
+                        failed = failed + 1
+                    }
+                }
+            }
+        }
+        // Only a CLEAN install rewrites the lock. A failed one must not touch it:
+        // `newLock` omits every dependency that failed or was refused, so writing
+        // it would DELETE a prior approval as a side effect of a refusal — and
+        // the next `epm build` would then report "never approved" for something
+        // the developer had in fact approved, having silently destroyed the
+        // evidence. Observed while testing the refusal path.
+        IF failed == 0 THEN {
+            String lockFile := ("$1/epm.lock")->format(moduleFolder)
+            newLock->write(lockFile)
+            Stdio->printline(StepLine.line("lock", lockFile))
+        }
+        ELSE {
+            Path lockPath := CREATE(("$1/epm.lock")->format(moduleFolder))
+            IF lockPath->exists() THEN {
+                Stdio->printline("  epm.lock left unchanged (install did not complete)")
+            }
+            ELSE {
+                // Saying "left unchanged" about a file that does not exist reads
+                // as though something was preserved. Nothing was.
+                Stdio->printline("  no epm.lock written (install did not complete)")
+            }
+        }
+        Stdio->printline(("epm install: $1 ok, $2 fetched, $3 failed")->format(ok, fetched, failed))
+        IF failed > 0 THEN {
+            code = 1
+            RETURN (code)
+        }
+        code = 0
+        RETURN (code)
+    }
+
+    // epm add <gitUrl>@<version>
+    /// `epm add <name> --path <dir>` — a LOCAL dependency.
+    ///
+    /// The remote form (`<gitUrl>@<version>`) was the only one, so a local
+    /// dependency could only be added by hand-editing the manifest — and a local
+    /// `path` dep is what every module in this repo actually uses.
+    ///
+    /// The version is READ from the target's own manifest rather than typed by
+    /// the user: the resolver matches a candidate's concrete version against the
+    /// requested range, so a hand-typed version that disagrees with the target
+    /// produces a resolution failure at install rather than an error here.
+    METHOD runAddPath(REFERENCE String name, REFERENCE String depDir) RETURNS (int32 code) {
+        code = 0
+        IF depDir->length() == 0 THEN {
+            Stdio->printline("epm add: --path needs a directory")
+            code = 1
+            RETURN (code)
+        }
+        Manifest dep := CREATE()
+        String depManifest := dep->findManifestPath(depDir)
+        IF depManifest->length() == 0 THEN {
+            Stdio->printline(("epm add: no <name>.json in $1")->format(depDir))
+            code = 1
+            RETURN (code)
+        }
+        dep->read(depManifest)
+        String depName := dep->topLevelString("name")
+        String depVersion := dep->topLevelString("version")
+        IF NOT depName->equals(name) THEN {
+            Stdio->printline(("epm add: $1 declares itself '$2' — names must match")->format(depDir, depName))
+            code = 1
+            RETURN (code)
+        }
+
+        String moduleFolder = "."
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        IF mpath->length() == 0 THEN {
+            Stdio->printline(("epm add: no module manifest (<name>.json) in $1")->format(moduleFolder))
+            code = 1
+            RETURN (code)
+        }
+        m->read(mpath)
+        PackageRef existing := m->findByName(name)
+        IF existing.name->length() > 0 THEN {
+            Stdio->printline(("epm add: $1 already in manifest (version $2)")->format(name, existing.version))
+            code = 1
+            RETURN (code)
+        }
+        String addedMsg := StepLine.line("install", ("$1 ($2) added to the manifest (path=$3)")->format(name, depVersion, depDir))
+        // `name` is a borrowed param (const String*), so it is cloned like every
+        // other owning slot here — the remote path above passes locals it built.
+        // A path dependency is in-tree: it records no version, so bumping the
+        // dependency's own version never means editing this manifest.
+        PackageRef ref = CREATE PackageRef(name->clone(), "", depDir->clone(), "")
+        m->addDependency(ref)
+        m->write(mpath)
+        Stdio->printline(addedMsg)
+        RETURN (code)
+    }
+
+    METHOD runAdd(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String pkg := DUPLICATE options.package
+        // The local form is chosen by the flag, not by guessing at the spec's
+        // shape — a git URL and a module name are not reliably distinguishable.
+        IF options.path->length() > 0 THEN {
+            code = runAddPath(pkg, options.path)
+            RETURN (code)
+        }
+        REFERENCE String spec =@ pkg
+        String atLit := "@"
+        char32[] atN := atLit->view(0, atLit->length())->copy()
+        int64 at
+        IF spec->view(0, spec->length())->lastIndexOf(atN) THEN {
+            at = $=
+        }
+        ELSE {
+            Stdio->printline("epm add: expected <gitUrl>@<version>")
+            code = 1
+            RETURN (code)
+        }
+        String gitUrl  := spec->substring(0, at)
+        String version := spec->substring(at + 1, spec->length() - (at + 1))
+        String name    := extractNameFromGitUrl(gitUrl)
+        IF name->length() == 0 THEN {
+            Stdio->printline(("epm add: could not derive package name from $1")->format(gitUrl))
+            code = 1
+            RETURN (code)
+        }
+
+        String moduleFolder = "."
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        IF mpath->length() == 0 THEN {
+            Stdio->printline(("epm add: no module manifest (<name>.json) in $1")->format(moduleFolder))
+            code = 1
+            RETURN (code)
+        }
+        m->read(mpath)
+        PackageRef existing := m->findByName(name)
+        IF existing.name->length() > 0 THEN {
+            Stdio->printline(("epm add: $1 already in manifest (version $2)")->format(name, existing.version))
+            code = 1
+            RETURN (code)
+        }
+
+        // Verify the tag exists upstream before mutating the manifest.
+        Fetcher f := CREATE()
+        String sha = ""
+        IF f->resolveSha(gitUrl, version) THEN {
+            sha := $=
+        }
+        ELSE {
+            String emsg := $!
+            Stdio->printline(("epm add: $1")->format(emsg))
+            code = 1
+            RETURN (code)
+        }
+        Stdio->printline(StepLine.line("fetch", ("$1@$2 verified (sha=$3)")->format(name, version, sha)))
+
+        // Build the report line before CREATE consumes name/version/gitUrl.
+        String addedMsg := StepLine.line("install", ("$1@$2 added to the manifest (git=$3)")->format(name, version, gitUrl))
+        PackageRef ref = CREATE PackageRef(name, version, "", gitUrl)
+        m->addDependency(ref)
+        m->write(mpath)
+        Stdio->printline(addedMsg)
+
+        code = installModule(".")
+        RETURN (code)
+    }
+
+    METHOD runUpdate(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String moduleFolder := DUPLICATE options.folder
+        IF moduleFolder->length() == 0 THEN { moduleFolder := "." }
+        IF manifestMissing("update", moduleFolder) THEN {
+            code = 1
+            RETURN (code)
+        }
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        m->read(mpath)
+        Fetcher f := CREATE()
+        int32 checked = 0
+        FOR i = 0 UNTIL m.dependencies.length {
+            PackageRef ref = m.dependencies[i]
+            IF ref.gitUrl->length() == 0 THEN {
+                Stdio->printline(StepLine.line("current", ("$1@$2 (local path; skipped)")->format(ref.name, ref.version)))
+                CONTINUE
+            }
+            Tag[] tags
+            IF f->listTags(ref.gitUrl) THEN {
+                tags = $=
+            }
+            ELSE {
+                String emsg := $!
+                Stdio->printline(("  $1$: FAILED to list tags ($2)")->format(ref.name, emsg))
+                CONTINUE
+            }
+            // Latest = first entry (GitHub tags API returns most-recent first).
+            String latest = ""
+            IF tags.length > 0 THEN {
+                Tag t0 := tags[0]
+                latest := t0.name
+            }
+            IF latest->equals(ref.version) THEN {
+                Stdio->printline(StepLine.line("current", ("$1 $2")->format(ref.name, ref.version)))
+            }
+            ELSE {
+                Stdio->printline(StepLine.line("fetch", ("$1$: current=$2 latest=$3")->format(ref.name, ref.version, latest)))
+            }
+            checked = checked + 1
+        }
+        Stdio->printline(("epm update: checked $1 remote dep(s)")->format(checked))
+        code = 0
+        RETURN (code)
+    }
+
+    // epm init [<folder>] — scaffold a minimal <name>.json (name from the folder).
+    // ── Scaffolding: epm new / epm init ───────────────────────────────────────
+    //
+    // `new` makes a folder and `init` adopts one, but both write the same module
+    // (design §3, C14): MODULE_LAYOUT §1's standard shape, built out completely,
+    // so a developer never has to work out where a file belongs. A file that
+    // already exists is never overwritten — `init` runs in folders that already
+    // hold sources.
+
+    /// A module name is an identifier: ASCII letters, digits and _, starting
+    /// with a letter — the rule E1033 enforces on MODULE.
+    METHOD validModuleName(REFERENCE String name) RETURNS boolean {
+        IF name->length() == 0 THEN { RETURN (FALSE) }
+        IF NOT CharClassifier.isAlpha(name[0]) THEN { RETURN (FALSE) }
+        FOR i = 1 UNTIL name->length() {
+            char32 c := name[i]
+            IF NOT (CharClassifier.isAlnum(c) OR (c == '_')) THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD ensureDir(REFERENCE String path) {
+        Path d := CREATE(path)
+        IF NOT d->isDirectory() THEN { d->makeDir() }
+    }
+
+    /// Fill the placeholders @N@ (the module), @C@ (its first class) and @T@
+    /// (its test module), then write the file unless it already exists.
+    METHOD writeScaffoldFile(REFERENCE String path, MUTABLE REFERENCE DynamicString text, REFERENCE String name,
+                             REFERENCE String cls, REFERENCE String verb) {
+        Path p := CREATE(path)
+        IF p->exists() THEN { RETURN }
+        DynamicString tnameText := CREATE DynamicString(name)
+        $? := tnameText->append("Test")
+        String tname := tnameText->toString()
+        $? := text->replace("@N@", name)
+        $? := text->replace("@C@", cls)
+        $? := text->replace("@T@", tname)
+        p->writeText(text->toString())
+        String sep := ": created "
+        Stdio->printline(("epm $1$2$3")->format(verb, sep, path))
+    }
+
+    /// Write the standard module into `folder`, named `name`: an executable,
+    /// or with `library` a shared library. Returns the exit code.
+    METHOD scaffold(REFERENCE String folder, REFERENCE String name, boolean library, REFERENCE String verb) RETURNS (int32 code) {
+        code = 0
+        JsonParser jp := CREATE()
+        DynamicString clsText := CREATE DynamicString(name->substring(0, 1)->toUpper())
+        $? := clsText->append(name->substring(1, name->length() - 1))
+        String cls := clsText->toString()
+        DynamicString tnameText := CREATE DynamicString(name)
+        $? := tnameText->append("Test")
+        String tname := tnameText->toString()
+
+        ensureDir(folder)
+        ensureDir(("$1/src")->format(folder))
+        ensureDir(("$1/build")->format(folder))
+        ensureDir(("$1/docs")->format(folder))
+        ensureDir(("$1/native")->format(folder))
+        ensureDir(("$1/tests")->format(folder))
+        ensureDir(("$1/tests/src")->format(folder))
+        ensureDir(("$1/tests/build")->format(folder))
+
+        // <name>.json — no language_version (retired), no entrypoint.json: an
+        // executable names its entry point in the manifest (Part E).
+        DynamicString manifest := CREATE()
+        $? := manifest->append("{\n")
+        $? := manifest->append(("  \"name\": $1,\n")->format(jp->emitString(name)))
+        $? := manifest->append("  \"version\": \"0.0.0\",\n")
+        IF library THEN {
+            $? := manifest->append("  \"target\": \"shared_library\",\n")
+        }
+        ELSE {
+            $? := manifest->append("  \"target\": \"executable\",\n")
+            DynamicString entry := CREATE DynamicString(name)
+            $? := entry->append("::Main::start")
+            $? := manifest->append(("  \"entrypoint\": $1,\n")->format(jp->emitString(entry->toString())))
+        }
+        $? := manifest->append("  \"dependencies\": []\n")
+        $? := manifest->append("}\n")
+        writeScaffoldFile(("$1/$2.json")->format(folder, name), manifest, name, cls, verb)
+
+        DynamicString gitignore := CREATE()
+        $? := gitignore->append("build/\ntests/build/\n")
+        writeScaffoldFile(("$1/.gitignore")->format(folder), gitignore, name, cls, verb)
+
+        DynamicString readme := CREATE()
+        $? := readme->append("# @N@\n\n")
+        IF library THEN {
+            $? := readme->append("A shared-library Envzn module.\n\n")
+        }
+        ELSE {
+            $? := readme->append("An executable Envzn module.\n\n")
+        }
+        $? := readme->append("## Build\n\n```sh\nepm build\n```\n\n")
+        $? := readme->append("## Test\n\n```sh\nepm build test\n./tests/build/@T@\n```\n\n")
+        $? := readme->append("## The manifest\n\n`@N@.json` declares the module. The keys you reach for next:\n\n")
+        $? := readme->append("- `dependencies` — the other modules this one uses:\n\n")
+        $? := readme->append("  ```json\n  \"dependencies\": [ {\"name\": \"Json\"} ]\n  ```\n\n")
+        $? := readme->append("- `buildFlags` — extra flags for the C++ compiler and the linker:\n\n")
+        $? := readme->append("  ```json\n  \"buildFlags\": { \"linker\": [\"-lm\"] }\n  ```\n\n")
+        $? := readme->append("- `external-dependencies` — a C or C++ library found on the machine: where its headers\n")
+        $? := readme->append("  and library live, and what differs per platform. See\n")
+        $? := readme->append("  `docs/specifications-implemented/external-dependencies-design.md` in the Envzn repository.\n")
+        IF NOT library THEN {
+            $? := readme->append("- `entrypoint` — the class whose `start()` runs:\n\n")
+            $? := readme->append("  ```json\n  \"entrypoint\": \"@N@::Main::start\"\n  ```\n")
+        }
+        writeScaffoldFile(("$1/README.md")->format(folder), readme, name, cls, verb)
+
+        DynamicString src := CREATE()
+        IF library THEN {
+            $? := src->append("// @C@.ev — the first class of @N@'s public surface.\n\n")
+            $? := src->append("MODULE @N@\n\n")
+            $? := src->append("/// Replace this with @N@'s real surface. It exists so the module has\n")
+            $? := src->append("/// something to build and its test has something to call.\n")
+            $? := src->append("CLASS @C@ {\n")
+            $? := src->append("    INIT() { }\n\n")
+            $? := src->append("    /// A greeting naming the module; the test checks it.\n")
+            $? := src->append("    METHOD greeting() RETURNS String {\n")
+            $? := src->append("        String result := \"hello from @N@\"\n")
+            $? := src->append("        RETURN (result)\n")
+            $? := src->append("    }\n")
+            $? := src->append("}\n")
+            writeScaffoldFile(("$1/src/$2.ev")->format(folder, cls), src, name, cls, verb)
+        }
+        ELSE {
+            $? := src->append("// Main.ev — where @N@ starts.\n\n")
+            $? := src->append("MODULE @N@\n\n")
+            $? := src->append("CLASS Main IMPLEMENTS TaskStarter {\n")
+            $? := src->append("    METHOD start() RETURNS STATUS {\n")
+            $? := src->append("        printline(\"@N@ ok\")\n")
+            $? := src->append("        RETURN (SUCCESS)\n")
+            $? := src->append("    }\n")
+            $? := src->append("}\n")
+            writeScaffoldFile(("$1/src/Main.ev")->format(folder), src, name, cls, verb)
+        }
+
+        DynamicString design := CREATE()
+        $? := design->append("# @N@ — design\n\n")
+        $? := design->append("The design notes for @N@ start here: what it is for, the decisions taken, and why.\n")
+        writeScaffoldFile(("$1/docs/DESIGN.md")->format(folder), design, name, cls, verb)
+
+        DynamicString native := CREATE()
+        $? := native->append("# native/\n\n")
+        $? := native->append("Hand-written C or C++ that @N@ reaches through FOREIGN BIND, and nothing else. ")
+        $? := native->append("The compiler compiles every `native/*.c` and `native/*.cpp` automatically; no manifest entry is needed. ")
+        $? := native->append("Envzn code is the default: add a file here only when the language cannot express the thing.\n")
+        writeScaffoldFile(("$1/native/README.md")->format(folder), native, name, cls, verb)
+
+        // tests/<name>Test.json — the parent is a PATH dependency so `epm build
+        // test` works before the module is installed (C20); evTest is named by
+        // version alone and resolves through ENVZN_ROOT (C15).
+        DynamicString tmanifest := CREATE()
+        $? := tmanifest->append("{\n")
+        $? := tmanifest->append(("  \"name\": $1,\n")->format(jp->emitString(tname)))
+        $? := tmanifest->append("  \"version\": \"0.0.0\",\n")
+        $? := tmanifest->append("  \"target\": \"executable\",\n")
+        DynamicString tentry := CREATE DynamicString(tname)
+        $? := tentry->append("::Main::start")
+        $? := tmanifest->append(("  \"entrypoint\": $1,\n")->format(jp->emitString(tentry->toString())))
+        $? := tmanifest->append("  \"dependencies\": [\n")
+        $? := tmanifest->append(("    { \"name\": $1, \"path\": \"../\" },\n")->format(jp->emitString(name)))
+        $? := tmanifest->append("    { \"name\": \"evTest\" }\n")
+        $? := tmanifest->append("  ]\n")
+        $? := tmanifest->append("}\n")
+        writeScaffoldFile(("$1/tests/$2.json")->format(folder, tname), tmanifest, name, cls, verb)
+
+        DynamicString tsrc := CREATE()
+        $? := tsrc->append("// Main.ev — @N@'s tests, on the evTest framework.\n\n")
+        $? := tsrc->append("MODULE @T@\n\n")
+        $? := tsrc->append("CLASS Main IMPLEMENTS TaskStarter {\n")
+        $? := tsrc->append("    METHOD start() RETURNS STATUS {\n")
+        $? := tsrc->append("        evTest::TestRunner r := CREATE()\n")
+        $? := tsrc->append("        r->beginSection(\"@N@\")\n")
+        IF library THEN {
+            $? := tsrc->append("        @N@::@C@ c := CREATE @N@::@C@()\n")
+            $? := tsrc->append("        r->expectString(\"greeting\", c->greeting(), \"hello from @N@\")\n")
+        }
+        ELSE {
+            $? := tsrc->append("        r->expectBool(\"the test runs\", TRUE, TRUE)\n")
+        }
+        $? := tsrc->append("        r->summary()\n")
+        $? := tsrc->append("        IF r->anyFailures() THEN {\n")
+        $? := tsrc->append("            RETURN (FAILURE(\"@T@ had failures\"))\n")
+        $? := tsrc->append("        }\n")
+        $? := tsrc->append("        printline(\"@T@ ok\")\n")
+        $? := tsrc->append("        RETURN (SUCCESS)\n")
+        $? := tsrc->append("    }\n")
+        $? := tsrc->append("}\n")
+        writeScaffoldFile(("$1/tests/src/Main.ev")->format(folder), tsrc, name, cls, verb)
+        RETURN (code)
+    }
+
+    /// C15: the scaffold's tests name evTest with no path, so they build only
+    /// where evTest resolves. Say so now, not at the first `epm build test`.
+    METHOD noteEvTest(REFERENCE String folder, REFERENCE String verb) {
+        String testsDir := ("$1/tests")->format(folder)
+        Config cfg := CREATE()
+        Resolver rs := CREATE(testsDir, cfg.cacheDir)
+        PackageRef ref = CREATE PackageRef("evTest", "1.0.0", "", "")
+        ResolvedDep d := rs->resolve(ref, testsDir)
+        IF NOT d.found THEN {
+            String sep := ": note — evTest (the test framework) does not resolve from here, so `epm build test` will fail."
+            Stdio->printline(("epm $1$2")->format(verb, sep))
+            Stdio->printline("    Point ENVZN_ROOT at your Envzn checkout, e.g.  export ENVZN_ROOT=$HOME/Developer/Envzn")
+        }
+    }
+
+    // epm new <name> [--library] — make <name>/ and scaffold it. Never writes
+    // into a folder that exists (that is init's job).
+    METHOD runNew(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String name := DUPLICATE options.name
+        boolean library = options.library
+        IF NOT validModuleName(name) THEN {
+            Stdio->printline(("epm new: '$1' is not a valid module name — letters, digits and _, starting with a letter")->format(name))
+            code = 1
+            RETURN (code)
+        }
+        Path dir := CREATE(name)
+        IF dir->exists() THEN {
+            Stdio->printline(("epm new: '$1' already exists — epm new never writes into an existing folder; use epm init inside it")->format(name))
+            code = 1
+            RETURN (code)
+        }
+        dir->makeDir()
+        code = scaffold(name, name, library, "new")
+        noteEvTest(name, "new")
+        Stdio->printline(("epm new: created $1/ — next:")->format(name))
+        Stdio->printline(("    cd $1")->format(name))
+        Stdio->printline("    epm build")
+        Stdio->printline("    epm build test")
+        Workspace ws := CREATE()
+        IF ws->find(".", "envzn") THEN {
+            Stdio->printline(("epm new: inside the Envzn repo — add $1 to envzn-workspace.json if epm build envzn should build it")->format(name))
+        }
+        RETURN (code)
+    }
+
+    // epm init [<folder>] [--library] — scaffold the folder you are in (or
+    // name). The module is named after the folder; existing files are kept.
+    METHOD runInit(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String folder := DUPLICATE options.folder
+        IF folder->length() == 0 THEN { folder := "." }
+        boolean library = options.library
+        Path dir := CREATE(folder)
+        IF NOT dir->isDirectory() THEN { dir->makeDir() }
+        // Module name = the folder's basename (resolve() to expand "." to the real
+        // dir name; fall back to the lexical basename if the fs op fails).
+        String name := ""
+        IF dir->resolve() THEN {
+            Path res := $=
+            name := res->basename()
+        }
+        ELSE {
+            name := dir->basename()
+        }
+        IF NOT validModuleName(name) THEN {
+            Stdio->printline(("epm init: the folder name '$1' is not a valid module name — letters, digits and _, starting with a letter")->format(name))
+            code = 1
+            RETURN (code)
+        }
+        String manifestPath := ("$1/$2.json")->format(folder, name)
+        Path mp := CREATE(manifestPath)
+        IF mp->exists() THEN {
+            Stdio->printline(("epm init: $1 already exists")->format(manifestPath))
+            code = 1
+            RETURN (code)
+        }
+        code = scaffold(folder, name, library, "init")
+        noteEvTest(folder, "init")
+        Stdio->printline("epm init: run `epm build` to compile it")
+        RETURN (code)
+    }
+
+    // epm remove <name> — drop a dependency from the manifest, then re-resolve.
+    METHOD runRemove(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String name := DUPLICATE options.name
+        String moduleFolder := DUPLICATE options.folder
+        IF moduleFolder->length() == 0 THEN { moduleFolder := "." }
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        IF mpath->length() == 0 THEN {
+            Stdio->printline(("epm remove: no module manifest in $1")->format(moduleFolder))
+            code = 1
+            RETURN (code)
+        }
+        m->read(mpath)
+        PackageRef existing := m->findByName(name)
+        IF existing.name->length() == 0 THEN {
+            Stdio->printline(("epm remove: '$1' is not a dependency")->format(name))
+            code = 1
+            RETURN (code)
+        }
+        m->writeFiltered(mpath, name)
+        Stdio->printline(StepLine.line("remove", name))
+        // Re-resolve the remaining deps to confirm the graph is still consistent.
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(moduleFolder))
+        Manifest m2 := CREATE()
+        m2->read(mpath)
+        Resolver rs := CREATE(moduleFolder, cfg.cacheDir)
+        STATUS gs = rs->resolveGraph(m2)
+        IF gs IS FAILURE THEN {
+            // Non-fatal: remove succeeded. Remote deps may be unresolvable until
+            // fetch lands (Phase 4) — surface honestly rather than mask.
+            Stdio->printline(("  note: remaining deps did not fully resolve — $1")->format(rs.lastError))
+            code = 0
+            RETURN (code)
+        }
+        Stdio->printline(("  $1 dependencies remain, all resolve")->format(rs.graphNodes.length))
+        code = 0
+        RETURN (code)
+    }
+
+    // epm list [<folder>] — print the resolved dependency graph, flat.
+    METHOD runList(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String moduleFolder := DUPLICATE options.folder
+        IF moduleFolder->length() == 0 THEN { moduleFolder := "." }
+        IF manifestMissing("list", moduleFolder) THEN {
+            code = 1
+            RETURN (code)
+        }
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        m->read(mpath)
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(moduleFolder))
+        Resolver rs := CREATE(moduleFolder, cfg.cacheDir)
+        STATUS gs = rs->resolveGraph(m)
+        IF gs IS FAILURE THEN {
+            Stdio->printline(("epm list: $1")->format(rs.lastError))
+            code = 1
+            RETURN (code)
+        }
+        Stdio->printline(("epm list: $1 packages")->format(rs.graphNodes.length))
+        FOR i = 0 UNTIL rs.graphNodes.length {
+            ResolvedDep d = rs.graphNodes[i]
+            Stdio->printline(("  $1@$2 ($3)")->format(d.name, d.version, d.source))
+        }
+        code = 0
+        RETURN (code)
+    }
+
+    // epm tree [<folder>] — print the resolved dependency graph as a tree.
+    METHOD runTree(REFERENCE EpmOptions options) RETURNS (int32 code) {
+        String moduleFolder := DUPLICATE options.folder
+        IF moduleFolder->length() == 0 THEN { moduleFolder := "." }
+        IF manifestMissing("tree", moduleFolder) THEN {
+            code = 1
+            RETURN (code)
+        }
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        m->read(mpath)
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(moduleFolder))
+        Resolver rs := CREATE(moduleFolder, cfg.cacheDir)
+        STATUS gs = rs->resolveGraph(m)
+        IF gs IS FAILURE THEN {
+            Stdio->printline(("epm tree: $1")->format(rs.lastError))
+            code = 1
+            RETURN (code)
+        }
+        Stdio->printline(("epm tree ($1 packages):")->format(rs.graphNodes.length))
+        FOR i = 0 UNTIL m.dependencies.length {
+            PackageRef ref = m.dependencies[i]
+            printTreeNode(rs, ref.name, 1)
+        }
+        code = 0
+        RETURN (code)
+    }
+
+    // Render one resolved node + its children, indented by `depth`. The graph is
+    // already verified acyclic by resolveGraph, so this recursion terminates.
+    // (A shared dependency is re-printed per branch — V1 has no dedup marker.)
+    METHOD printTreeNode(REFERENCE Resolver rs, REFERENCE String name, int32 depth) {
+        DynamicString ind := CREATE()
+        $? := ind->append("")
+        FOR d = 0 UNTIL depth {
+            $? := ind->append("  ")
+        }
+        int64 idx = -1
+        FOR i = 0 UNTIL rs.graphNodes.length {
+            ResolvedDep gd = rs.graphNodes[i]
+            IF (idx < 0) AND (gd.name->equals(name)) THEN { idx = i }
+        }
+        IF idx < 0 THEN {
+            Stdio->printline(("$1$2 (unresolved)")->format(ind->toString(), name))
+        }
+        ELSE {
+            ResolvedDep d = rs.graphNodes[idx]
+            Stdio->printline(("$1$2@$3")->format(ind->toString(), d.name, d.version))
+            Manifest childM := CREATE()
+            String childPath := ("$1/$2.json")->format(d.path, name)
+            childM->read(childPath)
+            FOR i = 0 UNTIL childM.dependencies.length {
+                PackageRef cref = childM.dependencies[i]
+                printTreeNode(rs, cref.name, depth + 1)
+            }
+        }
+    }
+
+
+    /// One-line rendering of a `JsonValue`, deep enough to show that a nested
+    /// object actually parsed.
+    ///
+    /// Not a JSON emitter — `JsonParser.emit` already is one. This exists to be
+    /// EYEBALLED against a fixture, so an object prints as `{k=v, k=v}` rather
+    /// than as re-indented JSON you then have to diff by hand.
+    ///
+    /// No `$N:` in any format string here: a colon straight after a placeholder
+    /// is read as a format spec and swallowed (gh #289).
+    METHOD describeJson(REFERENCE JsonValue v) RETURNS (String out) {
+        out = ""
+        IF v->isString() THEN {
+            out := ("\"$1\"")->format(v.strVal)
+            RETURN (out)
+        }
+        IF v->isNumber() THEN {
+            out := ("$1")->format(v.intVal)
+            RETURN (out)
+        }
+        IF v->isBool() THEN {
+            IF v.boolVal THEN { out := "true" }
+            ELSE { out := "false" }
+            RETURN (out)
+        }
+        IF v->isArray() THEN {
+            DynamicString d := CREATE()
+            $? := d->append("[")
+            int64 itemsLen = v.items->size()
+            FOR i = 0 UNTIL itemsLen {
+                IF i > 0 THEN { $? := d->append(", ") }
+                REFERENCE JsonValue item =@ v.items[i]
+                $? := d->append(describeJson(item))
+            }
+            $? := d->append("]")
+            out := d->toString()
+            RETURN (out)
+        }
+        IF v->isObject() THEN {
+            DynamicString d := CREATE()
+            $? := d->append("{")
+            FOR i = 0 UNTIL v.fieldNames.length {
+                IF i > 0 THEN { $? := d->append(", ") }
+                $? := d->append(v.fieldNames[i])
+                $? := d->append("=")
+                REFERENCE JsonValue fv =@ v.fieldValues[i]
+                $? := d->append(describeJson(fv))
+            }
+            $? := d->append("}")
+            out := d->toString()
+            RETURN (out)
+        }
+        out := "null"
+        RETURN (out)
+    }
+
+    /// Phase 8.1 gate — read a manifest's `external-dependencies` through
+    /// `Externals.parse` and print what came back.
+    ///
+    /// `platform` defaults to `darwin` but is overridable as a third argument,
+    /// which is the only way to exercise the LINUX arm of a platform block on
+    /// this machine. The design's platform case is otherwise unverifiable until
+    /// somebody runs a Linux build, so being able to prove the MERGE here is
+    /// worth one optional argument.
+    ///
+    /// Also prints `foreign` verbatim, because derived visibility is the
+    /// intersection of that list with each entry's `headers`, and reading them
+    /// side by side is how you check a fixture says what you meant.
+    ///
+    /// No `$N:` in any format string — a colon straight after a placeholder is
+    /// read as a format spec and swallowed (gh #289).
+    METHOD dumpExternalDeps(REFERENCE String manifestPath, REFERENCE String platform, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 0
+        Path p := CREATE(manifestPath)
+        IF NOT p->exists() THEN {
+            Stdio->printline(("epm selftest external-deps - no such file '$1'")->format(manifestPath))
+            code = 1
+            RETURN (code)
+        }
+        String src := p->readText()
+        JsonParser j := CREATE()
+        JsonValue root := j->parse(src)
+
+        FOR i = 0 UNTIL root.fieldNames.length {
+            IF root.fieldNames[i]->equals("foreign") THEN {
+                REFERENCE JsonValue fo =@ root.fieldValues[i]
+                Stdio->printline(("foreign = $1")->format(describeJson(fo)))
+            }
+        }
+
+        Externals ex := CREATE()
+        String cfgPath := ex->findBuildConfig(selfPath)
+        IF cfgPath->length() > 0 THEN {
+            ex->loadRegistry(cfgPath, selfPath)
+            Stdio->printline(("registry = $1 (platform $2, $3 packages)")->format(cfgPath, ex.platform, ex.registry.length))
+        }
+        ELSE {
+            Stdio->printline("registry = NOT FOUND - only env, .epmrc and declared paths are available")
+        }
+        Config rc := CREATE()
+        rc->read(".epmrc")
+        String[] fh
+        ex->readForeignHeaders(root, fh)
+        ExternalDep[] deps
+        ex->parse(root, platform, deps)
+        Stdio->printline(("external-dependencies - $1 accepted, platform $2")->format(deps.length, platform))
+        FOR k = 0 UNTIL deps.length {
+            ExternalDep d = deps[k]
+            Stdio->printline(("  $1")->format(d.name))
+            Stdio->printline(("    link=$1 form=$2 framework=$3")->format(d.link, d.form, d.framework))
+            Stdio->printline(("    version=$1 include=$2 libdir=$3")->format(d.version, d.includeRel, d.libdirRel))
+            Stdio->printline(("    libraries=$1")->format(joinList(d.libraries)))
+            Stdio->printline(("    headers=$1")->format(joinList(d.headers)))
+            Stdio->printline(("    defines=$1")->format(joinList(d.defines)))
+            Resolution res = ex->resolvePrefix(d, rc, parentFolderOf(manifestPath))
+            IF res.found THEN {
+                Stdio->printline(("    resolved$1")->format(ex->reportLine(res)))
+                String vw := ex->versionWarning(d, res)
+                IF vw->length() > 0 THEN {
+                    Stdio->printline(("    version warning - $1")->format(vw))
+                }
+                String vis = "private"
+                IF ex->isPublic(d, fh) THEN { vis = "public" }
+                Stdio->printline(("    visibility=$1 (derived from foreign.headers)")->format(vis))
+                String[] cf
+                String[] lf
+                ex->compilerFlags(d, res, cf)
+                ex->linkerFlags(d, res, lf)
+                Stdio->printline(("    compile $1")->format(joinList(cf)))
+                Stdio->printline(("    link    $1")->format(joinList(lf)))
+            }
+            ELSE {
+                Stdio->printline(ex->missingMessage(d))
+                code = 1
+            }
+        }
+        String[] owners
+        FOR k = 0 UNTIL deps.length { owners[owners.length] := "this module" }
+        IF NOT ex->agree(deps, owners) THEN { code = 1 }
+        FOR k = 0 UNTIL ex.notes.length {
+            Stdio->printline(("  note - $1")->format(ex.notes[k]))
+        }
+        FOR k = 0 UNTIL ex.refusals.length {
+            Stdio->printline(("  refused - $1")->format(ex.refusals[k]))
+        }
+        IF ex.refusals.length > 0 THEN { code = 1 }
+        RETURN (code)
+    }
+
+    /// `epm external-dependencies [<folder>] [--verify]`, short form `epm externals`.
+    ///
+    /// Without `--verify` it resolves fresh and prints what each declared
+    /// external came to on this machine — the same report a build prints, asked
+    /// for on its own. Fresh every time, because there is no lock file: §2.3 of
+    /// the design shows a recorded prefix is wrong in one direction or the other,
+    /// so recording one would be a false-alarm generator or a no-op.
+    ///
+    /// With `--verify` it also reads the built artifact and checks that every
+    /// absolute library path it records still exists. That is the one thing the
+    /// resolution report cannot tell you: a library can move out from under a
+    /// binary that was linked correctly, and nothing rebuilds when it does,
+    /// because staleness is timestamps over sources. Detection is this command;
+    /// remediation is `--force`.
+    METHOD runExternals(REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 0
+        String moduleFolder := DUPLICATE options.folder
+        IF moduleFolder->length() == 0 THEN { moduleFolder := "." }
+        boolean verify = options.verify
+        IF manifestMissing("externals", moduleFolder) THEN {
+            code = 1
+            RETURN (code)
+        }
+        Manifest m := CREATE()
+        String mpath := m->findManifestPath(moduleFolder)
+        m->read(mpath)
+        Config cfg := CREATE()
+        cfg->read(("$1/.epmrc")->format(moduleFolder))
+        Resolver rs := CREATE(moduleFolder, cfg.cacheDir)
+        STATUS gs = rs->resolveGraph(m)
+        IF gs IS FAILURE THEN {
+            Stdio->printline(("epm externals: $1")->format(rs.lastError))
+            code = 1
+            RETURN (code)
+        }
+        String[] cc
+        String[] ld
+        code = reportExternals(moduleFolder, rs.graphNodes, selfPath, cfg, cc, ld, FALSE)
+        IF NOT verify THEN { RETURN (code) }
+
+        Externals ex := CREATE()
+        String cfgPath := ex->findBuildConfig(selfPath)
+        IF cfgPath->length() > 0 THEN { ex->loadRegistry(cfgPath, selfPath) }
+        BuildPlan plan := CREATE BuildPlan()
+        String outDir := ("$1/build")->format(moduleFolder)
+        Path probe := CREATE Path(("$1/module_plan.json")->format(outDir))
+        IF NOT probe->exists() THEN { outDir := moduleFolder->clone() }
+        IF NOT plan->load(outDir) THEN {
+            Stdio->printline(("epm external-dependencies: no module_plan.json under $1 - build it first")->format(moduleFolder))
+            code = 1
+            RETURN (code)
+        }
+        String artifact := plan->outputPath()
+        Stdio->printline(("epm: libraries recorded in $1")->format(artifact))
+        String[] linked
+        ex->linkedLibraries(artifact, linked)
+        IF linked.length == 0 THEN {
+            Stdio->printline("  none - the artifact records no absolute library path")
+            RETURN (code)
+        }
+        FOR i = 0 UNTIL linked.length {
+            Stdio->printline(("  $1")->format(linked[i]))
+        }
+        String[] gone
+        ex->missingPaths(linked, gone)
+        FOR i = 0 UNTIL gone.length {
+            Stdio->printline(("  MISSING - $1")->format(gone[i]))
+            code = 1
+        }
+        IF gone.length == 0 THEN {
+            Stdio->printline(("  all $1 present")->format(linked.length))
+        }
+        RETURN (code)
+    }
+
+    /// Whether resolved external flags actually reach the compile and link
+    /// lines. ON by default since the Regex migration; `EV_EPM_EXTERNALS=0`
+    /// opts out.
+    ///
+    /// It was off while the mechanism was unproven, which is what let the two
+    /// states be compared on one manifest: with `buildFlags` removed from Regex
+    /// and the switch off, clang cannot find `pcre2.h`; with it on, the build
+    /// succeeds. The declaration is load-bearing, so the default flipped.
+    ///
+    /// The opt-out survives as the rollback, the same way `EV_EPM_NATIVE_BUILD=0`
+    /// still selects the pre-plan build path it replaced.
+    METHOD externalsEnabled() RETURNS (boolean on) {
+        on = TRUE
+        IF (System->getenv("EV_EPM_EXTERNALS")) THEN {
+            String v := $=
+            IF v->equals("0") THEN { on = FALSE }
+        }
+        RETURN (on)
+    }
+
+    /// Print where every external in this graph resolved, before evc runs.
+    ///
+    /// Prints NOTHING when no module in the graph declares one, so a build is as
+    /// quiet as it was until something is actually declared. Unconditional
+    /// otherwise: epm's `--quiet` is forwarded to the compiler and suppresses
+    /// none of epm's own output, and disclosure is the point.
+    ///
+    /// Returns non-zero when a declared package is missing or two modules
+    /// disagree about one, because both are reasons not to start a compile.
+    METHOD reportExternals(REFERENCE String moduleFolder, REFERENCE ResolvedDep[] nodes,
+                           REFERENCE String selfPath, REFERENCE Config cfg,
+                           MUTABLE REFERENCE String[] outCompiler,
+                           MUTABLE REFERENCE String[] outLinker, boolean quiet) RETURNS (int32 code) {
+        code = 0
+        Externals ex := CREATE()
+        String cfgPath := ex->findBuildConfig(selfPath)
+        IF cfgPath->length() > 0 THEN { ex->loadRegistry(cfgPath, selfPath) }
+
+        ExternalDep[] all
+        String[] owners
+        ex->collectFromGraph(moduleFolder, nodes, all, owners)
+        IF NOT ex->anyDeclared(all) THEN { RETURN (code) }
+
+        IF NOT ex->agree(all, owners) THEN {
+            FOR i = 0 UNTIL ex.refusals.length {
+                Stdio->printline(("epm build: $1")->format(ex.refusals[i]))
+            }
+            code = 1
+            RETURN (code)
+        }
+
+        // One `[extern ]` line per resolved library (design §23.3). The line
+        // is progress, so `--quiet` drops it; a version warning, a note and a
+        // missing library are messages and always print.
+        FOR i = 0 UNTIL all.length {
+            ExternalDep d = all[i]
+            Resolution r = ex->resolvePrefix(d, cfg, owners[i])
+            IF r.found THEN {
+                IF NOT quiet THEN { Stdio->printline(StepLine.line("extern", ex->reportLine(r)->trim())) }
+                String vw := ex->versionWarning(d, r)
+                IF vw->length() > 0 THEN {
+                    Stdio->printline(("  warning - $1")->format(vw))
+                }
+                ex->compilerFlags(d, r, outCompiler)
+                ex->linkerFlags(d, r, outLinker)
+            }
+            ELSE {
+                Stdio->printline(ex->missingMessage(d))
+                code = 1
+            }
+        }
+        FOR i = 0 UNTIL ex.notes.length {
+            Stdio->printline(("  note - $1")->format(ex.notes[i]))
+        }
+        RETURN (code)
+    }
+
+    /// The folder holding `filePath`, or "." when it has no parent component.
+    ///
+    /// A `form: source` external resolves relative to the MODULE ROOT, so the
+    /// fixture's own directory is what the in-tree lookup needs.
+    METHOD parentFolderOf(REFERENCE String filePath) RETURNS (String folder) {
+        Path p := CREATE(filePath)
+        Path up := p->parent()
+        folder := up->toString()
+        IF folder->length() == 0 THEN { folder = "." }
+        RETURN (folder)
+    }
+
+    /// `a, b, c` for a printed list, or `-` when empty.
+    METHOD joinList(REFERENCE String[] items) RETURNS (String out) {
+        out = "-"
+        IF items.length == 0 THEN { RETURN (out) }
+        DynamicString d := CREATE()
+        FOR i = 0 UNTIL items.length {
+            IF i > 0 THEN { $? := d->append(", ") }
+            $? := d->append(items[i])
+        }
+        out := d->toString()
+        RETURN (out)
+    }
+
+    /// `epm selftest package-block <module-folder>`: the manifest's `package`
+    /// block as read, then Manifest.checkInclude (step 1b.10). Check:
+    /// test_data/package_block/run.sh.
+    METHOD selftestPackageBlock(REFERENCE String[] hookArgs) RETURNS (int32 code) {
+        code = 2
+        IF hookArgs.length != 3 THEN {
+            Stdio->printlineErr("epm selftest package-block: usage: epm selftest package-block <module-folder>")
+            RETURN (code)
+        }
+        Manifest m := CREATE()
+        String path := m->findManifestPath(hookArgs[2])
+        m->read(path)
+        Stdio->printline(("description$: $1")->format(m->description()))
+        Stdio->printline(("license$: $1")->format(m->license()))
+        Stdio->printline(("include$: $1")->format(joinedBy(m->include())))
+        Stdio->printline(("identityEnv$: $1")->format(m->macosIdentityEnvName()))
+        Stdio->printline(("notaryProfileEnv$: $1")->format(m->macosNotaryEnvName()))
+        STATUS checked = m->checkInclude(hookArgs[2])
+        MATCH checked {
+            WHEN SUCCESS: {
+                Stdio->printline("include: ok")
+                code = 0
+            }
+            WHEN PARTIAL_SUCCESS(msg): { code = 0 }
+            WHEN FAILURE(msg): {
+                Stdio->printline(("package-block: FAILED — $1")->format(msg))
+                code = 1
+            }
+        }
+        RETURN (code)
+    }
+
+    /// `epm selftest sbom <epm.lock> <name> <version> <epm-version> <kernel-version>
+    /// <package:formula:version,…> <out.cdx.json>`: the SBOM of one module (step
+    /// 1b.9). Check: test_data/sbom/run.sh.
+    METHOD selftestSbom(REFERENCE String[] hookArgs) RETURNS (int32 code) {
+        code = 2
+        IF hookArgs.length != 9 THEN {
+            Stdio->printlineErr("epm selftest sbom: usage: epm selftest sbom <epm.lock> <name> <version> <epm-version> <kernel-version> <package:formula:version,...> <out.cdx.json>")
+            RETURN (code)
+        }
+        code = 1
+        LockFile lock := CREATE()
+        lock->read(hookArgs[2])
+        SbomLibrary[] libs
+        String[] specs := hookArgs[7]->split(",")
+        FOR spec IN specs {
+            String[] parts := spec->split(":")
+            IF (parts.length >= 2) AND (NOT parts[0]->isEmpty()) THEN {
+                String found = ""
+                IF parts.length >= 3 THEN { found := parts[2]->clone() }
+                libs[libs.length] := CREATE SbomLibrary(parts[0]->clone(), parts[1]->clone(), found)
+            }
+        }
+        String text := Sbom.write(hookArgs[3], hookArgs[4], hookArgs[5], hookArgs[6], lock.entries, libs)
+        Path outFile := CREATE Path(hookArgs[8])
+        IF outFile->writeText(text) IS FAILURE THEN {
+            Stdio->printline(("sbom: cannot write $1")->format(hookArgs[8]))
+            RETURN (code)
+        }
+        Stdio->printline(("sbom: wrote $1")->format(hookArgs[8]))
+        code = 0
+        RETURN (code)
+    }
+
+    /// `epm selftest receipt <in.json> <out.json>`: read a receipt and write it
+    /// back (step 1b.8). A refusal is exit 1 and writes nothing. Check:
+    /// test_data/receipt/run.sh.
+    METHOD selftestReceipt(REFERENCE String[] hookArgs) RETURNS (int32 code) {
+        code = 2
+        IF hookArgs.length != 4 THEN {
+            Stdio->printlineErr("epm selftest receipt: usage: epm selftest receipt <in.json> <out.json>")
+            RETURN (code)
+        }
+        code = 1
+        Path inFile := CREATE Path(hookArgs[2])
+        Receipt r := CREATE Receipt()
+        STATUS read = r->parse(inFile->readText())
+        MATCH read {
+            WHEN SUCCESS: { }
+            WHEN PARTIAL_SUCCESS(msg): { }
+            WHEN FAILURE(msg): {
+                Stdio->printline(("receipt: FAILED — $1")->format(msg))
+                RETURN (code)
+            }
+        }
+        Path outFile := CREATE Path(hookArgs[3])
+        IF outFile->writeText(r->toJson()) IS FAILURE THEN {
+            Stdio->printline(("receipt: cannot write $1")->format(hookArgs[3]))
+            RETURN (code)
+        }
+        Stdio->printline(("receipt: wrote $1")->format(hookArgs[3]))
+        code = 0
+        RETURN (code)
+    }
+
+    /// `epm selftest sign <staging-dir>`: Signer over a staged tree (step 1b.7),
+    /// with the codesign `xcrun -f` found. One "signed <file>" line per image; a
+    /// failure is exit 1. Check: test_data/sign/run.sh.
+    METHOD selftestSign(REFERENCE String[] hookArgs, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 2
+        IF hookArgs.length != 3 THEN {
+            Stdio->printlineErr("epm selftest sign: usage: epm selftest sign <staging-dir>")
+            RETURN (code)
+        }
+        code = 1
+        Toolchain tc := CREATE Toolchain()
+        IF NOT tc->loadPackage(selfPath) THEN {
+            Stdio->printlineErr(tc->error())
+            RETURN (code)
+        }
+        IF Signer.signTree(hookArgs[2], tc->codesignPath()) THEN {
+            String[] signed := $RETURNED
+            FOR one IN signed { Stdio->printline(("signed $1")->format(one)) }
+            code = 0
+        }
+        ELSE { Stdio->printline(("sign: FAILED — $1")->format($ERR_MESSAGE)) }
+        RETURN (code)
+    }
+
+    /// `epm selftest runtime-check <otool-output-file> <shipped,…>`: RuntimeCheck
+    /// over one image's `otool -L` text, with this machine's brew prefix and
+    /// formulas (step 1b.6). One line per library, "<kind> <install name>"; a
+    /// refusal is exit 1. Check: test_data/runtime/run.sh.
+    METHOD selftestRuntimeCheck(REFERENCE String[] hookArgs, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 2
+        IF hookArgs.length != 4 THEN {
+            Stdio->printlineErr("epm selftest runtime-check: usage: epm selftest runtime-check <otool-output-file> <shipped,...>")
+            RETURN (code)
+        }
+        code = 1
+        Toolchain tc := CREATE Toolchain()
+        IF NOT tc->loadPackage(selfPath) THEN {
+            Stdio->printlineErr(tc->error())
+            RETURN (code)
+        }
+        Path file := CREATE Path(hookArgs[2])
+        String text := file->readText()
+        String[] shipped := hookArgs[3]->split(",")
+        String prefix := tc->brewPrefix()
+        String[] formulas := tc->runtimeFormulaNames()
+        String[] packages := tc->runtimeFormulaPackages()
+        IF RuntimeCheck.check(text, shipped, prefix, formulas, packages) THEN {
+            RuntimeLibrary[] libs := $RETURNED
+            FOR lib IN libs {
+                String kind := RuntimeCheck.kindName(lib.kind)
+                IF lib.package->isEmpty() THEN { Stdio->printline(("$1 $2")->format(kind, lib.installName)) }
+                ELSE { Stdio->printline(("$1 $2 ($3)")->format(kind, lib.installName, lib.package)) }
+            }
+            code = 0
+        }
+        ELSE { Stdio->printline(("runtime-check: FAILED — $1")->format($ERR_MESSAGE)) }
+        RETURN (code)
+    }
+
+    /// `epm selftest link-command <folder> [relocatable]`: the link argv
+    /// Builder.linkCommand composes for a built module (step 1b.5), as one line.
+    /// `relocatable` is the package relink: no rpath from the plan, then the
+    /// package rpath. Check: test_data/link/run.sh.
+    METHOD selftestLinkCommand(REFERENCE String[] hookArgs, REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 2
+        boolean relocatable = (hookArgs.length == 4) AND hookArgs[3]->equals("relocatable")
+        IF (hookArgs.length != 3) AND (NOT relocatable) THEN {
+            Stdio->printlineErr("epm selftest link-command: usage: epm selftest link-command <folder> [relocatable]")
+            RETURN (code)
+        }
+        code = 1
+        String folder := hookArgs[2]->clone()
+        String outDir := ("$1/build")->format(folder)
+        Path probe := CREATE Path(("$1/module_plan.json")->format(outDir))
+        IF NOT probe->exists() THEN { outDir := folder->clone() }
+        BuildPlan plan := CREATE BuildPlan()
+        IF NOT plan->load(outDir) THEN {
+            Stdio->printlineErr(("epm: no module_plan.json under $1 — build the module first")->format(folder))
+            RETURN (code)
+        }
+        Toolchain tc := CREATE Toolchain()
+        String noProfile = ""
+        tc->wantMainStack(plan->threadStackBytes())
+        IF NOT tc->load(selfPath, noProfile, plan->name()) THEN {
+            Stdio->printlineErr(tc->error())
+            RETURN (code)
+        }
+        String[] extra
+        IF relocatable THEN {
+            IF NOT tc->loadPackage(selfPath) THEN {
+                Stdio->printlineErr(tc->error())
+                RETURN (code)
+            }
+            extra := tc->packageRpathArgs()
+        }
+        String[] extCc
+        String[] extLd
+        externalFlags(folder, selfPath, extCc, extLd)
+        Builder linker := CREATE("", selfPath)
+        Stdio->printline(joinArgs(linker->linkCommand(tc, plan, extLd, extra, relocatable)))
+        code = 0
+        RETURN (code)
+    }
+
+    /// `epm selftest package-toolchain`: what Toolchain.loadPackage read from
+    /// `evbuild package-config` (P1b step 1b.4), one fact a line, lists joined by
+    /// " | ". Exit 1 with the reason when evbuild refuses. Check:
+    /// test_data/toolchain/run.sh.
+    METHOD selftestPackageToolchain(REFERENCE String selfPath) RETURNS (int32 code) {
+        code = 1
+        Toolchain tc := CREATE()
+        IF NOT tc->loadPackage(selfPath) THEN {
+            Stdio->printlineErr(tc->error())
+            RETURN (code)
+        }
+        Stdio->printline(("hostTarget$: $1")->format(tc->hostTarget()))
+        Stdio->printline(("rpathArgs$: $1")->format(joinedBy(tc->packageRpathArgs())))
+        Stdio->printline(("deploymentTarget$: $1")->format(tc->deploymentTarget()))
+        Stdio->printline(("deploymentArgs$: $1")->format(joinedBy(tc->deploymentArgs())))
+        Stdio->printline(("shaCommand$: $1")->format(joinedBy(tc->shaCommand())))
+        Stdio->printline(("linkTableCommand$: $1")->format(joinedBy(tc->linkTableCommand())))
+        Stdio->printline(("strip$: $1")->format(tc->stripPath()))
+        Stdio->printline(("install_name_tool$: $1")->format(tc->installNameToolPath()))
+        Stdio->printline(("otool$: $1")->format(tc->otoolPath()))
+        Stdio->printline(("codesign$: $1")->format(tc->codesignPath()))
+        Stdio->printline(("brewPrefix$: $1")->format(tc->brewPrefix()))
+        String[] fn := tc->runtimeFormulaNames()
+        String[] fp := tc->runtimeFormulaPackages()
+        String[] pairs
+        FOR i = 0 UNTIL fn.length { pairs[pairs.length] := ("$1=$2")->format(fn[i], fp[i]) }
+        Stdio->printline(("runtimeFormulas$: $1")->format(joinedBy(pairs)))
+        code = 0
+        RETURN (code)
+    }
+
+    /// items joined by " | ", for a selftest line.
+    METHOD joinedBy(REFERENCE String[] items) RETURNS String {
+        DynamicString out := CREATE()
+        FOR i = 0 UNTIL items.length {
+            IF i > 0 THEN { out->append(" | ") }
+            out->append(items[i])
+        }
+        RETURN (out->toString())
+    }
+
+    /// `epm selftest tar <dir> <out.tar.gz>`: TarWriter over one folder (P1b step
+    /// 1b.1). The mtime is SOURCE_DATE_EPOCH when it is set, else 0, so two runs
+    /// over one tree must be byte-equal. Fixture + check: test_data/tar/run.sh.
+    METHOD selftestTar(REFERENCE String[] hookArgs) RETURNS (int32 code) {
+        code = 2
+        IF hookArgs.length != 4 THEN {
+            Stdio->printlineErr("epm selftest tar: usage: epm selftest tar <dir> <out.tar.gz>")
+            RETURN (code)
+        }
+        int64 mtime = 0
+        IF (System->getenv("SOURCE_DATE_EPOCH")) THEN {
+            String e := $RETURNED
+            IF e INTO int64 THEN { mtime = $RETURNED }
+            ELSE {
+                Stdio->printlineErr(("epm selftest tar: SOURCE_DATE_EPOCH '$1' is not a whole number of seconds")->format(e))
+                RETURN (code)
+            }
+        }
+        STATUS wrote = TarWriter.write(hookArgs[2], hookArgs[3], mtime)
+        MATCH wrote {
+            WHEN SUCCESS: {
+                Stdio->printline(("tar: wrote $1")->format(hookArgs[3]))
+                code = 0
+            }
+            WHEN PARTIAL_SUCCESS(msg): {
+                Stdio->printline(("tar: wrote $1 ($2)")->format(hookArgs[3], msg))
+                code = 0
+            }
+            WHEN FAILURE(msg): {
+                Stdio->printline(("tar: FAILED — $1")->format(msg))
+                code = 1
+            }
+        }
+        RETURN (code)
+    }
+
+    /// The usage line of one selftest check, and how many words it needs; ("", 0)
+    /// for a name that is not a check. The one list of checks: the bare `epm
+    /// selftest` listing and every "usage:" line read it, so they cannot drift.
+    METHOD selftestUsage(REFERENCE String check) RETURNS (String usage, int64 required) {
+        usage = ""
+        required = 0
+        IF check->equals("semver") THEN { usage = "epm selftest semver" }
+        ELSE IF check->equals("build-words") THEN {
+            usage = "epm selftest build-words <dir> <word>..."
+            required = 1
+        }
+        ELSE IF check->equals("json") THEN {
+            usage = "epm selftest json <file.json>"
+            required = 1
+        }
+        ELSE IF check->equals("manifest") THEN {
+            usage = "epm selftest manifest <deps.json> [<out>]"
+            required = 1
+        }
+        ELSE IF check->equals("lockfile") THEN {
+            usage = "epm selftest lockfile <epm.lock> [<out>]"
+            required = 1
+        }
+        ELSE IF check->equals("config") THEN {
+            usage = "epm selftest config <.epmrc> [<out>]"
+            required = 1
+        }
+        ELSE IF check->equals("fetcher") THEN {
+            usage = "epm selftest fetcher <gitUrl> <version>   (live: reaches GitHub)"
+            required = 2
+        }
+        ELSE IF check->equals("download") THEN {
+            usage = "epm selftest download <gitUrl> <range> <cacheDir>   (live: reaches GitHub)"
+            required = 3
+        }
+        ELSE IF check->equals("resolver") THEN {
+            usage = "epm selftest resolver <deps.json> <baseDir> <cacheDir>"
+            required = 3
+        }
+        ELSE IF check->equals("graph") THEN {
+            usage = "epm selftest graph <root-manifest> <baseDir> <cacheDir> [<out.lock>]"
+            required = 3
+        }
+        ELSE IF check->equals("external-deps") THEN {
+            usage = "epm selftest external-deps <manifest> [darwin|linux]"
+            required = 1
+        }
+        ELSE IF check->equals("tar") THEN {
+            usage = "epm selftest tar <dir> <out.tar.gz>"
+            required = 2
+        }
+        ELSE IF check->equals("package-toolchain") THEN { usage = "epm selftest package-toolchain" }
+        ELSE IF check->equals("link-command") THEN {
+            usage = "epm selftest link-command <folder> [relocatable]"
+            required = 1
+        }
+        ELSE IF check->equals("runtime-check") THEN {
+            usage = "epm selftest runtime-check <otool-output-file> <shipped,...>"
+            required = 2
+        }
+        ELSE IF check->equals("sign") THEN {
+            usage = "epm selftest sign <staging-dir>"
+            required = 1
+        }
+        ELSE IF check->equals("receipt") THEN {
+            usage = "epm selftest receipt <in.json> <out.json>"
+            required = 2
+        }
+        ELSE IF check->equals("sbom") THEN {
+            usage = "epm selftest sbom <epm.lock> <name> <version> <epm-version> <kernel-version> <package:formula:version,...> <out.cdx.json>"
+            required = 7
+        }
+        ELSE IF check->equals("package-block") THEN {
+            usage = "epm selftest package-block <module-folder>"
+            required = 1
+        }
+        RETURN (usage, required)
+    }
+
+    /// Every check's usage line, indented, on stderr: what a bare `epm selftest`
+    /// and an unknown check print. Named one by one: a loop over an array
+    /// literal mis-emits (gh #584).
+    METHOD printSelftestChecks() {
+        String[] names
+        names[names.length] := "semver"
+        names[names.length] := "build-words"
+        names[names.length] := "json"
+        names[names.length] := "manifest"
+        names[names.length] := "lockfile"
+        names[names.length] := "config"
+        names[names.length] := "fetcher"
+        names[names.length] := "download"
+        names[names.length] := "resolver"
+        names[names.length] := "graph"
+        names[names.length] := "external-deps"
+        names[names.length] := "tar"
+        names[names.length] := "package-toolchain"
+        names[names.length] := "link-command"
+        names[names.length] := "runtime-check"
+        names[names.length] := "sign"
+        names[names.length] := "receipt"
+        names[names.length] := "sbom"
+        names[names.length] := "package-block"
+        FOR name IN names {
+            String usage, int64 required := selftestUsage(name)
+            Stdio->printlineErr(("  $1")->format(usage))
+        }
+    }
+
+    /// `epm selftest <check> <words…>`: epm's internal checks, each over its own
+    /// words. `hookArgs` is laid out as the checks have always read it: epm's own
+    /// path, the check's name, then its words.
+    METHOD runSelftest(REFERENCE EpmOptions options, REFERENCE String selfPath) RETURNS (int32 return_code) {
+        IF options.words.length == 0 THEN {
+            Stdio->printlineErr("epm selftest: name a check; each takes these words:")
+            printSelftestChecks()
+            return_code = 2
+            RETURN (return_code)
+        }
+        String[] hookArgs
+        hookArgs[hookArgs.length] := DUPLICATE selfPath
+        FOR word IN options.words {
+            hookArgs[hookArgs.length] := DUPLICATE word
+        }
+        // Every check is known here, with the words it needs: an unknown one, or a
+        // known one called short, gets its usage — never a fall-through below.
+        String usage, int64 required := selftestUsage(hookArgs[1])
+        IF usage->isEmpty() THEN {
+            Stdio->printlineErr(("epm selftest: unknown check '$1'; the checks, and what each takes:")->format(hookArgs[1]))
+            printSelftestChecks()
+            return_code = 2
+            RETURN (return_code)
+        }
+        IF hookArgs.length - 2 < required THEN {
+            Stdio->printlineErr(("epm selftest $1$: usage: $2")->format(hookArgs[1], usage))
+            return_code = 2
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 2) AND (hookArgs[1]->equals("semver")) THEN {
+            // Self-checking Semver matrix (Phase 1): exits non-zero on any failure.
+            int32 fails = runSemverTests()
+            IF fails == 0 THEN {
+                Stdio->printline("semver: all checks passed")
+                return_code = 0
+            }
+            ELSE {
+                Stdio->printline(("semver: $1 check(s) FAILED")->format(fails))
+                return_code = 1
+            }
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("package-block") THEN {
+            return_code = selftestPackageBlock(hookArgs)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("sbom") THEN {
+            return_code = selftestSbom(hookArgs)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("receipt") THEN {
+            return_code = selftestReceipt(hookArgs)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("sign") THEN {
+            return_code = selftestSign(hookArgs, selfPath)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("runtime-check") THEN {
+            return_code = selftestRuntimeCheck(hookArgs, selfPath)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("link-command") THEN {
+            return_code = selftestLinkCommand(hookArgs, selfPath)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("package-toolchain") THEN {
+            return_code = selftestPackageToolchain(selfPath)
+            RETURN (return_code)
+        }
+        IF hookArgs[1]->equals("tar") THEN {
+            return_code = selftestTar(hookArgs)
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 3) AND (hookArgs[1]->equals("build-words")) THEN {
+            // How each word resolves under design §20.2, relative to hookArgs[2].
+            // Fixture + expected output: test_data/build_words/ (run.sh).
+            FOR i = 3 UNTIL hookArgs.length {
+                REFERENCE String word =@ hookArgs[i]
+                WordKind kind = BuildWord.classify(word, hookArgs[2])
+                MATCH kind {
+                    WHEN wordPATH: { Stdio->printline(("$1$: path")->format(word)) }
+                    WHEN wordTEST: { Stdio->printline(("$1$: test")->format(word)) }
+                    WHEN wordAMBIGUOUS: {
+                        Stdio->printline(("$1$: ambiguous (folder ./$1 and $1-workspace.json)")->format(word))
+                    }
+                    WHEN wordWORKSPACE: {
+                        Path f := CREATE Path(BuildWord.findWorkspaceFile(word, hookArgs[2]))
+                        Stdio->printline(("$1$: workspace $2")->format(word, f->basename()))
+                    }
+                    WHEN wordMODULE: { Stdio->printline(("$1$: module")->format(word)) }
+                }
+            }
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 3) AND (hookArgs[1]->equals("external-deps")) THEN {
+            String plat = "darwin"
+            IF hookArgs.length >= 4 THEN { plat := hookArgs[3]->clone() }
+            return_code = dumpExternalDeps(hookArgs[2], plat, hookArgs[0])
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 3) AND (hookArgs[1]->equals("json")) THEN {
+            // Round-trip: read file, parse, emit, print.
+            Path srcPath := CREATE(hookArgs[2])
+            String src := srcPath->readText()
+            JsonParser j := CREATE()
+            JsonValue v := j->parse(src)
+            String out := j->emit(v)
+            Stdio->printline(out)
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 3) AND (hookArgs[1]->equals("manifest")) THEN {
+            // Read manifest, print summary, re-emit at hookArgs[3] if given.
+            Manifest m := CREATE()
+            m->read(hookArgs[2])
+            Stdio->printline(("manifest: $1 deps")->format(m.dependencies.length))
+            FOR i = 0 UNTIL m.dependencies.length {
+                PackageRef r = m.dependencies[i]
+                String loc = ""
+                IF NOT r.gitUrl->equals("") THEN {
+                    loc := ("git=$1")->format(r.gitUrl)
+                }
+                ELSE {
+                    loc := ("path=$1")->format(r.path)
+                }
+                Stdio->printline(("  $1@$2 ($3)")->format(r.name, r.version, loc))
+            }
+            IF hookArgs.length >= 4 THEN { m->write(hookArgs[3]) }
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 3) AND (hookArgs[1]->equals("lockfile")) THEN {
+            LockFile lf := CREATE()
+            lf->read(hookArgs[2])
+            Stdio->printline(("lockfile: $1 entries")->format(lf.entries.length))
+            FOR i = 0 UNTIL lf.entries.length {
+                LockEntry e = lf.entries[i]
+                IF e.source->equals("git") THEN {
+                    Stdio->printline(("  $1@$2 git=$3 sha=$4")->format(e.name, e.version, e.gitUrl, e.sha))
+                }
+                ELSE {
+                    Stdio->printline(("  $1@$2 path=$3")->format(e.name, e.version, e.path))
+                }
+            }
+            IF hookArgs.length >= 4 THEN { lf->write(hookArgs[3]) }
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 3) AND (hookArgs[1]->equals("config")) THEN {
+            Config c := CREATE()
+            c->read(hookArgs[2])
+            Stdio->printline("config:")
+            Stdio->printline(("  install_location = $1")->format(c.installLocation))
+            Stdio->printline(("  cache_dir = $1")->format(c.cacheDir))
+            Stdio->printline(("  compiler = $1")->format(c.compiler))
+            IF hookArgs.length >= 4 THEN { c->write(hookArgs[3]) }
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 4) AND (hookArgs[1]->equals("fetcher")) THEN {
+            // usage: epm --test-fetcher <gitUrl> <version>
+            Fetcher f := CREATE()
+            Tag[] tags
+            IF f->listTags(hookArgs[2]) THEN {
+                tags = $=
+            }
+            ELSE {
+                String emsg := $!
+                Stdio->printline(("listTags FAILED: $1")->format(emsg))
+                return_code = 1
+                RETURN (return_code)
+            }
+            Stdio->printline(("tags: $1")->format(tags.length))
+            int64 limit = tags.length
+            IF limit > 5 THEN { limit = 5 }
+            FOR i = 0 UNTIL limit {
+                Tag ti := tags[i]
+                Stdio->printline(("  $1 -> $2")->format(ti.name, ti.commitSha))
+            }
+            String sha = ""
+            IF f->resolveSha(hookArgs[2], hookArgs[3]) THEN {
+                sha := $=
+            }
+            ELSE {
+                String emsg := $!
+                Stdio->printline(("resolveSha FAILED: $1")->format(emsg))
+                return_code = 1
+                RETURN (return_code)
+            }
+            Stdio->printline(("$1 -> sha=$2")->format(hookArgs[3], sha))
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 5) AND (hookArgs[1]->equals("download")) THEN {
+            // usage: epm --test-download <gitUrl> <range> <cacheDir>
+            // Full Phase 4 fetch chain: select tag from range -> download -> extract.
+            Fetcher f := CREATE()
+            Tag chosen = CREATE Tag("", "")
+            IF f->resolveVersion(hookArgs[2], hookArgs[3]) THEN {
+                chosen = $=
+            }
+            ELSE {
+                Stdio->printline(("resolveVersion FAILED: $1")->format($!))
+                return_code = 1
+                RETURN (return_code)
+            }
+            Stdio->printline(("selected $1 (sha=$2) for range '$3'")->format(chosen.name, chosen.commitSha, hookArgs[3]))
+            String tarPath = ""
+            IF f->downloadTarball(hookArgs[2], chosen.name, hookArgs[4]) THEN {
+                tarPath := $=
+            }
+            ELSE {
+                Stdio->printline(("downloadTarball FAILED: $1")->format($!))
+                return_code = 1
+                RETURN (return_code)
+            }
+            Stdio->printline(("downloaded -> $1")->format(tarPath))
+            String destDir := ("$1/extracted")->format(hookArgs[4])
+            STATUS es := f->extractTarball(tarPath, destDir)
+            IF es IS FAILURE THEN {
+                Stdio->printline("extractTarball FAILED")
+                return_code = 1
+                RETURN (return_code)
+            }
+            Stdio->printline(("extracted into $1")->format(destDir))
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 5) AND (hookArgs[1]->equals("resolver")) THEN {
+            // usage: epm --test-resolver <deps.json> <baseDir> <cacheDir>
+            Manifest m := CREATE()
+            m->read(hookArgs[2])
+            Resolver rs := CREATE(hookArgs[3], hookArgs[4])
+            Stdio->printline(("resolver: $1 deps vs baseDir=$2 cacheDir=$3")->format(m.dependencies.length, hookArgs[3], hookArgs[4]))
+            FOR i = 0 UNTIL m.dependencies.length {
+                PackageRef ref = m.dependencies[i]
+                // A root-level ref: its anchor IS the supplied baseDir, so this
+                // probe reports exactly what `resolveGraph` would for depth 0.
+                ResolvedDep r = rs->resolve(ref, hookArgs[3])
+                IF r.found THEN {
+                    Stdio->printline(("  $1@$2 -> $3 at $4")->format(r.name, r.version, r.source, r.path))
+                }
+                ELSE {
+                    Stdio->printline(("  $1@$2 -> NOT FOUND")->format(r.name, r.version))
+                    String[] tried = rs->triedPathsFor(ref, hookArgs[3])
+                    FOR k = 0 UNTIL tried.length {
+                        Stdio->printline(("      tried: $1")->format(tried[k]))
+                    }
+                }
+            }
+            return_code = 0
+            RETURN (return_code)
+        }
+        IF (hookArgs.length >= 5) AND (hookArgs[1]->equals("graph")) THEN {
+            // usage: epm --test-graph <root-manifest> <baseDir> <cacheDir> [<out.lock>]
+            Manifest m := CREATE()
+            m->read(hookArgs[2])
+            Resolver rs := CREATE(hookArgs[3], hookArgs[4])
+            STATUS gs = rs->resolveGraph(m)
+            IF gs IS FAILURE THEN {
+                Stdio->printline(("graph: FAILED — $1")->format(rs.lastError))
+                return_code = 1
+                RETURN (return_code)
+            }
+            Stdio->printline(("graph: $1 packages")->format(rs.graphNodes.length))
+            LockFile lf := CREATE()
+            FOR i = 0 UNTIL rs.graphNodes.length {
+                ResolvedDep d = rs.graphNodes[i]
+                Stdio->printline(("  $1@$2 -> $3 at $4")->format(d.name, d.version, d.source, d.path))
+                // --test-graph is a resolution probe, not an install: no consent is sought
+                // and none is recorded.
+                String[] noFlags
+                LockEntry e := CREATE LockEntry(d.name->clone(), d.version->clone(), "path", d.path->clone(), "", "", noFlags)
+                lf->addEntry(e)
+            }
+            IF hookArgs.length >= 6 THEN {
+                lf->write(hookArgs[5])
+                Stdio->printline(("  wrote lockfile -> $1")->format(hookArgs[5]))
+            }
+            return_code = 0
+            RETURN (return_code)
+        }
+        // Not reached: selftestUsage knows every check above.
+        Stdio->printlineErr(("epm selftest: unknown check '$1'")->format(hookArgs[1]))
+        return_code = 2
+        RETURN (return_code)
+    }
+
+    METHOD start(REFERENCE EpmOptions options) RETURNS STATUS {
+        // epm finds its toolchain (evbuild.py, build-config.json) by walking up
+        // from its own executable, so it asks the OS where that is rather than
+        // trusting a first word a shell may have spelled any way at all.
+        String selfPath := ""
+        IF System->programPath() THEN { selfPath := $= }
+        ELSE {
+            String why := $!
+            Stdio->printlineErr(("epm: cannot find its own executable: $1")->format(why))
+            RETURN (FAILURE(why))
+        }
+        int32 code = 0
+        MATCH options.command {
+            WHEN epmBUILD: { code = runBuild(options, selfPath) }
+            WHEN epmPLAN: { code = runPlan(options, selfPath) }
+            WHEN epmCLEAN: { code = runClean(options, selfPath) }
+            WHEN epmINSTALL: { code = runInstall(options) }
+            WHEN epmADD: { code = runAdd(options) }
+            WHEN epmUPDATE: { code = runUpdate(options) }
+            WHEN epmNEW: { code = runNew(options) }
+            WHEN epmINIT: { code = runInit(options) }
+            WHEN epmREMOVE: { code = runRemove(options) }
+            WHEN epmLIST: { code = runList(options) }
+            WHEN epmTREE: { code = runTree(options) }
+            WHEN epmEXTERNALS: { code = runExternals(options, selfPath) }
+            WHEN epmPACKAGE: { code = runPackage(options, selfPath) }
+            WHEN epmVERSION: { Stdio->printline(("epm $1")->format(orUnknown(epmVersion(selfPath)))) }
+            WHEN epmSELFTEST: { code = runSelftest(options, selfPath) }
+        }
+        // A STATUS can only tell the shell 0 or 1 — the generated main() maps
+        // every FAILURE to 1 — and a usage error is 2 by convention, so scripts
+        // can tell "called wrong" from "failed". A non-zero code therefore leaves
+        // through System->exit. It skips CLEANUP, but every command has finished
+        // by now, so there is nothing left for CLEANUP to do.
+        IF code != 0 THEN {
+            System->exit(code)
+        }
+        RETURN (SUCCESS)
+    }
+
+    // ── Semver test matrix (exercised by `epm --test-semver`, Phase 1) ────────
+
+    METHOD runSemverTests() RETURNS (int32 failures) {
+        Semver sv := CREATE()
+        failures = 0
+        // bare version == caret (Cargo): 1.2.3 means ^1.2.3
+        IF NOT expectSat(sv, "1.2.3", "1.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.9.0", "1.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "2.0.0", "1.2.3", FALSE) THEN { failures = failures + 1 }
+        // caret
+        IF NOT expectSat(sv, "1.2.3", "^1.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.2.2", "^1.2.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.9.9", "^1.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "2.0.0", "^1.2.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "0.2.3", "^0.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "0.3.0", "^0.2.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "0.0.3", "^0.0.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "0.0.4", "^0.0.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.5.0", "^1",     TRUE)  THEN { failures = failures + 1 }
+        // tilde
+        IF NOT expectSat(sv, "1.2.9", "~1.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.3.0", "~1.2.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.5.0", "~1",     TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "2.0.0", "~1",     FALSE) THEN { failures = failures + 1 }
+        // comparators (space-combinable)
+        IF NOT expectSat(sv, "1.5.0", ">=1.0.0 <2.0.0", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "2.0.0", ">=1.0.0 <2.0.0", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.2.3", "=1.2.3", TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.2.4", "=1.2.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.2.3", ">1.2.3", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.2.4", ">1.2.3", TRUE)  THEN { failures = failures + 1 }
+        // wildcard
+        IF NOT expectSat(sv, "9.9.9", "*",      TRUE)  THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "9.9.9", "latest", TRUE)  THEN { failures = failures + 1 }
+        // prerelease precedence
+        IF NOT expectCmp(sv, "1.0.0-alpha",   "1.0.0",        -1) THEN { failures = failures + 1 }
+        IF NOT expectCmp(sv, "1.0.0",         "1.0.0",         0) THEN { failures = failures + 1 }
+        IF NOT expectCmp(sv, "1.0.0-alpha",   "1.0.0-beta",   -1) THEN { failures = failures + 1 }
+        IF NOT expectCmp(sv, "1.0.0-alpha.1", "1.0.0-alpha",   1) THEN { failures = failures + 1 }
+        IF NOT expectCmp(sv, "1.0.0-1",       "1.0.0-alpha",  -1) THEN { failures = failures + 1 }
+        IF NOT expectCmp(sv, "1.2.3",         "1.2.4",        -1) THEN { failures = failures + 1 }
+        IF NOT expectCmp(sv, "2.0.0",         "1.9.9",         1) THEN { failures = failures + 1 }
+        // prerelease excluded unless the range names one
+        IF NOT expectSat(sv, "1.2.3-rc1", "^1.2.0", FALSE) THEN { failures = failures + 1 }
+        IF NOT expectSat(sv, "1.2.3-rc1", ">=1.2.3-rc1 <2.0.0", TRUE) THEN { failures = failures + 1 }
+        // selectHighest (skips the non-semver entry)
+        String[] vers
+        vers[vers.length] := "1.0.0"
+        vers[vers.length] := "1.2.0"
+        vers[vers.length] := "1.9.3"
+        vers[vers.length] := "2.0.0"
+        vers[vers.length] := "not-a-version"
+        IF NOT expectSelect(sv, vers, "^1.2.0", "1.9.3") THEN { failures = failures + 1 }
+        IF NOT expectSelect(sv, vers, "*",      "2.0.0") THEN { failures = failures + 1 }
+        RETURN (failures)
+    }
+
+    METHOD expectSat(REFERENCE Semver sv, REFERENCE String ver, REFERENCE String rng, boolean want) RETURNS (boolean pass) {
+        boolean got = FALSE
+        boolean okCall = FALSE
+        IF sv->satisfies(ver, rng) THEN {
+            got = $=
+            okCall = TRUE
+        }
+        IF NOT okCall THEN {
+            Stdio->printline(("  FAIL satisfies('$1','$2') errored")->format(ver, rng))
+            pass = FALSE
+            RETURN (pass)
+        }
+        IF got == want THEN {
+            pass = TRUE
+        }
+        ELSE {
+            pass = FALSE
+            Stdio->printline(("  FAIL satisfies('$1','$2') = $3, want $4")->format(ver, rng, got, want))
+        }
+        RETURN (pass)
+    }
+
+    METHOD expectCmp(REFERENCE Semver sv, REFERENCE String a, REFERENCE String b, int32 want) RETURNS (boolean pass) {
+        SemVersion va = CREATE SemVersion(0, 0, 0, "")
+        SemVersion vb = CREATE SemVersion(0, 0, 0, "")
+        boolean okA = FALSE
+        boolean okB = FALSE
+        IF sv->parseVersion(a) THEN {
+            va = $=
+            okA = TRUE
+        }
+        IF sv->parseVersion(b) THEN {
+            vb = $=
+            okB = TRUE
+        }
+        IF (NOT okA) OR (NOT okB) THEN {
+            Stdio->printline(("  FAIL compare parse '$1'/'$2'")->format(a, b))
+            pass = FALSE
+            RETURN (pass)
+        }
+        int32 got = sv->compare(va, vb)
+        int32 sgot = 0
+        IF got < 0 THEN { sgot = -1 } ELSE IF got > 0 THEN { sgot = 1 } ELSE { sgot = 0 }
+        IF sgot == want THEN {
+            pass = TRUE
+        }
+        ELSE {
+            pass = FALSE
+            Stdio->printline(("  FAIL compare('$1','$2') = $3, want $4")->format(a, b, sgot, want))
+        }
+        RETURN (pass)
+    }
+
+    METHOD expectSelect(REFERENCE Semver sv, REFERENCE String[] vers, REFERENCE String rng, REFERENCE String want) RETURNS (boolean pass) {
+        String got = ""
+        boolean okCall = FALSE
+        IF sv->selectHighest(vers, rng) THEN {
+            got := $=
+            okCall = TRUE
+        }
+        IF NOT okCall THEN {
+            Stdio->printline(("  FAIL selectHighest(...,'$1') errored")->format(rng))
+            pass = FALSE
+            RETURN (pass)
+        }
+        IF got->equals(want) THEN {
+            pass = TRUE
+        }
+        ELSE {
+            pass = FALSE
+            Stdio->printline(("  FAIL selectHighest(...,'$1') = $2, want $3")->format(rng, got, want))
+        }
+        RETURN (pass)
+    }
+}

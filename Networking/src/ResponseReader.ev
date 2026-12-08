@@ -1,0 +1,276 @@
+// ResponseReader.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// HTTP/1.1 message framing as a state machine fed one received piece at a
+// time. It answers two questions the socket loop cannot answer on its own:
+// "has the message ended?" and "did it end where the framing said it would?"
+// The second is the drain-or-discard contract that connection reuse rests
+// on — a connection may go back to the pool only when isReusable() is TRUE,
+// because anything else means the next response would begin with the tail
+// of this one.
+//
+// Framing, in the order RFC 7230 §3.3.3 gives it:
+//   - a HEAD response, or a 1xx / 204 / 304, has no body: complete at the head;
+//   - Transfer-Encoding: chunked: complete at the zero chunk and its blank
+//     line (trailers allowed between);
+//   - Content-Length: complete when that many body bytes have arrived;
+//   - otherwise the body runs to EOF, and the connection is spent.
+// Connection: close marks the connection spent even when the message framed.
+// A message cut off by EOF before its framing was satisfied is "truncated":
+// complete, so the caller gets what arrived, but never reusable.
+//
+// Parsing walks the received bytes directly: the status line and header
+// block are ASCII, rebuilt into Strings; the body is a ByteBuffer slice and
+// is never forced through a text conversion.
+CLASS ResponseReader {
+    PRIVATE DynamicByteBuffer raw
+    PRIVATE boolean isHead
+    PRIVATE boolean headParsed
+    PRIVATE int64 bodyStart
+    PRIVATE int64 bodyEnd           // exclusive; meaningful once complete
+    PRIVATE int64 contentLength     // -1 when the header is absent
+    PRIVATE boolean chunked
+    PRIVATE int64 chunkCursor       // start of the next chunk-size line
+    PRIVATE boolean complete
+    PRIVATE boolean untilEof
+    PRIVATE boolean closeAfter
+    PRIVATE boolean truncated
+    PRIVATE int32 statusCode
+    PRIVATE String statusText
+    PRIVATE Array[HttpHeader] headers
+
+    INIT(boolean forHeadRequest) {
+        .raw := CREATE DynamicByteBuffer()
+        .headers := CREATE Array[HttpHeader]()
+        .isHead = forHeadRequest
+        .headParsed = FALSE
+        .bodyStart = 0
+        .bodyEnd = 0
+        .contentLength = -1
+        .chunked = FALSE
+        .chunkCursor = 0
+        .complete = FALSE
+        .untilEof = FALSE
+        .closeAfter = FALSE
+        .truncated = FALSE
+        .statusCode = 0
+    }
+
+    // Appends the next received piece and advances the state machine as far
+    // as the bytes allow.
+    MODIFY METHOD feed(REFERENCE ByteBuffer piece) {
+        $? := .raw->append(piece)
+        advance()
+    }
+
+    // The peer closed the connection. Whatever arrived is the message.
+    MODIFY METHOD finish() {
+        IF .complete THEN { RETURN }
+        .bodyEnd = .raw->size()
+        IF NOT .untilEof THEN {
+            .truncated = TRUE
+        }
+        .complete = TRUE
+    }
+
+    // TRUE once the message has ended, by its framing or by finish().
+    METHOD isComplete() RETURNS boolean {
+        RETURN (.complete)
+    }
+
+    // The drain-or-discard answer: TRUE only when the message ended exactly
+    // where its framing said, it did not run to EOF, and no Connection: close.
+    METHOD isReusable() RETURNS boolean {
+        RETURN (((.complete AND (NOT .closeAfter)) AND (NOT .untilEof)) AND (NOT .truncated))
+    }
+
+    // FALSE until the first byte arrives — how HttpClient tells a stale
+    // pooled connection from a server that failed mid-response.
+    METHOD hasReceivedAnything() RETURNS boolean {
+        RETURN (.raw->size() > 0)
+    }
+
+    // The message as an HttpResponse: chunked framing removed from the body,
+    // which ends where the framing (or EOF) ended it. Call once complete.
+    METHOD toResponse() RETURNS (HttpResponse result) {
+        Array[HttpHeader] copied := CREATE Array[HttpHeader]()
+        FOR h IN .headers {
+            HttpHeader hc := CREATE(h->getKey(), h->getValue())
+            copied->appendCopy(hc)
+        }
+        ByteBuffer body := CREATE()
+        IF .headParsed THEN {
+            IF .chunked THEN {
+                IF dechunk(.bodyStart, .bodyEnd) THEN { body := $RETURNED }
+            }
+            ELSE IF .bodyEnd > .bodyStart THEN {
+                body := .raw->subBuffer(.bodyStart, .bodyEnd - .bodyStart)
+            }
+        }
+        result := CREATE(.statusCode, .statusText->clone(), copied, body)
+        RETURN (result)
+    }
+
+    // ---- the state machine ----------------------------------------------
+
+    // Parses the head once its blank line is in, then decides from the
+    // framing whether the message is complete.
+    PRIVATE MODIFY METHOD advance() {
+        IF NOT .headParsed THEN {
+            int64 headerEnd = HttpBytes.indexOfCrlfCrlf(.raw, 0)
+            IF headerEnd < 0 THEN { RETURN }
+            parseHead(headerEnd)
+            .headParsed = TRUE
+            boolean bodiless = ((.isHead OR (.statusCode == 204)) OR (.statusCode == 304)) OR ((.statusCode >= 100) AND (.statusCode < 200))
+            IF bodiless THEN {
+                .bodyEnd = .bodyStart
+                .complete = TRUE
+                RETURN
+            }
+            IF (NOT .chunked) AND (.contentLength < 0) THEN {
+                .untilEof = TRUE
+                .closeAfter = TRUE
+            }
+            .chunkCursor = .bodyStart
+        }
+        IF .complete OR .untilEof THEN { RETURN }
+        IF .chunked THEN {
+            advanceChunks()
+        }
+        ELSE IF (.raw->size() - .bodyStart) >= .contentLength THEN {
+            .bodyEnd = .bodyStart + .contentLength
+            .complete = TRUE
+        }
+    }
+
+    // Walk chunk-size lines as far as the received bytes allow. The message
+    // ends at the zero chunk once its blank line (after any trailers) is in.
+    PRIVATE MODIFY METHOD advanceChunks() {
+        WHILE NOT .complete DO {
+            int64 lineEnd = HttpBytes.indexOfCrlf(.raw, .chunkCursor)
+            IF lineEnd < 0 THEN { RETURN }
+            int64 size = chunkSize(.chunkCursor, lineEnd)
+            IF size == 0 THEN {
+                IF HttpBytes.indexOfCrlfCrlf(.raw, lineEnd) < 0 THEN { RETURN }
+                .bodyEnd = .chunkCursor
+                .complete = TRUE
+                RETURN
+            }
+            int64 next = ((lineEnd + 2) + size) + 2
+            IF next > .raw->size() THEN { RETURN }
+            .chunkCursor = next
+        }
+    }
+
+    // Status line and header block are in [0, headerEnd). Fills the status,
+    // the header list, and the framing facts the headers carry.
+    PRIVATE MODIFY METHOD parseHead(int64 headerEnd) {
+        .bodyStart = headerEnd + 4
+        int64 statusLineEnd = HttpBytes.indexOfCrlf(.raw, 0)
+        IF statusLineEnd < 0 THEN { statusLineEnd = headerEnd }
+
+        // "HTTP/1.1 <code> <text>": the first space ends the protocol token,
+        // the digits after it are the code, the text is the rest.
+        int64 firstSpace = HttpBytes.indexOfByte(.raw, 0x20, 0, statusLineEnd)
+        IF firstSpace >= 0 THEN {
+            int64 codeStart = firstSpace + 1
+            int64 secondSpace = HttpBytes.indexOfByte(.raw, 0x20, codeStart, statusLineEnd)
+            int64 codeEnd = statusLineEnd
+            IF secondSpace >= 0 THEN { codeEnd = secondSpace }
+            int64 i = codeStart
+            WHILE i < codeEnd DO {
+                // An octet is not a number (I.D.i): read it as one, stated.
+                int32 d = .raw[i] INTO int32
+                IF (d >= 48) AND (d <= 57) THEN {
+                    .statusCode = (.statusCode * 10) + (d - 48)
+                }
+                i = i + 1
+            }
+            IF secondSpace >= 0 THEN {
+                .statusText := HttpBytes.asciiRange(.raw, secondSpace + 1, statusLineEnd)
+            }
+        }
+
+        int64 lineStart = statusLineEnd + 2
+        WHILE lineStart < headerEnd DO {
+            int64 lineEnd = HttpBytes.indexOfCrlf(.raw, lineStart)
+            IF lineEnd < 0 THEN { lineEnd = headerEnd }
+            IF lineEnd > lineStart THEN {
+                // A line with no colon is skipped, as it always was.
+                IF HttpBytes.splitHeader(.raw, lineStart, lineEnd) THEN {
+                    HttpHeader h := $RETURNED
+                    noteFraming(h.key, h.value)
+                    .headers->append(h)
+                }
+            }
+            lineStart = lineEnd + 2
+        }
+    }
+
+    // Records what one header says about framing: Content-Length,
+    // Transfer-Encoding: chunked, Connection: close.
+    PRIVATE MODIFY METHOD noteFraming(REFERENCE String key, REFERENCE String value) {
+        String lk := HttpBytes.asciiLower(key)
+        IF lk->equals("content-length") THEN {
+            IF value INTO int64 THEN { .contentLength = $RETURNED }
+        }
+        ELSE IF lk->equals("transfer-encoding") THEN {
+            IF HttpBytes.asciiLower(value)->find("chunked") THEN { .chunked = TRUE }
+        }
+        ELSE IF lk->equals("connection") THEN {
+            IF HttpBytes.asciiLower(value)->find("close") THEN { .closeAfter = TRUE }
+        }
+    }
+
+    // ---- byte-level helpers: HttpBytes, shared with RequestReader ------
+
+    // Decode a chunked body in [start, stop) into the raw payload: repeated
+    // `<hex-size>CRLF <size bytes> CRLF`. `stop` is the zero chunk's line
+    // when the message framed, or the end of what arrived when it did not,
+    // in which case the walk salvages every whole chunk it can.
+    PRIVATE METHOD dechunk(int64 start, int64 stop) RETURNS (ByteBuffer result | STATUS err) {
+        DynamicByteBuffer acc := CREATE()
+        int64 pos = start
+        boolean done = FALSE
+        WHILE (pos < stop) AND (NOT done) DO {
+            int64 lineEnd = HttpBytes.indexOfCrlf(.raw, pos)
+            IF (lineEnd < 0) OR (lineEnd >= stop) THEN {
+                done = TRUE
+            }
+            ELSE {
+                int64 size = chunkSize(pos, lineEnd)
+                IF size <= 0 THEN {
+                    done = TRUE
+                }
+                ELSE {
+                    int64 dataStart = lineEnd + 2
+                    int64 copyLen = size
+                    IF (dataStart + copyLen) > stop THEN { copyLen = stop - dataStart }
+                    IF copyLen > 0 THEN {
+                        ByteBuffer chunk := .raw->subBuffer(dataStart, copyLen)
+                        STATUS appendResult = acc->append(chunk)
+                        IF appendResult IS FAILURE THEN {
+                            err = appendResult
+                            RETURN (err)
+                        }
+                    }
+                    pos = (dataStart + size) + 2
+                }
+            }
+        }
+        result := acc->toByteBuffer()
+        RETURN (result)
+    }
+
+    // A chunk-size line as a size; no digits reads as 0, the last chunk.
+    PRIVATE METHOD chunkSize(int64 start, int64 end) RETURNS int64 {
+        int64 size = HttpBytes.parseHexSize(.raw, start, end)
+        IF size < 0 THEN { RETURN (0) }
+        RETURN (size)
+    }
+}

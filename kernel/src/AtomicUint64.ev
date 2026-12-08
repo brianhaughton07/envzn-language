@@ -1,0 +1,46 @@
+/*
+ AtomicUint64.ev — INTERNAL kernel class wrapping a single lock-free
+ atomic uint64. Part of the concrete-types-per-T
+ atomic family. See AtomicBoolean.ev for the design rationale.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_atomic_u64_create(uint64 initial) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_atomic_u64_destroy(UNSAFE.HANDLE h)
+FOREIGN BIND ev_atomic_u64_load(UNSAFE.HANDLE h) RETURNS uint64
+FOREIGN BIND ev_atomic_u64_store(UNSAFE.HANDLE h, uint64 v)
+FOREIGN BIND ev_atomic_u64_cas(UNSAFE.HANDLE h, uint64 expected, uint64 desired) RETURNS boolean
+
+
+CLASS AtomicUint64 {
+
+    PRIVATE UNSAFE.HANDLE native
+
+    INIT(uint64 initialValue) {
+        .native = FOREIGN::ev_atomic_u64_create(initialValue)
+    }
+
+    CLEANUP {
+        FOREIGN::ev_atomic_u64_destroy(.native)
+    }
+
+    METHOD load() RETURNS uint64 {
+        uint64 current = FOREIGN::ev_atomic_u64_load(.native)
+        RETURN (current)
+    }
+
+    METHOD store(uint64 newValue) {
+        FOREIGN::ev_atomic_u64_store(.native, newValue)
+    }
+
+    METHOD compareExchange(uint64 expected, uint64 desired) RETURNS boolean {
+        boolean swapped = FOREIGN::ev_atomic_u64_cas(.native, expected, desired)
+        RETURN (swapped)
+    }
+}

@@ -1,0 +1,102 @@
+# ────────────────────────────────────────────────────────────────────────────
+# compiler/cxx_emit/emitter/stmt_concurrent.py — StmtConcurrentMixin — CONCURRENT / PARALLEL / SYNCHRONIZED emit.
+# ────────────────────────────────────────────────────────────────────────────
+# The Data Science Group, LLC (c) 2026
+# Designed and Authored by Brian Haughton
+# SPDX-License-Identifier: MIT
+#
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from compiler.cxx_emit.emitter._surface import EmitterSurface
+
+    _MixinBase = EmitterSurface
+else:
+    _MixinBase = object
+
+
+class StmtConcurrentMixin(_MixinBase):
+    def _s_IrConcurrent(self, s, indent):
+        # CONCURRENT { … } → a block with a stack `_ev_task_scope` guard. Nested
+        # PARALLELs spawn on it. At the end of the body we emit
+        # `scope.join_and_propagate()`, which joins every spawned task and then
+        # rethrows the first task exception (if any) on this thread — so a PANIC
+        # inside a PARALLEL propagates OUT of the CONCURRENT scope like a normal
+        # throw. The guard's dtor is a noexcept join-only safety net for the
+        # exceptional exit path (it cannot rethrow). emit/emitter.py:6159.
+        pad = " " * indent
+        i1 = " " * (indent + 4)
+        scope_var = f"__ev_scope_{self._scope_n}"
+        self._scope_n += 1
+        self._scope_stack.append(scope_var)
+        try:
+            out = [f"{pad}{{", f"{i1}ENVZN::_ev_task_scope {scope_var};"]
+            body = self._emit_body(s.body, indent + 4)
+            if body:
+                out.append(body)
+            out.append(f"{i1}{scope_var}.join_and_propagate();")
+            out.append(f"{pad}}}")
+            return "\n".join(out)
+        finally:
+            self._scope_stack.pop()
+
+    def _s_IrParallel(self, s, indent):
+        # PARALLEL { … } → a task spawned on the innermost CONCURRENT scope: build
+        # a named Task, set the `_ev_current_task` TLS slot, bind `currentTask`,
+        # run the body in try/catch (an escaping exception → scope.capture_failure(
+        # std::current_exception()); the enclosing CONCURRENT's join_and_propagate()
+        # rethrows it after join), clear the slot. emit/emitter.py:6181
+        # (parallel-spawn). `currentTask` is a value reference (Task&) — register
+        # it as a ref_var so the body uses value-dot.
+        pad = " " * indent
+        i1 = " " * (indent + 4)
+        scope_var = self._scope_stack[-1]
+        self._task_n += 1
+        saved = "currentTask" in self._cur_ref_var_names
+        self._cur_ref_var_names.add("currentTask")
+        body = self._emit_body(s.body, indent + 8)
+        if not saved:
+            self._cur_ref_var_names.discard("currentTask")
+        out = [
+            f"{pad}{scope_var}.spawn([&]() {{",
+            f"{i1}ENVZN::_ev_unique<ENVZN::String> __ev_task_name = "
+            f'ENVZN::_string_from_utf8("task-{self._task_n}");',
+            # Task's INIT is `INIT(String name)` → a `const String*` borrow since
+            # the flip (it clones the name via `:=`, so the borrow is read-only and
+            # the named local outlives the ctor call). Pass the handle's pointer,
+            # not a move of the handle.
+            f"{i1}ENVZN::Task __ev_task = ENVZN::_ev_build_value<ENVZN::Task>(__ev_task_name.get());",  # Phase 3: built by its INIT
+            f"{i1}ENVZN::_ev_current_task = &__ev_task;",
+            f"{i1}ENVZN::Task& currentTask = *ENVZN::_ev_current_task;",
+            f"{i1}(void)currentTask;  // suppress unused-warning if body doesn't reference it",
+            f"{i1}try {{",
+        ]
+        if body:
+            out.append(body)
+        out.append(f"{i1}}} catch (...) {{")
+        out.append(f"{i1}    {scope_var}.capture_failure(std::current_exception());")
+        out.append(f"{i1}}}")
+        out.append(f"{i1}ENVZN::_ev_current_task = nullptr;")
+        out.append(f"{pad}}});")
+        return "\n".join(out)
+
+    def _s_IrSynchronized(self, s, indent):
+        # SYNCHRONIZED(target) { … } → a block holding an `_ev_lock_guard` over the
+        # target Mutex's `native` field; the guard releases on every exit path.
+        # The target's receiver shape (owning local `m->native`, param `m.native`,
+        # self-field chain `this->a->b->native`) comes from _recv_form.
+        # emit/emitter.py:6228 (synchronized-block / sync-target-*).
+        pad = " " * indent
+        i1 = " " * (indent + 4)
+        guard = f"__ev_sync_{self._sync_n}"
+        self._sync_n += 1
+        recv, sep = self._recv_form(s.mutex)
+        out = [f"{pad}{{", f"{i1}ENVZN::_ev_lock_guard {guard}({recv}{sep}native);"]
+        body = self._emit_body(s.body, indent + 4)
+        if body:
+            out.append(body)
+        out.append(f"{pad}}}")
+        return "\n".join(out)

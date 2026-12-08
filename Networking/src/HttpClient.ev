@@ -1,0 +1,516 @@
+// HttpClient.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// High-level HTTPS/1.1 client: any URL, redirects, retries — built on the
+// client mirror (design §13, R6). HttpClient is not itself a Client: a Client
+// serves one host:port, and a redirect changes host. So it holds them.
+//
+// The pool: up to four SecureHttpClients, one per host:port, in four PoolSlot
+// fields (a client is not Cloneable, so no kernel container can hold one;
+// fields move). A request to a known host goes to its client; a fifth host
+// evicts one round-robin. Each client keeps its one idle connection when the
+// response framed cleanly (ResponseReader.isReusable), replaces a kept
+// connection the server has since dropped, once and invisibly, and bounds
+// the connect, each read and the whole attempt (setTimeouts,
+// setTotalTimeout) — that is Client.exchange's job, not this file's. A slot
+// whose client is left holding no connection is freed.
+//
+// Trust: each client gets its own client-role TlsContext (a Client owns its
+// transport), loaded with the system's trust store, or with only the CA file
+// that trustOnly named.
+//
+// Retries: every hop of a request runs under the client's RetryPolicy. A
+// transport failure or a retryable status (408/429/5xx transients) is tried
+// again after the policy's wait; the policy is pure, so this file owns the two
+// impure parts — the jitter draw (CasualRandom) and the sleep (Posix.sleepMillis).
+
+CLASS HttpClient {
+    RetryPolicy retryPolicy
+    int32 connectTimeoutMillis
+    int32 ioTimeoutMillis
+    int32 totalTimeoutMillis    // 0 = no total deadline
+    PRIVATE String trustFile          // "" = the system's trust store
+    PRIVATE PoolSlot slot0            // the pool: four slots, see PoolSlot.ev
+    PRIVATE PoolSlot slot1
+    PRIVATE PoolSlot slot2
+    PRIVATE PoolSlot slot3
+    PRIVATE int64 nextEvict           // round-robin victim when the pool is full
+    int64 connectionsOpened     // observable proof of reuse; see getConnectionsOpened
+
+    INIT() {
+        .totalTimeoutMillis = 0
+        .trustFile = ""
+        .slot0 := CREATE PoolSlot()
+        .slot1 := CREATE PoolSlot()
+        .slot2 := CREATE PoolSlot()
+        .slot3 := CREATE PoolSlot()
+        .nextEvict = 0
+        .connectionsOpened = 0
+        // Ten seconds to connect, thirty for any single send or receive.
+        // Without these a dead host holds the caller for the kernel's own
+        // limit — minutes — and a silent server holds it forever.
+        .connectTimeoutMillis = 10000
+        .ioTimeoutMillis = 30000
+        // Three attempts, a quarter-second base doubling to a four-second cap,
+        // ±20% jitter: enough to ride out a dropped connection or a throttle
+        // without turning a dead host into a long hang.
+        .retryPolicy := CREATE RetryPolicy(3, 250, 4000, 20)
+    }
+
+    // Replace the retry schedule. A one-attempt policy switches retries off.
+    MODIFY METHOD setRetryPolicy(RetryPolicy policy) {
+        .retryPolicy := policy
+    }
+
+    // The connect deadline (all of a host's addresses together) and the
+    // per-operation I/O timeout, in milliseconds; 0 means no limit.
+    MODIFY METHOD setTimeouts(int32 connectMillis, int32 ioMillis) {
+        .connectTimeoutMillis = connectMillis
+        .ioTimeoutMillis = ioMillis
+    }
+
+    // A ceiling on one whole attempt, in milliseconds; 0 means none.
+    MODIFY METHOD setTotalTimeout(int32 millis) {
+        .totalTimeoutMillis = millis
+    }
+
+    // Trust only the CA certificates in caPemFile, not the system's store —
+    // a private CA, or the test CA. FAILURE when the file does not load; the
+    // pool is emptied, so no connection made under the old trust is reused.
+    MODIFY METHOD trustOnly(REFERENCE String caPemFile) RETURNS STATUS {
+        TlsContext probe := CREATE TlsContext()
+        STATUS loaded = probe->loadClientTrusting(caPemFile)
+        IF loaded IS FAILURE THEN { RETURN (loaded) }
+        .trustFile := caPemFile->clone()
+        closeIdle()
+        RETURN (SUCCESS)
+    }
+
+    // How many TCP+TLS connections this client has opened in its lifetime.
+    // Two requests to one host that report 1 were served by one connection.
+    METHOD getConnectionsOpened() RETURNS (int64 result) {
+        result = .connectionsOpened
+        RETURN (result)
+    }
+
+    // How many idle connections the pool holds right now.
+    METHOD getIdleCount() RETURNS (int64 result) {
+        result = 0
+        FOR (int64 i = 0; i < 4; i++) {
+            IF hasIdleAt(i) THEN { result = result + 1 }
+        }
+        RETURN (result)
+    }
+
+    // Close every idle connection. Dropping the client releases them too;
+    // call this to release them sooner.
+    MODIFY METHOD closeIdle() {
+        FOR (int64 i = 0; i < 4; i++) {
+            freeAt(i)
+        }
+    }
+
+    // Close the TCP side of every idle connection while leaving it in the
+    // pool — exactly what a server-side idle drop produces. A test seam:
+    // the next request to that host must recover on a fresh connection.
+    MODIFY METHOD simulateIdleDrop() {
+        .slot0->dropIdle()
+        .slot1->dropIdle()
+        .slot2->dropIdle()
+        .slot3->dropIdle()
+    }
+
+    // ---- the four slots, addressed by index -------------------------------
+    // Four fields rather than an array, for the reason PoolSlot.ev gives; the
+    // index form keeps the pool logic below written once.
+
+    PRIVATE METHOD isFreeAt(int64 i) RETURNS boolean {
+        IF i == 0 THEN { RETURN (.slot0->isFree()) }
+        ELSE IF i == 1 THEN { RETURN (.slot1->isFree()) }
+        ELSE IF i == 2 THEN { RETURN (.slot2->isFree()) }
+        RETURN (.slot3->isFree())
+    }
+
+    PRIVATE METHOD matchesAt(int64 i, REFERENCE String key) RETURNS boolean {
+        IF i == 0 THEN { RETURN (.slot0->matches(key)) }
+        ELSE IF i == 1 THEN { RETURN (.slot1->matches(key)) }
+        ELSE IF i == 2 THEN { RETURN (.slot2->matches(key)) }
+        RETURN (.slot3->matches(key))
+    }
+
+    PRIVATE METHOD hasIdleAt(int64 i) RETURNS boolean {
+        IF i == 0 THEN { RETURN (.slot0->hasIdle()) }
+        ELSE IF i == 1 THEN { RETURN (.slot1->hasIdle()) }
+        ELSE IF i == 2 THEN { RETURN (.slot2->hasIdle()) }
+        RETURN (.slot3->hasIdle())
+    }
+
+    PRIVATE METHOD openedAt(int64 i) RETURNS int64 {
+        IF i == 0 THEN { RETURN (.slot0->opened()) }
+        ELSE IF i == 1 THEN { RETURN (.slot1->opened()) }
+        ELSE IF i == 2 THEN { RETURN (.slot2->opened()) }
+        RETURN (.slot3->opened())
+    }
+
+    PRIVATE MODIFY METHOD fillAt(int64 i, SecureHttpClient c, REFERENCE String key) {
+        IF i == 0 THEN { .slot0->fill(c, key) }
+        ELSE IF i == 1 THEN { .slot1->fill(c, key) }
+        ELSE IF i == 2 THEN { .slot2->fill(c, key) }
+        ELSE { .slot3->fill(c, key) }
+    }
+
+    PRIVATE MODIFY METHOD freeAt(int64 i) {
+        IF i == 0 THEN { .slot0->free() }
+        ELSE IF i == 1 THEN { .slot1->free() }
+        ELSE IF i == 2 THEN { .slot2->free() }
+        ELSE { .slot3->free() }
+    }
+
+    PRIVATE MODIFY METHOD sendAt(int64 i, HttpMethod m, REFERENCE String path, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body) RETURNS HttpResponse {
+        IF i == 0 THEN { RETURN (.slot0->send(m, path, headers, body, .connectTimeoutMillis, .ioTimeoutMillis, .totalTimeoutMillis)) }
+        ELSE IF i == 1 THEN { RETURN (.slot1->send(m, path, headers, body, .connectTimeoutMillis, .ioTimeoutMillis, .totalTimeoutMillis)) }
+        ELSE IF i == 2 THEN { RETURN (.slot2->send(m, path, headers, body, .connectTimeoutMillis, .ioTimeoutMillis, .totalTimeoutMillis)) }
+        RETURN (.slot3->send(m, path, headers, body, .connectTimeoutMillis, .ioTimeoutMillis, .totalTimeoutMillis))
+    }
+
+    // The slot serving key, or -1.
+    PRIVATE METHOD findSlot(REFERENCE String key) RETURNS (int64 slot) {
+        slot = -1
+        FOR (int64 i = 0; i < 4; i++) {
+            IF (slot < 0) AND matchesAt(i, key) THEN { slot = i }
+        }
+        RETURN (slot)
+    }
+
+    // A slot for a new host: a free one, else the round-robin victim, freed.
+    PRIVATE MODIFY METHOD claimSlot() RETURNS (int64 slot) {
+        slot = -1
+        FOR (int64 i = 0; i < 4; i++) {
+            IF (slot < 0) AND isFreeAt(i) THEN { slot = i }
+        }
+        IF slot < 0 THEN {
+            slot = .nextEvict
+            .nextEvict = (.nextEvict + 1) % 4
+            freeAt(slot)
+        }
+        RETURN (slot)
+    }
+
+    // A client for host:port under this client's trust; FAILURE when the trust
+    // store does not load.
+    PRIVATE METHOD newClient(REFERENCE String host, int32 port) RETURNS (SecureHttpClient c | STATUS s) {
+        TlsContext tls := CREATE TlsContext()
+        STATUS loaded = SUCCESS
+        IF .trustFile->isEmpty() THEN { loaded = tls->loadClient() }
+        ELSE { loaded = tls->loadClientTrusting(.trustFile) }
+        IF loaded IS FAILURE THEN {
+            s = loaded
+            RETURN (s)
+        }
+        c := CREATE SecureHttpClient(host, port, tls)
+        RETURN (c)
+    }
+
+    // GET url with no extra headers; redirects followed, retries per the policy.
+    // The response is never absent: a transport failure is status 0 with the
+    // reason as its status text.
+    MODIFY METHOD get(REFERENCE String url) RETURNS (HttpResponse result) {
+        Array[HttpHeader] emptyHeaders := CREATE Array[HttpHeader]()
+        result := request(HttpMethod.GET, url, "", emptyHeaders)
+        RETURN (result)
+    }
+
+    // POST a text body (sent as UTF-8) with no extra headers; as get.
+    MODIFY METHOD post(REFERENCE String url, REFERENCE String body) RETURNS (HttpResponse result) {
+        Array[HttpHeader] headers := CREATE Array[HttpHeader]()
+        result := request(HttpMethod.POST, url, body, headers)
+        RETURN (result)
+    }
+
+    // POST a byte body, untouched on the wire; as get.
+    MODIFY METHOD postBytes(REFERENCE String url, REFERENCE ByteBuffer body) RETURNS (HttpResponse result) {
+        Array[HttpHeader] headers := CREATE Array[HttpHeader]()
+        result := requestBytes(HttpMethod.POST, url, body, headers)
+        RETURN (result)
+    }
+
+    // Issue a request, following 3xx redirects (RFC 7231) up to a hop limit.
+    // Redirect policy:
+    //   301 / 302 / 303 -> re-issue as GET with no body (the common, safe choice;
+    //                      for a GET request this is a no-op GET->GET).
+    //   307 / 308       -> re-issue with the SAME method and body (RFC 7538).
+    // `Location` may be absolute (new scheme/host/port/path) or an absolute path
+    // (reuse the current host/port). Headers carry across hops, except credential
+    // headers (Authorization / Cookie), which are dropped on a cross-host hop so
+    // secrets aren't leaked to a different origin.
+    //
+    // The body is bytes underneath. `request` is the text convenience: it
+    // encodes the String once, here, and everything below it carries a
+    // ByteBuffer, so a tarball, an image, or a signed payload goes on the
+    // wire untouched through `requestBytes`.
+    MODIFY METHOD request(HttpMethod method, REFERENCE String url, REFERENCE String body, REFERENCE Array[HttpHeader] headers) RETURNS (HttpResponse result) {
+        ByteBuffer bodyBytes := body INTO ByteBuffer
+        result := requestBytes(method, url, bodyBytes, headers)
+        RETURN (result)
+    }
+
+    // The primitive every request form ends in: the redirect policy described
+    // above request, over requestWithRetry, with a ByteBuffer body. Six
+    // requests at most (the first and five redirects); a sixth redirect is the
+    // status-0 response "Too Many Redirects".
+    MODIFY METHOD requestBytes(HttpMethod method, REFERENCE String url, REFERENCE ByteBuffer body, REFERENCE Array[HttpHeader] headers) RETURNS (HttpResponse result) {
+        int32 maxHops = 5
+        HttpMethod curMethod = method
+        String curUrl := url->clone()
+        ByteBuffer curBody := body->clone()
+        String curHost := parseHost(url)
+        Array[HttpHeader] activeHeaders := copyHeaders(headers)
+        int32 hop = 0
+        WHILE hop <= maxHops DO {
+            HttpResponse resp := requestWithRetry(curMethod, curUrl, curBody, activeHeaders)
+            int32 code = resp->getStatusCode()
+            boolean isRedirect = ((((code == 301) OR (code == 302)) OR (code == 303)) OR (code == 307)) OR (code == 308)
+            IF NOT isRedirect THEN {
+                result := resp
+                RETURN (result)
+            }
+            String loc := resp->getHeaderValue("Location")
+            IF loc->equals("") THEN {
+                // 3xx without a Location header — nothing to follow; hand it back.
+                result := resp
+                RETURN (result)
+            }
+            curUrl := resolveRedirectUrl(curUrl, loc)
+            String newHost := parseHost(curUrl)
+            IF NOT newHost->equals(curHost) THEN {
+                // Cross-host redirect — drop credential headers (RFC 7231 §9.3).
+                activeHeaders := stripCredentialHeaders(activeHeaders)
+                curHost := newHost
+            }
+            IF ((code == 301) OR (code == 302)) OR (code == 303) THEN {
+                curMethod = HttpMethod.GET
+                curBody := "" INTO ByteBuffer
+            }
+            // 307 / 308 keep curMethod + curBody unchanged.
+            hop = hop + 1
+        }
+        result := errorResponse("Too Many Redirects")
+        RETURN (result)
+    }
+
+    // Deep-copy a header list into an owned Array (so redirect filtering never
+    // mutates the caller's headers).
+    METHOD copyHeaders(REFERENCE Array[HttpHeader] src) RETURNS (Array[HttpHeader] result) {
+        result := CREATE Array[HttpHeader]()
+        FOR h IN src {
+            HttpHeader hc := CREATE(h->getKey(), h->getValue())
+            result->appendCopy(hc)
+        }
+        RETURN (result)
+    }
+
+    // Copy a header list, dropping credential headers (Authorization / Cookie).
+    METHOD stripCredentialHeaders(REFERENCE Array[HttpHeader] src) RETURNS (Array[HttpHeader] result) {
+        result := CREATE Array[HttpHeader]()
+        FOR h IN src {
+            String lk := asciiLower(h->getKey())
+            boolean sensitive = (lk->equals("authorization")) OR (lk->equals("cookie"))
+            IF NOT sensitive THEN {
+                HttpHeader hc := CREATE(h->getKey(), h->getValue())
+                result->appendCopy(hc)
+            }
+        }
+        RETURN (result)
+    }
+
+    // Resolve a Location header against the request URL. Absolute Location is
+    // used as-is; an absolute-path Location reuses the current host/port (https).
+    METHOD resolveRedirectUrl(REFERENCE String base, REFERENCE String loc) RETURNS (String result) {
+        IF loc->find("://") THEN {
+            result := loc->clone()
+            RETURN (result)
+        }
+        String host := parseHost(base)
+        int32 port = parsePort(base)
+        String pathPart := loc->clone()
+        IF (loc->length() == 0) OR (loc[0] != '/') THEN {
+            pathPart := ("/$1")->format(loc)
+        }
+        IF port == 443 THEN {
+            result := ("https://$1$2")->format(host, pathPart)
+        }
+        ELSE {
+            result := ("https://$1$:$2$3")->format(host, port, pathPart)
+        }
+        RETURN (result)
+    }
+
+    // One hop, retried under the policy. `attempt` is 1-based and names the
+    // attempt whose response is in hand; the wait after it is the policy's
+    // call, the draw and the sleep are ours.
+    MODIFY METHOD requestWithRetry(HttpMethod method, REFERENCE String url, REFERENCE ByteBuffer body, REFERENCE Array[HttpHeader] headers) RETURNS (HttpResponse result) {
+        CasualRandom rng := CREATE()
+        int32 attempt = 1
+        HttpResponse resp := requestOnce(method, url, body, headers)
+        WHILE .retryPolicy->shouldRetry(attempt, resp->getStatusCode()) DO {
+            int64 draw = rng->nextInt(1000)
+            String retryAfter := resp->getHeaderValue("Retry-After")
+            DateTime now := CREATE DateTime()
+            int64 waitMillis = .retryPolicy->delayMillis(attempt, draw, retryAfter, now->getEpochMs() / 1000)
+            pause(waitMillis)
+            attempt = attempt + 1
+            resp := requestOnce(method, url, body, headers)
+        }
+        result := resp
+        RETURN (result)
+    }
+
+    // Sleep the calling thread; a wait beyond int32 milliseconds (24 days)
+    // is cut to that.
+    METHOD pause(int64 millis) {
+        int32 wait = 2147483647
+        IF millis AS int32 THEN { wait = $RETURNED }
+        Posix.sleepMillis(wait)
+    }
+
+    // One HTTP round-trip (no redirect handling) through the pool: the slot
+    // serving the URL's host:port, or a new client in a claimed one. The
+    // client replaces a stale kept connection itself.
+    MODIFY METHOD requestOnce(HttpMethod method, REFERENCE String url, REFERENCE ByteBuffer body, REFERENCE Array[HttpHeader] headers) RETURNS (HttpResponse result) {
+        String host := parseHost(url)
+        int32 port = parsePort(url)
+        String path := parsePath(url)
+        String key := ("$1$:$2")->format(host, port)
+        int64 slot = findSlot(key)
+        IF slot < 0 THEN {
+            slot = claimSlot()
+            IF newClient(host, port) THEN {
+                SecureHttpClient made := $RETURNED
+                fillAt(slot, made, key)
+            }
+            ELSE {
+                result := errorResponse(("Connection Failed: $1")->format($ERR_MESSAGE))
+                RETURN (result)
+            }
+        }
+        int64 before = openedAt(slot)
+        result := sendAt(slot, method, path, headers, body)
+        .connectionsOpened = .connectionsOpened + (openedAt(slot) - before)
+        // A client left with no connection holds nothing worth its slot.
+        IF NOT hasIdleAt(slot) THEN { freeAt(slot) }
+        RETURN (result)
+    }
+
+    // ---- URL parsing (printable text throughout) -------------------------
+    //
+    // scheme://authority/path?query — the authority is host[:port], and a
+    // bracketed IPv6 literal ([2606:4700::1111]:443) keeps its colons inside
+    // the brackets, which is why the port is looked for AFTER the bracket
+    // and never by the first colon in the string.
+
+    // Everything between the scheme and the first slash.
+    METHOD authority(REFERENCE String url) RETURNS (String result) {
+        int64 schemeEnd = -1
+        IF url->find("://") THEN { schemeEnd = $RETURNED }
+        String afterScheme = ""
+        IF schemeEnd >= 0 THEN {
+            afterScheme := url->substring(schemeEnd + 3, url->length() - (schemeEnd + 3))
+        }
+        ELSE {
+            afterScheme := url->clone()
+        }
+        int64 pathStart = afterScheme->length()
+        IF afterScheme->find("/") THEN { pathStart = $RETURNED }
+        result := afterScheme->substring(0, pathStart)
+        RETURN (result)
+    }
+
+    // The host, without brackets for an IPv6 literal.
+    METHOD parseHost(REFERENCE String url) RETURNS (String result) {
+        String auth := authority(url)
+        IF auth->startsWith("[") THEN {
+            int64 close = auth->length()
+            IF auth->find("]") THEN { close = $RETURNED }
+            result := auth->substring(1, close - 1)
+            RETURN (result)
+        }
+        int64 hostEnd = auth->length()
+        IF auth->find(":") THEN { hostEnd = $RETURNED }
+        result := auth->substring(0, hostEnd)
+        RETURN (result)
+    }
+
+    // The port: explicit after the host (after the bracket for IPv6), else 443.
+    METHOD parsePort(REFERENCE String url) RETURNS (int32 result) {
+        result = 443
+        String auth := authority(url)
+        int64 portColon = -1
+        IF auth->startsWith("[") THEN {
+            IF auth->find("]") THEN {
+                int64 close = $RETURNED
+                IF ((close + 1) < auth->length()) AND (auth[close + 1] == ':') THEN { portColon = close + 1 }
+            }
+        }
+        ELSE {
+            IF auth->find(":") THEN { portColon = $RETURNED }
+        }
+        IF portColon >= 0 THEN {
+            String portText := auth->substring(portColon + 1, auth->length() - (portColon + 1))
+            IF portText INTO int32 THEN { result = $RETURNED }
+        }
+        RETURN (result)
+    }
+
+    // The path and query, from the first slash after the authority; "/" when absent.
+    METHOD parsePath(REFERENCE String url) RETURNS (String result) {
+        int64 schemeEnd = -1
+        IF url->find("://") THEN { schemeEnd = $RETURNED }
+        String afterScheme = ""
+        IF schemeEnd >= 0 THEN {
+            afterScheme := url->substring(schemeEnd + 3, url->length() - (schemeEnd + 3))
+        }
+        ELSE {
+            afterScheme := url->clone()
+        }
+        IF afterScheme->find("/") THEN {
+            int64 pathStart = $RETURNED
+            result := afterScheme->substring(pathStart, afterScheme->length() - pathStart)
+        }
+        ELSE {
+            result = "/"
+        }
+        RETURN (result)
+    }
+
+    // ---- text helpers ---------------------------------------------------
+
+    // s with A-Z folded to a-z and every other character unchanged — for
+    // case-insensitive header names, not general text.
+    METHOD asciiLower(REFERENCE String s) RETURNS (String result) {
+        DynamicString acc := CREATE()
+        int64 n = s->length()
+        int64 i = 0
+        WHILE i < n DO {
+            int32 c = s[i] INTO int32
+            IF (c >= 65) AND (c <= 90) THEN { c = c + 32 }
+            acc->append(c INTO char32)                  // int32->char32 is total (lossless); no AS/pipe needed
+            i = i + 1
+        }
+        result := acc->toString()
+        RETURN (result)
+    }
+
+    // The status-0 response that stands for a transport failure: text is the
+    // reason, and RetryPolicy.isTransportFailure recognises it.
+    METHOD errorResponse(REFERENCE String text) RETURNS (HttpResponse result) {
+        Array[HttpHeader] emptyHeaders := CREATE Array[HttpHeader]()
+        DynamicByteBuffer emptyBody := CREATE()
+        result := CREATE(0, text, emptyHeaders, emptyBody->toByteBuffer())
+        RETURN (result)
+    }
+}

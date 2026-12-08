@@ -1,0 +1,33 @@
+/*
+ ThreadHandoffNode.ev — one piece of work waiting in ThreadHandoff for its thread.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// One waiting piece of work: its id and the starter it owns.
+INTERNAL CLASS ThreadHandoffNode {
+    int64 id
+    TaskStarter work
+    ThreadHandoffNode next
+
+    /// The chain's head sentinel: it holds no work.
+    INIT(int64 id) {
+        .id = id
+        .work = EMPTY
+        .next = EMPTY
+    }
+
+    INIT(int64 id, TaskStarter work) {
+        .id = id
+        .work := work
+        .next = EMPTY
+    }
+
+    CLEANUP {
+    }
+}

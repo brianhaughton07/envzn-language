@@ -1,0 +1,67 @@
+{
+  "name": "envzn-lang",
+  "displayName": "Envzn",
+  "description": "Syntax highlighting and language server support for the Envzn language (.ev).",
+  "version": "0.3.0",
+  "publisher": "envzn",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:envzn"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "envzn",
+        "aliases": [
+          "Envzn",
+          "envzn"
+        ],
+        "extensions": [
+          ".ev"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "envzn",
+        "scopeName": "source.envzn",
+        "path": "./envzn.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Envzn",
+      "properties": {
+        "envzn.repo": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the Envzn checkout providing the language server and compiler. Defaults to the checkout this extension was installed from."
+        },
+        "envzn.python": {
+          "type": "string",
+          "default": "",
+          "description": "Interpreter used to run the language server. Must be Python 3.10+ (the compiler needs it). Leave empty to auto-detect \u2014 macOS system python3 is 3.9 and will not work."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "envzn.restartServer",
+        "title": "Envzn: Restart Language Server"
+      },
+      {
+        "command": "envzn.showLog",
+        "title": "Envzn: Show Language Server Log"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

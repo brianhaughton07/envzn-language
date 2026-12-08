@@ -1,0 +1,46 @@
+// TextEncoder.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Human-readable single line:  <epochMs> <LEVEL> [<label>] <message> k=v k=v
+CLASS TextEncoder IMPLEMENTS LogEncoder {
+    INIT() { }
+
+    // Level name — lives here, the one place that renders a level.
+    PRIVATE METHOD levelName(LogLevel l) RETURNS String {
+        IF l == LogLevel.TRACE THEN { RETURN ("TRACE") }
+        IF l == LogLevel.DEBUG THEN { RETURN ("DEBUG") }
+        IF l == LogLevel.INFO  THEN { RETURN ("INFO") }
+        IF l == LogLevel.WARN  THEN { RETURN ("WARN") }
+        IF l == LogLevel.ERROR THEN { RETURN ("ERROR") }
+        IF l == LogLevel.FATAL THEN { RETURN ("FATAL") }
+        RETURN ("OFF")
+    }
+
+    METHOD encode(REFERENCE LogRecord record) RETURNS String {
+        DynamicString out := CREATE DynamicString()
+        out->append(record->getEpochMs() INTO String)
+        out->append(" ")
+        out->append(levelName(record->getLevel()))
+        out->append(" [")
+        out->append(record->getLabel())
+        out->append("] ")
+        out->append(record->getMessage())
+        REFERENCE Array[Field] fs =@ record->fieldsRef()
+        int64 n = fs->size()
+        FOR i = 0 UNTIL n {
+            IF fs[i] THEN {
+                REFERENCE Field f =@ $=
+                out->append(" ")
+                out->append(f->getKey())
+                out->append("=")
+                out->append(f->renderText())
+            }
+        }
+        RETURN (out->toString())
+    }
+}

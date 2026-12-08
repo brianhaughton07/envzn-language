@@ -1,0 +1,57 @@
+/*
+ EntryOptions.ev — fills a program's options object from its command line.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// Fills a program's options object from the command line, for a program whose
+/// entry class implements `TaskStarterWithOptions OF T`
+/// (docs/specifications-drafted/program-entry-design.md §7). It is written once,
+/// here, so neither backend renders the parsing, `--help` or the usage error: the
+/// entry the compiler generates creates the options object, calls `fill`, and
+/// passes the object to `start` only when `fill` says to go on.
+///
+/// The answer is the exit code the program should end with, or -1 to go on:
+///   -1  the options are loaded; call `start(options)`
+///    0  `--help` or `-h`: the usage was printed
+///    2  the command line was wrong: the problem and the usage went to stderr
+TEMPLATE: GIVEN TYPE T IS TaskStarterOptions:
+FINAL CLASS EntryOptions[T] {
+
+    INIT() { }
+
+    MODIFY METHOD fill(REFERENCE String[] argv, MUTABLE REFERENCE T options) RETURNS int32 {
+        CommandLineArguments args := CREATE CommandLineArguments(argv)
+        options->describe(args)
+        IF args->parse() THEN {
+            IF args->helpRequested() THEN {
+                $? := Stdio->print(args->usage())
+                RETURN (0)
+            }
+        }
+        ELSE {
+            usageError($ERR_MESSAGE, args)
+            RETURN (2)
+        }
+        STATUS loaded = options->load(args)
+        MATCH loaded {
+            WHEN SUCCESS: { }
+            WHEN PARTIAL_SUCCESS(msg): { }
+            WHEN FAILURE(msg): {
+                usageError(msg, args)
+                RETURN (2)
+            }
+        }
+        RETURN (-1)
+    }
+
+    // The problem, then the usage, both on stderr: a script reading stdout sees nothing.
+    PRIVATE METHOD usageError(REFERENCE String message, REFERENCE CommandLineArguments args) {
+        $? := Stdio->printlineErr(("error: $1")->format(message))
+        $? := Stdio->printErr(args->usage())
+    }
+}

@@ -1,0 +1,132 @@
+// HttpProtocol.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// HTTP/1.1 over one connection (design §7.1). serve() is a plain METHOD and
+// every piece of per-connection state is a local (§2.1): the RequestReader,
+// the keep-alive decision. The loop: read a request under the limits →
+// `100 Continue` when the client asks → route (exact, then prefix; 404,
+// 405 + Allow) → the handler → write → keep the connection alive unless the
+// request said `Connection: close`, it was HTTP/1.0 without keep-alive, the
+// handler set `Connection: close`, the framing failed, or the server is
+// draining (control->isDraining(): the request in hand is finished and
+// answered with `Connection: close`). Malformed → 400, oversized → 413 /
+// 431, each followed by a close. Requests on one connection are answered in
+// order.
+//
+// The router is this connection's own clone (HttpServer.newProtocol), so a
+// handler may be called here without locking anything another connection
+// holds.
+CLASS HttpProtocol IMPLEMENTS Protocol {
+    PRIVATE Router routes
+    PRIVATE int64 maxBodyBytes
+
+    // routes is this connection's own Router; a body over maxBodyBytes is a 413.
+    INIT(Router routes, int64 maxBodyBytes) {
+        .routes := routes
+        .maxBodyBytes = maxBodyBytes
+    }
+
+    // One request after another until a close; every read is bounded by the
+    // connection's I/O timeout, which Server set on the descriptor.
+    METHOD serve(REFERENCE Connection c, REFERENCE ServerControl control) RETURNS STATUS {
+        RequestReader reader := CREATE RequestReader(.maxBodyBytes)
+        boolean open = TRUE
+        WHILE open DO {
+            IF NOT awaitRequest(c, reader, control) THEN { RETURN (SUCCESS) }
+            IF reader->hasFailed() THEN {
+                refuse(c, reader->errorStatus())
+                RETURN (SUCCESS)
+            }
+            IF reader->takeRequest() THEN {
+                HttpRequest request := $RETURNED
+                open = answer(c, request, control)
+            }
+            ELSE { open = FALSE }
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Reads until the reader holds a whole request or has failed: TRUE then.
+    // FALSE when the connection ended quietly — EOF or a timeout between
+    // requests, or a drain with nothing in hand. A request cut off part-way
+    // leaves the reader failed (400), so TRUE.
+    PRIVATE METHOD awaitRequest(REFERENCE Connection c, MUTABLE REFERENCE RequestReader reader, REFERENCE ServerControl control) RETURNS boolean {
+        WHILE (NOT reader->hasRequest()) AND (NOT reader->hasFailed()) DO {
+            IF reader->needsContinue() THEN {
+                binary[] interim := bytesOf(ResponseWriter.continueBytes())
+                IF c->send(interim) THEN { reader->noteContinueSent() }
+                ELSE { RETURN (FALSE) }
+            }
+            IF (NOT reader->hasPartial()) AND control->isDraining() THEN { RETURN (FALSE) }
+            // EOF (an empty piece) or a failed read: quiet between requests,
+            // a 400 when a request is part-way in.
+            boolean ended = TRUE
+            IF c->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                IF piece->size() > 0 THEN {
+                    reader->feed(piece)
+                    ended = FALSE
+                }
+            }
+            IF ended THEN {
+                IF NOT reader->hasPartial() THEN { RETURN (FALSE) }
+                reader->finish()
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    // Routes and answers one request; TRUE when the connection stays open.
+    PRIVATE METHOD answer(REFERENCE Connection c, REFERENCE HttpRequest request, REFERENCE ServerControl control) RETURNS boolean {
+        HttpResponse response := .routes->dispatch(request)
+        String said := HttpBytes.asciiLower(response->getHeaderValue("Connection"))
+        boolean handlerCloses = said->contains("close")
+        boolean draining = control->isDraining() OR control->stopRequested()
+        boolean closing = ((NOT request->wantsKeepAlive()) OR handlerCloses) OR draining
+        ByteBuffer encoded := ResponseWriter.encode(response, closing)
+        // A HEAD answer is the head alone; its Content-Length still says what a GET would carry.
+        IF request->getMethod() == HttpMethod.HEAD THEN {
+            ByteBuffer body := response->getBody()
+            encoded := encoded->subBuffer(0, encoded->size() - body->size())
+        }
+        IF c->send(bytesOf(encoded)) THEN { RETURN (NOT closing) }
+        RETURN (FALSE)
+    }
+
+    // A framing error: its status with Connection: close, then whatever the
+    // peer is still sending is read and dropped for a moment, so the close
+    // does not reset the connection before the answer is read.
+    PRIVATE METHOD refuse(REFERENCE Connection c, int32 status) {
+        HttpResponse response := ResponseWriter.statusResponse(status, reasonFor(status))
+        IF c->send(bytesOf(ResponseWriter.encode(response, TRUE))) THEN {
+            int32 rounds = 0
+            WHILE (rounds < 20) AND c->waitReadable(50) DO {
+                rounds = rounds + 1
+                IF c->receiveSome() THEN {
+                    ByteBuffer piece := $RETURNED
+                    IF piece->size() == 0 THEN { RETURN }
+                }
+                ELSE { RETURN }
+            }
+        }
+    }
+
+    // The reason phrase for the statuses refuse() sends; 400 is the default.
+    PRIVATE METHOD reasonFor(int32 status) RETURNS String {
+        IF status == 413 THEN { RETURN ("Content Too Large") }
+        IF status == 431 THEN { RETURN ("Request Header Fields Too Large") }
+        RETURN ("Bad Request")
+    }
+
+    // The buffer's bytes as the array Connection.send takes.
+    PRIVATE METHOD bytesOf(REFERENCE ByteBuffer b) RETURNS binary[] {
+        binary[] bytes := CREATE(b->size())
+        FOR i = 0 UNTIL b->size() { bytes[bytes.length] = b[i] }
+        RETURN (bytes)
+    }
+}

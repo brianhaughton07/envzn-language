@@ -1,0 +1,122 @@
+// HttpBytes.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The byte helpers both HTTP readers share (design §7.1): CR LF search, the
+// header-line split and ASCII case folding over a received byte run. Request
+// and response framing are the same grammar from opposite ends, so the
+// helpers live once, here.
+//
+// Positions are int64; a search that finds nothing returns -1.
+NAMESPACE HttpBytes {
+
+    // First index >= from of `target` within [from, stop); -1 if absent.
+    METHOD indexOfByte(REFERENCE DynamicByteBuffer bytes, binary target, int64 from, int64 stop) RETURNS int64 {
+        int64 i = from
+        WHILE i < stop DO {
+            IF bytes[i] == target THEN { RETURN (i) }
+            i = i + 1
+        }
+        RETURN (-1)
+    }
+
+    // First index >= from of a CR LF pair; -1 if absent.
+    METHOD indexOfCrlf(REFERENCE DynamicByteBuffer bytes, int64 from) RETURNS int64 {
+        int64 limit = bytes->size() - 1
+        int64 i = from
+        WHILE i < limit DO {
+            IF (bytes[i] == 0x0D) AND (bytes[i + 1] == 0x0A) THEN { RETURN (i) }
+            i = i + 1
+        }
+        RETURN (-1)
+    }
+
+    // First index >= from of a CR LF CR LF run; -1 if absent.
+    METHOD indexOfCrlfCrlf(REFERENCE DynamicByteBuffer bytes, int64 from) RETURNS int64 {
+        int64 limit = bytes->size() - 3
+        int64 i = from
+        WHILE i < limit DO {
+            IF (((bytes[i] == 0x0D) AND (bytes[i + 1] == 0x0A)) AND (bytes[i + 2] == 0x0D)) AND (bytes[i + 3] == 0x0A) THEN {
+                RETURN (i)
+            }
+            i = i + 1
+        }
+        RETURN (-1)
+    }
+
+    // The header line in [lineStart, lineEnd) split at its first colon, the
+    // value trimmed; FAILURE when the line has no colon.
+    METHOD splitHeader(REFERENCE DynamicByteBuffer bytes, int64 lineStart, int64 lineEnd) RETURNS (HttpHeader h | STATUS s) {
+        int64 colon = indexOfByte(bytes, 0x3A, lineStart, lineEnd)
+        IF colon < 0 THEN {
+            s = FAILURE("header line has no colon")
+            RETURN (s)
+        }
+        String key := asciiRange(bytes, lineStart, colon)
+        String value := asciiRange(bytes, colon + 1, lineEnd)
+        h := CREATE HttpHeader(key, value->trim())
+        RETURN (h)
+    }
+
+    // Leading hex digits in [start, end) as a chunk size; stops at the first
+    // non-hex byte (a `;` chunk extension). -1 when there is no digit.
+    METHOD parseHexSize(REFERENCE DynamicByteBuffer bytes, int64 start, int64 end) RETURNS int64 {
+        int64 size = 0
+        boolean any = FALSE
+        int64 i = start
+        WHILE i < end DO {
+            // An octet is not a number (I.D.i): read it as one, stated.
+            int64 c = bytes[i] INTO int64
+            int64 digit = -1
+            IF (c >= 48) AND (c <= 57) THEN { digit = c - 48 }
+            ELSE IF (c >= 65) AND (c <= 70) THEN { digit = (c - 65) + 10 }
+            ELSE IF (c >= 97) AND (c <= 102) THEN { digit = (c - 97) + 10 }
+            IF digit < 0 THEN { BREAK }
+            // Sixteen hex digits would overflow int64: no real chunk is that big.
+            IF size > 576460752303423487 THEN { RETURN (-1) }
+            size = (size * 16) + digit
+            any = TRUE
+            i = i + 1
+        }
+        IF NOT any THEN { RETURN (-1) }
+        RETURN (size)
+    }
+
+    // The bytes of [start, end) as a String, one ASCII byte per character.
+    METHOD asciiRange(REFERENCE DynamicByteBuffer bytes, int64 start, int64 end) RETURNS String {
+        DynamicString acc := CREATE()
+        int64 i = start
+        WHILE i < end DO {
+            char32 c = bytes[i] INTO char32
+            acc->append(c)
+            i = i + 1
+        }
+        RETURN (acc->toString())
+    }
+
+    // s with A-Z folded to a-z; every other character unchanged.
+    METHOD asciiLower(REFERENCE String s) RETURNS String {
+        DynamicString acc := CREATE()
+        int64 n = s->length()
+        int64 i = 0
+        WHILE i < n DO {
+            int32 c = s[i] INTO int32
+            IF (c >= 65) AND (c <= 90) THEN { c = c + 32 }
+            acc->append(c INTO char32)
+            i = i + 1
+        }
+        RETURN (acc->toString())
+    }
+
+    // a and b equal once A-Z are folded (header names are case-insensitive).
+    METHOD equalsIgnoreCase(REFERENCE String a, REFERENCE String b) RETURNS boolean {
+        IF a->length() != b->length() THEN { RETURN (FALSE) }
+        String la := asciiLower(a)
+        String lb := asciiLower(b)
+        RETURN (la->equals(lb))
+    }
+}

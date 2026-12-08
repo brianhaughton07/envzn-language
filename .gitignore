@@ -1,0 +1,61 @@
+# .gitignore — Envzn
+#
+# The Data Science Group, LLC (c) 2026
+# Designed and Authored by Brian Haughton
+# SPDX-License-Identifier: MIT
+#
+# This repository is a DERIVED VIEW: every file in it is generated from the
+# authoring tree by public-sync.sh, and nothing here is edited in place. So this
+# file has one job — keep a BUILD from polluting the checkout.
+#
+# That job matters more here than in most repositories, because Envzn ships no
+# binaries at all. Everything you clone is source. The moment you run
+# `./install2.sh` the tree fills with emitted C++, object files, libraries and
+# executables, and without this file `git status` becomes unreadable and a
+# single `git add -A` would commit a compiled toolchain into a source-only
+# repository.
+
+# ── Emitted build output ─────────────────────────────────────────────────────
+# Every module writes its own build/ beside its sources: the generated .cpp and
+# .hpp, the .o files, the library or executable, and the build plan that
+# records how they were made.
+build/
+
+# Staged shared libraries. `make install` copies each module's library here, and
+# the compiler resolves the kernel by walking up from bin/ to find it.
+lib/
+
+# The package manager is BUILT, then copied beside the compiler it was built by.
+bin/epm
+
+# ── Machine-specific, never authored ─────────────────────────────────────────
+# platform.mk records this computer's toolchain paths and is rendered by
+# install.sh from epm/build-config.json; install-env.sh records what install.sh
+# found, for install2.sh to read. Both describe one machine and belong to none
+# other. (Anchored with a leading slash so it cannot shadow a module's build/.)
+/build/
+
+# ── Per-module build droppings ───────────────────────────────────────────────
+# A compiler log, written beside the sources it describes. It carries absolute
+# paths into whatever tree produced it.
+.ev_build.log
+
+# What evc emitted and what it needs. Derived, regenerated on every build.
+module_plan.json
+
+# Build provenance: the version stamp and its counter. Generated, never tracked,
+# so that a build never dirties the tree that produced it.
+buildinfo.json
+.buildno
+
+# Compiled objects and dependency files, wherever a native sibling is built.
+*.o
+*.d
+*.dylib
+*.so
+*.a
+
+# ── Editors and platforms ────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+.DS_Store

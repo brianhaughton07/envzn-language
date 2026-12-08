@@ -1,0 +1,70 @@
+// EpmOptions.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+/// epm's command line, as one flat set of fields. The manifest's `entrypoint`
+/// block gives each its help, alias and positional role, and says which commands
+/// take it; the compiler writes the parsing from that (program-entry design §3,
+/// §3b). A field is read only under a command that lists it, so one field serves
+/// every command that takes the same thing (`folder`).
+CLASS EpmOptions IMPLEMENTS TaskStarterOptions {
+    EpmCommand command
+
+    // build
+    boolean verbose
+    boolean force
+    boolean noInline
+    boolean quiet
+    int64 jobs
+    boolean dev
+    boolean prod
+    boolean optimized
+    boolean explain
+    boolean debug
+    boolean profiler
+    // `--emit=cxx|llvm`: which emitter evc renders with; also read by `plan`.
+    // One emitter per build, kernel included (design §19, LLVM L3).
+    EmitTarget emit
+    // `--entry <Class>`: a single `.ev` file has no manifest, so its entry class is
+    // named here, never inferred (gh #386); a module's comes from its manifest.
+    String entry
+    INTERNAL String[] targets
+
+    // plan
+    boolean execute
+    String profile
+
+    // clean
+    String subject
+    boolean cache
+
+    // add, new, remove
+    String package
+    String path
+    String name
+    boolean library
+
+    // every command that works on one module
+    String folder
+
+    // package
+    PackageFormat format
+    boolean json
+
+    // externals
+    boolean verify
+
+    // selftest: the hook's name, then its words
+    INTERNAL String[] words
+
+    INIT() {
+        .command = EpmCommand.epmBUILD
+        .jobs = 1
+        .emit = EmitTarget.cxx
+        .format = PackageFormat.tarball
+    }
+}

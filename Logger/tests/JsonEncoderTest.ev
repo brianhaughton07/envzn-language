@@ -1,0 +1,71 @@
+// JsonEncoderTest.ev — the jsonEncoderSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// jsonEncoderSmoke / Main.ev — JsonEncoder + LogValue.renderJson coverage.
+//
+// Encodes one LogRecord carrying mixed-type fields and asserts the JSON line:
+//   - string values are quoted + escaped (a literal `"` in the msg → \")
+//   - integer values are bare (unquoted)
+//   - boolean renders lowercase true/false (unquoted)
+//   - an empty value renders as null
+//   - the whole record is a single line (no embedded newline)
+//
+// Expected output: `jsonEncoderSmoke ok`
+//
+// Merged into Logger/tests from smokes_archived/jsonEncoderSmoke as JsonEncoderTest.
+
+MODULE LoggerTest
+
+CLASS JsonEncoderTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        // ── build a record with one field of each value kind ──
+        Logger::LogValue uv := CREATE Logger::LogValue("alice")
+        Logger::Field    uf := CREATE Logger::Field("user", uv)
+
+        int64 port = 8080
+        Logger::LogValue pv := CREATE Logger::LogValue(port)
+        Logger::Field    pf := CREATE Logger::Field("port", pv)
+
+        boolean flag = TRUE
+        Logger::LogValue bv := CREATE Logger::LogValue(flag)
+        Logger::Field    okf := CREATE Logger::Field("ok", bv)
+
+        Logger::LogValue emptyVal := CREATE Logger::LogValue()
+        Logger::Field    mf := CREATE Logger::Field("missing", emptyVal)
+
+        Array[Logger::Field] fields := CREATE Array[Logger::Field]()
+        $? := fields->append(uf)
+        $? := fields->append(pf)
+        $? := fields->append(okf)
+        $? := fields->append(mf)
+
+        // msg contains a quote — must come back escaped as \"
+        Logger::LogRecord rec := CREATE Logger::LogRecord(
+            Logger::LogLevel.INFO, "he said \"hi\"", "api", 1234, fields)
+
+        Logger::JsonEncoder je := CREATE Logger::JsonEncoder()
+        String json := je->encode(rec)
+        printline(json)
+
+        r->beginSection("fixed header fields")
+        r->expectBool("time is a bare number",  json->contains("\"time\":1234"), TRUE)
+        r->expectBool("level is a quoted string", json->contains("\"level\":\"INFO\""), TRUE)
+        r->expectBool("label present",            json->contains("\"label\":\"api\""), TRUE)
+        r->expectBool("opens as a JSON object",   json->contains("{\"time\":"), TRUE)
+
+        r->beginSection("typed field values")
+        r->expectBool("string field quoted",   json->contains("\"user\":\"alice\""), TRUE)
+        r->expectBool("int field is bare",      json->contains("\"port\":8080"), TRUE)
+        r->expectBool("bool is lowercase true", json->contains("\"ok\":true"), TRUE)
+        r->expectBool("empty value is null",    json->contains("\"missing\":null"), TRUE)
+
+        r->beginSection("escaping + single line")
+        r->expectBool("quote in msg escaped to \\\"", json->contains("\\\"hi\\\""), TRUE)
+        r->expectBool("no embedded newline", json->contains("\n"), FALSE)
+    }
+}

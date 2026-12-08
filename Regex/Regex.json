@@ -1,0 +1,26 @@
+{
+  "name": "Regex",
+  "version": "1.0.3+1e",
+  "target": "shared_library",
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "regex_native.h"
+    ]
+  },
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "pcre2",
+      "version": ">=10.30",
+      "link": "library",
+      "form": "shared",
+      "libraries": [
+        "pcre2-8"
+      ],
+      "headers": [
+        "pcre2.h"
+      ]
+    }
+  ]
+}

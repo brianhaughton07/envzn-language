@@ -1,0 +1,88 @@
+// HttpServerJob.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::HttpServer
+ALIAS Networking::SecureHttpServer
+ALIAS Networking::Router
+ALIAS Networking::HttpMethod
+ALIAS Networking::ServerControl
+ALIAS Networking::TlsContext
+
+// Runs an HttpServer (or a SecureHttpServer) on a pool worker, so the test's
+// main thread can be its client and stop it — RunServerJob's shape (X7). The
+// server and its routes are LOCALS of start(): start() is non-MODIFY and
+// run() and the setters are MODIFY (§2.1). It listens on 127.0.0.1, port 0;
+// reads and writes are bounded at 2 s.
+//
+// Routes: GET /hello → "hello"; POST /echo → the body; GET /close → "bye"
+// with Connection: close; GET /slow → "slow" after 300 ms; GET /count → the
+// shared tally's new total; GET /hop → 302 to https://127.0.0.1:<port>/hello.
+CLASS HttpServerJob IMPLEMENTS TaskStarter {
+    PRIVATE boolean secure
+    PRIVATE int64 maxBody
+    PRIVATE SHARED MUTABLE REFERENCE ServerControl control
+    PRIVATE SHARED MUTABLE REFERENCE HookLog log
+    PRIVATE SHARED MUTABLE REFERENCE RequestTally tally
+
+    INIT(boolean overTls, int64 maxBodyBytes, MUTABLE REFERENCE ServerControl k, MUTABLE REFERENCE HookLog l, MUTABLE REFERENCE RequestTally t) {
+        .secure = overTls
+        .maxBody = maxBodyBytes
+        .control =@ k
+        .log =@ l
+        .tally =@ t
+    }
+
+    // On its pool worker: serve until stopped, then tell the log the job ended.
+    METHOD start() RETURNS STATUS {
+        STATUS result = serve()
+        .log->noteFinished()
+        RETURN (result)
+    }
+
+    // The route table the class comment lists; /count shares the test's tally.
+    METHOD routes() RETURNS Router {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/hello", CREATE TagHandler("hello"))
+        routes->add(HttpMethod.POST, "/echo", CREATE EchoBodyHandler())
+        routes->add(HttpMethod.GET, "/close", CREATE CloseHandler())
+        routes->add(HttpMethod.GET, "/slow", CREATE SlowHandler())
+        routes->add(HttpMethod.GET, "/count", CREATE CountingHandler(.tally))
+        routes->add(HttpMethod.GET, "/hop", CREATE RedirectHandler())
+        RETURN (routes)
+    }
+
+    // Builds the plain or TLS server as a local, configures it, and runs it.
+    METHOD serve() RETURNS STATUS {
+        IF .secure THEN {
+            TlsContext tls := CREATE TlsContext()
+            IF tls->loadServer(TestCerts.chainPem(), TestCerts.keyPem()) THEN { }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+            SecureHttpServer secureServer := CREATE SecureHttpServer(tls, routes())
+            secureServer->setMaxBodyBytes(.maxBody)
+            secureServer->setWorkers(4, 16)
+            secureServer->setTimeouts(2000, 100)
+            secureServer->listenOn("127.0.0.1", 0)
+            HttpServerRunner secureRunner := CREATE HttpServerRunner(secureServer, .control)
+            RETURN (secureRunner->outcome())
+        }
+        // Configured here, not in a shared runIt(MUTABLE REFERENCE Server):
+        // an HttpServer passed as a Networking::Server reference is accepted
+        // but emitted without the conversion (clang: no known conversion
+        // from 'Networking::HttpServer *' to 'Networking::Server *'). gh #538
+        // records the gap for a CREATE argument and finds a plain method call
+        // fine within one module; recheck this cross-module case when #538
+        // and #516 are fixed.
+        HttpServer plainServer := CREATE HttpServer(routes())
+        plainServer->setMaxBodyBytes(.maxBody)
+        plainServer->setWorkers(4, 16)
+        plainServer->setTimeouts(2000, 100)
+        plainServer->listenOn("127.0.0.1", 0)
+        HttpServerRunner plainRunner := CREATE HttpServerRunner(plainServer, .control)
+        RETURN (plainRunner->outcome())
+    }
+}

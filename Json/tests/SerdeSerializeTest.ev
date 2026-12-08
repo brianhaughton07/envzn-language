@@ -1,0 +1,88 @@
+// SerdeSerializeTest.ev — the serdeSerializeSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeSerializeSmoke — serde 3D.1: the compiler SYNTHESIZES `serialize()`.
+//
+// SerdeSerializePerson declares no serialize() anywhere. Because it is NAMED at a serialization
+// site (derive-by-use, I.P.a), the compiler synthesizes the codec as EvIR nodes:
+// beginObject -> putKey + put* per non-DERIVED field -> endObject.
+//
+// The DERIVED field must NOT appear in the output (I.P.d) — that is the assertion
+// that proves the codec is reading the field table rather than dumping the object.
+//
+// Merged into Json/tests from smokes_archived/serdeSerializeSmoke as SerdeSerializeTest.
+
+MODULE JsonTest
+
+CLASS SerdeSerializeTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3D.1 — synthesized serialize() + toJson()")
+
+        number age = 36
+        SerdeSerializePerson p := CREATE SerdeSerializePerson("Ada", age, TRUE)
+
+        // Bug #292: the sink is bound through an interface-typed local, then the
+        // concrete type is recovered — a plain interface param cannot take a
+        // concrete argument yet. Delete the dance when #45 lands.
+        Serializer w := CREATE Json::JsonWriter()
+        STATUS st = p->serialize(w)
+        IF st IS FAILURE THEN {
+            r->fail("serialize", "the synthesized codec returned FAILURE")
+        }
+        ELSE {
+            Json::JsonWriter jw := w
+            r->expectString("synthesized JSON (DERIVED field absent)",
+                            jw->result(),
+                            "{\"name\":\"Ada\",\"age\":36,\"member\":true}")
+        }
+
+        // 3D.1b — the synthesized `toJson()` FACADE: one line, pipe-XOR. It drives
+        // the type's own synthesized serialize() into a JsonWriter and hands back
+        // the text, so the developer never names a sink at all.
+        IF Json::Codec.serialize(p) THEN {
+            String text := $=
+            r->expectString("synthesized toJson()", text,
+                            "{\"name\":\"Ada\",\"age\":36,\"member\":true}")
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized facade returned FAILURE")
+        }
+
+        // ── 3D.2 — RECONSTRUCT ────────────────────────────────────────────────
+        // `Codec.parse[SerdeSerializePerson]` drives the shipped JsonReader into a SYNTHESIZED
+        // `Person__Sink` (a Serializer): key -> field by an ->equals() chain, into
+        // a fresh not-yet-sealed instance, then RESTORE seals it and ownership is
+        // handed over. SerdeSerializePerson declares no sink, no injectors and no parse.
+        r->beginSection("3D.2 — synthesized reconstruct")
+
+        IF Json::Codec.parse[SerdeSerializePerson]("{\"name\":\"Grace\",\"age\":45,\"member\":false}") THEN {
+            SerdeSerializePerson q := $=
+            IF Json::Codec.serialize(q) THEN {
+                String got := $=
+                r->expectString("round-trip through the synthesized codec", got,
+                                "{\"name\":\"Grace\",\"age\":45,\"member\":false}")
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[SerdeSerializePerson]", "the synthesized codec returned FAILURE")
+        }
+
+        // A broken invariant from the document: RESTORE rejects it, the partial
+        // instance is freed with the sink (0 leaks), and the FAILURE propagates.
+        IF Json::Codec.parse[SerdeSerializePerson]("{\"name\":\"Bad\",\"age\":-3,\"member\":true}") THEN {
+            r->fail("RESTORE", "expected FAILURE on a negative age")
+        }
+        ELSE {
+            r->pass("RESTORE rejects a broken invariant from the document")
+        }
+    }
+}

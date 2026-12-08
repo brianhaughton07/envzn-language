@@ -1,0 +1,34 @@
+// SecureWebSocketServer.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// WebSocketServer over TLS (design §5.1): the same protocol, a server-role
+// TlsContext's transport underneath.
+//
+// DEVIATION (gh #519): the design has SecureWebSocketServer EXTENDS
+// SecureServer, whose INIT(TlsContext) would be reached by passing the owning
+// parameter on — which emits a copy of the handle (clang: call to deleted
+// constructor of '_ev_unique<TlsContext>'). So, as SecureHttpServer does, it
+// extends Server and builds the transport inside SUPER(CREATE …). Back onto
+// SecureServer when #519 is fixed.
+CLASS SecureWebSocketServer EXTENDS Server {
+    PRIVATE WebSocketHandlerFactory factory
+    PRIVATE WebSocketOptions options
+
+    INIT(TlsContext tls, WebSocketHandlerFactory f, WebSocketOptions o) {
+        SUPER(CREATE TlsTransport(tls))
+        .factory := f
+        .options := o
+    }
+
+    // Accept thread: a WebSocketProtocol over this connection's own clone of
+    // the factory and options; the factory's SHARED state is shared, not copied.
+    PROTECTED METHOD newProtocol() RETURNS Protocol {
+        Protocol p := CREATE WebSocketProtocol(.factory->clone(), .options->clone())
+        RETURN (p)
+    }
+}

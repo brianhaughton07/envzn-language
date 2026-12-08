@@ -1,0 +1,14 @@
+{
+  "name": "LoggerTest",
+  "version": "0.1.0",
+  "target": "executable",
+  "entrypoint": "LoggerTest::Main::start",
+  "dependencies": [
+    {
+      "name": "Logger", "path": "../"
+    },
+    {
+      "name": "evTest", "path": "../../evTest"
+    }
+  ]
+}

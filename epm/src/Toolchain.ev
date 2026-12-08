@@ -1,0 +1,359 @@
+// Toolchain.ev — the toolchain and flag POLICY, read from `evbuild`.
+//
+// Phase 4 (read side). The plan says WHAT to build; this says HOW. The two are
+// deliberately separate: `module_plan.json` carries no `-std=`, no optimization
+// level and no platform branch, and this carries no file list. Together they
+// compose exactly the command line evc issues today.
+//
+// The values come from `epm/build-config.json` — AUTHORED, edited by a human for
+// a new machine or a Linux port — resolved by `epm/tools/evbuild.py`. epm does
+// not reimplement that resolution: the four flag algorithms (anchor, dedupe,
+// deny, expand) each exist because of a specific bug, and a second copy in Envzn
+// would mean fixing the next one twice. epm already shells to python3 on every
+// build to invoke evc, so calling evbuild costs no new dependency.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Toolchain {
+    INTERNAL boolean loaded
+    INTERNAL String profile
+    INTERNAL String cc
+    INTERNAL String cxx
+    INTERNAL String platform
+    INTERNAL String libPrefix
+    INTERNAL String libExt
+    INTERNAL String ld
+    INTERNAL String trackName     // the clang track, e.g. "llvm-22" — the [tool] line names it
+    INTERNAL String cxxVer        // `cxx`'s version as evbuild probed it, e.g. "22.1.8"
+    INTERNAL String ldVer         // the pinned linker's version, e.g. "ld-27037"
+    INTERNAL String[] cflags
+    INTERNAL String[] cxxflags
+    INTERNAL String[] objflags
+    INTERNAL String[] llflags
+    INTERNAL String[] sonameArgs
+    INTERNAL String[] mainStackArgs
+    INTERNAL int64 stackBytes
+    INTERNAL String lastError
+    // The package side (P1b step 1b.4), filled by loadPackage from `evbuild package-config`.
+    INTERNAL String hostTargetName
+    INTERNAL String deployTarget
+    INTERNAL String[] pkgRpathArgs
+    INTERNAL String[] deployArgs
+    INTERNAL String[] shaCmd
+    INTERNAL String[] linkTableCmd
+    INTERNAL String stripTool
+    INTERNAL String installNameTool
+    INTERNAL String otoolTool
+    INTERNAL String codesignTool
+    INTERNAL String brewPrefixPath
+    INTERNAL String[] formulaNames      // runtimeFormulas, as two parallel lists
+    INTERNAL String[] formulaPackages
+
+    INIT() {
+        .loaded = FALSE
+        .profile := ""
+        .cc := ""
+        .cxx := ""
+        .platform := ""
+        .libPrefix := ""
+        .libExt := ""
+        .ld := ""
+        .trackName := ""
+        .cxxVer := ""
+        .ldVer := ""
+        .stackBytes = 0
+        .lastError := ""
+        .hostTargetName := ""
+        .deployTarget := ""
+        .stripTool := ""
+        .installNameTool := ""
+        .otoolTool := ""
+        .codesignTool := ""
+        .brewPrefixPath := ""
+    }
+
+    METHOD isLoaded()  RETURNS boolean { RETURN (.loaded) }
+    METHOD error()     RETURNS String  { RETURN (DUPLICATE .lastError) }
+    METHOD profileName() RETURNS String { RETURN (DUPLICATE .profile) }
+    METHOD ccPath()    RETURNS String  { RETURN (DUPLICATE .cc) }
+    METHOD cxxPath()   RETURNS String  { RETURN (DUPLICATE .cxx) }
+    METHOD libraryExt() RETURNS String { RETURN (DUPLICATE .libExt) }
+    /// The three toolchain facts the `[tool]` line prints (design §23.3), as
+    /// evbuild reported them. "" when `load` has not run or evbuild left one out;
+    /// the caller decides how an unread value prints.
+    METHOD track()      RETURNS String { RETURN (DUPLICATE .trackName) }
+    METHOD cxxVersion() RETURNS String { RETURN (DUPLICATE .cxxVer) }
+    METHOD ldVersion()  RETURNS String { RETURN (DUPLICATE .ldVer) }
+    /// "darwin" or "linux", as evbuild decided it. epm never asks the host itself:
+    /// the platform is whichever `platformOverrides` block evbuild applied.
+    METHOD platformName() RETURNS String { RETURN (DUPLICATE .platform) }
+    /// A module's shared-library FILE name, `<prefix><name>.<ext>`, from
+    /// build-config.json's `platform.sharedLib`. No extension is written anywhere
+    /// in epm: it is `libENVZN.dylib` on a Mac and `libENVZN.so` on Linux only
+    /// because the config says so.
+    METHOD libraryFile(REFERENCE String moduleName) RETURNS String {
+        RETURN (("$1$2.$3")->format(.libPrefix, moduleName, .libExt))
+    }
+    /// The PINNED linker. Resolved by evbuild via `xcrun -f ld`, never taken from
+    /// PATH: a clang with no pinned toolchain links with whatever `ld` comes
+    /// first, and on this machine that is Anaconda's ld64-530 (2022), which
+    /// cannot parse the DWARF 5 both current clangs emit — so `-g` silently
+    /// yields a binary whose debug info the system linker discards.
+    METHOD ldPath() RETURNS String { RETURN (DUPLICATE .ld) }
+
+    /// Locate `epm/tools/evbuild.py`. Mirrors `Builder.findCompilerScript`:
+    /// anchor on EPM'S OWN LOCATION, never on the module being built — a user's
+    /// project lives anywhere, and anchoring on it walks up to / and finds
+    /// nothing.
+    METHOD findEvbuild(REFERENCE String selfPath) RETURNS (String scriptPath) {
+        scriptPath = ""
+        IF (System->getenv("EV_EVBUILD")) THEN {
+            String e := $=
+            Path ep := CREATE(e)
+            IF ep->exists() THEN {
+                scriptPath := e->clone()
+                RETURN (scriptPath)
+            }
+        }
+        IF selfPath->length() == 0 THEN { RETURN (scriptPath) }
+        Path self := CREATE(selfPath)
+        Path dir := self->parent()
+        // Installed: bin/epm -> <root>/epm/tools/evbuild.py, one level up.
+        // Dev tree:  epm/build/epm -> <root>/epm/tools/evbuild.py, two up.
+        int64 hops = 0
+        WHILE hops < 4 DO {
+            Path cand := dir->join("epm")->join("tools")->join("evbuild.py")
+            IF cand->exists() THEN {
+                scriptPath := cand->toString()
+                RETURN (scriptPath)
+            }
+            dir := dir->parent()
+            hops = hops + 1
+        }
+        RETURN (scriptPath)
+    }
+
+    /// Ask for the main-thread stack size to be substituted (M5.D). Call before
+    /// `load`, with the plan's `threadStackBytes()`; 0 asks for nothing.
+    MODIFY METHOD wantMainStack(int64 bytes) {
+        .stackBytes = bytes
+    }
+
+    /// Run `evbuild config --json` and take the resolved toolchain from it.
+    ///
+    /// `libName` is the MODULE name, or "" when no soname is wanted. evbuild turns
+    /// it into the platform's file name and substitutes it into `sonameArgs`.
+    MODIFY METHOD load(REFERENCE String selfPath, REFERENCE String profileWanted, REFERENCE String libName) RETURNS boolean {
+        String script := findEvbuild(selfPath)
+        IF script->length() == 0 THEN {
+            .lastError := "epm: cannot find epm/tools/evbuild.py (set $EV_EVBUILD)"
+            RETURN (FALSE)
+        }
+        String[] args
+        args[args.length] := script->clone()
+        args[args.length] := "config"
+        args[args.length] := "--json"
+        IF profileWanted->length() > 0 THEN {
+            args[args.length] := "--profile"
+            args[args.length] := profileWanted->clone()
+        }
+        IF libName->length() > 0 THEN {
+            args[args.length] := "--lib-name"
+            args[args.length] := libName->clone()
+        }
+        IF .stackBytes > 0 THEN {
+            args[args.length] := "--stack-bytes"
+            args[args.length] := (.stackBytes INTO String)
+        }
+        ProcessResult r = Process->run("python3", args)
+        IF r.exitCode != 0 THEN {
+            .lastError := ("epm: evbuild failed ($1): $2")->format(r.exitCode, r.err)
+            RETURN (FALSE)
+        }
+        JsonParser j := CREATE()
+        JsonValue root := j->parse(r.out)
+        FOR i = 0 UNTIL root.fieldNames.length {
+            REFERENCE String fn =@ root.fieldNames[i]
+            IF fn->equals("profile") THEN { .profile := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("cc") THEN { .cc := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("cxx") THEN { .cxx := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("libExt") THEN { .libExt := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("libPrefix") THEN { .libPrefix := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("platform") THEN { .platform := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("ld") THEN { .ld := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("track") THEN { .trackName := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("cxxVersion") THEN { .cxxVer := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("ldVersion") THEN { .ldVer := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("cflags") THEN { readStrings(root.fieldValues[i], .cflags) }
+            ELSE IF fn->equals("cxxflags") THEN { readStrings(root.fieldValues[i], .cxxflags) }
+            ELSE IF fn->equals("objflags") THEN { readStrings(root.fieldValues[i], .objflags) }
+            ELSE IF fn->equals("llflags") THEN { readStrings(root.fieldValues[i], .llflags) }
+            ELSE IF fn->equals("sonameArgs") THEN { readStrings(root.fieldValues[i], .sonameArgs) }
+            ELSE IF fn->equals("mainStackArgs") THEN { readStrings(root.fieldValues[i], .mainStackArgs) }
+        }
+        .loaded = TRUE
+        RETURN (TRUE)
+    }
+
+    /// Run `evbuild package-config --json` and take what `epm package` needs from
+    /// it: the host's target, the relink rpath, the deployment target and its
+    /// compile argument, the SHA and link-table commands, and the Mach-O tools by
+    /// absolute path (`xcrun -f`, never PATH: E20). Its own call, apart from `load`,
+    /// so an ordinary build never pays for the lookups. FALSE with `error()` set
+    /// when evbuild refuses — a platform with no package values, a tool it cannot
+    /// find, a host outside the four targets.
+    MODIFY METHOD loadPackage(REFERENCE String selfPath) RETURNS boolean {
+        String script := findEvbuild(selfPath)
+        IF script->length() == 0 THEN {
+            .lastError := "epm: cannot find epm/tools/evbuild.py (set $EV_EVBUILD)"
+            RETURN (FALSE)
+        }
+        String[] args
+        args[args.length] := script->clone()
+        args[args.length] := "package-config"
+        args[args.length] := "--json"
+        ProcessResult r = Process->run("python3", args)
+        IF r.exitCode != 0 THEN {
+            .lastError := ("epm: evbuild package-config failed: $1")->format(r.err->trim())
+            RETURN (FALSE)
+        }
+        JsonParser j := CREATE()
+        JsonValue root := j->parse(r.out)
+        FOR i = 0 UNTIL root.fieldNames.length {
+            REFERENCE String fn =@ root.fieldNames[i]
+            IF fn->equals("hostTarget") THEN { .hostTargetName := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("deploymentTarget") THEN { .deployTarget := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("rpathArgs") THEN { readStrings(root.fieldValues[i], .pkgRpathArgs) }
+            ELSE IF fn->equals("deploymentArgs") THEN { readStrings(root.fieldValues[i], .deployArgs) }
+            ELSE IF fn->equals("shaCommand") THEN { readStrings(root.fieldValues[i], .shaCmd) }
+            ELSE IF fn->equals("linkTableCommand") THEN { readStrings(root.fieldValues[i], .linkTableCmd) }
+            ELSE IF fn->equals("tools") THEN { readTools(root.fieldValues[i]) }
+            ELSE IF fn->equals("brewPrefix") THEN { .brewPrefixPath := root.fieldValues[i].strVal->clone() }
+            ELSE IF fn->equals("runtimeFormulas") THEN { readFormulas(root.fieldValues[i]) }
+        }
+        RETURN (TRUE)
+    }
+
+    /// The `tools` object: one absolute path per Mach-O tool.
+    PRIVATE MODIFY METHOD readTools(REFERENCE JsonValue tools) {
+        FOR k = 0 UNTIL tools.fieldNames.length {
+            REFERENCE String name =@ tools.fieldNames[k]
+            IF name->equals("strip") THEN { .stripTool := tools.fieldValues[k].strVal->clone() }
+            ELSE IF name->equals("install_name_tool") THEN { .installNameTool := tools.fieldValues[k].strVal->clone() }
+            ELSE IF name->equals("otool") THEN { .otoolTool := tools.fieldValues[k].strVal->clone() }
+            ELSE IF name->equals("codesign") THEN { .codesignTool := tools.fieldValues[k].strVal->clone() }
+        }
+    }
+
+    /// The `runtimeFormulas` object: Homebrew formula → nativeDeps entry.
+    PRIVATE MODIFY METHOD readFormulas(REFERENCE JsonValue formulas) {
+        FOR k = 0 UNTIL formulas.fieldNames.length {
+            .formulaNames[.formulaNames.length] := formulas.fieldNames[k]->clone()
+            .formulaPackages[.formulaPackages.length] := formulas.fieldValues[k].strVal->clone()
+        }
+    }
+
+    /// This target's Homebrew prefix (R1): "/opt/homebrew" on arm64, "/usr/local" on Intel.
+    METHOD brewPrefix() RETURNS String { RETURN (DUPLICATE .brewPrefixPath) }
+    /// The Homebrew formulas a package may link (step 1b.6)…
+    METHOD runtimeFormulaNames() RETURNS String[] { RETURN (copyOf(.formulaNames)) }
+    /// …and, at the same index, the nativeDeps entry each formula belongs to.
+    METHOD runtimeFormulaPackages() RETURNS String[] { RETURN (copyOf(.formulaPackages)) }
+
+    /// The package target this host builds (design §6.1), e.g. "aarch64-apple-darwin".
+    METHOD hostTarget() RETURNS String { RETURN (DUPLICATE .hostTargetName) }
+    /// The oldest macOS a package runs on (R3), for the receipt.
+    METHOD deploymentTarget() RETURNS String { RETURN (DUPLICATE .deployTarget) }
+    /// The rpath every image in a package is relinked with (§6.3).
+    METHOD packageRpathArgs() RETURNS String[] { RETURN (copyOf(.pkgRpathArgs)) }
+    /// The compile and link argument that applies the deployment target (R3), formed by evbuild.
+    METHOD deploymentArgs() RETURNS String[] { RETURN (copyOf(.deployArgs)) }
+    /// The argv that prints a file's SHA-256, the file appended: `shasum -a 256` on macOS.
+    METHOD shaCommand() RETURNS String[] { RETURN (copyOf(.shaCmd)) }
+    /// The argv that lists an image's linked libraries, the image appended: `otool -L` on macOS.
+    METHOD linkTableCommand() RETURNS String[] { RETURN (copyOf(.linkTableCmd)) }
+    /// The Mach-O tools by absolute path, as `xcrun -f` found them (E20).
+    /// `strip`: shrinks an image after its last link.
+    METHOD stripPath() RETURNS String { RETURN (DUPLICATE .stripTool) }
+    /// `install_name_tool`: deletes a library's absolute rpaths.
+    METHOD installNameToolPath() RETURNS String { RETURN (DUPLICATE .installNameTool) }
+    /// `otool`: reads an image's link table and load commands.
+    METHOD otoolPath() RETURNS String { RETURN (DUPLICATE .otoolTool) }
+    /// `codesign`: signs every image, ad hoc.
+    METHOD codesignPath() RETURNS String { RETURN (DUPLICATE .codesignTool) }
+
+    /// A deep copy, so a caller never holds Toolchain's own list.
+    PRIVATE METHOD copyOf(REFERENCE String[] items) RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL items.length { out[out.length] := items[i]->clone() }
+        RETURN (out)
+    }
+
+    PRIVATE METHOD readStrings(REFERENCE JsonValue arr, MUTABLE REFERENCE String[] out) {
+        int64 itemsLen = arr.items->size()
+        FOR k = 0 UNTIL itemsLen {
+            out[out.length] := arr.items[k].strVal->clone()
+        }
+    }
+
+    /// The compile argv prefix for one unit's language: driver, base flags,
+    /// then the object flags (`-c -fPIC`). Include paths and the source come
+    /// from the plan and are appended by the caller.
+    /// The compiler and its flags for one unit's language.
+    ///
+    /// `ll` returns COMPLETE and does not fall through to the shared objflags,
+    /// which is the whole reason it is a named arm rather than a default. An
+    /// `.ll` handed to the C++ arm compiles to a correct object and exits 0 —
+    /// it does not fail — while silently dropping `-MMD` (unused on IR) and
+    /// overriding the module's target triple with the host's. A wrong answer
+    /// that returns success is the shape worth spending a branch on.
+    METHOD compilePrefix(REFERENCE String lang) RETURNS String[] {
+        String[] out
+        IF lang->equals("ll") THEN {
+            // `cc`, not `cxx`: IR carries no C++ semantics.
+            out[out.length] := DUPLICATE .cc
+            FOR i = 0 UNTIL .llflags.length { out[out.length] := .llflags[i]->clone() }
+            RETURN (out)
+        }
+        IF lang->equals("c") THEN {
+            out[out.length] := DUPLICATE .cc
+            FOR i = 0 UNTIL .cflags.length { out[out.length] := .cflags[i]->clone() }
+        }
+        ELSE {
+            out[out.length] := DUPLICATE .cxx
+            FOR i = 0 UNTIL .cxxflags.length { out[out.length] := .cxxflags[i]->clone() }
+        }
+        FOR i = 0 UNTIL .objflags.length { out[out.length] := .objflags[i]->clone() }
+        RETURN (out)
+    }
+
+    /// `-install_name @rpath/<lib>` on Mach-O, `-Wl,-soname,<lib>` on ELF.
+    ///
+    /// Already SUBSTITUTED by evbuild — epm asks for the library by module name
+    /// via `--lib-name` and receives finished arguments. Deliberately not done here: the
+    /// governing invariant is that epm never CONSTRUCTS a compiler argument, and
+    /// splicing a filename into a flag template is constructing one. It also
+    /// keeps the `{lib}` token's meaning in exactly one place, where make's
+    /// renderer already reads it.
+    METHOD sonameArgsResolved() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .sonameArgs.length { out[out.length] := .sonameArgs[i]->clone() }
+        RETURN (out)
+    }
+
+    /// The platform's main-thread stack flags, already SUBSTITUTED by evbuild
+    /// (`-Wl,-stack_size,0x80000` on Mach-O, nothing on ELF). Empty unless
+    /// `wantMainStack` asked for a size: the unsubstituted template is make's, and
+    /// must never reach a link.
+    METHOD mainStackArgsResolved() RETURNS String[] {
+        String[] out
+        IF .stackBytes > 0 THEN {
+            FOR i = 0 UNTIL .mainStackArgs.length { out[out.length] := .mainStackArgs[i]->clone() }
+        }
+        RETURN (out)
+    }
+}

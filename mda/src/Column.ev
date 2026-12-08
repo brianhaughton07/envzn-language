@@ -1,0 +1,347 @@
+// Column.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Column.ev — the null-aware, rank-1 column that `Data` composes into a
+// `DataFrame`. Arrow's shape: a contiguous value buffer plus a bit-packed
+// validity mask (1 bit / cell, bit SET = present). A cell is always physically
+// present — a "null" is a cleared mask bit, never an EMPTY handle — which is
+// exactly why numeric columns (an int64 cell can't be EMPTY) get the same null
+// model as text columns. The buffer seam (`buffer()`) hands `Data`'s vectorised
+// ops the raw `T[]` for contiguous scanning.
+//
+// Boolean is emulated as a `uint8` column (0/1) — a `boolean[]` value-array does
+// not lower, so `T` excludes it exactly as the kernel `Array[T]` does.
+//
+// Ordering / uniqueness ride a compile-time `WHEN T IMPLEMENTS Comparable[T] /
+// Equatable[T]` branch (object types use `->isLessThan` / `->equals`,
+// primitives the `<` / `==` operators), the same dispatch `SortedList` uses.
+MODULE mda
+
+TEMPLATE: GIVEN TYPE T IS (Cloneable AND CLASS), PRIMITIVE (EXCEPT opaque, boolean, complex):
+CLASS Column[T] IMPLEMENTS IColumn {
+    PRIVATE T[] values          // the contiguous value buffer (the perf seam)
+    PRIVATE uint8[] validity    // bit-packed mask: bit i in byte (i>>3), set = present
+
+    /// Adopt a value buffer as an all-present column (the CSV / builder path).
+    INIT(REFERENCE T[] vs) {
+        .values := DUPLICATE vs
+        fillValidAll(.values.length)
+    }
+
+    /// Adopt a value buffer with an explicit bit-packed validity mask. The mask
+    /// must be exactly ceil(n/8) bytes — a length disagreement is a caller
+    /// contract violation (programmer error), so it aborts via ASSERT! rather
+    /// than a recoverable failure. (Column's methods emit inline as templates,
+    /// so a catchable `PANIC MdaError` here would need MdaError complete at the
+    /// template's definition point, which the emitter can't guarantee; the
+    /// programmer-error tier is the correct home for this check regardless.)
+    INIT(REFERENCE T[] vs, REFERENCE uint8[] mask) {
+        .values := DUPLICATE vs
+        int64 need = maskBytesFor(.values.length)
+        ASSERT!(mask.length == need) => "Column: validity mask length disagrees with cell count"
+        .validity := DUPLICATE mask
+    }
+
+    /// Bytes needed to bit-pack `n` validity bits.
+    PRIVATE METHOD maskBytesFor(int64 n) RETURNS int64 {
+        RETURN ((n + 7) RSHIFT 3)
+    }
+
+    /// Rebuild `.validity` as an all-present mask over `n` cells.
+    PRIVATE MODIFY METHOD fillValidAll(int64 n) {
+        uint8[] mask
+        int64 nb = maskBytesFor(n)
+        int64 j = 0
+        WHILE j < nb DO {
+            mask[j] = 0
+            j = j + 1
+        }
+        int64 c = 0
+        uint8 one = 1
+        WHILE c < n DO {
+            int64 byteIdx = c RSHIFT 3
+            uint8 bit = one LSHIFT (c BAND 7)
+            mask[byteIdx] = mask[byteIdx] BOR bit
+            c = c + 1
+        }
+        .validity := mask
+    }
+
+    /// Whether cell `i`'s validity bit is set (present).
+    PRIVATE METHOD isPresentBit(int64 i) RETURNS boolean {
+        int64 byteIdx = i RSHIFT 3
+        uint8 one = 1
+        uint8 bit = one LSHIFT (i BAND 7)
+        RETURN ((.validity[byteIdx] BAND bit) != 0)
+    }
+
+    /// The number of cells (rows).
+    METHOD length() RETURNS int64 {
+        RETURN (.values.length)
+    }
+
+    /// Whether cell `i` is null — reads the MASK, never the cell (a cell is
+    /// always present; `IS VALID` on it would be E6068). An out-of-range index
+    /// is a programmer error, so it aborts via ASSERT!.
+    METHOD isNull(int64 i) RETURNS boolean {
+        ASSERT!((i >= 0) AND (i < .values.length)) => "Column.isNull: index out of range"
+        RETURN (NOT isPresentBit(i))
+    }
+
+    /// The number of null cells.
+    METHOD nullCount() RETURNS int64 {
+        int64 n = .values.length
+        int64 nulls = 0
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT isPresentBit(i) THEN {
+                nulls = nulls + 1
+            }
+            i = i + 1
+        }
+        RETURN (nulls)
+    }
+
+    /// Reference to cell `i` — the borrow-propagating ("mirror") accessor: the
+    /// result mirrors the receiver's mutability (a mutable `Column` yields a
+    /// MUTABLE REFERENCE for `col[i] := v` / `col[i].f = x`, a const receiver a
+    /// read-only REFERENCE). Bounds check lives in the value-array subscript.
+    OPERATOR [](int64 i) RETURNS MUTABLE REFERENCE T {
+        RETURN (.values[i])
+    }
+
+    /// A new column with every null replaced by `v` (and thus no nulls).
+    METHOD fillNull(REFERENCE T v) RETURNS Column[T] {
+        T[] out
+        int64 n = .values.length
+        int64 i = 0
+        WHILE i < n DO {
+            IF isPresentBit(i) THEN {
+                REFERENCE T src =@ .values[i]
+                out[out.length] := DUPLICATE src
+            }
+            ELSE {
+                out[out.length] := DUPLICATE v
+            }
+            i = i + 1
+        }
+        RETURN (CREATE Column[T](out))
+    }
+
+    /// Non-owning REFERENCE to the contiguous value buffer — the perf seam
+    /// `Data`'s vectorised ops scan. The receiver retains ownership.
+    /// NOTE (Bug #298): this method compiles here, but *calling* it currently
+    /// hits a cxx_emit defect — a template-class method returning a value-array
+    /// (`REFERENCE T[]`) is mis-typed to the receiver's class handle at the call
+    /// site. Consumer tests for `buffer()` are gated on that fix.
+    METHOD buffer() RETURNS REFERENCE T[] {
+        RETURN (.values)
+    }
+
+    // ── ordering / uniqueness ──────────────────────────────────────────────
+    // These are meaningful when T is Comparable/Equatable (or a primitive with
+    // the `<` / `==` operators); the compile-time WHEN branch picks the object
+    // method (`->isLessThan` / `->equals`) or the primitive operator. A
+    // sortedIndices/minimum on a non-Comparable object T is instantiated only
+    // when called, and then fails to compile — you cannot order the unorderable.
+
+    /// Whether cell `a` sorts strictly before cell `b` under `ascending`, with
+    /// nulls forced LAST (a null never precedes a present cell). Strictness
+    /// keeps equal cells in input order — the sort is stable.
+    PRIVATE METHOD cellLess(int64 a, int64 b, boolean ascending) RETURNS boolean {
+        boolean aPresent = isPresentBit(a)
+        boolean bPresent = isPresentBit(b)
+        IF NOT aPresent THEN {
+            RETURN (FALSE)              // a is null → never before anything (nulls last)
+        }
+        IF NOT bPresent THEN {
+            RETURN (TRUE)               // a present, b null → a first
+        }
+        REFERENCE T ra =@ .values[a]
+        REFERENCE T rb =@ .values[b]
+        IF ascending THEN {
+            WHEN T IMPLEMENTS Comparable[T] {
+                RETURN (ra->isLessThan(rb))
+            }
+            ELSE {
+                // `<` exists only on the primitives T admits (gh #551, E2178); a Cloneable
+                // class that is not Comparable has no order, so sorting by it is a
+                // programmer error (ASSERT!, as the mask check above).
+                WHEN T IS PRIMITIVE {
+                    RETURN (ra < rb)
+                }
+                ELSE {
+                    ASSERT!(FALSE) => "Column: a column of a class that is not Comparable cannot be sorted"
+                    RETURN (FALSE)
+                }
+            }
+        }
+        WHEN T IMPLEMENTS Comparable[T] {
+            RETURN (rb->isLessThan(ra))
+        }
+        ELSE {
+            // `<` exists only on the primitives T admits (gh #551, E2178); a Cloneable
+            // class that is not Comparable has no order, so sorting by it is a
+            // programmer error (ASSERT!, as the mask check above).
+            WHEN T IS PRIMITIVE {
+                RETURN (rb < ra)
+            }
+            ELSE {
+                ASSERT!(FALSE) => "Column: a column of a class that is not Comparable cannot be sorted"
+                RETURN (FALSE)
+            }
+        }
+    }
+
+    /// A STABLE permutation of `[0, length)` that reads the column in order,
+    /// nulls last. A permutation (int64[]), never a copy of the values — the
+    /// one cheap-by-default op, and what `Data`'s groupBy / dedup ride.
+    /// NOTE (Bug #298): compiles here, but *calling* it currently hits the same
+    /// cxx_emit defect as `buffer()` — a template-class method returning a
+    /// value-array (`int64[]`) is mis-typed to the receiver's class handle at
+    /// the call site. Consumer tests for `sortedIndices()` are gated on the fix.
+    METHOD sortedIndices(boolean ascending) RETURNS int64[] {
+        int64 n = .values.length
+        int64[] idx
+        int64 i = 0
+        WHILE i < n DO {
+            idx[i] = i
+            i = i + 1
+        }
+        // stable insertion sort: shift left while cur sorts strictly before it
+        int64 k = 1
+        WHILE k < n DO {
+            int64 cur = idx[k]
+            int64 j = k - 1
+            WHILE (j >= 0) AND cellLess(cur, idx[j], ascending) DO {
+                idx[j + 1] = idx[j]
+                j = j - 1
+            }
+            idx[j + 1] = cur
+            k = k + 1
+        }
+        RETURN (idx)
+    }
+
+    /// Index of the min (`wantMax=FALSE`) or max present cell, or -1 if all null.
+    PRIVATE METHOD extremeIndex(boolean wantMax) RETURNS int64 {
+        int64 n = .values.length
+        int64 best = -1
+        int64 i = 0
+        WHILE i < n DO {
+            IF isPresentBit(i) THEN {
+                IF best < 0 THEN {
+                    best = i
+                }
+                ELSE {
+                    REFERENCE T ri =@ .values[i]
+                    REFERENCE T rb =@ .values[best]
+                    boolean replace = FALSE
+                    WHEN T IMPLEMENTS Comparable[T] {
+                        IF wantMax THEN { replace = rb->isLessThan(ri) }
+                        ELSE { replace = ri->isLessThan(rb) }
+                    }
+                    ELSE {
+                        // `<` exists only on the primitives T admits (gh #551, E2178).
+                        WHEN T IS PRIMITIVE {
+                            IF wantMax THEN { replace = ri > rb }
+                            ELSE { replace = ri < rb }
+                        }
+                        ELSE {
+                            ASSERT!(FALSE) => "Column: a column of a class that is not Comparable has no minimum or maximum"
+                        }
+                    }
+                    IF replace THEN { best = i }
+                }
+            }
+            i = i + 1
+        }
+        RETURN (best)
+    }
+
+    /// The smallest present value — FAILURE if every cell is null.
+    METHOD minimum() RETURNS (T value | STATUS s) {
+        int64 best = extremeIndex(FALSE)
+        IF best < 0 THEN {
+            s = FAILURE("Column.minimum: all cells are null")
+            RETURN (s)
+        }
+        value := DUPLICATE .values[best]
+        RETURN (value)
+    }
+
+    /// The largest present value — FAILURE if every cell is null.
+    METHOD maximum() RETURNS (T value | STATUS s) {
+        int64 best = extremeIndex(TRUE)
+        IF best < 0 THEN {
+            s = FAILURE("Column.maximum: all cells are null")
+            RETURN (s)
+        }
+        value := DUPLICATE .values[best]
+        RETURN (value)
+    }
+
+    /// The distinct present values, in first-seen order (`Data`'s `distinct`).
+    METHOD unique() RETURNS Column[T] {
+        T[] out
+        int64 n = .values.length
+        int64 i = 0
+        WHILE i < n DO {
+            IF isPresentBit(i) THEN {
+                REFERENCE T v =@ .values[i]
+                boolean seen = FALSE
+                int64 m = out.length
+                int64 k = 0
+                WHILE (k < m) AND (NOT seen) DO {
+                    REFERENCE T e =@ out[k]
+                    WHEN T IMPLEMENTS Equatable[T] {
+                        IF e->equals(v) THEN { seen = TRUE }
+                    }
+                    ELSE {
+                        // `==` exists only on the primitives T admits (gh #551, E2178).
+                        WHEN T IS PRIMITIVE {
+                            IF e == v THEN { seen = TRUE }
+                        }
+                        ELSE {
+                            ASSERT!(FALSE) => "Column: a column of a class that is not Equatable has no distinct values"
+                        }
+                    }
+                    k = k + 1
+                }
+                IF NOT seen THEN {
+                    out[out.length] := DUPLICATE v
+                }
+            }
+            i = i + 1
+        }
+        RETURN (CREATE Column[T](out))
+    }
+
+    /// Index of the first present cell equal to `v`, or -1.
+    METHOD indexOf(REFERENCE T v) RETURNS int64 {
+        int64 n = .values.length
+        int64 i = 0
+        WHILE i < n DO {
+            IF isPresentBit(i) THEN {
+                REFERENCE T e =@ .values[i]
+                WHEN T IMPLEMENTS Equatable[T] {
+                    IF e->equals(v) THEN { RETURN (i) }
+                }
+                ELSE {
+                    // `==` exists only on the primitives T admits (gh #551, E2178).
+                    WHEN T IS PRIMITIVE {
+                        IF e == v THEN { RETURN (i) }
+                    }
+                    ELSE {
+                        ASSERT!(FALSE) => "Column: a column of a class that is not Equatable cannot be searched"
+                    }
+                }
+            }
+            i = i + 1
+        }
+        RETURN (-1)
+    }
+}

@@ -1,0 +1,141 @@
+/*
+ Mutex.ev — user-facing parametric mutex wrapper.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+
+ ──────────────────────────────────────────────────────────────────
+ USER-FACING API
+ ──────────────────────────────────────────────────────────────────
+
+ `Mutex[T]` is the canonical V1 primitive for shared mutable state
+ across CONCURRENT-spawned tasks. The data being protected lives
+ INSIDE the lock — there is no syntactic path to `.data` outside
+ of a `SYNCHRONIZED(mutex) { … }` block where the analyzer (H.2.7)
+ lifts `mutex.data` into a typed-T read or write. Bare `mutex.data`
+ outside the block is a compile-time error (E4110).
+
+     Mutex[int32] counter := CREATE Mutex[int32](0)
+
+     CONCURRENT {
+         PARALLEL {
+             SYNCHRONIZED counter {
+                 counter.data := counter.data + 1
+             }
+         }
+     }
+
+ The "data inside the lock" model rules out the entire family of
+ "I forgot to take the lock" races by construction: the only
+ syntactic path to `.data` is through SYNCHRONIZED.
+
+ ──────────────────────────────────────────────────────────────────
+ RELATIONSHIP TO Lock (substrate)
+ ──────────────────────────────────────────────────────────────────
+
+ Mutex[T] inlines its own `UNSAFE.MUTEX native` field — the OS-level
+ pthread lock — directly, rather than composing a kernel `Lock` as
+ a sub-field. The duplication of INIT / CLEANUP / acquire / release
+ / tryAcquire vs. the standalone `Lock` substrate (see `Lock.ev`)
+ is intentional: it lets the SYNCHRONIZED emit use the same
+ `<receiver>.native` path for both Mutex[T] and Lock receivers, so
+ no class-name dispatch is needed in the emit. Lock stays as the
+ substrate primitive for kernel-internal sites that need a bare
+ lock without protected data (Channel, Switchboard, Future,
+ ThreadCondition partner).
+
+ ──────────────────────────────────────────────────────────────────
+ CROSS-THREAD SAFETY
+ ──────────────────────────────────────────────────────────────────
+
+ `Mutex[T]` is one of the kernel-managed exceptions to Envzn's
+ "user code cannot share instances across threads" rule (sibling
+ to Channel / MessageBroker / Future). Sharing IS the point — multiple
+ tasks coordinate access to `.data` through the lock.
+
+ T-aliasing across threads is bounded by the SYNCHRONIZED-only
+ access rule (E4110): only one task at a time observes `.data` in
+ any form. The template qualifier (`TYPE T IS Cloneable,
+ PRIMITIVE (EXCEPT boolean)`) keeps T's shape predictable.
+
+ ──────────────────────────────────────────────────────────────────
+ STATUS
+ ──────────────────────────────────────────────────────────────────
+
+ SYNCHRONIZED emit + analyzer access rule are both wired.
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_mutex_create() RETURNS UNSAFE.MUTEX
+FOREIGN BIND ev_mutex_destroy(UNSAFE.MUTEX h)
+FOREIGN BIND ev_mutex_lock(UNSAFE.MUTEX h)
+FOREIGN BIND ev_mutex_unlock(UNSAFE.MUTEX h)
+FOREIGN BIND ev_mutex_trylock(UNSAFE.MUTEX h) RETURNS boolean
+
+
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+CLASS Mutex[T] {
+
+    // The underlying OS mutex handle. UNSAFE.MUTEX lowers to
+    // `_UnsafeHandle<pthread_mutex_t>` (a `void*` wrapper that
+    // null-checks on Envzn-side dereference). Heap-allocated by
+    // ev_mutex_create() in INIT, freed by ev_mutex_destroy() in
+    // CLEANUP. INTERNAL access — the SYNCHRONIZED emit reaches
+    // `mutex.native` from user-module C++ via the same path it
+    // uses for Lock receivers (no wrapper-class dispatch in the
+    // emit).
+    INTERNAL UNSAFE.MUTEX native
+
+    // The guarded data. Only accessible inside a SYNCHRONIZED(mutex)
+    // block where the analyzer (H.2.7) lifts `mutex.data` into a
+    // typed-T read or write. Bare `mutex.data` access outside the
+    // block fires a fatal E4110 at analyze time.
+    //
+    // Default visibility — syntactically reachable from any consuming
+    // module that holds a Mutex[T]. The analyzer rule, not the
+    // visibility modifier, is what gates correctness.
+    T data
+
+
+    // INIT — user-callable. `T initial` follows the per-T parameter-
+    // passing lowering: class T is taken by const reference (then
+    // cloned into `.data` by the compiler's class-typed-init
+    // lowering); primitive T is taken by value.
+    INIT(REFERENCE T initial) {
+        .native = FOREIGN::ev_mutex_create()
+        .data := DUPLICATE initial
+    }
+
+
+    CLEANUP {
+        FOREIGN::ev_mutex_destroy(.native)
+    }
+
+
+    /// Block until the lock is acquired. Mirrors `Lock.acquire()`.
+    /// Use through SYNCHRONIZED in user code — manual acquire is
+    /// the C-mutex anti-pattern (forget release, leak the lock).
+    MODIFY METHOD acquire() {
+        FOREIGN::ev_mutex_lock(.native)
+    }
+
+
+    /// Release the lock. Mirrors `Lock.release()`. Pairs with a
+    /// previous acquire() on the same Mutex from the same thread.
+    MODIFY METHOD release() {
+        FOREIGN::ev_mutex_unlock(.native)
+    }
+
+
+    /// Non-blocking attempt to acquire. Mirrors `Lock.tryAcquire()`.
+    /// Returns TRUE if the caller now holds the lock (and is
+    /// responsible for calling release() exactly once); FALSE if
+    /// another thread currently holds it.
+    MODIFY METHOD tryAcquire() RETURNS boolean {
+        boolean acquired = FOREIGN::ev_mutex_trylock(.native)
+        RETURN (acquired)
+    }
+}

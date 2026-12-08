@@ -1,0 +1,1050 @@
+/*
+ DynamicString.ev — stack-resident mutable text builder.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// Native substring scan (Horspool+anchor, memcmp-verified) — the same shim
+// StringView.find uses. Lets DynamicString search its storage in place,
+// without snapshotting to an immutable String first. Backed by
+// EV_strfind_native.hpp (char32 only; case-sensitive).
+// FOREIGN BIND ev_str_find32(char32[] src, int64 start, int64 hlen, char32[] needle, int64 nlen) RETURNS int64
+
+
+/// Stack-resident mutable text builder.
+///
+/// DynamicString is one of four sibling classes in the Envzn
+/// text/binary type system:
+///
+///   - String              — heap, immutable, text                (sibling)
+///   - DynamicString       — heap, mutable, text                  (this file)
+///   - ByteBuffer          — heap, immutable, opaque binary       (sibling)
+///   - DynamicByteBuffer   — heap, mutable, opaque binary         (sibling)
+///
+/// PURPOSE
+/// -------
+/// The text builder. Mutate in place; snapshot to immutable String
+/// with toString() when done.
+///
+/// API SHAPE
+/// ---------
+/// The non-modifying surface mirrors String exactly: length / isEmpty /
+/// at / equals / compare / hash /
+/// hash(seed) / find / contains / count / split / splitLines / concat /
+/// iterator / clone / format / formatWith / toString.
+///
+/// The modifying surface is DynamicString's reason for existing:
+/// MODIFY toUpper / toLower / trim / trimStart / trimEnd / substring
+/// (in-place slice) / append (String / DynamicString / char32) /
+/// prepend (String / DynamicString / char32) / replace / padStart /
+/// padEnd. Mutating methods return STATUS.
+///
+///
+/// STRING ↔ DynamicString BRIDGE
+/// -----------------------------
+/// Both classes now carry UTF-32 codepoint storage. Cross-class
+/// operations (`INIT(String)`, `equals(String)`, `find(String, …)`,
+/// `toString()`) are direct codepoint copies — no UTF-8 encode/decode.
+CLASS DynamicString IMPLEMENTS Countable,                       // size()
+                               Cloneable,                       // clone()
+                               Hashable,                        // hash()
+                               Equatable OF DynamicString,      // equals()
+                               Comparable OF DynamicString,     // isLessThan()
+                               Searchable OF DynamicString {    // find()
+
+    /// Use the Starting Size Optimization (SSO) 
+    /// char32[128+] is a growable char32[] but with a starting size of 512 bytes
+    PRIVATE char32[128+] data
+
+
+    /// CONSTRUCTORS / CLEANUP ---------------------------------------
+
+    INIT() { }
+
+    /// Pre-size the builder to `reserve` code points, so a build of known
+    /// length performs ONE allocation instead of walking the growth schedule.
+    ///
+    /// This was a NO-OP: it accepted the number and discarded it, on the
+    /// grounds that "pre-spilling to capacity N would need an storage reserve
+    /// method". `reserveExact` is that method — the substrate's `resize` already
+    /// takes INLINE and handles the spill, so the storage was never the
+    /// obstacle. Every caller that believed it was pre-sizing has been growing
+    /// from zero.
+    ///
+    /// `reserveExact`, not `reserve`: this is a STATED size. `reserve` is the
+    /// incremental hint `append` uses and deliberately leaves 79% headroom.
+    INIT(int64 reserve) {
+        boolean ok = .data->reserveExact(reserve)
+        IF NOT ok THEN { UNREACHABLE! }
+    }
+
+    /// Bridge ctor — start with the contents of an immutable String. Both
+    /// storages are UTF-32 code points, so this is a direct copy with no
+    /// encode step.
+    ///
+    /// `REFERENCE`: the source is borrowed and survives construction. It used
+    /// to be taken by value, which handed the constructor a whole String it
+    /// only ever read from.
+    INIT(REFERENCE String s) {
+        .data := CREATE(s.data)
+    }
+
+    /// Copy-construct from another DynamicString. Every owning class in the
+    /// text/binary family now has a same-type copy constructor: String,
+    /// ByteBuffer, DynamicString and DynamicByteBuffer.
+    ///
+    /// `REFERENCE`, so the source is borrowed and this instance allocates its
+    /// own storage. It does NOT collide with the other constructors here — they
+    /// differ in parameter TYPE, which C++ overload resolution separates. What
+    /// it cannot separate is one type owned against `REFERENCE`; that is
+    /// why there is no owning companion anywhere in this family.
+    INIT(REFERENCE DynamicString other) {
+        .data := CREATE(other.data)
+    }
+
+    /// Construct from a raw code-point array, COPYING it. `REFERENCE`, so the
+    /// source is borrowed and the builder allocates its own storage — the same
+    /// rule the other three owning classes in this family follow.
+    INIT(REFERENCE char32[] origin) {
+        boolean ok = .data->reserveExact(origin.length)
+        IF ok THEN {
+            origin->copyTo(.data, origin.length)
+        }
+        ELSE {
+            UNREACHABLE!
+        }
+    }
+
+    CLEANUP { }
+
+
+    /// CLONE ---------------------------------------------------------
+
+    /// Deep copy. Returns a fresh DynamicString with the same codepoints.
+    /// Implements the Cloneable contract.
+    METHOD clone() RETURNS DynamicString {
+        DynamicString result := CREATE DynamicString(.data)
+        RETURN (result)
+    }
+
+
+    /// INSPECTION ----------------------------------------------------
+
+    /// O(1) emptiness test.
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.data.length == 0)
+    }
+
+    /// Code-point count, O(1). Storage is one codepoint per slot.
+    // NOTE: `.data` here is `T[N+]`, whose `.length` does NOT resolve through the
+    // value-array method table the way a plain `T[]` does — the three array
+    // spellings are distinct on the AST (`is_array` is FALSE for `T[N+]`), so
+    // this position is unchanged by #4 and needs no cast.
+    METHOD length() RETURNS int64 {
+        RETURN (.data.length)
+    }
+
+    /// UTF-8 byte count of the stored text — distinct from length()
+    /// (the code-point count). Storage is UTF-32 code points (Phase 8.7),
+    /// so size() sums each code point's UTF-8 width per RFC 3629 (the
+    /// same widths UTFCodec.encodeToUTF8 emits): U+0000–007F → 1 byte,
+    /// U+0080–07FF → 2, U+0800–FFFF → 3, ≥ U+10000 → 4.
+    METHOD size() RETURNS int64 {
+        int64 total = 0
+        FOR i = 0 UNTIL .data.length {
+            char32 cp = .data[i]
+            IF cp < 0x80 THEN {
+                total = total + 1
+            }
+            ELSE IF cp < 0x800 THEN {
+                total = total + 2
+            }
+            ELSE IF cp < 0x10000 THEN {
+                total = total + 3
+            }
+            ELSE {
+                total = total + 4
+            }
+        }
+        RETURN (total)
+    }
+
+    /// Code point at index `i`. Declared as `operator []` so the
+    /// only access syntax is `s[i]` — there is no public `at()`
+    /// method on DynamicString. Raises IndexOutOfBoundsError if `i` is out
+    /// of range — bounds check lives in `_ValueArray<char32_t>::operator[]`.
+    OPERATOR [](int64 i) RETURNS char32 {
+        RETURN (.data[i])
+    }
+
+
+    /// EQUALITY / COMPARE / HASH -------------------------------------
+
+    /// Compare codepoint content against another DynamicString.
+    /// Value equality, delegated to the value array's own `equals`. That is not
+    /// merely shorter: for an element type with a unique object representation
+    /// the array compares with a single length-checked `memcmp` (one SIMD
+    /// compare) where this method used to walk element by element. Measured
+    /// 2026-08-27 at 6x faster on 64 elements and 11-14x from 1K up, with
+    /// identical results across an 8-cell differential matrix — including the
+    /// float guard, since the array deliberately does NOT memcmp an arithmetic
+    /// element type (-0.0 == +0.0, NaN != NaN would come out wrong).
+    METHOD equals(REFERENCE DynamicString other) RETURNS boolean {
+        RETURN (.data->equals(other.data))
+    }
+
+    /// Compare codepoint content against a String. Direct compare —
+    /// both storages are UTF-32 codepoints.
+    METHOD equals(REFERENCE String other) RETURNS boolean {
+        RETURN (.data->equals(other.data))
+    }
+
+    /// Lexicographic codepoint comparison against another DynamicString.
+    METHOD isLessThan(REFERENCE DynamicString other) RETURNS boolean {
+        // `compareTo` yields -1/0/+1, not a truth value — returning it directly
+        // is an int32 in a boolean slot (E10096). Same shape as
+        // `String.isLessThan`, and lexicographic for the same reason.
+        RETURN (-1 == compareTo(other.data))
+    }
+
+    /// Lexicographic codepoint comparison against a String. Returns -1/0/+1.
+    METHOD compareTo(REFERENCE String other) RETURNS int32 {
+        RETURN (compareTo(other.data))
+    }
+
+    /// Lexicographic codepoint comparison against a String. Returns -1/0/+1.
+    METHOD compareTo(REFERENCE char32[] otherData) RETURNS int32 {
+        int64 myLen = .data.length
+        int64 otherLen = otherData.length
+        int64 minLen = myLen
+        IF otherLen < minLen THEN { minLen = otherLen }
+        HOTLOOP FOR index = 0 UNTIL minLen {
+            char32 a = .data[index]
+            char32 b = otherData[index]
+            IF a < b THEN { RETURN (-1) }
+            IF a > b THEN { RETURN (1) }
+        }
+        IF myLen < otherLen THEN { RETURN (-1) }
+        IF myLen > otherLen THEN { RETURN (1) }
+        RETURN (0)
+    }
+
+
+    /// FNV-1a 64-bit hash over the UTF-32 codepoints. Matches
+    /// String.hash() for identical text content (both fold over the
+    /// same codepoint sequence).
+    METHOD hash() RETURNS uint64 {
+        RETURN (hash(HashConstants.FNV_OFFSET_BASIS_64))
+    }
+
+    /// FNV-1a 64-bit hash with caller-supplied seed.
+    METHOD hash(uint64 seed) RETURNS uint64 {
+        uint64 acc = seed
+        uint64 prime = HashConstants.FNV_PRIME_64
+        HOTLOOP FOR i = 0 UNTIL .data.length {
+            uint32 cp = .data[i]
+            uint64 b0 = cp BAND 0xFF
+            uint64 b1 = (cp RSHIFT 8) BAND 0xFF
+            uint64 b2 = (cp RSHIFT 16) BAND 0xFF
+            uint64 b3 = (cp RSHIFT 24) BAND 0xFF
+            acc = acc BXOR b0
+            acc = acc &* prime
+            acc = acc BXOR b1
+            acc = acc &* prime
+            acc = acc BXOR b2
+            acc = acc &* prime
+            acc = acc BXOR b3
+            acc = acc &* prime
+        }
+        RETURN (acc)
+    }
+
+
+    /// SEARCH --------------------------------------------------------
+
+    /// First occurrence of `needle` in this DynamicString. Pipe-XOR:
+    /// SUCCESS yields the codepoint index of the match; FAILURE means no
+    /// match. This is the Searchable contract (case-sensitive). The scan is
+    /// the one canonical char32 scan in StringView — DynamicString builds a
+    /// full-span view over its own codepoints and forwards. A `String`-needle
+    /// overload is provided for convenience.
+    METHOD find(REFERENCE DynamicString needle) RETURNS (int64 index | STATUS s) {
+        IF find(needle, TRUE) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.find: needle not found")
+        RETURN (s)
+    }
+
+    /// As `find`, with ASCII case-fold when `caseMatch == FALSE`. Views both
+    /// sides in place and runs the one canonical char32 scan in StringView.
+    /// This method used to snapshot BOTH sides to immutable Strings — two full
+    /// copies per call — on the belief that a `char32[128+]` field could not
+    /// bind to a `REFERENCE char32[]` parameter. E3 (2026-08-27) disproved it:
+    /// since SBO was removed both spellings are the same `EvArray<char32_t>`.
+    METHOD find(REFERENCE DynamicString needle, boolean caseMatch) RETURNS (int64 index | STATUS s) {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        IF v->find(needle.data, caseMatch) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.find: needle not found")
+        RETURN (s)
+    }
+
+    /// Convenience: search for a `String` needle.
+    METHOD find(REFERENCE String needle) RETURNS (int64 index | STATUS s) {
+        IF find(needle, TRUE) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.find: needle not found")
+        RETURN (s)
+    }
+
+    /// As `find`, with ASCII case-fold when `caseMatch == FALSE`. Views the
+    /// storage in place — no snapshot — and forwards to the canonical scan,
+    /// which owns the native fast path and its bounds re-derivation (gh #197).
+    METHOD find(REFERENCE String needle, boolean caseMatch) RETURNS (int64 index | STATUS s) {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        IF v->find(needle.data, caseMatch) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.find: needle not found")
+        RETURN (s)
+    }
+
+    /// True iff `needle` occurs at least once (case-sensitive).
+    METHOD contains(REFERENCE String needle) RETURNS boolean {
+        String snap := toString()
+        RETURN (snap->contains(needle))
+    }
+
+    METHOD contains(REFERENCE String needle, boolean caseMatch) RETURNS boolean {
+        String snap := toString()
+        RETURN (snap->contains(needle, caseMatch))
+    }
+
+    /// Non-overlapping occurrence count of `needle` (case-sensitive).
+    /// Empty needle returns 0.
+    METHOD count(REFERENCE String needle) RETURNS int64 {
+        String snap := toString()
+        RETURN (snap->count(needle))
+    }
+
+    METHOD count(REFERENCE String needle, boolean caseMatch) RETURNS int64 {
+        String snap := toString()
+        RETURN (snap->count(needle, caseMatch))
+    }
+
+
+    /// Viewable — a non-owning, bounded window over this builder's code points
+    /// without copying. The mutable half of the family had no `view()` until
+    /// Phase 5, because a view into a GROWABLE buffer is only safe once the
+    /// analyzer refuses to mutate the source while the view is live.
+    ///
+    /// That lock now exists: a `view()` on a named variable arms the same
+    /// per-source mutation lock an `iterator()` does (E5003), so appending to
+    /// or truncating this builder while a view over it is in scope is a
+    /// compile-time error rather than a stale window.
+    ///
+    /// What the lock does NOT cover is the view outliving this object — that
+    /// is gh #248, it predates this method, and it already applies to
+    /// `String.view()`.
+    METHOD view(int64 start, int64 len) RETURNS StringView {
+        checkRange(start, len)
+        RETURN (CREATE StringView(.data, start, len))
+    }
+
+    /// True iff this builder begins with `prefix`.
+    ///
+    /// Builds a StringView directly over `.data` — no snapshot. E3 (2026-08-27)
+    /// established that a `char32[128+]` field binds to a `REFERENCE char32[]`
+    /// parameter: both lower to `EvArray<char32_t>`, and have since SBO was
+    /// removed. The view is a local, consumed before this method returns, and
+    /// nothing mutates the builder in between — so it needs none of the
+    /// mutation-lock machinery that a PUBLIC `view()` will require, and it
+    /// costs no copy. `find` above uses the same shape.
+    METHOD startsWith(REFERENCE String prefix) RETURNS boolean {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        RETURN (v->startsWith(prefix.data))
+    }
+
+    /// True iff this builder ends with `suffix`.
+    METHOD endsWith(REFERENCE String suffix) RETURNS boolean {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        RETURN (v->endsWith(suffix.data))
+    }
+
+    /// Index of the LAST occurrence of `needle`, pipe-XOR.
+    METHOD lastIndexOf(REFERENCE String needle) RETURNS (int64 index | STATUS s) {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        IF v->lastIndexOf(needle.data) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.lastIndexOf: needle not found")
+        RETURN (s)
+    }
+
+    /// Index of the first code point that IS a member of `set`, pipe-XOR.
+    METHOD find_first_of(REFERENCE String set) RETURNS (int64 index | STATUS s) {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        IF v->find_first_of(set.data) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.find_first_of: no set member found")
+        RETURN (s)
+    }
+
+    /// Index of the first code point that is NOT a member of `set`, pipe-XOR.
+    METHOD find_first_not_of(REFERENCE String set) RETURNS (int64 index | STATUS s) {
+        StringView v := CREATE StringView(.data, 0, .data.length)
+        IF v->find_first_not_of(set.data) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("DynamicString.find_first_not_of: every code point is a set member")
+        RETURN (s)
+    }
+
+    /// SPLIT ---------------------------------------------------------
+
+    /// Split on `delim` into an array of Strings. Empty `delim`
+    /// returns a single-element array containing a snapshot of this
+    /// DynamicString. Adjacent delimiters produce empty pieces; a
+    /// trailing delimiter produces an empty trailing piece. Receiver
+    /// is not mutated.
+    METHOD split(REFERENCE String delim) RETURNS String[] {
+        String[] result
+        int64 rlen = 0
+        int64 n = .data.length
+        int64 d = delim->length()
+        IF d == 0 THEN {
+            String whole := toString()
+            result[rlen] := whole
+            rlen = rlen + 1
+            RETURN (result)
+        }
+        int64 segStart = 0
+        int64 i = 0
+        WHILE (i + d) <= n DO {
+            IF matchesAt(i, delim, TRUE) THEN {
+                result[rlen] := stringFromCodepointRange(segStart, i)
+                rlen = rlen + 1
+                i = i + d
+                segStart = i
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        String tail := stringFromCodepointRange(segStart, n)
+        result[rlen] := tail
+        RETURN (result)
+    }
+
+    /// Split into lines on any of the Unicode line boundaries (same
+    /// set as String.splitLines): LF, VT, FF (0x0A-0x0C), FS, GS, RS
+    /// (0x1C-0x1E), CR and CR-LF (one boundary), NEL (U+0085), LS
+    /// (U+2028), PS (U+2029). Terminators are NOT included; a trailing
+    /// terminator does not yield a trailing empty piece. Receiver not
+    /// mutated.
+    METHOD splitLines() RETURNS String[] {
+        String[] result
+        int64 rlen = 0
+        int64 n = .data.length
+        int64 segStart = 0
+        int64 i = 0
+        WHILE i < n DO {
+            char32 c = .data[i]
+            int64 sep = 0
+            IF c == 0x0A THEN { sep = 1 }              // LF
+            ELSE IF c == 0x0B THEN { sep = 1 }         // VT
+            ELSE IF c == 0x0C THEN { sep = 1 }         // FF
+            ELSE IF c == 0x0D THEN {                   // CR or CRLF
+                sep = 1
+                IF (i + 1) < n THEN {
+                    char32 nc = .data[i + 1]
+                    IF nc == 0x0A THEN { sep = 2 }
+                }
+            }
+            ELSE IF c == 0x1C THEN { sep = 1 }
+            ELSE IF c == 0x1D THEN { sep = 1 }
+            ELSE IF c == 0x1E THEN { sep = 1 }
+            ELSE IF c == 0x85 THEN { sep = 1 }         // NEL (U+0085)
+            ELSE IF c == 0x2028 THEN { sep = 1 }       // LS
+            ELSE IF c == 0x2029 THEN { sep = 1 }       // PS
+
+            IF sep > 0 THEN {
+                String piece := stringFromCodepointRange(segStart, i)
+                result[rlen] := piece
+                rlen = rlen + 1
+                i = i + sep
+                segStart = i
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        IF segStart < n THEN {
+            String tail := stringFromCodepointRange(segStart, n)
+            result[rlen] := tail
+        }
+        RETURN (result)
+    }
+
+
+    /// CONCAT --------------------------------------------------------
+
+    /// Build a fresh String from this DynamicString's content followed
+    /// by `other`'s. Non-modifying — receiver and `other` are both
+    /// unchanged. (To append in place, use the modifying `append(String)`
+    /// below.)
+    METHOD concat(REFERENCE String other) RETURNS String {
+        // Build a fresh codepoint array large enough for both, then
+        // hand to String's owning constructor.
+        char32[] cps = CREATE(.data.length+other->length())
+        // The FIRST half is exactly `copyTo`'s shape — whole backing, source
+        // offset 0, destination offset 0 — so it is the same bulk memcpy
+        // `toString` uses, not an element loop. `copyTo` sets `cps.length` to
+        // what it wrote, which is precisely what the second half needs: it then
+        // writes at `cps[myLen + j]` starting AT the high-water mark, so those
+        // stay HWM-extending appends. The second half cannot use `copyTo` — its
+        // destination offset is non-zero, and `copyTo` always writes from 0.
+        .data->copyTo(cps, .data.length)
+        int64 myLen = .data.length
+        HOTLOOP FOR j = 0 UNTIL other->length() {
+            cps[myLen + j] = other[j]
+        }
+        String result := CREATE String(cps,cps.length)
+        RETURN (result)
+    }
+
+
+    /// ITERATOR ------------------------------------------------------
+
+    /// Snapshot to a String first, then return its iterator. The
+    /// snapshot is an O(n) codepoint copy; subsequent iteration is
+    /// O(1) per codepoint against the contiguous char32[] storage.
+    METHOD iterator() RETURNS ValueIterator OF char32 {
+        // Iterate THIS buffer's storage, not a temporary. `toString()->iterator()`
+        // built a temporary String and returned an iterator borrowing its array;
+        // the temporary died at the end of the statement and the first read was
+        // out of bounds (gh #248). `DynamicByteBuffer.iterator()` already passes
+        // its own field for the same reason.
+        RETURN (CREATE StringIterator(.data, 0, .data.length))
+    }
+
+
+    /// TEMPLATE FORMATTING ------------------------------------------
+
+    /// Format this text as a template. Compiled as
+    /// `Formatter.format(<this>->toString(), …)` — the one format renderer
+    /// (analyze/format_calls.py; format-argument-design.md §6) — so this body is
+    /// never reached. It names no Formatter: the conversion hosts depend on
+    /// DynamicString, and Formatter on them.
+    METHOD format(FormatArgument... args) RETURNS String {
+        UNREACHABLE! => "DynamicString.format is compiled as Formatter.format"
+    }
+
+    METHOD formatWith(BinaryMode mode, FormatArgument... args) RETURNS String {
+        UNREACHABLE! => "DynamicString.formatWith is compiled as Formatter.format"
+    }
+
+
+    /// BRIDGE OUT — explicit snapshot to immutable String -----------
+
+    /// Direct codepoint copy into a fresh String. No decode step.
+    METHOD toString() RETURNS String {
+        // Single bulk memcpy of the storage into a plain char32[] (copyTo
+        // reserves + memcpys + sets the length across the INLINE boundary).
+        char32[] cps := CREATE(.data.length)
+        .data->copyTo(cps, .data.length)
+        String result := CREATE String(cps,cps.length)
+        RETURN (result)
+    }
+
+
+    /// ─── MODIFYING METHODS ─────────────────────────────────────────
+    /// Mutate receiver in place; return STATUS.
+
+    /// ASCII uppercase fold, in place. Codepoints >= 0x80 pass through.
+    /// Full Unicode case mapping is V2.
+    MODIFY METHOD toUpper() RETURNS (STATUS status) {
+        FOR index = 0 UNTIL .data.length {
+            char32 c = .data[index]
+            IF (c >= 0x61) AND (c <= 0x7A) {
+                .data[index] = c - 0x20
+            }
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// ASCII lowercase fold, in place.
+    MODIFY METHOD toLower() RETURNS (STATUS status) {
+        FOR index = 0 UNTIL .data.length {
+            char32 c = .data[index]
+            IF (c >= 0x41) AND (c <= 0x5A) {
+                .data[index] = c + 0x20
+            }
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Whether `c` ends a word for `toTitleCase`: ASCII whitespace, `-`, or `'`.
+    /// The hyphen and apostrophe are boundaries so hyphenated and Irish/Scottish
+    /// names title-case correctly (`MARTIN-JONES` -> `Martin-Jones`,
+    /// `O'BRIEN` -> `O'Brien`). The known cost of the apostrophe rule is the
+    /// possessive: `JOHN'S` -> `John'S`.
+    PRIVATE METHOD isTitleBoundary(char32 c) RETURNS boolean {
+        RETURN ((c == 0x20) OR (c == 0x09) OR (c == 0x0A) OR (c == 0x0D)
+            OR (c == 0x2D) OR (c == 0x27))
+    }
+
+    /// ASCII title-case fold, in place: the first character of each word is
+    /// uppercased and the remainder of the word lowercased. Word boundaries are
+    /// ASCII whitespace, `-`, and `'` (see `isTitleBoundary`). Codepoints >= 0x80
+    /// pass through uncased but do not break a word. Full Unicode case mapping is
+    /// V2 — the same limit `toUpper` / `toLower` carry.
+    MODIFY METHOD toTitleCase() RETURNS (STATUS status) {
+        boolean atWordStart = TRUE
+        FOR index = 0 UNTIL .data.length {
+            char32 c = .data[index]
+            IF isTitleBoundary(c) THEN {
+                atWordStart = TRUE
+            }
+            ELSE {
+                IF atWordStart THEN {
+                    IF (c >= 0x61) AND (c <= 0x7A) {
+                        .data[index] = c - 0x20
+                    }
+                    atWordStart = FALSE
+                }
+                ELSE {
+                    IF (c >= 0x41) AND (c <= 0x5A) {
+                        .data[index] = c + 0x20
+                    }
+                }
+            }
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Strip ASCII whitespace at both ends, in place.
+    MODIFY METHOD trim() RETURNS (STATUS status) {
+        int64 a = 0
+        int64 b = .data.length
+        WHILE a < b DO {
+            IF NOT isAsciiWhitespace(.data[a]) THEN { BREAK }
+            a = a + 1
+        }
+        WHILE b > a DO {
+            IF NOT isAsciiWhitespace(.data[b - 1]) THEN { BREAK }
+            b = b - 1
+        }
+        IF a > 0 THEN {
+            FOR i = 0 UNTIL (b - a) {
+                .data[i] = .data[i + a]
+            }
+        }
+        dataTruncate(b - a)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD trimStart() RETURNS (STATUS status) {
+        int64 a = 0
+        int64 n = .data.length
+        WHILE a < n DO {
+            IF NOT isAsciiWhitespace(.data[a]) THEN { BREAK }
+            a = a + 1
+        }
+        IF a > 0 THEN {
+            FOR i = 0 UNTIL (n - a) {
+                .data[i] = .data[i + a]
+            }
+            dataTruncate(n - a)
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD trimEnd() RETURNS (STATUS status) {
+        int64 b = .data.length
+        WHILE b > 0 DO {
+            IF NOT isAsciiWhitespace(.data[b - 1]) THEN { BREAK }
+            b = b - 1
+        }
+        dataTruncate(b)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// A NEW String over `[start, start+length)`. PURE — the receiver is
+    /// untouched. Matches `String.substring`, which PANICs on a bad range
+    /// rather than returning a STATUS, so this does too.
+    METHOD substring(int64 start, int64 len) RETURNS String {
+        checkRange(start, len)
+        char32[] piece := CREATE(len)
+        LABEL copyBlock {
+            HOTLOOP FOR i = 0 UNTIL len {
+                piece[i] = .data[start + i]
+            }
+        }
+        String result := CREATE String(piece,len)
+        RETURN (result)
+    }
+
+
+    /// BUILDER MUTATIONS — append ------------------------------------
+
+    MODIFY METHOD append(REFERENCE String s) RETURNS (STATUS status) {
+        // Reserve once to the final length so the fill never reallocates (kills
+        // the amortized grow-from churn). storage is per-element (appendRange
+        // can't cross the INLINE boundary; copyTo overwrites rather than appends).
+        .data->reserve(.data.length + s->length())
+        HOTLOOP FOR i = 0 UNTIL s->length() {
+            .data[.data.length] = s[i]
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD append(DynamicString d) RETURNS (STATUS status) {
+        // True-consume: single bulk memcpy via the  storage's
+        // appendBuffer helper. `d` is moved in; freed at scope exit.
+        .data->appendRange(d.data)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Append one Unicode code point. Tier-1 text check rejects a
+    /// noncharacter / surrogate / control code point with FAILURE.
+    MODIFY METHOD append(char32 c) RETURNS (STATUS status) {
+        IF NOT UTFCodec.isStringSafeCodePoint(c) THEN {
+            status = FAILURE("DynamicString.append: code point is not valid text (noncharacter, surrogate, or control)")
+            RETURN (status)
+        }
+        .data[.data.length] = c
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// Assign the code point at `i`. Pipe-XOR on the index, and gated by the
+    /// same Tier-1 text check `append(char32)` applies — a DynamicString may
+    /// not be mutated into holding a surrogate, noncharacter or control.
+    /// `int64`, not the `uint64` DynamicByteBuffer.setAt still takes; Phase 2
+    /// normalises that split and a new method should not join the wrong side.
+    MODIFY METHOD setAt(int64 i, char32 c) RETURNS (STATUS status) {
+        IF (i < 0) OR (i >= .data.length) THEN {
+            status = FAILURE("DynamicString.setAt: index out of range")
+            RETURN (status)
+        }
+        IF NOT UTFCodec.isStringSafeCodePoint(c) THEN {
+            status = FAILURE("DynamicString.setAt: code point is not valid text (noncharacter, surrogate, or control)")
+            RETURN (status)
+        }
+        .data[i] = c
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Empty the builder, keeping its capacity. The mutable text class had no
+    /// way to be cleared at all, while its byte peer did.
+    MODIFY METHOD clear() RETURNS (STATUS status) {
+        .data->clear()
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Drop code points from the END until length() == n. FAILURE if `n`
+    /// exceeds the current length or is negative — this never grows.
+    MODIFY METHOD truncate(int64 n) RETURNS (STATUS status) {
+        IF (n < 0) OR (n > .data.length) THEN {
+            status = FAILURE("DynamicString.truncate: n outside the current length")
+            RETURN (status)
+        }
+        dataTruncate(n)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Drop the first `n` code points. O(length - n) shift left.
+    MODIFY METHOD dropFirst(int64 n) RETURNS (STATUS status) {
+        IF (n < 0) OR (n > .data.length) THEN {
+            status = FAILURE("DynamicString.dropFirst: n outside the current length")
+            RETURN (status)
+        }
+        IF n == 0 THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        int64 keep = .data.length - n
+        // Forward shift LEFT: the source range [n, n+keep) is always ahead of
+        // the destination [0, keep), so every read happens before the write
+        // that would overlap it.
+        FOR i = 0 UNTIL keep {
+            .data[i] = .data[n + i]
+        }
+        dataTruncate(keep)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// BUILDER MUTATIONS — prepend -----------------------------------
+
+    MODIFY METHOD prepend(REFERENCE String s) RETURNS (STATUS status) {
+        // Build the codepoints of `s` into a temp DynamicString,
+        // then prepend it as a unit via the storage's prependBuffer.
+        DynamicString sBuf := CREATE DynamicString(s)
+        dataPrependFrom(sBuf)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD prepend(DynamicString d) RETURNS (STATUS status) {
+        dataPrependFrom(d)
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    MODIFY METHOD prepend(char32 c) RETURNS (STATUS status) {
+        IF NOT UTFCodec.isStringSafeCodePoint(c) THEN {
+            status = FAILURE("DynamicString.prepend: code point is not valid text (noncharacter, surrogate, or control)")
+            RETURN (status)
+        }
+        int64 old = .data.length
+        // Shift existing codepoints RIGHT by 1 via HWM-extend writes.
+        // Reverse iteration: first write at index (old) extends length
+        // to old+1; subsequent writes at lower indices stay in range.
+        int64 i = old - 1
+        WHILE i >= 0 DO {
+            .data[i + 1] = .data[i]
+            i = i - 1
+        }
+        .data[0] = c
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// BUILDER MUTATIONS — replace -----------------------------------
+
+    /// Replace every occurrence of `needle` with `replacement`, in
+    /// place. Empty needle returns FAILURE (avoids infinite-substitution).
+    MODIFY METHOD replace(REFERENCE String needle, REFERENCE String replacement) RETURNS (STATUS status) {
+        IF needle->length() == 0 THEN {
+            status = FAILURE("DynamicString.replace: needle must be non-empty")
+            RETURN (status)
+        }
+        int64 needleLen = needle->length()
+        int64 replLen = replacement->length()
+        int64 n = .data.length
+        IF needleLen > n THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        DynamicString scratch := CREATE DynamicString()
+        int64 i = 0
+        WHILE i < n DO {
+            boolean match = FALSE
+            IF (i + needleLen) <= n THEN {
+                match = TRUE
+                FOR j = 0 UNTIL needleLen {
+                    char32 a = .data[i + j]
+                    char32 b = needle[j]
+                    IF a != b THEN {
+                        match = FALSE
+                        BREAK
+                    }
+                }
+            }
+            IF match THEN {
+                FOR k = 0 UNTIL replLen {
+                    char32 rc = replacement[k]
+                    STATUS aps = scratch->append(rc)
+                    IF aps IS FAILURE THEN { 
+                        // TO-DO - handle FAILURE                        
+                    }
+                }
+                i = i + needleLen
+            }
+            ELSE {
+                char32 cur = .data[i]
+                STATUS aps = scratch->append(cur)
+                IF aps IS FAILURE THEN { 
+                    // TO-DO - handle FAILURE
+                }
+                i = i + 1
+            }
+        }
+        .data->clear()
+        int64 m = scratch.data.length
+        FOR p = 0 UNTIL m {
+            char32 c = scratch.data[p]
+            .data[.data.length] = c
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// BUILDER MUTATIONS — padStart / padEnd -------------------------
+
+    /// Left-pad with `padChar` until the receiver is `targetLength`
+    /// CODE POINTS long. Already-longer receivers are left alone.
+    MODIFY METHOD padStart(int64 targetLength, char32 padChar) RETURNS (STATUS status) {
+        IF NOT UTFCodec.isStringSafeCodePoint(padChar) THEN {
+            status = FAILURE("DynamicString.padStart: padChar is not valid text (noncharacter, surrogate, or control)")
+            RETURN (status)
+        }
+        // `targetLength` is int64 (Phase 2 normalisation), so there is no sign
+        // cross to range-check and no conversion shim to call. The INT64_MAX
+        // guard that stood here existed only because the parameter was uint64;
+        // a target that large was never satisfiable anyway.
+        int64 want = targetLength
+        int64 cur = .data.length
+        IF cur >= want THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        int64 add = want - cur
+        int64 old = cur
+
+        // Shift existing codepoints RIGHT by `add` via HWM-extend writes.
+        int64 i = old - 1
+        WHILE i >= 0 DO {
+            .data[i + add] = .data[i]
+            i = i - 1
+        }
+        // Write padChar into the freed positions [0, add).
+        FOR p = 0 UNTIL add {
+            .data[p] = padChar
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+    /// Right-pad with `padChar` until the receiver is `targetLength`
+    /// CODE POINTS long.
+    MODIFY METHOD padEnd(int64 targetLength, char32 padChar) RETURNS (STATUS status) {
+        IF NOT UTFCodec.isStringSafeCodePoint(padChar) THEN {
+            status = FAILURE("DynamicString.padEnd: padChar is not valid text (noncharacter, surrogate, or control)")
+            RETURN (status)
+        }
+        // `targetLength` is int64 (Phase 2 normalisation), so there is no sign
+        // cross to range-check and no conversion shim to call. The INT64_MAX
+        // guard that stood here existed only because the parameter was uint64;
+        // a target that large was never satisfiable anyway.
+        int64 want = targetLength
+        int64 cur = .data.length
+        IF cur >= want THEN {
+            status = SUCCESS
+            RETURN (status)
+        }
+        int64 add = want - cur
+        FOR p = 0 UNTIL add {
+            .data[.data.length] = padChar
+        }
+        status = SUCCESS
+        RETURN (status)
+    }
+
+
+    /// ─── PRIVATE HELPERS ──────────────────────────────────────────
+
+    /// Backing-maintenance helpers. 
+    PRIVATE MODIFY METHOD dataTruncate(int64 n) {
+        WHILE .data.length > n DO {
+            $? = .data->remove(.data.length - 1)
+        }
+    }
+
+    PRIVATE MODIFY METHOD dataPrependFrom(REFERENCE DynamicString other) {
+        int64 add = other.data.length
+        int64 old = .data.length
+        IF add > 0 THEN {
+            int64 i = old
+            WHILE i > 0 DO {
+                i = i - 1
+                .data[i + add] = .data[i]
+            }
+            FOR j = 0 UNTIL add {
+                .data[j] = other.data[j]
+            }
+        }
+    }
+
+    PRIVATE METHOD isAsciiWhitespace(char32 c) RETURNS boolean {
+        RETURN ( (c == 0x20) OR (c == 0x09) OR (c == 0x0A) OR
+                 (c == 0x0D) OR (c == 0x0B) OR (c == 0x0C) )
+    }
+
+    /// ASCII-only case fold for codepoint comparisons (find / contains /
+    /// count with caseMatch=FALSE).
+    PRIVATE METHOD asciiFold(char32 c) RETURNS char32 {
+        IF (c >= 0x41) AND (c <= 0x5A) THEN {
+            RETURN (c + 0x20)
+        }
+        RETURN (c)
+    }
+
+    /// Compare `needle` against this DynamicString's slice starting at
+    /// codepoint index `at`. Caller has verified `at + needle.length <= this.length`.
+    PRIVATE METHOD matchesAt(int64 at, REFERENCE String needle, boolean caseMatch) RETURNS boolean {
+        int64 nN = needle->length()
+        FOR j = 0 UNTIL nN {
+            char32 a = .data[at + j]
+            char32 b = needle[j]
+            IF NOT caseMatch THEN {
+                a = asciiFold(a)
+                b = asciiFold(b)
+            }
+            IF a != b THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// Codepoint-range check for find / contains / count. `start` and
+    /// `length` are codepoint offsets into `.data`; both must be in
+    /// `[0, length()]` with `start + length <= length()`.
+    PRIVATE METHOD checkRange(int64 start, int64 length) {
+        int64 n = .data.length
+        boolean bad = FALSE
+        IF start < 0 THEN { bad = TRUE }
+        IF length < 0 THEN { bad = TRUE }
+        IF start > n THEN { bad = TRUE }
+        IF (start + length) > n THEN { bad = TRUE }
+        IF bad THEN {
+            String msg := ("DynamicString: range out of bounds")
+            PANIC IndexOutOfBoundsError(msg)
+        }
+    }
+
+    /// Build a fresh String from the codepoint range `[startCp, endCp)`
+    /// of this DynamicString. Used by split / splitLines.
+    PRIVATE METHOD stringFromCodepointRange(int64 startCp, int64 endCp) RETURNS String {
+        char32[] cps = CREATE(endCp-startCp)
+        FOR i = startCp UNTIL endCp {
+            cps[cps.length] = .data[i]
+        }
+        String result := CREATE String(cps,cps.length)
+        RETURN (result)
+    }
+}

@@ -1,0 +1,67 @@
+// RunServerJob.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::ProtocolServer
+ALIAS Networking::ServerControl
+ALIAS Networking::TlsContext
+
+// Runs a ProtocolServer (EchoFactory, RecordingHooks) on a pool worker, so the
+// test's main thread can be its client and stop it (X7). The server is built
+// as a LOCAL inside start(): start() is non-MODIFY, and run() and the setters
+// are MODIFY, which a field could not take (§2.1). It listens on 127.0.0.1,
+// port 0 — the test reads the port from control once it is set. Each read
+// and write is bounded at 2 s, so a client that goes quiet cannot hold a
+// worker past the test.
+CLASS RunServerJob IMPLEMENTS TaskStarter {
+    PRIVATE boolean secure
+    PRIVATE int32 workers
+    PRIVATE int32 queueCapacity
+    PRIVATE int32 pollMillis
+    PRIVATE SHARED MUTABLE REFERENCE ServerControl control
+    PRIVATE SHARED MUTABLE REFERENCE HookLog log
+
+    INIT(boolean overTls, int32 workerCount, int32 capacity, int32 acceptPollMillis, MUTABLE REFERENCE ServerControl k, MUTABLE REFERENCE HookLog l) {
+        .secure = overTls
+        .workers = workerCount
+        .queueCapacity = capacity
+        .pollMillis = acceptPollMillis
+        .control =@ k
+        .log =@ l
+    }
+
+    // On its pool worker: serve until stopped, then tell the log the job ended.
+    METHOD start() RETURNS STATUS {
+        STATUS result = serve()
+        .log->noteFinished()
+        RETURN (result)
+    }
+
+    // Builds the plain or TLS ProtocolServer as a local and runs it.
+    METHOD serve() RETURNS STATUS {
+        IF .secure THEN {
+            TlsContext tls := CREATE TlsContext()
+            IF tls->loadServer(TestCerts.chainPem(), TestCerts.keyPem()) THEN { }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+            ProtocolServer secureServer := CREATE ProtocolServer(tls, CREATE EchoFactory())
+            RETURN (runIt(secureServer))
+        }
+        ProtocolServer plainServer := CREATE ProtocolServer(CREATE EchoFactory())
+        RETURN (runIt(plainServer))
+    }
+
+    // Configures server from this job's settings and runs it until stopped.
+    METHOD runIt(MUTABLE REFERENCE ProtocolServer server) RETURNS STATUS {
+        server->setHooks(CREATE RecordingHooks(.log))
+        server->setWorkers(.workers, .queueCapacity)
+        server->setTimeouts(2000, .pollMillis)
+        server->listenOn("127.0.0.1", 0)
+        // ServerRunner: gh #514 keeps `server->run(.control)` from compiling here.
+        ServerRunner runner := CREATE ServerRunner(server, .control)
+        RETURN (runner->outcome())
+    }
+}

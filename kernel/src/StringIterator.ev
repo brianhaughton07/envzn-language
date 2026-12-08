@@ -1,0 +1,126 @@
+/*
+ StringIterator.ev — ValueIterator OF char32 over an immutable String.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// Same-width reinterpret bound STRAIGHT to the floor. These low-level types must
+// NOT reach for `AS`/`INTO`: a conversion use-site is a class -> CONVERSIONS-host
+// edge in the kernel's topological sort, and coupling an iterator to
+// `PrimitiveConversions` reorders the emit and breaks the include graph — which
+// is exactly the coupling the original comment here refused. The range check
+// stays explicit above; this only names the bit-level step. (2026-08-25.)
+FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
+
+
+/// ValueIterator OF char32 over an immutable String.
+///
+/// Mirrors ByteBufferIterator's design: the
+/// iterator snapshots its source's `char32[]` payload into its own
+/// storage at construction, so it is fully independent of the source
+/// String for its entire lifetime. char32 is a by-value primitive, so
+/// the value-form iterator interface is the right shape
+/// (nextValue / peekValue / skipValue, FAILURE on end-of-iteration).
+///
+/// Why snapshot, not REFERENCE: the iterator is included topo-early
+/// (before String complete) so its method bodies cannot access
+/// String members directly. Copying the char32[] at INIT sidesteps
+/// the include-order constraint. Strings are immutable so the
+/// snapshot is fresh-data-safe.
+INTERNAL FINAL CLASS StringIterator IMPLEMENTS ValueIterator OF char32 {
+
+    // BORROWED code-point payload — the iterator does not own it, so every
+    // caller must pass storage that OUTLIVES the iterator. `String.iterator()`
+    // passes its own field (a String is immutable and outlives its iterator);
+    // `DynamicString` and `StringView` likewise pass a field, never a temporary
+    // or a local. Passing either dangles, and nothing diagnoses it — gh #248.
+    // Snapshot storage, used ONLY by the owning INIT below; empty otherwise.
+    // A DynamicString cannot lend its own field here — its storage is
+    // `char32[128+]`, a different `_ValueArray` instantiation than the plain
+    // `char32[]` this borrows — so the mutable side hands over a copy instead.
+    // That also restores the snapshot semantics the mutable text types document:
+    // the walk stays stable even if the buffer is appended to afterwards.
+    PRIVATE char32[] owned
+    PRIVATE REFERENCE char32[] data
+    // Offset of the window's first code point within `data`. A StringView
+    // iterates a SLICE of the borrowed array, so the cursor is relative to this
+    // rather than to index 0. Restored 2026-08-25: while it was ignored, a view
+    // could only iterate by building a snapshot — and the snapshot was a LOCAL,
+    // so the iterator it returned dangled the moment the method exited.
+    PRIVATE int64 start
+    // Code-point count — cached so hasNext() / bounds checks are O(1).
+    PRIVATE int64 length
+    // Cursor position; 0 <= cursor <= length.
+    PRIVATE int64 cursor
+
+    /// Built by `String.iterator()`, `DynamicString.iterator()` and
+    /// `StringView.iterator()`, which pass their own `char32[]` FIELD plus the
+    /// window `[start, start+length)`. The iterator ALIASES that storage — it
+    /// borrows, it does not copy — so the argument must outlive the iterator.
+    /// `String`/`DynamicString` pass the whole array (`0, .data.length`); a view
+    /// passes its own slice.
+    INIT(REFERENCE char32[] source, int64 start, int64 length) {
+        .length = length
+        .cursor = 0
+        .start = start
+        .data =@ source
+    }
+
+    /// OWNING form — the iterator takes the array and lends itself the borrow.
+    /// `.data =@ .owned` is SELF-rooted, so the referent lives exactly as long
+    /// as the iterator does and the dangle that gh #248 describes cannot arise.
+    INIT(char32[] snapshot) {
+        .length = snapshot.length
+        .cursor = 0
+        .start = 0
+        .owned := snapshot
+        .data =@ .owned
+    }
+
+    CLEANUP { }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursor < .length)
+    }
+
+    MODIFY METHOD nextValue() RETURNS (char32 value | STATUS s) {
+        IF .cursor >= .length THEN {
+            s = FAILURE("StringIterator: end of iteration")
+            RETURN (s)
+        }
+        value = .data[.start + .cursor]
+        .cursor = .cursor + 1
+        RETURN (value)
+    }
+
+    METHOD peekValue() RETURNS (char32 value | STATUS s) {
+        IF .cursor >= .length THEN {
+            s = FAILURE("StringIterator: end of iteration")
+            RETURN (s)
+        }
+        value = .data[.start + .cursor]
+        RETURN (value)
+    }
+
+    MODIFY METHOD skipValue(uint64 n) RETURNS (char32 value | STATUS s) {
+        // Guard restored — see ByteBufferIterator.skip: it was commented out,
+        // so an out-of-range count reached the cursor arithmetic.
+        IF n > NumericLimits.INT64_MAX THEN {
+            s = FAILURE("StringIterator: skip past end")
+            RETURN (s)
+        }
+        int64 nSigned = FOREIGN::ev_convert_u64_to_i64(n)
+        int64 newCursor = .cursor + nSigned
+        IF newCursor >= .length THEN {
+            s = FAILURE("StringIterator: skip past end")
+            RETURN (s)
+        }
+        .cursor = newCursor
+        value = .data[.start + .cursor]
+        RETURN (value)
+    }
+}

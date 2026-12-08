@@ -1,0 +1,78 @@
+// SerdeByteBufferTest.ev — the serdeByteBufferSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeByteBufferSmoke — serde 3E: the ByteBuffer (base64) cell.
+//
+// ByteBuffer is the first ENCODED scalar: it stores bytes but travels as a
+// base64 String. The compiler-synthesized codec encodes it on the way out
+// (Base64Codec.toBase64) and decodes it on the way back (Base64Codec.fromBase64),
+// with a decode failure surfacing as a parse FAILURE. Both a scalar field and an
+// Array[ByteBuffer] go through the same encode/decode seam.
+//
+// Merged into Json/tests from smokes_archived/serdeByteBufferSmoke as SerdeByteBufferTest.
+
+MODULE JsonTest
+
+CLASS SerdeByteBufferTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — ByteBuffer serialize (base64)")
+
+        String raw = "Envzn"
+        ByteBuffer p := raw INTO ByteBuffer
+        Blob b := CREATE Blob("data", p)
+        String hi = "hi"
+        String ok = "ok"
+        ByteBuffer hiBytes := hi INTO ByteBuffer
+        ByteBuffer okBytes := ok INTO ByteBuffer
+        b->addChunk(hiBytes)
+        b->addChunk(okBytes)
+
+        // "Envzn" -> "RW52em4="; "hi" -> "aGk="; "ok" -> "b2s=".
+        String expected = "{\"name\":\"data\",\"payload\":\"RW52em4=\",\"chunks\":[\"aGk=\",\"b2s=\"]}"
+        IF Json::Codec.serialize(b) THEN {
+            String got := $=
+            r->expectString("a ByteBuffer serializes as a base64 string", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — ByteBuffer reconstruct (base64 decode)")
+
+        IF Json::Codec.parse[Blob](expected) THEN {
+            Blob q := $=
+            r->expectString("name round-tripped", q->getName(), "data")
+            r->expectBool("the scalar ByteBuffer decoded", q->payloadEquals(p), TRUE)
+            r->expectInt("both array elements decoded", q->chunkCount(), 2)
+            r->expectBool("array element 0 decoded", q->chunkEquals(0, hiBytes), TRUE)
+            r->expectBool("array element 1 decoded", q->chunkEquals(1, okBytes), TRUE)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Blob]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — a bad base64 string is a decode FAILURE")
+
+        // '!' is not a base64 character — fromBase64 fails, and that failure must
+        // propagate out of parse rather than yield a silently-wrong Blob.
+        IF Json::Codec.parse[Blob]("{\"name\":\"x\",\"payload\":\"!!!!\",\"chunks\":[]}") THEN {
+            r->fail("bad base64", "expected a decode FAILURE, got a value")
+        }
+        ELSE {
+            r->pass("a malformed base64 payload fails the parse")
+        }
+    }
+}

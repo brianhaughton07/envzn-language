@@ -1,0 +1,102 @@
+/*
+ ShallowDictionaryIterator.ev — the ReferenceIterator OF K returned by
+ ShallowDictionary.iterator(). Walks the struct-of-arrays slots, yielding a
+ REFERENCE K per live slot (`slotState[pos] == 1`).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The ReferenceIterator OF K returned by ShallowDictionary.iterator(). Walks the struct-of-arrays slots, yielding a REFERENCE K per live slot (`slotState[pos] == 1`).
+///
+/// Holds mutation-locking REFERENCEs to the dictionary's `keys` value-array and its
+/// `slotState` liveness array (bound with =@ in INIT); the lock pins the source
+/// dictionary against mutation for the iterator's declaring-block lifetime. Cursor
+/// `pos` is the next slot to examine; advanceToValid() skips empty (0) and tombstone
+/// (2) slots.
+///
+/// Parameterised over [K, V] to match the dictionary's arity; V is unused (the values
+/// are not walked), the hasher H is not needed (the iterator never hashes).
+TEMPLATE: GIVEN TYPES K, V;
+    K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]), 
+          PRIMITIVE(EXCEPT opaque,boolean,complex);
+    V IS Cloneable, PRIMITIVE (EXCEPT boolean):
+FINAL CLASS ShallowDictionaryIterator[K, V] IMPLEMENTS ReferenceIterator OF K {
+    PRIVATE REFERENCE K[] keys
+    PRIVATE REFERENCE int8[] slotState
+    PRIVATE int64 cap
+    PRIVATE int32 pos
+
+    INIT(REFERENCE K[] keyArr, REFERENCE int8[] stateArr, int64 capacity) {
+        .keys =@ keyArr
+        .slotState =@ stateArr
+        .cap = capacity
+        .pos = 0
+        advanceToValid()
+    }
+
+    /// Move `pos` to the next live slot (state == 1), or to `cap` (end).
+    PRIVATE MODIFY METHOD advanceToValid() {
+        boolean settled = FALSE
+        WHILE NOT settled DO {
+            IF .pos >= .cap THEN {
+                settled = TRUE
+            }
+            ELSE {
+                IF .slotState[.pos] == 1 THEN {
+                    settled = TRUE
+                }
+                ELSE {
+                    .pos = .pos + 1
+                }
+            }
+        }
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.pos < .cap)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE K value | STATUS s) {
+        IF .pos >= .cap THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .keys[.pos]
+        .pos = .pos + 1
+        advanceToValid()
+        RETURN (value)
+    }
+
+    METHOD peek() RETURNS (REFERENCE K value | STATUS s) {
+        IF .pos >= .cap THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .keys[.pos]
+        RETURN (value)
+    }
+
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K value | STATUS s) {
+        uint32 stepsTaken = 0
+        WHILE stepsTaken < n DO {
+            IF .pos >= .cap THEN {
+                s = FAILURE("skip past end")
+                RETURN (s)
+            }
+            .pos = .pos + 1
+            advanceToValid()
+            stepsTaken = stepsTaken + 1
+        }
+        IF .pos >= .cap THEN {
+            s = FAILURE("skip landed past end")
+            RETURN (s)
+        }
+        value =@ .keys[.pos]
+        RETURN (value)
+    }
+}

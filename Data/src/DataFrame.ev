@@ -1,0 +1,1944 @@
+// DataFrame.ev — the immutable, chainable frame. It orchestrates an ordered set
+// of columns of differing dtype (text, number) that *reads* heterogeneous, and
+// holds them behind the `IColumn` face as a value-array `IColumn[]`.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// STORAGE CHOICE (settled 2026-07-17): a value-array `IColumn[]`, not the
+// `Array[IColumn]` class. `Array[T]` is `GIVEN TYPE T IS Cloneable`, which would
+// force `IColumn EXTENDS Cloneable` + a narrowed `clone()` on every column; worse,
+// `=@ arr[i]` on an `Array[interface]` subscript mis-emits (compiler blocker #282),
+// and a frame must read its columns by index. A value-array sidesteps both — a
+// frame is immutable and shares its columns by reference, so it never needs the
+// element `clone()` the Cloneable bound exists to provide.
+//
+// NAME LOOKUP is a linear scan over the columns (each column self-names via
+// `name()`). Column counts are small (dozens), so the scan is not the cost; a
+// name→index dictionary is the O(1) upgrade if a frame ever grows wide.
+MODULE Data
+
+CLASS DataFrame {
+    PRIVATE IColumn[] columns
+
+    /// Adopt an ordered column set (the builder / reader path). The frame owns the
+    /// columns from here; it is immutable, so they are never mutated in place.
+    INIT(IColumn[] cols) {
+        .columns := cols
+    }
+
+    // ── shape ────────────────────────────────────────────────────────────
+
+    /// The number of rows — every column's `length()` (a rectangular frame). An
+    /// empty frame (no columns) has 0 rows.
+    METHOD rowCount() RETURNS int64 {
+        IF .columns.length == 0 THEN {
+            RETURN (0)
+        }
+        REFERENCE IColumn first =@ .columns[0]
+        RETURN (first->length())
+    }
+
+    /// The number of columns.
+    METHOD columnCount() RETURNS int64 {
+        RETURN (.columns.length)
+    }
+
+    /// The column names, in column order.
+    METHOD columnNames() RETURNS String[] {
+        String[] names := CREATE(.columns.length)
+        int64 n = .columns.length
+        int64 i = 0
+        WHILE i < n DO {
+            REFERENCE IColumn c =@ .columns[i]
+            names[names.length] := c->name()
+            i = i + 1
+        }
+        RETURN (names)
+    }
+
+    /// The index of the column named `name`, or -1 if there is none. First match
+    /// wins (a well-formed frame has unique names).
+    PRIVATE METHOD indexOf(REFERENCE String name) RETURNS int64 {
+        int64 n = .columns.length
+        int64 i = 0
+        WHILE i < n DO {
+            REFERENCE IColumn c =@ .columns[i]
+            String cn := c->name()
+            IF cn->equals(name) THEN {
+                RETURN (i)
+            }
+            i = i + 1
+        }
+        RETURN (-1)
+    }
+
+    /// Whether a column named `name` exists — the guard a caller uses before a
+    /// typed accessor to avoid the panic.
+    METHOD hasColumn(REFERENCE String name) RETURNS boolean {
+        RETURN (indexOf(name) >= 0)
+    }
+
+    // ── access ───────────────────────────────────────────────────────────
+    //
+    // Every accessor returns a borrow (`REFERENCE`) valid while the frame lives —
+    // the frame is immutable and shares its columns, so a read never copies. A
+    // missing name or wrong dtype is programmer misuse (§8.2): it PANICs a
+    // `DataError`, not a recoverable STATUS (those are for I/O and parse).
+
+    /// The column named `name`, as the erased `IColumn` face.
+    METHOD column(REFERENCE String name) RETURNS REFERENCE IColumn {
+        int64 idx = indexOf(name)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(name))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        RETURN (c)
+    }
+
+    /// The column named `name`, as a `TextColumn`. PANICs if missing, or if the
+    /// column exists but is not text.
+    METHOD textColumn(REFERENCE String name) RETURNS REFERENCE TextColumn {
+        int64 idx = indexOf(name)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(name))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        WHEN c IS TextColumn {
+            RETURN (c)
+        }
+        ELSE {
+            PANIC DataError(wrongTypeMessage(name, "text"))
+        }
+    }
+
+    /// The column named `name`, as a `NumberColumn`. PANICs if missing, or if the
+    /// column exists but is not numeric.
+    METHOD numberColumn(REFERENCE String name) RETURNS REFERENCE NumberColumn {
+        int64 idx = indexOf(name)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(name))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        WHEN c IS NumberColumn {
+            RETURN (c)
+        }
+        ELSE {
+            PANIC DataError(wrongTypeMessage(name, "number"))
+        }
+    }
+
+    /// The column named `name`, as a `BoolColumn`. PANICs if missing, or if the
+    /// column exists but is not boolean.
+    METHOD boolColumn(REFERENCE String name) RETURNS REFERENCE BoolColumn {
+        int64 idx = indexOf(name)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(name))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        WHEN c IS BoolColumn {
+            RETURN (c)
+        }
+        ELSE {
+            PANIC DataError(wrongTypeMessage(name, "boolean"))
+        }
+    }
+
+    /// The column named `name`, as a `DecimalColumn`. PANICs if missing, or if the
+    /// column exists but is not decimal.
+    METHOD decimalColumn(REFERENCE String name) RETURNS REFERENCE DecimalColumn {
+        int64 idx = indexOf(name)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(name))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        WHEN c IS DecimalColumn {
+            RETURN (c)
+        }
+        ELSE {
+            PANIC DataError(wrongTypeMessage(name, "decimal"))
+        }
+    }
+
+    /// The column named `name`, as a `TemporalColumn`. PANICs if missing, or if
+    /// the column exists but is not temporal.
+    METHOD temporalColumn(REFERENCE String name) RETURNS REFERENCE TemporalColumn {
+        int64 idx = indexOf(name)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(name))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        WHEN c IS TemporalColumn {
+            RETURN (c)
+        }
+        ELSE {
+            PANIC DataError(wrongTypeMessage(name, "temporal"))
+        }
+    }
+
+    // ── error messages ───────────────────────────────────────────────────
+
+    /// The message for a missing column. (The available-columns list and a
+    /// nearest-match "did you mean…?" over an edit distance are a planned
+    /// refinement — see §8.2; for now it names the column.)
+    PRIVATE METHOD notFoundMessage(REFERENCE String name) RETURNS String {
+        RETURN (("column not found: \"$1\"")->format(name))
+    }
+
+    /// The message for a right-name / wrong-dtype access.
+    PRIVATE METHOD wrongTypeMessage(REFERENCE String name, REFERENCE String expected) RETURNS String {
+        RETURN (("column \"$1\" is not a $2 column")->format(name, expected))
+    }
+
+    // ── structural transforms (§7.6) ───────────────────────────────────────
+    //
+    // Each returns a NEW immutable frame; the source is untouched. STEP-1
+    // MATERIALISATION: a retained column is COPIED into the derived frame via
+    // the `IColumn` seam (`withName`/`filterRows`), because the value-array
+    // `IColumn[]` holds OWNING handles — two frames cannot share one. True
+    // zero-copy sharing (a derived frame borrowing its parent's columns) is a
+    // deferred optimization that needs a ref-counted column handle Envzn does
+    // not yet express (§5); the copy is correct and, at Step-1 frame sizes,
+    // cheap. When sharing lands, only the `IColumn` seam changes — not these.
+
+    /// Whether column `at` of `names` names an existing column — compared at the
+    /// value-array boundary code-point-by-code-point (an owned name vs. the
+    /// borrowed `names[at]`), so no String crosses a call boundary.
+    PRIVATE METHOD nameMatches(REFERENCE String colName, REFERENCE String[] names, int64 at) RETURNS boolean {
+        REFERENCE String want =@ names[at]
+        int64 len = colName->length()
+        IF len != want->length() THEN {
+            RETURN (FALSE)
+        }
+        int64 k = 0
+        WHILE k < len DO {
+            IF colName[k] != want[k] THEN {
+                RETURN (FALSE)
+            }
+            k = k + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// The index of the column named `names[at]`, or -1 if there is none.
+    PRIVATE METHOD indexOfNameAt(REFERENCE String[] names, int64 at) RETURNS int64 {
+        int64 n = .columns.length
+        int64 i = 0
+        WHILE i < n DO {
+            REFERENCE IColumn c =@ .columns[i]
+            String cn := c->name()
+            IF nameMatches(cn, names, at) THEN {
+                RETURN (i)
+            }
+            i = i + 1
+        }
+        RETURN (-1)
+    }
+
+    /// Whether `c` (an ASCII letter/digit already lowercased) is a name character.
+    PRIVATE METHOD isNameChar(char32 c) RETURNS boolean {
+        boolean digit = (c >= 0x30) AND (c <= 0x39)
+        boolean lower = (c >= 0x61) AND (c <= 0x7A)
+        RETURN (digit OR lower)
+    }
+
+    /// `raw` trimmed, lowercased, and snake_cased: each run of non-name
+    /// characters collapses to a single `_`, with no leading or trailing `_`.
+    PRIVATE METHOD normalizeName(REFERENCE String raw) RETURNS String {
+        String trimmed := raw->trim()
+        String lowered := trimmed->toLower()
+        char32[] outc
+        char32 underscore = 0x5F
+        int64 n = lowered->length()
+        boolean pending = FALSE
+        boolean any = FALSE
+        int64 i = 0
+        WHILE i < n DO {
+            char32 c = lowered[i]
+            IF isNameChar(c) THEN {
+                IF pending AND any THEN {
+                    outc[outc.length] = underscore
+                }
+                outc[outc.length] = c
+                pending = FALSE
+                any = TRUE
+            }
+            ELSE {
+                pending = TRUE
+            }
+            i = i + 1
+        }
+        String result := outc INTO String
+        RETURN (result)
+    }
+
+    /// A new frame with every column name trimmed, lowercased, and snake_cased.
+    /// Column data is unchanged (each column carried across verbatim).
+    METHOD normalizeHeaders() RETURNS DataFrame {
+        IColumn[] out
+        int64 n = .columns.length
+        int64 i = 0
+        WHILE i < n DO {
+            REFERENCE IColumn c =@ .columns[i]
+            String raw := c->name()
+            String norm := normalizeName(raw)
+            out[out.length] := c->withName(norm)
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame keeping only the FIRST column of each repeated name.
+    METHOD dropDuplicateColumns() RETURNS DataFrame {
+        IColumn[] out
+        String[] seen := CREATE(.columns.length)
+        int64 n = .columns.length
+        int64 i = 0
+        WHILE i < n DO {
+            REFERENCE IColumn c =@ .columns[i]
+            String nm := c->name()
+            boolean dup = FALSE
+            int64 s = 0
+            WHILE (s < seen.length) AND (NOT dup) DO {
+                IF nameMatches(nm, seen, s) THEN {
+                    dup = TRUE
+                }
+                s = s + 1
+            }
+            IF NOT dup THEN {
+                seen[seen.length] := DUPLICATE nm
+                out[out.length] := c->withName(nm)
+            }
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame dropping every column whose cells are ALL null or blank.
+    METHOD dropEmptyColumns() RETURNS DataFrame {
+        IColumn[] out
+        int64 nrows = rowCount()
+        int64 n = .columns.length
+        int64 i = 0
+        WHILE i < n DO {
+            REFERENCE IColumn c =@ .columns[i]
+            boolean allBlank = TRUE
+            int64 r = 0
+            WHILE (r < nrows) AND allBlank DO {
+                IF NOT c->isNullOrBlank(r) THEN {
+                    allBlank = FALSE
+                }
+                r = r + 1
+            }
+            IF NOT allBlank THEN {
+                String nm := c->name()
+                out[out.length] := c->withName(nm)
+            }
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame dropping every row where ANY column in `cols` is null or
+    /// blank (whitespace-aware). A name in `cols` that is not a column is
+    /// programmer misuse — it PANICs a `DataError`, like the typed accessors.
+    METHOD requireValues(REFERENCE String[] cols) RETURNS DataFrame {
+        int64 ncols = .columns.length
+        int64 nrows = rowCount()
+        int64 m = cols.length
+        int64[] targets := CREATE(m)
+        int64 ci = 0
+        WHILE ci < m DO {
+            int64 idx = indexOfNameAt(cols, ci)
+            IF idx < 0 THEN {
+                String missing := cols[ci]->clone()
+                PANIC DataError(notFoundMessage(missing))
+            }
+            targets[targets.length] = idx
+            ci = ci + 1
+        }
+        boolean[] keep := CREATE(nrows)
+        int64 r = 0
+        WHILE r < nrows DO {
+            boolean ok = TRUE
+            int64 ti = 0
+            WHILE (ti < targets.length) AND ok DO {
+                int64 colIdx = targets[ti]
+                REFERENCE IColumn c =@ .columns[colIdx]
+                IF c->isNullOrBlank(r) THEN {
+                    ok = FALSE
+                }
+                ti = ti + 1
+            }
+            keep[keep.length] = ok
+            r = r + 1
+        }
+        IColumn[] out := CREATE(ncols)
+        int64 i = 0
+        WHILE i < ncols DO {
+            REFERENCE IColumn c =@ .columns[i]
+            out[out.length] := c->filterRows(keep)
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A by-reference iterator over the frame's rows — powers `FOR row IN
+    /// frame`, each `row` a `Row` view synthesized at its index and yielded by
+    /// reference (an `ObjectIterator OF Row`, Bug #331). Read-only.
+    METHOD iterator() RETURNS RowIterator {
+        RowIterator it := CREATE RowIterator(.columns, rowCount())
+        RETURN (it)
+    }
+
+    // ── expression API (§6) ────────────────────────────────────────────────
+
+    /// Bind one text column into a `ColumnExpr` for transformation. The named
+    /// column must exist and be text (else a `DataError`).
+    METHOD col(REFERENCE String name) RETURNS ColumnExpr {
+        String[] one
+        one[0] := DUPLICATE name
+        RETURN (cols(one))
+    }
+
+    /// Bind several text columns into one `ColumnExpr`; a transform then applies
+    /// to each. Every name must exist and be text.
+    METHOD cols(REFERENCE String[] names) RETURNS ColumnExpr {
+        TextColumn[] picked
+        int64 i = 0
+        WHILE i < names.length DO {
+            int64 idx = indexOfNameAt(names, i)
+            IF idx < 0 THEN {
+                PANIC DataError(notFoundMessage(names[i]->clone()))
+            }
+            REFERENCE IColumn c =@ .columns[idx]
+            WHEN c IS TextColumn {
+                String cn := c->name()
+                picked[picked.length] := c->renamed(cn)
+            }
+            ELSE {
+                PANIC DataError(wrongTypeMessage(names[i]->clone(), "text"))
+            }
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(picked)
+        RETURN (e)
+    }
+
+    /// Evaluate `exprs` against the frame and ADD/REPLACE the named result
+    /// columns (replace preserves column position; a new name is appended),
+    /// returning a new frame. Result names are assumed unique.
+    METHOD with(REFERENCE ColumnExpr[] exprs) RETURNS DataFrame {
+        IColumn[] out := CREATE(.columns.length)
+        int64 i = 0
+        WHILE i < .columns.length DO {
+            REFERENCE IColumn c =@ .columns[i]
+            String cn := c->name()
+            boolean done = FALSE
+            int64 e = 0
+            WHILE (e < exprs.length) AND (NOT done) DO {
+                REFERENCE ColumnExpr expr =@ exprs[e]
+                int64 rc = expr->resultCount()
+                int64 j = 0
+                WHILE (j < rc) AND (NOT done) DO {
+                    String rn := expr->resultName(j)
+                    IF rn->equals(cn) THEN {
+                        out[out.length] := expr->resultAt(j)
+                        done = TRUE
+                    }
+                    j = j + 1
+                }
+                e = e + 1
+            }
+            IF NOT done THEN {
+                out[out.length] := c->withName(cn)
+            }
+            i = i + 1
+        }
+        // append results whose names are not existing columns (new columns)
+        int64 e2 = 0
+        WHILE e2 < exprs.length DO {
+            REFERENCE ColumnExpr expr =@ exprs[e2]
+            int64 rc = expr->resultCount()
+            int64 j = 0
+            WHILE j < rc DO {
+                String rn := expr->resultName(j)
+                IF NOT hasColumn(rn) THEN {
+                    out[out.length] := expr->resultAt(j)
+                }
+                j = j + 1
+            }
+            e2 = e2 + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame of ONLY the expression results, in expression order.
+    METHOD select(REFERENCE ColumnExpr[] exprs) RETURNS DataFrame {
+        IColumn[] out
+        int64 e = 0
+        WHILE e < exprs.length DO {
+            REFERENCE ColumnExpr expr =@ exprs[e]
+            int64 rc = expr->resultCount()
+            int64 j = 0
+            WHILE j < rc DO {
+                out[out.length] := expr->resultAt(j)
+                j = j + 1
+            }
+            e = e + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame with a column named `name` computed row-by-row by `fn`
+    /// (a `Row -> DynamicString` lambda — the row-oriented escape hatch). Adds
+    /// the column, or replaces an existing same-named one in place. The result
+    /// is fully present (the lambda returns a value for every row).
+    METHOD withColumn(REFERENCE String name, LAMBDA fn) RETURNS DataFrame {
+        int64 nrows = rowCount()
+        String[] values := CREATE(nrows)
+        int64 i = 0
+        WHILE i < nrows DO {
+            Row row := CREATE Row(.columns, i)
+            DynamicString computed := fn(row)
+            values[values.length] := computed->toString()
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(values)
+        TextColumn newCol := CREATE TextColumn(name, store)
+
+        IColumn[] out := CREATE(.columns.length)
+        boolean replaced = FALSE
+        int64 j = 0
+        WHILE j < .columns.length DO {
+            REFERENCE IColumn c =@ .columns[j]
+            String cn := c->name()
+            IF cn->equals(name) THEN {
+                out[out.length] := newCol->withName(name)
+                replaced = TRUE
+            }
+            ELSE {
+                out[out.length] := c->withName(cn)
+            }
+            j = j + 1
+        }
+        IF NOT replaced THEN {
+            out[out.length] := newCol->withName(name)
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame with exactly the columns in `names`, in that order (a
+    /// structural pick). An unknown name is programmer misuse — a `DataError`.
+    METHOD select(REFERENCE String[] names) RETURNS DataFrame {
+        IColumn[] out
+        int64 m = names.length
+        int64 si = 0
+        WHILE si < m DO {
+            int64 idx = indexOfNameAt(names, si)
+            IF idx < 0 THEN {
+                String missing := names[si]->clone()
+                PANIC DataError(notFoundMessage(missing))
+            }
+            REFERENCE IColumn c =@ .columns[idx]
+            String nm := c->name()
+            out[out.length] := c->withName(nm)
+            si = si + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    // ── cleaning ops (DESIGN_QUEUE #99, the LGD port) ────────────────────────
+
+    /// A new frame with `column` installed: it REPLACES the column of the same
+    /// name, in place, or is appended when no column has that name. This is how
+    /// a column op (`fillNull`, `clip`, `toNumber`, …) re-enters a frame — pandas'
+    /// `df[name] = series`. Its length must equal `rowCount()` unless the frame
+    /// has no columns yet.
+    METHOD withColumn(REFERENCE IColumn column) RETURNS DataFrame {
+        String target := column->name()
+        IF (.columns.length > 0) AND (column->length() != rowCount()) THEN {
+            PANIC DataError(("withColumn: \"$1\" has $2 rows, the frame has $3")->format(target, column->length(), rowCount()))
+        }
+        int64 at = indexOf(target)
+        IColumn[] out
+        int64 i = 0
+        WHILE i < .columns.length DO {
+            IF i == at THEN {
+                out[out.length] := column->withName(target)
+            }
+            ELSE {
+                REFERENCE IColumn c =@ .columns[i]
+                String nm := c->name()
+                out[out.length] := c->withName(nm)
+            }
+            i = i + 1
+        }
+        IF at < 0 THEN {
+            out[out.length] := column->withName(target)
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame with column `oldName` called `newName` (pandas `rename`); every
+    /// other column, and the order, unchanged.
+    METHOD renamed(REFERENCE String oldName, REFERENCE String newName) RETURNS DataFrame {
+        int64 at = indexOf(oldName)
+        IF at < 0 THEN {
+            PANIC DataError(notFoundMessage(oldName))
+        }
+        IColumn[] out
+        int64 i = 0
+        WHILE i < .columns.length DO {
+            REFERENCE IColumn c =@ .columns[i]
+            IF i == at THEN {
+                out[out.length] := c->withName(newName)
+            }
+            ELSE {
+                String nm := c->name()
+                out[out.length] := c->withName(nm)
+            }
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame keeping the FIRST row of each distinct `keys` combination, in
+    /// source order (pandas `drop_duplicates(subset=keys, keep="first")`). Keys
+    /// compare as `groupBy` compares them — by value, with null equal to null.
+    /// It is exactly `groupBy(keys)->first()`: groups are numbered first-seen.
+    METHOD dropDuplicates(REFERENCE String[] keys) RETURNS DataFrame {
+        GroupBy grouped := groupBy(keys)
+        RETURN (grouped->first())
+    }
+
+    // ── row filters + concat (Step-2 B-1) ────────────────────────────────────
+
+    /// Rows where `col op v` holds, for a NUMBER / DECIMAL / BOOL / temporal
+    /// column. `v` is compared in the column's own domain: an INTEGER column
+    /// against an integral `v` exactly, a FLOAT column as float64, DECIMAL as
+    /// decimal128 (exact), BOOL as 0/1, a temporal column against its raw unit
+    /// (epoch days / millis of day / epoch millis — see `TemporalColumn.valueAt`).
+    /// A null cell never matches. A text column is a `DataError` — use `whereText`.
+    METHOD where(REFERENCE String col, Compare op, number v) RETURNS DataFrame {
+        boolean[] keep := whereMask(col, op, v)
+        RETURN (keepRows(keep))
+    }
+
+    /// Rows where `col op v` holds with `v` given as text. A TEXT column compares
+    /// code point by code point; a temporal column parses `v` once as ISO-8601 in
+    /// its own kind (DATE → `YYYY-MM-DD`; timestamps → the column's zone class);
+    /// BOOL accepts `true`/`false` in any case; NUMBER and DECIMAL parse `v` as a
+    /// value. A `v` that does not parse is a `DataError`. A null cell never matches.
+    METHOD whereText(REFERENCE String col, Compare op, REFERENCE String v) RETURNS DataFrame {
+        boolean[] keep := whereTextMask(col, op, v)
+        RETURN (keepRows(keep))
+    }
+
+    /// Rows whose `col` equals ANY of `values` (pandas `isin` as a filter). Each
+    /// value is taken as text and matched the way `whereText(col, EQ, value)`
+    /// matches it, so `"02"` finds an INTEGER `2`. A null cell matches nothing;
+    /// an empty `values` keeps no rows.
+    METHOD whereIn(REFERENCE String col, REFERENCE String[] values) RETURNS DataFrame {
+        IF indexOf(col) < 0 THEN {
+            PANIC DataError(notFoundMessage(col))
+        }
+        int64 nrows = rowCount()
+        boolean[] keep := CREATE(nrows)
+        FOR i = 0 UNTIL nrows {
+            keep[keep.length] = FALSE
+        }
+        FOR value IN values {
+            boolean[] hit := whereTextMask(col, Compare.EQ, value)
+            FOR i = 0 UNTIL nrows {
+                IF hit[i] THEN {
+                    keep[i] = TRUE
+                }
+            }
+        }
+        RETURN (keepRows(keep))
+    }
+
+    /// The keep mask behind `where`: TRUE where the row matches.
+    PRIVATE METHOD whereMask(REFERENCE String col, Compare op, number v) RETURNS boolean[] {
+        int64 idx = indexOf(col)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(col))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        int64 nrows = rowCount()
+        boolean[] keep := CREATE(nrows)
+        WHEN c IS NumberColumn {
+            boolean exactInt = FALSE
+            int64 vi = 0
+            IF c->kind() == NumberKind.INTEGER THEN {
+                IF v AS int64 THEN {
+                    vi = $RETURNED
+                    exactInt = TRUE
+                }
+            }
+            float64 vf = v INTO float64
+            int64 i = 0
+            WHILE i < nrows DO {
+                boolean hit = FALSE
+                IF NOT c->isNull(i) THEN {
+                    IF exactInt THEN {
+                        hit = cmpInt(c->int64At(i), op, vi)
+                    }
+                    ELSE {
+                        hit = cmpFloat(c->float64At(i), op, vf)
+                    }
+                }
+                keep[keep.length] = hit
+                i = i + 1
+            }
+        }
+        ELSE {
+            WHEN c IS DecimalColumn {
+                decimal128 dv = 0
+                IF v INTO decimal128 THEN {
+                    dv = $RETURNED
+                }
+                ELSE {
+                    PANIC DataError(("where: \"$1\" is not an exact decimal")->format(v INTO String))
+                }
+                int64 i = 0
+                WHILE i < nrows DO {
+                    boolean hit = FALSE
+                    IF NOT c->isNull(i) THEN {
+                        hit = cmpDecimal(c->get(i), op, dv)
+                    }
+                    keep[keep.length] = hit
+                    i = i + 1
+                }
+            }
+            ELSE {
+                WHEN c IS BoolColumn {
+                    int64 vb = 0
+                    IF v AS int64 THEN {
+                        vb = $RETURNED
+                    }
+                    ELSE {
+                        PANIC DataError(("where: a boolean column compares against 0 or 1, not \"$1\"")->format(v INTO String))
+                    }
+                    int64 i = 0
+                    WHILE i < nrows DO {
+                        boolean hit = FALSE
+                        IF NOT c->isNull(i) THEN {
+                            int64 cell = 0
+                            IF c->get(i) THEN {
+                                cell = 1
+                            }
+                            hit = cmpInt(cell, op, vb)
+                        }
+                        keep[keep.length] = hit
+                        i = i + 1
+                    }
+                }
+                ELSE {
+                    WHEN c IS TemporalColumn {
+                        int64 vt = 0
+                        IF v AS int64 THEN {
+                            vt = $RETURNED
+                        }
+                        ELSE {
+                            PANIC DataError(("where: a temporal column compares against an integer in its unit, not \"$1\"")->format(v INTO String))
+                        }
+                        int64 i = 0
+                        WHILE i < nrows DO {
+                            boolean hit = FALSE
+                            IF NOT c->isNull(i) THEN {
+                                hit = cmpInt(c->valueAt(i), op, vt)
+                            }
+                            keep[keep.length] = hit
+                            i = i + 1
+                        }
+                    }
+                    ELSE {
+                        PANIC DataError(("where: column \"$1\" is text — use whereText")->format(col))
+                    }
+                }
+            }
+        }
+        RETURN (keep)
+    }
+
+    /// The keep mask behind `whereText` (and `whereIn`): TRUE where the row matches.
+    PRIVATE METHOD whereTextMask(REFERENCE String col, Compare op, REFERENCE String v) RETURNS boolean[] {
+        int64 idx = indexOf(col)
+        IF idx < 0 THEN {
+            PANIC DataError(notFoundMessage(col))
+        }
+        REFERENCE IColumn c =@ .columns[idx]
+        int64 nrows = rowCount()
+        boolean[] keep := CREATE(nrows)
+        WHEN c IS TextColumn {
+            // Byte-wise over the stored UTF-8, which orders as code points do —
+            // the same order `String.compareTo` gives, with no per-cell String.
+            ByteBuffer vbuf := v INTO ByteBuffer
+            REFERENCE binary[] vbytes =@ vbuf->data()
+            int64 vlen = vbuf->size()
+            REFERENCE mda::TextColumn st =@ c->storeRef()
+            REFERENCE int64[] offs =@ st->offsets()
+            REFERENCE binary[] bs =@ st->bytes()
+            int64 i = 0
+            WHILE i < nrows DO {
+                boolean hit = FALSE
+                IF NOT st->isNull(i) THEN {
+                    int64 start = offs[i]
+                    int64 len = offs[i + 1] - start
+                    int64 shorter = len
+                    IF vlen < shorter THEN {
+                        shorter = vlen
+                    }
+                    int32 ord = System->memoryCompare(bs, start, vbytes, 0, shorter)
+                    IF ord == 0 THEN {
+                        IF len < vlen THEN {
+                            ord = -1
+                        }
+                        ELSE IF len > vlen THEN {
+                            ord = 1
+                        }
+                    }
+                    hit = cmpOrder(ord, op)
+                }
+                keep[keep.length] = hit
+                i = i + 1
+            }
+            RETURN (keep)
+        }
+        ELSE {
+            WHEN c IS TemporalColumn {
+                int64 vt = parseTemporalText(c->kind(), v)
+                int64 i = 0
+                WHILE i < nrows DO {
+                    boolean hit = FALSE
+                    IF NOT c->isNull(i) THEN {
+                        hit = cmpInt(c->valueAt(i), op, vt)
+                    }
+                    keep[keep.length] = hit
+                    i = i + 1
+                }
+                RETURN (keep)
+            }
+            ELSE {
+                WHEN c IS BoolColumn {
+                    String lower := v->toLower()
+                    number vb = 0
+                    IF lower->equals("true") THEN {
+                        vb = 1
+                    }
+                    ELSE IF NOT lower->equals("false") THEN {
+                        PANIC DataError(("whereText: \"$1\" is not true/false")->format(v))
+                    }
+                    RETURN (whereMask(col, op, vb))
+                }
+                ELSE {
+                    WHEN c IS DecimalColumn {
+                        IF v INTO decimal128 THEN {
+                            decimal128 dv = $RETURNED
+                            int64 i = 0
+                            WHILE i < nrows DO {
+                                boolean hit = FALSE
+                                IF NOT c->isNull(i) THEN {
+                                    hit = cmpDecimal(c->get(i), op, dv)
+                                }
+                                keep[keep.length] = hit
+                                i = i + 1
+                            }
+                            RETURN (keep)
+                        }
+                        ELSE {
+                            PANIC DataError(("whereText: \"$1\" is not an exact decimal")->format(v))
+                        }
+                    }
+                    ELSE {
+                        WHEN c IS NumberColumn {
+                            IF v INTO int64 THEN {
+                                number vi = $RETURNED
+                                RETURN (whereMask(col, op, vi))
+                            }
+                            ELSE IF v INTO float64 THEN {
+                                number vf = $RETURNED
+                                RETURN (whereMask(col, op, vf))
+                            }
+                            ELSE {
+                                PANIC DataError(("whereText: \"$1\" is not a number")->format(v))
+                            }
+                        }
+                        ELSE {
+                            PANIC DataError(("whereText: column \"$1\" has an unknown kind")->format(col))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows for which `fn(row)` is TRUE — the row-oriented escape hatch (a
+    /// `Row -> boolean` lambda), mirroring `withColumn`.
+    METHOD filter(LAMBDA fn) RETURNS DataFrame {
+        int64 nrows = rowCount()
+        boolean[] keep := CREATE(nrows)
+        int64 i = 0
+        WHILE i < nrows DO {
+            Row row := CREATE Row(.columns, i)
+            boolean hit = fn(row)
+            keep[keep.length] = hit
+            i = i + 1
+        }
+        RETURN (keepRows(keep))
+    }
+
+    /// This frame's rows followed by `other`'s. The frames must have the same
+    /// column names in the same order and each pair the same kind (a temporal
+    /// pair the same `TemporalKind`); INTEGER + FLOAT numbers promote to FLOAT.
+    /// Anything else is a `DataError`.
+    METHOD concat(REFERENCE DataFrame other) RETURNS DataFrame {
+        int64 ncols = .columns.length
+        IF other->columnCount() != ncols THEN {
+            PANIC DataError(("concat: $1 columns vs $2")->format(ncols, other->columnCount()))
+        }
+        IColumn[] out := CREATE(ncols)
+        int64 j = 0
+        WHILE j < ncols DO {
+            REFERENCE IColumn a =@ .columns[j]
+            REFERENCE IColumn b =@ other.columns[j]
+            String an := a->name()
+            String bn := b->name()
+            IF NOT an->equals(bn) THEN {
+                PANIC DataError(("concat: column $1 is \"$2\" here and \"$3\" there")->format(j, an, bn))
+            }
+            out[out.length] := appendPair(a, b, an)
+            j = j + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// `a`'s rows then `b`'s, dispatched on kind; a mismatch is a `DataError`.
+    PRIVATE METHOD appendPair(REFERENCE IColumn a, REFERENCE IColumn b, REFERENCE String name) RETURNS IColumn {
+        WHEN a IS TextColumn {
+            RETURN (a->appendColumn(b))
+        }
+        ELSE {
+            WHEN a IS NumberColumn {
+                RETURN (a->appendColumn(b))
+            }
+            ELSE {
+                WHEN a IS BoolColumn {
+                    RETURN (a->appendColumn(b))
+                }
+                ELSE {
+                    WHEN a IS DecimalColumn {
+                        RETURN (a->appendColumn(b))
+                    }
+                    ELSE {
+                        WHEN a IS TemporalColumn {
+                            WHEN b IS TemporalColumn {
+                                IF a->kind() != b->kind() THEN {
+                                    PANIC DataError(("concat: temporal column \"$1\" has two kinds")->format(name))
+                                }
+                            }
+                            ELSE {
+                                PANIC DataError(wrongTypeMessage(name, "temporal (concat)"))
+                            }
+                            RETURN (a->appendColumn(b))
+                        }
+                        ELSE {
+                            PANIC DataError(wrongTypeMessage(name, "a known kind (concat)"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every column filtered by `keep` — the shared tail of the row filters.
+    PRIVATE METHOD keepRows(REFERENCE boolean[] keep) RETURNS DataFrame {
+        IColumn[] out := CREATE(.columns.length)
+        int64 i = 0
+        WHILE i < .columns.length DO {
+            REFERENCE IColumn c =@ .columns[i]
+            out[out.length] := c->filterRows(keep)
+            i = i + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    PRIVATE METHOD cmpInt(int64 a, Compare op, int64 b) RETURNS boolean {
+        int32 ord = 0
+        IF a < b THEN {
+            ord = -1
+        }
+        ELSE IF a > b THEN {
+            ord = 1
+        }
+        RETURN (cmpOrder(ord, op))
+    }
+
+    PRIVATE METHOD cmpFloat(float64 a, Compare op, float64 b) RETURNS boolean {
+        int32 ord = 0
+        IF a < b THEN {
+            ord = -1
+        }
+        ELSE IF a > b THEN {
+            ord = 1
+        }
+        RETURN (cmpOrder(ord, op))
+    }
+
+    PRIVATE METHOD cmpDecimal(decimal128 a, Compare op, decimal128 b) RETURNS boolean {
+        int32 ord = 0
+        IF a->isLessThan(b) THEN {
+            ord = -1
+        }
+        ELSE IF b->isLessThan(a) THEN {
+            ord = 1
+        }
+        RETURN (cmpOrder(ord, op))
+    }
+
+    /// Whether a three-way ordering (`<0`, `0`, `>0`) satisfies `op`.
+    PRIVATE METHOD cmpOrder(int32 ord, Compare op) RETURNS boolean {
+        MATCH op {
+            WHEN Compare::EQ: {
+                RETURN (ord == 0)
+            }
+            WHEN Compare::NE: {
+                RETURN (ord != 0)
+            }
+            WHEN Compare::LT: {
+                RETURN (ord < 0)
+            }
+            WHEN Compare::LE: {
+                RETURN (ord <= 0)
+            }
+            WHEN Compare::GT: {
+                RETURN (ord > 0)
+            }
+            WHEN Compare::GE: {
+                RETURN (ord >= 0)
+            }
+        }
+        UNREACHABLE! => "DataFrame.cmpOrder: Compare is closed"
+    }
+
+    /// `v` in a temporal column's raw unit, parsed as ISO-8601 for its kind; a
+    /// `DataError` when it does not parse (TIME has no ISO shape here — compare a
+    /// TIME column with `where` and millis of day).
+    PRIVATE METHOD parseTemporalText(TemporalKind kind, REFERENCE String v) RETURNS int64 {
+        IF kind == TemporalKind.DATE THEN {
+            IF Iso8601.parseDate(v) THEN {
+                int64 got = $RETURNED
+                RETURN (got)
+            }
+            ELSE {
+                PANIC DataError(("whereText: \"$1\" is not a YYYY-MM-DD date")->format(v))
+            }
+        }
+        IF kind == TemporalKind.TIME THEN {
+            PANIC DataError("whereText: a TIME column compares with where(col, op, millisOfDay)")
+        }
+        int64 zone = Iso8601.zoneClassOf(v)
+        IF zone == 0 THEN {
+            PANIC DataError(("whereText: \"$1\" is not an ISO-8601 timestamp")->format(v))
+        }
+        IF Iso8601.parseWallMs(v) THEN {
+            int64 wall = $RETURNED
+            IF zone == 4 THEN {
+                int32 off = Iso8601.offsetMinutesOf(v)
+                RETURN (wall - ((off INTO int64) * 60000))
+            }
+            RETURN (wall)
+        }
+        ELSE {
+            PANIC DataError(("whereText: \"$1\" is not a valid timestamp")->format(v))
+        }
+    }
+
+    // ── sortBy (Step-2 B-4) ──────────────────────────────────────────────────
+
+    /// A new frame with the rows ordered by `keys`, earlier keys outranking later
+    /// ones. The sort is STABLE: rows that tie on every key keep their source
+    /// order, which is what makes a sorted result reproducible.
+    ///
+    /// NULLS SORT LAST IN BOTH DIRECTIONS. `ascending` reverses the order of the
+    /// values, not the meaning of absence — the same rule mda's `sortedIndices`
+    /// follows, so a Data sort and an mda sort agree.
+    ///
+    /// A bottom-up merge sort over an index array, then one `gatherRows` per
+    /// column — so every column keeps its kind and its source text.
+    METHOD sortBy(REFERENCE String[] keys, boolean ascending) RETURNS DataFrame {
+        IF keys.length == 0 THEN {
+            PANIC DataError("sortBy: at least one key column is required")
+        }
+        int64[] keyIdx := CREATE(keys.length)
+        int64 k = 0
+        WHILE k < keys.length DO {
+            String kn := keys[k]->clone()
+            int64 idx = indexOf(kn)
+            IF idx < 0 THEN {
+                PANIC DataError(notFoundMessage(kn))
+            }
+            keyIdx[keyIdx.length] = idx
+            k = k + 1
+        }
+        int64[] order := sortedRowOrder(keyIdx, ascending)
+        IColumn[] out := CREATE(.columns.length)
+        int64 c = 0
+        WHILE c < .columns.length DO {
+            REFERENCE IColumn col =@ .columns[c]
+            out[out.length] := col->gatherRows(order)
+            c = c + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// The row permutation `sortBy` applies — a bottom-up stable merge sort.
+    /// Bottom-up rather than recursive so the depth is a loop counter, not the
+    /// call stack, at the row counts a benchmark uses.
+    PRIVATE METHOD sortedRowOrder(REFERENCE int64[] keyIdx, boolean ascending) RETURNS int64[] {
+        int64 n = rowCount()
+        int64[] cur := CREATE(n)
+        int64[] buf := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            cur[cur.length] = i
+            buf[buf.length] = 0
+            i = i + 1
+        }
+        int64 width = 1
+        WHILE width < n DO {
+            int64 span = width * 2
+            int64 lo = 0
+            WHILE lo < n DO {
+                int64 mid = lo + width
+                IF mid > n THEN {
+                    mid = n
+                }
+                int64 hi = lo + span
+                IF hi > n THEN {
+                    hi = n
+                }
+                int64 p = lo
+                int64 q = mid
+                int64 o = lo
+                WHILE o < hi DO {
+                    boolean takeLeft = FALSE
+                    IF p >= mid THEN {
+                        takeLeft = FALSE
+                    }
+                    ELSE IF q >= hi THEN {
+                        takeLeft = TRUE
+                    }
+                    ELSE {
+                        // `<= 0` takes the LEFT run on a tie — that is the stability.
+                        int32 ord = compareRowsBy(keyIdx, cur[p], cur[q], ascending)
+                        IF ord <= 0 THEN {
+                            takeLeft = TRUE
+                        }
+                    }
+                    IF takeLeft THEN {
+                        buf[o] = cur[p]
+                        p = p + 1
+                    }
+                    ELSE {
+                        buf[o] = cur[q]
+                        q = q + 1
+                    }
+                    o = o + 1
+                }
+                lo = lo + span
+            }
+            int64 t = 0
+            WHILE t < n DO {
+                cur[t] = buf[t]
+                t = t + 1
+            }
+            width = span
+        }
+        RETURN (cur)
+    }
+
+    /// Order row `a` against row `b` across the key columns in order. A null is
+    /// last whichever way the sort runs, so `ascending` is applied only when both
+    /// cells are present.
+    PRIVATE METHOD compareRowsBy(REFERENCE int64[] keyIdx, int64 a, int64 b, boolean ascending) RETURNS int32 {
+        int64 k = 0
+        WHILE k < keyIdx.length DO {
+            REFERENCE IColumn c =@ .columns[keyIdx[k]]
+            boolean aNull = c->isNull(a)
+            boolean bNull = c->isNull(b)
+            IF aNull THEN {
+                IF NOT bNull THEN {
+                    RETURN (1)
+                }
+            }
+            ELSE IF bNull THEN {
+                RETURN (-1)
+            }
+            ELSE {
+                int32 ord = c->compareRows(a, b)
+                IF ord != 0 THEN {
+                    IF ascending THEN {
+                        RETURN (ord)
+                    }
+                    RETURN (0 - ord)
+                }
+            }
+            k = k + 1
+        }
+        RETURN (0)
+    }
+
+    // ── groupBy (Step-2 B-2) ─────────────────────────────────────────────────
+
+    /// Group the rows by `keys`, numbering groups in FIRST-SEEN order. The result
+    /// is a `GroupBy` view — nothing is copied until an aggregate is asked for.
+    ///
+    /// A single INTEGER `NumberColumn` key takes an int-keyed hash table; every
+    /// other shape builds one composite byte key per row and hashes that. Either
+    /// way a NULL key cell is a group of its own (the "no key" group), not a row
+    /// dropped on the floor — a row that exists must land somewhere.
+    ///
+    /// Keys compare by VALUE, never by source text: a column has one uniform
+    /// backing, so two cells that hold the same value render the same key.
+    METHOD groupBy(REFERENCE String[] keys) RETURNS GroupBy {
+        IF keys.length == 0 THEN {
+            PANIC DataError("groupBy: at least one key column is required")
+        }
+        int64[] keyIdx := CREATE(keys.length)
+        int64 k = 0
+        WHILE k < keys.length DO {
+            String kn := keys[k]->clone()
+            int64 idx = indexOf(kn)
+            IF idx < 0 THEN {
+                PANIC DataError(notFoundMessage(kn))
+            }
+            keyIdx[keyIdx.length] = idx
+            k = k + 1
+        }
+        int64 nrows = rowCount()
+        int64[] groupOf := CREATE(nrows)
+        int64[] firstRow := CREATE(nrows)
+        int64 groups = 0
+
+        boolean fastInt = FALSE
+        boolean fastText = FALSE
+        IF keys.length == 1 THEN {
+            REFERENCE IColumn only =@ .columns[keyIdx[0]]
+            WHEN only IS NumberColumn {
+                IF only->kind() == NumberKind.INTEGER THEN {
+                    fastInt = TRUE
+                }
+            }
+            ELSE {
+                WHEN only IS TextColumn {
+                    fastText = TRUE
+                }
+                ELSE {
+                }
+            }
+        }
+
+        IF fastInt THEN {
+            REFERENCE IColumn only =@ .columns[keyIdx[0]]
+            WHEN only IS NumberColumn {
+                Dictionary[int64, int64, DefaultHasher[int64]] seen := CREATE ChainedHashDictionary[int64, int64, DefaultHasher[int64]]()
+                int64 nullGroup = -1
+                int64 i = 0
+                WHILE i < nrows DO {
+                    int64 gid = -1
+                    IF only->isNull(i) THEN {
+                        IF nullGroup < 0 THEN {
+                            nullGroup = groups
+                            firstRow[firstRow.length] = i
+                            groups = groups + 1
+                        }
+                        gid = nullGroup
+                    }
+                    ELSE {
+                        int64 cell = only->int64At(i)
+                        IF seen->lookup(cell) THEN {
+                            gid = $RETURNED
+                        }
+                        ELSE {
+                            gid = groups
+                            firstRow[firstRow.length] = i
+                            groups = groups + 1
+                            STATUS ins = seen->insertCopy(cell, gid)
+                            IF ins IS FAILURE THEN {
+                                PANIC DataError("groupBy: the group table refused a key")
+                            }
+                        }
+                    }
+                    groupOf[groupOf.length] = gid
+                    i = i + 1
+                }
+            }
+            ELSE {
+                PANIC DataError("groupBy: the int fast path lost its column")
+            }
+        }
+        ELSE IF fastText THEN {
+            // A single text key: the key IS the stored byte window, so the
+            // BinaryWord opens straight onto the column's bytes — nothing is
+            // copied until the table interns a NEW key. Null is its own group.
+            REFERENCE IColumn only =@ .columns[keyIdx[0]]
+            WHEN only IS TextColumn {
+                REFERENCE mda::TextColumn st =@ only->storeRef()
+                REFERENCE int64[] offs =@ st->offsets()
+                // WORKAROUND (E3040): a BinaryWord over the REFERENCE `st->bytes()`
+                // is rejected as borrowing a temporary, so take one bulk copy of
+                // the byte pool into an owned local and open the windows on that.
+                binary[] bs := DUPLICATE st->bytes()
+                Dictionary[BinaryWord,int64,Hasher[BinaryWord]] seen := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+                int64 nullGroup = -1
+                int64 i = 0
+                WHILE i < nrows DO {
+                    int64 gid = -1
+                    IF st->isNull(i) THEN {
+                        IF nullGroup < 0 THEN {
+                            nullGroup = groups
+                            firstRow[firstRow.length] = i
+                            groups = groups + 1
+                        }
+                        gid = nullGroup
+                    }
+                    ELSE {
+                        int64 start = offs[i]
+                        BinaryWord kw := CREATE BinaryWord(bs, start, offs[i + 1] - start)
+                        boolean found, int64 hit := seen->lookupFast(kw)
+                        IF found THEN {
+                            gid = hit
+                        }
+                        ELSE {
+                            gid = groups
+                            firstRow[firstRow.length] = i
+                            groups = groups + 1
+                            STATUS ins = seen->insert(kw, gid)
+                            IF ins IS FAILURE THEN {
+                                PANIC DataError("groupBy: the group table refused a key")
+                            }
+                        }
+                    }
+                    groupOf[groupOf.length] = gid
+                    i = i + 1
+                }
+            }
+            ELSE {
+                PANIC DataError("groupBy: the text fast path lost its column")
+            }
+        }
+        ELSE {
+            Dictionary[BinaryWord,int64,Hasher[BinaryWord]] seen := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+            binary[] kb
+            int64 i = 0
+            WHILE i < nrows DO {
+                groupKeyBytes(keyIdx, i, kb)
+                BinaryWord kw := CREATE BinaryWord(kb, 0, kb.length)
+                int64 gid = -1
+                boolean found, int64 hit := seen->lookupFast(kw)
+                IF found THEN {
+                    gid = hit
+                }
+                ELSE {
+                    gid = groups
+                    firstRow[firstRow.length] = i
+                    groups = groups + 1
+                    STATUS ins = seen->insert(kw, gid)
+                    IF ins IS FAILURE THEN {
+                        PANIC DataError("groupBy: the group table refused a key")
+                    }
+                }
+                groupOf[groupOf.length] = gid
+                i = i + 1
+            }
+        }
+        GroupBy gb := CREATE GroupBy(.columns, keys, groupOf, firstRow, groups)
+        RETURN (gb)
+    }
+
+    /// One row's composite key: each key cell's VALUE text in UTF-8, each followed
+    /// by a `0x00` terminator; a null cell contributes a lone `0x01` before its
+    /// terminator. Value text never contains `0x00`, so the encoding is
+    /// unambiguous — `["a", ""]` and `["a", null]` and `["a"]` all differ.
+    ///
+    /// Frame-agnostic on purpose: `groupBy` keys one frame with it and `join`
+    /// keys two, which is what makes a left key and a right key comparable.
+    PRIVATE METHOD keyBytesOf(REFERENCE IColumn[] cols, REFERENCE int64[] keyIdx, int64 row,
+                              MUTABLE REFERENCE binary[] out) {
+        out->clear()
+        int64 k = 0
+        WHILE k < keyIdx.length DO {
+            REFERENCE IColumn c =@ cols[keyIdx[k]]
+            IF c->isNull(row) THEN {
+                out[out.length] = 0x01
+            }
+            ELSE {
+                appendKeyCell(c, row, out)
+            }
+            out[out.length] = 0x00
+            k = k + 1
+        }
+    }
+
+    /// Append a present cell's VALUE text as UTF-8. A text cell is its stored
+    /// byte window (no String); an INTEGER is its decimal digits written straight
+    /// into the buffer; every other kind goes through `keyTextAt`.
+    PRIVATE METHOD appendKeyCell(REFERENCE IColumn c, int64 row, MUTABLE REFERENCE binary[] out) {
+        WHEN c IS TextColumn {
+            REFERENCE mda::TextColumn st =@ c->storeRef()
+            REFERENCE int64[] offs =@ st->offsets()
+            int64 start = offs[row]
+            int64 len = offs[row + 1] - start
+            IF len > 0 THEN {
+                int64 base = out.length
+                out[base + len - 1] = 0x00
+                System->memoryCopy(out, base, st->bytes(), start, len)
+            }
+            RETURN
+        }
+        ELSE {
+            WHEN c IS NumberColumn {
+                IF c->kind() == NumberKind.INTEGER THEN {
+                    appendDecimal(c->int64At(row), out)
+                    RETURN
+                }
+            }
+            ELSE {
+            }
+        }
+        String cell := keyTextAt(c, row)
+        ByteBuffer bb := cell INTO ByteBuffer
+        int64 n = bb->size()
+        REFERENCE binary[] data =@ bb->data()
+        int64 b = 0
+        WHILE b < n DO {
+            out[out.length] = data[b]
+            b = b + 1
+        }
+    }
+
+    /// `v`'s decimal text (what `v INTO String` renders) appended as ASCII bytes.
+    /// Digits are peeled off the NEGATIVE side so int64's minimum never overflows.
+    PRIVATE METHOD appendDecimal(int64 v, MUTABLE REFERENCE binary[] out) {
+        IF v < 0 THEN {
+            out[out.length] = 0x2D
+        }
+        int64 q = v
+        IF q > 0 THEN {
+            q = 0 - q
+        }
+        int64 first = out.length
+        DO {
+            int64 d = 48 - (q % 10)
+            out[out.length] = d BAND 0xFF
+            q = q / 10
+        }
+        WHILE q != 0
+        int64 lo = first
+        int64 hi = out.length - 1
+        WHILE lo < hi DO {
+            out->swap(lo, hi)
+            lo = lo + 1
+            hi = hi - 1
+        }
+    }
+
+    /// This frame's composite key for `row`.
+    PRIVATE METHOD groupKeyBytes(REFERENCE int64[] keyIdx, int64 row, MUTABLE REFERENCE binary[] out) {
+        keyBytesOf(.columns, keyIdx, row, out)
+    }
+
+    /// Whether `keyIdx` names exactly one key and it is an INTEGER NumberColumn.
+    PRIVATE METHOD intKeyed(REFERENCE IColumn[] cols, REFERENCE int64[] keyIdx) RETURNS boolean {
+        IF keyIdx.length != 1 THEN {
+            RETURN (FALSE)
+        }
+        REFERENCE IColumn c =@ cols[keyIdx[0]]
+        WHEN c IS NumberColumn {
+            RETURN (c->kind() == NumberKind.INTEGER)
+        }
+        ELSE {
+            RETURN (FALSE)
+        }
+    }
+
+    /// Whether any key cell of `row` is null — such a row never joins.
+    PRIVATE METHOD keyHasNull(REFERENCE IColumn[] cols, REFERENCE int64[] keyIdx, int64 row) RETURNS boolean {
+        int64 k = 0
+        WHILE k < keyIdx.length DO {
+            REFERENCE IColumn c =@ cols[keyIdx[k]]
+            IF c->isNull(row) THEN {
+                RETURN (TRUE)
+            }
+            k = k + 1
+        }
+        RETURN (FALSE)
+    }
+
+    /// The index of the column named `name` in `cols`, or -1.
+    PRIVATE METHOD indexIn(REFERENCE IColumn[] cols, REFERENCE String name) RETURNS int64 {
+        int64 j = 0
+        WHILE j < cols.length DO {
+            REFERENCE IColumn c =@ cols[j]
+            String cn := c->name()
+            IF cn->equals(name) THEN {
+                RETURN (j)
+            }
+            j = j + 1
+        }
+        RETURN (-1)
+    }
+
+
+    /// A present cell's VALUE as text — never its source text, so `2` and `2.0`
+    /// in one FLOAT column give one key. Uniform backing per column makes that so.
+    PRIVATE METHOD keyTextAt(REFERENCE IColumn c, int64 row) RETURNS String {
+        WHEN c IS TextColumn {
+            RETURN (c->get(row))
+        }
+        ELSE {
+            WHEN c IS NumberColumn {
+                IF c->kind() == NumberKind.INTEGER THEN {
+                    RETURN (c->int64At(row) INTO String)
+                }
+                RETURN (c->float64At(row) INTO String)
+            }
+            ELSE {
+                WHEN c IS BoolColumn {
+                    IF c->get(row) THEN {
+                        RETURN ("true")
+                    }
+                    RETURN ("false")
+                }
+                ELSE {
+                    WHEN c IS DecimalColumn {
+                        RETURN (c->canonicalTextAt(row))
+                    }
+                    ELSE {
+                        WHEN c IS TemporalColumn {
+                            RETURN (c->valueAt(row) INTO String)
+                        }
+                        ELSE {
+                            PANIC DataError(("groupBy: column \"$1\" has an unknown kind")->format(c->name()))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── join / group / coalesce (the merge-flow API) ────────────────────────
+
+    PRIVATE METHOD bytesOf(REFERENCE String s) RETURNS binary[] {
+        ByteBuffer bb := s INTO ByteBuffer
+        binary[] out
+        int64 n = bb->size()
+        int64 i = 0
+        WHILE i < n DO {
+            out[out.length] := bb[i]
+            i = i + 1
+        }
+        RETURN (out)
+    }
+
+    /// The '|'-joined key cell text (exact/case-sensitive) for `row` over `keys`.
+    PRIVATE METHOD joinKeys(REFERENCE Row row, REFERENCE String[] keys) RETURNS String {
+        DynamicString d := CREATE DynamicString("")
+        int64 i = 0
+        WHILE i < keys.length DO {
+            IF i > 0 THEN {
+                STATUS s = d->append("|")
+                IF s IS FAILURE THEN { }
+            }
+            STATUS s2 = d->append(row->text(keys[i]))
+            IF s2 IS FAILURE THEN { }
+            i = i + 1
+        }
+        RETURN (d->toString())
+    }
+
+    /// Join `right` onto this frame by equality on the `on` columns, which must
+    /// name a column in BOTH frames. The result carries every column of this
+    /// frame, then `right`'s non-key columns; a right column whose name is
+    /// already taken gains a `_right` suffix. Key columns come from the left.
+    ///
+    /// ONE-TO-MANY IS REAL: a left row matching k right rows yields k rows, the
+    /// matches in ascending right-row order. `INNER` drops a left row with no
+    /// match; `LEFT` keeps it and fills the right columns with NULL — not with
+    /// empty text, so "no match" and "matched an empty cell" stay distinct.
+    ///
+    /// A NULL key cell never matches, not even another NULL (SQL's rule, and the
+    /// one `where` already follows). Under `LEFT` such a row survives unmatched.
+    ///
+    /// Right columns keep their kind: the match list is gathered, not stringified.
+    METHOD join(REFERENCE DataFrame right, REFERENCE String[] on, JoinKind kind) RETURNS DataFrame {
+        IF on.length == 0 THEN {
+            PANIC DataError("join: at least one key column is required")
+        }
+        int64[] leftKeyIdx := CREATE(on.length)
+        int64[] rightKeyIdx := CREATE(on.length)
+        int64 k = 0
+        WHILE k < on.length DO {
+            String kn := on[k]->clone()
+            int64 li = indexIn(.columns, kn->clone())
+            IF li < 0 THEN {
+                PANIC DataError(("join: key column \"$1\" is not in the left frame")->format(kn))
+            }
+            int64 ri = indexIn(right.columns, kn->clone())
+            IF ri < 0 THEN {
+                PANIC DataError(("join: key column \"$1\" is not in the right frame")->format(kn))
+            }
+            leftKeyIdx[leftKeyIdx.length] = li
+            rightKeyIdx[rightKeyIdx.length] = ri
+            k = k + 1
+        }
+
+        // Index the right frame: one key id per distinct key, then a per-key
+        // chain of its rows. Building the chain in reverse makes traversal
+        // ascending, so a left row's matches come out in right-row order.
+        // `keyIdOf[r]` / `leftKid[l]` hold each row's key id, -1 for a null key
+        // (or, on the left, a key the right frame does not have).
+        int64 rn = right->rowCount()
+        int64 ln = rowCount()
+        int64[] keyIdOf := CREATE(rn)
+        int64[] leftKid := CREATE(ln)
+        int64 nkeys = 0
+        IF intKeyed(.columns, leftKeyIdx) AND intKeyed(right.columns, rightKeyIdx) THEN {
+            // One INTEGER key on both sides: hash the int64 values themselves —
+            // the same answer the value-text key gives, with no text at all.
+            REFERENCE IColumn rk =@ right.columns[rightKeyIdx[0]]
+            REFERENCE IColumn lk =@ .columns[leftKeyIdx[0]]
+            WHEN rk IS NumberColumn {
+                WHEN lk IS NumberColumn {
+                    Dictionary[int64, int64, DefaultHasher[int64]] ids := CREATE ChainedHashDictionary[int64, int64, DefaultHasher[int64]]()
+                    FOR r = 0 UNTIL rn {
+                        int64 kid = -1
+                        IF NOT rk->isNull(r) THEN {
+                            int64 cell = rk->int64At(r)
+                            IF ids->lookup(cell) THEN {
+                                kid = $RETURNED
+                            }
+                            ELSE {
+                                kid = nkeys
+                                nkeys = nkeys + 1
+                                STATUS ins = ids->insertCopy(cell, kid)
+                                IF ins IS FAILURE THEN {
+                                    PANIC DataError("join: the key table refused a key")
+                                }
+                            }
+                        }
+                        keyIdOf[keyIdOf.length] = kid
+                    }
+                    FOR l = 0 UNTIL ln {
+                        int64 kid = -1
+                        IF NOT lk->isNull(l) THEN {
+                            IF ids->lookup(lk->int64At(l)) THEN {
+                                kid = $RETURNED
+                            }
+                        }
+                        leftKid[leftKid.length] = kid
+                    }
+                }
+                ELSE {
+                    UNREACHABLE! => "join: the int key path lost its left column"
+                }
+            }
+            ELSE {
+                UNREACHABLE! => "join: the int key path lost its right column"
+            }
+        }
+        ELSE {
+            Dictionary[BinaryWord,int64,Hasher[BinaryWord]] keyIds := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+            binary[] kb
+            int64 ri2 = 0
+            WHILE ri2 < rn DO {
+                int64 kid = -1
+                IF NOT keyHasNull(right.columns, rightKeyIdx, ri2) THEN {
+                    keyBytesOf(right.columns, rightKeyIdx, ri2, kb)
+                    BinaryWord kw := CREATE BinaryWord(kb, 0, kb.length)
+                    boolean found, int64 hit := keyIds->lookupFast(kw)
+                    IF found THEN {
+                        kid = hit
+                    }
+                    ELSE {
+                        kid = nkeys
+                        nkeys = nkeys + 1
+                        STATUS ins = keyIds->insert(kw, kid)
+                        IF ins IS FAILURE THEN {
+                            PANIC DataError("join: the key table refused a key")
+                        }
+                    }
+                }
+                keyIdOf[keyIdOf.length] = kid
+                ri2 = ri2 + 1
+            }
+            int64 lp = 0
+            WHILE lp < ln DO {
+                int64 kid = -1
+                IF NOT keyHasNull(.columns, leftKeyIdx, lp) THEN {
+                    keyBytesOf(.columns, leftKeyIdx, lp, kb)
+                    BinaryWord lw := CREATE BinaryWord(kb, 0, kb.length)
+                    boolean found, int64 hit := keyIds->lookupFast(lw)
+                    IF found THEN {
+                        kid = hit
+                    }
+                }
+                leftKid[leftKid.length] = kid
+                lp = lp + 1
+            }
+        }
+        int64[] head := CREATE(nkeys)
+        int64 h = 0
+        WHILE h < nkeys DO {
+            head[head.length] = -1
+            h = h + 1
+        }
+        int64[] nextOf := CREATE(rn)
+        int64 z = 0
+        WHILE z < rn DO {
+            nextOf[nextOf.length] = -1
+            z = z + 1
+        }
+        int64 back = rn - 1
+        WHILE back >= 0 DO {
+            int64 kid = keyIdOf[back]
+            IF kid >= 0 THEN {
+                nextOf[back] = head[kid]
+                head[kid] = back
+            }
+            back = back - 1
+        }
+
+        // Probe: every left row, in order, against the chain.
+        int64[] leftRows := CREATE(ln)
+        int64[] rightRows := CREATE(ln)
+        int64 li2 = 0
+        WHILE li2 < ln DO {
+            boolean matched = FALSE
+            int64 kid = leftKid[li2]
+            IF kid >= 0 THEN {
+                int64 rr = head[kid]
+                WHILE rr >= 0 DO {
+                    leftRows[leftRows.length] = li2
+                    rightRows[rightRows.length] = rr
+                    matched = TRUE
+                    rr = nextOf[rr]
+                }
+            }
+            IF NOT matched THEN {
+                IF kind == JoinKind.LEFT THEN {
+                    leftRows[leftRows.length] = li2
+                    rightRows[rightRows.length] = -1
+                }
+            }
+            li2 = li2 + 1
+        }
+
+        // Assemble: two gathers, so every column keeps its kind.
+        IColumn[] out := CREATE(.columns.length)
+        int64 c = 0
+        WHILE c < .columns.length DO {
+            REFERENCE IColumn col =@ .columns[c]
+            out[out.length] := col->gatherRows(leftRows)
+            c = c + 1
+        }
+        int64 rc = 0
+        WHILE rc < right.columns.length DO {
+            boolean isKey = FALSE
+            int64 kk = 0
+            WHILE kk < rightKeyIdx.length DO {
+                IF rightKeyIdx[kk] == rc THEN {
+                    isKey = TRUE
+                }
+                kk = kk + 1
+            }
+            IF NOT isKey THEN {
+                REFERENCE IColumn col =@ right.columns[rc]
+                String rname := col->name()
+                IColumn gathered := col->gatherRows(rightRows)
+                IF indexIn(.columns, rname->clone()) >= 0 THEN {
+                    DynamicString suffixedText := CREATE DynamicString(rname)
+                    suffixedText->append("_right")
+                    String suffixed := suffixedText->toString()
+                    out[out.length] := gathered->withName(suffixed)
+                }
+                ELSE {
+                    out[out.length] := gathered
+                }
+            }
+            rc = rc + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// `join(right, onKeys, JoinKind.LEFT)`.
+    ///
+    /// CHANGED IN STEP-2: this used to render every right column as text, write
+    /// `""` where nothing matched, and keep only the last row of a duplicated
+    /// right key. It now preserves kinds, writes NULL for no match, and fans out
+    /// on duplicates. It had no callers and no tests when that changed.
+    METHOD leftJoin(REFERENCE DataFrame right, REFERENCE String[] onKeys) RETURNS DataFrame {
+        RETURN (join(right, onKeys, JoinKind.LEFT))
+    }
+
+    /// A new frame where `targetCol` cells that are empty are filled from
+    /// `fallbackCol`, and `fallbackCol` is dropped. Both must exist.
+    METHOD coalesce(REFERENCE String targetCol, REFERENCE String fallbackCol) RETURNS DataFrame {
+        int64 nrows = rowCount()
+        String[] vals := CREATE(nrows)
+        int64 i = 0
+        WHILE i < nrows DO {
+            Row row := CREATE Row(.columns, i)
+            String t := row->text(targetCol)
+            IF t->isEmpty() THEN {
+                vals[vals.length] := row->text(fallbackCol)
+            }
+            ELSE {
+                vals[vals.length] := t
+            }
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(vals)
+        TextColumn newCol := CREATE TextColumn(targetCol, store)
+
+        IColumn[] out := CREATE(.columns.length)
+        int64 j = 0
+        WHILE j < .columns.length DO {
+            REFERENCE IColumn col =@ .columns[j]
+            String cn := col->name()
+            IF cn->equals(targetCol) THEN {
+                out[out.length] := newCol->withName(targetCol)
+            }
+            ELSE IF cn->equals(fallbackCol) THEN {
+            }
+            ELSE {
+                out[out.length] := col->withName(cn)
+            }
+            j = j + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// Group by `keyCol`; emit a two-column frame [keyCol, valueCol] holding the
+    /// keys that map to exactly ONE distinct `valueCol` value (first-seen order).
+    METHOD groupByUnique(REFERENCE String keyCol, REFERENCE String valueCol) RETURNS DataFrame {
+        Dictionary[BinaryWord,int64,Hasher[BinaryWord]] distinct := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+        Dictionary[BinaryWord,int64,Hasher[BinaryWord]] firstIdx := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+        Dictionary[BinaryWord,int64,Hasher[BinaryWord]] pairSeen := CREATE StringKeyedDictionary[int64,Hasher[BinaryWord]]()
+        String[] orderKeys
+        int64 nrows = rowCount()
+        int64 i = 0
+        WHILE i < nrows DO {
+            Row row := CREATE Row(.columns, i)
+            String kv := row->text(keyCol)
+            String vv := row->text(valueCol)
+            IF NOT kv->isEmpty() THEN {
+                binary[] pkb := bytesOf(("$1|$2")->format(kv, vv))
+                BinaryWord pkw := CREATE BinaryWord(pkb, 0, pkb.length)
+                IF NOT pairSeen->contains(pkw) THEN {
+                    STATUS s1 = pairSeen->insert(pkw, 1)
+                    IF s1 IS FAILURE THEN { }
+                    binary[] kb := bytesOf(kv)
+                    BinaryWord kw := CREATE BinaryWord(kb, 0, kb.length)
+                    boolean f, int64 cnt := distinct->lookupFast(kw)
+                    IF f THEN {
+                        STATUS s2 = distinct->insertCopy(kw, cnt + 1)
+                        IF s2 IS FAILURE THEN { }
+                    }
+                    ELSE {
+                        STATUS s3 = distinct->insertCopy(kw, 1)
+                        IF s3 IS FAILURE THEN { }
+                        STATUS s4 = firstIdx->insertCopy(kw, i)
+                        IF s4 IS FAILURE THEN { }
+                        orderKeys[orderKeys.length] := kv->clone()
+                    }
+                }
+            }
+            i = i + 1
+        }
+
+        String[] keyVals
+        String[] valVals
+        int64 k = 0
+        WHILE k < orderKeys.length DO {
+            REFERENCE String key =@ orderKeys[k]
+            binary[] kb2 := bytesOf(key)
+            BinaryWord kw2 := CREATE BinaryWord(kb2, 0, kb2.length)
+            boolean f2, int64 cnt2 := distinct->lookupFast(kw2)
+            IF f2 AND (cnt2 == 1) THEN {
+                boolean f3, int64 fi := firstIdx->lookupFast(kw2)
+                IF f3 THEN {
+                    Row frow := CREATE Row(.columns, fi)
+                    keyVals[keyVals.length] := key->clone()
+                    valVals[valVals.length] := frow->text(valueCol)
+                }
+            }
+            k = k + 1
+        }
+
+        mda::TextColumn keyStore := CREATE mda::TextColumn(keyVals)
+        mda::TextColumn valStore := CREATE mda::TextColumn(valVals)
+        TextColumn keyColumn := CREATE TextColumn(keyCol, keyStore)
+        TextColumn valColumn := CREATE TextColumn(valueCol, valStore)
+        IColumn[] out
+        out[out.length] := keyColumn->withName(keyCol)
+        out[out.length] := valColumn->withName(valueCol)
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// A new frame with the rows in [start, start+count) — row-range selection.
+    /// Reuses each column's `filterRows` seam, so it preserves per-column dtype.
+    METHOD slice(int64 start, int64 count) RETURNS DataFrame {
+        int64 nrows = rowCount()
+        boolean[] keep := CREATE(nrows)
+        int64 i = 0
+        WHILE i < nrows DO {
+            boolean k = (i >= start) AND (i < (start + count))
+            keep[keep.length] = k
+            i = i + 1
+        }
+        IColumn[] out := CREATE(.columns.length)
+        int64 j = 0
+        WHILE j < .columns.length DO {
+            REFERENCE IColumn c =@ .columns[j]
+            out[out.length] := c->filterRows(keep)
+            j = j + 1
+        }
+        DataFrame f := CREATE DataFrame(out)
+        RETURN (f)
+    }
+
+    /// The first `n` rows (all, if the frame has fewer).
+    METHOD head(int64 n) RETURNS DataFrame {
+        RETURN (slice(0, n))
+    }
+
+    /// The last `n` rows (all, if the frame has fewer).
+    METHOD tail(int64 n) RETURNS DataFrame {
+        int64 start = rowCount() - n
+        IF start < 0 THEN {
+            start = 0
+        }
+        RETURN (slice(start, n))
+    }
+}

@@ -1,0 +1,389 @@
+// HttpServerTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::Connection
+ALIAS Networking::ServerControl
+ALIAS Networking::PlainHttpClient
+ALIAS Networking::SecureHttpClient
+ALIAS Networking::HttpResponse
+ALIAS Networking::HttpHeader
+ALIAS Networking::HttpMethod
+ALIAS Networking::TlsContext
+
+// HTTP/1.1 end to end over loopback. Each test runs an HttpServerJob (an
+// HttpServer, or a SecureHttpServer, on port 0) on its own one-worker pool,
+// waits for the bound port, makes its claim as a client on this thread —
+// PlainHttpClient / SecureHttpClient (trusting the test CA), or a raw
+// connection where a client cannot say it (431, 400, 100-continue, the
+// drain) — then requests the stop and awaits the pool.
+//
+// A client lives inside a helper method, so it and its keep-alive
+// connection are gone before the stop. Every wait has a deadline (bound,
+// active: 2 s; the server returning: 3 s); every client read is bounded at
+// 2 s.
+CLASS HttpServerTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("HttpServer: answering")
+        testGetHelloOverPlainTcp(r)
+        testGetHelloOverTls(r)
+        testPostEchoReturnsTheBody(r)
+        testUnknownPathIs404(r)
+        testWrongMethodIs405WithAllow(r)
+        r->beginSection("HttpServer: connections")
+        testTwoGetsShareOneConnection(r)
+        testAHandlersConnectionCloseOpensASecondConnection(r)
+        testACounterIsSharedAcrossConnections(r)
+        r->beginSection("HttpServer: refusals and 100-continue")
+        testAnOversizedBodyIs413(r)
+        testOversizedHeadersAre431(r)
+        testAMalformedRequestIs400(r)
+        testExpectContinueIsAnswered100BeforeTheBody(r)
+        r->beginSection("HttpServer: drain")
+        testTheRequestInHandFinishesDuringTheDrain(r)
+    }
+
+    // ── the server's lifetime (as ServerTest) ────────────────────────────
+
+    // The port the server bound, waiting up to 2 s for run() to bind it; 0 if
+    // it never did.
+    METHOD boundPort(REFERENCE ServerControl control) RETURNS int32 {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->port() == 0) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->port())
+    }
+
+    // TRUE when the server bound a port; otherwise fails claim and says why.
+    METHOD bound(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String claim, int32 port) RETURNS boolean {
+        IF port > 0 THEN { RETURN (TRUE) }
+        r->fail(claim, "the server never bound a port (2 s)")
+        RETURN (FALSE)
+    }
+
+    // Stops the server, waits up to 3 s for its job to report run() returned
+    // (failing a claim if it does not), then joins the pool.
+    METHOD finish(MUTABLE REFERENCE evTest::TestRunner r, MUTABLE REFERENCE WorkerPool pool, REFERENCE ServerControl control, REFERENCE HookLog log) {
+        control->requestStop()
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (NOT log->finished()) AND (clock->elapsedNanos() < 3000000000) DO { Posix.sleepMillis(5) }
+        IF NOT log->finished() THEN {
+            r->fail("the server returns within 3 s of a stop", "still running; awaiting the pool")
+        }
+        pool->awaitIdle()
+        pool->shutdown()
+    }
+
+    // Waits up to 2 s until a connection is being served; TRUE if one is.
+    METHOD waitUntilActive(REFERENCE ServerControl control) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->activeCount() < 1) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->activeCount() >= 1)
+    }
+
+    // ── clients ──────────────────────────────────────────────────────────
+
+    // A PlainHttpClient for 127.0.0.1:port, with 1 s / 2 s timeouts.
+    METHOD plainClient(int32 port) RETURNS PlainHttpClient {
+        PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", port)
+        client->setTimeouts(1000, 2000)
+        RETURN (client)
+    }
+
+    // GET path on a fresh plain client.
+    METHOD plainGet(int32 port, REFERENCE String path) RETURNS HttpResponse {
+        PlainHttpClient client := plainClient(port)
+        RETURN (client->get(path))
+    }
+
+    // GET path on a fresh TLS client trusting the test CA; a client context
+    // that fails to load reads as a status-0 response naming why.
+    METHOD secureGet(int32 port, REFERENCE String path) RETURNS HttpResponse {
+        TlsContext tls := CREATE TlsContext()
+        IF tls->loadClientTrusting(TestCerts.caPem()) THEN { }
+        ELSE {
+            Array[HttpHeader] none := CREATE Array[HttpHeader]()
+            ByteBuffer empty := CREATE()
+            HttpResponse failed := CREATE HttpResponse(0, $ERR_MESSAGE, none, empty)
+            RETURN (failed)
+        }
+        SecureHttpClient client := CREATE SecureHttpClient("127.0.0.1", port, tls)
+        client->setTimeouts(1000, 2000)
+        RETURN (client->get(path))
+    }
+
+    // POST body as text/plain on a fresh plain client.
+    METHOD plainPost(int32 port, REFERENCE String path, REFERENCE String body) RETURNS HttpResponse {
+        PlainHttpClient client := plainClient(port)
+        ByteBuffer bytes := body INTO ByteBuffer
+        RETURN (client->post(path, "text/plain", bytes))
+    }
+
+    // connectionsOpened after GET first, then GET second, on one client.
+    METHOD openedFor(int32 port, REFERENCE String first, REFERENCE String second) RETURNS int64 {
+        PlainHttpClient client := plainClient(port)
+        $? := client->get(first)
+        $? := client->get(second)
+        RETURN (client->connectionsOpened() INTO int64)
+    }
+
+    // Sends text on a fresh raw connection and returns the first piece back.
+    METHOD rawReply(int32 port, REFERENCE String text) RETURNS String {
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            RETURN (TestClient.exchange(c, text))
+        }
+        ELSE { RETURN ($ERR_MESSAGE) }
+    }
+
+    // The status code, widened for expectInt.
+    METHOD statusOf(REFERENCE HttpResponse resp) RETURNS int64 {
+        RETURN (resp->getStatusCode() INTO int64)
+    }
+
+    // The body as text.
+    METHOD bodyOf(REFERENCE HttpResponse resp) RETURNS String {
+        ByteBuffer body := resp->getBody()
+        RETURN (TestBytes.textOf(body))
+    }
+
+    // ── answering ────────────────────────────────────────────────────────
+
+    METHOD testGetHelloOverPlainTcp(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "GET /hello over plain TCP", port) THEN {
+            HttpResponse resp := plainGet(port, "/hello")
+            r->expectInt(("GET /hello is 200 ($1)")->format(resp->getStatusText()), statusOf(resp), 200)
+            r->expectString("and says hello", bodyOf(resp), "hello")
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testGetHelloOverTls(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "GET /hello over TLS", port) THEN {
+            HttpResponse resp := secureGet(port, "/hello")
+            r->expectInt(("GET /hello over TLS is 200 ($1)")->format(resp->getStatusText()), statusOf(resp), 200)
+            r->expectString("and says hello", bodyOf(resp), "hello")
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testPostEchoReturnsTheBody(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "POST /echo returns the body", port) THEN {
+            HttpResponse resp := plainPost(port, "/echo", "the body")
+            r->expectInt("POST /echo is 200", statusOf(resp), 200)
+            r->expectString("and returns the body", bodyOf(resp), "the body")
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testUnknownPathIs404(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "an unknown path is 404", port) THEN {
+            HttpResponse resp := plainGet(port, "/nowhere")
+            r->expectInt("an unknown path is 404 over the wire", statusOf(resp), 404)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testWrongMethodIs405WithAllow(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "a wrong method is 405", port) THEN {
+            HttpResponse resp := deleteHello(port)
+            r->expectInt("DELETE /hello is 405 over the wire", statusOf(resp), 405)
+            r->expectString("with Allow: GET", resp->getHeaderValue("Allow"), "GET")
+        }
+        finish(r, pool, control, log)
+    }
+
+    // DELETE /hello on a fresh plain client — a method no route has.
+    METHOD deleteHello(int32 port) RETURNS HttpResponse {
+        PlainHttpClient client := plainClient(port)
+        Array[HttpHeader] none := CREATE Array[HttpHeader]()
+        ByteBuffer empty := CREATE()
+        RETURN (client->request(HttpMethod.DELETE, "/hello", none, empty))
+    }
+
+    // ── connections ──────────────────────────────────────────────────────
+
+    METHOD testTwoGetsShareOneConnection(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "two GETs share one connection", port) THEN {
+            r->expectInt("two GETs on one client open one connection", openedFor(port, "/hello", "/hello"), 1)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testAHandlersConnectionCloseOpensASecondConnection(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "Connection: close ends the connection", port) THEN {
+            r->expectInt("after a handler's Connection: close the next request opens a second", openedFor(port, "/close", "/hello"), 2)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testACounterIsSharedAcrossConnections(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "a counter is shared across connections", port) THEN {
+            $? := plainGet(port, "/count")
+            HttpResponse second := plainGet(port, "/count")
+            r->expectString("the second connection sees the first's count", bodyOf(second), "2")
+            r->expectInt("one tally counts both", tally->total(), 2)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // ── refusals and 100-continue ────────────────────────────────────────
+
+    METHOD testAnOversizedBodyIs413(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 16, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "an oversized body is 413", port) THEN {
+            HttpResponse resp := plainPost(port, "/echo", "a body of more than sixteen bytes")
+            r->expectInt("a body over setMaxBodyBytes(16) is 413", statusOf(resp), 413)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testOversizedHeadersAre431(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "oversized headers are 431", port) THEN {
+            DynamicString text := CREATE()
+            text->append("GET /hello HTTP/1.1\r\nHost: localhost\r\nX-Big: ")
+            FOR i = 0 UNTIL 9216 { text->append('a') }
+            text->append("\r\n\r\n")
+            String reply := rawReply(port, text->toString())
+            r->expectBool(("9 KB of headers is answered 431 ($1)")->format(reply), reply->startsWith("HTTP/1.1 431 "), TRUE)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testAMalformedRequestIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "a malformed request is 400", port) THEN {
+            String reply := rawReply(port, "GARBAGE\r\n\r\n")
+            r->expectBool(("a malformed request line is answered 400 ($1)")->format(reply), reply->startsWith("HTTP/1.1 400 "), TRUE)
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testExpectContinueIsAnswered100BeforeTheBody(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "Expect: 100-continue is answered", port) THEN {
+            continueClient(r, port)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // Sends the head alone, hears 100 Continue, then sends the body and hears 200.
+    METHOD continueClient(MUTABLE REFERENCE evTest::TestRunner r, int32 port) {
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            String interim := TestClient.exchange(c, "POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+            r->expectBool(("the head alone is answered 100 Continue ($1)")->format(interim), interim->startsWith("HTTP/1.1 100 Continue\r\n"), TRUE)
+            String final := TestClient.exchange(c, "ok")
+            r->expectBool(("then the body is answered 200 ($1)")->format(final), final->startsWith("HTTP/1.1 200 "), TRUE)
+        }
+        ELSE { r->fail("Expect: 100-continue is answered", $ERR_MESSAGE) }
+    }
+
+    // ── drain ────────────────────────────────────────────────────────────
+
+    METHOD testTheRequestInHandFinishesDuringTheDrain(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = boundPort(control)
+        IF bound(r, "the request in hand finishes during the drain", port) THEN {
+            slowClient(r, port, control)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // Waits until the connection is being served, so the stop cannot overtake
+    // the accept, then asks for /slow (300 ms) and requests the stop at once.
+    METHOD slowClient(MUTABLE REFERENCE evTest::TestRunner r, int32 port, REFERENCE ServerControl control) {
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            r->expectBool("the connection is being served", waitUntilActive(control), TRUE)
+            $? := TestClient.say(c, "GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            control->requestStop()
+            String reply := TestClient.hear(c)
+            r->expectBool(("the request in hand is still answered 200 ($1)")->format(reply), reply->startsWith("HTTP/1.1 200 "), TRUE)
+            r->expectBool("with Connection: close", reply->contains("\r\nConnection: close\r\n"), TRUE)
+        }
+        ELSE { r->fail("the request in hand finishes during the drain", $ERR_MESSAGE) }
+    }
+}

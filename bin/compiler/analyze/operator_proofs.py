@@ -1,0 +1,349 @@
+# compiler/analyze/operator_proofs.py
+#
+# The Data Science Group, LLC (c) 2026
+# Designed and Authored by Brian Haughton
+# SPDX-License-Identifier: MIT
+
+"""Operators, proven defined (Phase 9 of 11, step 4, types-expressions T3).
+
+Three claims an operator owes: the operator is defined for its operands
+(BINARY_OPERATOR_DEFINED / UNARY_OPERATOR_DEFINED), the operands combine under
+the conversion table (OPERANDS_COMPATIBLE), and an `==` / `!=` is one the language
+defines (EQUALITY_DEFINED). Thirteen refusal codes guard the first, spread across
+the expression and octet rules, so the proof is the operator table itself, written
+positively from docs/envzn_operators.md and the rulings the refusals encode: a pair
+the table names is proven, and anything else — an untyped operand, a type
+parameter, a pair it does not list — stays owed.
+
+An operator the 1A plan routes to a method (`number`, `complex`, `decimal128`, a
+class's OPERATOR, a handle ordering) is defined exactly when the analyzer recorded
+that method's resolution; its operands combine through the widening the plan
+names, which is the conversion table's.
+"""
+
+from __future__ import annotations
+
+from compiler.analyze.acceptance import obligations as owed
+from compiler.analyze.acceptance.proof import proven_type, vouch
+from compiler.common import operator_plan as plan_arms
+from compiler.common import primitives
+from compiler.common.resolved_type import TypeKind
+
+_RULE = "operator_proofs"
+
+# The arms that call a method: defined when the method's resolution is recorded.
+_METHOD_ARMS = frozenset(
+    {
+        plan_arms.APPROX_NUMBER,
+        plan_arms.APPROX_DECIMAL,
+        plan_arms.COMPLEX,
+        plan_arms.NUMBER,
+        plan_arms.DECIMAL,
+        plan_arms.DECIMAL_COMPARE,
+        plan_arms.HANDLE_ORDER,
+        plan_arms.CLASS_OPERATOR,
+        plan_arms.NEGATE,
+    }
+)
+
+# Operand categories.
+_INTEGER, _FLOAT, _OCTET, _CHAR, _BOOLEAN = "integer", "float", "octet", "char", "boolean"
+_C_ABI, _TEXT, _ENUM, _STATUS, _SET = "c_abi", "text", "enum", "status", "set"
+# The two value-class-backed numerics: only `==` / `!=` is answered here, with one of
+# their own kind (each is an OperatorEquatable member, its `==` measured by the
+# primitive matrix); every other operator on them is a method plan's.
+_COMPLEX, _NUMBER = "complex", "number"
+_NUMERIC = frozenset({_INTEGER, _FLOAT, _C_ABI})
+_INTEGRAL = frozenset({_INTEGER, _C_ABI})
+
+_ARITHMETIC = frozenset({"+", "-", "*", "/", "^", "~/"})
+_ORDERING = frozenset({"<", "<=", ">", ">="})
+_EQUALITY = frozenset({"==", "!="})
+_APPROXIMATE = frozenset({"≈", "≉"})
+_BIT_EQUALITY = frozenset({"BEQUALS", "BNEQUALS"})
+# The parser stores AND as `&&` and OR as `||`; XOR keeps its name.
+_LOGICAL = frozenset({"&&", "||", "XOR"})
+_BITWISE = frozenset({"BAND", "BOR", "BXOR"})
+_SHIFTS = frozenset({"LSHIFT", "RSHIFT", "ASHIFT", "LROTATE", "RROTATE"})
+_WRAPPING = frozenset({"&+", "&-", "&*"})
+_SET_ALGEBRA = frozenset({"|+|", "|&|", "|-|"})
+# Categories `==` compares by value: the numerics as one family, any other only
+# with itself. Classes (V1, E2069), arrays (E2168) and Strings (E8013) are absent.
+_SAME_CATEGORY_EQUALITY = frozenset({_CHAR, _BOOLEAN, _OCTET, _ENUM, _STATUS, _COMPLEX, _NUMBER})
+
+
+def category(resolved) -> "str | None":
+    """An operand's category for the operator table, or None for one the table
+    does not judge (a type parameter, an object, an array, an unknown)."""
+    if resolved is None:
+        return None
+    if resolved.kind is TypeKind.REFERENCE and resolved.args:
+        resolved = resolved.args[0]
+    name = resolved.decl.name if resolved.decl is not None else None
+    if resolved.kind is TypeKind.PRIMITIVE and name:
+        primitive = primitives.get(primitives.canonical(name) or name)
+        kind = primitive.kind if primitive is not None else None
+        return {
+            "signed_int": _INTEGER,
+            "unsigned_int": _INTEGER,
+            "float": _FLOAT,
+            "binary": _OCTET,
+            "char": _CHAR,
+            "boolean": _BOOLEAN,
+            "c_abi": _C_ABI,
+            "complex": _COMPLEX,
+            "number": _NUMBER,
+        }.get(kind or "")
+    if resolved.kind is TypeKind.CLASS and name == "String":
+        return _TEXT
+    if resolved.kind is TypeKind.ENUM:
+        return _ENUM
+    if resolved.kind is TypeKind.STATUS:
+        return _STATUS
+    if resolved.kind is TypeKind.CLASS and name is not None and _is_set(name):
+        return _SET
+    return None
+
+
+def _is_set(name: str) -> bool:
+    """`Set`, or a Set instance (`ENVZN:Set[int32,ENVZN:DefaultHasher[int32]]`)."""
+    from compiler.common import template_names
+
+    if template_names.is_instance_name(name):
+        return template_names.origin(name)[1] == "Set"
+    return name == "Set"
+
+
+def binary_proof(
+    op: str, left, right, plan, recorded: bool, left_node=None, right_node=None
+) -> tuple[bool, bool, bool]:
+    """(defined, compatible, equality) for one binary operator. The operand nodes,
+    when given, say whether one is a literal, which adopts its partner's type."""
+    equality_owed = op in _EQUALITY
+    if plan is not None and plan.arm in _METHOD_ARMS:
+        # The method's resolution carries both: it was declared for these operands,
+        # and the plan's widening is the conversion table's.
+        return recorded, recorded, recorded or not equality_owed
+    lc, rc = category(left), category(right)
+    if lc is None or rc is None:
+        return False, False, not equality_owed
+    # A bit-pattern literal (`0x30`) is typed `binary` alone, but beside a number or
+    # a char it adopts its partner's type exactly as a decimal literal does: read
+    # it as an integer literal unless its partner is itself an octet.
+    if lc == _OCTET and rc in (_INTEGER, _CHAR) and type(left_node).__name__ == "BinaryLit":
+        lc, left = _INTEGER, None
+    if rc == _OCTET and lc in (_INTEGER, _CHAR) and type(right_node).__name__ == "BinaryLit":
+        rc, right = _INTEGER, None
+    # The integer side is a literal: it adopts its partner's type (a char, an octet).
+    literal = (lc == _INTEGER and _is_literal(left_node)) or (
+        rc == _INTEGER and _is_literal(right_node)
+    )
+    defined = _defined(
+        op,
+        lc,
+        rc,
+        left,
+        right,
+        literal,
+        char_literal=any(type(n).__name__ == "CharLit" for n in (left_node, right_node)),
+    )
+    compatible = defined and _compatible(op, lc, rc, left, right)
+    return defined, compatible, defined if equality_owed else True
+
+
+def _is_literal(node) -> bool:
+    """An integer literal, signed or not — it adopts the type of what it meets."""
+    if node is None:
+        return False
+    if type(node).__name__ == "UnaryExpr" and getattr(node, "op", None) in ("-", "+"):
+        node = node.expr
+    return type(node).__name__ in ("IntLit", "BinaryLit")
+
+
+def _char_arithmetic(op: str, left, right) -> bool:
+    """The typer's own char-arithmetic rule (`expr_typing._char_arith_type`): an
+    offset (char ± integer) or a distance (char − char), and nothing else (E2150)."""
+    from compiler.analyze.expr_typing import _char_arith_type
+    from compiler.common.ast_nodes import TypeRef
+
+    def name(side) -> str:  # an adopted literal side (None) is an integer
+        return side.decl.name if side is not None else "int64"
+
+    return _char_arith_type(op, TypeRef(name(left)), TypeRef(name(right))) is not None
+
+
+def _defined(
+    op: str, lc: str, rc: str, left, right, literal: bool, char_literal: bool = False
+) -> bool:
+    both = {lc, rc}
+    if op in _ORDERING | _EQUALITY:
+        # I.D.i(b.i): an octet compares against an octet or any integer. (b.ii): a
+        # code point against an integer, or another code point of its own width —
+        # a char literal adopts its partner's width (E2151 when it does not fit),
+        # and two typed widths meet only through INTO/AS (E10096).
+        if both in ({_OCTET}, {_OCTET, _INTEGER}, {_CHAR, _INTEGER}):
+            return True
+        if both == {_CHAR}:
+            return char_literal or (
+                left is not None and right is not None and _strip(left).decl == _strip(right).decl
+            )
+    if op in ("+", "-") and lc == _OCTET and rc in (_OCTET, _INTEGER):
+        return True  # (b.i): an octet offset by an octet or an integer
+    if _CHAR in both and both <= _NUMERIC | {_CHAR} and op in _ARITHMETIC:
+        return _char_arithmetic(
+            op,
+            _strip(left) if left is not None else None,
+            _strip(right) if right is not None else None,
+        )
+    if op in _ORDERING | _EQUALITY and both == {_CHAR, _INTEGER} and literal:
+        return True  # `c >= 0x41`: the literal adopts the char
+    if op in _BITWISE and both == {_OCTET, _INTEGER} and literal:
+        return True  # `b BAND 0x0F`: the literal adopts `binary`
+    if op in _SHIFTS and lc == _OCTET and rc == _INTEGER and literal:
+        return True  # `b RSHIFT 4`: the literal count adopts `uint8`
+    if op == "BXOR" and both == {_OCTET, _INTEGER}:
+        # A uint64 word folds an octet in with BXOR (Brian, 2026-11-21, gh #581);
+        # any other integer width converts first (E2139).
+        word = right if lc == _OCTET else left
+        return word is not None and getattr(_strip(word).decl, "name", None) == "uint64"
+    if op in _ARITHMETIC:
+        return both <= _NUMERIC or (op == "+" and both == {_TEXT})
+    if op == "%":
+        return both <= _INTEGRAL
+    if op == "#":
+        return lc == rc and lc in (_INTEGER, _CHAR, _OCTET)
+    if op in _WRAPPING:
+        return both <= _INTEGRAL
+    if op in _ORDERING:
+        return both <= _NUMERIC or lc == rc == _CHAR
+    if op in _EQUALITY:
+        return both <= _NUMERIC or (lc == rc and lc in _SAME_CATEGORY_EQUALITY)
+    if op in _APPROXIMATE:
+        return both <= _NUMERIC
+    if op in _BIT_EQUALITY:
+        return lc == rc and lc in (_INTEGER, _FLOAT, _OCTET, _CHAR)
+    if op in _LOGICAL:
+        return both == {_BOOLEAN}
+    if op in _BITWISE | _SHIFTS and _CHAR in both and both <= _INTEGRAL | {_CHAR}:
+        # I.D.i(e): a code point of any width contributes its storage bits to an
+        # integer result, beside another code point or an integer (the UTF-8 step
+        # `(cp LSHIFT 6) BOR (contUnit BAND 0x3F)`).
+        return True
+    if op in _BITWISE:
+        return both <= _INTEGRAL or both == {_OCTET}
+    if op in _SHIFTS:
+        # An octet shifts by a uint8 count (E2137); an integer by any integer.
+        if lc == _OCTET:
+            return (
+                rc == _INTEGER
+                and right is not None
+                and getattr(right.decl, "name", None) == "uint8"
+            )
+        return lc in _INTEGRAL and rc in _INTEGRAL
+    if op in _SET_ALGEBRA:
+        return both == {_SET}
+    return False
+
+
+def _compatible(op: str, lc: str, rc: str, left, right) -> bool:
+    if left is None or right is None:
+        return True  # an adopted literal takes its partner's type
+    if op in _SET_ALGEBRA:
+        # Both Sets of one element type (E2035): one instance, or one argument list.
+        left, right = _strip(left), _strip(right)
+        return left.decl == right.decl and tuple(left.args) == tuple(right.args)
+    if op in _ENUM_SENSITIVE and lc == rc == _ENUM:
+        return left.decl == right.decl
+    # Within the numeric family every pair combines: a narrower integer or float
+    # widens, and a mixed-sign integer pair is answered arithmetically (the
+    # stamped shim, primitives.mixed_sign_compare_mode). Every other defined pair
+    # is one category on both sides.
+    return True
+
+
+_ENUM_SENSITIVE = _EQUALITY
+
+
+def _strip(resolved):
+    if resolved.kind is TypeKind.REFERENCE and resolved.args:
+        return resolved.args[0]
+    return resolved
+
+
+def unary_proof(op: str, operand, plan, recorded: bool) -> bool:
+    """UNARY_OPERATOR_DEFINED for one unary operator."""
+    if plan is not None and plan.arm in _METHOD_ARMS:
+        return recorded
+    kind = category(operand)
+    if kind is None:
+        return False
+    # The parser's spellings: NOT is `!`, postfix factorial `!post`, and the
+    # increments `++pre` / `--pre` / `++post` / `--post`.
+    if op in ("-", "+"):
+        return kind in _NUMERIC
+    if op == "!":
+        return kind == _BOOLEAN
+    if op == "BNOT":
+        return kind in _INTEGRAL or kind == _OCTET
+    if op == "!post":
+        return kind == _INTEGER
+    if op in ("++pre", "--pre", "++post", "--post"):
+        return kind in (_INTEGER, _FLOAT)
+    if op == "#":
+        return kind in (_INTEGER, _CHAR, _OCTET)
+    return False
+
+
+def _value_class_ordering(program, op: str, left, right) -> bool:
+    """`a <= b` on a VALUE CLASS that declares `OPERATOR <=` for `b`'s class: its
+    C++ operator bridge calls the declared method (operator_plans leaves the plan
+    INFIX for a value class), so the ordering is the class's own."""
+    from compiler.analyze.operator_plans import ORDER_METHODS
+
+    method = ORDER_METHODS.get(op)
+    tables = getattr(program, "symbols", None)
+    if method is None or tables is None or left is None or right is None:
+        return False
+    left, right = _strip(left), _strip(right)
+    if left.kind is not TypeKind.VALUE_CLASS or left.decl is None or right.decl is None:
+        return False
+    cls = tables.declaration("classes", left.decl.name, left.decl.module)
+    if cls is None or getattr(cls, "type_params", None):
+        return False
+    return any(
+        m.name == method
+        and len(m.params or []) == 1
+        and getattr(m.params[0].type, "name", None) == right.decl.name
+        for m in [*(getattr(cls, "methods", None) or []), *(getattr(cls, "operators", None) or [])]
+    )
+
+
+def prove_operators(program, context) -> None:
+    """Vouch for every operator the table, or a recorded method, defines."""
+    plans = getattr(program, "operator_plans", None) or {}
+    records = getattr(program, "call_resolutions", None) or {}
+
+    def recorded(node) -> bool:
+        record = records.get(node.nid)
+        return record is not None and getattr(record, "decl", None) is not None
+
+    for entry in context.node_index.nodes_of_kind("BinaryExpr"):
+        node = entry.node
+        left, right = proven_type(program, node.left), proven_type(program, node.right)
+        defined, compatible, equality = binary_proof(
+            node.op, left, right, plans.get(node.nid), recorded(node), node.left, node.right
+        )
+        if not defined and _value_class_ordering(program, node.op, left, right):
+            defined = compatible = True
+        if defined:
+            vouch(program, node, owed.BINARY_OPERATOR_DEFINED, _RULE)
+        if compatible:
+            vouch(program, node, owed.OPERANDS_COMPATIBLE, _RULE)
+        if equality:
+            vouch(program, node, owed.EQUALITY_DEFINED, _RULE)
+    for entry in context.node_index.nodes_of_kind("UnaryExpr"):
+        node = entry.node
+        if unary_proof(
+            node.op, proven_type(program, node.expr), plans.get(node.nid), recorded(node)
+        ):
+            vouch(program, node, owed.UNARY_OPERATOR_DEFINED, _RULE)

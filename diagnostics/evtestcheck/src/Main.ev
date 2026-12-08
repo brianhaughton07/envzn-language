@@ -1,0 +1,67 @@
+// diagnostics / evtestcheck / src/Main.ev — Level 1, case 15.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// THE SECOND BINARY, and it is must-pass exactly like the first.
+//
+// Level 1 stands alone — zero dependencies, its own counting — because it
+// reports whether the language works on this machine, and routing that answer
+// through a module that might itself be broken would confuse "the language is
+// broken" with "evTest is broken". Splitting them buys ATTRIBUTION, not
+// exoneration: every level above L1 runs through evTest::TestRunner, so if
+// this binary fails, the whole diagnostics ladder above the functional tier is
+// unavailable and the installation is broken whatever the other fourteen
+// cases say. run_diagnostics.sh fails if EITHER binary fails.
+//
+// What is checked is that evTest REPORTS HONESTLY — not merely that it links.
+// A runner that counted a failure as a pass would leave every higher level
+// green forever, which is the one failure mode that must never go unnoticed.
+
+MODULE evtestcheck
+
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        printline("diagnostics: level 1 — evTest")
+
+        evTest::TestRunner r := CREATE()
+        r->beginSection("evTest reports honestly")
+
+        // A fresh runner claims no failures.
+        IF r->anyFailures() THEN {
+            printline("  FAIL  a fresh TestRunner already reports failures")
+            RETURN (FAILURE("evTest is not honest"))
+        }
+
+        // A recorded PASS must not become a failure.
+        r->pass("a recorded pass")
+        IF r->anyFailures() THEN {
+            printline("  FAIL  a recorded pass was counted as a failure")
+            RETURN (FAILURE("evTest is not honest"))
+        }
+
+        // A recorded FAILURE must be visible. This is the direction that
+        // matters: a runner that swallowed it would keep every level above
+        // this one green no matter what broke.
+        // Say so BEFORE it prints. This runs at the end of a fresh install,
+        // and an unexplained FAIL line on a successful install reads as a
+        // broken installation to the one person least able to judge.
+        printline("  the next FAIL line is DELIBERATE — it proves evTest reports failures")
+        r->fail("a deliberate failure", "expected: recorded on purpose by evtestcheck")
+        IF NOT r->anyFailures() THEN {
+            printline("  FAIL  a recorded failure was not reported")
+            RETURN (FAILURE("evTest is not honest"))
+        }
+
+        // The expect* helpers are the surface the higher levels actually use.
+        r->expectInt("expectInt agrees", 2 + 2, 4)
+        r->expectBool("expectBool agrees", TRUE, TRUE)
+        r->expectString("expectString agrees", "ev", "ev")
+
+        printline("  evTest resolves, builds, and reports honestly")
+        printline("  1 passed, 0 failed")
+        RETURN (SUCCESS)
+    }
+}

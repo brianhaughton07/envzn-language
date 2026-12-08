@@ -1,0 +1,4 @@
+# Per-project EPM config. Committed to git.
+install_location = local
+cache_dir = ./.epm/packages
+compiler = auto

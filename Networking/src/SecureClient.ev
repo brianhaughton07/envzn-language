@@ -1,0 +1,23 @@
+// SecureClient.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A Client over TLS (design §8): the transport is a client-role TlsContext's,
+// built inside SUPER(CREATE …) (gh #519). It fills no scheme, so it stays
+// abstract; the slot is redeclared because an ABSTRACT CLASS must declare an
+// ABSTRACT METHOD of its own (E6073).
+//
+// Nothing in the module extends it yet: SecureHttpClient and
+// SecureWebSocketClient extend Client directly until gh #519 is fixed.
+ABSTRACT CLASS SecureClient EXTENDS Client {
+    INIT(REFERENCE String host, int32 port, TlsContext tls) {
+        SUPER(host, port, CREATE TlsTransport(tls))
+    }
+
+    // Client's slot, left for the subclass: "https" or "wss".
+    PROTECTED ABSTRACT METHOD scheme() RETURNS String
+}

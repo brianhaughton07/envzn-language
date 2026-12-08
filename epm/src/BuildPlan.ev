@@ -1,0 +1,331 @@
+// BuildPlan.ev — read `<outDir>/module_plan.json`, the compiler's build-facing output.
+//
+// Phase 4 (read side) of docs/specifications-drafted/build-orchestration-design.md.
+// The plan is a FILE LIST, not a build decision: which units exist, what language
+// each is, where the emitted headers live, and the dependency order. It carries no
+// toolchain and no flag syntax — `includeDirs` are PATHS, and whoever compiles
+// turns a path into `-I`. Toolchain and flag POLICY come from
+// `epm/build-config.json` via `epm/tools/evbuild.py`, never from here.
+//
+// This class only READS. Nothing in epm executes a compiler from a plan yet; the
+// dry-run in Builder prints what it WOULD run so the composed argv can be diffed
+// against what evc actually issues, while evc's own path stays the live one.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS BuildPlan {
+    INTERNAL String moduleName
+    INTERNAL String target               // "executable" | "shared_library"
+    INTERNAL String output               // the final artifact, published by evc
+    INTERNAL int64 stackBytes        // threadStackBytes: the manifest's thread-stack-size, 0 = unset (M5.D)
+    INTERNAL boolean loaded
+    INTERNAL Array[BuildUnit] units
+    INTERNAL String[] includeDirs
+    INTERNAL String[] depArgs
+    INTERNAL String[] kernelArgs
+    INTERNAL String[] foreignArgs
+    INTERNAL String[] mfCompiler   // manifest-declared, module + deps
+    INTERNAL String[] mfLinker
+    INTERNAL String[] evSources    // the .ev inputs, for the staleness question
+    INTERNAL String[] stageSrc     // parallel with stageDst; what --install copies
+    INTERNAL String[] stageDst
+    // The build-step diagnostics, carried from the compiler's catalog rather
+    // than restated here. The build step is epm's since phase 7, so the
+    // DIAGNOSTIC for a failed build step is epm's to report — but what it SAYS
+    // stays the catalog's to decide, and the plan is how it travels.
+    //
+    // Parallel arrays keyed by `dxCode`, because there is more than one now
+    // (E9028 clang rejected the C++, E9023 clang is not there at all) and a
+    // third would otherwise mean a third set of fields.
+    INTERNAL String[] dxCode
+    INTERNAL String[] dxCategory
+    INTERNAL String[] dxMessage
+    INTERNAL String[] dxExample
+    INTERNAL String[] dxCorrected
+    INTERNAL String[] dxSee
+
+    INIT() {
+        .moduleName := ""
+        .target := ""
+        .output := ""
+        .stackBytes = 0
+        .loaded = FALSE
+        .units := CREATE Array[BuildUnit]()
+    }
+
+    METHOD isLoaded()   RETURNS boolean { RETURN (.loaded) }
+    METHOD name()       RETURNS String  { RETURN (DUPLICATE .moduleName) }
+    METHOD targetKind() RETURNS String  { RETURN (DUPLICATE .target) }
+    /// The executable's thread stack size in bytes, as evc published it, or 0 when
+    /// the manifest sets none (M5.D). A fact: the flag that applies it is evbuild's.
+    METHOD threadStackBytes() RETURNS int64 { RETURN (.stackBytes) }
+    /// The final artifact path, as evc published it. Never reconstructed from the
+    /// module name plus a platform library shape — that is flag construction, and
+    /// getting it wrong is silent (a bare `-o libfoo.dylib` lands in the cwd).
+    METHOD outputPath() RETURNS String  { RETURN (DUPLICATE .output) }
+    METHOD unitCount()  RETURNS int64   { RETURN (.units->size()) }
+
+    /// Read `<outDir>/module_plan.json`. FALSE when absent or unreadable — the
+    /// caller falls back to the compiler's own path, which is still the live one.
+    MODIFY METHOD load(REFERENCE String outDir) RETURNS boolean {
+        RETURN (loadFile(("$1/module_plan.json")->format(outDir)))
+    }
+
+    /// Read a plan from an explicit path.
+    ///
+    /// `--single` publishes `<stem>.plan.json` beside the source rather than one
+    /// `module_plan.json` per directory, because several `.ev` files can share a
+    /// directory in single mode and a per-directory name would have them
+    /// overwrite each other. The SCHEMA is identical, so everything below this
+    /// point is unchanged.
+    MODIFY METHOD loadFile(REFERENCE String planPath) RETURNS boolean {
+        Path p := CREATE Path(planPath)
+        IF NOT p->exists() THEN { RETURN (FALSE) }
+        String src := p->readText()
+        IF src->length() == 0 THEN { RETURN (FALSE) }
+        JsonParser j := CREATE()
+        JsonValue root := j->parse(src)
+        FOR i = 0 UNTIL root.fieldNames.length {
+            REFERENCE String fname =@ root.fieldNames[i]
+            IF fname->equals("module") THEN {
+                .moduleName := root.fieldValues[i].strVal->clone()
+            }
+            ELSE IF fname->equals("target") THEN {
+                .target := root.fieldValues[i].strVal->clone()
+            }
+            ELSE IF fname->equals("output") THEN {
+                .output := root.fieldValues[i].strVal->clone()
+            }
+            ELSE IF fname->equals("threadStackBytes") THEN {
+                .stackBytes = root.fieldValues[i].intVal
+            }
+            ELSE IF fname->equals("includeDirs") THEN {
+                readStrings(root.fieldValues[i], .includeDirs)
+            }
+            ELSE IF fname->equals("units") THEN {
+                readUnits(root.fieldValues[i])
+            }
+            ELSE IF fname->equals("link") THEN {
+                readLink(root.fieldValues[i])
+            }
+            ELSE IF fname->equals("manifestBuildFlags") THEN {
+                readManifestFlags(root.fieldValues[i])
+            }
+            ELSE IF fname->equals("stage") THEN {
+                readStage(root.fieldValues[i])
+            }
+            ELSE IF fname->equals("sources") THEN {
+                readSources(root.fieldValues[i])
+            }
+            ELSE IF fname->equals("diagnostics") THEN {
+                readDiagnostics(root.fieldValues[i])
+            }
+        }
+        .loaded = TRUE
+        RETURN (TRUE)
+    }
+
+    PRIVATE MODIFY METHOD readUnits(REFERENCE JsonValue arr) {
+        int64 itemsLen = arr.items->size()
+        FOR k = 0 UNTIL itemsLen {
+            REFERENCE JsonValue entry =@ arr.items[k]
+            String s = ""
+            String l = ""
+            String o = ""
+            int64 fieldNamesLen = entry.fieldNames.length
+            FOR f = 0 UNTIL fieldNamesLen {
+                REFERENCE String fn =@ entry.fieldNames[f]
+                IF fn->equals("src") THEN { s := entry.fieldValues[f].strVal->clone() }
+                ELSE IF fn->equals("lang") THEN { l := entry.fieldValues[f].strVal->clone() }
+                ELSE IF fn->equals("obj") THEN { o := entry.fieldValues[f].strVal->clone() }
+            }
+            BuildUnit u := CREATE BuildUnit(s, l, o)
+            $? := .units->appendCopy(u)
+        }
+    }
+
+    PRIVATE MODIFY METHOD readLink(REFERENCE JsonValue obj) {
+        int64 fieldNamesLen = obj.fieldNames.length
+        FOR f = 0 UNTIL fieldNamesLen {
+            REFERENCE String fn =@ obj.fieldNames[f]
+            IF fn->equals("depArgs") THEN { readStrings(obj.fieldValues[f], .depArgs) }
+            ELSE IF fn->equals("kernelArgs") THEN { readStrings(obj.fieldValues[f], .kernelArgs) }
+            ELSE IF fn->equals("foreignArgs") THEN { readStrings(obj.fieldValues[f], .foreignArgs) }
+        }
+    }
+
+    /// The build-step diagnostics the compiler published. Only E9028 today.
+    /// An older plan simply has no `diagnostics` key and every field stays
+    /// empty — `hasClangDiagnostic()` is then FALSE and the caller falls back
+    /// to the bare clang line, so a stale plan degrades rather than breaks.
+    PRIVATE MODIFY METHOD readDiagnostics(REFERENCE JsonValue obj) {
+        int64 fieldNamesLen = obj.fieldNames.length
+        FOR f = 0 UNTIL fieldNamesLen {
+            REFERENCE String code =@ obj.fieldNames[f]
+            REFERENCE JsonValue e =@ obj.fieldValues[f]
+            String cat := ""
+            String msg := ""
+            String exa := ""
+            String cor := ""
+            String see := ""
+            FOR g = 0 UNTIL e.fieldNames.length {
+                REFERENCE String gn =@ e.fieldNames[g]
+                IF gn->equals("category") THEN { cat := e.fieldValues[g].strVal->clone() }
+                ELSE IF gn->equals("message") THEN { msg := e.fieldValues[g].strVal->clone() }
+                ELSE IF gn->equals("example") THEN { exa := e.fieldValues[g].strVal->clone() }
+                ELSE IF gn->equals("corrected") THEN { cor := e.fieldValues[g].strVal->clone() }
+                ELSE IF gn->equals("see") THEN { see := e.fieldValues[g].strVal->clone() }
+            }
+            IF msg->length() > 0 THEN {
+                .dxCode[.dxCode.length] := code->clone()
+                .dxCategory[.dxCategory.length] := cat->clone()
+                .dxMessage[.dxMessage.length] := msg->clone()
+                .dxExample[.dxExample.length] := exa->clone()
+                .dxCorrected[.dxCorrected.length] := cor->clone()
+                .dxSee[.dxSee.length] := see->clone()
+            }
+        }
+    }
+
+    /// Index of `code` in the carried diagnostics, or -1. An older plan carries
+    /// none, so every lookup misses and the caller falls back to the bare tool
+    /// output — degrading rather than inventing a diagnostic it does not have.
+    METHOD diagnosticIndex(REFERENCE String code) RETURNS int64 {
+        FOR i = 0 UNTIL .dxCode.length {
+            IF .dxCode[i]->equals(code) THEN { RETURN (i) }
+        }
+        RETURN (0 - 1)
+    }
+
+    METHOD diagCategory(int64 i)  RETURNS String { RETURN (DUPLICATE .dxCategory[i]) }
+    METHOD diagMessage(int64 i)   RETURNS String { RETURN (DUPLICATE .dxMessage[i]) }
+    METHOD diagExample(int64 i)   RETURNS String { RETURN (DUPLICATE .dxExample[i]) }
+    METHOD diagCorrected(int64 i) RETURNS String { RETURN (DUPLICATE .dxCorrected[i]) }
+    METHOD diagSee(int64 i)       RETURNS String { RETURN (DUPLICATE .dxSee[i]) }
+
+    PRIVATE MODIFY METHOD readManifestFlags(REFERENCE JsonValue obj) {
+        FOR f = 0 UNTIL obj.fieldNames.length {
+            REFERENCE String fn =@ obj.fieldNames[f]
+            IF fn->equals("compiler") THEN { readStrings(obj.fieldValues[f], .mfCompiler) }
+            ELSE IF fn->equals("linker") THEN { readStrings(obj.fieldValues[f], .mfLinker) }
+        }
+    }
+
+    /// Flags a MANIFEST declared — the module's own plus those merged from its
+    /// dependencies. Profile and toolchain flags are deliberately absent: those
+    /// are policy and come from build-config.json. Data links `-lpcre2-8` only
+    /// because its dependency Regex declared it.
+    METHOD manifestCompilerFlags() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .mfCompiler.length { out[out.length] := .mfCompiler[i]->clone() }
+        RETURN (out)
+    }
+
+    METHOD manifestLinkerFlags() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .mfLinker.length { out[out.length] := .mfLinker[i]->clone() }
+        RETURN (out)
+    }
+
+    /// `stage` is an array of two-element arrays — `[[src, dst], ...]` — because
+    /// the pair is the unit of meaning and a flat list would leave the pairing to
+    /// a convention nobody can check. Read as published; the order is the
+    /// compiler's, and staging an interface before the library that satisfies it
+    /// is not a property this class gets to invent.
+    PRIVATE MODIFY METHOD readStage(REFERENCE JsonValue arr) {
+        int64 itemslen = arr.items->size() 
+        FOR k = 0 UNTIL itemslen {
+            REFERENCE JsonValue pair =@ arr.items[k]
+            int64 itemsLen = pair.items->size()
+            IF itemsLen < 2 THEN { CONTINUE }
+            .stageSrc[.stageSrc.length] := pair.items[0].strVal->clone()
+            .stageDst[.stageDst.length] := pair.items[1].strVal->clone()
+        }
+    }
+
+    PRIVATE MODIFY METHOD readSources(REFERENCE JsonValue obj) {
+        FOR f = 0 UNTIL obj.fieldNames.length {
+            REFERENCE String fn =@ obj.fieldNames[f]
+            IF fn->equals("ev") THEN { readStrings(obj.fieldValues[f], .evSources) }
+        }
+    }
+
+    /// How many artifacts `--install` would copy into the toolchain's `lib/`.
+    METHOD stagePairCount() RETURNS int64 { RETURN (.stageSrc.length) }
+
+    METHOD stageSourceAt(int64 i) RETURNS (String p | STATUS s) {
+        IF (i < 0) OR (i >= .stageSrc.length) THEN {
+            s = FAILURE("BuildPlan: stage index out of range")
+            RETURN (s)
+        }
+        p := .stageSrc[i]->clone()
+        RETURN (p)
+    }
+
+    METHOD stageDestAt(int64 i) RETURNS (String p | STATUS s) {
+        IF (i < 0) OR (i >= .stageDst.length) THEN {
+            s = FAILURE("BuildPlan: stage index out of range")
+            RETURN (s)
+        }
+        p := .stageDst[i]->clone()
+        RETURN (p)
+    }
+
+    /// The `.ev` files this module was emitted from. Published so a build system
+    /// can ask whether the emit is current without re-deriving the source set
+    /// from a manifest it would have to parse a second time.
+    METHOD sourceCount() RETURNS int64 { RETURN (.evSources.length) }
+
+    METHOD sourceAt(int64 i) RETURNS (String p | STATUS s) {
+        IF (i < 0) OR (i >= .evSources.length) THEN {
+            s = FAILURE("BuildPlan: source index out of range")
+            RETURN (s)
+        }
+        p := .evSources[i]->clone()
+        RETURN (p)
+    }
+
+    PRIVATE METHOD readStrings(REFERENCE JsonValue arr, MUTABLE REFERENCE String[] out) {
+        int64 itemsLen = arr.items->size()
+        FOR k = 0 UNTIL itemsLen {
+            out[out.length] := arr.items[k].strVal->clone()
+        }
+    }
+
+    /// `-I<dir>` for each published include DIRECTORY. The plan deliberately
+    /// carries paths, not flags; this is where a path becomes a flag.
+    METHOD includeFlags() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .includeDirs.length {
+            out[out.length] := ("-I$1")->format(.includeDirs[i])
+        }
+        RETURN (out)
+    }
+
+    /// The full link argument list, in order: kernel, then dependencies, then
+    /// foreign. Order is semantic to `ld`, so it is preserved as published.
+    METHOD linkArgs() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .kernelArgs.length  { out[out.length] := .kernelArgs[i]->clone() }
+        FOR i = 0 UNTIL .depArgs.length     { out[out.length] := .depArgs[i]->clone() }
+        FOR i = 0 UNTIL .foreignArgs.length { out[out.length] := .foreignArgs[i]->clone() }
+        RETURN (out)
+    }
+
+    METHOD unitAt(int64 i) RETURNS (BuildUnit u | STATUS s) {
+        IF (i < 0) OR (i >= .units->size()) THEN {
+            s = FAILURE("BuildPlan: unit index out of range")
+            RETURN (s)
+        }
+        // Construct from the accessors rather than `clone()`: clone() returns
+        // Cloneable (the container's qualifier), and narrowing that back to
+        // BuildUnit is a downcast the language has no reason to admit here.
+        REFERENCE BuildUnit found =@ .units[i]
+        u := CREATE BuildUnit(found->sourcePath(), found->language(), found->objectPath())
+        RETURN (u)
+    }
+}

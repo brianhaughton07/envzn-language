@@ -1,0 +1,71 @@
+// FloatToDecimal.ev — float → decimal (coefficient, exponent) parts for
+// `float* AS decimal128`. Orders after FloatFormat (it drives the Ryu engine)
+// and the DecimalParts struct.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// The Ryu shortest-decimal FloatFormat returns is `±mantissa × 10^exponent`,
+// which maps DIRECTLY onto decimal128's storage — so `0.1f AS decimal128` is the
+// shortest decimal `0.1`, not the long binary expansion. These return only the
+// PARTS: the kernel can't construct a value-class primitive, so the compiler's
+// `float AS decimal128` lowering assembles Decimal128(coeff, exp) from them (the
+// same construction the literal / String-parse paths emit). Sign comes from the
+// IEEE bit; nan / ±inf → FAILURE; ±0 → decimal 0.
+
+MODULE ENVZN
+
+FOREIGN BIND ev_convert_f32_to_bits(float32 v) RETURNS uint32
+FOREIGN BIND ev_convert_f64_to_bits(float64 v) RETURNS uint64
+
+NAMESPACE FloatToDecimal {
+
+    METHOD float64Parts(float64 v) RETURNS (DecimalParts parts | STATUS status) {
+        uint64 bits := FOREIGN::ev_convert_f64_to_bits(v)
+        FloatingDecimal64 fd = FloatFormat.float64toDecimal(bits)
+        IF fd.exponent >= 0x7FFFFFFD THEN {        // nan / +inf / -inf
+            status = FAILURE("AS decimal128 from float64: value is not finite")
+            RETURN (status)
+        }
+        int128 coeff = NumericUtilities.toInt64(fd.mantissa)
+        int32 exp = fd.exponent
+        IF fd.exponent == 0x7FFFFFFC THEN {        // -0 sentinel → decimal 0
+            coeff = 0
+            exp = 0
+        }
+        uint64 signBit = (bits RSHIFT 63) BAND 0x1
+        IF (signBit == 1) AND (coeff != 0) THEN {
+            coeff = 0 - coeff
+        }
+        DecimalParts result
+        result.coefficient = coeff
+        result.exponent = exp
+        parts = result
+        RETURN (parts)
+    }
+
+    METHOD float32Parts(float32 v) RETURNS (DecimalParts parts | STATUS status) {
+        uint32 bits := FOREIGN::ev_convert_f32_to_bits(v)
+        FloatingDecimal32 fd = FloatFormat.float32toDecimal(bits)
+        IF fd.exponent >= 0x7FFFFFFD THEN {        // nan / +inf / -inf
+            status = FAILURE("AS decimal128 from float32: value is not finite")
+            RETURN (status)
+        }
+        int128 coeff = NumericUtilities.toInt64(fd.mantissa)
+        int32 exp = fd.exponent
+        IF fd.exponent == 0x7FFFFFFC THEN {        // -0 sentinel → decimal 0
+            coeff = 0
+            exp = 0
+        }
+        uint32 signBit = (bits RSHIFT 31) BAND 0x1
+        IF (signBit == 1) AND (coeff != 0) THEN {
+            coeff = 0 - coeff
+        }
+        DecimalParts result
+        result.coefficient = coeff
+        result.exponent = exp
+        parts = result
+        RETURN (parts)
+    }
+}

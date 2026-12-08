@@ -1,0 +1,13 @@
+// interfaces.ev — the suite's merged interfaces (one per module, E9007)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Json/tests / interfaces.ev — merged from the group's smokes.
+
+MODULE JsonTest
+
+// ── from smokes_archived/serdeGroupSmoke ──
+// A closed set of shape types — the serializable form of a polymorphic field.
+GROUP Shape { Circle, Square }

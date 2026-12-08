@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+# ─────────────────────────────────────────────────────────────────────────────
+# bin/evc — Envzn compiler entry script
+#
+# The Data Science Group, LLC (c) 2026
+# Designed and Authored by Brian Haughton
+# SPDX-License-Identifier: MIT
+#
+# Module:   evc
+#
+# ── Purpose ──────────────────────────────────────────────────────────────────
+#   Thin entry script (~165 lines) for the Envzn → C++ compiler. Owns
+#   argv parsing, CES (Compiler Error Strategy) initialization, and
+#   dispatch into `compiler.driver`. No compiler logic lives
+#   here — the script is the user-facing CLI surface only. Invoked via
+#   the `bin/evc` symlink.
+#
+# ── Overview ─────────────────────────────────────────────────────────────────
+#   The `__main__` block builds an `argparse` parser, validates the
+#   target argument, builds a `Compiler` (CES) instance with the
+#   resolved flags (`--interactive` / `--non-interactive` / `--quiet` /
+#   `--from-log` / `--config` / `--max-errors`), and then dispatches
+#   on the chosen mode:
+#
+#     `--dump-ast <file>`   — tokenize + parse, print the AST, exit.
+#     `--emit-cpp <file>`   — single-file compile, write `.cpp`, skip clang.
+#     `--single <file>`     — single-file build via `compile_file`.
+#     `<file>.ev`           — same single-file path (target with `.ev` suffix).
+#     `<folder>`            — full module build via `compile_module`.
+#                             (`--emit-only` skips clang.)
+#
+#   The whole dispatch is wrapped in a `try` that catches
+#   `ces.RecoverableError` — the multi-error skip-ahead sentinel — so a
+#   `report_fatal` that escapes every parser / analyzer catch boundary
+#   still produces a clean non-zero exit instead of a Python traceback.
+#
+#   Interactive prompting is OPT-IN (default flipped 2026-06-04): the
+#   compiler is non-interactive unless `--interactive` is passed, so
+#   unattended runs never block on a CES prompt. `--quiet` implies
+#   `--non-interactive` (showing a prompt without the warning text that
+#   justifies it would be inconsistent); an explicit `--non-interactive`
+#   overrides `--interactive` if both are given.
+#   `--max-errors N` (1-99, default 20) caps the number of errors the
+#   parser / analyzer will accumulate before stopping; below the cap,
+#   hard-error calls raise `RecoverableError` so the next error can
+#   surface.
+#
+#   This script is OUTSIDE the `compiler/` package — its module path
+#   is `evc`, not `compiler.evc`. Compiler
+#   logic must not be added here; put it in the package.
+#
+# ── Table of contents ────────────────────────────────────────────────────────
+#   _USAGE                                — multi-line usage text
+#   __main__ block
+#     ─ argparse setup                    — every CLI flag
+#     ─ target validation                 — argv shape checks
+#     ─ CES bootstrap                     — Compiler() with resolved flags
+#     ─ Mode dispatch
+#         --dump-ast                      — print AST and exit
+#         --emit-cpp                      — single-file `.cpp` emit
+#         --single / *.ev / folder        — compile_file / compile_module
+#     ─ RecoverableError safety net       — non-zero exit, no traceback
+# ─────────────────────────────────────────────────────────────────────────────
+"""evc — Envzn compiler entry point (Python → C++).
+
+The compiler is split into the `compiler/` package; this script handles
+argv parsing, CES initialization, and dispatch to the package functions.
+"""
+from __future__ import annotations
+import sys
+from pathlib import Path
+
+# Bug #129: the recursive-descent parser uses ~12 Python frames per nested
+# expression level. Raise the interpreter recursion limit (default 1000) so the
+# parser's own structural-nesting guard (E1118, bound _MAX_NEST_DEPTH = 200)
+# trips first and emits a clean located diagnostic, instead of CPython raising
+# a raw RecursionError traceback. 200 expr levels ≈ 2400 frames, comfortably
+# below this ceiling and below the C-stack limit. The `except RecursionError`
+# in main() is the belt-and-suspenders for any unguarded recursive path.
+sys.setrecursionlimit(8000)
+
+from compiler.common import ces
+from compiler.common.ces import Compiler
+from compiler.parse.tokens import tokenize
+from compiler.parse.parser import parse
+from compiler.driver.pipeline import lower_and_render_source  # the single-file lower + render
+from compiler.driver.kernel_paths import set_kernel_dir_override  # relocated out of emit/ (Step A)
+from compiler.driver.module_build import compile_module
+# The single-file driver's analysis step, as `--emit-cpp` below runs it.
+from compiler.driver.single_file import analyze_single_file, compile_file
+from compiler.driver.kernel_paths import kernel_sidecars_for_single_file, set_building_kernel, staged_kernel
+
+
+_USAGE = """\
+Usage: evc <module-folder>          # full module build
+       evc --single <file.ev>       # legacy single-file mode
+       evc --emit-cpp <file.ev>     # emit .cpp only, no clang
+           [--entry <Class>]        #   a single file is an executable only when
+                                    #   --entry names its entry class (gh #386)
+       evc --emit-only <folder>     # module build, emit only, no clang
+       evc --dump-ast <file.ev>     # print AST
+
+CES flags (can be combined with any mode above):
+       --interactive                              # prompt on ambiguities (opt-in)
+       --non-interactive                          # fail on ambiguities (default; CI/CD)
+       --from-log <file>                          # replay decisions from log
+       --config <file>                            # load pre-answers from config
+       --kernel-dir <dir>                         # explicit kernel/ location (else auto-discovered)
+       --quiet, -q                                # suppress info/warning output (implies --non-interactive)
+       --no-clang-char-warnings                   # silence clang's -Wcharacter-conversion (NOT Envzn's own char-conversion warning)
+       --diagnostics text|json                    # json = LSP-shaped structured records (implies --non-interactive)
+       --diagnostics-out <file>                   # sink for --diagnostics=json (default: stderr)\
+"""
+
+
+
+def _flush_json_diagnostics(path: str = "") -> None:
+    """Emit the accumulated diagnostics as one JSON document (#15 Phase 4).
+
+    REGISTERED WITH `atexit`, and that is not a stylistic choice. `compile_module`
+    calls `sys.exit()` itself once it has reported errors, raising SystemExit,
+    which sails past both the normal return and `except RecoverableError`.
+    Hooking those two visible exits produced NO OUTPUT on a failing build —
+    precisely the case the oracle exists to describe (spike 5).
+
+    Default sink is STDERR, not stdout: warnings render to stdout and errors to
+    stderr, so a JSON document on stdout is interleaved with warning prose and is
+    not machine-parseable. `--diagnostics-out=FILE` is the clean contract.
+    """
+    c = ces._ces
+    if c is None or getattr(c, "diagnostics", "text") != "json":
+        return
+    try:
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                c.dump_json_diagnostics(fh)
+        else:
+            c.dump_json_diagnostics(sys.stderr)
+    except Exception:
+        pass          # never fail the build over its own diagnostics report
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--interactive",     action="store_true", default=False)
+    ap.add_argument("--non-interactive", action="store_true", default=False)
+    ap.add_argument("--from-log",        metavar="FILE",      default=None)
+    ap.add_argument("--config",          metavar="FILE",      default=".evrc")
+    # Explicit kernel location — overrides the relative auto-discovery in
+    # find_kernel_dir (the escape hatch for non-standard layouts).
+    ap.add_argument("--kernel-dir",      metavar="DIR",       default=None)
+    # Flat libs dir for no-path dependency resolution (default Envzn/lib;
+    # else $EV_LIBS). MODULE_LAYOUT.md §3.
+    ap.add_argument("--libs",            metavar="DIR",       default=None)
+    # Stage a built shared-library module's <name>.headers/<name>.hpp/
+    # lib<name>.dylib into the libs dir after a successful build (MODULE_LAYOUT §4).
+    ap.add_argument("--install",         action="store_true", default=False)
+    ap.add_argument("--dump-ast",        action="store_true", default=False)
+    # The EvIR format this compiler writes and reads, named by its schema hash
+    # (serialize.schema_hash; the format's only identity since 2026-10-29). The
+    # Makefile stamps it, so a schema change re-emits what make builds.
+    ap.add_argument("--schema-hash",     action="store_true", default=False)
+    # GOLDEN front-end oracle (testing-strategy ②, golden-frontend-oracle-design.md):
+    # the two comparison surfaces. --dump-parse-tree emits the PT-NF v1 normalized
+    # parse-tree JSON (parse only, no analyze); --dump-tokens emits the token
+    # stream as JSON lines. Both share --dump-ast's partial-parse guard.
+    ap.add_argument("--dump-parse-tree", action="store_true", default=False)
+    ap.add_argument("--dump-tokens",     action="store_true", default=False)
+    ap.add_argument("--emit-cpp",        action="store_true", default=False)
+    ap.add_argument("--emit-only",       action="store_true", default=False)
+    # `--emit-only` alone is a SPOT CHECK: golden and the battery pass it precisely
+    # to force a regeneration, so it must never skip. `--incremental` is the other
+    # caller — a build system driving the emit half of a real build, which wants the
+    # same staleness answer a full `evc <module>` would give. Two callers, opposite
+    # needs, so it is a second flag rather than a change of meaning.
+    ap.add_argument("--incremental",     action="store_true", default=False)
+    # OPTIMISATION WITHOUT RELEASE POSTURE. `-prod` means two things at once —
+    # compile with -O3 -march=native, AND emit in RELEASE posture, which strips
+    # non-always_on ASSERT and selects the `WHEN Build IS RELEASE` arm. A test
+    # corpus wants the first and not the second: it should run optimised code,
+    # because that is what optimiser-sensitive bugs and the timing smokes need,
+    # while still exercising the assertions it exists to exercise.
+    #
+    # It had that combination by accident until now, because the compiler added
+    # -O3 whenever it lived in bin/ while the posture followed the absent -prod
+    # flag. Making the profile explicit removed the accident; this restores the
+    # combination as something you can actually ask for. (2026-09-04.)
+    ap.add_argument("--optimize",        action="store_true", default=False)
+    # Rebuild even when mtimes say the artifacts are current (design §3.1c).
+    # An incremental build without an escape hatch makes a stale-artifact hunt
+    # unfalsifiable, so this exists from the start rather than after the first
+    # time someone needs it.
+    ap.add_argument("--force",           action="store_true", default=False)
+    ap.add_argument("--single",          action="store_true", default=False)
+    # gh #386: a single file has no manifest, so `--entry <Class>` names its entry
+    # class and makes it an executable; without it the file is class definitions only.
+    ap.add_argument("--entry",           default=None)
+    # gh #489: a single file loads the kernel's method BODIES (lib/ENVZN.evir) by
+    # default, so the memory-safety walk can follow a borrow into the kernel exactly
+    # as a module build does.
+    # DEAD-CANDIDATE 2026-11-10 — `--no-dep-bodies`: no caller anywhere (tests, harnesses,
+    # epm, corpora), and an executable built with it cannot link (it must define the
+    # kernel's lens dispatchers). Remove after a clean full-suite run, on Brian's call.
+    #     ap.add_argument("--no-dep-bodies",   action="store_true", default=False)
+    # Bug #14: production-build flag — drops ASSERT emits to no-ops.
+    ap.add_argument("-prod", "--prod",   action="store_true", default=False)
+    # `.evir` emission. DEFAULT None = "nobody said", which is NOT the same as False:
+    # `-prod` turns it off for an EXECUTABLE only when nobody asked, so
+    # `-prod --emit-evir` still writes one. A library always gets one regardless —
+    # a consumer's memory-safety walk reads its bodies out of that file, so declining
+    # it does not save a file, it disables a check in someone else's build.
+    ap.add_argument("--emit-evir", dest="emit_evir", action="store_true",
+                    default=None)
+    ap.add_argument("--no-emit-evir", dest="emit_evir", action="store_false")
+    # §28.7: debug-build flag — turns on the costly point-local debug aids
+    # (SNAPSHOT / STACKTRACE). Off by default.
+    ap.add_argument("-debug", "--debug", action="store_true", default=False)
+    # #5 build-mode: first-class posture + instrumentation names (build-mode-
+    # design.md §5). `--build release` ⇒ RELEASE posture (== -prod, -O3, ASSERT
+    # stripped, `WHEN Build IS RELEASE` arm); `--build debug` ⇒ DEBUG (default).
+    # `--instrument` ⇒ SNAPSHOT/STACKTRACE machinery (== -debug). The two axes
+    # compose freely, including `--build release --instrument` (observable
+    # release). `-prod`/`-debug` stay accepted aliases.
+    ap.add_argument("--build", choices=("debug", "release"), default=None)
+    ap.add_argument("--instrument", action="store_true", default=False)
+    # --quiet: suppress info/warning prints, show errors only.
+    ap.add_argument("-q", "--quiet",     action="store_true", default=False)
+    # Build provenance of the compiler itself (compiler/version.py +
+    # compiler/driver/buildinfo.py): --version prints the one-line version + git
+    # describe; --buildinfo dumps the full provenance JSON. Both exit early.
+    ap.add_argument("--version",         action="store_true", default=False)
+    ap.add_argument("--buildinfo",       action="store_true", default=False)
+    # The emit target — which emitter renders the EvIR (driver/emit_target.py).
+    # `cxx` is the only one that exists; `llvm` is reserved and stops the build
+    # with E9054 until compiler/llvm_emit/ exists. Absent, EV_EMIT decides
+    # (default `cxx`; `cpp` was its name until 2026-11-12, epm publish design
+    # §23.7 E2, and is refused rather than aliased). Replaces `--emit-backend evir` (Phase 3 of 11 of the
+    # compiler stage restructure).
+    ap.add_argument("--emit", choices=("cxx", "llvm"), default=None)
+    # Out-of-line-bodies cutover: `inline` (default) emits method bodies in the
+    # class body, byte-identical to before; `outofline` emits them as
+    # `inline Ret Class::m(){...}` after all classes, collapsing the class-
+    # ordering problem to the structural edges. Flag-gated for a deliberate flip.
+    ap.add_argument("--emit-bodies", choices=("inline", "outofline"),
+                    default="outofline")
+    # Bug #27: disable FINAL-class method inlining. Default is opt-out —
+    # inlining is on. Use for regression testing (every test should run
+    # twice — default and --no-inline — and produce identical program
+    # output) and for reading emitted C++ during compiler debugging.
+    ap.add_argument("--no-inline",       action="store_true", default=False)
+    # Opt-in silencer for clang's `-Wcharacter-conversion` on the generated C++
+    # (NOT Envzn's own char-conversion warning — the analyzer owns that
+    # independently). Appends `-Wno-character-conversion` to the clang compile.
+    # Useful e.g. for the kernel build, where the `OPERATOR AS/INTO` family
+    # legitimately performs many char-type conversions. Default off.
+    ap.add_argument("--no-clang-char-warnings", action="store_true", default=False)
+    # Bug #98 follow-up: cap on the number of errors the compiler will
+    # report before stopping. Default 9 — print up to nine errors per
+    # compilation, raising a recoverable signal between them so the
+    # parser / analyzer can skip past the broken site and find more.
+    # Range 1-99; 1 reproduces the legacy stop-on-first-error behaviour.
+    ap.add_argument("--max-errors",      type=int,            default=20,
+                    metavar="N", help="max errors to report before stopping (1-99, default 20)")
+    # Linter (linter-design.md): `--lint` runs parse + analyze as a report-only
+    # linter over a module folder and stops before emit. `--strict` promotes
+    # warnings to errors (severity + exit code, still collecting); `--max-issues`
+    # caps collected findings (default 20, with a truncation notice).
+    # #15 Phase 4 — structured diagnostics for the oracle / the #30 LSP.
+    ap.add_argument("--diagnostics", choices=["text", "json"], default="text")
+    ap.add_argument("--no-source-frame", action="store_true", default=False,
+                    help="omit the source frame + caret from rendered diagnostics")
+    ap.add_argument("--diagnostics-out", default="", metavar="FILE",
+                    help="write --diagnostics=json here (default: stderr)")
+    # #30 Phase 4 (§6.2) — the editor's symbol export. Rides the run you are
+    # already making (typically `--lint`), so go-to-def costs no extra analysis.
+    ap.add_argument("--symbols-out", default="", metavar="FILE",
+                    help="write the module's symbol table (JSON) here")
+    ap.add_argument("--lint",            action="store_true", default=False)
+    ap.add_argument("--strict",          action="store_true", default=False)
+    # `--lint-strict` is the COVERAGE axis, distinct from `--strict` above (the
+    # SEVERITY axis). It runs the house-style advisories in STRICT_ONLY_WARNINGS
+    # that regular lint keeps quiet — the ones an author can reasonably decline.
+    # The LSP invokes plain `--lint`, so the editor stays on the regular tier.
+    ap.add_argument("--lint-strict",     action="store_true", default=False,
+                    help="lint: also run the strict-tier house-style advisories")
+    # `--strict-templates` — the template early warning (#76 §6.7): every template
+    # this module declares is also analyzed over STAND-IN types satisfying its
+    # qualifier, so a defect no real argument has reached yet is reported now.
+    # Analysis only, never emitted. Opt-in: it re-analyzes the module, roughly
+    # doubling analysis time (kernel toolchain 81 s -> 171 s, 2026-10-15).
+    ap.add_argument("--strict-templates", action="store_true", default=False,
+                    help="also check this module's templates over stand-in types (slow)")
+    ap.add_argument("--max-issues",      type=int,            default=20,
+                    metavar="N", help="lint: max findings before stopping (default 20)")
+    ap.add_argument("target",            nargs="?",           default=None)
+
+    parsed, extra = ap.parse_known_args()
+    target = parsed.target or (extra[0] if extra else None)
+
+    # --version / --buildinfo: report the compiler's own provenance and exit.
+    if parsed.version or parsed.buildinfo:
+        from compiler import version as _version
+        prov = _version.compiler_provenance()
+        if parsed.buildinfo:
+            import json as _json
+            print(_json.dumps(prov, indent=2))
+        else:
+            # The compiler's own component version (bin/compiler.version), like
+            # every other component's. "0.8" is the site's label for the whole
+            # bundle, not a version of evc (Brian, 2026-11-17); the release
+            # manifest lists each component. epm's `[tool]` line reads the
+            # second word of this output.
+            print(f"evc {_version.COMPILER_VERSION}  ({prov['git']['describe']})")
+        sys.exit(0)
+
+    if parsed.schema_hash:
+        from compiler.evir import serialize as _serialize
+        print(_serialize.schema_hash())
+        sys.exit(0)
+
+    if not target and not parsed.dump_ast and not parsed.emit_cpp and not parsed.single \
+            and not parsed.dump_parse_tree and not parsed.dump_tokens:
+        print(_USAGE, file=sys.stderr)
+        sys.exit(1)
+
+    # Interactive prompting is OPT-IN (default flipped 2026-06-04). The
+    # compiler runs non-interactively by default, so unattended runs (make,
+    # bin/run_smokes.sh, CI) never block on a CES Y/N/X prompt waiting for a
+    # terminal that isn't there. Pass --interactive to opt back into
+    # prompting. `.evrc` / --from-log pre-answers are still honoured first in
+    # both modes; only genuinely-unanswered ambiguities differ (interactive
+    # prompts, non-interactive fails fast / auto-proceeds on warnings).
+    # `--quiet` still forces non-interactive (a prompt with its warning
+    # context suppressed is inconsistent), and an explicit --non-interactive
+    # wins if both flags are passed (the safe choice for scripted runs).
+    effective_interactive = (
+        parsed.interactive and not parsed.non_interactive and not parsed.quiet
+    )
+    effective_non_interactive = not effective_interactive
+    # Validate --max-errors range; clamp out-of-range to the nearest legal
+    # bound so a typo doesn't silently swallow the developer's intent.
+    if parsed.max_errors < 1 or parsed.max_errors > 99:
+        print(f"--max-errors: {parsed.max_errors} out of range; must be 1-99",
+              file=sys.stderr)
+        sys.exit(1)
+    if parsed.max_issues < 1:
+        print(f"--max-issues: {parsed.max_issues} out of range; must be >= 1",
+              file=sys.stderr)
+        sys.exit(1)
+    ces._ces = Compiler(
+        interactive=effective_interactive,
+        from_log=parsed.from_log,
+        non_interactive=effective_non_interactive,
+        config_path=parsed.config,
+        quiet_warnings=parsed.quiet,
+        max_errors=parsed.max_errors,
+        lint_mode=parsed.lint,
+        strict=parsed.strict,
+        lint_strict=parsed.lint_strict,
+        strict_templates=parsed.strict_templates,
+        max_issues=parsed.max_issues,
+        diagnostics=parsed.diagnostics,
+    )
+    if parsed.symbols_out:
+        from compiler.driver import module_build as _module_build
+        _module_build.SYMBOLS_OUT = parsed.symbols_out
+    if parsed.no_source_frame:
+        ces._ces.rich_diagnostics = False
+    if parsed.diagnostics == "json":
+        # TOTALITY (#15, spike 7): json implies non-interactive. The
+        # `is_non_interactive` branch returns BEFORE the prompt, so with
+        # it set none of the 10 prompt-bearing codes can block waiting for
+        # a human — which is what makes the output a total function.
+        ces._ces.is_interactive = False
+        ces._ces.is_non_interactive = True
+        import atexit as _atexit
+        _atexit.register(_flush_json_diagnostics, parsed.diagnostics_out)
+    # #5: posture = -prod OR --build release; instrumentation = -debug OR --instrument.
+    prod = bool(parsed.prod) or (parsed.build == "release")
+    debug = bool(parsed.debug) or bool(parsed.instrument)
+    no_inline = bool(parsed.no_inline)
+    no_clang_char = bool(parsed.no_clang_char_warnings)
+    # Install the emit target and the method-body placement; the driver reads
+    # both when it builds each BuildTarget. Whether the target exists is checked
+    # first thing inside the safety net below, so its E9054 exits cleanly.
+    from compiler.driver.emit_target import (
+        set_emit_target, require_available_emit_target, set_emit_bodies)
+    if parsed.emit is not None:
+        set_emit_target(parsed.emit)
+    set_emit_bodies(parsed.emit_bodies)
+    # --kernel-dir: explicit kernel location, overriding auto-discovery.
+    if parsed.kernel_dir:
+        set_kernel_dir_override(parsed.kernel_dir)
+    # --libs / --install: flat-libs dependency resolution + module install.
+    from compiler.driver.dependencies import set_libs_dir
+    from compiler.driver.module_build import set_install_module
+    if parsed.libs:
+        set_libs_dir(parsed.libs)
+    if parsed.install:
+        set_install_module(True)
+
+    # Multi-error safety net (Bug #98 follow-up). The parser /
+    # analyzer's `report_fatal` paths raise `RecoverableError` when the
+    # current error count is below `--max-errors`, so the nearest catch
+    # boundary can skip ahead and surface the next error. If no catch
+    # boundary intervenes — most lexer sites today, plus parts of the
+    # analyzer / emitter / module-driver — the raise propagates here.
+    # The safety net converts it to a clean exit (the error was already
+    # printed at its origin; we just need to abort the process without
+    # a Python traceback).
+    #
+    # Bug #130: the single-file inspection modes (--dump-ast, --emit-cpp)
+    # call parse() / analyze() / emit() directly, so they must sit INSIDE
+    # this boundary too — otherwise a parse-time RecoverableError (e.g.
+    # E1014 truncated CLASS) or a bare parser `raise SyntaxError(...)` (the
+    # ~155 un-migrated raises) escapes as a Python traceback in exactly the
+    # modes module mode already handles cleanly. The except clause therefore
+    # also catches SyntaxError, mirroring compile_file's Bug #79 handling.
+    try:
+        # A target that does not exist (`llvm`, or an unknown EV_EMIT) stops the
+        # build with E9054 before any work starts.
+        require_available_emit_target()
+        if parsed.dump_ast:
+            ev_file = target or (extra[0] if extra else None)
+            if not ev_file:
+                print("Usage: evc --dump-ast <file.ev>", file=sys.stderr)
+                sys.exit(1)
+            source  = Path(ev_file).read_text()
+            _abs    = str(Path(ev_file).resolve())
+            tokens  = tokenize(source, source_file=_abs)
+            program = parse(tokens, source_file=_abs)
+            # Bug #129/#130: a fatal that the parser recorded and recovered
+            # from (e.g. E1118 nesting-too-deep, surfaced deep in a method body
+            # where per-decl recovery swallows the RecoverableError) leaves a
+            # partial AST + a non-zero error_count. Module mode guards on this;
+            # mirror it here so --dump-ast doesn't print a partial tree and
+            # exit 0 as if the parse succeeded.
+            if ces._ces and ces._ces.error_count > 0:
+                n = ces._ces.error_count
+                print(f"\n[stopped after {n} error{'' if n == 1 else 's'}]",
+                      file=sys.stderr)
+                sys.exit(1)
+            print(program)
+            sys.exit(0)
+
+        # GOLDEN oracle surfaces (②). --dump-tokens is complete (a thin printer
+        # over tokenize()'s rich Tokens — the column-exact comparison layer);
+        # --dump-parse-tree is the PT-NF v1 skeleton (full serializer lands with
+        # Stage A per golden-frontend-oracle-design.md §5.1/§6 — a leaf module
+        # under compiler/parse/, no analyze/emit imports).
+        if parsed.dump_parse_tree or parsed.dump_tokens:
+            import json as _json
+            mode = "--dump-parse-tree" if parsed.dump_parse_tree else "--dump-tokens"
+            ev_file = target or (extra[0] if extra else None)
+            if not ev_file:
+                print(f"Usage: evc {mode} <file.ev>", file=sys.stderr)
+                sys.exit(1)
+            source = Path(ev_file).read_text()
+            _abs = str(Path(ev_file).resolve())
+            tokens = tokenize(source, source_file=_abs)
+            if parsed.dump_tokens:
+                for t in tokens:
+                    print(_json.dumps(
+                        {"kind": str(t.kind), "value": t.value,
+                         "line": t.line, "col": t.col}, sort_keys=True))
+                sys.exit(0)
+            program = parse(tokens, source_file=_abs)
+            # same partial-parse guard as --dump-ast (Bug #129/#130): never
+            # print a tree for a parse that recorded errors.
+            if ces._ces and ces._ces.error_count > 0:
+                n = ces._ces.error_count
+                print(f"\n[stopped after {n} error{'' if n == 1 else 's'}]",
+                      file=sys.stderr)
+                sys.exit(1)
+            # PT-NF v1 SKELETON (E4 spike): root node only. The per-construct
+            # serializer replaces this print in Stage A.
+            print(_json.dumps(
+                {"k": "program", "n_classes": len(program.classes)},
+                sort_keys=True))
+            sys.exit(0)
+
+        if parsed.emit_cpp:
+            ev_file = target or (extra[0] if extra else None)
+            if not ev_file:
+                print("Usage: evc --emit-cpp <file.ev>", file=sys.stderr)
+                sys.exit(1)
+            source  = Path(ev_file).read_text()
+            _abs    = str(Path(ev_file).resolve())
+            tokens  = tokenize(source, source_file=_abs)
+            program = parse(tokens, source_file=_abs)
+            # Full-pipeline analysis over the single file as a degenerate module
+            # (shared with compile_file) — the SAME analyzer compile_module runs,
+            # so every diagnostic fires in single-file mode too (Bug #323). Also
+            # loads the kernel dep so the evir emitter resolves kernel singletons.
+            from compiler.driver.foreign_resolution import dependency_foreign_resolver
+            # The staged kernel, parsed once (`staged_kernel`).
+            set_building_kernel(False)    # a single file is never the kernel; starts a build
+            _staged_kernel = staged_kernel()
+            _kernel_programs = {"ENVZN": _staged_kernel.headers.program}
+            _kernel_sidecars = kernel_sidecars_for_single_file()
+            # DEAD-CANDIDATE 2026-11-10 (`--no-dep-bodies`, see its argparse line):
+            #     _kernel_sidecars = kernel_sidecars_for_single_file(not parsed.no_dep_bodies)
+            program, dep_programs = analyze_single_file(
+                program, source_file=_abs, prod_build=prod,
+                dependency_programs=_kernel_programs,
+                kernel_surface=_staged_kernel.surface,
+                dependency_sidecars=_kernel_sidecars,
+                foreign_resolver=dependency_foreign_resolver(_kernel_programs,
+                                                             _kernel_sidecars or {}),
+                entry_class=parsed.entry)
+            # Bug #129/#130: skip emit if any parse/analyze error was recorded
+            # (mirror compile_file's stop-before-emit guard) — a recovered
+            # fatal must not silently emit C++ from a partial AST.
+            if ces._ces and ces._ces.error_count > 0:
+                n = ces._ces.error_count
+                print(f"\n[skipping emit — {n} error{'' if n == 1 else 's'}]",
+                      file=sys.stderr)
+                sys.exit(1)
+            cpp, _instances, _instance_dir = lower_and_render_source(
+                                               program, dep_programs=dep_programs,
+                                               output_directory=Path(ev_file).resolve().parent / "build",
+                                               prod_build=prod, debug_build=debug,
+                                               no_inline=no_inline,
+                                               entry_class=parsed.entry)
+            cpp_path = Path(ev_file).with_suffix(".cpp")
+            cpp_path.write_text(cpp)
+            print(f"Written: {cpp_path}")
+            if parsed.quiet:
+                print("build successful")
+            sys.exit(0)
+
+        if parsed.single:
+            ev_file = target or (extra[0] if extra else None)
+            if not ev_file:
+                print("Usage: evc --single <file.ev>", file=sys.stderr)
+                sys.exit(1)
+            compile_file(ev_file, prod_build=prod, debug_build=debug, no_inline=no_inline,
+                         no_clang_char_warnings=no_clang_char,
+                         emit_only=parsed.emit_only, entry_class=parsed.entry)
+            # DEAD-CANDIDATE 2026-11-10 (`--no-dep-bodies`): was also
+            #     dep_bodies=not parsed.no_dep_bodies
+            sys.exit(0)
+
+        if not target:
+            print(_USAGE, file=sys.stderr)
+            sys.exit(1)
+
+        # `--lint` is module-scoped in v1 (the manifest carries the lint config
+        # and the gate lives in compile_module). Reject a single-file target
+        # with a clear message rather than silently doing a full build.
+        if parsed.lint and not Path(target).is_dir():
+            print("error: --lint requires a module folder (not a single .ev "
+                  "file in v1)", file=sys.stderr)
+            sys.exit(2)
+
+        if target.endswith(".ev"):
+            compile_file(target, prod_build=prod, debug_build=debug, no_inline=no_inline,
+                         no_clang_char_warnings=no_clang_char)
+            # DEAD-CANDIDATE 2026-11-10 (`--no-dep-bodies`): was also
+            #     dep_bodies=not parsed.no_dep_bodies
+            sys.exit(0)
+
+        if Path(target).is_dir():
+            compile_module(target, prod_build=prod, debug_build=debug, no_inline=no_inline,
+                           emit_only=parsed.emit_only, no_clang_char_warnings=no_clang_char,
+                           force_build=parsed.force, incremental=parsed.incremental,
+                           optimize=parsed.optimize, emit_evir=parsed.emit_evir)
+            sys.exit(0)
+    except ces.LintBudgetExceeded:
+        # --lint hit the --max-issues cap. Findings can be collected in EITHER
+        # the parse phase (some warnings fire from the parser) or the analyzer
+        # pipeline, so the cap can trip before compile_module's lint gate is
+        # reached. Catch it here from anywhere and print the truncated summary.
+        sys.exit(ces._ces.print_lint_summary() if ces._ces else 1)
+    except ces.RecoverableError:
+        # Already-printed error at the origin. Exit non-zero so a CI
+        # pipeline picks up the failure.
+        if ces._ces and ces._ces.error_count > 0:
+            print(f"\n[stopped after {ces._ces.error_count} "
+                  f"error{'' if ces._ces.error_count == 1 else 's'}]",
+                  file=sys.stderr)
+        sys.exit(1)
+    except SyntaxError as exc:
+        # Bug #130 + #79: an un-migrated parser `raise SyntaxError(...)` is
+        # not a RecoverableError, so it would otherwise escape as a traceback
+        # in --dump-ast / --emit-cpp mode (compile_file already guards the
+        # --single / module paths the same way). Surface it as a clean,
+        # located error matching compile_file's format.
+        print(f"\nerror: parse error\n  {exc}", file=sys.stderr)
+        sys.exit(1)
+    except RecursionError:
+        # Bug #129 belt-and-suspenders: the parser's E1118 depth guard should
+        # trip first, but if some unguarded recursive path overflows, surface a
+        # clean error rather than a raw CPython traceback.
+        print("\nerror: input nesting is too deep for the compiler to parse "
+              "(exceeded the interpreter recursion limit). [E1118]",
+              file=sys.stderr)
+        sys.exit(1)
+    except SystemExit:
+        raise                       # a decided exit is not a crash
+    except BaseException as exc:    # noqa: BLE001 — THE LAST RESORT
+        # THE COMPILER DOES NOT VOMIT. Whatever reaches here escaped every
+        # phase guard — `driver/stage_guard.lowering_guard`, the parser's located
+        # raises, the CES reporters — and would otherwise land in the
+        # developer's terminal as a CPython traceback: forty lines of compiler
+        # internals in place of an error about their program.
+        #
+        # Three crashes in one day (2026-09-15) motivated this: an unresolved
+        # type at IR build, a stale tuple read in the emitter, and a bare
+        # ValueError from a namespace check. Each was a real compiler defect,
+        # and none of them was the developer's to read.
+        #
+        # THE TRACEBACK IS NOT DELETED, it is PUT BEHIND A FLAG. It is how the
+        # three above were found — one of them named the exact file and line of
+        # the offending reader. Compiler work asks for it explicitly; everyone
+        # else gets the sentence. `--debug`, or `EV_TRACEBACK=1` for a build
+        # driven through make/epm where adding a flag is awkward.
+        import os
+        if "--debug" in sys.argv or os.environ.get("EV_TRACEBACK"):
+            raise
+        print(f"\nerror: the compiler failed unexpectedly — "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        print("  This is a COMPILER defect, not an error in your program.",
+              file=sys.stderr)
+        print("  Re-run with --debug (or EV_TRACEBACK=1) for the full "
+              "traceback, and please report it with that output.",
+              file=sys.stderr)
+        sys.exit(1)
+
+    print(_USAGE, file=sys.stderr)
+    sys.exit(1)

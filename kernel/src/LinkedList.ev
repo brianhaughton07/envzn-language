@@ -1,0 +1,565 @@
+/*
+ LinkedList.ev — defines the LinkedList[T] class per
+ ENVZN_CONSTITUTION §LinkedList.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Defines the LinkedList[T] class per ENVZN_CONSTITUTION §LinkedList.
+///
+/// LinkedList[T] is a doubly-linked list with O(1) push/pop at both
+/// ends and O(n) traversal/lookup.  The
+/// forward chain is owning; back-pointers are explicit `REFERENCE`, re-bound
+/// with `=@`.
+///
+/// LinkedList is the foundation for Deque (composes on LinkedList for O(1) both-end
+/// ops) and SortedList (composes on LinkedList; insert walks to the
+/// sort spot via Comparable[T]). Together with Array, this reduces
+/// the kernel to two backing stores.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// STRUCTURE — sentinels + chain
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Every list always contains two sentinel nodes — a "starter" at
+/// the head and an "ender" at the tail. They exist on construction
+/// and are never removed. User nodes live strictly between them.
+///
+///     _head (id=0) ⇄ user1 ⇄ user2 ⇄ ... ⇄ userN ⇄ _tail_ref (id=1)
+///
+/// Forward arrows (→ in the diagram, `next` field) are owning
+/// unique_ptrs. Backward arrows (← in the diagram, `prev_ref` field)
+/// are non-owning REFERENCEs.
+///
+/// The list class holds:
+///   - `_head` — owning non-Optional sentinel; this owns the entire
+///     forward chain transitively through `.next`.
+///   - `_tail_ref` — non-owning REFERENCE to the ender sentinel; needed
+///     for O(1) end-side operations without traversing the whole
+///     chain. The ender is itself owned (via the forward chain) by
+///     the node that immediately precedes it.
+///   - `_nextId` — counter for new user-node IDs (starts at 2).
+///   - `length` — public count of user nodes (excludes sentinels).
+///
+/// Empty list: `_head → ender` (head.next owns ender; head.prev_ref
+/// is EMPTY; ender.prev_ref REFERENCEs head; ender.next is EMPTY).
+///
+/// ──────────────────────────────────────────────────────────────────
+/// SPLICE PATTERN
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Each insert/remove follows a consistent shape:
+///   (a) move owning links via `:=` (always taking the existing
+///       value out of an Optional owning field BEFORE overwriting
+///       the field — otherwise the unique_ptr destructor frees the
+///       value mid-splice);
+///   (b) REBIND back-pointers via `=@` (REFERENCE rewires;
+///       structural conditions checked);
+///   (c) move the new owning link into the predecessor's `.next`
+///       slot last, completing the splice.
+///
+/// Optional unwraps use `IF X IS NOT VALID { PANIC }` to convert
+/// statically-unreachable EMPTY branches (e.g. `_tail_ref.prev_ref`
+/// is always set after INIT) into explicit kernel-invariant PANICs
+/// — making "this can't happen" auditable instead of hiding behind
+/// silent fallbacks.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+CLASS LinkedList[T] IMPLEMENTS Cloneable, Collection OF T {
+
+    // Owning starter sentinel. Holds the entire forward chain via
+    // its `.next` field; dropping `head` cascade-frees everything.
+    INTERNAL LinkedListNode[T] head
+
+    // The chain is strictly singly-linked-owned-forward; tail-side
+    // operations (append, popLast, peekLast) walk from `.head` (O(n)).
+    // 2.0's REFERENCE-field-is-read-only rule precludes a writable
+    // tail shortcut without major redesign.
+
+    // Counter for new user-node IDs. Starts at 2 (0 reserved for
+    // head sentinel, 1 reserved for ender sentinel). Monotonic;
+    // never decremented even when nodes are removed.
+    INTERNAL uint64 nextId
+
+    // Public count of user nodes (sentinels excluded). Manually
+    // kept in sync with the chain length on every mutation.
+    PROTECTED int32 length
+
+    /// Hand-written clone() — Builds a fresh empty list, walks the
+    /// current chain directly (no heap iterator), and appends a deep-clone
+    /// of each user value. The new list owns its own sentinel chain with
+    /// correctly-wired `last_node_ref` (set by `append()` on every push).
+    METHOD clone() RETURNS LinkedList[T] {
+        LinkedList[T] result := CREATE LinkedList[T]()
+        // Direct node-chain walk (no heap iterator): start at the first user
+        // node (.head.next) and follow .next to the ender (id == 1),
+        // deep-appending each user value — exactly the per-node op the
+        // iterator performed, minus the iterator allocation. On an empty list
+        // .head.next IS the ender, so the loop body never runs.
+        REFERENCE LinkedListNode[T] cursor =@ .head.next
+        WHILE cursor.id != 1 DO {
+            REFERENCE T value =@ cursor.value
+            result->append(DUPLICATE value)
+            cursor =@ cursor.next
+        }
+        RETURN (result)
+    }
+
+
+    // ── INIT — empty list ─────────────────────────────────────────
+    /// Constructs both sentinels and wires them. After this returns,
+    /// `head → ender` (head.next owns the ender), and the list is empty.
+    INIT() {
+        .length = 0
+        .nextId = 2
+
+        // Build head sentinel directly into .head (owning init).
+        .head := CREATE LinkedListNode[T](0)
+
+        // Build ender sentinel directly into .head.next (Optional
+        // owning init from CREATE).
+        .head.next := CREATE LinkedListNode[T](1)
+    }
+
+
+    CLEANUP {
+        // No-op. `head` is owning; dropping it cascade-frees through
+        // every `.next` field down to the ender.
+    }
+
+
+    // ── iterator ──────────────────────────────────────────────────
+    /// Per spec L767, LinkedList exposes BidirectionalIterator OF T.
+    /// Concrete class is LinkedListIterator (separate file). Pass
+    /// .head by-`&` so the iterator's REFERENCE binding satisfies
+    /// §REFERENCE condition 2 (mutation-locked at INIT) without
+    /// moving ownership of .head out of SELF.
+    METHOD iterator() RETURNS LinkedListIterator[T] {
+        LinkedListIterator[T] result := CREATE LinkedListIterator[T](.head)
+        RETURN (result)
+    }
+
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.length == 0)
+    }
+
+    /// Number of elements currently stored. Read-only, O(1).
+    METHOD size() RETURNS int64 {
+        RETURN (.length)
+    }
+
+
+    /// FRONT-SIDE OPERATIONS (right after head sentinel)
+
+    /// Insert `value` at the front. `value` is cloned in via
+    /// LinkedListNode's INIT.
+    ///
+    /// Splice ordering :
+    ///   step 1: newNode.next := .head.next     (move old first into newNode.next; .head.next is now EMPTY)
+    ///   step 2: .head.next := newNode          (move newNode into .head.next; local poisoned)
+    ///   step 3: bump last_node_ref if list was empty
+    MODIFY METHOD prepend(T value) RETURNS STATUS {
+        WHEN T IMPLEMENTS Cloneable {
+            IF value IS NOT VALID THEN {
+                RETURN (FAILURE("LinkedList.prepend: cannot store EMPTY value"))
+            }
+        }
+        ELSE { }
+        LinkedListNode[T] newNode := CREATE LinkedListNode[T](.nextId, value)
+        .nextId = .nextId + 1
+
+        // Step 1 — move the old first (user node or ender) into newNode.next.
+        newNode.next := .head.next
+
+        // Step 2 — splice complete: .head.next now owns newNode.
+        .head.next := newNode
+
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+    /// Deep-copy form of `prepend`. `value` stays valid for the caller;
+    /// the clone is the one moved into the new node.
+    MODIFY METHOD prependCopy(REFERENCE T value) RETURNS STATUS {
+        // Deep copy the element (handle → clone, value → value-copy).
+        T copied := DUPLICATE value
+        RETURN (prepend(copied))
+    }
+
+    /// Remove and return the front user value. EMPTY if empty.
+    ///
+    /// Splice ordering :
+    ///   step 1: popped := .head.next               (move; .head.next now EMPTY)
+    ///   step 2: .head.next := popped.next          (move the new-first into .head.next)
+    ///   step 3: if popped was the only user node, last_node_ref bumps back to .head
+    MODIFY METHOD popFirst() RETURNS (T value | STATUS s) {
+        IF .length == 0 THEN {
+            s = FAILURE("list is empty")
+            RETURN (s)
+        }
+
+        // Invariant: .length > 0 implies .head.next is a valid user
+        // node. ELSE arm is unreachable; ASSERT fires in dev only.
+        IF .head.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList popFirst invariant: .head.next unexpectedly EMPTY on non-empty list"
+            s = FAILURE("LinkedList popFirst invariant: .head.next unexpectedly EMPTY on non-empty list")
+            RETURN (s)
+        }
+
+        // Step 1 — take ownership of the popped node out of .head.next.
+        LinkedListNode[T] popped := .head.next
+
+        // Step 2 — slide the chain forward: popped.next owned the
+        // new first user node (or the ender if popped was the only
+        // user node). Move that ownership into .head.next.
+        IF popped.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList popFirst invariant: popped.next unexpectedly EMPTY"
+            s = FAILURE("LinkedList popFirst invariant: popped.next unexpectedly EMPTY")
+            RETURN (s)
+        }
+        .head.next := popped.next
+
+        .length = .length - 1
+
+        // popped owns its .value; moving it into the pipe slot hands it
+        // to the caller. popped's now-empty cell drops at scope exit.
+        value := popped.value
+        RETURN (value)
+    }
+
+    /// Read (without removing) the front user value. Pipe-XOR shape:
+    /// SUCCESS populates `value` with the reference; empty / invariant
+    /// violation populates `s` with FAILURE. Never PANICs.
+    METHOD peekFirst() RETURNS (REFERENCE T value | STATUS s) {
+        IF .length == 0 THEN {
+            s = FAILURE("list is empty")
+            RETURN (s)
+        }
+        WHEN .head.next IS VALID DO {
+            value =@ .head.next.value
+            RETURN (value)
+        } ELSE {
+            s = FAILURE("LinkedList peekFirst invariant: .head.next unexpectedly EMPTY")
+            RETURN (s)
+        }
+    }
+
+
+    /// Non-owning reference to the value at `index` (0-based), or FAILURE
+    /// if out of bounds. O(index) forward walk from the first user node —
+    /// backs index-based external walkers that cannot hold a
+    /// LinkedListIterator field (iterator Rule A), e.g.
+    /// ChainedHashDictionaryIterator. Read-only; the source list stays
+    /// mutation-locked while the returned reference is held.
+    METHOD at(int32 index) RETURNS (REFERENCE T value | STATUS s) {
+        IF (index < 0) OR (index >= .length) THEN {
+            s = FAILURE(("LinkedList.at: index $1 out of bounds for length $2")->format(
+                index INTO String, .length INTO String))
+            RETURN (s)
+        }
+        REFERENCE LinkedListNode[T] cursor =@ .head.next
+        int32 i = 0
+        WHILE i < index DO {
+            IF cursor.next IS VALID THEN {
+                cursor =@ cursor.next
+                i = i + 1
+            }
+            ELSE {
+                s = FAILURE("LinkedList.at: chain shorter than tracked length")
+                RETURN (s)
+            }
+        }
+        value =@ cursor.value
+        RETURN (value)
+    }
+
+
+    /// BACK-SIDE OPERATIONS (right before ender sentinel)
+
+    /// Insert `value` at the back. `value` is cloned in via
+    /// LinkedListNode's INIT (const-ref param-passing).
+    /// O(n) — walks .head's owning chain to find the node whose .next is
+    /// the ender (id 1), then splices newNode in front of the ender.
+    MODIFY METHOD append(T value) RETURNS STATUS {
+        WHEN T IMPLEMENTS Cloneable {
+            IF value IS NOT VALID THEN {
+                RETURN (FAILURE("LinkedList.append: cannot store EMPTY value"))
+            }
+        }
+        ELSE { }
+        LinkedListNode[T] newNode := CREATE LinkedListNode[T](.nextId, value)
+        .nextId = .nextId + 1
+
+        // Walk to the last user node (or .head when the list is empty).
+        // Invariant: cursor.next.id == 1 marks "cursor is the last user
+        // node OR cursor is .head and the list is empty".
+        MUTABLE REFERENCE LinkedListNode[T] cursor =@ .head
+        WHILE cursor.next IS VALID DO {
+            IF cursor.next.id == 1 THEN { BREAK }
+            cursor =@ cursor.next
+        }
+
+        // Splice ordering:
+        //   step 1: newNode.next := cursor.next   (move ender into newNode.next)
+        //   step 2: cursor.next := newNode        (move newNode into cursor.next)
+        newNode.next := cursor.next
+        cursor.next := newNode
+
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+    /// Deep-copy form of `append`. `value` stays valid for the caller;
+    /// the clone is the one moved into the new node.
+    MODIFY METHOD appendCopy(REFERENCE T value) RETURNS STATUS {
+        // Deep copy the element (handle → clone, value → value-copy).
+        T copied := DUPLICATE value
+        RETURN (append(copied))
+    }
+
+    /// Remove and return the back user value. EMPTY if empty. **O(n)**
+    /// walk from .head to find the second-to-last user node so we can
+    /// splice the ender into its .next slot. Single-element case
+    /// short-circuits to popFirst().
+    ///
+    /// Splice ordering :
+    ///   step 1: popped := wasSecondToLast.next         (move popped out of the predecessor's next slot)
+    ///   step 2: wasSecondToLast.next := popped.next    (move ender into the predecessor's next slot)
+    MODIFY METHOD popLast() RETURNS (T value | STATUS s) {
+        IF .length == 0 THEN {
+            s = FAILURE("list is empty")
+            RETURN (s)
+        }
+        IF .length == 1 THEN {
+            // Single-element case: delegate to popFirst. Same pipe-XOR
+            // shape so the slot/status forwards directly.
+            IF popFirst() THEN {
+                value := $RETURNED
+                RETURN (value)
+            }
+            ELSE {
+                s = FAILURE($ERR_MESSAGE)
+                RETURN (s)
+            }
+        }
+
+        // Walk from .head to find wasSecondToLast — the node whose
+        // .next.next IS the ender (id 1). .length >= 2 here so such a
+        // node exists in the chain.
+        MUTABLE REFERENCE LinkedListNode[T] cursor =@ .head
+        WHILE cursor.next IS VALID DO {
+            IF cursor.next.next IS NOT VALID THEN { BREAK }
+            IF cursor.next.next.id == 1 THEN { BREAK }
+            cursor =@ cursor.next
+        }
+        // cursor is now wasSecondToLast.
+
+        // Step 1 — move popped (the last user node) out of cursor.next.
+        IF cursor.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList popLast invariant: cursor.next unexpectedly EMPTY"
+            s = FAILURE("LinkedList popLast invariant: cursor.next unexpectedly EMPTY")
+            RETURN (s)
+        }
+        LinkedListNode[T] popped := cursor.next
+
+        // Step 2 — slide the ender into cursor.next.
+        IF popped.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList popLast invariant: popped.next unexpectedly EMPTY"
+            s = FAILURE("LinkedList popLast invariant: popped.next unexpectedly EMPTY")
+            RETURN (s)
+        }
+        cursor.next := popped.next
+
+        .length = .length - 1
+        value := popped.value
+        RETURN (value)
+    }
+
+    /// Read (without removing) the back user value. Pipe-XOR shape:
+    /// SUCCESS populates `value` with the reference; empty list
+    /// populates `s` with FAILURE. **O(n)** walk from .head.
+    METHOD peekLast() RETURNS (REFERENCE T value | STATUS s) {
+        IF .length == 0 THEN {
+            s = FAILURE("list is empty")
+            RETURN (s)
+        }
+
+        // Walk to the last user node (cursor.next.id == 1 marks "I'm
+        // the last user node"). .length > 0 guarantees the loop finds
+        // a non-head cursor.
+        REFERENCE LinkedListNode[T] cursor =@ .head.next
+        WHILE cursor.next IS VALID DO {
+            IF cursor.next.id == 1 THEN { BREAK }
+            cursor =@ cursor.next
+        }
+
+        value =@ cursor.value
+        RETURN (value)
+    }
+
+
+    /// MID-CHAIN OPERATIONS (insertAt / removeAt)
+    /// 
+    /// Used by SortedList[T] and any other consumer that needs to
+    /// splice at an arbitrary position. O(index) walk to the target
+    /// node, then O(1) splice via the same move-out-before-overwrite
+    /// pattern as prepend/append/popFirst/popLast.
+    /// 
+    /// Index 0 and index `.length` (or `.length - 1` for removeAt)
+    /// delegate to the existing front/back methods to avoid
+    /// duplicating splice logic.
+
+    /// Insert `value` at position `index`. Valid range is 0..length
+    /// (inclusive — index == length appends, equivalent to append).
+    /// Per §10.2 the bare-named form **consumes** `value` (poisoned
+    /// at the call site). STATUS == FAILURE on out-of-bounds index
+    /// or kernel-invariant violation; SUCCESS otherwise.
+    MODIFY METHOD insertAt(int32 index, T value) RETURNS STATUS {
+        WHEN T IMPLEMENTS Cloneable {
+            IF value IS NOT VALID THEN {
+                RETURN (FAILURE("LinkedList.insertAt: cannot store EMPTY value"))
+            }
+        }
+        ELSE { }
+        IF (index < 0) OR (index > .length) THEN {
+            RETURN (FAILURE(("LinkedList insert index $1 out of bounds for length $2")->format(
+                index INTO String, .length INTO String)))
+        }
+        IF index == 0 THEN {
+            prepend(value)
+            RETURN (SUCCESS)
+        }
+        IF index == .length THEN {
+            append(value)
+            RETURN (SUCCESS)
+        }
+
+        // Walk to the (index-1)-th user node — the predecessor of
+        // the insertion point. .head.next is always VALID for a
+        // non-empty list (and length > 0 here, since index > 0
+        // and index <= length). Each invariant: ELSE arm unreachable
+        // on a well-formed list; ASSERT fires in dev only.
+        IF .head.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList insertAt invariant: .head.next unexpectedly EMPTY on non-empty list"
+            RETURN (FAILURE("LinkedList insertAt invariant: .head.next unexpectedly EMPTY on non-empty list"))
+        }
+        MUTABLE REFERENCE LinkedListNode[T] cursor =@ .head.next
+        int32 i = 0
+        WHILE i < index - 1 DO {
+            IF cursor.next IS NOT VALID THEN {
+                ASSERT(FALSE) => "LinkedList insertAt invariant: chain shorter than length"
+                RETURN (FAILURE("LinkedList insertAt invariant: chain shorter than length"))
+            }
+            cursor =@ cursor.next
+            i = i + 1
+        }
+
+        // cursor is the predecessor; cursor.next currently owns the
+        // node that will become newNode's successor.
+        LinkedListNode[T] newNode := CREATE LinkedListNode[T](.nextId, value)
+        .nextId = .nextId + 1
+
+        // Splice ordering (Bug #32 move-out-before-overwrite):
+        //   step 1: newNode.next := cursor.next       (move successor into newNode.next; cursor.next now EMPTY)
+        //   step 2: cursor.next := newNode            (move newNode into cursor.next; local poisoned)
+        // (No back-pointer rewiring under 2.0 — prev_ref dropped; the
+        // insert is strictly mid-chain so .last_node_ref is unaffected.)
+        newNode.next := cursor.next
+        cursor.next := newNode
+
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+
+    /// Deep-copy form of `insertAt`. `value` stays valid for the caller;
+    /// the clone is the one moved into the new node.
+    MODIFY METHOD insertAtCopy(int32 index, REFERENCE T value) RETURNS STATUS {
+        // Deep copy the element (handle → clone, value → value-copy).
+        T copied := DUPLICATE value
+        RETURN (insertAt(index, copied))
+    }
+
+
+    /// Remove and return the user value at position `index`. STATUS
+    /// == FAILURE on out-of-bounds index or kernel-invariant violation
+    /// (paired with EMPTY in the value slot); SUCCESS otherwise (paired
+    /// with the removed value).
+    MODIFY METHOD removeAt(int32 index) RETURNS (T result | STATUS status) {
+        IF (index < 0) OR (index >= .length) THEN {
+            status = FAILURE(("LinkedList removeAt index $1 out of bounds for length $2")->format(
+                index INTO String, .length INTO String))
+            RETURN (status)
+        }
+        IF index == 0 THEN {
+            IF popFirst() THEN {
+                result := $RETURNED
+                RETURN (result)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+        IF index == .length - 1 THEN {
+            IF popLast() THEN {
+                result := $RETURNED
+                RETURN (result)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+
+        // Walk to the (index-1)-th user node — the predecessor of
+        // the node we'll remove. Each invariant block: ELSE arm
+        // unreachable on a well-formed list; ASSERT fires in dev only.
+        IF .head.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList removeAt invariant: .head.next unexpectedly EMPTY on non-empty list"
+            status = FAILURE("LinkedList removeAt invariant: .head.next unexpectedly EMPTY on non-empty list")
+            RETURN (status)
+        }
+        MUTABLE REFERENCE LinkedListNode[T] cursor =@ .head.next
+        int32 i = 0
+        WHILE i < index - 1 DO {
+            IF cursor.next IS NOT VALID THEN {
+                ASSERT(FALSE) => "LinkedList removeAt invariant: chain shorter than length"
+                status = FAILURE("LinkedList removeAt invariant: chain shorter than length")
+                RETURN (status)
+            }
+            cursor =@ cursor.next
+            i = i + 1
+        }
+
+        // cursor.next is the node to remove.
+        IF cursor.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList removeAt invariant: cursor.next unexpectedly EMPTY"
+            status = FAILURE("LinkedList removeAt invariant: cursor.next unexpectedly EMPTY")
+            RETURN (status)
+        }
+
+        // Splice ordering :
+        //   step 1: popped := cursor.next          (move; cursor.next now EMPTY)
+        //   step 2: cursor.next := popped.next     (move successor into cursor.next)
+        // (No back-pointer rewiring under 2.0 — prev_ref dropped; index
+        // != length-1 here so .last_node_ref is unaffected.)
+        LinkedListNode[T] popped := cursor.next
+        IF popped.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "LinkedList removeAt invariant: popped.next unexpectedly EMPTY"
+            status = FAILURE("LinkedList removeAt invariant: popped.next unexpectedly EMPTY")
+            RETURN (status)
+        }
+        cursor.next := popped.next
+
+        .length = .length - 1
+
+        result := popped.value
+        RETURN (result)
+    }
+}

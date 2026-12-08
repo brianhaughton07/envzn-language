@@ -1,0 +1,2 @@
+{ "_comment": "Phase 3 cycle fixture root. baseDir=graph_cycle.",
+  "dependencies": [ { "name": "cycA", "version": "^1.0.0" } ] }

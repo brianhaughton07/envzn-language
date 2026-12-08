@@ -1,0 +1,36 @@
+// WebSocketServerRunner.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketServer
+ALIAS Networking::SecureWebSocketServer
+ALIAS Networking::ServerControl
+
+// ServerRunner for the two WebSocket servers — the same WORKAROUND as
+// HttpServerRunner: run happens inside INIT, where the control is a plain
+// MUTABLE REFERENCE parameter (a job's SHARED MUTABLE REFERENCE field passed
+// to run emits a const borrow clang refuses, gh #514), and there is one INIT
+// per server class (a subclass passed to a base-class reference parameter
+// through CREATE is emitted without the conversion, gh #538). Delete when
+// both are fixed.
+CLASS WebSocketServerRunner {
+    PRIVATE STATUS outcome
+
+    // Each INIT runs its server until it is stopped.
+    INIT(MUTABLE REFERENCE WebSocketServer server, MUTABLE REFERENCE ServerControl control) {
+        .outcome = server->run(control)
+    }
+
+    INIT(MUTABLE REFERENCE SecureWebSocketServer server, MUTABLE REFERENCE ServerControl control) {
+        .outcome = server->run(control)
+    }
+
+    // What run returned: SUCCESS after a stop, or why the server never started.
+    METHOD outcome() RETURNS STATUS {
+        RETURN (.outcome)
+    }
+}

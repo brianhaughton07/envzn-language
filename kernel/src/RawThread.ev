@@ -1,0 +1,187 @@
+/*
+ RawThread.ev — INTERNAL kernel-only OS thread primitive.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// INTERNAL kernel-only OS thread primitive.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// KERNEL-ONLY
+/// ──────────────────────────────────────────────────────────────────
+///
+/// RawThread is INTERNAL to the ENVZN module — kernel implementation
+/// detail, never user-facing. User code uses the higher-level `Thread`
+/// class, which itself uses RawThread internally for the OS-level
+/// spawn primitive.
+///
+/// RawThread exists for ONE reason: to break the bootstrap cycle that
+/// would otherwise form when Switchboard tries to spawn its own
+/// runtime thread.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// THE BOOTSTRAP PROBLEM
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Regular `CREATE Thread(...)` auto-spawns the Switchboard if it
+/// isn't running yet. But the Switchboard itself needs an OS thread
+/// to run on. If Switchboard's runtime thread were spawned via
+/// `CREATE Thread(...)`, that call would auto-spawn the Switchboard,
+/// which would spawn its runtime thread via `CREATE Thread(...)`,
+/// which would auto-spawn the Switchboard, ... — infinite recursion.
+///
+/// RawThread sidesteps this. It's a minimal `std::thread` wrapper that
+/// spawns an OS thread WITHOUT engaging the Channel auto-wiring,
+/// Switchboard auto-spawn, or TLS-context machinery that regular
+/// Thread sets up. V1 first-cut: NOT YET USED by any kernel code —
+/// the original design (Switchboard daemon thread + per-subscriber
+/// DeliveryWorker threads) is deferred to V2. Kept in the kernel so
+/// user code that needs a no-TLS escape hatch still has access, and
+/// so V2's daemon-thread rollout doesn't need to introduce a new
+/// kernel primitive.
+///
+/// Originally intended for:
+///   1. Switchboard's own runtime thread (V2 — spawned in
+///      Switchboard.INIT or lazily on first registerThread).
+///   2. Per-subscriber DeliveryWorker threads (V2 — one per
+///      subscriber, drains the subscriber's slot).
+///
+/// Neither use case needs Channel/Thread current() context — they're
+/// kernel infrastructure that talks directly to inbox/outbox queues,
+/// not via the user-facing Channel API.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// THE C FLOOR — no C++ (2026-11-06)
+/// ──────────────────────────────────────────────────────────────────
+///
+/// The thread is C's: `ev_raw_thread_start` (EV_stack_checker.c) calls
+/// `pthread_create` with Envzn's stack size and guard and returns a C-owned
+/// box around the `pthread_t`, held here as an `UNSAFE.HANDLE`; join and
+/// detach free it, so the handle is EMPTY exactly when there is no thread to
+/// join. Only an `int64` crosses C: spawn moves the work into the kernel's
+/// `ThreadHandoff` and hands C the id that names it. The new thread's C entry,
+/// `ev_thread_entry(id)`, is emitted from the kernel's EvIR the way `main` is,
+/// and calls `ThreadEntry.run(id)` (ThreadEntry.ev), which takes the work back
+/// out and starts it. It replaced the compiler-known `_cxxrawthread` and its
+/// C++ `_cxx_rawthread` / template trampoline (native-array-primitive-design
+/// §12.3, as built 2026-11-06), so both backends compile this one body.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// HARD CONTRACT — NO TLS / NO CHANNEL ACCESSORS
+/// ──────────────────────────────────────────────────────────────────
+///
+/// RawThread spawn does NOT establish `Thread->current()` or
+/// `Channel->current()` TLS context. A TaskStarter passed to
+/// RawThread.spawn() runs on the new OS thread BUT must NEVER call
+/// either current() accessor — they would return stale/garbage data.
+///
+/// V2's planned `SwitchboardMain` (the runtime thread body) and
+/// `DeliveryWorker` (the per-subscriber body) will be written to this
+/// contract: they communicate only via fields they hold, never via
+/// current() accessors.
+///
+/// If a future kernel use case needs current() inside a RawThread,
+/// the right answer is to use the higher-level Thread class instead
+/// — RawThread stays minimal.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// LIFETIME / CLEANUP
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Caller is responsible for calling join() before the RawThread
+/// instance falls out of scope. CLEANUP detaches a thread still
+/// joinable (and frees its box), so a missed join leaks the OS thread
+/// rather than stopping the process.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// STATUS
+/// ──────────────────────────────────────────────────────────────────
+///
+/// LIVE: WorkerPool's workers run on it (V1 Part H.4.1).
+FOREIGN BIND ev_raw_thread_start(int64 work) RETURNS (UNSAFE.HANDLE thread | STATUS status) SETS_ERRNO(EMPTY)
+FOREIGN BIND ev_raw_thread_join(UNSAFE.HANDLE thread) RETURNS int32
+FOREIGN BIND ev_raw_thread_detach(UNSAFE.HANDLE thread) RETURNS int32
+
+
+INTERNAL CLASS RawThread {
+
+    // The C-owned thread box (EV_stack_checker.c), EMPTY when there is no
+    // thread to join: before spawn, and after join or detach, which free it.
+    PRIVATE UNSAFE.HANDLE handle
+
+
+    INIT() {
+        // No thread until spawn(work).
+    }
+
+
+    CLEANUP {
+        // A thread still joinable is detached, and its box freed: a missed
+        // join leaks the OS thread rather than stopping the process.
+        // TODO: kernel WARNING log: "RawThread destroyed while still
+        // joinable — detaching as a fallback. This is a kernel lifecycle bug."
+        IF .handle IS VALID THEN {
+            int32 rc = FOREIGN::ev_raw_thread_detach(.handle)
+            .handle = EMPTY
+        }
+    }
+
+
+    /// Spawn the OS thread and give it `work`, which it owns from here on: the
+    /// thread runs `work->start()` and drops the work when start returns, so
+    /// anything the work produces leaves through a Channel or another SHARED
+    /// monitor it holds. RawThread is the no-context primitive: no TLS and no
+    /// logging happen before start.
+    ///
+    /// The work waits in `ThreadHandoff` until the new thread takes it; C sees
+    /// only its id. A failed start (the OS refused the thread) is a FAILURE
+    /// carrying pthread_create's error code. The work comes back out of the
+    /// handoff and is dropped here, and the RawThread stays empty.
+    MODIFY METHOD spawn(TaskStarter work) RETURNS STATUS {
+        int64 id = ThreadHandoff->put(work)
+        IF FOREIGN::ev_raw_thread_start(id) THEN {
+            .handle = $RETURNED
+            RETURN (SUCCESS)
+        }
+        ELSE {
+            STATUS refused = FAILURE($ERR_MESSAGE)
+            TaskStarter unstarted := ThreadHandoff->take(id)
+            RETURN (refused)
+        }
+    }
+
+
+    /// Block the calling thread until the OS thread's entry point returns, then
+    /// free the box. A RawThread with no thread (never spawned, already joined
+    /// or detached) returns at once.
+    MODIFY METHOD join() {
+        IF .handle IS VALID THEN {
+            int32 rc = FOREIGN::ev_raw_thread_join(.handle)
+            .handle = EMPTY
+        }
+    }
+
+
+    /// Returns TRUE if the OS thread has been spawned and not yet joined or
+    /// detached.
+    METHOD isJoinable() RETURNS boolean {
+        RETURN (.handle IS VALID)
+    }
+
+
+    /// Detach the OS thread: it runs independently and is never joined.
+    /// After detach() the thread is no longer joinable, so CLEANUP is a
+    /// no-op. Used by WorkerPool, which spawns detached workers and drives
+    /// clean shutdown through its core's live-worker count.
+    MODIFY METHOD detach() {
+        IF .handle IS VALID THEN {
+            int32 rc = FOREIGN::ev_raw_thread_detach(.handle)
+            .handle = EMPTY
+        }
+    }
+}

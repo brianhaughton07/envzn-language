@@ -1,0 +1,287 @@
+/*
+ JsonWriter.ev — the streaming JSON writer: a Serializer that renders compact RFC-8259 text.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE Json
+
+// A bare `FloatFormat.appendF64(…)` statement does not parse (E1032, the family
+// of #351), so the void call goes through the alias.
+ALIAS FloatFormat.appendF64
+
+// The output is UTF-8 bytes in one binary[]; container state is an int64[] stack (no frame
+// objects). A key or string is escaped straight into the output; integers are written as
+// digits and floats through FloatFormat.appendF64, with no String per number. The byte events
+// (putKeyBytes / putStringBytes) copy UTF-8 through, escaping only `"`, `\` and control bytes.
+// `result()` is the document as a String; `bytes()` is the same document as UTF-8, no decode.
+FINAL CLASS JsonWriter IMPLEMENTS Serializer {
+    INTERNAL binary[] out
+    // One entry per open container: ARRAY_EMPTY / ARRAY_SEEN / OBJECT_EMPTY /
+    // OBJECT_SEEN ("seen" = an element is already written, so the next needs a comma).
+    INTERNAL int64[] frames
+
+    PRIVATE CONSTANT int64 ARRAY_EMPTY = 0
+    PRIVATE CONSTANT int64 ARRAY_SEEN = 1
+    PRIVATE CONSTANT int64 OBJECT_EMPTY = 2
+    PRIVATE CONSTANT int64 OBJECT_SEEN = 3
+
+    PRIVATE CONSTANT binary QUOTE = 0x22
+    PRIVATE CONSTANT binary BACKSLASH = 0x5C
+    PRIVATE CONSTANT binary COMMA = 0x2C
+    PRIVATE CONSTANT binary COLON = 0x3A
+    PRIVATE CONSTANT binary MINUS = 0x2D
+    PRIVATE CONSTANT binary LBRACE = 0x7B
+    PRIVATE CONSTANT binary RBRACE = 0x7D
+    PRIVATE CONSTANT binary LBRACKET = 0x5B
+    PRIVATE CONSTANT binary RBRACKET = 0x5D
+    PRIVATE CONSTANT binary[] NULL_BYTES = [0x6E, 0x75, 0x6C, 0x6C]
+    PRIVATE CONSTANT binary[] TRUE_BYTES = [0x74, 0x72, 0x75, 0x65]
+    PRIVATE CONSTANT binary[] FALSE_BYTES = [0x66, 0x61, 0x6C, 0x73, 0x65]
+    PRIVATE CONSTANT binary[] DIGIT_BYTES = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39]
+    PRIVATE CONSTANT binary[] HEX_BYTES = [0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66]
+
+    INIT() {
+        .out := CREATE(1024)
+        .frames := CREATE(64)
+    }
+
+    // The live accessor: the document as a String (one UTF-8 decode).
+    METHOD result() RETURNS String {
+        ByteBuffer utf8 := CREATE ByteBuffer(.out)
+        IF (utf8 INTO String) THEN {
+            String text := $=
+            RETURN (text)
+        }
+        RETURN ("")
+    }
+
+    // The document as UTF-8, read-only — the byte form of result(), no decode
+    // (the shape of ByteBuffer.data()).
+    METHOD bytes() RETURNS REFERENCE binary[] {
+        RETURN (.out)
+    }
+
+    // A value is about to be written: inside an array, every element after the
+    // first is preceded by a comma. (Inside an object, putKey wrote it.)
+    PRIVATE MODIFY METHOD preValue() {
+        int64 n = .frames.length
+        IF n == 0 THEN { RETURN }
+        int64 top = .frames[n - 1]
+        IF top == ARRAY_SEEN THEN { .out[.out.length] = COMMA }
+        ELSE IF top == ARRAY_EMPTY THEN { .frames[n - 1] = ARRAY_SEEN }
+    }
+
+    MODIFY METHOD putNull() RETURNS STATUS {
+        preValue()
+        FOR (int64 i = 0; i < 4; i++) { .out[.out.length] = NULL_BYTES[i] }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putBool(boolean v) RETURNS STATUS {
+        preValue()
+        IF v THEN { FOR (int64 i = 0; i < 4; i++) { .out[.out.length] = TRUE_BYTES[i] } }
+        ELSE { FOR (int64 i = 0; i < 5; i++) { .out[.out.length] = FALSE_BYTES[i] } }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putNumber(number v) RETURNS STATUS {
+        preValue()
+        IF v->kind() == NumberKind.FLOAT THEN {
+            float64 f = v INTO float64
+            appendF64(.out, f)
+            RETURN (SUCCESS)
+        }
+        ELSE IF (v AS int64) THEN {
+            int64 i = $=
+            putInt(i)
+            RETURN (SUCCESS)
+        }
+        // The UNSIGNED arm past int64 — rare; the kernel renders it.
+        String txt := v INTO String
+        ByteBuffer bb := txt INTO ByteBuffer
+        FOR (int64 i = 0; i < bb->length(); i++) { .out[.out.length] = bb[i] }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putInt64(int64 v) RETURNS STATUS {
+        preValue()
+        putInt(v)
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putUint64(uint64 v) RETURNS STATUS {
+        number n = v
+        RETURN (putNumber(n))
+    }
+
+    MODIFY METHOD putFloat64(float64 v) RETURNS STATUS {
+        preValue()
+        appendF64(.out, v)
+        RETURN (SUCCESS)
+    }
+
+    // snprintf("%lld"): least-significant digit first into a fixed tmp, then reversed.
+    PRIVATE MODIFY METHOD putInt(int64 x) {
+        binary[20] tmp
+        int32 n = 0
+        int64 u = x
+        IF x < 0 THEN { .out[.out.length] = MINUS }
+        DO {
+            int64 dgt = u % 10
+            IF dgt < 0 THEN { dgt = -dgt }
+            tmp[n] = DIGIT_BYTES[dgt]
+            n = n + 1
+            u = u / 10
+        }
+        WHILE u != 0
+        WHILE n > 0 DO {
+            n = n - 1
+            .out[.out.length] = tmp[n]
+        }
+    }
+
+    MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS {
+        preValue()
+        putQuoted(v)
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS {
+        int64 n = .frames.length
+        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: putKey outside an object")) }
+        int64 top = .frames[n - 1]
+        IF top == OBJECT_SEEN THEN { .out[.out.length] = COMMA }
+        ELSE IF top == OBJECT_EMPTY THEN { .frames[n - 1] = OBJECT_SEEN }
+        ELSE { RETURN (FAILURE("JsonWriter: putKey inside an array")) }
+        putQuoted(key)
+        .out[.out.length] = COLON
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD beginArray() RETURNS STATUS {
+        preValue()
+        .out[.out.length] = LBRACKET
+        .frames[.frames.length] = ARRAY_EMPTY
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD beginObject() RETURNS STATUS {
+        preValue()
+        .out[.out.length] = LBRACE
+        .frames[.frames.length] = OBJECT_EMPTY
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD endArray() RETURNS STATUS {
+        IF .frames.length == 0 THEN { RETURN (FAILURE("JsonWriter: endArray with no frame")) }
+        int64 top = .frames->remove(.frames.length - 1)
+        IF top > ARRAY_SEEN THEN { RETURN (FAILURE("JsonWriter: endArray closes an object")) }
+        .out[.out.length] = RBRACKET
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD endObject() RETURNS STATUS {
+        IF .frames.length == 0 THEN { RETURN (FAILURE("JsonWriter: endObject with no frame")) }
+        int64 top = .frames->remove(.frames.length - 1)
+        IF top < OBJECT_EMPTY THEN { RETURN (FAILURE("JsonWriter: endObject closes an array")) }
+        .out[.out.length] = RBRACE
+        RETURN (SUCCESS)
+    }
+
+    // ── the byte-level contract (interfaces.ev): UTF-8 windows in, no String ──
+
+    MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        preValue()
+        putQuotedBytes(src, off, len)
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS {
+        int64 n = .frames.length
+        IF n == 0 THEN { RETURN (FAILURE("JsonWriter: putKey outside an object")) }
+        int64 top = .frames[n - 1]
+        IF top == OBJECT_SEEN THEN { .out[.out.length] = COMMA }
+        ELSE IF top == OBJECT_EMPTY THEN { .frames[n - 1] = OBJECT_SEEN }
+        ELSE { RETURN (FAILURE("JsonWriter: putKey inside an array")) }
+        putQuotedBytes(src, off, len)
+        .out[.out.length] = COLON
+        RETURN (SUCCESS)
+    }
+
+    // `"` + UTF-8 bytes copied through, escaping only `"`, `\` and control bytes + `"`.
+    // (Multi-byte sequences are all >= 0x80, so they copy through untouched.)
+    PRIVATE MODIFY METHOD putQuotedBytes(REFERENCE binary[] src, int64 off, int64 len) {
+        .out[.out.length] = QUOTE
+        FOR (int64 i = 0; i < len; i++) { putTextByte(src[off + i]) }
+        .out[.out.length] = QUOTE
+    }
+
+    // One UTF-8 byte of a string body, escaping only `"`, `\` and control bytes.
+    PRIVATE MODIFY METHOD putTextByte(binary b) {
+        IF b == QUOTE THEN { putEscape(34) }
+        ELSE IF b == BACKSLASH THEN { putEscape(92) }
+        ELSE IF b < 0x20 THEN {
+            int32 c = b INTO int32
+            IF c == 10 THEN { putEscape(110) }
+            ELSE IF c == 13 THEN { putEscape(114) }
+            ELSE IF c == 9 THEN { putEscape(116) }
+            ELSE IF c == 8 THEN { putEscape(98) }
+            ELSE IF c == 12 THEN { putEscape(102) }
+            ELSE {
+                putEscape(117)                              // \u00XX
+                .out[.out.length] = 0x30
+                .out[.out.length] = 0x30
+                .out[.out.length] = HEX_BYTES[(c RSHIFT 4) INTO int64]
+                .out[.out.length] = HEX_BYTES[(c BAND 15) INTO int64]
+            }
+        }
+        ELSE { .out[.out.length] = b }
+    }
+
+    // `"` + the code points as escaped UTF-8 + `"`.
+    // `"` + the String as escaped UTF-8 + `"`, in one pass. Printable ASCII is its
+    // own byte; a code point above 127 goes to the kernel's one UTF-8 encoder; `"`,
+    // `\` and control characters are escaped here.
+    PRIVATE MODIFY METHOD putQuoted(REFERENCE String v) {
+        .out[.out.length] = QUOTE
+        int64 len = v->length()
+        FOR (int64 i = 0; i < len; i++) {
+            char32 ch = v[i]
+            int32 c = ch INTO int32
+            // The common case first: printable ASCII that needs no escape.
+            IF (c >= 32) AND (c < 128) AND (c != 34) AND (c != 92) THEN { putOctet(c) }
+            ELSE IF c >= 128 THEN { UTFCodec.appendScalarUTF8(.out, ch) }
+            ELSE IF c == 34 THEN { putEscape(34) }
+            ELSE IF c == 92 THEN { putEscape(92) }
+            ELSE IF c == 10 THEN { putEscape(110) }
+            ELSE IF c == 13 THEN { putEscape(114) }
+            ELSE IF c == 9 THEN { putEscape(116) }
+            ELSE IF c == 8 THEN { putEscape(98) }
+            ELSE IF c == 12 THEN { putEscape(102) }
+            ELSE {
+                putEscape(117)                                 // \u00XX
+                .out[.out.length] = 0x30
+                .out[.out.length] = 0x30
+                .out[.out.length] = HEX_BYTES[(c RSHIFT 4) INTO int64]
+                .out[.out.length] = HEX_BYTES[(c BAND 15) INTO int64]
+            }
+        }
+        .out[.out.length] = QUOTE
+    }
+
+    // `\` + the escape letter.
+    PRIVATE MODIFY METHOD putEscape(int32 letter) {
+        .out[.out.length] = BACKSLASH
+        putOctet(letter)
+    }
+
+    PRIVATE MODIFY METHOD putOctet(int32 v) {
+        IF (v AS binary) THEN {
+            binary b = $=
+            .out[.out.length] = b
+        }
+    }
+}

@@ -1,0 +1,121 @@
+// HttpResponse.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// HttpResponse holds object-typed fields (a header collection and a
+// ByteBuffer body), so it is a CLASS, not a STRUCT — STRUCT fields are
+// restricted to primitives and String (§10.4, E6003). Printable fields
+// (statusText, header key/value) stay String; the raw body is bytes.
+//
+// Headers are held in the wrapping collection Array[HttpHeader], not the
+// raw HttpHeader[] storage shorthand: the shorthand is non-copyable /
+// non-movable (E2063) and is only legal as a wrapper's private backing
+// store, never passed across a method boundary.
+CLASS HttpResponse {
+    int32 statusCode
+    String statusText
+    PRIVATE Array[HttpHeader] headers
+    ByteBuffer body
+
+    INIT(int32 code, REFERENCE String text, Array[HttpHeader] hdrs, ByteBuffer data) {
+        .statusCode = code
+        .statusText := DUPLICATE text
+        .headers := hdrs
+        .body := data
+    }
+
+    // A response a RequestHandler builds: the status and its text,
+    // no headers and an empty body until addHeader / setBody add them.
+    INIT(int32 code, REFERENCE String text) {
+        .statusCode = code
+        .statusText := DUPLICATE text
+        .headers := CREATE Array[HttpHeader]()
+        .body := CREATE ByteBuffer()
+    }
+
+    // Appends one header; an earlier header of the same name stays.
+    MODIFY METHOD addHeader(REFERENCE String key, REFERENCE String value) {
+        HttpHeader h := CREATE HttpHeader(key, value)
+        .headers->append(h)
+    }
+
+    // Replaces the body; ResponseWriter derives Content-Length from it.
+    MODIFY METHOD setBody(ByteBuffer data) {
+        .body := data
+    }
+
+    // A copy of every header, in order — what ResponseWriter serialises.
+    METHOD getHeaders() RETURNS Array[HttpHeader] {
+        Array[HttpHeader] copied := CREATE Array[HttpHeader]()
+        FOR h IN .headers {
+            HttpHeader hc := CREATE(h->getKey(), h->getValue())
+            copied->appendCopy(hc)
+        }
+        RETURN (copied)
+    }
+
+    // The status code; 0 is HttpClient's transport-failure marker.
+    METHOD getStatusCode() RETURNS (int32 result) {
+        result = .statusCode
+        RETURN (result)
+    }
+
+    // The reason phrase — or, on a status-0 response, why the transport failed.
+    METHOD getStatusText() RETURNS (String result) {
+        result := .statusText->clone()
+        RETURN (result)
+    }
+
+    // How many headers, duplicates counted separately.
+    METHOD getHeaderCount() RETURNS (int64 result) {
+        result = .headers->size()
+        RETURN (result)
+    }
+
+    // A copy of the body: bytes, never text.
+    METHOD getBody() RETURNS (ByteBuffer result) {
+        result := .body->clone()
+        RETURN (result)
+    }
+
+    // Case-insensitive lookup of a header value (HTTP header names are
+    // case-insensitive). Returns "" if the header is absent.
+    METHOD getHeaderValue(REFERENCE String name) RETURNS (String result) {
+        result = ""
+        FOR h IN .headers {
+            IF eqIgnoreCase(h->getKey(), name) THEN {
+                result := h->getValue()
+                RETURN (result)
+            }
+        }
+        RETURN (result)
+    }
+
+    // TRUE when a and b are equal with ASCII A-Z folded; other characters
+    // must match exactly.
+    METHOD eqIgnoreCase(REFERENCE String a, REFERENCE String b) RETURNS (boolean result) {
+        IF a->length() != b->length() THEN { 
+            result = FALSE  
+            RETURN (result) 
+        }
+        int64 n = a->length()
+        int64 i = 0
+        WHILE i < n DO {
+            int32 ai = a[i] INTO int32
+            int32 bi = b[i] INTO int32
+            IF (ai >= 65) AND (ai <= 90) THEN { ai = ai + 32 }   // 'A'..'Z' -> lower
+            IF (bi >= 65) AND (bi <= 90) THEN { bi = bi + 32 }
+            IF ai != bi THEN { 
+                result = FALSE  
+                RETURN (result) 
+            }
+            i = i + 1
+        }
+        result = TRUE
+        RETURN (result)
+    }
+}

@@ -1,0 +1,133 @@
+// enums.ev — Data's ENUM declarations.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Data
+
+/// ColumnType — how a CSV column should be typed on read (DESIGN.md §7.4).
+///
+/// This is the typed alternative to pandas' stringly-typed `dtype={"zip": str}`
+/// dict, whose values sprawl across `str` / `"str"` / `np.int64` / `"int64"` /
+/// `"Int64"` / `"string"` / `float`. Here there are three, and the dev picks the
+/// intuitive category — the int64-vs-float64 backing of a NUMBER column is
+/// chosen for them by inference (§4.3), not spelled at the call site.
+///
+///   AUTO_SELECT — infer the type (the default for any column not declared)
+///   TEXT        — force text, even if every cell parses as a number
+///   NUMBER      — force numeric; a cell that won't parse is a located FAILURE
+///   BOOL        — force boolean (`true`/`false`, case-insensitive); a present cell
+///                 that is neither is a located FAILURE
+///   DECIMAL     — force exact base-10 (`decimal128`); a present cell that is not
+///                 exact decimal text (or exceeds 34 digits) is a located FAILURE.
+///                 Never inferred — a numeric column stays NUMBER unless declared
+///   DATE / TIME / TIMESTAMP — force a `TemporalColumn` of that kind. Without a
+///                 pattern the cell must be ISO-8601 (`YYYY-MM-DD`, or a timestamp
+///                 whose zone suffix picks NTZ / LTZ / TZ); with a
+///                 `column(name, type, pattern)` pattern the cell is read by
+///                 `DateTimeFactory->parseDateTime` (TIMESTAMP → NTZ). A present
+///                 cell that does not parse is a located FAILURE
+///
+/// (`AUTO_SELECT`, not `AUTO` — `AUTO` is a reserved keyword.)
+ENUM ColumnType {
+    AUTO_SELECT,
+    TEXT,
+    NUMBER,
+    BOOL,
+    DECIMAL,
+    DATE,
+    TIME,
+    TIMESTAMP
+}
+
+
+/// ColumnBacking — what type inference concluded a CSV column actually holds
+/// (DESIGN.md §4.3). Distinct from `ColumnType`, which is what the *developer*
+/// asked for: `ColumnType` is the request, `ColumnBacking` is the verdict.
+///
+///   TEXT    — no usable numeric reading: a non-numeric cell, an all-empty
+///             column, or an identifier whose leading zeros must survive (`007`)
+///   INTEGER — every present cell parses as int64
+///   FLOAT   — every present cell parses, and at least one is fractional
+///   BOOL    — every present cell is `true` or `false` (case-insensitive); a
+///             column mixing those with anything else is TEXT, and `0`/`1`
+///             is INTEGER — booleans are inferred only from the words
+///   DECIMAL — declared only (`ColumnType.DECIMAL`); inference never produces it
+///   TEMPORAL — every present cell is an ISO-8601 date, or every present cell is
+///             an ISO-8601 timestamp of ONE zone class (none / `Z` / `±HH:MM`);
+///             mixing dates with timestamps, or zone classes, is TEXT. TIME is
+///             never inferred (declare it)
+///
+/// A declared `NUMBER` column still consults inference, because int64-vs-float64
+/// backing is chosen for the developer rather than spelled at the call site.
+ENUM ColumnBacking {
+    TEXT,
+    INTEGER,
+    FLOAT,
+    BOOL,
+    DECIMAL,
+    TEMPORAL
+}
+
+
+/// JoinKind — which left rows survive a `DataFrame.join`.
+///
+///   INNER — only left rows with at least one match
+///   LEFT  — every left row; an unmatched one carries NULLs on the right side
+///
+/// RIGHT is LEFT with the frames swapped, and OUTER waits for a consumer.
+/// A key cell that is NULL never matches — not even another NULL — which is
+/// SQL's rule and the same rule `where`/`whereText` follow.
+ENUM JoinKind {
+    INNER,
+    LEFT
+}
+
+
+/// Agg — a per-group reduction (`GroupBy.agg`). `COUNT` counts PRESENT cells of
+/// the named column (`GroupBy.count()` counts rows instead); `SUM` skips nulls and
+/// is 0 over none; `MEAN`, `MIN` and `MAX` skip nulls and are NULL over none;
+/// `FIRST` takes the group's first row and keeps the column's kind; `LAST` takes
+/// its last row the same way — the whole row, not pandas' last non-null value per
+/// column, so one output row never mixes cells from different input rows.
+///
+/// `SUM`/`MEAN`/`MIN`/`MAX` need a `NumberColumn` — exact decimal and temporal
+/// reductions each want their own accumulator, so they wait for a consumer.
+ENUM Agg {
+    COUNT,
+    SUM,
+    MEAN,
+    MIN,
+    MAX,
+    FIRST,
+    LAST
+}
+
+
+/// Compare — the operator of a vectorised row filter (`DataFrame.where` /
+/// `whereText`). A null cell never satisfies any of them, `NE` included.
+ENUM Compare {
+    EQ,
+    NE,
+    LT,
+    LE,
+    GT,
+    GE
+}
+
+
+/// TemporalKind — what a `TemporalColumn`'s int64 means (Step-1.5 decision S2).
+///
+///   DATE           epoch days
+///   TIME           millis of day
+///   TIMESTAMP_NTZ  a zone-less wall clock, stored as if UTC
+///   TIMESTAMP_LTZ  a true instant (epoch millis)
+///   TIMESTAMP_TZ   a true instant plus a per-cell offset (minutes east of UTC)
+ENUM TemporalKind {
+    DATE,
+    TIME,
+    TIMESTAMP_NTZ,
+    TIMESTAMP_LTZ,
+    TIMESTAMP_TZ
+}
+

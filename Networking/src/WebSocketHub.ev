@@ -1,0 +1,52 @@
+// WebSocketHub.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Push from other threads (design §7.2): a broadcast hub the app owns and
+// that outlives the server. Any thread publishes; a session subscribes in its
+// handler's onOpen and attaches what it gets — s->attach(.hub->subscribe(64))
+// — so only the session's own worker ever writes to its connection.
+//
+// A hub is a broadcast: every live subscriber gets its own copy of each
+// message. An app that targets (Pgme: per project) keeps one hub per topic,
+// and a session may attach several. MessageBroker is not a SHARED CLASS, so
+// a SHARED MUTABLE REFERENCE cannot reach it (E2117); the hub is the shared
+// monitor around one, with its own Lock. A full subscriber DROPs its OLDEST
+// message: BLOCK would let one slow client stall every publisher, and would
+// deadlock a handler that publishes to a hub it is attached to (only its own
+// worker drains it). A session that has ended has closed its channel, and the
+// broker skips it — but never removes it: the kernel's MessageBroker keeps one
+// registry entry per subscription ever made (gh #537), so a long-lived hub
+// grows by one closed channel per session until that is fixed.
+SHARED CLASS WebSocketHub IMPLEMENTS Shareable {
+    PRIVATE MessageBroker[WebSocketMessage] broker
+    PRIVATE Lock lock
+
+    INIT() {
+        .broker := CREATE MessageBroker[WebSocketMessage]()
+        .lock := CREATE Lock()
+    }
+
+    // Any thread; fans out to every live subscriber.
+    MODIFY METHOD publish(REFERENCE WebSocketMessage m) {
+        SYNCHRONIZED .lock {
+            .broker->publish(m)
+        }
+    }
+
+    // A new subscriber that buffers up to capacity messages; the caller owns it.
+    MODIFY METHOD subscribe(int32 capacity) RETURNS Subscription[WebSocketMessage] {
+        SYNCHRONIZED .lock {
+            RETURN (.broker->subscribe(capacity, BackpressurePolicy.DROP_OLDEST))
+        }
+    }
+
+    // Shareable: the type's name.
+    METHOD shareableKind() RETURNS String {
+        RETURN ("WebSocketHub")
+    }
+}

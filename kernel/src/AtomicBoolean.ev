@@ -1,0 +1,60 @@
+/*
+ AtomicBoolean.ev — INTERNAL kernel class wrapping a single lock-free
+ atomic boolean.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_atomic_bool_create(boolean initial) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_atomic_bool_destroy(UNSAFE.HANDLE h)
+FOREIGN BIND ev_atomic_bool_load(UNSAFE.HANDLE h) RETURNS boolean
+FOREIGN BIND ev_atomic_bool_store(UNSAFE.HANDLE h, boolean v)
+FOREIGN BIND ev_atomic_bool_cas(UNSAFE.HANDLE h, boolean expected, boolean desired) RETURNS boolean
+
+
+/// INTERNAL kernel class wrapping a single lock-free atomic boolean.
+///
+/// Storage: `UNSAFE.HANDLE native` — a heap-allocated `_Atomic bool`
+/// owned across the FFI boundary. Lock-free on every platform Envzn
+/// supports (bool is the simplest lock-free atomic type).
+///
+/// Surface (all three lock-free patterns):
+///   - load()                            single-step indivisible read
+///   - store(v)                          single-step indivisible write
+///   - compareExchange(expected, desired) test-and-set; returns TRUE on
+///                                       successful swap
+///
+/// KERNEL-ONLY (INTERNAL). User code reaches atomics through higher-
+/// level patterns (Switchboard, Channel, future Future[T] / Pool / etc.)
+/// — never directly.
+CLASS AtomicBoolean {
+
+    PRIVATE UNSAFE.HANDLE native
+
+    INIT(boolean initialValue) {
+        .native = FOREIGN::ev_atomic_bool_create(initialValue)
+    }
+
+    CLEANUP {
+        FOREIGN::ev_atomic_bool_destroy(.native)
+    }
+
+    METHOD load() RETURNS boolean {
+        boolean current = FOREIGN::ev_atomic_bool_load(.native)
+        RETURN (current)
+    }
+
+    METHOD store(boolean newValue) {
+        FOREIGN::ev_atomic_bool_store(.native, newValue)
+    }
+
+    METHOD compareExchange(boolean expected, boolean desired) RETURNS boolean {
+        boolean swapped = FOREIGN::ev_atomic_bool_cas(.native, expected, desired)
+        RETURN (swapped)
+    }
+}

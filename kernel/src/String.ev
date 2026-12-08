@@ -1,0 +1,715 @@
+/*
+ String.ev — immutable readable/printable text.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Immutable readable/printable text.
+///
+/// Storage is `char32[]` (UTF-32 code points), one entry per code point.
+/// The compiler lowers `char32[]` to `ENVZN::_ValueArray<char32_t>` so
+/// every positional method is O(1) by code-point index. No UTF-8
+/// decode lives in String — those conversions live in Converter and
+/// Codec classes.
+///
+/// Storage rule: STRING IS IMMUTABLE. The `.data` field is populated
+/// once in INIT and never mutated. Every transformation (substring,
+/// toUpper, trim, …) returns a fresh String. There is no concat:
+/// build text in steps with a DynamicString.
+///
+/// Case fold: ASCII only. Code points >= 0x80 pass through unchanged
+/// in toUpper / toLower / case-insensitive `find` / `contains` /
+/// `count`. Full Unicode case folding waits for V2 Unicode tables.
+FINAL IMMUTABLE CLASS String IMPLEMENTS Countable,             // size()
+                              Cloneable,             // clone()
+                              Hashable,              // hash()
+                              Equatable OF String,   // equals()
+                              Comparable OF String,  // isLessThan()
+                              Viewable,              // view()
+                              Searchable OF String { // find()
+
+    // UTF-32 code points, one slot per code point. _ValueArray<char32_t>
+    // at the C++ layer. Owned; immutable after INIT.
+    INTERNAL char32[] data
+
+
+    /// CONSTRUCTORS / CLEANUP ----------------------------------------
+
+    /// Empty String.
+    INIT() {
+        // An IMMUTABLE class sets every field in every INIT (I.K.i(c)): the empty
+        // value-array, length 0.
+        .data := CREATE()
+    }
+
+    /// Take ownership of a pre-built code-point array. The literal-
+    /// lowering path in the emitter and every internal transformation
+    /// (substring, toUpper, trim*, …) construct their result
+    /// this way: build a fresh `char32[]`, hand it to a new String.
+    //INIT(char32[] data) {
+    //    .data := data
+    //}
+    /// From a raw code-point array, COPYING it. `REFERENCE` is now explicit:
+    /// it always lowered to `const EvArray<char32_t>&`, so this states the
+    /// borrow the signature already had rather than changing it.
+    INIT(REFERENCE char32[] origin) {
+        .data := CREATE(origin)
+    }
+
+    /// THE LITERAL CONSTRUCTOR. The emitter's, not a developer's.
+    ///
+    /// It could not be hidden. `INTERNAL INIT` is E1141 and `PRIVATE INIT` is a
+    /// parse error: a constructor carries no visibility modifier in Envzn,
+    /// because "INIT and CLEANUP are lifecycle, not module surface". So this is
+    /// public, and what keeps it honest is its own signature: the array
+    /// is a plain, owning parameter — a developer who calls it sees that it is taken, and
+    /// the analyzer poisons the source so a later read is E3010. That is the
+    /// language's normal contract rather than a hidden trapdoor.
+    ///
+    /// It exists to spend ONE allocation on a string literal instead of two.
+    /// `String s = "bob"` lowers to a `_ValueArray<char32_t>(U"bob", 3)`
+    /// handed to a String constructor. Through `INIT(REFERENCE char32[])` above
+    /// that array is built, then COPIED into `.data` and destroyed — two heap
+    /// allocations and two memcpys for every literal in the program, of which
+    /// there are ~2,800. Taking it as a plain (owning) parameter makes it a by-value
+    /// `EvArray<char32_t>`, so C++17's guaranteed copy elision constructs the
+    /// caller's prvalue DIRECTLY into it — nothing is materialised twice — and
+    /// `:=` then transfers the buffer pointer into `.data`. Measured 2 -> 1.
+    ///
+    /// `length` IS REDUNDANT AND MUST NOT BE REMOVED. `origin.length` already
+    /// carries the count; this parameter exists solely to give this INIT a
+    /// different ARITY from `INIT(REFERENCE char32[])`. Owning and REFERENCE of
+    /// the SAME type at the SAME arity both lower to a one-argument
+    /// constructor over `EvArray<char32_t>` — by value and by const reference —
+    /// and clang rejects the pair as ambiguous. Differing arity is the
+    /// established way round it; `StringIterator` carries both forms for
+    /// exactly this reason. Delete this parameter and the kernel stops building.
+    ///
+    /// It is String-only on purpose: a character-sequence literal has exactly
+    /// one representation in the language, and it is String. The other five
+    /// text/binary classes do not get it, which
+    /// `run_text_binary_consistency.sh` records as an allow-listed asymmetry
+    /// rather than drift.
+    INIT(char32[] origin, int64 length) {
+        .data := origin
+    }
+
+    /// Copy-construct from another String. ByteBuffer has had
+    /// `INIT(REFERENCE ByteBuffer)` all along; the text axis had no equivalent,
+    /// so `CREATE String(other)` was rejected outright until Phase 1 added this.
+    ///
+    /// This does NOT collide with the array form above: the two differ in
+    /// parameter TYPE (`String` against `char32[]`), which C++ overload
+    /// resolution separates cleanly. What it cannot separate is the same type
+    /// owned versus `REFERENCE` — both lower to one-argument
+    /// constructors taking `EvArray<char32_t>` by value and by const reference,
+    /// and clang calls that ambiguous. That is why there is no owning companion.
+    INIT(REFERENCE String other) {
+        .data = CREATE(other.data)
+    }
+
+
+    CLEANUP { }
+
+
+    /// Cloneable contract — deep copy. Returns a fresh String whose
+    /// `.data` is an independent code-point array with the same values.
+    METHOD clone() RETURNS String {
+        String result := CREATE String(.data)
+        RETURN (result)
+    }
+
+
+    /// INSPECTION ----------------------------------------------------
+
+    /// Code-point count. O(1).
+    // #4: `.data.length` is int64, and so is this. The note that used to sit
+    // here said the surface stayed int32 because `Countable` declared int32 —
+    // that interface was widened (interfaces.ev:208), so the narrowing is gone
+    // rather than merely stated. Its last line predicted the rest of this
+    // migration: "a RETURN position is checked by nothing". It is now (E10096).
+    METHOD length() RETURNS int64 {
+        RETURN (.data.length)
+    }
+
+    /// UTF-8 byte count of the text — distinct from length() (the
+    /// code-point count). Storage is UTF-32 code points, so size() sums
+    /// each code point's UTF-8 width per RFC 3629 (the same widths
+    /// UTFCodec.encodeToUTF8 emits): U+0000–007F → 1 byte, U+0080–07FF
+    /// → 2, U+0800–FFFF → 3, ≥ U+10000 → 4. Mirrors DynamicString.size().
+    METHOD size() RETURNS int64 {
+        int64 total = 0
+        FOR i = 0 UNTIL .data.length {
+            char32 cp = .data[i]
+            IF cp < 0x80 THEN {
+                total = total + 1
+            }
+            ELSE IF cp < 0x800 THEN {
+                total = total + 2
+            }
+            ELSE IF cp < 0x10000 THEN {
+                total = total + 3
+            }
+            ELSE {
+                total = total + 4
+            }
+        }
+        RETURN (total)
+    }
+
+    /// True iff the String has zero code points.
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.data.length == 0)
+    }
+
+    /// Code point at index `i`. Declared as `operator []` so the
+    /// only access syntax is `s[i]` — there is no public `at()`
+    /// method on String. Raises IndexOutOfBoundsError if `i` is out
+    /// of range — bounds check lives in `_ValueArray<char32_t>::operator[]`.
+    OPERATOR [](int64 i) RETURNS char32 {
+        RETURN (.data[i])
+    }
+
+
+    /// EQUALITY / COMPARE / HASH -------------------------------------
+
+    /// Code-point-by-code-point equality. UTF-32 storage means no
+    /// normalisation surprises; two Strings are equal iff their code-
+    /// point sequences match exactly.
+    /// Value equality, delegated to the value array's own `equals`. That is not
+    /// merely shorter: for an element type with a unique object representation
+    /// the array compares with a single length-checked `memcmp` (one SIMD
+    /// compare) where this method used to walk element by element. Measured
+    /// 2026-08-27 at 6x faster on 64 elements and 11-14x from 1K up, with
+    /// identical results across an 8-cell differential matrix — including the
+    /// float guard, since the array deliberately does NOT memcmp an arithmetic
+    /// element type (-0.0 == +0.0, NaN != NaN would come out wrong).
+    METHOD equals(REFERENCE String other) RETURNS boolean {
+        RETURN (.data->equals(other.data))
+    }
+
+    /// Use the lexicographic comparision below
+    METHOD isLessThan(REFERENCE String other) RETURNS boolean {
+        // LEXICOGRAPHIC, and `compareTo` alone is the whole answer.
+        //
+        // A `length() < other->length()` shortcut in front of this returned TRUE
+        // for any shorter string regardless of content — so "fig" sorted before
+        // "apple", and "b" before "aa". Length-first is a different order, not a
+        // faster path to this one, and it silently reordered every String-keyed
+        // RedBlackTreeDictionary (caught by redBlackTreeDictionarySmoke:
+        // iterated fig, kiwi, apple, pear where apple, fig, kiwi, pear was due).
+        RETURN (-1 == compareTo(other))
+    }
+
+    /// Lexicographic code-point comparison. Returns -1 / 0 / +1 in
+    /// the usual three-way-comparison sense.
+    METHOD compareTo(REFERENCE String other) RETURNS int32 {
+        int64 n = .data.length
+        int64 m = other.data.length
+        int64 limit = n
+        IF m < n THEN {
+            limit = m
+        }
+        FOR i = 0 UNTIL limit {
+            char32 a = .data[i]
+            char32 b = other.data[i]
+            IF a < b THEN {
+                RETURN (-1)
+            }
+            IF a > b THEN {
+                RETURN (1)
+            }
+        }
+        IF n < m THEN {
+            RETURN (-1)
+        }
+        IF n > m THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+    /// FNV-1a 64-bit hash over the code-point array. Satisfies the
+    /// Hashable contract. Deterministic.
+    METHOD hash() RETURNS uint64 {
+        RETURN (hash(HashConstants.FNV_OFFSET_BASIS_64))
+    }
+
+    /// FNV-1a 64-bit hash with caller-supplied seed. Each code point
+    /// is mixed in as a 4-byte little-endian sequence: XOR then
+    /// multiply per byte. Wrap on uint64 overflow is the algorithm.
+    METHOD hash(uint64 seed) RETURNS uint64 {
+        uint64 acc = seed
+        uint64 prime = HashConstants.FNV_PRIME_64
+        HOTLOOP FOR i = 0 UNTIL .data.length {
+            uint32 cp = .data[i]
+            uint64 b0 = cp BAND 0xFF
+            uint64 b1 = (cp RSHIFT 8) BAND 0xFF
+            uint64 b2 = (cp RSHIFT 16) BAND 0xFF
+            uint64 b3 = (cp RSHIFT 24) BAND 0xFF
+            acc = acc BXOR b0
+            acc = acc &* prime
+            acc = acc BXOR b1
+            acc = acc &* prime
+            acc = acc BXOR b2
+            acc = acc &* prime
+            acc = acc BXOR b3
+            acc = acc &* prime
+        }
+        RETURN (acc)
+    }
+
+
+    /// SLICE / SUBSTRING / VIEW --------------------------------------
+
+    /// Substring by code-point index. `start` is inclusive; `length` is
+    /// the count of code points. A bad range is a precondition violation
+    /// (programming error) — it PANICs, the same category as `operator[]`.
+    /// Recoverable runtime outcomes (search misses) live on `find`/`count`
+    /// as the pipe-XOR `(... | STATUS)`; a bad slice range is not one.
+    /// Also the lowering target of the `s[start:length]` slice sugar.
+    METHOD substring(int64 start, int64 len) RETURNS String {
+        checkRange(start, len)
+        char32[] piece := CREATE(len)
+        LABEL copyBlock {
+            HOTLOOP FOR i = 0 UNTIL len {
+                piece[i] = .data[start + i]
+            }
+        }
+        String result := CREATE String(piece,len)
+        RETURN (result)
+    }
+
+    /// Non-owning bounded view starting at `start` for `length` code
+    /// points. Suitable for searching / scanning without allocating a
+    /// copy. StringView's INIT validates the bounds; `length == 0`
+    /// yields an empty view; negative or out-of-range bounds PANIC.
+    METHOD view(int64 start, int64 length) RETURNS StringView {
+        REFERENCE char32[] temp =@ .data
+        StringView v := CREATE StringView(temp, start, length)
+        RETURN (v)
+    }
+
+
+    /// SEARCH --------------------------------------------------------
+
+    /// First occurrence of `needle` in this String (case-sensitive) — the
+    /// Searchable contract. Pipe-XOR: SUCCESS yields the absolute index
+    /// where the match begins; FAILURE means no match. To search a
+    /// sub-range, `view(start, length)` then search the window.
+    METHOD find(REFERENCE String needle) RETURNS (int64 index | STATUS s) {
+        IF find(needle, TRUE) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("find: needle not found")
+        RETURN (s)
+    }
+
+    /// As `find`, with ASCII case-fold when `caseMatch == FALSE`. Forwards to
+    /// the one canonical char32 scan in StringView: a full-span view over this
+    /// String's codepoints searches for `needle`'s codepoints.
+    METHOD find(REFERENCE String needle, boolean caseMatch) RETURNS (int64 index | STATUS s) {
+        StringView v := view(0, .data.length)
+        IF v->find(needle.data, caseMatch) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("find: needle not found")
+        RETURN (s)
+    }
+
+    /// True iff `needle` occurs at least once (case-sensitive).
+    METHOD contains(REFERENCE String needle) RETURNS boolean {
+        RETURN (contains(needle, TRUE))
+    }
+
+    METHOD contains(REFERENCE String needle, boolean caseMatch) RETURNS boolean {
+        IF find(needle, caseMatch) THEN {
+            RETURN (TRUE)
+        }
+        RETURN (FALSE)
+    }
+
+    /// True iff this String begins with `prefix`. Forwards to the one canonical
+    /// char32 scan in StringView, the same way `find` does — a full-span view
+    /// over this String's code points tests `prefix`'s code points. An empty
+    /// prefix is a prefix of everything.
+    METHOD startsWith(REFERENCE String prefix) RETURNS boolean {
+        StringView v := view(0, .data.length)
+        RETURN (v->startsWith(prefix.data))
+    }
+
+    /// True iff this String ends with `suffix`. Same delegation as startsWith.
+    METHOD endsWith(REFERENCE String suffix) RETURNS boolean {
+        StringView v := view(0, .data.length)
+        RETURN (v->endsWith(suffix.data))
+    }
+
+    /// Index of the LAST occurrence of `needle`, pipe-XOR: SUCCESS populates
+    /// `index`, FAILURE when the needle does not occur. The forward search is
+    /// `find`; this is its mirror, and like `find` it forwards to StringView so
+    /// there is exactly one char32 scan in the kernel.
+    METHOD lastIndexOf(REFERENCE String needle) RETURNS (int64 index | STATUS s) {
+        StringView v := view(0, .data.length)
+        IF v->lastIndexOf(needle.data) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("lastIndexOf: needle not found")
+        RETURN (s)
+    }
+
+    /// Non-overlapping occurrence count of `needle` (case-sensitive).
+    /// Empty needle returns 0.
+    METHOD count(REFERENCE String needle) RETURNS int64 {
+        RETURN (count(needle, TRUE))
+    }
+
+    METHOD count(REFERENCE String needle, boolean caseMatch) RETURNS int64 {
+        int64 nN = needle.data.length
+        IF nN == 0 THEN { RETURN (0) }
+        int64 n = .data.length
+        int64 result = 0
+        int64 i = 0
+        WHILE (i + nN) <= n DO {
+            boolean matched = TRUE
+            FOR j = 0 UNTIL nN {
+                char32 a = .data[i + j]
+                char32 b = needle.data[j]
+                IF NOT caseMatch THEN {
+                    a = asciiFold(a)
+                    b = asciiFold(b)
+                }
+                IF a != b THEN {
+                    matched = FALSE
+                    BREAK
+                }
+            }
+            IF matched THEN {
+                result = result + 1
+                i = i + nN
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        RETURN (result)
+    }
+
+
+    /// B1: index of the first code point that IS a member of `set` (the code
+    /// points of `set`, treated as a set). Pipe-XOR: SUCCESS = index, FAILURE =
+    /// none present. Forwards through a full-span view to the one canonical
+    /// char32 scan in StringView.
+    METHOD find_first_of(REFERENCE String set) RETURNS (int64 index | STATUS s) {
+        StringView v := view(0, .data.length)
+        IF v->find_first_of(set.data) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("String.find_first_of: no set member found")
+        RETURN (s)
+    }
+
+    /// B1: index of the first code point that is NOT a member of `set`.
+    METHOD find_first_not_of(REFERENCE String set) RETURNS (int64 index | STATUS s) {
+        StringView v := view(0, .data.length)
+        IF v->find_first_not_of(set.data) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("String.find_first_not_of: every code point is in the set")
+        RETURN (s)
+    }
+
+
+    /// SPLIT ---------------------------------------------------------
+
+    /// Split on `delim` into an array of Strings. Adjacent delimiters
+    /// produce empty pieces; a trailing delimiter produces an empty
+    /// trailing piece. Empty receiver returns a single-element array
+    /// containing one empty String. Empty `delim` returns a single-
+    /// element array containing this String unchanged.
+    METHOD split(REFERENCE String delim) RETURNS String[] {
+        String[] result
+        int64 rlen = 0
+        int64 n = .data.length
+        int64 d = delim.data.length
+        IF d == 0 THEN {
+            String whole := clone()
+            result[rlen] := whole
+            rlen = rlen + 1
+            RETURN (result)
+        }
+        int64 segStart = 0
+        int64 i = 0
+        WHILE (i + d) <= n DO {
+            IF matchesAt(i, delim, TRUE) THEN {
+                String piece := substring(segStart, i - segStart)
+                result[rlen] := piece
+                rlen = rlen + 1
+                i = i + d
+                segStart = i
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        result[rlen] := substring(segStart, n - segStart) // the tail
+        RETURN (result)
+    }
+
+    /// Split on any of the Unicode line-break code points: LF, CR,
+    /// CRLF (one boundary), VT, FF, NEL (U+0085), LS (U+2028), PS
+    /// (U+2029). The line terminators are NOT included in the pieces.
+    /// A trailing terminator does NOT yield a trailing empty piece.
+    METHOD splitLines() RETURNS String[] {
+        String[] result
+        int64 rlen = 0
+        int64 n = .data.length
+        int64 segStart = 0
+        int64 i = 0
+        WHILE i < n DO {
+            char32 c = .data[i]
+            int64 sep = 0
+            IF c == 0x0A THEN { sep = 1 }              // LF
+            ELSE IF c == 0x0B THEN { sep = 1 }         // VT
+            ELSE IF c == 0x0C THEN { sep = 1 }         // FF
+            ELSE IF c == 0x0D THEN {                   // CR or CRLF
+                sep = 1
+                IF (i + 1) < n THEN {
+                    IF .data[i + 1] == 0x0A THEN {
+                        sep = 2
+                    }
+                }
+            }
+            ELSE IF c == 0x85 THEN { sep = 1 }         // NEL
+            ELSE IF c == 0x2028 THEN { sep = 1 }       // LS
+            ELSE IF c == 0x2029 THEN { sep = 1 }       // PS
+
+            IF sep > 0 THEN {
+                String piece := substring(segStart, i - segStart)
+                result[rlen] := piece
+                rlen = rlen + 1
+                i = i + sep
+                segStart = i
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        IF segStart < n THEN {
+            String tail := substring(segStart, n - segStart)
+            result[rlen] := tail
+        }
+        RETURN (result)
+    }
+
+
+    /// CASE FOLD (ASCII ONLY) ---------------------------------------
+
+    /// ASCII uppercase fold. Code points >= 0x80 unchanged.
+    METHOD toUpper() RETURNS String {
+        char32[] out := CREATE(.data.length)
+        FOR i = 0 UNTIL .data.length {
+            char32 c = .data[i]
+            IF (c >= 'a') AND (c <= 'z') THEN {
+                c = c - 0x20
+            }
+            out[i] = c
+        }
+        String result := CREATE String(out,.data.length)
+        RETURN (result)
+    }
+
+    /// ASCII lowercase fold. Code points >= 0x80 unchanged.
+    METHOD toLower() RETURNS String {
+        char32[] out := CREATE(.data.length)
+        FOR i = 0 UNTIL .data.length {
+            char32 c = .data[i]
+            IF (c >= 'A') AND (c <= 'Z') THEN {
+                c = c + 0x20
+            }
+            out[i] = c
+        }
+        String result := CREATE String(out,.data.length)
+        RETURN (result)
+    }
+
+
+    /// TRIM (ASCII WHITESPACE: space, tab, LF, CR, VT, FF) -----------
+
+    METHOD trim() RETURNS String {
+        int64 a = 0
+        int64 b = .data.length
+        WHILE a < b DO {
+            IF NOT isAsciiWhitespace(.data[a]) THEN { BREAK }
+            a = a + 1
+        }
+        WHILE b > a DO {
+            IF NOT isAsciiWhitespace(.data[b - 1]) THEN { BREAK }
+            b = b - 1
+        }
+        RETURN (substring(a, b - a))
+    }
+
+    METHOD trimStart() RETURNS String {
+        int64 a = 0
+        int64 n = .data.length
+        WHILE a < n DO {
+            IF NOT isAsciiWhitespace(.data[a]) THEN { BREAK }
+            a = a + 1
+        }
+        RETURN (substring(a, n - a))
+    }
+
+    METHOD trimEnd() RETURNS String {
+        int64 b = .data.length
+        WHILE b > 0 DO {
+            IF NOT isAsciiWhitespace(.data[b - 1]) THEN { BREAK }
+            b = b - 1
+        }
+        RETURN (substring(0, b))
+    }
+
+
+    /// TEMPLATE SUBSTITUTION -----------------------------------------
+
+    /// Format this String as a template — substitute `$1`..`$9` with the
+    /// corresponding argument, `$$` with a literal `$` and `$:` with a literal
+    /// `:`; a placeholder may carry a `:spec` (stdio-spec.md §4). The everyday
+    /// `("text $1")->format(a)` form.
+    ///
+    /// One renderer does every format call: Formatter. The compiler compiles a
+    /// `format` call on a String as `Formatter.format(template, …)`
+    /// (analyze/format_calls.py; format-argument-design.md §6, Q2), so the
+    /// template is read in place and this body is never reached. It names no
+    /// Formatter, which keeps String free of every kernel dependency — the
+    /// invariant the kernel's header order rests on.
+    METHOD format(FormatArgument... args) RETURNS String {
+        UNREACHABLE! => "String.format is compiled as Formatter.format"
+    }
+
+    /// `format` with an explicit rendering mode for `binary` / byte-buffer
+    /// arguments — compiled as `Formatter(mode).format(template, …)`.
+    METHOD formatWith(BinaryMode mode, FormatArgument... args) RETURNS String {
+        UNREACHABLE! => "String.formatWith is compiled as Formatter.format"
+    }
+
+
+    /// CONCATENATE ---------------------------------------------------
+
+    /// String concatenation. Returns a fresh String; both receivers
+    /// are unchanged.
+    /*** due to misuse of this method, it is commented out 10/30/2026
+    METHOD concat(REFERENCE String other) RETURNS String {
+        int64 n = .data.length
+        int64 m = other.data.length
+        char32[] out := CREATE(n + m)
+        FOR i = 0 UNTIL n {
+            // Read through a local `char32` so the _ValueArray write-
+            // proxy's `operator=(T const&)` resolves cleanly. Direct
+            // `out[i] = .data[i]` lands on the proxy's deleted
+            // copy-assign overload (_Ref = _Ref).
+            char32 c = .data[i]
+            out[i] = c
+        }
+        FOR j = 0 UNTIL m {
+            char32 c = other.data[j]
+            out[n + j] = c
+        }
+        String result := CREATE String(out,out.length)
+        RETURN (result)
+    }
+	***/
+
+    /// ITERATOR — value-form (char32 is by-value). Wraps the bounded
+    /// walk in a sibling `StringIterator` class so the surface
+    /// matches the standard ValueIterator pipe-XOR shape (nextValue /
+    /// peekValue / skipValue). _ValueArray's raw iterator has a
+    /// different signature (no STATUS pipe-XOR), so the wrap is
+    /// necessary.
+
+    METHOD iterator() RETURNS ValueIterator OF char32 {
+        StringIterator iter := CREATE StringIterator(.data, 0, .data.length)
+        RETURN (iter)
+    }
+
+
+    /// PRIVATE HELPERS -----------------------------------------------
+
+    /// Bounds check for code-point ranges. Range is inside `[0, length]`;
+    /// `length` >= 0; `start + length` <= this length. PANICs
+    /// IndexOutOfBoundsError on any violation.
+    PRIVATE METHOD checkRange(int64 start, int64 length) {
+        int64 n = .data.length
+        boolean bad = FALSE
+        IF start < 0 THEN { bad = TRUE }
+        IF length < 0 THEN { bad = TRUE }
+        IF start > n THEN { bad = TRUE }
+        IF (start + length) > n THEN { bad = TRUE }
+        IF bad THEN {
+            PANIC IndexOutOfBoundsError("String: range out of bounds")
+        }
+    }
+
+    /// Compare `needle` against this String's slice starting at `at`.
+    /// Caller has already verified that `at + needle.length <= this.length`.
+    /// ASCII case-fold when `caseMatch == FALSE`.
+    PRIVATE METHOD matchesAt(int64 at, REFERENCE String needle, boolean caseMatch) RETURNS boolean {
+        int64 nN = needle.data.length
+        FOR j = 0 UNTIL nN {
+            char32 a = .data[at + j]
+            char32 b = needle.data[j]
+            IF NOT caseMatch THEN {
+                a = asciiFold(a)
+                b = asciiFold(b)
+            }
+            IF a != b THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// ASCII-only case fold: A-Z → a-z; everything else passes through.
+    PRIVATE METHOD asciiFold(char32 c) RETURNS char32 {
+        IF (c >= 'A') AND (c <= 'Z') THEN {
+            RETURN (c + 0x20)
+        }
+        RETURN (c)
+    }
+
+    /// ASCII whitespace test — space, tab, LF, CR, VT, FF.
+    PRIVATE METHOD isAsciiWhitespace(char32 c) RETURNS boolean {
+        RETURN ( (c == 0x20) OR (c == 0x09) OR (c == 0x0A) OR
+                 (c == 0x0D) OR (c == 0x0B) OR (c == 0x0C) )
+    }
+
+    /* TBD — relocated from Convert.ev during the Convert breakup (2026-06-06).
+       `join` is the natural inverse of `String->split()`, but it is a STATIC,
+       array operation (String[] + separator -> String), and a regular CLASS
+       has only instance methods — there is no String instance to hang it on.
+       It has no current users. Parked here (commented) until its shape is
+       decided: a `String[]->join(sep)` array method, or a free function in a
+       string NAMESPACE. Do not delete — this is the only surviving copy.
+
+    METHOD join(String[] parts, String separator) RETURNS String {
+        DynamicString result := CREATE DynamicString()
+        int64 count = parts.length
+        FOR i = 0 UNTIL count {
+            IF i > 0 THEN {
+                result->append(separator)
+            }
+            result->append(parts[i])
+        }
+        RETURN (result->toString())
+    }
+    */
+}

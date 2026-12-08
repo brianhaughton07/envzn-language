@@ -1,0 +1,78 @@
+// WebSocketServerJob.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketServer
+ALIAS Networking::SecureWebSocketServer
+ALIAS Networking::WebSocketOptions
+ALIAS Networking::WebSocketHandlerFactory
+ALIAS Networking::ServerControl
+ALIAS Networking::TlsContext
+ALIAS Networking::WebSocketHub
+
+// Runs a WebSocketServer (or a SecureWebSocketServer) on a pool worker, so the
+// test's main thread can be its client and stop it — HttpServerJob's shape.
+// The server, its factory and options are LOCALS of start() (§2.1). It
+// upgrades only /chat on 127.0.0.1, port 0, with reads and writes bounded at
+// 2 s; with onlyOkOrigin the one allowed Origin is https://ok.example. The
+// hub is the test's (the app's, in design §7.2): the factory hands it on.
+CLASS WebSocketServerJob IMPLEMENTS TaskStarter {
+    PRIVATE boolean secure
+    PRIVATE String mode
+    PRIVATE boolean onlyOkOrigin
+    PRIVATE SHARED MUTABLE REFERENCE ServerControl control
+    PRIVATE SHARED MUTABLE REFERENCE HookLog hooks
+    PRIVATE SHARED MUTABLE REFERENCE SocketLog log
+    PRIVATE SHARED MUTABLE REFERENCE WebSocketHub hub
+
+    INIT(boolean overTls, REFERENCE String kind, boolean restrictOrigin, MUTABLE REFERENCE ServerControl k, MUTABLE REFERENCE HookLog h, MUTABLE REFERENCE SocketLog l, MUTABLE REFERENCE WebSocketHub pushes) {
+        .secure = overTls
+        .mode := DUPLICATE kind
+        .onlyOkOrigin = restrictOrigin
+        .control =@ k
+        .hooks =@ h
+        .log =@ l
+        .hub =@ pushes
+    }
+
+    // On its pool worker: serve until stopped, then tell the hook log the job ended.
+    METHOD start() RETURNS STATUS {
+        STATUS result = serve()
+        .hooks->noteFinished()
+        RETURN (result)
+    }
+
+    // /chat only, and https://ok.example as the one Origin when restricted.
+    METHOD options() RETURNS WebSocketOptions {
+        WebSocketOptions o := CREATE WebSocketOptions()
+        o->setPath("/chat")
+        IF .onlyOkOrigin THEN { o->allowOrigin("https://ok.example") }
+        RETURN (o)
+    }
+
+    // Builds the plain or TLS server as a local, configures it, and runs it.
+    METHOD serve() RETURNS STATUS {
+        WebSocketHandlerFactory factory := CREATE TestSocketFactory(.mode, .log, .hub)
+        IF .secure THEN {
+            TlsContext tls := CREATE TlsContext()
+            IF tls->loadServer(TestCerts.chainPem(), TestCerts.keyPem()) THEN { }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+            SecureWebSocketServer secureServer := CREATE SecureWebSocketServer(tls, factory, options())
+            secureServer->setWorkers(4, 16)
+            secureServer->setTimeouts(2000, 100)
+            secureServer->listenOn("127.0.0.1", 0)
+            WebSocketServerRunner secureRunner := CREATE WebSocketServerRunner(secureServer, .control)
+            RETURN (secureRunner->outcome())
+        }
+        WebSocketServer plainServer := CREATE WebSocketServer(factory, options())
+        plainServer->setWorkers(4, 16)
+        plainServer->setTimeouts(2000, 100)
+        plainServer->listenOn("127.0.0.1", 0)
+        WebSocketServerRunner plainRunner := CREATE WebSocketServerRunner(plainServer, .control)
+        RETURN (plainRunner->outcome())
+    }
+}

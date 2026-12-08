@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "name": "hello",
+  "version": "1.4.0",
+  "target": "aarch64-apple-darwin",
+  "revision": "3f299ae8c747d9546ec56662fb1e5559715c08d1",
+  "dirty": false,
+  "sourceDateEpoch": 1762666456,
+  "emit": "cxx",
+  "artifacts": [
+    { "kind": "tarball", "file": "hello-1.4.0-aarch64-apple-darwin.tar.gz", "sha256": "5f0c0a77b2d1c37b5aa3f9f0f6d5c2a8d8e1e2b3c4d5e6f708192a3b4c5d6e7f", "size": 4182311 }
+  ],
+  "binaries": [
+    "bin/hello",
+    "bin/he\"llo\\x"
+  ],
+  "runtime": {
+    "glibc": null,
+    "macosMin": "14.0",
+    "libraries": [
+      { "package": "openssl", "installName": "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "brew": "openssl@3" },
+      { "package": "openssl", "installName": "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", "brew": "openssl@3" }
+    ]
+  },
+  "toolchain": { "clang": "22.1.8", "evc": "6.3.0+56e", "epm": "3.8.1+8b" },
+  "signing": { "adhoc": true, "identity": null, "notarized": false }
+}

@@ -1,0 +1,29 @@
+// enums.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Severity levels. Simple enum (no raw values — `.value` is unimplemented, and
+// simple enums are not Comparable); threshold ordering is done via LogLevels.rank.
+ENUM LogLevel {
+    TRACE,
+    DEBUG,
+    INFO,
+    WARN,
+    ERROR,
+    FATAL,
+    OFF
+}
+
+// Discriminant for the LogValue tagged union.
+ENUM LogValueKind {
+    K_EMPTY,
+    K_STR,
+    K_INT,
+    K_UINT,
+    K_FLOAT,
+    K_BOOL
+}

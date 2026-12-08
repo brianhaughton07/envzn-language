@@ -1,0 +1,5 @@
+{
+  "name": "pinned",
+  "version": "2.0.0",
+  "target": "shared_library"
+}

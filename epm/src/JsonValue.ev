@@ -1,0 +1,106 @@
+// JsonValue.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS JsonValue IMPLEMENTS Cloneable {
+    INTERNAL String kind                    // "object" | "array" | "string" | "number" | "bool" | "null"
+    INTERNAL String strVal
+    INTERNAL int64 intVal
+    INTERNAL boolean boolVal
+    INTERNAL String[] fieldNames            // parallel with fieldValues; preserves insertion order
+    INTERNAL Array[JsonValue] fieldValues   // JsonValue is non-blittable → class-typed Array (E2098)
+    INTERNAL Array[JsonValue] items
+
+    INIT(REFERENCE String kind) {
+        .kind := DUPLICATE kind
+        .strVal = ""
+        .intVal = 0
+        .boolVal = FALSE
+        .fieldValues := CREATE Array[JsonValue]()
+        .items := CREATE Array[JsonValue]()
+    }
+
+    // Deep copy — required so Array[JsonValue] (qualifier `T IS Cloneable`)
+    // can hold and copy nodes. addField/addItem copy their children, so the
+    // recursion deep-clones the whole subtree.
+    METHOD clone() RETURNS Cloneable {
+        JsonValue c := CREATE(.kind)
+        c->setString(.strVal)
+        c->setInt(.intVal)
+        c->setBool(.boolVal)
+        FOR i = 0 UNTIL .fieldNames.length {
+            c->addField(.fieldNames[i], .fieldValues[i])
+        }
+        int64 itemsLen = .items->size()
+        FOR i = 0 UNTIL itemsLen {
+            c->addItem(.items[i])
+        }
+        RETURN (c)
+    }
+
+    MODIFY METHOD setString(REFERENCE String v) { .strVal := DUPLICATE v }
+    MODIFY METHOD setInt(int64 v)     { .intVal = v }
+    MODIFY METHOD setBool(boolean v)  { .boolVal = v }
+
+    MODIFY METHOD addField(REFERENCE String name, REFERENCE JsonValue value) {
+        .fieldNames[.fieldNames.length] := name->clone()
+        $? := .fieldValues->appendCopy(value)
+    }
+
+    MODIFY METHOD addItem(REFERENCE JsonValue value) {
+        $? := .items->appendCopy(value)
+    }
+
+    METHOD isObject() RETURNS (boolean r) {
+        r = .kind->equals("object")
+        RETURN (r)
+    }
+    METHOD isArray()  RETURNS (boolean r) {
+        r = .kind->equals("array")
+        RETURN (r)
+    }
+    METHOD isString() RETURNS (boolean r) {
+        r = .kind->equals("string")
+        RETURN (r)
+    }
+    METHOD isNumber() RETURNS (boolean r) {
+        r = .kind->equals("number")
+        RETURN (r)
+    }
+    METHOD isBool()   RETURNS (boolean r) {
+        r = .kind->equals("bool")
+        RETURN (r)
+    }
+    METHOD isNull()   RETURNS (boolean r) {
+        r = .kind->equals("null")
+        RETURN (r)
+    }
+
+    METHOD asString() RETURNS (String r)  {
+        r := .strVal->clone()
+        RETURN (r)
+    }
+    METHOD asInt()    RETURNS (int64 r)   {
+        r = .intVal
+        RETURN (r)
+    }
+    METHOD asBool()   RETURNS (boolean r) {
+        r = .boolVal
+        RETURN (r)
+    }
+
+    METHOD hasField(REFERENCE String name) RETURNS (boolean r) {
+        FOR i = 0 UNTIL .fieldNames.length {
+            IF .fieldNames[i]->equals(name) THEN {
+                r = TRUE
+                RETURN (r)
+            }
+        }
+        r = FALSE
+        RETURN (r)
+    }
+}

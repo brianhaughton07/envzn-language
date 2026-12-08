@@ -1,0 +1,50 @@
+/*
+ AtomicUint8.ev — INTERNAL kernel class wrapping a single lock-free
+ atomic uint8. Part of the concrete-types-per-T
+ atomic family. See AtomicBoolean.ev for the design rationale.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_atomic_u8_create(uint8 initial) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_atomic_u8_destroy(UNSAFE.HANDLE h)
+FOREIGN BIND ev_atomic_u8_load(UNSAFE.HANDLE h) RETURNS uint8
+FOREIGN BIND ev_atomic_u8_store(UNSAFE.HANDLE h, uint8 v)
+FOREIGN BIND ev_atomic_u8_cas(UNSAFE.HANDLE h, uint8 expected, uint8 desired) RETURNS boolean
+
+
+/// INTERNAL kernel class wrapping a single lock-free atomic uint8. 
+///
+/// The NUMERIC octet. AtomicBinary is the opaque-octet counterpart; the
+/// two are distinct Envzn types over the same underlying C shim.
+CLASS AtomicUint8 {
+
+    PRIVATE UNSAFE.HANDLE native
+
+    INIT(uint8 initialValue) {
+        .native = FOREIGN::ev_atomic_u8_create(initialValue)
+    }
+
+    CLEANUP {
+        FOREIGN::ev_atomic_u8_destroy(.native)
+    }
+
+    METHOD load() RETURNS uint8 {
+        uint8 current = FOREIGN::ev_atomic_u8_load(.native)
+        RETURN (current)
+    }
+
+    METHOD store(uint8 newValue) {
+        FOREIGN::ev_atomic_u8_store(.native, newValue)
+    }
+
+    METHOD compareExchange(uint8 expected, uint8 desired) RETURNS boolean {
+        boolean swapped = FOREIGN::ev_atomic_u8_cas(.native, expected, desired)
+        RETURN (swapped)
+    }
+}

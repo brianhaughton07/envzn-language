@@ -1,0 +1,415 @@
+/*
+ DecimalConversions.ev — the AS/INTO conversion host for `decimal128`
+ (DESIGN_QUEUE #40, Phase 5). Mirrors NumberConversions / ComplexConversions.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The AS/INTO conversion host for `decimal128` (DESIGN_QUEUE #40, Phase 5). Mirrors NumberConversions / ComplexConversions.
+///
+/// Surface (decimal128-design.md §Conversions):
+///   - decimal128 INTO String  — EXACT decimal text (total). The headline display
+///     feature: a decimal128 renders the precise value it holds, no float artifacts.
+///   - decimal128 AS int8…int64 / uint8…uint64 — fallible (non-integral or
+///     out-of-range → FAILURE).
+///   - decimal128 AS float32 / float64 — lossy, fallible.
+/// String → decimal128 (parse) and number ↔ decimal128 land alongside.
+///
+/// Widening INTO decimal128 (int* → decimal128) is implicit (no operator) — the
+/// compiler lowers it at the widen-in site (build_ir).
+CONVERSIONS DecimalConversions {
+
+    /// decimal128 → String — EXACT plain decimal text (total). value =
+    /// coefficient × 10^exponent, rendered without float rounding: e ≥ 0 appends
+    /// trailing zeros; e < 0 places the point with zero-padding so the fraction
+    /// keeps exactly (−e) digits. `19.99`→"19.99", `0.1`→"0.1", `1.00`→"1.00".
+    OPERATOR INTO (FROM decimal128 v) RETURNS String {
+        int128 c = v.coefficient
+        int32 e = v.exponent
+        boolean neg = FALSE
+        int128 mag = c
+        IF (c < NumericLimits.INT64_ZERO) {
+            neg = TRUE
+            mag = NumericLimits.INT128_ZERO - c
+        }
+        IF (mag == NumericLimits.INT64_ZERO) {
+            RETURN ("0")
+        }
+        DynamicString out := CREATE()
+        IF (neg) {
+            $? := out->append(NumericLimits.MINUS_SIGN)
+        }
+        IF (e >= NumericLimits.INT64_ZERO) {
+            String ds := mag INTO String
+            $? := out->append(ds)
+            int32 i = NumericLimits.INT32_ZERO
+            WHILE (i < e) DO {
+                $? := out->append(NumericLimits.DIGIT_ZERO)
+                i = i + NumericLimits.INT32_ONE
+            }
+        }
+        ELSE {
+            int32 f = NumericLimits.INT32_ZERO - e
+            int128 p = NumericLimits.INT128_ONE
+            int32 k = NumericLimits.INT32_ZERO
+            WHILE (k < f) DO {
+                p = p * NumericLimits.INT128_TEN
+                k = k + NumericLimits.INT32_ONE
+            }
+            int128 intPart = mag ~/ p
+            int128 fracPart = mag - intPart * p
+            String intStr := intPart INTO String
+            $? := out->append(intStr)
+            $? := out->append(NumericLimits.DECIMAL_POINT)
+            // zero-pad the fraction to exactly f digits
+            int32 fdigits = NumericLimits.INT32_ONE
+            int128 tmp = fracPart
+            WHILE (tmp >= NumericLimits.INT128_TEN) DO {
+                tmp = tmp ~/ NumericLimits.INT128_TEN
+                fdigits = fdigits + NumericLimits.INT32_ONE
+            }
+            int32 pad = f - fdigits
+            int32 z = NumericLimits.INT32_ZERO
+            WHILE (z < pad) DO {
+                $? := out->append(NumericLimits.DIGIT_ZERO)
+                z = z + NumericLimits.INT32_ONE
+            }
+            String fracStr := fracPart INTO String
+            $? := out->append(fracStr)
+        }
+        RETURN (out->toString())
+    }
+
+    /// decimal128 → ByteBuffer — the IEEE 754-2008 BID (Binary Integer Decimal)
+    /// 128-bit wire encoding, 16 bytes big-endian, TOTAL (every decimal128
+    /// encodes). Simple form only: the 34-digit coefficient (< 10^34 < 2^113)
+    /// always fits the 113-bit field, so the "11" combination branch (large
+    /// coefficient / Inf / NaN) is never produced. Layout: bit 127 = sign,
+    /// bits 126..113 = biased exponent (exponent + 6176), bits 112..0 = the
+    /// unsigned coefficient. The inverse is `ByteBuffer INTO decimal128`
+    /// (compiler-assembled via DecimalCodec.bidToParts). decimal128-design.md
+    /// §"IEEE BID wire codec".
+    OPERATOR INTO (FROM decimal128 v) RETURNS ByteBuffer {
+        int128 c = v.coefficient
+        boolean neg = FALSE
+        int128 mag = c
+        IF (c < NumericLimits.INT64_ZERO) {
+            neg = TRUE
+            mag = NumericLimits.INT128_ZERO - c
+        }
+        // split the (positive) 113-bit magnitude into 64-bit halves, the same
+        // shape Decimal128.hash() uses (no uint128 needed). magHi holds bits
+        // 112..64 (≤ 49 bits), magLo the low 64.
+        uint64 magLo = NumericUtilities.truncateToUint64(mag)
+        uint64 magHi = NumericUtilities.truncateToUint64(mag RSHIFT NumericLimits.HALF_WIDTH_BITS)
+        uint64 biased = NumericUtilities.toUint64(v.exponent + NumericLimits.DECIMAL128_EXPONENT_BIAS)
+        uint64 sBit = NumericLimits.UINT64_ZERO
+        IF (neg) {
+            sBit = NumericLimits.UINT64_ONE
+        }
+        uint64 hi = (sBit LSHIFT NumericLimits.DECIMAL128_SIGN_SHIFT) BOR (biased LSHIFT NumericLimits.DECIMAL128_EXPONENT_SHIFT) BOR magHi
+        uint64 lo = magLo
+        DynamicByteBuffer acc := CREATE DynamicByteBuffer()
+        FOR i = NumericLimits.INT64_ZERO UNTIL NumericLimits.BYTES_PER_HALF {
+            $? := acc->append((hi RSHIFT (NumericLimits.BITS_PER_BYTE * (NumericLimits.LAST_BYTE_INDEX - i))) BAND 0xFF)
+        }
+        FOR i = NumericLimits.INT64_ZERO UNTIL NumericLimits.BYTES_PER_HALF {
+            $? := acc->append((lo RSHIFT (NumericLimits.BITS_PER_BYTE * (NumericLimits.LAST_BYTE_INDEX - i))) BAND 0xFF)
+        }
+        RETURN (acc->toByteBuffer())
+    }
+
+    /// decimal128 → float64 — lossy, fallible. value = coefficient × 10^exponent
+    /// computed in float64 (binary can't hold most decimals exactly). Fails only
+    /// when the magnitude overflows float64 range (→ a non-finite result).
+    OPERATOR AS (FROM decimal128 v) RETURNS (float64 value | STATUS status) {
+        float64 result = v.coefficient INTO float64
+        int32 e = v.exponent
+        IF (e >= NumericLimits.INT64_ZERO) {
+            int32 k = NumericLimits.INT32_ZERO
+            WHILE (k < e) DO {
+                result = result * NumericLimits.FLOAT64_TEN
+                k = k + NumericLimits.INT32_ONE
+            }
+        }
+        ELSE {
+            int32 f = NumericLimits.INT32_ZERO - e
+            int32 k = NumericLimits.INT32_ZERO
+            WHILE (k < f) DO {
+                result = result / NumericLimits.FLOAT64_TEN
+                k = k + NumericLimits.INT32_ONE
+            }
+        }
+        float64 probe = result - result
+        IF (probe != NumericLimits.FLOAT64_ZERO) {
+            status = FAILURE("AS float64 from decimal128: value out of float64 range")
+            RETURN (status)
+        }
+        value = result
+        RETURN (value)
+    }
+
+    /// decimal128 → float32 — lossy, fallible. value = coefficient × 10^exponent
+    /// computed in float64, then narrowed into the float32 value slot. Overflow of
+    /// float32 yields ±inf, detected via the finiteness identity `(f − f) == 0`
+    /// (true for any finite f, false for ±inf / NaN) — no float32-max literal needed.
+    OPERATOR AS (FROM decimal128 v) RETURNS (float32 value | STATUS status) {
+        float64 result = v.coefficient INTO float64
+        int32 e = v.exponent
+        IF (e >= NumericLimits.INT64_ZERO) {
+            int32 k = NumericLimits.INT32_ZERO
+            WHILE (k < e) DO {
+                result = result * NumericLimits.FLOAT64_TEN
+                k = k + NumericLimits.INT32_ONE
+            }
+        }
+        ELSE {
+            int32 f = NumericLimits.INT32_ZERO - e
+            int32 k = NumericLimits.INT32_ZERO
+            WHILE (k < f) DO {
+                result = result / NumericLimits.FLOAT64_TEN
+                k = k + NumericLimits.INT32_ONE
+            }
+        }
+        // narrow into the value slot (the sanctioned narrowing site); overflow → ±inf
+        value = result
+        float32 probe = value - value
+        IF (probe == NumericLimits.FLOAT64_ZERO) {
+            RETURN (value)
+        }
+        status = FAILURE("AS float32 from decimal128: value out of float32 range")
+        RETURN (status)
+    }
+
+    /// decimal128 → int8 — fallible. Exact integer in [-128, 127], else FAILURE.
+    OPERATOR AS (FROM decimal128 v) RETURNS (int8 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT8_MIN) OR (iv > NumericLimits.INT8_MAX)) {
+            status = FAILURE("AS int8 from decimal128: out of int8 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → int16 — fallible. Exact integer in [-32768, 32767].
+    OPERATOR AS (FROM decimal128 v) RETURNS (int16 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT16_MIN) OR (iv > NumericLimits.INT16_MAX)) {
+            status = FAILURE("AS int16 from decimal128: out of int16 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → int32 — fallible. Exact integer in [-2147483648, 2147483647].
+    OPERATOR AS (FROM decimal128 v) RETURNS (int32 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT32_MIN) OR (iv > NumericLimits.INT32_MAX)) {
+            status = FAILURE("AS int32 from decimal128: out of int32 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → int64 — fallible. Exact integer in int64 range; a fractional
+    /// part or out-of-range → FAILURE. (int64-MIN literal is exact since the
+    /// unsigned-negate emit fix.)
+    OPERATOR AS (FROM decimal128 v) RETURNS (int64 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT64_MIN) OR (iv > NumericLimits.INT64_MAX)) {
+            status = FAILURE("AS int64 from decimal128: out of int64 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → uint8 — fallible. Exact integer in [0, 255].
+    OPERATOR AS (FROM decimal128 v) RETURNS (uint8 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT8_MAX)) {
+            status = FAILURE("AS uint8 from decimal128: out of uint8 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → uint16 — fallible. Exact integer in [0, 65535].
+    OPERATOR AS (FROM decimal128 v) RETURNS (uint16 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT16_MAX)) {
+            status = FAILURE("AS uint16 from decimal128: out of uint16 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → uint32 — fallible. Exact integer in [0, 4294967295].
+    OPERATOR AS (FROM decimal128 v) RETURNS (uint32 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT32_MAX)) {
+            status = FAILURE("AS uint32 from decimal128: out of uint32 range")
+            RETURN (status)
+        }
+        value = iv
+        RETURN (value)
+    }
+
+    /// decimal128 → uint64 — fallible. Exact non-negative integer ≤ 2^64−1.
+    OPERATOR AS (FROM decimal128 v) RETURNS (uint64 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF ((iv < NumericLimits.INT64_ZERO) OR (iv > NumericLimits.UINT64_MAX)) {
+            status = FAILURE("AS uint64 from decimal128: out of uint64 range")
+            RETURN (status)
+        }
+        value = NumericUtilities.truncateToUint64(iv)
+        RETURN (value)
+    }
+
+    /// decimal128 → int128 — fallible (lossy: a fractional part is rejected).
+    /// exactScaledInt128 yields the exact integer or FAILS (non-integral /
+    /// beyond int128); no further range check — the result is already int128.
+    OPERATOR AS (FROM decimal128 v) RETURNS (int128 value | STATUS status) {
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            value = $RETURNED
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// decimal128 → uint128 — fallible. Exact non-negative integer. The int128
+    /// (≥ 0, ≤ int128 max < uint128 max) is rebuilt into uint128 from its 64-bit
+    /// halves via the registered uint64→uint128 widen (no int128→uint128 operator).
+    OPERATOR AS (FROM decimal128 v) RETURNS (uint128 value | STATUS status) {
+        int128 iv = NumericLimits.INT128_ZERO
+        IF (NumericUtilities.exactScaledInt128(v.coefficient, v.exponent)) {
+            iv = $RETURNED
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+        IF (iv < NumericLimits.INT64_ZERO) {
+            status = FAILURE("AS uint128 from decimal128: negative value")
+            RETURN (status)
+        }
+        uint64 lo = NumericUtilities.truncateToUint64(iv)
+        uint64 hi = NumericUtilities.truncateToUint64(iv RSHIFT NumericLimits.HALF_WIDTH_BITS)
+        value = ((hi INTO uint128) LSHIFT NumericLimits.HALF_WIDTH_BITS) BOR (lo INTO uint128)
+        RETURN (value)
+    }
+
+    /// decimal128 → number — lossy, fallible (Bug #268; completes the
+    /// number ↔ decimal128 interop). An integral value in int64 range becomes an
+    /// exact integer `number`; otherwise it projects onto the float64 arm (lossy —
+    /// `number` cannot hold most decimals exactly), failing only when the magnitude
+    /// overflows float64. Routes through the existing decimal128 AS int64 / AS
+    /// float64 operators; the bare int64/float64 result widens into `number`.
+    OPERATOR AS (FROM decimal128 v) RETURNS (number value | STATUS status) {
+        IF (v AS int64) THEN {
+            int64 iv = $RETURNED
+            value = iv
+            RETURN (value)
+        }
+        IF (v AS float64) THEN {
+            float64 fv = $RETURNED
+            value = fv
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// decimal128 → complex — lossy, fallible; the longest rung in the ring, and
+    /// the whole of it is a delegation. A decimal is a complex on the real axis
+    /// with a zero imaginary part, so this is `decimal128 AS number` followed by
+    /// the number→complex widen: the first step carries every bit of the loss
+    /// (`number` cannot hold most decimals exactly) and the second carries none,
+    /// which is why the composite keeps `AS` and fails exactly where the number
+    /// step fails — when the magnitude overflows float64. `value = re` IS the
+    /// widen (`primitives.widens_to`: any int*/float*/number source lands on the
+    /// real axis with a synthesized zero imaginary part), so no arithmetic is
+    /// written here and none can drift from the direct `complex c = n` form.
+    OPERATOR AS (FROM decimal128 v) RETURNS (complex value | STATUS status) {
+        IF (v AS number) THEN {
+            number re = $RETURNED
+            value = re
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+}

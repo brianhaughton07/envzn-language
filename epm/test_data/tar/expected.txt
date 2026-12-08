@@ -1,0 +1,41 @@
+# format
+tar: wrote SCRATCH/a.tar.gz
+exit=0
+d 0755 0 0 '' '' 1700000000 0 hello-tree
+d 0755 0 0 '' '' 1700000000 0 hello-tree/bin
+f 0755 0 0 '' '' 1700000000 18 hello-tree/bin/run.sh
+f 0644 0 0 '' '' 1700000000 512 hello-tree/block.bin
+f 0644 0 0 '' '' 1700000000 1 hello-tree/café.txt
+d 0755 0 0 '' '' 1700000000 0 hello-tree/empty
+d 0755 0 0 '' '' 1700000000 0 hello-tree/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp
+f 0644 0 0 '' '' 1700000000 2 hello-tree/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp/qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq.txt
+d 0755 0 0 '' '' 1700000000 0 hello-tree/share
+d 0755 0 0 '' '' 1700000000 0 hello-tree/share/doc
+f 0644 0 0 '' '' 1700000000 6 hello-tree/share/doc/README.md
+f 0644 0 0 '' '' 1700000000 0 hello-tree/zero
+ustar magic: all headers
+record: multiple of 10240
+# bsdtar extracts the tree unchanged
+extract: identical
+# deterministic
+second run byte-equal: yes
+after touch + umask 077 byte-equal: yes
+another mtime byte-equal: NO
+SOURCE_DATE_EPOCH unset, mtimes: [0]
+gzip header: flags 0 mtime 0
+no .tar left beside it: yes
+# refusals
+tar: FAILED — TarWriter: too long for ustar's 100-byte name and 155-byte prefix: 'long-tree/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
+exit=1 left: 0
+tar: FAILED — TarWriter: neither a file nor a directory: 'fifo-tree/pipe'
+exit=1 left: 0
+tar: FAILED — TarWriter: larger than ustar's 8 GiB limit: 'big-tree/huge'
+exit=1 left: 0
+tar: FAILED — TarWriter: the archive must end in .tar.gz: 'SCRATCH/r.tar'
+exit=1 left: 0
+tar: FAILED — TarWriter: not a directory: 'SCRATCH/nosuch'
+exit=1 left: 0
+epm selftest tar: usage: epm selftest tar <dir> <out.tar.gz>
+exit=2 left: 0
+epm selftest tar: SOURCE_DATE_EPOCH 'soon' is not a whole number of seconds
+exit=2 left: 0

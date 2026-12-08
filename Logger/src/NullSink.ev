@@ -1,0 +1,31 @@
+// NullSink.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Discards every record. Three uses: disable logging, stub a sink in tests, and
+// terminate a MultiplexSink cons-cell. isEnabled is always FALSE (nothing is
+// enabled); the I/O methods are no-op SUCCESS so a terminator never degrades a
+// fan-out's aggregated STATUS. emit/flush/close are MODIFY only to satisfy LogSink.
+CLASS NullSink IMPLEMENTS LogSink {
+    INIT() { }
+
+    METHOD isEnabled(LogLevel level) RETURNS boolean {
+        RETURN (FALSE)
+    }
+
+    MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD flush() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD close() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+}

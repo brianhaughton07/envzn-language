@@ -1,0 +1,15 @@
+{
+  "name": "fxConflictB",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "pcre2",
+      "link": "library",
+      "form": "static",
+      "libraries": ["pcre2-8"],
+      "headers": ["pcre2.h"]
+    }
+  ]
+}

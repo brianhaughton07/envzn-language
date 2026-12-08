@@ -1,0 +1,33 @@
+// CloseHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+
+// Answers 200 "bye" and asks for the connection to end (Connection: close),
+// so the client's next request has to open a new one.
+CLASS CloseHandler IMPLEMENTS RequestHandler {
+    INIT() { }
+
+    // 200 "bye" with Connection: close.
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        resp->addHeader("Connection", "close")
+        String text = "bye"
+        ByteBuffer body := text INTO ByteBuffer
+        resp->setBody(body)
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE CloseHandler()
+        RETURN (c)
+    }
+}

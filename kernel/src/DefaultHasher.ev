@@ -1,0 +1,92 @@
+/*
+ DefaultHasher.ev — the kernel's universal Hasher OF K.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// DefaultHasher implements `Hasher OF K` (Hasher.ev) for every legal key type in one
+/// class. A Dictionary / Set constructed without an explicit hasher
+/// CREATEs one of these.
+///
+/// TWO HASHING PATHS, selected at compile time on K's kind:
+///
+///   - K IMPLEMENTS Hashable (String + user classes that declare it):
+///     delegate to the key's own `hash()`. The `WHEN K IMPLEMENTS Hashable`
+///     gate narrows K to a class, so `key->hash()` reaches THROUGH the
+///     `_ev_unique<K>` handle to the real method. (A bare ELSE would not
+///     narrow, and `key->hash()` would hit the handle, which has no
+///     `hash()` member — this is why the class path MUST be guarded.)
+///
+///   - everything else (numeric primitives + `char`): FNV-1a mix of the
+///     value reduced to a uint64, then FNV-1a mixed. That reduction is a
+///     WIDENING for integers and `char` (exact — a char widens its code
+///     point) but it must NOT be one for a float: widening truncates the
+///     mantissa, so distinct values would collide. A float therefore takes
+///     its own arm and is hashed over its exact binary64 BITS, with -0.0
+///     folded onto 0.0 so that IEEE-equal keys hash alike
+///     (`NumericUtilities.floatHashBits`).
+///     Primitives are NOT `IMPLEMENTS Hashable` (they are Hashable at the
+///     type level only — there is no callable `.hash()`), so they fall to
+///     this branch correctly.
+///
+/// Note: a specific-width gate like `WHEN K IS float64` is illegal —
+/// E1104 only admits `IS PRIMITIVE` / `IS Numeric` / `IS <class>` /
+/// `IS <group>` as kinds, not individual primitive widths. Hence
+/// `WHEN K IS Floating`, a GROUP over both float widths (interfaces.ev),
+/// which is admitted where a bare width is not.
+///
+/// See: Hasher.ev (the interface), HashConstants.ev (FNV-1a constants),
+/// interfaces.ev → Hashable.
+
+/// DefaultHasher OF K — universal kernel hasher. Delegates to the key's
+/// own `hash()` when K is Hashable (String, user classes); FNV-mixes the
+/// widened value for numeric / char keys.
+TEMPLATE: GIVEN TYPE K IS (CLASS AND Hashable), HashKey:
+CLASS DefaultHasher[K] IMPLEMENTS Hasher OF K {
+
+    INIT() { }
+
+    /// Hasher EXTENDS Cloneable — every dictionary DUPLICATEs its hasher when
+    /// cloned (gh #505). Stateless, so a fresh instance
+    /// is an exact copy.
+    METHOD clone() RETURNS DefaultHasher[K] {
+        DefaultHasher[K] fresh := CREATE DefaultHasher[K]()
+        RETURN (fresh)
+    }
+
+    METHOD hash(REFERENCE K key) RETURNS uint64 {
+        WHEN K IMPLEMENTS Hashable {
+            // String + user classes — reach through the handle to the
+            // type's own hash(). The WHEN narrows K so this resolves.
+            RETURN (key->hash())
+        }
+        ELSE {
+            WHEN K IS Floating {
+                // A float is NOT widened into a word — that discards mantissa
+                // bits and collides distinct values. Take its exact binary64
+                // encoding instead, with -0.0 folded onto 0.0 so equal keys
+                // hash alike. See NumericUtilities.floatHashBits.
+                float64 d = key
+                RETURN (.mix(NumericUtilities.floatHashBits(d)))
+            }
+            ELSE {
+                // Integer primitives, char and binary: the key's hash word,
+                // `#key` — its value mod 2^64.
+                uint64 v = #key
+                RETURN (.mix(v))
+            }
+        }
+    }
+
+    /// FNV-1a over a single word — the one mixing step both value arms share.
+    PRIVATE METHOD mix(uint64 v) RETURNS uint64 {
+        uint64 acc = HashConstants.FNV_OFFSET_BASIS_64
+        acc = acc BXOR v
+        acc = acc &* HashConstants.FNV_PRIME_64
+        RETURN (acc)
+    }
+}

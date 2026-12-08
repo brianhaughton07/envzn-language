@@ -1,0 +1,321 @@
+// ServerTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::Connection
+ALIAS Networking::ServerControl
+
+// The server core end to end over loopback. Each test runs a RunServerJob (a
+// ProtocolServer with EchoFactory and RecordingHooks) on its own one-worker
+// pool, waits for the bound port, makes its claim as a client on this thread,
+// then requests the stop and awaits the pool (X7).
+//
+// Every wait has a deadline (bound, active, rejected, stopped: 2 s; the
+// server returning: 3 s), so a server that never binds or never stops fails
+// the test with a line saying so instead of hanging the suite.
+CLASS ServerTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("Server: serving")
+        testPlainRoundTrip(r)
+        testTlsRoundTrip(r)
+        testEightClientsAreServedAtOnce(r)
+        testAdmitRefusalClosesTheConnection(r)
+        testAFullQueueRejectsAndCounts(r)
+        r->beginSection("Server: stopping")
+        testStopReturnsWithinOnePoll(r)
+        testNewConnectionsAreRefusedAfterStop(r)
+        testAnInFlightRequestFinishesDuringTheDrain(r)
+        testHooksRunInOrder(r)
+    }
+
+    // ── the server's lifetime ────────────────────────────────────────────
+
+    // The port once the server has bound one (≤ 2 s), or 0 when it never did.
+    // The job is submitted in each test, not here: a RunServerJob holds a
+    // SHARED MUTABLE REFERENCE to the control and the log, and through a
+    // helper's parameter they would only be guaranteed for the call (E3048).
+    METHOD boundPort(REFERENCE ServerControl control) RETURNS int32 {
+        IF waitUntilBound(control) THEN { RETURN (control->port()) }
+        RETURN (0)
+    }
+
+    // TRUE when the server bound; otherwise records why the claim was not tried.
+    METHOD bound(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String claim, int32 port) RETURNS boolean {
+        IF port > 0 THEN { RETURN (TRUE) }
+        r->fail(claim, "the server never bound a port (2 s)")
+        RETURN (FALSE)
+    }
+
+    // Requests the stop, waits for run() to return, then awaits the pool.
+    METHOD finish(MUTABLE REFERENCE evTest::TestRunner r, MUTABLE REFERENCE WorkerPool pool, REFERENCE ServerControl control, REFERENCE HookLog log) {
+        control->requestStop()
+        IF NOT waitUntilFinished(log) THEN {
+            r->fail("the server returns within 3 s of a stop", "still running; awaiting the pool")
+        }
+        pool->awaitIdle()
+        pool->shutdown()
+    }
+
+    // ── bounded waits ────────────────────────────────────────────────────
+
+    // Each wait below polls up to its bound (2 s, or 3 s for the job to
+    // finish) and returns whether the condition came true, so a broken
+    // server fails its claim instead of hanging the suite.
+    METHOD waitUntilBound(REFERENCE ServerControl control) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->port() == 0) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->port() > 0)
+    }
+
+    // TRUE once n connections are being served.
+    METHOD waitUntilActive(REFERENCE ServerControl control, int64 n) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->activeCount() < n) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->activeCount() >= n)
+    }
+
+    // TRUE once the server has turned a connection away.
+    METHOD waitUntilRejected(REFERENCE ServerControl control) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->rejectedCount() == 0) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->rejectedCount() > 0)
+    }
+
+    // TRUE once onStop has run.
+    METHOD waitUntilStopped(REFERENCE HookLog log) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (log->stopCount() == 0) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(2) }
+        RETURN (log->stopCount() > 0)
+    }
+
+    // TRUE once the job reports run() returned (3 s).
+    METHOD waitUntilFinished(REFERENCE HookLog log) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (NOT log->finished()) AND (clock->elapsedNanos() < 3000000000) DO { Posix.sleepMillis(5) }
+        RETURN (log->finished())
+    }
+
+    // ── serving ──────────────────────────────────────────────────────────
+
+    METHOD testPlainRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "a plain server echoes hello", port) THEN {
+            r->expectString("a plain server echoes hello", plainHello(port), "hello")
+        }
+        finish(r, pool, control, log)
+    }
+
+    // "hello" sent and read back on a fresh plain connection, or why not.
+    METHOD plainHello(int32 port) RETURNS String {
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            RETURN (TestClient.exchange(c, "hello"))
+        }
+        ELSE { RETURN ($ERR_MESSAGE) }
+    }
+
+    METHOD testTlsRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(TRUE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "a TLS server echoes hello", port) THEN {
+            r->expectString("a TLS server echoes hello", tlsHello(port), "hello")
+        }
+        finish(r, pool, control, log)
+    }
+
+    // "hello" sent and read back on a fresh TLS connection, or why not.
+    METHOD tlsHello(int32 port) RETURNS String {
+        IF TestClient.secure(port) THEN {
+            Connection c := $RETURNED
+            String back := TestClient.exchange(c, "hello")
+            c->shutdown()
+            RETURN (back)
+        }
+        ELSE { RETURN ($ERR_MESSAGE) }
+    }
+
+    METHOD testEightClientsAreServedAtOnce(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "eight clients are served at once", port) THEN {
+            r->expectInt("all eight connections echo", holdOpen(r, port, 8, control), 8)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // Opens `remaining` connections, one per level, so all of them are open
+    // at the deepest level (where the active count is checked) before any
+    // sends; each level then echoes on its own connection on the way back
+    // up. The number that echoed.
+    METHOD holdOpen(MUTABLE REFERENCE evTest::TestRunner r, int32 port, int32 remaining, REFERENCE ServerControl control) RETURNS int32 {
+        IF remaining == 0 THEN {
+            r->expectBool("eight connections are active at once", waitUntilActive(control, 8), TRUE)
+            RETURN (0)
+        }
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            int32 echoed = holdOpen(r, port, remaining - 1, control)
+            String back := TestClient.exchange(c, "hello")
+            IF back->equals("hello") THEN { echoed = echoed + 1 }
+            RETURN (echoed)
+        }
+        ELSE {
+            r->fail("every client connects", $ERR_MESSAGE)
+            RETURN (0)
+        }
+    }
+
+    METHOD testAdmitRefusalClosesTheConnection(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        log->setRefuseAll(TRUE)
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "a refused connection is closed", port) THEN {
+            String got := plainHello(port)
+            boolean closed = got->isEmpty() OR got->startsWith("receive failed") OR got->startsWith("send failed")
+            r->expectBool("a refused connection is closed (EOF or a failed read)", closed, TRUE)
+            r->expectInt("a refused connection is never served", control->servedCount(), 0)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // One worker and a queue of one: the first "hold" keeps the worker, the
+    // second waits in the queue, and the third has nowhere to go.
+    METHOD testAFullQueueRejectsAndCounts(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 1, 1, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "a full queue rejects", port) THEN {
+            holdSaying(r, port, 3, control)
+            r->expectBool("onRejected heard the rejection", log->rejectedCount() >= 1, TRUE)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // Opens `remaining` connections that each say "hold", keeping every one
+    // open while the deepest level waits for the rejection.
+    METHOD holdSaying(MUTABLE REFERENCE evTest::TestRunner r, int32 port, int32 remaining, REFERENCE ServerControl control) {
+        IF remaining == 0 THEN {
+            r->expectBool("a full queue rejects a connection and counts it", waitUntilRejected(control), TRUE)
+            RETURN
+        }
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            $? := TestClient.say(c, "hold")
+            holdSaying(r, port, remaining - 1, control)
+        }
+        ELSE { r->fail("every client connects", $ERR_MESSAGE) }
+    }
+
+    // ── stopping ─────────────────────────────────────────────────────────
+
+    METHOD testStopReturnsWithinOnePoll(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "a stop is seen within one poll", port) THEN {
+            int64 asked = log->nowNanos()
+            control->requestStop()
+            IF waitUntilStopped(log) THEN {
+                int64 millis = (log->stopNanos() - asked) / 1000000
+                String claim := ("onStop runs within 250 ms of the stop (took $1 ms)")->format(millis)
+                r->expectBool(claim, millis < 250, TRUE)
+            }
+            ELSE { r->fail("onStop runs within 250 ms of the stop", "onStop never ran (2 s)") }
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testNewConnectionsAreRefusedAfterStop(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "a stopped server refuses connections", port) THEN {
+            control->requestStop()
+            r->expectBool("onStop runs after the stop", waitUntilStopped(log), TRUE)
+            IF Posix.connectTo("127.0.0.1", port, 1000) THEN {
+                int32 fd := $RETURNED
+                Posix.closeFd(fd)
+                r->fail("a connection after the stop is refused", "it connected")
+            }
+            ELSE {
+                String why := $ERR_MESSAGE
+                r->expectBool("a connection after the stop is refused", why->contains("efused"), TRUE)
+            }
+        }
+        finish(r, pool, control, log)
+    }
+
+    METHOD testAnInFlightRequestFinishesDuringTheDrain(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "an in-flight request finishes during the drain", port) THEN {
+            slowClient(r, port, control)
+        }
+        finish(r, pool, control, log)
+    }
+
+    // Waits until the server is serving this connection, so the stop cannot
+    // overtake the accept, then sends "slow" (a 300 ms reply) and stops at once.
+    METHOD slowClient(MUTABLE REFERENCE evTest::TestRunner r, int32 port, REFERENCE ServerControl control) {
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            r->expectBool("the connection is being served", waitUntilActive(control, 1), TRUE)
+            $? := TestClient.say(c, "slow")
+            control->requestStop()
+            r->expectString("the in-flight request still gets its reply", TestClient.hear(c), "slow")
+            r->expectBool("and the server is draining", control->isDraining(), TRUE)
+        }
+        ELSE { r->fail("an in-flight request finishes during the drain", $ERR_MESSAGE) }
+    }
+
+    METHOD testHooksRunInOrder(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = boundPort(control)
+        IF bound(r, "the hooks run in order", port) THEN {
+            control->requestStop()
+            r->expectBool("onStop runs after the stop", waitUntilStopped(log), TRUE)
+            r->expectInt("onStart runs once", log->startCount(), 1)
+            r->expectInt("onStop runs once", log->stopCount(), 1)
+            r->expectBool("onStart runs before onStop", log->startedBeforeStopped(), TRUE)
+            r->expectInt("onStart is given the bound port", log->startPort(), port)
+        }
+        finish(r, pool, control, log)
+    }
+}

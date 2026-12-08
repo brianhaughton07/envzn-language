@@ -1,0 +1,153 @@
+// SignalWatcherTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::Connection
+ALIAS Networking::ServerControl
+ALIAS Networking::SignalWatcher
+ALIAS Networking::Signals
+
+// Graceful shutdown (design §5, X9). Main.start blocked SIGTERM and SIGINT
+// before any thread existed, so every thread has them masked and a signal
+// this process sends itself stays pending until a watcher's sigwait takes
+// it: the process is never killed, and each test raises exactly the one
+// signal its watcher consumes.
+//
+// Every wait has a deadline: the stop being seen and the watcher's pool
+// joining (500 ms), the server binding (2 s), the server returning (3 s).
+// A watcher that never woke is woken with Signals.wake() before its pool is
+// awaited, so a failure is reported instead of hanging the suite.
+CLASS SignalWatcherTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("SignalWatcher")
+        testATerminationSignalRequestsStop(r)
+        testWakeEndsAWaitingWatcher(r)
+        testAServerStoppedBySignalDrains(r)
+    }
+
+    // The process signals itself; the watcher turns it into a stop request and ends.
+    METHOD testATerminationSignalRequestsStop(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        WorkerPool watcher := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := watcher->submit(CREATE SignalWatcher(control))
+        Posix.raiseTerminate()
+        boolean seen = waitUntilStopRequested(control)
+        r->expectBool("SIGTERM requests the stop within 500 ms", seen, TRUE)
+        IF NOT seen THEN { Signals.wake() }
+        watcher->awaitIdle()
+        watcher->shutdown()
+        r->expectBool("the watcher ended and the process is still alive", TRUE, TRUE)
+    }
+
+    // A normal stop: wake() returns a watcher still waiting, and its pool joins.
+    METHOD testWakeEndsAWaitingWatcher(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        WorkerPool watcher := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := watcher->submit(CREATE SignalWatcher(control))
+        // Let the watcher reach sigwait first; a wake sent before it would
+        // stay pending and be taken all the same.
+        Posix.sleepMillis(20)
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Signals.wake()
+        r->expectBool("wake() is seen as a stop within 500 ms", waitUntilStopRequested(control), TRUE)
+        watcher->awaitIdle()
+        watcher->shutdown()
+        int64 joinedMillis = clock->elapsedNanos() / 1000000
+        r->expectBool(("the watcher's pool joins within 500 ms ($1 ms)")->format(joinedMillis), joinedMillis < 500, TRUE)
+    }
+
+    // A server and a watcher share one control: SIGTERM mid-request lets the
+    // request finish, then the server refuses new connections.
+    METHOD testAServerStoppedBySignalDrains(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool server := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := server->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        WorkerPool watcher := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := watcher->submit(CREATE SignalWatcher(control))
+        int32 port = boundPort(control)
+        IF port > 0 THEN {
+            signalMidRequest(r, port, control)
+            r->expectBool("the server returns within 3 s of the signal", waitUntilFinished(log), TRUE)
+            expectRefused(r, port)
+        }
+        ELSE { r->fail("a server stopped by a signal drains", "the server never bound a port (2 s)") }
+        IF NOT control->stopRequested() THEN {
+            control->requestStop()
+            Signals.wake()
+        }
+        server->awaitIdle()
+        server->shutdown()
+        watcher->awaitIdle()
+        watcher->shutdown()
+    }
+
+    // "slow" is in flight (EchoProtocol sleeps 300 ms) when SIGTERM arrives; its reply still comes.
+    METHOD signalMidRequest(MUTABLE REFERENCE evTest::TestRunner r, int32 port, REFERENCE ServerControl control) {
+        IF TestClient.plain(port) THEN {
+            Connection c := $RETURNED
+            r->expectBool("the connection is being served", waitUntilActive(control), TRUE)
+            $? := TestClient.say(c, "slow")
+            Posix.raiseTerminate()
+            r->expectString("the in-flight request still gets its reply", TestClient.hear(c), "slow")
+            r->expectBool("the signal requested the stop", control->stopRequested(), TRUE)
+        }
+        ELSE { r->fail("a server stopped by a signal drains", $ERR_MESSAGE) }
+    }
+
+    // Claims that a connect to port is refused — the listener is closed.
+    METHOD expectRefused(MUTABLE REFERENCE evTest::TestRunner r, int32 port) {
+        IF Posix.connectTo("127.0.0.1", port, 1000) THEN {
+            int32 fd := $RETURNED
+            Posix.closeFd(fd)
+            r->fail("a connection after the signal is refused", "it connected")
+        }
+        ELSE {
+            String why := $ERR_MESSAGE
+            r->expectBool("a connection after the signal is refused", why->contains("efused"), TRUE)
+        }
+    }
+
+    // ── bounded waits ────────────────────────────────────────────────────
+
+    // Waits up to 500 ms for the signal to turn into a stop request.
+    METHOD waitUntilStopRequested(REFERENCE ServerControl control) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (NOT control->stopRequested()) AND (clock->elapsedNanos() < 500000000) DO { Posix.sleepMillis(2) }
+        RETURN (control->stopRequested())
+    }
+
+    // The port the server bound, waiting up to 2 s for run() to bind it; 0 if
+    // it never did.
+    METHOD boundPort(REFERENCE ServerControl control) RETURNS int32 {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->port() == 0) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->port())
+    }
+
+    // Waits up to 2 s until a connection is being served; TRUE if one is.
+    METHOD waitUntilActive(REFERENCE ServerControl control) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (control->activeCount() < 1) AND (clock->elapsedNanos() < 2000000000) DO { Posix.sleepMillis(5) }
+        RETURN (control->activeCount() >= 1)
+    }
+
+    // Waits up to 3 s for the job to report run() returned; TRUE if it did.
+    METHOD waitUntilFinished(REFERENCE HookLog log) RETURNS boolean {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        WHILE (NOT log->finished()) AND (clock->elapsedNanos() < 3000000000) DO { Posix.sleepMillis(5) }
+        RETURN (log->finished())
+    }
+}

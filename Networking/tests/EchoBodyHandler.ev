@@ -1,0 +1,29 @@
+// EchoBodyHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+
+// Answers 200 with the request's own body (POST /echo).
+CLASS EchoBodyHandler IMPLEMENTS RequestHandler {
+    INIT() { }
+
+    // 200 with r's body.
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        resp->setBody(r->getBody())
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE EchoBodyHandler()
+        RETURN (c)
+    }
+}

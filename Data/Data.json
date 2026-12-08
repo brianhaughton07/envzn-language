@@ -1,0 +1,15 @@
+{
+  "name": "Data",
+  "version": "2.1.4+5d",
+  "target": "shared_library",
+  "dependencies": [
+    {
+      "name": "mda",
+      "path": "../mda"
+    },
+    {
+      "name": "Regex",
+      "path": "../Regex"
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+/*
+ BinaryWord.ev — a borrowed, value-copied window onto a run of bytes.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// A BORROWED window onto a run of bytes: the array, where the run starts, and
+/// how long it is. Value-copied and inline — copying a `BinaryWord` copies three
+/// machine words, never the bytes.
+///
+/// WHY IT EXISTS. A byte-keyed dictionary stores every key end-to-end in one
+/// pool and remembers each key as an (offset, length) pair, because that is what
+/// makes it fast: one allocation for all the keys instead of one per key. But a
+/// key so stored is not a value the language can hand back — `binary` is a
+/// single byte, and an iterator yielding bytes cannot say where one key ends and
+/// the next begins. `BinaryWord` is that missing value: the pair the dictionary
+/// already holds, given a type.
+///
+/// It BORROWS. The bytes belong to whatever pool the window was opened on, and
+/// a `BinaryWord` is valid exactly as long as that pool is. It is the byte-axis
+/// sibling of `StringView`/`ByteBufferView`, and differs from them in being a
+/// VALUE class: a view is an object reached through a handle, while a word is
+/// copied inline, which is what lets an iterator yield one per step without
+/// allocating.
+VALUE CLASS BinaryWord IMPLEMENTS Cloneable,
+                                  Hashable,
+                                  Equatable OF BinaryWord,
+                                  Comparable OF BinaryWord {
+
+    /// FNV-1a over the window's bytes. Named constants live in HashConstants —
+    /// this is the ordinary 64-bit FNV-1a, not a keyed hash: a dictionary that
+    /// needs DoS resistance supplies its own `Hasher` and does not call this.
+    PRIVATE REFERENCE binary[] source
+    PRIVATE int64 start
+    PRIVATE int64 span
+
+    INIT(REFERENCE binary[] src, int64 off, int64 len) {
+        .source =@ src
+        .start = off
+        .span = len
+    }
+
+    /// Bytes in the window.
+    METHOD length() RETURNS int64 {
+        RETURN (.span)
+    }
+
+    /// Where the window opens in the underlying pool. A caller holding the pool
+    /// can use this with `length()` to reach the bytes directly — which is how
+    /// the slice fast paths avoid going through the window at all.
+    METHOD offset() RETURNS int64 {
+        RETURN (.start)
+    }
+
+    /// The byte at `i` within the window, or FAILURE when `i` is outside it.
+    METHOD at(int64 i) RETURNS (binary value | STATUS status) {
+        IF (i < 0) OR (i >= .span) THEN {
+            status = FAILURE("BinaryWord.at: index out of range")
+            RETURN (status)
+        }
+        value = .source[.start + i]
+        RETURN (value)
+    }
+
+    METHOD clone() RETURNS BinaryWord {
+        BinaryWord result := CREATE BinaryWord(.source, .start, .span)
+        RETURN (result)
+    }
+
+    METHOD hash() RETURNS uint64 {
+        uint64 h = HashConstants.FNV_OFFSET_BASIS_64
+        int64 i = 0
+        WHILE i < .span DO {
+            h = (h BXOR (.source[.start + i] INTO uint64)) &* HashConstants.FNV_PRIME_64
+            i = i + 1
+        }
+        RETURN (h)
+    }
+
+    /// Equal when the windows hold the same bytes — not when they name the same
+    /// place. Two words over different pools are equal if their bytes match.
+    METHOD equals(REFERENCE BinaryWord other) RETURNS boolean {
+        boolean result = FALSE
+        IF .span == other->length() THEN {
+            result = (System->memoryCompare(.source, .start,
+                                            other->pool(), other->offset(),
+                                            .span) == 0)
+        }
+        RETURN (result)
+    }
+
+    /// Lexicographic by bytes, shorter-is-less on a shared prefix — the order a
+    /// byte-keyed tree needs to stay total.
+    METHOD isLessThan(REFERENCE BinaryWord other) RETURNS boolean {
+        int64 n = .span
+        IF other->length() < n THEN {
+            n = other->length()
+        }
+        int32 c = System->memoryCompare(.source, .start,
+                                        other->pool(), other->offset(), n)
+        boolean result = FALSE
+        IF c < 0 THEN {
+            result = TRUE
+        }
+        IF c == 0 THEN {
+            result = (.span < other->length())
+        }
+        RETURN (result)
+    }
+
+    /// The pool the window borrows from. INTERNAL: it exists so a sibling word
+    /// can be compared without copying, not as a public handle to the bytes.
+    INTERNAL METHOD pool() RETURNS REFERENCE binary[] {
+        RETURN (.source)
+    }
+}

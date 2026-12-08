@@ -1,0 +1,21 @@
+{
+  "name": "fxBadShape",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "pcre2",
+      "link": "library",
+      "form": "shared",
+      "libraries": ["pcre2-8"]
+    },
+    {
+      "package": "mystery",
+      "link": "sorcery",
+      "libraries": ["mystery"],
+      "headers": ["mystery.h"]
+    }
+  ]
+}

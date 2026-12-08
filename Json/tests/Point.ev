@@ -1,0 +1,37 @@
+// Point.ev — a type the serde tests use, from smokes_archived/serdeComplexSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3E — a `complex` travels as a {"re","im"} PAIR OBJECT: its two `number`
+// components serialize as JSON numbers and reconstruct through the SAME
+// construction the `real + coeff im` literal lowers to (never a `.ev` CREATE).
+// The int-vs-float subtype of each component survives the round trip.
+CLASS Point IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String label
+    INTERNAL complex value
+
+    INIT() { }
+
+    INIT(REFERENCE String l, complex v) {
+        .label := DUPLICATE l
+        .value = v
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    METHOD getLabel() RETURNS String {
+        RETURN (.label)
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

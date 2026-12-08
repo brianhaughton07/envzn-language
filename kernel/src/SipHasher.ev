@@ -1,0 +1,201 @@
+/*
+ SipHasher.ev — a DoS-resistant Hasher OF K backed by SipHash-2-4-64. Keyed by
+ a process-global 16-byte secret (EV_siphash_native.hpp, seeded once from
+ OS entropy), so an attacker cannot predict bucket distribution
+ (hash-flooding defense). The default hasher inside ProHashDictionary;
+ opt-in elsewhere as `Dictionary[K, V, SipHasher[K]]` / `Set[V, SipHasher[V]]`.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_siphash_key0() RETURNS uint64
+FOREIGN BIND ev_siphash_key1() RETURNS uint64
+
+
+/// A DoS-resistant Hasher OF K backed by SipHash-2-4-64. Keyed by a process-global 16-byte secret (EV_siphash_native.hpp, seeded once from OS entropy), so an attacker cannot predict bucket distribution (hash-flooding defense). The default hasher inside ProHashDictionary; opt-in elsewhere as `Dictionary[K, V, SipHasher[K]]` / `Set[V, SipHasher[V]]`.
+///
+/// hash() — the 64-bit SipHash-2-4 digest. (Formerly this class also exposed a
+/// 128-bit digest; the 128-bit half was removed because nothing consumed it —
+/// ProHashDictionary stores and keys on the low 64 bits — so computing it was
+/// pure waste. See benchmarks/s04_dict/envzn_siphash_opt for the measurement.)
+///
+/// A String key is absorbed as its raw UTF-8 bytes (via a ByteBuffer). A
+/// primitive key is absorbed as the eight bytes of its widened value, mirroring
+/// DefaultHasher's primitive path.
+TEMPLATE: GIVEN TYPE K IS (CLASS AND Hashable), HashKey:
+CLASS SipHasher[K] IMPLEMENTS Hasher OF K {
+
+    /// SipHash-2-4 packs the message length, mod 256, into the top byte of the
+    /// final block (Aumasson & Bernstein §2.1). The modulus is the byte's
+    /// range — it is what "the length byte" means, not a parameter.
+    PRIVATE CONSTANT int64 LENGTH_BYTE_MODULUS = 256
+    INTERNAL uint64 k0
+    INTERNAL uint64 k1
+    INTERNAL SipVariant variant
+
+    /// The DEFAULT — canonical SipHash-2-4, keyed from OS entropy.
+    INIT() {
+        .k0 = FOREIGN::ev_siphash_key0()
+        .k1 = FOREIGN::ev_siphash_key1()
+        .variant = SipVariant.STRONG_2_4
+    }
+
+    /// Opt in to the SipHash-1-3 round schedule (a third fewer rounds; the schedule Rust
+    /// ships). Still keyed from OS entropy. 1-3 is a WEAKER PRF than 2-4 — choosing it is
+    /// a security decision, not a performance one. See SipVariant.
+    INIT(SipVariant v) {
+        .k0 = FOREIGN::ev_siphash_key0()
+        .k1 = FOREIGN::ev_siphash_key1()
+        .variant = v
+    }
+
+    /// Adopt an explicit key — used by clone(), and available when a caller needs a
+    /// REPRODUCIBLE digest (a fixed key hashes deterministically across runs).
+    INIT(uint64 key0, uint64 key1) {
+        .k0 = key0
+        .k1 = key1
+        .variant = SipVariant.STRONG_2_4
+    }
+
+    INIT(uint64 key0, uint64 key1, SipVariant v) {
+        .k0 = key0
+        .k1 = key1
+        .variant = v
+    }
+
+    /// Hasher EXTENDS Cloneable — every dictionary DUPLICATEs its hasher when
+    /// cloned (gh #505). The clone MUST carry the SAME
+    /// key AND the same variant: re-seeding (or re-scheduling) here would make the clone
+    /// disagree with the entries the cloned dictionary copied over, and every lookup in
+    /// the copy would miss.
+    METHOD clone() RETURNS SipHasher[K] {
+        SipHasher[K] fresh := CREATE SipHasher[K](.k0, .k1, .variant)
+        RETURN (fresh)
+    }
+
+    /// Which round schedule this hasher runs.
+    METHOD roundSchedule() RETURNS SipVariant {
+        RETURN (.variant)
+    }
+
+    /// SipHash-64 over a RAW BYTE SLICE `buf[off .. off+len)` — the fast byte path, and
+    /// the one byte-keyed callers (StringKeyedDictionary / ProHashDictionary) should use.
+    ///
+    /// This is what `hashBuffer` below cannot be. It absorbs each 64-bit message word with
+    /// ONE `System->memoryWord` wide load instead of assembling it from eight
+    /// bounds-checked per-byte accessor calls, and HOTLOOP hoists the trailing bytes'
+    /// per-element bounds check into a single up-front range check. Neither skips a check
+    /// — both move it — so the memory-safety floor is unchanged.
+    METHOD hashSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS uint64 {
+        SipState st := CREATE SipState(.k0, .k1)
+        int64 full = len - (len % 8)
+        boolean fast = (.variant == SipVariant.FAST_1_3)
+
+        int32 i = 0
+        WHILE i < full DO {
+            uint64 w = System->memoryWord(buf, off + i)
+            IF fast THEN {
+                st->absorbFast(w)
+            }
+            ELSE {
+                st->absorb(w)
+            }
+            i = i + 8
+        }
+
+        uint64 tail = 0
+        HOTLOOP FOR t = 0 UNTIL (len - full) {
+            uint64 bv = buf[off + full + t] INTO uint64
+            tail = tail BOR (bv LSHIFT (t * 8))
+        }
+        uint64 lenByte = NumericUtilities.toUint64(len % LENGTH_BYTE_MODULUS)
+        tail = tail BOR (lenByte LSHIFT 56)
+
+        IF fast THEN {
+            st->absorbFast(tail)
+            RETURN (st->finalizeFast64())
+        }
+        st->absorb(tail)
+        RETURN (st->finalize64())
+    }
+
+    /// SipHash-64 over a ByteBuffer — the byte-sequence core for the generic `Hasher OF K`
+    /// String path.
+    ///
+    /// This used to assemble each 64-bit word from EIGHT bounds-checked, handle-indirected
+    /// `bytes[i]` accessor calls — the per-element dispatch the s05 study named as the real
+    /// bottleneck. It no longer does: `ByteBuffer.data()` hands back a non-owning REFERENCE
+    /// to the raw `binary[]` storage (zero copy — the buffer keeps ownership), which is
+    /// exactly the handle the bulk primitives need. So this now simply delegates to
+    /// `hashSlice`, and the ByteBuffer path gets `System->memoryWord` + `HOTLOOP` for free.
+    /// One implementation of SipHash over bytes, not two.
+    METHOD hashBuffer(REFERENCE ByteBuffer bytes) RETURNS uint64 {
+        RETURN (hashSlice(bytes->data(), 0, bytes->size()))
+    }
+
+    /// SipHash-64 over a single 8-byte word (primitive keys). No byte loop, so none of the
+    /// bulk-memory levers apply here — this path is pure round arithmetic, and the only
+    /// lever on it is the round SCHEDULE (SipVariant).
+    METHOD hashWord(uint64 m) RETURNS uint64 {
+        SipState st := CREATE SipState(.k0, .k1)
+        IF .variant == SipVariant.FAST_1_3 THEN {
+            st->absorbFast(m)
+            uint64 lenWordF = 8
+            uint64 tailF = lenWordF LSHIFT 56
+            st->absorbFast(tailF)
+            RETURN (st->finalizeFast64())
+        }
+        st->absorb(m)
+        uint64 lenWord = 8
+        uint64 tail = lenWord LSHIFT 56
+        st->absorb(tail)
+        RETURN (st->finalize64())
+    }
+
+    /// 64-bit SipHash of `key`. `key` is taken by REFERENCE (a generic K-param
+    /// String is a move-only handle). A String key is hashed over its raw
+    /// UTF-8 bytes via a ByteBuffer (raw bytes — the right carrier; String
+    /// enforces a printable-character invariant and is not a byte container);
+    /// a primitive key is the eight bytes of its widened value.
+    PRIVATE METHOD hashKey(REFERENCE K key) RETURNS uint64 {
+        WHEN K IS String {
+            // `key` is the template param K, narrowed to String by this
+            // WHEN block; the conversion resolver follows that narrowing, so
+            // the `String INTO ByteBuffer` operator (TextConverter) applies
+            // directly. A String key is hashed over its raw UTF-8 bytes.
+            ByteBuffer bytes := key INTO ByteBuffer
+            RETURN (.hashBuffer(bytes))
+        }
+        ELSE {
+            WHEN K IS Floating {
+                // Bits, not a widening — see NumericUtilities.floatHashBits.
+                float64 d = key
+                RETURN (.hashWord(NumericUtilities.floatHashBits(d)))
+            }
+            ELSE {
+                WHEN K IMPLEMENTS Hashable {
+                    // Any key carrying its own hash(): a user class, and
+                    // `decimal128`, whose backing value-class declares one.
+                    // Without this arm both fell to the widening below, which
+                    // is a compile error for a class and E2121 for a decimal —
+                    // the qualifier admitted them and the body could not.
+                    RETURN (.hashWord(key->hash()))
+                }
+                ELSE {
+                    uint64 m = #key         // the key's hash word: its value mod 2^64
+                    RETURN (.hashWord(m))
+                }
+            }
+        }
+    }
+
+    /// Hasher OF K — the 64-bit SipHash-2-4 digest.
+    METHOD hash(REFERENCE K key) RETURNS uint64 {
+        RETURN (.hashKey(key))
+    }
+}

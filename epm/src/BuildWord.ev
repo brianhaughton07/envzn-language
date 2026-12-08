@@ -1,0 +1,64 @@
+// BuildWord.ev — what a word on `epm build` / `epm clean` names.
+//
+// A workspace has a name, so the name is the target: `epm build envzn` builds
+// every member of envzn-workspace.json, and `--all`/`--workspace` are gone
+// (design §20.1–20.2, ruling W1). The five rules, in order:
+//
+//     1. contains `/` or starts with `.`   → a path (unchanged)
+//     2. `test` / `tests`                   → ./tests (unchanged)
+//     3. a folder here AND a workspace file → AMBIGUOUS, refused with exit 2;
+//                                             epm never guesses
+//     4. a `<word>-workspace.json` found walking up → a workspace
+//     5. otherwise                          → a module folder (or .ev file),
+//                                             refused later if it has no manifest
+//
+// One classifier serves `build`, `clean` and `selftest build-words`, so the
+// three can never disagree about a word.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+NAMESPACE BuildWord {
+
+    /// The `<name>-workspace.json` found walking up from `startDir`, or "" when
+    /// there is none. The walk itself is `Workspace.find`, so build and clean
+    /// share it rather than each carrying one.
+    METHOD findWorkspaceFile(REFERENCE String name, REFERENCE String startDir) RETURNS (String path) {
+        path = ""
+        Workspace ws := CREATE()
+        IF ws->find(startDir, name) THEN { path := ws.filePath->clone() }
+        RETURN (path)
+    }
+
+    /// Classify one word, relative to `startDir` (the current directory for a
+    /// real build; a fixture folder for `selftest build-words`).
+    METHOD classify(REFERENCE String word, REFERENCE String startDir) RETURNS (WordKind kind) {
+        kind = WordKind.wordMODULE
+        IF word->contains("/") OR word->startsWith(".") THEN {
+            kind = WordKind.wordPATH
+            RETURN (kind)
+        }
+        IF word->equals("test") OR word->equals("tests") THEN {
+            kind = WordKind.wordTEST
+            RETURN (kind)
+        }
+        String wsFile := findWorkspaceFile(word, startDir)
+        IF wsFile->length() == 0 THEN { RETURN (kind) }
+        Path here := CREATE Path(startDir)
+        IF here->join(word)->isDirectory() THEN {
+            kind = WordKind.wordAMBIGUOUS
+            RETURN (kind)
+        }
+        kind = WordKind.wordWORKSPACE
+        RETURN (kind)
+    }
+
+    /// The exit-2 refusal for rule 3. The folder has a second spelling
+    /// (`./<word>`); the workspace has only its name, so the way out is a rename.
+    METHOD ambiguityMessage(REFERENCE String command, REFERENCE String word) RETURNS String {
+        RETURN (("epm $1$: '$2' is both a folder here and $2-workspace.json; epm will not guess\n  epm $1 ./$2    # the folder\n  a workspace is named only by its name, so rename the folder or the workspace file")->format(command, word))
+    }
+}

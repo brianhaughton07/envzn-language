@@ -1,0 +1,517 @@
+// Posix.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Every POSIX socket, poll and signal call the module makes. FOREIGN bindings
+// are file-scoped (E2109) and one C symbol has one signature per module
+// (E2097), so this file is the only one that binds the C side; Socket, the
+// transports and the server call the NAMESPACE below instead (design §4.1).
+//
+// Two shapes are forced by the FFI. `setsockopt` is bound once, with a byte
+// array (C takes `const void *`): SO_REUSEADDR passes a native int, and the
+// timeouts pass a 16-byte `struct timeval` written as two native int64 —
+// seconds, then microseconds (on macOS the upper half of the second lands in
+// padding; on Linux both fields are `long`). And an address is read back
+// through getnameinfo, because a `struct sockaddr` value is the only shape
+// that crosses as `struct sockaddr *` (E2164) — 16 bytes, so IPv4 only.
+FOREIGN_TYPE BIND (struct sockaddr *) SockAddr
+FOREIGN_TYPE BIND (struct addrinfo *) AddrInfo {
+    int32  ai_family
+    int32  ai_socktype
+    int32  ai_protocol
+    uint32 ai_addrlen
+    SockAddr ai_addr
+    AddrInfo ai_next
+}
+FOREIGN_TYPE BIND (struct sockaddr) SockAddrBuf {
+    uint8 sa_family
+}
+// nfds_t is `unsigned int` on Darwin and `unsigned long` on glibc: named by its C type,
+// so the platform decides the width (foreign-scalar-type-design).
+FOREIGN_TYPE BIND (nfds_t) Nfds
+FOREIGN_TYPE BIND (struct pollfd) PollFd {
+    int32 fd
+    int16 events
+    int16 revents
+}
+// sigset_t is a typedef, not a struct; a value handle carries it all the same
+// (X9). sigemptyset/sigaddset are macros on macOS, and still bind, because the
+// emitter calls `(::name)(…)` and a parenthesised name is never expanded.
+FOREIGN_TYPE BIND (sigset_t) SigSet
+
+FOREIGN BIND CONSTANT int32 SOCK_STREAM
+FOREIGN BIND CONSTANT int32 SOL_SOCKET
+FOREIGN BIND CONSTANT int32 SO_REUSEADDR
+FOREIGN BIND CONSTANT int32 SO_RCVTIMEO
+FOREIGN BIND CONSTANT int32 SO_SNDTIMEO
+FOREIGN BIND CONSTANT int32 SO_ERROR
+FOREIGN BIND CONSTANT int32 F_GETFL
+FOREIGN BIND CONSTANT int32 F_SETFL
+FOREIGN BIND CONSTANT int32 O_NONBLOCK
+FOREIGN BIND CONSTANT int16 POLLIN
+FOREIGN BIND CONSTANT int16 POLLOUT
+FOREIGN BIND CONSTANT int32 EINPROGRESS
+FOREIGN BIND CONSTANT int32 EAGAIN
+FOREIGN BIND CONSTANT int32 EWOULDBLOCK
+FOREIGN BIND CONSTANT int32 NI_NUMERICHOST
+FOREIGN BIND CONSTANT int32 NI_NUMERICSERV
+FOREIGN BIND CONSTANT int32 SIGPIPE
+FOREIGN BIND CONSTANT int32 SIGTERM
+FOREIGN BIND CONSTANT int32 SIGINT
+FOREIGN BIND CONSTANT int32 SIG_BLOCK
+
+FOREIGN BIND getaddrinfo(String node, String service, AddrInfo hints, LOAD AddrInfo res) RETURNS int32
+FOREIGN BIND gai_strerror(int32 errcode) RETURNS String
+FOREIGN BIND freeaddrinfo(AddrInfo res)
+FOREIGN BIND getnameinfo(LOAD SockAddrBuf sa, uint32 salen, LOAD char8[] host, uint32 hostlen, LOAD char8[] serv, uint32 servlen, int32 flags) RETURNS int32
+FOREIGN BIND socket(int32 domain, int32 type, int32 protocol) RETURNS (int32 fd | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND connect(int32 fd, SockAddr addr, uint32 addrlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND bind(int32 fd, SockAddr addr, uint32 addrlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND listen(int32 fd, int32 backlog) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND accept(int32 fd, SockAddr addr, LOAD uint32[] addrlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND getsockname(int32 fd, LOAD SockAddrBuf addr, LOAD uint32[] addrlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND getpeername(int32 fd, LOAD SockAddrBuf addr, LOAD uint32[] addrlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND fcntl(int32 fd, int32 cmd, int32 arg) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND poll(LOAD PollFd fds, Nfds nfds, int32 timeoutMillis) RETURNS (int32 ready | STATUS status) SETS_ERRNO(-1)
+// getsockopt is bound for SO_ERROR alone: a 4-byte C `int` read back as bytes.
+FOREIGN BIND getsockopt(int32 fd, int32 level, int32 optname, LOAD binary[] value, LOAD uint32[] optlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND strerror(int32 errnum) RETURNS String
+FOREIGN BIND setsockopt(int32 fd, int32 level, int32 optname, binary[] value, uint32 optlen) RETURNS (int32 result | STATUS status) SETS_ERRNO(-1)
+// send/recv are `ssize_t f(int, void *, size_t, int)`: the C.* boundary types
+// name those widths, so the call is right on every platform by construction.
+FOREIGN BIND send(int32 fd, binary[] data, C.size_t nbyte, int32 flags) RETURNS (C.ssize_t sent | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND recv(int32 fd, LOAD binary[] buf, C.size_t nbyte, int32 flags) RETURNS (C.ssize_t count | STATUS status) SETS_ERRNO(-1)
+FOREIGN BIND close(int32 fd) RETURNS int32
+FOREIGN BIND usleep(uint32 useconds) RETURNS int32
+FOREIGN BIND sigemptyset(LOAD SigSet set) RETURNS int32
+FOREIGN BIND sigaddset(LOAD SigSet set, int32 signo) RETURNS int32
+FOREIGN BIND pthread_sigmask(int32 how, LOAD SigSet set, LOAD SigSet oldSet) RETURNS int32
+FOREIGN BIND sigwait(LOAD SigSet set, LOAD int32[] sig) RETURNS int32
+FOREIGN BIND kill(int32 pid, int32 sig) RETURNS int32
+FOREIGN BIND getpid() RETURNS int32
+
+// The methods: resolve and connect, listen and accept, timeouts, send and
+// receive, poll, sleep and signals. A failure is a STATUS carrying the C
+// library's own text (strerror / gai_strerror), never a bare errno. Any thread.
+NAMESPACE Posix {
+    // socket + SO_REUSEADDR + bind + listen on host:port; port 0 = any free port.
+    METHOD openListener(REFERENCE String host, int32 port, int32 backlog) RETURNS (int32 fd | STATUS s) {
+        blockBrokenPipe()
+        String service := port INTO String
+        AddrInfo hints
+        AddrInfo res
+        int32 rc = FOREIGN::getaddrinfo(host, service, hints, res)
+        IF rc != 0 THEN {
+            s = FAILURE(FOREIGN::gai_strerror(rc))
+            RETURN (s)
+        }
+        int32 lfd = -1
+        String why = "listen: no usable TCP address for host"
+        // SO_REUSEADDR takes a C `int` 1, as native bytes. Through a local, not
+        // the literal: ByteOrderCodec.toBytes(<integer literal>, …) crashes
+        // build_ir (gh #539).
+        int32 enable = 1
+        ByteBuffer one := ByteOrderCodec.toBytes(enable, Endianness.NATIVE)
+        UNSAFE {
+            AddrInfo p = res
+            WHILE (p IS VALID) AND (lfd < 0) DO {
+                IF p.ai_socktype == FOREIGN::SOCK_STREAM THEN {
+                    IF FOREIGN::socket(p.ai_family, p.ai_socktype, p.ai_protocol) THEN {
+                        int32 sk = $RETURNED
+                        // A restarted server must not wait out TIME_WAIT on its port.
+                        IF FOREIGN::setsockopt(sk, FOREIGN::SOL_SOCKET, FOREIGN::SO_REUSEADDR, one->data(), 4) THEN { }
+                        IF FOREIGN::bind(sk, p.ai_addr, p.ai_addrlen) THEN { lfd = sk }
+                        ELSE {
+                            why := ("bind: $1")->format($ERR_MESSAGE)
+                            $? := FOREIGN::close(sk)
+                        }
+                    }
+                }
+                p = p.ai_next
+            }
+        }
+        FOREIGN::freeaddrinfo(res)
+        IF lfd < 0 THEN {
+            s = FAILURE(why)
+            RETURN (s)
+        }
+        IF FOREIGN::listen(lfd, backlog) THEN { }
+        ELSE {
+            s = FAILURE(("listen: $1")->format($ERR_MESSAGE))
+            $? := FOREIGN::close(lfd)
+            RETURN (s)
+        }
+        fd = lfd
+        RETURN (fd)
+    }
+
+    // The local port a socket is bound to (getsockname), so a port-0 listener can be reached.
+    METHOD boundPort(int32 fd) RETURNS (int32 port | STATUS s) {
+        SockAddrBuf sa
+        uint32[] saLength := CREATE(1)
+        saLength[0] = 16
+        IF FOREIGN::getsockname(fd, sa, saLength) THEN { }
+        ELSE {
+            s = FAILURE(("getsockname: $1")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        // The buffer is a 16-byte `struct sockaddr` (F5): an IPv6 socket reports a
+        // longer address than it kept, and handing that length to getnameinfo would
+        // read past the buffer's end, so it is refused (IPv6 listeners are out of V1).
+        IF saLength[0] > 16 THEN {
+            s = FAILURE("getsockname: the bound address is wider than IPv4")
+            RETURN (s)
+        }
+        // getnameinfo writes NUL-terminated text into buffers that must
+        // already be their full size: a LOAD fill keeps the array's length.
+        char8[] host := CREATE(64)
+        char8[] serv := CREATE(16)
+        FOR i = 0 UNTIL 64 { host[host.length] = 0 INTO char8 }
+        FOR i = 0 UNTIL 16 { serv[serv.length] = 0 INTO char8 }
+        int32 rc = FOREIGN::getnameinfo(sa, saLength[0], host, 64, serv, 16, FOREIGN::NI_NUMERICHOST BOR FOREIGN::NI_NUMERICSERV)
+        IF rc != 0 THEN {
+            s = FAILURE(FOREIGN::gai_strerror(rc))
+            RETURN (s)
+        }
+        port = digitsValue(serv)
+        RETURN (port)
+    }
+
+    // The far end of a connected socket as numeric text: getpeername, then
+    // getnameinfo(NI_NUMERICHOST | NI_NUMERICSERV). The address buffer is a
+    // 16-byte `struct sockaddr` (F5), which holds an IPv4 address and nothing
+    // larger: an IPv6 peer reports a longer address than the buffer kept, so
+    // it is refused here rather than read past the buffer's end, and
+    // Socket.peer reports it as host "unknown", port 0.
+    METHOD peerOf(int32 fd) RETURNS (Endpoint e | STATUS s) {
+        SockAddrBuf sa
+        uint32[] saLength := CREATE(1)
+        saLength[0] = 16
+        IF FOREIGN::getpeername(fd, sa, saLength) THEN { }
+        ELSE {
+            s = FAILURE(("getpeername: $1")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        IF saLength[0] > 16 THEN {
+            s = FAILURE("getpeername: the peer's address is wider than IPv4")
+            RETURN (s)
+        }
+        // Pre-sized: a LOAD fill keeps the array's length (see boundPort).
+        char8[] host := CREATE(64)
+        char8[] serv := CREATE(16)
+        FOR i = 0 UNTIL 64 { host[host.length] = 0 INTO char8 }
+        FOR i = 0 UNTIL 16 { serv[serv.length] = 0 INTO char8 }
+        int32 rc = FOREIGN::getnameinfo(sa, saLength[0], host, 64, serv, 16, FOREIGN::NI_NUMERICHOST BOR FOREIGN::NI_NUMERICSERV)
+        IF rc != 0 THEN {
+            s = FAILURE(FOREIGN::gai_strerror(rc))
+            RETURN (s)
+        }
+        e.host := cText(host)
+        e.port = digitsValue(serv)
+        RETURN (e)
+    }
+
+    // The decimal number a NUL-terminated C string of digits spells.
+    PRIVATE METHOD digitsValue(REFERENCE char8[] text) RETURNS int32 {
+        int32 value = 0
+        int64 i = 0
+        WHILE (i < text.length) AND ((text[i] INTO int32) != 0) DO {
+            value = value * 10 + ((text[i] INTO int32) - 48)
+            i++
+        }
+        RETURN (value)
+    }
+
+    // A NUL-terminated C string as text. getnameinfo's numeric output is
+    // ASCII, so the UTF-8 read cannot fail; "unknown" stands in if it did.
+    PRIVATE METHOD cText(REFERENCE char8[] text) RETURNS String {
+        binary[] bytes
+        int64 i = 0
+        WHILE (i < text.length) AND ((text[i] INTO int32) != 0) DO {
+            bytes[bytes.length] = text[i] INTO binary
+            i++
+        }
+        ByteBuffer buffer := CREATE ByteBuffer(bytes)
+        IF buffer INTO String THEN {
+            String decoded := $RETURNED
+            RETURN (decoded)
+        }
+        RETURN ("unknown")
+    }
+
+    // Accepts one pending connection on a listening descriptor.
+    METHOD acceptOne(int32 listenFd) RETURNS (int32 fd | STATUS s) {
+        blockBrokenPipe()
+        SockAddr none
+        uint32[] noLength := CREATE(1)
+        noLength[0] = 0
+        IF FOREIGN::accept(listenFd, none, noLength) THEN {
+            fd = $RETURNED
+            RETURN (fd)
+        }
+        ELSE {
+            s = FAILURE(("accept: $1")->format($ERR_MESSAGE))
+        }
+        RETURN (s)
+    }
+
+    // Resolves host and connects to the first address that answers within
+    // connectMillis in all (0 = the kernel's own limit). A refusal reads as
+    // the kernel says it ("Connection refused"); a deadline as "timed out".
+    METHOD connectTo(REFERENCE String host, int32 port, int32 connectMillis) RETURNS (int32 fd | STATUS s) {
+        blockBrokenPipe()
+        String service := port INTO String
+        // NULL hints: getaddrinfo returns every socktype, so the walk keeps
+        // only SOCK_STREAM (a UDP connect would otherwise "succeed").
+        AddrInfo hints
+        AddrInfo res
+        int32 rc = FOREIGN::getaddrinfo(host, service, hints, res)
+        IF rc != 0 THEN {
+            s = FAILURE(FOREIGN::gai_strerror(rc))
+            RETURN (s)
+        }
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        int32 connected = -1
+        boolean timedOut = FALSE
+        String why = ""
+        UNSAFE {
+            AddrInfo p = res
+            WHILE ((p IS VALID) AND (connected < 0)) AND (NOT timedOut) DO {
+                IF p.ai_socktype == FOREIGN::SOCK_STREAM THEN {
+                    IF FOREIGN::socket(p.ai_family, p.ai_socktype, p.ai_protocol) THEN {
+                        int32 sk = $RETURNED
+                        IF connectMillis <= 0 THEN {
+                            IF FOREIGN::connect(sk, p.ai_addr, p.ai_addrlen) THEN { connected = sk }
+                            ELSE { why := $ERR_MESSAGE }
+                        }
+                        ELSE {
+                            int64 remaining = (connectMillis INTO int64) - (clock->elapsedNanos() / 1000000)
+                            IF remaining <= 0 THEN { timedOut = TRUE }
+                            ELSE {
+                                // Non-blocking connect, then poll for writability within
+                                // what is left of the deadline; SO_ERROR then says how the
+                                // connect ended. (A second connect cannot: on macOS it
+                                // returns 0 after a refusal.) A FOREIGN_TYPE handle cannot
+                                // be a parameter (E3037), so this stays inline.
+                                int32 flags = 0
+                                IF FOREIGN::fcntl(sk, FOREIGN::F_GETFL, 0) THEN { flags = $RETURNED }
+                                IF FOREIGN::fcntl(sk, FOREIGN::F_SETFL, flags BOR FOREIGN::O_NONBLOCK) THEN { }
+                                boolean pending = FALSE
+                                IF FOREIGN::connect(sk, p.ai_addr, p.ai_addrlen) THEN { connected = sk }
+                                ELSE {
+                                    IF $ERR_CODE == FOREIGN::EINPROGRESS THEN { pending = TRUE }
+                                    ELSE { why := $ERR_MESSAGE }
+                                }
+                                IF pending THEN {
+                                    int32 waitMillis = 0
+                                    IF remaining AS int32 THEN { waitMillis = $RETURNED }
+                                    IF NOT waitWritable(sk, waitMillis) THEN { timedOut = TRUE }
+                                    ELSE {
+                                        IF connectError(sk) THEN { connected = sk }
+                                        ELSE { why := $ERR_MESSAGE }
+                                    }
+                                }
+                                IF connected >= 0 THEN {
+                                    IF FOREIGN::fcntl(sk, FOREIGN::F_SETFL, flags) THEN { }
+                                }
+                            }
+                        }
+                        IF connected < 0 THEN { $? := FOREIGN::close(sk) }
+                    }
+                }
+                p = p.ai_next
+            }
+        }
+        FOREIGN::freeaddrinfo(res)
+        IF timedOut THEN {
+            s = FAILURE("connect timed out")
+            RETURN (s)
+        }
+        IF connected < 0 THEN {
+            IF why->isEmpty() THEN { why = "no usable TCP address for host" }
+            s = FAILURE(("connect: $1")->format(why))
+            RETURN (s)
+        }
+        fd = connected
+        RETURN (fd)
+    }
+
+    // How a non-blocking connect on sk ended: SUCCESS, or the kernel's
+    // reason (SO_ERROR) as its errno text, e.g. "Connection refused".
+    PRIVATE METHOD connectError(int32 sk) RETURNS STATUS {
+        binary[] value
+        FOR i = 0 UNTIL 4 { value[value.length] = 0x00 }
+        uint32[] valueLength := CREATE(1)
+        valueLength[0] = 4
+        IF FOREIGN::getsockopt(sk, FOREIGN::SOL_SOCKET, FOREIGN::SO_ERROR, value, valueLength) THEN { }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        ByteBuffer bytes := CREATE ByteBuffer(value)
+        int32 code = 0
+        IF ByteOrderCodec.toInt32(bytes, Endianness.NATIVE) THEN { code = $RETURNED }
+        IF code == 0 THEN { RETURN (SUCCESS) }
+        String reason := FOREIGN::strerror(code)
+        RETURN (FAILURE(reason, code))
+    }
+
+    // SO_RCVTIMEO / SO_SNDTIMEO in milliseconds; 0 = block forever.
+    METHOD setTimeouts(int32 fd, int32 recvMillis, int32 sendMillis) RETURNS STATUS {
+        IF FOREIGN::setsockopt(fd, FOREIGN::SOL_SOCKET, FOREIGN::SO_RCVTIMEO, timeval(recvMillis), 16) THEN { }
+        ELSE { RETURN (FAILURE(("setsockopt SO_RCVTIMEO: $1")->format($ERR_MESSAGE))) }
+        IF FOREIGN::setsockopt(fd, FOREIGN::SOL_SOCKET, FOREIGN::SO_SNDTIMEO, timeval(sendMillis), 16) THEN { }
+        ELSE { RETURN (FAILURE(("setsockopt SO_SNDTIMEO: $1")->format($ERR_MESSAGE))) }
+        RETURN (SUCCESS)
+    }
+
+    // SO_RCVTIMEO alone, in milliseconds; 0 = block forever. The send limit is untouched.
+    METHOD setReceiveTimeout(int32 fd, int32 recvMillis) RETURNS STATUS {
+        IF FOREIGN::setsockopt(fd, FOREIGN::SOL_SOCKET, FOREIGN::SO_RCVTIMEO, timeval(recvMillis), 16) THEN { }
+        ELSE { RETURN (FAILURE(("setsockopt SO_RCVTIMEO: $1")->format($ERR_MESSAGE))) }
+        RETURN (SUCCESS)
+    }
+
+    // A `struct timeval` as 16 bytes: two native int64, seconds then
+    // microseconds — the layout on every 64-bit target (see the file header).
+    PRIVATE METHOD timeval(int32 millis) RETURNS binary[] {
+        ByteBuffer seconds := ByteOrderCodec.toBytes((millis / 1000) INTO int64, Endianness.NATIVE)
+        ByteBuffer micros := ByteOrderCodec.toBytes(((millis % 1000) * 1000) INTO int64, Endianness.NATIVE)
+        binary[] tv
+        FOR i = 0 UNTIL 8 { tv[tv.length] = seconds[i] }
+        FOR i = 0 UNTIL 8 { tv[tv.length] = micros[i] }
+        RETURN (tv)
+    }
+
+    // TRUE when fd has bytes (or EOF) to read within millis.
+    METHOD waitReadable(int32 fd, int32 millis) RETURNS boolean {
+        RETURN (pollFor(fd, FOREIGN::POLLIN, millis))
+    }
+
+    // TRUE when fd can accept a write within millis.
+    METHOD waitWritable(int32 fd, int32 millis) RETURNS boolean {
+        RETURN (pollFor(fd, FOREIGN::POLLOUT, millis))
+    }
+
+    // poll on one descriptor for events; TRUE when any arrived within millis.
+    PRIVATE METHOD pollFor(int32 fd, int16 events, int32 millis) RETURNS boolean {
+        PollFd pfd
+        UNSAFE {
+            pfd.fd = fd
+            pfd.events = events
+            pfd.revents = 0
+        }
+        int32 ready = 0
+        IF FOREIGN::poll(pfd, 1, millis) THEN { ready = $RETURNED }
+        RETURN (ready > 0)
+    }
+
+    // Sends all n bytes of data, looping over short writes. send(2) cannot
+    // start mid-array, so a short write sends a copy of what is left.
+    METHOD send(int32 fd, REFERENCE binary[] data, int32 n) RETURNS STATUS {
+        int64 total = n INTO int64
+        int64 sent = 0
+        WHILE sent < total DO {
+            int64 wrote = 0
+            IF sent == 0 THEN {
+                IF FOREIGN::send(fd, data, total, 0) THEN { wrote = $RETURNED }
+                ELSE { RETURN (FAILURE(("send: $1")->format($ERR_MESSAGE))) }
+            }
+            ELSE {
+                binary[] rest := CREATE(total - sent)
+                FOR i = sent UNTIL total { rest[rest.length] = data[i] }
+                IF FOREIGN::send(fd, rest, total - sent, 0) THEN { wrote = $RETURNED }
+                ELSE { RETURN (FAILURE(("send: $1")->format($ERR_MESSAGE))) }
+            }
+            IF wrote <= 0 THEN { RETURN (FAILURE("send: no progress")) }
+            sent = sent + wrote
+        }
+        RETURN (SUCCESS)
+    }
+
+    // One recv into scratch, up to its capacity; 0 = EOF; a receive timeout
+    // (SO_RCVTIMEO fired: EAGAIN / EWOULDBLOCK) is FAILURE("timed out").
+    METHOD recvInto(int32 fd, MUTABLE REFERENCE binary[] scratch) RETURNS (int32 count | STATUS s) {
+        int64 got = 0
+        IF FOREIGN::recv(fd, scratch, scratch.capacity, 0) THEN { got = $RETURNED }
+        ELSE {
+            IF ($ERR_CODE == FOREIGN::EAGAIN) OR ($ERR_CODE == FOREIGN::EWOULDBLOCK) THEN {
+                s = FAILURE("timed out")
+            }
+            ELSE {
+                s = FAILURE(("recv: $1")->format($ERR_MESSAGE))
+            }
+            RETURN (s)
+        }
+        IF got AS int32 THEN { count = $RETURNED }
+        ELSE {
+            s = FAILURE("recv: count out of range")
+            RETURN (s)
+        }
+        RETURN (count)
+    }
+
+    // close(2); a negative fd is ignored.
+    METHOD closeFd(int32 fd) {
+        IF fd >= 0 THEN {
+            $? := FOREIGN::close(fd)
+        }
+    }
+
+    // Sleeps the calling thread for millis. POSIX lets usleep refuse a full
+    // second or more, so the wait goes down in half-second slices.
+    METHOD sleepMillis(int32 millis) {
+        int64 remaining = (millis INTO int64) * 1000
+        WHILE remaining > 0 DO {
+            int64 slice = remaining
+            IF slice > 500000 THEN { slice = 500000 }
+            uint32 micros = 0
+            IF slice AS uint32 THEN { micros = $RETURNED }
+            $? := FOREIGN::usleep(micros)
+            remaining = remaining - slice
+        }
+    }
+
+    // Blocks SIGPIPE in the calling thread, so a write to a closed peer fails
+    // with EPIPE instead of killing the process. Threads it starts afterwards
+    // (a WorkerPool's workers) inherit the mask.
+    METHOD blockBrokenPipe() {
+        SigSet set
+        SigSet old
+        $? := FOREIGN::sigemptyset(set)
+        $? := FOREIGN::sigaddset(set, FOREIGN::SIGPIPE)
+        $? := FOREIGN::pthread_sigmask(FOREIGN::SIG_BLOCK, set, old)
+    }
+
+    // Blocks SIGINT and SIGTERM in the calling thread (and the threads it starts afterwards).
+    METHOD blockTerminationSignals() {
+        // A SigSet cannot portably be a parameter: sigset_t is a struct on glibc
+        // (E3037) though a scalar on Darwin (I.I.viii (c.ii)), so each method
+        // builds its own.
+        SigSet set
+        SigSet old
+        $? := FOREIGN::sigemptyset(set)
+        $? := FOREIGN::sigaddset(set, FOREIGN::SIGTERM)
+        $? := FOREIGN::sigaddset(set, FOREIGN::SIGINT)
+        $? := FOREIGN::pthread_sigmask(FOREIGN::SIG_BLOCK, set, old)
+    }
+
+    // Waits (sigwait) for SIGINT or SIGTERM and returns its number.
+    METHOD waitTerminationSignal() RETURNS int32 {
+        SigSet set
+        $? := FOREIGN::sigemptyset(set)
+        $? := FOREIGN::sigaddset(set, FOREIGN::SIGTERM)
+        $? := FOREIGN::sigaddset(set, FOREIGN::SIGINT)
+        int32[] got := CREATE(1)
+        got[0] = 0
+        $? := FOREIGN::sigwait(set, got)
+        RETURN (got[0])
+    }
+
+    // Sends SIGTERM to this process, waking waitTerminationSignal.
+    METHOD raiseTerminate() {
+        $? := FOREIGN::kill(FOREIGN::getpid(), FOREIGN::SIGTERM)
+    }
+}

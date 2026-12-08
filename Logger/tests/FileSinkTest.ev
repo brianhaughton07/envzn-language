@@ -1,0 +1,87 @@
+// FileSinkTest.ev — the fileSinkSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// fileSinkSmoke / Main.ev — end-to-end FileSink round-trip.
+//
+// Logs an INFO line (with a structured field) and an ERROR line through a
+// Logger backed by a FileSink + TextEncoder, then reopens the same file with a
+// fresh kernel `File` and asserts the encoded records landed on disk. The ERROR
+// emit fsyncs (FileSink flushes on ERROR/FATAL), so the data is durable before
+// the read-back. Exercises the Phase-2 file backend built on the kernel File
+// class (openAppend / appendText / flush).
+//
+// Expected output: `fileSinkSmoke ok`
+//
+// Merged into Logger/tests from smokes_archived/fileSinkSmoke as FileSinkTest.
+
+MODULE LoggerTest
+
+CLASS FileSinkTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        String path := "fileSinkSmoke.out"
+
+        // Fresh file each run (ignore failure if it does not exist yet).
+        File pre := CREATE File(path)
+        $? := pre->deleteFile()
+
+        // ── build the Logger over a FileSink + TextEncoder ──
+        Logger::TextEncoder te := CREATE Logger::TextEncoder()
+        Logger::FileSink    fsink := CREATE Logger::FileSink(path, te)
+        Logger::Logger      lg := CREATE Logger::Logger("file", Logger::LogLevel.INFO, fsink)
+
+        r->beginSection("write records through the FileSink")
+
+        // INFO with a structured field — should be written.
+        Logger::LogValue uv := CREATE Logger::LogValue("alice")
+        Logger::Field uf := CREATE Logger::Field("user", uv)
+        Array[Logger::Field] fields := CREATE Array[Logger::Field]()
+        STATUS af = fields->append(uf)
+        r->expectStatusSuccess("append() field to array", af)
+        STATUS r1 = lg->info("login", fields)
+        r->expectStatusSuccess("info() write", r1)
+
+        // ERROR — also written, and fsync'd (FileSink flushes on ERROR/FATAL).
+        Array[Logger::Field] efields := CREATE Array[Logger::Field]()
+        STATUS r2 = lg->error("boom", efields)
+        r->expectStatusSuccess("error() write", r2)
+
+        // DEBUG — below the INFO threshold, gated out by the Logger (not written).
+        Array[Logger::Field] dfields := CREATE Array[Logger::Field]()
+        STATUS r3 = lg->debug("verbose", dfields)
+        r->expectStatusSuccess("debug() gated returns SUCCESS", r3)
+
+        // ── read the file back with a fresh File and check the contents ──
+        r->beginSection("the records landed on disk")
+        boolean readOk = FALSE
+        boolean haveLogin = FALSE
+        boolean haveField = FALSE
+        boolean haveErrorLevel = FALSE
+        boolean haveBoom = FALSE
+        boolean haveVerbose = FALSE
+        File reader := CREATE File(path)
+        IF reader->readText() THEN {
+            String content := $RETURNED
+            readOk = TRUE
+            haveLogin = content->contains("login")
+            haveField = content->contains("user=alice")
+            haveErrorLevel = content->contains("ERROR")
+            haveBoom = content->contains("boom")
+            haveVerbose = content->contains("verbose")
+        }
+        r->expectBool("readText() succeeded", readOk, TRUE)
+        r->expectBool("INFO message 'login' present", haveLogin, TRUE)
+        r->expectBool("structured field 'user=alice' present", haveField, TRUE)
+        r->expectBool("ERROR level rendered", haveErrorLevel, TRUE)
+        r->expectBool("ERROR message 'boom' present", haveBoom, TRUE)
+        r->expectBool("gated DEBUG line absent", haveVerbose, FALSE)
+
+        // cleanup
+        STATUS removed = reader->deleteFile()
+        r->expectStatusSuccess("deleteFile() cleanup", removed)
+    }
+}

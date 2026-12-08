@@ -1,0 +1,61 @@
+// ResponseWriter.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Serialises a handler's HttpResponse for the wire (design §7.1) — the
+// server-side mirror of HttpClient.buildRequestHead. The status line, the
+// handler's headers in order, then `Content-Length` always (no chunked
+// output in V1; an empty body says `Content-Length: 0`), `Connection:
+// close` when the server is ending the connection, a blank line, the body.
+// A handler's own Content-Length or Connection header is replaced, never
+// sent twice.
+NAMESPACE ResponseWriter {
+
+    // The whole response — head and body — as bytes.
+    METHOD encode(REFERENCE HttpResponse response, boolean closeConnection) RETURNS ByteBuffer {
+        ByteBuffer body := response->getBody()
+        DynamicString head := CREATE()
+        head->append(("HTTP/1.1 $1 $2\r\n")->format(response->getStatusCode(), response->getStatusText()))
+        // Appended in pieces, not through format: "$1: $2" reads the colon
+        // as a format spec (gh #289).
+        Array[HttpHeader] headers := response->getHeaders()
+        FOR h IN headers {
+            boolean framing = HttpBytes.equalsIgnoreCase(h.key, "Content-Length") OR HttpBytes.equalsIgnoreCase(h.key, "Connection")
+            IF NOT framing THEN {
+                head->append(h.key)
+                head->append(": ")
+                head->append(h.value)
+                head->append("\r\n")
+            }
+        }
+        head->append(("Content-Length: $1\r\n")->format(body->size()))
+        IF closeConnection THEN { head->append("Connection: close\r\n") }
+        head->append("\r\n")
+        ByteBuffer headBytes := head->toString() INTO ByteBuffer
+        DynamicByteBuffer wire := CREATE()
+        $? := wire->append(headBytes)
+        $? := wire->append(body)
+        RETURN (wire->toByteBuffer())
+    }
+
+    // `HTTP/1.1 100 Continue` and its blank line: the interim answer to
+    // `Expect: 100-continue`.
+    METHOD continueBytes() RETURNS ByteBuffer {
+        String text = "HTTP/1.1 100 Continue\r\n\r\n"
+        RETURN (text INTO ByteBuffer)
+    }
+
+    // A bodyless-text error response the server writes itself (400, 404,
+    // 405, 413, 431) — `reason` is the status text and the body.
+    METHOD statusResponse(int32 status, REFERENCE String reason) RETURNS HttpResponse {
+        HttpResponse r := CREATE HttpResponse(status, reason)
+        r->addHeader("Content-Type", "text/plain; charset=utf-8")
+        ByteBuffer body := reason INTO ByteBuffer
+        r->setBody(body)
+        RETURN (r)
+    }
+}

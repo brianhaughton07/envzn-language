@@ -1,0 +1,25 @@
+// structs.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One end of a TCP connection as text (design §4.2): the numeric host
+// ("127.0.0.1") and the port. Read back through getnameinfo, so an IPv4 peer
+// is reported and an IPv6 peer reads as unknown (F5).
+STRUCT Endpoint {
+    String host
+    int32 port
+}
+
+// What Router.lookup found for a method and path: status 200 with the
+// route's pattern ("/hello", "/static/*"), 404 when no route has the path,
+// or 405 when routes have the path but not the method — `allow` then lists
+// the methods they do have, as the Allow header spells it ("GET, POST").
+STRUCT RouteMatch {
+    int32 status
+    String pattern
+    String allow
+}

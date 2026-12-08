@@ -1,0 +1,311 @@
+// TarWriter.ev — a deterministic POSIX ustar archive of one folder, gzipped.
+//
+// Same tree in, same bytes out (design §6.5, §24.20 T1–T11). Nothing about the
+// machine or the moment reaches the archive:
+//
+//   - entries are sorted by name, so the walk order of the file system is gone
+//   - every entry carries the one mtime it is given, uid/gid 0 and no owner names
+//   - a mode is 0755 (a directory, or a file the caller can execute) or 0644
+//   - gzip runs with -n, so it records neither the file name nor a timestamp
+//
+// Every refusal names its reason before its path: a STATUS message holds 127
+// bytes (gh #241), so a long path may be cut, but never the reason.
+//
+// The archive unpacks to one folder, named for the folder archived. A name that
+// ustar cannot hold, anything that is not a file or a directory, and a file of
+// 8 GiB or more are refused before a byte is written, so a refusal leaves no
+// partial archive behind.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+NAMESPACE TarWriter {
+
+    PRIVATE CONSTANT int64 BLOCK = 512
+    PRIVATE CONSTANT int64 RECORD = 10240          // 20 blocks: bsdtar's and GNU tar's default
+    PRIVATE CONSTANT int64 NAME_BYTES = 100
+    PRIVATE CONSTANT int64 PREFIX_BYTES = 155
+    PRIVATE CONSTANT int64 MAX_SIZE = 8589934591   // 11 octal digits: 8 GiB - 1
+    PRIVATE CONSTANT int64 MODE_EXEC = 493         // 0755
+    PRIVATE CONSTANT int64 MODE_PLAIN = 420        // 0644
+
+    /// Archive the folder `dir` into `out`, which must end in `.tar.gz`, with
+    /// every entry dated `mtime` (seconds since the epoch). The caller picks the
+    /// mtime; TarWriter never reads git or the environment.
+    METHOD write(REFERENCE String dir, REFERENCE String out, int64 mtime) RETURNS STATUS {
+        IF NOT out->endsWith(".tar.gz") THEN {
+            RETURN (FAILURE(("TarWriter: the archive must end in .tar.gz: '$1'")->format(out)))
+        }
+        IF mtime < 0 THEN {
+            RETURN (FAILURE(("TarWriter: mtime $1 is before 1970")->format(mtime)))
+        }
+        Path given := CREATE Path(dir)
+        IF NOT given->isDirectory() THEN {
+            RETURN (FAILURE(("TarWriter: not a directory: '$1'")->format(dir)))
+        }
+        // Resolved, so `.` and a trailing slash still name the folder.
+        Path root := CREATE Path(dir)
+        IF given->resolve() THEN { root := $RETURNED }
+        Path parent := root->parent()
+        OrderedArray[String] names := CREATE()
+        STATUS walked = collect(root, root->basename(), names)
+        IF walked IS FAILURE THEN { RETURN (walked) }
+        names->sort()
+
+        // Every header is built once to refuse early, then again as it is written.
+        FOR name IN names {
+            IF header(parent, name, mtime) THEN { }
+            ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        }
+        String tarPath := out->substring(0, out->length() - 3)
+        STATUS wrote = writeTar(tarPath, parent, names, mtime)
+        IF wrote IS FAILURE THEN { RETURN (wrote) }
+        RETURN (gzip(tarPath))
+    }
+
+    /// Every entry name under `dir`, `rel` first: `rel` is the name `dir` has
+    /// in the archive. Unsorted; `write` sorts.
+    METHOD collect(REFERENCE Path dir, REFERENCE String rel, MUTABLE REFERENCE OrderedArray[String] names) RETURNS STATUS {
+        names->appendCopy(rel)
+        IF dir->listFiles() THEN {
+            Array[Path] children := $RETURNED
+            FOR child IN children {
+                String childRel := ("$1/$2")->format(rel, child->basename())
+                IF child->isDirectory() THEN {
+                    STATUS s = collect(child, childRel, names)
+                    IF s IS FAILURE THEN { RETURN (s) }
+                }
+                ELSE {
+                    names->append(childRel)
+                }
+            }
+            RETURN (SUCCESS)
+        }
+        ELSE {
+            RETURN (FAILURE($ERR_MESSAGE))
+        }
+    }
+
+    /// The uncompressed archive: each entry's header, its bytes and their
+    /// padding, then two zero blocks, padded to a whole record.
+    METHOD writeTar(REFERENCE String tarPath, REFERENCE Path parent, REFERENCE OrderedArray[String] names, int64 mtime) RETURNS STATUS {
+        File tar := CREATE(tarPath)
+        IF tar->openWrite() IS FAILURE THEN {
+            RETURN (FAILURE(("TarWriter: cannot write: '$1'")->format(tarPath)))
+        }
+        int64 written = 0
+        FOR name IN names {
+            IF writeEntry(tar, parent, name, mtime) THEN {
+                int64 n = $RETURNED
+                written = written + n
+            }
+            ELSE {
+                RETURN (FAILURE($ERR_MESSAGE))
+            }
+        }
+        int64 end = written + (2 * BLOCK)
+        int64 total = ((end + RECORD - 1) / RECORD) * RECORD
+        STATUS tail = put(tar, zeros(total - written), tarPath)
+        $? := tar->close()
+        RETURN (tail)
+    }
+
+    /// One entry: header, then (for a file) its bytes padded to a whole block.
+    /// Returns how many bytes it wrote.
+    METHOD writeEntry(MUTABLE REFERENCE File tar, REFERENCE Path parent, REFERENCE String name, int64 mtime) RETURNS (int64 bytes | STATUS s) {
+        IF header(parent, name, mtime) THEN {
+            binary[] h := $RETURNED
+            s = put(tar, h, name)
+            IF s IS FAILURE THEN { RETURN (s) }
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+        bytes = BLOCK
+        Path p := parent->join(name)
+        IF p->isDirectory() THEN { RETURN (bytes) }
+        File src := CREATE(p->toString())
+        IF src->read() THEN {
+            binary[] content := $RETURNED
+            int64 pad = (BLOCK - (content.length % BLOCK)) % BLOCK
+            s = put(tar, content, name)
+            IF s IS FAILURE THEN { RETURN (s) }
+            s = put(tar, zeros(pad), name)
+            IF s IS FAILURE THEN { RETURN (s) }
+            bytes = BLOCK + content.length + pad
+            RETURN (bytes)
+        }
+        s = FAILURE(("TarWriter: cannot read: '$1'")->format(name))
+        RETURN (s)
+    }
+
+    /// Write all of `data`, or say which entry it was for.
+    METHOD put(MUTABLE REFERENCE File tar, REFERENCE binary[] data, REFERENCE String what) RETURNS STATUS {
+        IF data.length == 0 THEN { RETURN (SUCCESS) }
+        IF tar->write(data) THEN {
+            int64 n = $RETURNED
+            IF n == data.length THEN { RETURN (SUCCESS) }
+        }
+        RETURN (FAILURE(("TarWriter: short write: '$1'")->format(what)))
+    }
+
+    /// `n` zero bytes.
+    METHOD zeros(int64 n) RETURNS binary[] {
+        binary[] z := CREATE(n)
+        FOR i = 0 UNTIL n { z[z.length] = 0x00 }
+        RETURN (z)
+    }
+
+    /// The 512-byte ustar header for the entry `name` (a path under `parent`),
+    /// or the reason it cannot have one.
+    METHOD header(REFERENCE Path parent, REFERENCE String name, int64 mtime) RETURNS (binary[] h | STATUS s) {
+        Path p := parent->join(name)
+        boolean isDir = p->isDirectory()
+        IF (NOT isDir) AND (NOT p->isFile()) THEN {
+            s = FAILURE(("TarWriter: neither a file nor a directory: '$1'")->format(name))
+            RETURN (s)
+        }
+        int64 size = 0
+        int64 mode = MODE_EXEC
+        IF NOT isDir THEN {
+            IF sizeOf(p, name) THEN { size = $RETURNED }
+            ELSE {
+                s = FAILURE($ERR_MESSAGE)
+                RETURN (s)
+            }
+            File f := CREATE(p->toString())
+            IF NOT f->isExecutable() THEN { mode = MODE_PLAIN }
+        }
+        // A directory's name ends in `/`, which is how ustar readers know it.
+        String entry := name->clone()
+        IF isDir THEN { entry := ("$1/")->format(name) }
+        ByteBuffer bytes := entry INTO ByteBuffer
+        int64 cut = prefixCut(bytes)
+        IF cut < 0 THEN {
+            s = FAILURE(("TarWriter: too long for ustar's 100-byte name and 155-byte prefix: '$1'")->format(name))
+            RETURN (s)
+        }
+        h := zeros(BLOCK)
+        fillHeader(h, bytes, cut, mode, size, mtime, isDir)
+        RETURN (h)
+    }
+
+    /// A file's size, or why it cannot be archived: unreadable, or 8 GiB or more
+    /// (ustar's 11 octal digits). File.size seeks an open descriptor, so the file
+    /// is opened read-only for the question.
+    METHOD sizeOf(REFERENCE Path p, REFERENCE String name) RETURNS (int64 size | STATUS s) {
+        File f := CREATE(p->toString())
+        boolean sized = FALSE
+        IF f->openRead() IS SUCCESS THEN {
+            IF f->size() THEN {
+                size = $RETURNED
+                sized = TRUE
+            }
+            $? := f->close()
+        }
+        IF NOT sized THEN {
+            s = FAILURE(("TarWriter: cannot read the size: '$1'")->format(name))
+            RETURN (s)
+        }
+        IF size > MAX_SIZE THEN {
+            s = FAILURE(("TarWriter: larger than ustar's 8 GiB limit: '$1'")->format(name))
+            RETURN (s)
+        }
+        RETURN (size)
+    }
+
+    /// Where `bytes` splits into ustar's prefix and name: 0 when the whole of it
+    /// fits the 100-byte name, the index of the `/` that separates the two, or -1
+    /// when no `/` gives a prefix of at most 155 bytes and a name of 1 to 100.
+    METHOD prefixCut(REFERENCE ByteBuffer bytes) RETURNS int64 {
+        int64 n = bytes->size()
+        IF n <= NAME_BYTES THEN { RETURN (0) }
+        // The longest prefix that fits leaves the shortest name, so search down.
+        int64 i = PREFIX_BYTES
+        IF i > n - 2 THEN { i = n - 2 }
+        WHILE i > 0 DO {
+            IF bytes[i] == 0x2F THEN {
+                IF n - i - 1 <= NAME_BYTES THEN { RETURN (i) }
+                RETURN (-1)
+            }
+            i = i - 1
+        }
+        RETURN (-1)
+    }
+
+    /// The POSIX.1-1988 ustar fields, at their fixed offsets, then the checksum.
+    METHOD fillHeader(MUTABLE REFERENCE binary[] h, REFERENCE ByteBuffer bytes, int64 cut, int64 mode, int64 size, int64 mtime, boolean isDir) {
+        IF cut == 0 THEN {
+            putBytes(h, 0, bytes, 0, bytes->size())
+        }
+        ELSE {
+            putBytes(h, 0, bytes, cut + 1, bytes->size() - cut - 1)
+            putBytes(h, 345, bytes, 0, cut)
+        }
+        putOctal(h, 100, 7, mode)
+        putOctal(h, 108, 7, 0)          // uid
+        putOctal(h, 116, 7, 0)          // gid
+        putOctal(h, 124, 11, size)
+        putOctal(h, 136, 11, mtime)
+        h[156] = 0x30                   // typeflag: a regular file
+        IF isDir THEN { h[156] = 0x35 } // a directory
+        // magic "ustar\0", version "00"; uname, gname and linkname stay zero
+        h[257] = 0x75
+        h[258] = 0x73
+        h[259] = 0x74
+        h[260] = 0x61
+        h[261] = 0x72
+        h[263] = 0x30
+        h[264] = 0x30
+        putOctal(h, 329, 7, 0)          // devmajor
+        putOctal(h, 337, 7, 0)          // devminor
+        putChecksum(h)
+    }
+
+    /// The checksum is the byte sum of the header read with its own 8-byte field
+    /// as spaces, written as six octal digits, a NUL and a space.
+    METHOD putChecksum(MUTABLE REFERENCE binary[] h) {
+        FOR i = 148 UNTIL 156 { h[i] = 0x20 }
+        int64 sum = 0
+        FOR i = 0 UNTIL BLOCK { sum = sum + (h[i] INTO int64) }
+        putOctal(h, 148, 6, sum)
+        h[154] = 0x00
+        h[155] = 0x20
+    }
+
+    /// `digits` zero-padded octal digits of `value` at `at`; the field's last
+    /// byte is the NUL the header already holds.
+    METHOD putOctal(MUTABLE REFERENCE binary[] h, int64 at, int64 digits, int64 value) {
+        int64 v = value
+        int64 k = digits - 1
+        WHILE k >= 0 DO {
+            h[at + k] = 0x30 + (v BAND 0x7)
+            v = v RSHIFT 3
+            k = k - 1
+        }
+    }
+
+    /// `count` bytes of `src` from `from`, into the header at `at` (a name or prefix).
+    METHOD putBytes(MUTABLE REFERENCE binary[] h, int64 at, REFERENCE ByteBuffer src, int64 from, int64 count) {
+        FOR i = 0 UNTIL count { h[at + i] = src[from + i] }
+    }
+
+    /// `gzip -n -9 -f <tarPath>` replaces it with `<tarPath>.gz`. By argv, with
+    /// no shell, so there is no redirection: gzip writes the file itself.
+    METHOD gzip(REFERENCE String tarPath) RETURNS STATUS {
+        String[] args
+        args[args.length] := "-n"
+        args[args.length] := "-9"
+        args[args.length] := "-f"
+        args[args.length] := tarPath->clone()
+        ProcessResult r = Process->run("gzip", args)
+        IF r.exitCode != 0 THEN {
+            RETURN (FAILURE(("TarWriter: gzip failed: $2 ('$1')")->format(tarPath, r.err)))
+        }
+        RETURN (SUCCESS)
+    }
+}

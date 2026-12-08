@@ -1,0 +1,64 @@
+/*
+ WorkerBody.ev — V1 Part H.4.1: the drain-loop body each WorkerPool
+ worker thread runs.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// V1 Part H.4.1: the drain-loop body each WorkerPool worker thread runs.
+///
+/// INTERNAL — only WorkerPool names it. A WorkerBody IMPLEMENTS TaskStarter,
+/// so it can be handed to RawThread.spawn as the new thread's entry body.
+/// Its single field is a SHARED MUTABLE REFERENCE to the pool's
+/// WorkerPoolCore (the §9.6 carve-out — legal because WorkerPoolCore is a
+/// SHARED CLASS monitor), bound once at INIT exactly as Subscription binds
+/// its broker channel. WorkerPoolCore is shared-eligible (§9.1), so this is
+/// a strong (refcounted) handle: each worker body co-owns the core, which is
+/// freed only once the pool and every worker have dropped their share.
+///
+/// One WorkerBody is shared by every worker thread in a pool: it carries no
+/// per-thread mutable state, so all the workers can run the same `start()`
+/// concurrently. Each thread loops on `core->processNext()`, which blocks
+/// for work, runs one job, and returns FALSE only once the pool is shut down
+/// and drained — at which point the worker decrements the core's live-worker
+/// count and returns.
+///
+/// STATUS: V1 Part H.4.1 (2026-05-29).
+INTERNAL CLASS WorkerBody IMPLEMENTS TaskStarter {
+
+    // Strong (refcounted), aliased-mutable handle to the pool's engine. The
+    // SHARED carve-out is legal because WorkerPoolCore is a SHARED CLASS;
+    // shared-eligible, so this lowers to `_ev_shared<WorkerPoolCore>`. Bound
+    // once at INIT (retains). The pool still awaits worker exit before its
+    // own drop, but the strong share means the core can never dangle under a
+    // running worker even if that ordering were violated.
+    PRIVATE SHARED MUTABLE REFERENCE WorkerPoolCore core
+
+
+    INIT(MUTABLE REFERENCE WorkerPoolCore core) {
+        .core =@ core
+    }
+
+
+    CLEANUP {
+        // Drops this body's strong share of the core (one of the pool's
+        // worker shares). The core is freed once its last owner drops.
+    }
+
+
+    /// Thread entry. Runs the drain loop until the pool is shut down and
+    /// drained, then leaves — workerExited() wakes a teardown that is
+    /// waiting on the last worker. Always returns SUCCESS; per-job results
+    /// are handled inside processNext (fire-and-forget in V1).
+    METHOD start() RETURNS STATUS {
+        WHILE .core->processNext() DO {
+        }
+        .core->workerExited()
+        RETURN (SUCCESS)
+    }
+}

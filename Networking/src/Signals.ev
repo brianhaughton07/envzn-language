@@ -1,0 +1,25 @@
+// Signals.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The two process-wide steps around a SignalWatcher (its header has the full
+// usage). A NAMESPACE, not methods on the watcher: blockTermination runs
+// before any watcher exists, and one file holds one top-level type (E9005).
+NAMESPACE Signals {
+
+    // Masks SIGTERM and SIGINT in the calling thread and every thread it
+    // starts afterwards. Call it first, before any thread is created.
+    METHOD blockTermination() {
+        Posix.blockTerminationSignals()
+    }
+
+    // Sends this process SIGTERM, so a watcher still waiting returns. For a
+    // stop that did not come from a signal.
+    METHOD wake() {
+        Posix.raiseTerminate()
+    }
+}

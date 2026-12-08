@@ -1,0 +1,30 @@
+/*
+ JsonDiscard.ev — a Serializer that keeps nothing: what JsonReader.skipValue parses into.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE Json
+
+/// Every event succeeds and is dropped. `JsonReader.skipValue` parses the value it skips
+/// into one of these, so a skipped value is validated exactly as a read one is.
+INTERNAL FINAL CLASS JsonDiscard IMPLEMENTS Serializer {
+    INIT() { }
+
+    MODIFY METHOD putNull() RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putBool(boolean v) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putInt64(int64 v) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putUint64(uint64 v) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putFloat64(float64 v) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putNumber(number v) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putString(REFERENCE String v) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putStringBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD beginObject() RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putKey(REFERENCE String key) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD putKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD endObject() RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD beginArray() RETURNS STATUS { RETURN (SUCCESS) }
+    MODIFY METHOD endArray() RETURNS STATUS { RETURN (SUCCESS) }
+}

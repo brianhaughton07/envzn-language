@@ -1,0 +1,640 @@
+// TextColumn.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// TextColumn.ev — a named text column of the frame. A THIN wrapper: the storage,
+// the validity mask, the byte seam, and the ordering all live in
+// `mda::TextColumn` (Arrow's Utf8 layout — offsets + bytes + one bit per string).
+// What Data adds on top is the column's NAME, its dtype identity, and the
+// whitespace-aware *blank* semantics the frame's null-vs-blank two-state rests on
+// (mda knows null; "blank" is a Data-level reading of the bytes).
+//
+// The vectorised methods walk `store->bytes()` / `store->offsets()` directly —
+// one pass over contiguous memory, no per-cell object. `countWhere` is the
+// deliberate escape hatch: it materialises one DynamicString per cell.
+MODULE Data
+
+CLASS TextColumn IMPLEMENTS IColumn {
+    PRIVATE String colName
+    PRIVATE mda::TextColumn store
+
+    /// Adopt an mda text column under a name. The sole constructor: build the
+    /// store first (`mda::TextColumn s := CREATE mda::TextColumn(values)`), then
+    /// name it. Both the CSV-reader path (raw Arrow buffers) and the builder
+    /// path (a String[]) construct their store through mda, so Data never has a
+    /// second way to make a column.
+    INIT(REFERENCE String columnName, mda::TextColumn s) {
+        .colName := DUPLICATE columnName
+        .store := s
+    }
+
+    // ── IColumn ──────────────────────────────────────────────────────────
+    METHOD length() RETURNS int64 {
+        RETURN (.store->length())
+    }
+
+    METHOD name() RETURNS String {
+        RETURN (DUPLICATE .colName)
+    }
+
+    /// Null = the mask bit is clear. Distinct from *blank* (present whitespace).
+    METHOD isNull(int64 i) RETURNS boolean {
+        RETURN (.store->isNull(i))
+    }
+
+    METHOD nullCount() RETURNS int64 {
+        RETURN (.store->nullCount())
+    }
+
+    // ── the text surface ─────────────────────────────────────────────────
+
+    /// Materialise cell `i` (the per-cell path). A null cell reads as "".
+    METHOD get(int64 i) RETURNS String {
+        RETURN (.store->get(i))
+    }
+
+    // ── cleaning ops (DESIGN_QUEUE #99, the LGD port) ───────────────────
+
+    /// A copy with every null replaced by `v` (pandas `fillna(v)`). A blank cell
+    /// is present, not null, and is left alone.
+    METHOD fillNull(REFERENCE String v) RETURNS TextColumn {
+        int64 n = length()
+        String[] vals := CREATE(n)
+        boolean[] present := CREATE(n)
+        FOR i = 0 UNTIL n {
+            IF isNull(i) THEN {
+                vals[vals.length] := DUPLICATE v
+            }
+            ELSE {
+                vals[vals.length] := get(i)
+            }
+            present[present.length] = TRUE
+        }
+        mda::TextColumn filled := storeFromStrings(vals, present)
+        TextColumn out := CREATE TextColumn(.colName, filled)
+        RETURN (out)
+    }
+
+    /// The column as numbers (pandas `to_numeric(errors="coerce")`): a cell that
+    /// does not parse as a number becomes null, as does a null. INTEGER unless
+    /// some cell needs a fraction, then the whole column is FLOAT — inference's
+    /// own rule. Parses with `INTO int64` / `INTO float64`, not with CsvSource.
+    METHOD toNumber() RETURNS NumberColumn {
+        int64 n = length()
+        int64[] ints := CREATE(n)
+        float64[] floats := CREATE(n)
+        boolean[] present := CREATE(n)
+        boolean fractional = FALSE
+        FOR i = 0 UNTIL n {
+            int64 iv = 0
+            float64 fv = 0.0
+            boolean parsed = FALSE
+            IF NOT isNull(i) THEN {
+                String cell := get(i)
+                IF cell INTO int64 THEN {
+                    iv = $=
+                    fv = iv INTO float64
+                    parsed = TRUE
+                }
+                ELSE {
+                    IF cell INTO float64 THEN {
+                        fv = $=
+                        parsed = TRUE
+                        fractional = TRUE
+                    }
+                }
+            }
+            ints[ints.length] = iv
+            floats[floats.length] = fv
+            present[present.length] = parsed
+        }
+        IF fractional THEN {
+            NumberColumn asFloats := CREATE NumberColumn(.colName, floats, present)
+            RETURN (asFloats)
+        }
+        NumberColumn asInts := CREATE NumberColumn(.colName, ints, present)
+        RETURN (asInts)
+    }
+
+    /// How many distinct present values the column holds (pandas `nunique()`).
+    /// O(n), hashed — see `Distinct`.
+    METHOD distinctCount() RETURNS int64 {
+        String own := DUPLICATE .colName
+        Distinct counter := CREATE()
+        RETURN (counter->count(withName(own)))
+    }
+
+    /// Whether `c` is ASCII whitespace — the blank test's alphabet.
+    PRIVATE METHOD isAsciiSpace(binary c) RETURNS boolean {
+        RETURN ((c == 0x20) OR (c == 0x09) OR (c == 0x0A) OR (c == 0x0D))
+    }
+
+    /// The number of cells that are null OR whitespace-only — the axis
+    /// `requireValues` drops rows on. Vectorised: one pass over the byte seam,
+    /// no per-cell String. An empty slice counts as blank.
+    METHOD blankCount() RETURNS int64 {
+        int64 n = .store->length()
+        int64 blanks = 0
+        REFERENCE int64[] offs =@ .store->offsets()
+        REFERENCE binary[] bs =@ .store->bytes()
+        int64 i = 0
+        WHILE i < n DO {
+            IF .store->isNull(i) THEN {
+                blanks = blanks + 1
+            }
+            ELSE {
+                int64 start = offs[i]
+                int64 stop = offs[i + 1]
+                boolean allSpace = TRUE
+                int64 k = start
+                WHILE (k < stop) AND allSpace DO {
+                    IF NOT isAsciiSpace(bs[k]) THEN {
+                        allSpace = FALSE
+                    }
+                    k = k + 1
+                }
+                IF allSpace THEN {
+                    blanks = blanks + 1
+                }
+            }
+            i = i + 1
+        }
+        RETURN (blanks)
+    }
+
+    /// The number of cells satisfying `pred` — the per-cell escape hatch
+    /// (`cell: DynamicString -> boolean`). Materialises one DynamicString per
+    /// cell, so prefer a vectorised method where one exists.
+    METHOD countWhere(LAMBDA pred) RETURNS int64 {
+        int64 n = .store->length()
+        int64 hits = 0
+        int64 i = 0
+        WHILE i < n DO {
+            String raw := .store->get(i)
+            DynamicString cell := CREATE DynamicString(raw)
+            IF pred(cell) THEN {
+                hits = hits + 1
+            }
+            i = i + 1
+        }
+        RETURN (hits)
+    }
+
+    /// The distinct present values, first-seen order (delegates to the store).
+    ///
+    /// `Data` and `mda` each declare a `TextColumn` (deliberately: ours is the
+    /// named public column, theirs is the Arrow storage it wraps). An unqualified
+    /// `CREATE TextColumn(...)` resolves to OURS — a module's own class wins the
+    /// bare name; `mda::TextColumn` reaches the storage (Bug #301, fixed).
+    METHOD unique() RETURNS TextColumn {
+        mda::TextColumn u := .store->unique()
+        String n := DUPLICATE .colName
+        TextColumn out := CREATE TextColumn(n, u)
+        RETURN (out)
+    }
+
+    /// A STABLE permutation reading the column in byte-wise order, nulls last.
+    METHOD sortedIndices(boolean ascending) RETURNS int64[] {
+        RETURN (.store->sortedIndices(ascending))
+    }
+
+    // ── structural-transform contract (§7.6) ─────────────────────────────
+
+    /// Null, or present-but-whitespace-only. An empty present slice reads blank.
+    METHOD isNullOrBlank(int64 i) RETURNS boolean {
+        IF .store->isNull(i) THEN {
+            RETURN (TRUE)
+        }
+        REFERENCE int64[] offs =@ .store->offsets()
+        REFERENCE binary[] bs =@ .store->bytes()
+        int64 start = offs[i]
+        int64 stop = offs[i + 1]
+        int64 k = start
+        WHILE k < stop DO {
+            IF NOT isAsciiSpace(bs[k]) THEN {
+                RETURN (FALSE)
+            }
+            k = k + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// Rebuild the Arrow store keeping only the rows flagged in `keep` (keep-all
+    /// = a verbatim copy). One pass over the byte seam: kept cells' bytes are
+    /// concatenated into a fresh buffer, offsets recomputed, the validity mask
+    /// re-packed for the surviving rows. This is the copy the materialisation
+    /// seam performs; a null cell stays a zero-length slice with its bit clear.
+    PRIVATE METHOD rebuildStore(REFERENCE int64[] rows) RETURNS mda::TextColumn {
+        RETURN (.store->gather(rows))
+    }
+
+    /// Non-owning REFERENCE to the Arrow store — the byte seam a frame-level
+    /// operation (concat, a group key) reads without materialising a cell.
+    METHOD storeRef() RETURNS REFERENCE mda::TextColumn {
+        RETURN (.store)
+    }
+
+    /// The row list a `keep` mask denotes — every index whose flag is TRUE, in order.
+    PRIVATE METHOD rowsFromKeep(REFERENCE boolean[] keep) RETURNS int64[] {
+        int64[] rows := CREATE(keep.length)
+        int64 n = keep.length
+        int64 i = 0
+        WHILE i < n DO {
+            boolean take = keep[i]
+            IF take THEN {
+                rows[rows.length] = i
+            }
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    /// Every row, in order.
+    PRIVATE METHOD allRows() RETURNS int64[] {
+        int64[] rows := CREATE(length())
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            rows[rows.length] = i
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    /// A fresh owned copy under `newName` — the name/set-transform seam.
+    METHOD withName(REFERENCE String newName) RETURNS IColumn {
+        mda::TextColumn built := rebuildStore(allRows())
+        TextColumn col := CREATE TextColumn(newName, built)
+        RETURN (col)
+    }
+
+    /// A fresh owned copy keeping only `keep`-flagged rows — the row-drop seam.
+    METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn {
+        mda::TextColumn built := rebuildStore(rowsFromKeep(keep))
+        String nm := DUPLICATE .colName
+        TextColumn col := CREATE TextColumn(nm, built)
+        RETURN (col)
+    }
+
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; a `-1` row is a
+    /// null cell. Repeats and reorders are allowed — the gather seam every join,
+    /// sort and group-first rides.
+    METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn {
+        mda::TextColumn built := rebuildStore(rows)
+        String nm := DUPLICATE .colName
+        TextColumn col := CREATE TextColumn(nm, built)
+        RETURN (col)
+    }
+
+    // ── vectorised text transforms (§6 — the ColumnExpr surface) ─────────
+    //
+    // Each returns a NEW column, name and validity preserved (a null cell stays
+    // a null cell). `lowercase`/`uppercase`/`trimmed` are a single pass over the
+    // contiguous byte seam (ASCII case/whitespace — multi-byte UTF-8 bytes are
+    // >= 0x80 and untouched), the "one buffer, not N" path. `titled` and
+    // `replaced` are per-cell (word logic reuses the kernel's `toTitleCase`;
+    // regex needs cell boundaries), each reusing one output buffer.
+
+    /// The validity mask re-packed from the store (nulls preserved across a copy).
+    PRIVATE METHOD packedMask() RETURNS uint8[] {
+        int64 n = .store->length()
+        uint8[] mask
+        int64 nb = (n + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT .store->isNull(i) THEN {
+                int64 bi = i RSHIFT 3
+                uint8 bit = one LSHIFT (i BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            i = i + 1
+        }
+        RETURN (mask)
+    }
+
+    /// A copy under a new name (data + validity verbatim).
+    METHOD renamed(REFERENCE String newName) RETURNS TextColumn {
+        mda::TextColumn built := rebuildStore(allRows())
+        TextColumn out := CREATE TextColumn(newName, built)
+        RETURN (out)
+    }
+
+    /// ASCII-lowercased (single pass over the byte seam; lengths unchanged).
+    METHOD lowercase() RETURNS TextColumn {
+        REFERENCE int64[] offs =@ .store->offsets()
+        REFERENCE binary[] bs =@ .store->bytes()
+        int64[] outOffs := CREATE(offs.length)
+        int64 oi = 0
+        WHILE oi < offs.length DO {
+            outOffs[outOffs.length] = offs[oi]
+            oi = oi + 1
+        }
+        binary[] outBytes
+        int64 bl = bs.length
+        int64 k = 0
+        WHILE k < bl DO {
+            binary ch = bs[k]
+            IF (ch >= 0x41) AND (ch <= 0x5A) THEN {
+                ch = ch + 0x20
+            }
+            outBytes[outBytes.length] = ch
+            k = k + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(outOffs, outBytes, packedMask())
+        TextColumn out := CREATE TextColumn(DUPLICATE .colName, built)
+        RETURN (out)
+    }
+
+    /// ASCII-uppercased (single pass over the byte seam; lengths unchanged).
+    METHOD uppercase() RETURNS TextColumn {
+        REFERENCE int64[] offs =@ .store->offsets()
+        REFERENCE binary[] bs =@ .store->bytes()
+        int64[] outOffs := CREATE(offs.length)
+        int64 oi = 0
+        WHILE oi < offs.length DO {
+            outOffs[outOffs.length] = offs[oi]
+            oi = oi + 1
+        }
+        binary[] outBytes
+        int64 bl = bs.length
+        int64 k = 0
+        WHILE k < bl DO {
+            binary ch = bs[k]
+            IF (ch >= 0x61) AND (ch <= 0x7A) THEN {
+                ch = ch - 0x20
+            }
+            outBytes[outBytes.length] = ch
+            k = k + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(outOffs, outBytes, packedMask())
+        TextColumn out := CREATE TextColumn(DUPLICATE .colName, built)
+        RETURN (out)
+    }
+
+    /// ASCII-whitespace trimmed both ends, per cell (a null stays null).
+    METHOD trimmed() RETURNS TextColumn {
+        int64 n = .store->length()
+        REFERENCE int64[] offs =@ .store->offsets()
+        REFERENCE binary[] bs =@ .store->bytes()
+        int64[] outOffs
+        outOffs[0] = 0
+        binary[] outBytes
+        int64 i = 0
+        WHILE i < n DO {
+            int64 start = offs[i]
+            int64 stop = offs[i + 1]
+            WHILE (start < stop) AND isAsciiSpace(bs[start]) DO {
+                start = start + 1
+            }
+            WHILE (stop > start) AND isAsciiSpace(bs[stop - 1]) DO {
+                stop = stop - 1
+            }
+            int64 k = start
+            WHILE k < stop DO {
+                outBytes[outBytes.length] = bs[k]
+                k = k + 1
+            }
+            outOffs[outOffs.length] = outBytes.length
+            i = i + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(outOffs, outBytes, packedMask())
+        TextColumn out := CREATE TextColumn(DUPLICATE .colName, built)
+        RETURN (out)
+    }
+
+    /// Title-cased per cell via the kernel's word-aware `toTitleCase`
+    /// (boundaries at space / `-` / `'`); a null stays null.
+    METHOD titled() RETURNS TextColumn {
+        int64 n = .store->length()
+        int64[] outOffs := CREATE(n)
+        outOffs[0] = 0
+        binary[] outBytes
+        int64 i = 0
+        WHILE i < n DO {
+            IF .store->isNull(i) THEN {
+                outOffs[outOffs.length] = outBytes.length
+            }
+            ELSE {
+                String cell := .store->get(i)
+                DynamicString ds := CREATE DynamicString(cell)
+                STATUS s = ds->toTitleCase()
+                IF s IS FAILURE THEN { }
+                String t := ds->toString()
+                ByteBuffer bb := t INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bd =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    outBytes[outBytes.length] = bd[k]
+                    k = k + 1
+                }
+                outOffs[outOffs.length] = outBytes.length
+            }
+            i = i + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(outOffs, outBytes, packedMask())
+        TextColumn out := CREATE TextColumn(DUPLICATE .colName, built)
+        RETURN (out)
+    }
+
+    /// Every match of `pattern` replaced by `repl`, per cell (regex needs cell
+    /// boundaries; the compiled pattern is reused across cells). A null stays
+    /// null. Global replace, per `Regex.replace`'s contract.
+    METHOD replaced(REFERENCE Regex::Regex pattern, REFERENCE String repl) RETURNS TextColumn {
+        int64 n = .store->length()
+        int64[] outOffs := CREATE(n)
+        outOffs[0] = 0
+        binary[] outBytes
+        int64 i = 0
+        WHILE i < n DO {
+            IF .store->isNull(i) THEN {
+                outOffs[outOffs.length] = outBytes.length
+            }
+            ELSE {
+                String cell := .store->get(i)
+                String rep := pattern->replace(cell, repl)
+                ByteBuffer bb := rep INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bd =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    outBytes[outBytes.length] = bd[k]
+                    k = k + 1
+                }
+                outOffs[outOffs.length] = outBytes.length
+            }
+            i = i + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(outOffs, outBytes, packedMask())
+        TextColumn out := CREATE TextColumn(DUPLICATE .colName, built)
+        RETURN (out)
+    }
+
+    /// A new column (this column's name) from parallel `values` + `present`
+    /// arrays: cell `i` is `values[i]` when `present[i]`, else null. The
+    /// materialisation the per-cell `ColumnExpr.map` builds its result from
+    /// (the lambda must be invoked in the method that declares the LAMBDA
+    /// parameter for its signature to infer — so `map` collects, this rebuilds).
+    METHOD rebuiltFrom(REFERENCE String[] values, REFERENCE boolean[] present) RETURNS TextColumn {
+        int64 n = values.length
+        int64[] outOffs
+        outOffs[0] = 0
+        binary[] outBytes
+        uint8[] mask
+        int64 nb = (n + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 i = 0
+        WHILE i < n DO {
+            boolean isPresent = present[i]
+            IF isPresent THEN {
+                REFERENCE String v =@ values[i]
+                ByteBuffer bb := v INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bd =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    outBytes[outBytes.length] = bd[k]
+                    k = k + 1
+                }
+                outOffs[outOffs.length] = outBytes.length
+                int64 bi = i RSHIFT 3
+                uint8 bit = one LSHIFT (i BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            ELSE {
+                outOffs[outOffs.length] = outBytes.length
+            }
+            i = i + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(outOffs, outBytes, mask)
+        TextColumn out := CREATE TextColumn(DUPLICATE .colName, built)
+        RETURN (out)
+    }
+
+    // valueCounts() RETURNS DataFrame — deferred to the DataFrame phase: it
+    // returns a two-column frame (value:TextColumn, count:NumberColumn), so it
+    // cannot be written before DataFrame exists.
+    // ── concat seam ──────────────────────────────────────────────────────
+
+    /// This column's rows followed by `other`'s — the `DataFrame.concat` seam.
+    /// Same name as this column; nulls carried from both sides.
+    METHOD appendColumn(REFERENCE IColumn otherCol) RETURNS TextColumn {
+        WHEN otherCol IS TextColumn {
+            mda::TextColumn built := .store->concat(otherCol->storeRef())
+            String nm := DUPLICATE .colName
+            TextColumn col := CREATE TextColumn(nm, built)
+            RETURN (col)
+        }
+        ELSE {
+            PANIC DataError("TextColumn.appendColumn: the other column is not a TextColumn")
+        }
+    }
+
+    /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    PRIVATE METHOD packPresence(REFERENCE boolean[] present) RETURNS uint8[] {
+        int64 kept = present.length
+        uint8[] mask
+        int64 nb = (kept + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 j = 0
+        WHILE j < kept DO {
+            boolean bitOn = present[j]
+            IF bitOn THEN {
+                int64 bi = j RSHIFT 3
+                uint8 bit = one LSHIFT (j BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            j = j + 1
+        }
+        RETURN (mask)
+    }
+
+    /// An mda text store from per-row strings + presence: a null row is a
+    /// zero-length slice with its validity bit clear.
+    PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
+        int64 n = vals.length
+        int64[] offsets
+        offsets[0] = 0
+        binary[] bytes
+        int64 i = 0
+        WHILE i < n DO {
+            boolean here = present[i]
+            IF here THEN {
+                REFERENCE String cell =@ vals[i]
+                ByteBuffer bb := cell INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bdata =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    bytes[bytes.length] = bdata[k]
+                    k = k + 1
+                }
+            }
+            offsets[i + 1] = bytes.length
+            i = i + 1
+        }
+        mda::TextColumn built := CREATE mda::TextColumn(offsets, bytes, packPresence(present))
+        RETURN (built)
+    }
+
+    // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
+
+    /// Order cell `a` against cell `b`: -1 before, 0 equal, 1 after. Contract:
+    /// both cells are PRESENT — the null policy lives in `DataFrame.sortBy`, so
+    /// each kind only has to order real values.
+    ///
+    /// Compared byte-wise over UTF-8, which is code-point order, and which avoids
+    /// building two `String`s per comparison in a sort's inner loop.
+    METHOD compareRows(int64 a, int64 b) RETURNS int32 {
+        REFERENCE int64[] offs =@ .store->offsets()
+        REFERENCE binary[] data =@ .store->bytes()
+        int64 aStart = offs[a]
+        int64 aLen = offs[a + 1] - aStart
+        int64 bStart = offs[b]
+        int64 bLen = offs[b + 1] - bStart
+        int64 shorter = aLen
+        IF bLen < shorter THEN {
+            shorter = bLen
+        }
+        int64 i = 0
+        WHILE i < shorter DO {
+            binary xb = data[aStart + i]
+            binary yb = data[bStart + i]
+            int32 x = xb INTO int32
+            int32 y = yb INTO int32
+            IF x < y THEN {
+                RETURN (-1)
+            }
+            IF x > y THEN {
+                RETURN (1)
+            }
+            i = i + 1
+        }
+        IF aLen < bLen THEN {
+            RETURN (-1)
+        }
+        IF aLen > bLen THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+}

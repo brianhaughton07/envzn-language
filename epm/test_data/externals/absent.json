@@ -1,0 +1,17 @@
+{
+  "name": "fxAbsent",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "external-dependencies": [
+    {
+      "package": "nosuchlib",
+      "version": ">=1.0",
+      "link": "library",
+      "form": "shared",
+      "libraries": ["nosuchlib"],
+      "headers": ["nosuchlib.h"]
+    }
+  ]
+}

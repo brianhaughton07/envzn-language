@@ -1,0 +1,57 @@
+/*
+ AtomicChar16.ev — INTERNAL kernel class wrapping a single lock-free
+ atomic `char16` (UTF-16 code unit). Part of the 
+ concrete-types-per-T atomic family. See AtomicBoolean.ev for the
+ design rationale.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_atomic_char16_create(uint16 initial) RETURNS UNSAFE.HANDLE
+FOREIGN BIND ev_atomic_char16_destroy(UNSAFE.HANDLE h)
+FOREIGN BIND ev_atomic_char16_load(UNSAFE.HANDLE h) RETURNS uint16
+FOREIGN BIND ev_atomic_char16_store(UNSAFE.HANDLE h, uint16 v)
+FOREIGN BIND ev_atomic_char16_cas(UNSAFE.HANDLE h, uint16 expected, uint16 desired) RETURNS boolean
+
+
+/// INTERNAL kernel class wrapping a single lock-free atomic `char16` (UTF-16 code unit). 
+///
+/// FFI signatures use `uint16` (E2090 forbids `char16` at the C
+/// boundary); the AtomicChar16 method surface uses `char16` and the
+/// conversion is a free bit-cast since `char16` ≡ `uint16` at storage.
+CLASS AtomicChar16 {
+
+    PRIVATE UNSAFE.HANDLE native
+
+    INIT(char16 initialValue) {
+        uint16 raw = initialValue
+        .native = FOREIGN::ev_atomic_char16_create(raw)
+    }
+
+    CLEANUP {
+        FOREIGN::ev_atomic_char16_destroy(.native)
+    }
+
+    METHOD load() RETURNS char16 {
+        uint16 raw = FOREIGN::ev_atomic_char16_load(.native)
+        char16 result = raw
+        RETURN (result)
+    }
+
+    METHOD store(char16 newValue) {
+        uint16 raw = newValue
+        FOREIGN::ev_atomic_char16_store(.native, raw)
+    }
+
+    METHOD compareExchange(char16 expected, char16 desired) RETURNS boolean {
+        uint16 e = expected
+        uint16 d = desired
+        boolean swapped = FOREIGN::ev_atomic_char16_cas(.native, e, d)
+        RETURN (swapped)
+    }
+}

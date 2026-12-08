@@ -1,0 +1,64 @@
+// SerdeTimeDurationTest.ev — the serdeTimeDurationSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeTimeDurationSmoke — serde 3E: a TimeDuration travels as an ISO-8601 duration
+// string (`format()` out / `DurationText.parse` in), scalar + Array[TimeDuration].
+//
+// Merged into Json/tests from smokes_archived/serdeTimeDurationSmoke as SerdeTimeDurationTest.
+
+MODULE JsonTest
+
+CLASS SerdeTimeDurationTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — TimeDuration serialize (ISO-8601 string)")
+
+        TimeDuration d := CREATE TimeDuration(0, 1, 30, 0, 0)   // 1h30m → "PT1H30M"
+        Session s := CREATE Session("run", d)
+        TimeDuration zero := CREATE TimeDuration()              // "PT0S"
+        TimeDuration frac := CREATE TimeDuration(0, 0, 0, 1, 500) // 1.5s → "PT1.500S"
+        s->addLap(zero)
+        s->addLap(frac)
+
+        String expected = "{\"label\":\"run\",\"elapsed\":\"PT1H30M\",\"laps\":[\"PT0S\",\"PT1.500S\"]}"
+        IF Json::Codec.serialize(s) THEN {
+            String got := $=
+            r->expectString("a TimeDuration serializes as ISO-8601 text", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — TimeDuration reconstruct (round-trip)")
+
+        IF Json::Codec.parse[Session](expected) THEN {
+            Session q := $=
+            r->expectString("label round-tripped", q->getLabel(), "run")
+            r->expectInt("both laps decoded", q->lapCount(), 2)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Session]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — a malformed duration is a decode FAILURE")
+
+        IF Json::Codec.parse[Session]("{\"label\":\"x\",\"elapsed\":\"not-a-duration\",\"laps\":[]}") THEN {
+            r->fail("bad duration", "expected a decode FAILURE for a malformed duration")
+        }
+        ELSE {
+            r->pass("a malformed duration string fails the parse")
+        }
+    }
+}

@@ -1,0 +1,36 @@
+// CountingSocketHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketHandler
+ALIAS Networking::WebSocketSession
+ALIAS Networking::WebSocketMessage
+ALIAS Networking::HttpRequest
+
+// Answers each message with how many this session has had: its own field is
+// the session's state (design §7.2), so a second connection starts again at 1.
+CLASS CountingSocketHandler IMPLEMENTS WebSocketHandler {
+    PRIVATE int64 count
+
+    INIT() {
+        .count = 0
+    }
+
+    // Nothing to set up.
+    MODIFY METHOD onOpen(MUTABLE REFERENCE WebSocketSession s, REFERENCE HttpRequest upgrade) RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    // Replies with this session's running count, as text.
+    MODIFY METHOD onMessage(MUTABLE REFERENCE WebSocketSession s, REFERENCE WebSocketMessage m) RETURNS STATUS {
+        .count = .count + 1
+        String reply := .count INTO String
+        RETURN (s->send(CREATE WebSocketMessage(reply)))
+    }
+
+    MODIFY METHOD onClose(int32 code, REFERENCE String reason) { }        // nothing to release
+}

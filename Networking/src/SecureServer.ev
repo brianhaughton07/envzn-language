@@ -1,0 +1,24 @@
+// SecureServer.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A Server over TLS (design §5.1). It fills no protocol, so it stays
+// abstract. The transport is built inside SUPER(CREATE …): passing an owning
+// parameter on through SUPER(p) is gh #519.
+//
+// newProtocol is redeclared, though inherited: an ABSTRACT CLASS must itself
+// declare an ABSTRACT METHOD (E6073), and an inherited one does not count.
+//
+// Nothing in the module extends it yet: SecureHttpServer and
+// SecureWebSocketServer extend Server directly until gh #519 is fixed.
+ABSTRACT CLASS SecureServer EXTENDS Server {
+    INIT(TlsContext tls) { SUPER(CREATE TlsTransport(tls)) }
+
+    // Server's slot, left for the subclass: a fresh Protocol per connection,
+    // built on the accept thread.
+    PROTECTED ABSTRACT METHOD newProtocol() RETURNS Protocol
+}

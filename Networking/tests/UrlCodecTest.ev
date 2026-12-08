@@ -1,0 +1,107 @@
+// UrlCodecTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Unit tests for UrlCodec, the RFC 3986 percent-encoder and decoder. The
+// encoder's exact byte-for-byte output matters beyond correctness: a SigV4
+// canonical request is signed over it, so a lowercase hex digit or an
+// unescaped tilde is a signature mismatch, not a cosmetic difference.
+CLASS UrlCodecTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("UrlCodec: encode")
+        testEncodeUnreserved(r)
+        testEncodeReserved(r)
+        testEncodeUtf8(r)
+        testEncodePath(r)
+        r->beginSection("UrlCodec: decode")
+        testDecodeWellFormed(r)
+        testDecodeMalformed(r)
+        testRoundTrip(r)
+    }
+
+    METHOD testEncodeUnreserved(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("unreserved set passes through", Networking::UrlCodec.encode("AZaz09-._~"), "AZaz09-._~")
+        r->expectString("empty stays empty", Networking::UrlCodec.encode(""), "")
+    }
+
+    METHOD testEncodeReserved(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("space is %20, never +", Networking::UrlCodec.encode("a b"), "a%20b")
+        r->expectString("slash is escaped in a component", Networking::UrlCodec.encode("a/b"), "a%2Fb")
+        r->expectString("query delimiters are escaped", Networking::UrlCodec.encode("k=v&x?y"), "k%3Dv%26x%3Fy")
+        r->expectString("hex digits are uppercase", Networking::UrlCodec.encode("*"), "%2A")
+        r->expectString("percent itself is escaped", Networking::UrlCodec.encode("100%"), "100%25")
+    }
+
+    METHOD testEncodeUtf8(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("two-byte code point", Networking::UrlCodec.encode("é"), "%C3%A9")
+        r->expectString("three-byte code point", Networking::UrlCodec.encode("€"), "%E2%82%AC")
+        r->expectString("four-byte code point", Networking::UrlCodec.encode("😀"), "%F0%9F%98%80")
+    }
+
+    METHOD testEncodePath(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectString("path keeps its slashes", Networking::UrlCodec.encodePath("/a b/c"), "/a%20b/c")
+        r->expectString("path still escapes everything else", Networking::UrlCodec.encodePath("/x?y"), "/x%3Fy")
+    }
+
+    METHOD testDecodeWellFormed(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF Networking::UrlCodec.decode("a%20b") THEN {
+            String d := $=
+            r->expectString("%20 is a space", d, "a b")
+        }
+        ELSE { r->fail("%20 is a space", $!) }
+
+        IF Networking::UrlCodec.decode("%C3%A9") THEN {
+            String d := $=
+            r->expectString("UTF-8 bytes reassemble", d, "é")
+        }
+        ELSE { r->fail("UTF-8 bytes reassemble", $!) }
+
+        IF Networking::UrlCodec.decode("%c3%a9") THEN {
+            String d := $=
+            r->expectString("lowercase hex is accepted", d, "é")
+        }
+        ELSE { r->fail("lowercase hex is accepted", $!) }
+
+        IF Networking::UrlCodec.decode("plain-text_only.~") THEN {
+            String d := $=
+            r->expectString("nothing to decode passes through", d, "plain-text_only.~")
+        }
+        ELSE { r->fail("nothing to decode passes through", $!) }
+
+        IF Networking::UrlCodec.decode("a+b") THEN {
+            String d := $=
+            r->expectString("plus is literal (RFC 3986, not form encoding)", d, "a+b")
+        }
+        ELSE { r->fail("plus is literal", $!) }
+    }
+
+    METHOD testDecodeMalformed(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF Networking::UrlCodec.decode("%zz") THEN { r->fail("non-hex after percent fails", "decoded") }
+        ELSE { r->pass("non-hex after percent fails") }
+
+        IF Networking::UrlCodec.decode("abc%4") THEN { r->fail("truncated escape fails", "decoded") }
+        ELSE { r->pass("truncated escape fails") }
+
+        IF Networking::UrlCodec.decode("abc%") THEN { r->fail("trailing percent fails", "decoded") }
+        ELSE { r->pass("trailing percent fails") }
+
+        IF Networking::UrlCodec.decode("%FF") THEN { r->fail("invalid UTF-8 fails", "decoded") }
+        ELSE { r->pass("invalid UTF-8 fails") }
+    }
+
+    METHOD testRoundTrip(MUTABLE REFERENCE evTest::TestRunner r) {
+        String original := "key=va lue&ü/€ 100%"
+        String encoded := Networking::UrlCodec.encode(original)
+        IF Networking::UrlCodec.decode(encoded) THEN {
+            String back := $=
+            r->expectString("decode(encode(s)) is s", back, original)
+        }
+        ELSE { r->fail("decode(encode(s)) is s", $!) }
+    }
+}

@@ -1,0 +1,237 @@
+// Fetcher.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Fetcher {
+
+    CONSTANT String httpsLit = "https://"
+    CONSTANT String httpLit = "http://"
+    CONSTANT String gitLit = ".git"
+    CONSTANT String ghLit = "github.com/"
+
+    INIT() { }
+
+    // Parse "github.com/user/repo" (possibly with trailing slashes or ".git") into
+    // (user, repo). Returns ("","") on anything the parser doesn't understand.
+    METHOD splitGitHubUrl(REFERENCE String gitUrl) RETURNS (GitHubRepo result) {
+        String user
+        String repo
+        String s := gitUrl->clone()
+        // Search needles materialised as char32[] (StringView's element type).
+        char32[] slashN  := ['/']
+        // Strip protocol prefix if present.
+        IF s->view(0, s->length())->startsWith(httpsLit->view(0, httpsLit->length())->copy()) THEN { 
+            s := s->substring(8, s->length() - 8) 
+        }
+        //String httpLit := "http://"
+        IF s->view(0, s->length())->startsWith(httpLit->view(0, httpLit->length())->copy()) THEN { 
+            s := s->substring(7, s->length() - 7) 
+        }
+        // Strip optional ".git" suffix.
+        IF s->view(0, s->length())->endsWith(gitLit->view(0, gitLit->length())->copy()) THEN { 
+            s := s->substring(0, s->length() - 4) 
+        }
+        // Expect "github.com/<user>/<repo>[/...]".
+
+        IF NOT s->view(0, s->length())->startsWith(ghLit->view(0, ghLit->length())->copy()) THEN {
+            RETURN (CREATE GitHubRepo(user->clone(), repo->clone()))
+        }
+        String rest := s->substring(11, s->length() - 11)
+        // find returns a view-relative index; a full-span view makes it absolute.
+        int64 slash
+        IF rest->view(0, rest->length())->find(slashN) THEN {
+            slash = $=
+        }
+        ELSE {
+            RETURN (CREATE GitHubRepo(user->clone(), repo->clone()))
+        }
+        user := rest->substring(0, slash)
+        String tail := rest->substring(slash + 1, rest->length() - (slash + 1))
+        // Trim any further path component after the repo name.
+        IF tail->view(0, tail->length())->find(slashN) THEN {
+            int64 next := $=
+            tail := tail->substring(0, next)
+        }
+        repo := tail
+        RETURN (CREATE GitHubRepo(user->clone(), repo->clone()))
+    }
+
+    // Download the tarball for (user, repo, tag) to <cacheDir>/<repo>@<tag>.tar.gz.
+    // Pipe-XOR: SUCCESS yields the written path; FAILURE on network / write error.
+    METHOD downloadTarball(REFERENCE String gitUrl, REFERENCE String tag, REFERENCE String cacheDir) RETURNS (String path | STATUS result) {
+        GitHubRepo gh := splitGitHubUrl(gitUrl)
+        String user := gh.user
+        String repo := gh.repo
+        IF (user->length() == 0) OR (repo->length() == 0) THEN {
+            result = FAILURE(("unrecognized git URL: $1")->format(gitUrl))
+            RETURN (result)
+        }
+
+        String url := ("https://github.com/$1/$2/archive/refs/tags/$3.tar.gz")->format(user, repo, tag)
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->get(url)
+
+        // GitHub redirects tag tarballs (302) to codeload.github.com, and
+        // HttpClient follows it, so the response here is the final hop's:
+        // 200 is the only success.
+        IF resp.statusCode != 200 THEN {
+            result = FAILURE(("GET $1 → HTTP $2")->format(url, resp.statusCode))
+            RETURN (result)
+        }
+
+        Path cache := CREATE(cacheDir)
+        IF NOT cache->isDirectory() THEN { cache->makeDir() }
+
+        path := ("$1/$2@$3.tar.gz")->format(cacheDir, repo, tag)
+        File f := CREATE(path)
+        // The tarball is binary — write the raw bytes, never via writeText
+        // (which is for UTF-8 text). resp.body is a ByteBuffer; copy its bytes
+        // to a binary[] and write through File.write(binary[]).
+        binary[] tarBytes := resp.body->view(0, resp.body->size())->copy()
+        IF f->write(tarBytes) THEN {
+            RETURN (path)
+        }
+        result = FAILURE(("failed to write tarball to $1")->format(path))
+        RETURN (result)
+    }
+
+    // List tags for (user, repo) via GitHub REST API.
+    // Pipe-XOR: SUCCESS yields the parsed Tag[]; FAILURE on network error.
+    METHOD listTags(REFERENCE String gitUrl) RETURNS (Tag[] tags | STATUS result) {
+        GitHubRepo gh := splitGitHubUrl(gitUrl)
+        String user := gh.user
+        String repo := gh.repo
+        IF (user->length() == 0) OR (repo->length() == 0) THEN {
+            result = FAILURE(("unrecognized git URL: $1")->format(gitUrl))
+            RETURN (result)
+        }
+
+        String url := ("https://api.github.com/repos/$1/$2/tags")->format(user, repo)
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->get(url)
+        IF resp.statusCode != 200 THEN {
+            result = FAILURE(("GET $1 → HTTP $2")->format(url, resp.statusCode))
+            RETURN (result)
+        }
+
+        // GitHub tags API returns [{"name":"v1.0.0","commit":{"sha":"abc..."}}, ...].
+        JsonParser j := CREATE()
+        String bodyText := ""
+        IF resp.body INTO String THEN {
+            bodyText := $=
+        }
+        ELSE {
+            result = FAILURE("response body is not valid UTF-8")
+            RETURN (result)
+        }
+        JsonValue parsed := j->parse(bodyText)
+        IF parsed.kind->equals("array") THEN {
+            int64 itemsLen = parsed.items->size()
+            FOR i = 0 UNTIL itemsLen {
+                REFERENCE JsonValue entry =@ parsed.items[i]
+                IF entry.kind->equals("object") THEN {
+                    String name = ""
+                    String sha = ""
+                    FOR j2 = 0 UNTIL entry.fieldNames.length {
+                        REFERENCE String k =@ entry.fieldNames[j2]
+                        REFERENCE JsonValue v =@ entry.fieldValues[j2]
+                        IF (k->equals("name")) AND (v.kind->equals("string")) THEN { name := v.strVal->clone() }
+                        IF (k->equals("commit")) AND (v.kind->equals("object")) THEN {
+                            FOR k2 = 0 UNTIL v.fieldNames.length {
+                                IF (v.fieldNames[k2]->equals("sha")) AND (v.fieldValues[k2].kind->equals("string")) THEN {
+                                    sha := v.fieldValues[k2].strVal->clone()
+                                }
+                            }
+                        }
+                    }
+                    IF name->length() > 0 THEN {
+                        Tag t = CREATE(name, sha)
+                        tags[tags.length] := t
+                    }
+                }
+            }
+        }
+        RETURN (tags)
+    }
+
+    // Extract a downloaded tarball into destDir. Shells out to `tar -xzf`.
+    METHOD extractTarball(REFERENCE String tarballPath, REFERENCE String destDir) RETURNS STATUS {
+        Path dest := CREATE(destDir)
+        IF NOT dest->isDirectory() THEN { dest->makeDir() }
+
+        String[] args
+        args[args.length] := "-xzf"
+        args[args.length] := tarballPath->clone()
+        args[args.length] := "-C"
+        args[args.length] := destDir->clone()
+        ProcessResult r := Process->run("tar", args)
+        IF r.exitCode != 0 THEN {
+            RETURN (FAILURE(("tar -xzf $1 → exit $2$: $3")->format(tarballPath, r.exitCode, r.err)))
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Look up the commit SHA for a specific tag.
+    // Pipe-XOR: SUCCESS yields the SHA; FAILURE if the tag is absent.
+    METHOD resolveSha(REFERENCE String gitUrl, REFERENCE String tag) RETURNS (String sha | STATUS result) {
+        Tag[] tags
+        IF listTags(gitUrl) THEN {
+            tags = $=
+        }
+        ELSE {
+            result = FAILURE($!)
+            RETURN (result)
+        }
+        FOR i = 0 UNTIL tags.length {
+            Tag t := tags[i]
+            IF t.name->equals(tag) THEN {
+                sha := t.commitSha
+                RETURN (sha)
+            }
+        }
+        result = FAILURE(("tag $1 not found in $2")->format(tag, gitUrl))
+        RETURN (result)
+    }
+
+    // Select the highest tag satisfying a semver range (Phase 4): enumerate the
+    // repo's tags, run them through Semver.selectHighest (which tolerates a
+    // leading "v" and skips non-semver tags), and return the winning Tag — its
+    // `name` is the concrete tag to download, `commitSha` the pinned commit.
+    METHOD resolveVersion(REFERENCE String gitUrl, REFERENCE String range) RETURNS (Tag chosen | STATUS result) {
+        Tag[] tags
+        IF listTags(gitUrl) THEN {
+            tags = $=
+        }
+        ELSE {
+            result = FAILURE($!)
+            RETURN (result)
+        }
+        String[] names
+        FOR i = 0 UNTIL tags.length {
+            Tag t := tags[i]
+            names[names.length] := t.name->clone()
+        }
+        Semver sv := CREATE()
+        String chosenName = ""
+        IF sv->selectHighest(names, range) THEN {
+            chosenName := $=
+        }
+        ELSE {
+            result = FAILURE(("no tag in $1 satisfies '$2'")->format(gitUrl, range))
+            RETURN (result)
+        }
+        FOR i = 0 UNTIL tags.length {
+            Tag t := tags[i]
+            IF t.name->equals(chosenName) THEN {
+                chosen := t
+                RETURN (chosen)
+            }
+        }
+        result = FAILURE(("selected tag $1 not found")->format(chosenName))
+        RETURN (result)
+    }
+}

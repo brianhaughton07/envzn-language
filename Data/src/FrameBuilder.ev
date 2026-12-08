@@ -1,0 +1,39 @@
+// FrameBuilder.ev — the one mutable, transient way to assemble a frame
+// programmatically (the non-file birth path). It collects columns, then `build()`s
+// once into an immutable `DataFrame` and is spent — it never flows through a
+// transform signature.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Each column self-names (its `IColumn::name()`), so `addColumn` takes only the
+// column: there is no separate name argument to keep in sync with the column's own
+// name. The builder MOVES each column in, and MOVES the whole set out at `build()`.
+MODULE Data
+
+CLASS FrameBuilder {
+    PRIVATE IColumn[] cols
+
+    INIT() {
+    }
+
+    /// Append a column. The builder takes ownership (a plain parameter owns) — the caller's handle
+    /// is spent, matching the column-major, build-once shape.
+    MODIFY METHOD addColumn(IColumn col) {
+        .cols[.cols.length] := col
+    }
+
+    /// How many columns have been added so far.
+    METHOD columnCount() RETURNS int64 {
+        RETURN (.cols.length)
+    }
+
+    /// Freeze the collected columns into an immutable `DataFrame`. The builder's
+    /// column set is MOVED into the frame (MODIFY: `.cols` is consumed), so the
+    /// builder is spent after this call.
+    MODIFY METHOD build() RETURNS DataFrame {
+        DataFrame f := CREATE DataFrame(.cols)
+        RETURN (f)
+    }
+}

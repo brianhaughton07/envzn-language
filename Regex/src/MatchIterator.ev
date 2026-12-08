@@ -1,0 +1,211 @@
+// MatchIterator.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Regex
+
+FOREIGN_TYPE BIND (pcre2_code_8 *) Pcre2Code
+FOREIGN_TYPE BIND (pcre2_match_data_8 *) Pcre2MatchData
+FOREIGN_TYPE BIND (pcre2_general_context_8 *) Pcre2GeneralCtx
+FOREIGN_TYPE BIND (pcre2_match_context_8 *) Pcre2MatchCtx
+
+FOREIGN BIND CONSTANT uint32 PCRE2_NOTEMPTY_ATSTART
+FOREIGN BIND CONSTANT uint32 PCRE2_ANCHORED
+
+FOREIGN BIND pcre2_code_copy_8(Pcre2Code code) RETURNS Pcre2Code
+FOREIGN BIND pcre2_code_free_8(Pcre2Code code)
+FOREIGN BIND pcre2_match_data_create_from_pattern_8(Pcre2Code code, Pcre2GeneralCtx context) RETURNS Pcre2MatchData
+FOREIGN BIND pcre2_match_data_free_8(Pcre2MatchData matchData)
+FOREIGN BIND pcre2_match_8(Pcre2Code code, binary[] subject, C.size_t length, C.size_t startOffset, uint32 options, Pcre2MatchData matchData, Pcre2MatchCtx context) RETURNS int32
+FOREIGN BIND ev_regex_ovector(Pcre2MatchData matchData, int32 index) RETURNS int64
+
+/// Walks the matches of one pattern over one input, left to right, finding
+/// each match only when it is asked for.
+///
+/// It owns everything it reads: its own copy of the compiled pattern, its own
+/// match data, and its own copy of the input. Closing or dropping the `Regex`
+/// mid-walk therefore cannot leave it pointing at freed memory.
+///
+/// Empty matches follow PCRE2's own rule (pcre2demo), the one Rust, Python and
+/// Go use: after an empty match, look for a non-empty match at the same place;
+/// failing that, step one character and search again. So `a*` over "baaa"
+/// yields "" at 0, "aaa" at 1, "" at 4, and the walk always ends.
+FINAL CLASS MatchIterator IMPLEMENTS ObjectIterator OF Match {
+    PRIVATE opaque code
+    PRIVATE opaque matchData
+    PRIVATE String input
+    PRIVATE binary[] bytes
+    PRIVATE String[] names
+    PRIVATE int32 groups
+    PRIVATE int64 searchFrom
+    PRIVATE boolean lastWasEmpty
+    PRIVATE int64 anchorByte
+    PRIVATE int64 anchorChar
+    PRIVATE boolean hasPending
+    PRIVATE Match pending
+    PRIVATE Match current
+
+    /// `pattern` may be null (a Regex that failed to compile, or was closed):
+    /// the walk is then empty.
+    INIT(REFERENCE opaque pattern, REFERENCE String subject, int64 fromIndex, REFERENCE String[] groupNames, int32 groupCount) {
+        .input := subject->clone()
+        .bytes := Utf8Bytes.bytesOf(subject)
+        FOR name IN groupNames {
+            .names[.names.length] := name->clone()
+        }
+        .groups = groupCount
+        .searchFrom = Utf8Bytes.byteIndex(.bytes, fromIndex)
+        .anchorByte = .searchFrom
+        .anchorChar = fromIndex
+        .lastWasEmpty = FALSE
+        .hasPending = FALSE
+        .pending := CREATE Match()
+        .current := CREATE Match()
+        UNSAFE {
+            Pcre2GeneralCtx noContext
+            .code = FOREIGN::pcre2_code_copy_8(pattern)
+            .matchData = FOREIGN::pcre2_match_data_create_from_pattern_8(.code, noContext)
+        }
+        advance()
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.hasPending)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE Match value | STATUS s) {
+        IF NOT .hasPending THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        .current := .pending
+        advance()
+        value =@ .current
+        RETURN (value)
+    }
+
+    /// The match `next()` would yield, without consuming it.
+    METHOD peek() RETURNS (REFERENCE Match value | STATUS s) {
+        IF NOT .hasPending THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .pending
+        RETURN (value)
+    }
+
+    /// Like `next()`, but hands the match over instead of lending it. This is
+    /// what `find`, `findAll`, `split` and `replace` consume.
+    MODIFY METHOD take() RETURNS (Match m | STATUS s) {
+        IF NOT .hasPending THEN {
+            s = FAILURE("no more matches")
+            RETURN (s)
+        }
+        m := .pending
+        advance()
+        RETURN (m)
+    }
+
+    /// Find the next match and park it in `.pending`.
+    PRIVATE MODIFY METHOD advance() {
+        .hasPending = FALSE
+        int64 length = .bytes.length
+        int32 rc = -1
+        IF .searchFrom <= length THEN {
+            uint32 options = 0
+            IF .lastWasEmpty THEN {
+                options = FOREIGN::PCRE2_NOTEMPTY_ATSTART BOR FOREIGN::PCRE2_ANCHORED
+            }
+            rc = matchAt(.searchFrom, options)
+            IF (rc < 0) AND .lastWasEmpty AND (.searchFrom < length) THEN {
+                // Nothing non-empty starts here: step one character, search again.
+                .searchFrom = .searchFrom + 1
+                WHILE (.searchFrom < length) AND Utf8Bytes.isContinuation(.bytes[.searchFrom]) DO {
+                    .searchFrom = .searchFrom + 1
+                }
+                rc = matchAt(.searchFrom, 0)
+            }
+        }
+        IF rc >= 0 THEN {
+            .pending := capture()
+            .hasPending = TRUE
+        }
+        ELSE {
+            // `next()` and `take()` moved the last match out; an always-present
+            // field is written back before anything can read it (E3026).
+            .pending := CREATE Match()
+        }
+    }
+
+    PRIVATE METHOD matchAt(int64 offset, uint32 options) RETURNS (int32 rc) {
+        UNSAFE {
+            Pcre2MatchCtx noContext
+            rc = FOREIGN::pcre2_match_8(.code, .bytes, .bytes.length, offset, options, .matchData, noContext)
+        }
+        RETURN (rc)
+    }
+
+    /// Turn the match PCRE2 just found into a `Match`, and move the search on.
+    PRIVATE MODIFY METHOD capture() RETURNS (Match m) {
+        int64[] starts = CREATE(.groups + 1)
+        int64[] ends = CREATE(.groups + 1)
+        String[] texts = CREATE(.groups + 1)
+        String[] groupNames = CREATE(.groups + 1)
+        int64 matchStart = ovector(0)
+        int64 matchEnd = ovector(1)
+        // Matches arrive left to right, so the anchor only moves forward.
+        IF matchStart >= .anchorByte THEN {
+            .anchorChar = Utf8Bytes.charIndex(.bytes, .anchorByte, .anchorChar, matchStart)
+            .anchorByte = matchStart
+        }
+        FOR (int32 g = 0; g <= .groups; g++) {
+            int64 startByte = ovector(g * 2)
+            IF startByte < 0 THEN {
+                starts[starts.length] = -1
+                ends[ends.length] = -1
+                texts[texts.length] := ""
+            }
+            ELSE {
+                int64 startChar = charAt(startByte)
+                int64 endChar = charAt(ovector(g * 2 + 1))
+                starts[starts.length] = startChar
+                ends[ends.length] = endChar
+                texts[texts.length] := .input->substring(startChar, endChar - startChar)
+            }
+            groupNames[groupNames.length] := .names[g]->clone()
+        }
+        .searchFrom = matchEnd
+        .lastWasEmpty = (matchEnd == matchStart)
+        m := CREATE Match(starts, ends, texts, groupNames, .groups)
+        RETURN (m)
+    }
+
+    PRIVATE METHOD ovector(int32 index) RETURNS (int64 offset) {
+        UNSAFE {
+            offset = FOREIGN::ev_regex_ovector(.matchData, index)
+        }
+        RETURN (offset)
+    }
+
+    /// The character index of byte `b`: counted from the anchor when `b` is at
+    /// or past it, from the start otherwise (a lookbehind group can begin
+    /// before its match).
+    PRIVATE METHOD charAt(int64 b) RETURNS (int64 index) {
+        IF b >= .anchorByte THEN {
+            index = Utf8Bytes.charIndex(.bytes, .anchorByte, .anchorChar, b)
+        }
+        ELSE {
+            index = Utf8Bytes.charIndex(.bytes, 0, 0, b)
+        }
+        RETURN (index)
+    }
+
+    CLEANUP {
+        UNSAFE {
+            FOREIGN::pcre2_match_data_free_8(.matchData)
+            FOREIGN::pcre2_code_free_8(.code)
+        }
+    }
+}

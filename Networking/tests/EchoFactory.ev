@@ -1,0 +1,21 @@
+// EchoFactory.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Protocol
+ALIAS Networking::ProtocolFactory
+
+// A fresh EchoProtocol for every connection the server accepts.
+CLASS EchoFactory IMPLEMENTS ProtocolFactory {
+    INIT() { }
+
+    // Accept thread: a fresh EchoProtocol; it keeps its state in locals.
+    METHOD newProtocol() RETURNS Protocol {
+        Protocol p := CREATE EchoProtocol()
+        RETURN (p)
+    }
+}

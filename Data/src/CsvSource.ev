@@ -1,0 +1,1226 @@
+// CsvSource.ev — the CSV read strategy (DESIGN §7.2/§7.4/§7.5). Construct-or-fail:
+// `read()` opens the file, tokenizes it with a pure-Envzn byte state machine (RFC
+// 4180 quoting, LF/CRLF row breaks), and builds an immutable DataFrame.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// MILESTONE 1 (this cut): tokenize + build an ALL-TEXT frame — every column a
+// TextColumn, an empty field read as "". The type-inference pass (leading-zero →
+// TEXT, else int/float/TEXT), the null model (empty → null, sentinels → null,
+// whitespace → present blank), per-column `column(name, type)` overrides, the
+// `requireColumns` schema contract, and NumberColumn source-text fidelity are the
+// remaining Phase 6 work (DESIGN §7.4/§7.5), layered on this tokenizer.
+MODULE Data
+
+CLASS CsvSource IMPLEMENTS DataSource {
+
+    CONSTANT String zeroLengthString = ""
+    CONSTANT String dayPrefix = "1970-01-01 "
+    CONSTANT String dayPattern = "YYYY-MM-DD "
+    CONSTANT String temporalDate = "date"
+    CONSTANT String temporalTime = "time"
+    CONSTANT String temporalTimestamp = "timestamp"
+    CONSTANT String temporalTimestampLTZ = "timestamp with Z"
+    CONSTANT String temporalTimestampOffset = "timestamp with offset"
+
+    PRIVATE String path
+    PRIVATE CsvOptions opts
+    // Per-column dtype overrides from `column(name, type)` — parallel arrays.
+    PRIVATE String[] declNames
+    PRIVATE ColumnType[] declTypes
+    PRIVATE String[] declPatterns          // parallel to declNames; "" = no pattern
+    // The strict schema from `requireColumns` — the exact set of names the file
+    // must have (no more, no fewer). Types feed the same override arrays above.
+    PRIVATE String[] schemaNames
+    PRIVATE boolean hasRequiredSchema
+
+    /// Read `path` with the default CSV dialect (comma / double-quote / header row).
+    INIT(REFERENCE String filePath) {
+        .path := DUPLICATE filePath
+        .opts = defaultOptions()
+    }
+
+    /// Read `path` with an explicit dialect.
+    INIT(REFERENCE String filePath, REFERENCE CsvOptions options) {
+        .path := DUPLICATE filePath
+        .opts = options
+    }
+
+    // ── column typing surface (§7.4) ─────────────────────────────────────
+
+    /// Force column `name` to a dtype, overriding inference. Call once per column
+    /// before `read()`; `AUTO_SELECT` (the default for any undeclared column) leaves
+    /// the column to inference. A NUMBER-forced column still picks int64 vs float64
+    /// backing by inspecting its cells.
+    MODIFY METHOD column(REFERENCE String name, ColumnType type) {
+        .declNames[.declNames.length] := name->clone()
+        .declTypes[.declTypes.length] = type
+        .declPatterns[.declPatterns.length] := zeroLengthString
+    }
+
+    /// As `column(name, type)`, with a `DateTimeFactory` pattern (`YYYY`, `MM`,
+    /// `DD`, `HH`, `mm`, `ss`, `SSS`; any other character literal) for a DATE /
+    /// TIME / TIMESTAMP column whose cells are not ISO-8601. A pattern has no zone
+    /// token, so a patterned TIMESTAMP is always `TIMESTAMP_NTZ`.
+    MODIFY METHOD column(REFERENCE String name, ColumnType type, REFERENCE String pattern) {
+        .declNames[.declNames.length] := name->clone()
+        .declTypes[.declTypes.length] = type
+        .declPatterns[.declPatterns.length] := pattern->clone()
+    }
+
+    /// The pattern declared for `name`, or "" when none.
+    PRIVATE METHOD resolveDeclaredPattern(REFERENCE String name) RETURNS String {
+        int64 m = .declNames.length
+        int64 i = 0
+        WHILE i < m DO {
+            REFERENCE String dn =@ .declNames[i]
+            boolean match = FALSE
+            IF name->length() == dn->length() THEN {
+                match = TRUE
+                int64 k = 0
+                WHILE (k < name->length()) AND match DO {
+                    IF name[k] != dn[k] THEN {
+                        match = FALSE
+                    }
+                    k = k + 1
+                }
+            }
+            IF match THEN {
+                RETURN (.declPatterns[i]->clone())
+            }
+            i = i + 1
+        }
+        RETURN (zeroLengthString)
+    }
+
+    /// The dtype declared for `name` via `column(...)`, or `AUTO_SELECT` if none.
+    /// Compares code point by code point (no String crosses a call boundary).
+    PRIVATE METHOD resolveDeclaredType(REFERENCE String name) RETURNS ColumnType {
+        int64 m = .declNames.length
+        int64 i = 0
+        WHILE i < m DO {
+            REFERENCE String dn =@ .declNames[i]
+            boolean match = FALSE
+            IF name->length() == dn->length() THEN {
+                match = TRUE
+                int64 k = 0
+                WHILE (k < name->length()) AND match DO {
+                    IF name[k] != dn[k] THEN {
+                        match = FALSE
+                    }
+                    k = k + 1
+                }
+            }
+            IF match THEN {
+                RETURN (.declTypes[i])
+            }
+            i = i + 1
+        }
+        RETURN (ColumnType.AUTO_SELECT)
+    }
+
+    /// Declare the STRICT schema (§7.4): the file's columns must be EXACTLY this
+    /// set of names — a missing one or an unexpected extra one fails the read. Each
+    /// spec's type also declares that column's dtype (as `column(...)` would;
+    /// `AUTO_SELECT` leaves it to inference). Call before `read()`.
+    MODIFY METHOD requireColumns(REFERENCE ColumnSpec[] schema) {
+        int64 m = schema.length
+        int64 i = 0
+        WHILE i < m DO {
+            REFERENCE ColumnSpec spec =@ schema[i]
+            .declNames[.declNames.length] := spec.name->clone()
+            .declTypes[.declTypes.length] = spec.type
+            .declPatterns[.declPatterns.length] := ""
+            .schemaNames[.schemaNames.length] := spec.name->clone()
+            i = i + 1
+        }
+        .hasRequiredSchema = TRUE
+    }
+
+    /// Verify the file's header names are EXACTLY the required set. Returns FAILURE
+    /// naming the first missing required column, or the first unexpected extra one.
+    PRIVATE METHOD validateSchema(REFERENCE String[] allCells, int64 ncols) RETURNS STATUS {
+        int64 sm = .schemaNames.length
+        int64 si = 0
+        WHILE si < sm DO {
+            boolean found = FALSE
+            int64 hj = 0
+            WHILE (hj < ncols) AND (NOT found) DO {
+                IF stringsMatch(.schemaNames, si, allCells, hj) THEN {
+                    found = TRUE
+                }
+                hj = hj + 1
+            }
+            IF NOT found THEN {
+                String missName := .schemaNames[si]->clone()
+                RETURN (FAILURE(("requireColumns: required column \"$1\" is not in the file")->format(missName)))
+            }
+            si = si + 1
+        }
+        int64 hi = 0
+        WHILE hi < ncols DO {
+            boolean inSchema = FALSE
+            int64 sj = 0
+            WHILE (sj < sm) AND (NOT inSchema) DO {
+                IF stringsMatch(allCells, hi, .schemaNames, sj) THEN {
+                    inSchema = TRUE
+                }
+                sj = sj + 1
+            }
+            IF NOT inSchema THEN {
+                String extraName := allCells[hi]->clone()
+                RETURN (FAILURE(("requireColumns: unexpected column \"$1\" (not in the required schema)")->format(extraName)))
+            }
+            hi = hi + 1
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Content-compare `a[ai]` with `b[bi]` code point by code point.
+    PRIVATE METHOD stringsMatch(REFERENCE String[] a, int64 ai, REFERENCE String[] b, int64 bi) RETURNS boolean {
+        REFERENCE String x =@ a[ai]
+        REFERENCE String y =@ b[bi]
+        int64 len = x->length()
+        IF len != y->length() THEN {
+            RETURN (FALSE)
+        }
+        int64 k = 0
+        WHILE k < len DO {
+            IF x[k] != y[k] THEN {
+                RETURN (FALSE)
+            }
+            k = k + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// The default dialect — comma-delimited, double-quoted, header row present,
+    /// `NA`/`N/A`/`NULL` read as null (used once the null model lands).
+    PRIVATE METHOD defaultOptions() RETURNS CsvOptions {
+        CsvOptions o
+        o.delimiter = 0x2C                 // ','
+        o.quote = 0x22                     // '"'
+        o.hasHeader = TRUE
+        o.trimHeaderNames = FALSE
+        o.autoSuffixDuplicateNames = TRUE
+        String[] sentinels
+        sentinels[0] := "NA"
+        sentinels[1] := "N/A"
+        sentinels[2] := "NULL"
+        o.nullSentinels = sentinels
+        RETURN (o)
+    }
+
+    // ── DataSource ───────────────────────────────────────────────────────
+
+    /// Open, read, tokenize, and build the frame. Missing/unreadable file →
+    /// FAILURE; on success the frame exists (never a zombie).
+    METHOD read() RETURNS (DataFrame f | STATUS s) {
+        File file := CREATE File(.path)
+        STATUS os = file->openRead()
+        IF os IS FAILURE THEN {
+            s = FAILURE("CsvSource: cannot open file")
+            RETURN (s)
+        }
+        IF file->read() THEN {
+            binary[] got := $RETURNED
+            IF parseBytes(got) THEN {
+                f := $RETURNED
+                RETURN (f)
+            }
+            ELSE {
+                s = FAILURE($ERR_MESSAGE)
+                RETURN (s)
+            }
+        }
+        s = FAILURE("CsvSource: read failed")
+        RETURN (s)
+    }
+
+    // ── tokenizer + frame build ──────────────────────────────────────────
+
+    /// Tokenize the raw bytes (RFC 4180) into a flat, row-major cell list, then
+    /// stride it into columns. `allCells` holds every cell of every row; `ncols`
+    /// is the width fixed by the first row.
+    PRIVATE METHOD parseBytes(REFERENCE binary[] bytes) RETURNS (DataFrame f | STATUS s) {
+        binary delim = .opts.delimiter
+        binary quote = .opts.quote
+        binary lf = 0x0A
+        binary cr = 0x0D
+
+        // One slot per cell, not one per byte. A cell ends at a delimiter or a
+        // line end, so counting those bounds the cell count from above (a
+        // delimiter inside quotes over-counts, which only costs a spare slot).
+        int64 cellBound = 1
+        int64 total = bytes.length
+        HOTLOOP FOR p = 0 UNTIL total {
+            binary pb = bytes[p]
+            IF (pb == delim) OR (pb == lf) OR (pb == cr) THEN {
+                cellBound = cellBound + 1
+            }
+        }
+        String[] allCells := CREATE(cellBound)
+
+        // The scratch for ONE field. It starts empty and grows to the widest
+        // field in the file. It must never be sized to the file: `fieldToString`
+        // copies it once per cell, and an array copy allocates the source's
+        // CAPACITY, so a file-sized scratch made every cell cost a file-sized
+        // allocation (measured 2026-10-12: 161 s for 300,000 rows).
+        binary[] field
+        boolean inQuotes = FALSE
+        int64 ncols = 0
+        int64 rowCells = 0
+        int64 rowCount = 0
+        int64 i = 0
+        int64 n = bytes.length
+
+        // Skip a leading UTF-8 BOM (EF BB BF). Excel and pandas
+        // to_csv(encoding="utf-8-sig") emit one by default; left in, it folds
+        // into the first column's name (U+FEFF prefix) and breaks hasColumn.
+        binary bom0 = 0xEF
+        binary bom1 = 0xBB
+        binary bom2 = 0xBF
+        IF (n >= 3) AND (bytes[0] == bom0) AND (bytes[1] == bom1) AND (bytes[2] == bom2) THEN {
+            i = 3
+        }
+
+        WHILE i < n DO {
+            binary ch = bytes[i]
+            IF inQuotes THEN {
+                IF ch == quote THEN {
+                    IF ((i + 1) < n) AND (bytes[i + 1] == quote) THEN {
+                        field[field.length] = quote
+                        i = i + 1
+                    }
+                    ELSE {
+                        inQuotes = FALSE
+                    }
+                }
+                ELSE {
+                    field[field.length] = ch
+                }
+            }
+            ELSE IF ch == quote THEN {
+                inQuotes = TRUE
+            }
+            ELSE IF ch == delim THEN {
+                allCells[allCells.length] := fieldToString(field)
+                field->clear()
+                rowCells = rowCells + 1
+            }
+            ELSE IF (ch == lf) OR (ch == cr) THEN {
+                IF (ch == cr) AND ((i + 1) < n) AND (bytes[i + 1] == lf) THEN {
+                    i = i + 1
+                }
+                allCells[allCells.length] := fieldToString(field)
+                field->clear()
+                rowCells = rowCells + 1
+                IF ncols == 0 THEN {
+                    ncols = rowCells
+                }
+                rowCount = rowCount + 1
+                rowCells = 0
+            }
+            ELSE {
+                field[field.length] = ch
+            }
+            i = i + 1
+        }
+        // trailing field / row with no closing newline
+        IF (rowCells > 0) OR (field.length > 0) THEN {
+            allCells[allCells.length] := fieldToString(field)
+            rowCells = rowCells + 1
+            IF ncols == 0 THEN {
+                ncols = rowCells
+            }
+            rowCount = rowCount + 1
+        }
+
+        IF buildFrame(allCells, ncols, rowCount) THEN {
+            f := $RETURNED
+            RETURN (f)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    /// One accumulated field's bytes as a String. The common case is the fast
+    /// path: the bytes are well-formed, string-safe UTF-8, so `ByteBuffer INTO
+    /// String` succeeds directly. Real-world CSVs also carry junk — a code point
+    /// Envzn's `String` refuses (a control char, a surrogate, a noncharacter; e.g.
+    /// U+0083 mojibake in a URL), since `String` is Tier-1 printable text. Rather
+    /// than fail the whole read, such a field is SANITIZED: each non-string-safe
+    /// code point becomes U+FFFD (the Unicode replacement char, itself printable).
+    PRIVATE METHOD fieldToString(REFERENCE binary[] field) RETURNS String {
+
+       ByteBuffer bb := CREATE ByteBuffer(field)
+        IF bb INTO String THEN {
+            String s := $RETURNED
+            RETURN (s)
+        }
+        RETURN (sanitizeField(field))
+    }
+
+    /// Decode the field's UTF-8 to code points and replace every non-string-safe
+    /// code point with U+FFFD, so the result is always a valid String. Structurally
+    /// malformed UTF-8 (not merely unsafe) collapses to a single U+FFFD.
+    PRIVATE METHOD sanitizeField(REFERENCE binary[] field) RETURNS String {
+        // Cross from raw bytes to UTF-8 code units before decoding. The copy is
+        // the assertion: `binary[]` is what came off the wire, `char8[]` is what
+        // we are claiming it is, and UTFCodec is what settles whether the claim
+        // holds. There is no array-level conversion, and there should not be —
+        // this is exactly the step that must be visible.
+        char8[] units := CREATE(field.length)
+        FOR i = 0 UNTIL field.length {
+            units[i] = field[i] INTO char8
+        }
+        IF UTFCodec.encodeToUTF32(units) THEN {
+            char32[] cps := $RETURNED
+            char32[] clean := CREATE(cps.length)
+            char32 replacement = 0xFFFD
+            int64 n = cps.length
+            HOTLOOP FOR i = 0 UNTIL n  {
+                char32 c = cps[i]
+                IF UTFCodec.isStringSafeCodePoint(c) THEN {
+                    clean[clean.length] = c
+                }
+                ELSE {
+                    clean[clean.length] = replacement
+                }
+            }
+
+            //String result := clean INTO String
+            String result := CREATE(clean,clean.length)
+            RETURN (result)
+        }
+        char32[] one
+        one[0] = 0xFFFD
+        String fallback := one INTO String
+        RETURN (fallback)
+    }
+
+    /// Stride the flat cell list into columns. The first row is the header (when
+    /// `hasHeader`); each column becomes an all-text TextColumn for now.
+    PRIVATE METHOD buildFrame(REFERENCE String[] allCells, int64 ncols, int64 rowCount) RETURNS (DataFrame f | STATUS s) {
+        IF .hasRequiredSchema THEN {
+            STATUS v = validateSchema(allCells, ncols)
+            IF v IS FAILURE THEN {
+                s = v
+                RETURN (s)
+            }
+        }
+        FrameBuilder fb := CREATE FrameBuilder()
+        int64 dataStart = 0
+        int64 dataRows = rowCount
+        IF .opts.hasHeader THEN {
+            dataStart = 1
+            dataRows = rowCount - 1
+        }
+        int64 j = 0
+        WHILE j < ncols DO {
+            String colName := headerName(allCells, ncols, j)
+            // Column j is read IN PLACE out of the row-major cell list: its cell
+            // i is `allCells[first + (i * ncols)]`. Nothing is copied per column.
+            int64 first = (dataStart * ncols) + j
+            // What the type scan parsed, kept so a number column is not parsed
+            // a second time when it is built. See `classifyColumn`.
+            int64[] scanInts
+            float64[] scanFloats
+            uint8[] scanHow
+            boolean scanned = FALSE
+            ColumnType declared = resolveDeclaredType(colName->clone())
+            ColumnBacking kind = ColumnBacking.TEXT
+            IF declared == ColumnType.TEXT THEN {
+                kind = ColumnBacking.TEXT
+            }
+            ELSE IF declared == ColumnType.NUMBER THEN {
+                kind = ColumnBacking.INTEGER
+                ColumnBacking declaredScan = classifyColumn(allCells, first, ncols, dataRows, scanInts, scanFloats, scanHow)
+                IF declaredScan == ColumnBacking.FLOAT THEN {
+                    kind = ColumnBacking.FLOAT
+                    scanned = TRUE
+                }
+                ELSE IF declaredScan == ColumnBacking.INTEGER THEN {
+                    scanned = TRUE
+                }
+            }
+            ELSE IF declared == ColumnType.BOOL THEN {
+                kind = ColumnBacking.BOOL
+            }
+            ELSE IF declared == ColumnType.DECIMAL THEN {
+                kind = ColumnBacking.DECIMAL
+            }
+            ELSE IF (declared == ColumnType.DATE) OR (declared == ColumnType.TIME) OR (declared == ColumnType.TIMESTAMP) THEN {
+                kind = ColumnBacking.TEMPORAL
+            }
+            ELSE {
+                kind = classifyColumn(allCells, first, ncols, dataRows, scanInts, scanFloats, scanHow)
+                IF (kind == ColumnBacking.INTEGER) OR (kind == ColumnBacking.FLOAT) THEN {
+                    scanned = TRUE
+                }
+            }
+            IF kind == ColumnBacking.TEXT THEN {
+                TextColumn tcol := buildTextColumn(colName, allCells, first, ncols, dataRows)
+                fb->addColumn(tcol)
+            }
+            ELSE IF kind == ColumnBacking.BOOL THEN {
+                IF buildBoolColumn(colName, allCells, first, ncols, dataRows) THEN {
+                    BoolColumn bcol := $RETURNED
+                    fb->addColumn(bcol)
+                }
+                ELSE {
+                    s = FAILURE($ERR_MESSAGE)
+                    RETURN (s)
+                }
+            }
+            ELSE IF kind == ColumnBacking.DECIMAL THEN {
+                IF buildDecimalColumn(colName, allCells, first, ncols, dataRows) THEN {
+                    DecimalColumn dcol := $RETURNED
+                    fb->addColumn(dcol)
+                }
+                ELSE {
+                    s = FAILURE($ERR_MESSAGE)
+                    RETURN (s)
+                }
+            }
+            ELSE IF kind == ColumnBacking.TEMPORAL THEN {
+                String pattern := resolveDeclaredPattern(colName->clone())
+                IF buildTemporalColumn(colName, allCells, first, ncols, dataRows, declared, pattern) THEN {
+                    TemporalColumn tcol2 := $RETURNED
+                    fb->addColumn(tcol2)
+                }
+                ELSE {
+                    s = FAILURE($ERR_MESSAGE)
+                    RETURN (s)
+                }
+            }
+            ELSE {
+                boolean isFloat = FALSE
+                IF kind == ColumnBacking.FLOAT THEN {
+                    isFloat = TRUE
+                }
+                NumberColumn ncol := buildNumberColumn(colName, allCells, first, ncols, dataRows, isFloat, scanned, scanInts, scanFloats, scanHow)
+                fb->addColumn(ncol)
+            }
+            j = j + 1
+        }
+        f := fb->build()
+        RETURN (f)
+    }
+
+    // ── type inference ───────────────────────────────────────────────────
+
+    /// Classify a column's cells into its `ColumnBacking`. Empty cells are
+    /// skipped (a null never disqualifies numeric). A leading-zero all-digit cell
+    /// (`007`, a zip) forces TEXT so the zeros survive. A column that is all-empty,
+    /// or has any non-numeric present cell, is TEXT; any fractional cell promotes
+    /// the whole column to FLOAT. A column whose every present cell is the word
+    /// `true` or `false` (any case) is BOOL; mixing those words with anything
+    /// else is TEXT, and `0`/`1` cells are INTEGER, never BOOL.
+    ///
+    /// Column cell `i` is `cells[first + (i * stride)]`, for `n` cells.
+    ///
+    /// The scan PARSES every numeric cell to classify it, so it hands the
+    /// results back rather than leave the builder to parse them again:
+    /// `how[i]` says how cell `i` parsed (0 = not parsed, 1 = int64, 2 =
+    /// float64), `ints[i]` holds an int64 result and `floats[i]` a float64 one.
+    /// They are complete ONLY when the answer is INTEGER or FLOAT — any other
+    /// answer may have returned early, and the caller must not use them.
+    PRIVATE METHOD classifyColumn(REFERENCE String[] cells, int64 first, int64 stride, int64 n, MUTABLE REFERENCE int64[] ints, MUTABLE REFERENCE float64[] floats, MUTABLE REFERENCE uint8[] how) RETURNS ColumnBacking {
+        uint8 howNone = 0
+        uint8 howInt = 1
+        uint8 howFloat = 2
+        boolean sawFloat = FALSE
+        boolean sawNumeric = FALSE
+        boolean sawBool = FALSE
+        boolean sawTemporal = FALSE
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            int64 iv = 0
+            uint8 code = howNone
+            IF NOT isNullCell(cells, at) THEN {
+                REFERENCE String cell =@ cells[at]
+                IF hasLeadingZero(cells, at) THEN {
+                    RETURN (ColumnBacking.TEXT)
+                }
+                IF boolWordAt(cells, at) >= 0 THEN {
+                    sawBool = TRUE
+                }
+                ELSE IF temporalShapeAt(cells, at) > 0 THEN {
+                    sawTemporal = TRUE
+                }
+                ELSE IF cell INTO int64 THEN {
+                    iv = $RETURNED
+                    code = howInt
+                    sawNumeric = TRUE
+                }
+                ELSE IF cell INTO float64 THEN {
+                    // A write past the high-water mark zero-fills the gap, so
+                    // `floats` costs nothing until a column has a float in it.
+                    float64 fv = $RETURNED
+                    floats[i] = fv
+                    code = howFloat
+                    sawNumeric = TRUE
+                    sawFloat = TRUE
+                }
+                ELSE {
+                    RETURN (ColumnBacking.TEXT)
+                }
+            }
+            ints[ints.length] = iv
+            how[how.length] = code
+            i = i + 1
+        }
+        IF sawTemporal THEN {
+            IF sawNumeric OR sawBool THEN {
+                RETURN (ColumnBacking.TEXT)
+            }
+            IF inferredTemporalShape(cells, first, stride, n) == 0 THEN {
+                RETURN (ColumnBacking.TEXT)
+            }
+            RETURN (ColumnBacking.TEMPORAL)
+        }
+        IF sawBool THEN {
+            IF sawNumeric THEN {
+                RETURN (ColumnBacking.TEXT)
+            }
+            RETURN (ColumnBacking.BOOL)
+        }
+        IF NOT sawNumeric THEN {
+            RETURN (ColumnBacking.TEXT)
+        }
+        IF sawFloat THEN {
+            RETURN (ColumnBacking.FLOAT)
+        }
+        RETURN (ColumnBacking.INTEGER)
+    }
+
+    /// Whether `cell` is an all-digit string of length ≥ 2 with a leading zero —
+    /// an identifier (zip, code) whose zeros are significant, so it stays TEXT.
+    PRIVATE METHOD hasLeadingZero(REFERENCE String[] cells, int64 idx) RETURNS boolean {
+        REFERENCE String cell =@ cells[idx]
+        int64 len = cell->length()
+        IF len < 2 THEN {
+            RETURN (FALSE)
+        }
+        IF cell[0] != 0x30 THEN {
+            RETURN (FALSE)
+        }
+        int64 i = 0
+        WHILE i < len DO {
+            char32 c = cell[i]
+            IF (c < 0x30) OR (c > 0x39) THEN {
+                RETURN (FALSE)
+            }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// Whether cell `idx` is the word `true` (→ 1) or `false` (→ 0) in any
+    /// letter case, else -1. ASCII-only: `TRUE`, `True`, `true` all read as 1.
+    PRIVATE METHOD boolWordAt(REFERENCE String[] cells, int64 idx) RETURNS int64 {
+        REFERENCE String cell =@ cells[idx]
+        int64 len = cell->length()
+        IF len == 4 THEN {
+            boolean isTrue = (lowerAsciiAt(cells, idx, 0) == 0x74) AND (lowerAsciiAt(cells, idx, 1) == 0x72)
+            isTrue = isTrue AND (lowerAsciiAt(cells, idx, 2) == 0x75)
+            isTrue = isTrue AND (lowerAsciiAt(cells, idx, 3) == 0x65)
+            IF isTrue THEN {
+                RETURN (1)
+            }
+            RETURN (-1)
+        }
+        IF len == 5 THEN {
+            boolean isFalse = (lowerAsciiAt(cells, idx, 0) == 0x66) AND (lowerAsciiAt(cells, idx, 1) == 0x61)
+            isFalse = isFalse AND (lowerAsciiAt(cells, idx, 2) == 0x6C)
+            isFalse = isFalse AND (lowerAsciiAt(cells, idx, 3) == 0x73)
+            isFalse = isFalse AND (lowerAsciiAt(cells, idx, 4) == 0x65)
+            IF isFalse THEN {
+                RETURN (0)
+            }
+            RETURN (-1)
+        }
+        RETURN (-1)
+    }
+
+    /// Code point `k` of cell `idx`, ASCII-lowercased (`A`–`Z` → `a`–`z`).
+    PRIVATE METHOD lowerAsciiAt(REFERENCE String[] cells, int64 idx, int64 k) RETURNS char32 {
+        REFERENCE String cell =@ cells[idx]
+        char32 c = cell[k]
+        IF (c >= 0x41) AND (c <= 0x5A) THEN {
+            RETURN (c + 0x20)
+        }
+        RETURN (c)
+    }
+
+    /// Build a BoolColumn from the raw cells: each present cell must be the word
+    /// `true`/`false` (any case) — anything else is a located FAILURE naming the
+    /// column, the 1-based data row and the offending text. Empties are null in
+    /// the bit-packed mask; the original text is kept as `sourceText` (§7.5).
+    PRIVATE METHOD buildBoolColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS (BoolColumn col | STATUS s) {
+        int64 nb = (n + 7) RSHIFT 3
+        uint8[] mask := CREATE(nb)
+        HOTLOOP FOR b = 0 UNTIL nb  {
+            mask[mask.length] = 0
+        }
+
+        uint8 one = 1
+        uint8[] vals := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            uint8 v = 0
+            IF NOT isNullCell(cells, at) THEN {
+                int64 word = boolWordAt(cells, at)
+                IF word < 0 THEN {
+                    String bad := cells[at]->clone()
+                    s = FAILURE(("CsvSource: column \"$1\" row $2 cell \"$3\" is not a boolean (expected true/false)")->format(colName, i + 1, bad))
+                    RETURN (s)
+                }
+                IF word == 1 THEN {
+                    v = 1
+                }
+                int64 bi = i RSHIFT 3
+                uint8 bit = one LSHIFT (i BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            vals[vals.length] = v
+            i = i + 1
+        }
+        mda::Column[uint8] backing := CREATE mda::Column[uint8](vals, mask)
+        mda::TextColumn src := buildTextStore(cells, first, stride, n, FALSE)
+        col := CREATE BoolColumn(colName, backing, src)
+        RETURN (col)
+    }
+
+    /// The ISO-8601 shape of cell `idx`: 0 none, 1 date, 2/3/4 a timestamp with
+    /// no zone / `Z` / an offset (the `Iso8601.zoneClassOf` codes).
+    PRIVATE METHOD temporalShapeAt(REFERENCE String[] cells, int64 idx) RETURNS int64 {
+        REFERENCE String cell =@ cells[idx]
+        IF Iso8601.isDateShape(cell) THEN {
+            RETURN (1)
+        }
+        RETURN (Iso8601.zoneClassOf(cell))
+    }
+
+    /// The one shape every present cell of the column shares (1..4), or 0 when
+    /// the present cells disagree (dates with timestamps, or two zone classes).
+    PRIVATE METHOD inferredTemporalShape(REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS int64 {
+        int64 shape = 0
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            IF NOT isNullCell(cells, at) THEN {
+                int64 here = temporalShapeAt(cells, at)
+                IF here == 0 THEN {
+                    RETURN (0)
+                }
+                IF shape == 0 THEN {
+                    shape = here
+                }
+                ELSE IF shape != here THEN {
+                    RETURN (0)
+                }
+            }
+            i = i + 1
+        }
+        RETURN (shape)
+    }
+
+    /// Build a TemporalColumn. With a pattern, every present cell goes through
+    /// `DateTimeFactory->parseDateTime(cell, pattern)` and the declared type fixes
+    /// the kind (DATE → days, TIME → millis of day, TIMESTAMP → NTZ). Without one,
+    /// the cells must be ISO-8601: for a declared type the shape must agree with
+    /// it; for inference (`AUTO_SELECT`) the column's shared shape picks the kind.
+    /// A present cell that does not parse is a located FAILURE naming the column,
+    /// the 1-based data row and the text. The original text is kept as
+    /// `sourceText` (§7.5).
+    PRIVATE METHOD buildTemporalColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n, ColumnType declared, REFERENCE String pattern) RETURNS (TemporalColumn col | STATUS s) {
+        int64 nb = (n + 7) RSHIFT 3
+        uint8[] mask := CREATE(nb)
+        HOTLOOP FOR b = 0 UNTIL nb  {
+            mask[mask.length] = 0
+        }
+
+        uint8 one = 1
+        boolean patterned = pattern->length() > 0
+        int64 shape = 0
+        IF NOT patterned THEN {
+            shape = inferredTemporalShape(cells, first, stride, n)
+            IF declared == ColumnType.DATE THEN {
+                shape = 1
+            }
+            ELSE IF declared == ColumnType.TIMESTAMP THEN {
+                IF shape < 2 THEN {
+                    shape = 2
+                }
+            }
+            ELSE IF declared == ColumnType.TIME THEN {
+                s = FAILURE(("CsvSource: column \"$1\": a TIME column needs a pattern (e.g. HH:mm:ss)")->format(colName))
+                RETURN (s)
+            }
+        }
+        TemporalKind kind = TemporalKind.DATE
+        IF patterned THEN {
+            IF declared == ColumnType.TIME THEN {
+                kind = TemporalKind.TIME
+            }
+            ELSE IF declared == ColumnType.TIMESTAMP THEN {
+                kind = TemporalKind.TIMESTAMP_NTZ
+            }
+        }
+        ELSE IF shape == 2 THEN {
+            kind = TemporalKind.TIMESTAMP_NTZ
+        }
+        ELSE IF shape == 3 THEN {
+            kind = TemporalKind.TIMESTAMP_LTZ
+        }
+        ELSE IF shape == 4 THEN {
+            kind = TemporalKind.TIMESTAMP_TZ
+        }
+        int64[] vals := CREATE(n)
+        int32[] offs := CREATE(n)
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            int64 v = 0
+            int32 off = 0
+            IF NOT isNullCell(cells, at) THEN {
+                IF temporalCellValue(cells, at, kind, pattern, shape) THEN {
+                    v = $RETURNED
+                }
+                ELSE {
+                    String bad := cells[at]->clone()
+                    s = FAILURE(("CsvSource: column \"$1\" row $2 cell \"$3\" is not a $4")->format(colName, i + 1, bad, temporalKindName(kind)))
+                    RETURN (s)
+                }
+                IF kind == TemporalKind.TIMESTAMP_TZ THEN {
+                    REFERENCE String cellT =@ cells[at]
+                    off = Iso8601.offsetMinutesOf(cellT)
+                    v = v - ((off INTO int64) * 60000)
+                }
+                int64 bi = i RSHIFT 3
+                uint8 bit = one LSHIFT (i BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            vals[vals.length] = v
+            offs[offs.length] = off
+            i = i + 1
+        }
+        mda::Column[int64] backing := CREATE mda::Column[int64](vals, mask)
+        mda::Column[int32] offsets = EMPTY
+        IF kind == TemporalKind.TIMESTAMP_TZ THEN {
+            offsets := CREATE mda::Column[int32](offs)
+        }
+        mda::TextColumn src := buildTextStore(cells, first, stride, n, FALSE)
+        col := CREATE TemporalColumn(colName, kind, backing, offsets, src)
+        RETURN (col)
+    }
+
+    /// One present cell in the kind's unit — for `_TZ` the WALL clock (the caller
+    /// subtracts the offset). FAILURE when the text does not parse, or when an
+    /// ISO cell's shape disagrees with the column's (`shape`, 0 = pattern mode).
+    PRIVATE METHOD temporalCellValue(REFERENCE String[] cells, int64 idx, TemporalKind kind, REFERENCE String pattern, int64 shape) RETURNS (int64 v | STATUS s) {
+        REFERENCE String cell =@ cells[idx]
+        IF pattern->length() > 0 THEN {
+            String copy := cells[idx]->clone()
+            String usePattern := pattern->clone()
+            IF kind == TemporalKind.TIME THEN {
+                // A time-only pattern leaves the kernel parser at year 1, which the
+                // calendar conversion rejects; anchor it to the epoch day instead.
+                DynamicString anchored := CREATE DynamicString(dayPrefix)
+                anchored->append(copy)
+                copy := anchored->toString()
+                DynamicString anchoredPattern := CREATE DynamicString(dayPattern)
+                anchoredPattern->append(usePattern)
+                usePattern := anchoredPattern->toString()
+            }
+            IF DateTimeFactory->parseDateTime(copy, usePattern) THEN {
+                DateTime dt := $RETURNED
+                int64 ms = dt->getEpochMs()
+                IF kind == TemporalKind.DATE THEN {
+                    v = Iso8601.floorDiv(ms, 86400000)
+                    RETURN (v)
+                }
+                IF kind == TemporalKind.TIME THEN {
+                    v = Iso8601.floorMod(ms, 86400000)
+                    RETURN (v)
+                }
+                v = ms
+                RETURN (v)
+            }
+            ELSE {
+                s = FAILURE($ERR_MESSAGE)
+                RETURN (s)
+            }
+        }
+        IF shape == 1 THEN {
+            IF NOT Iso8601.isDateShape(cell) THEN {
+                s = FAILURE("not a date")
+                RETURN (s)
+            }
+            IF Iso8601.parseDate(cell) THEN {
+                v = $RETURNED
+                RETURN (v)
+            }
+            ELSE {
+                s = FAILURE($ERR_MESSAGE)
+                RETURN (s)
+            }
+        }
+        IF Iso8601.zoneClassOf(cell) != shape THEN {
+            s = FAILURE("not a timestamp of this column's zone class")
+            RETURN (s)
+        }
+        IF Iso8601.parseWallMs(cell) THEN {
+            v = $RETURNED
+            RETURN (v)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    PRIVATE METHOD temporalKindName(TemporalKind kind) RETURNS String {
+        MATCH kind {
+            WHEN TemporalKind::DATE: {
+                RETURN (temporalDate)
+            }
+            WHEN TemporalKind::TIME: {
+                RETURN (temporalTime)
+            }
+            WHEN TemporalKind::TIMESTAMP_NTZ: {
+                RETURN (temporalTimestamp)
+            }
+            WHEN TemporalKind::TIMESTAMP_LTZ: {
+                RETURN (temporalTimestampLTZ)
+            }
+            WHEN TemporalKind::TIMESTAMP_TZ: {
+                RETURN (temporalTimestampOffset)            
+            }
+
+        }
+        UNREACHABLE! => "CsvSource.temporalKindName: TemporalKind is closed"
+    }
+
+    /// Build a DecimalColumn from the raw cells: each present cell must parse
+    /// exactly via `String INTO decimal128` — anything else (non-numeric text, or
+    /// more than 34 significant digits) is a located FAILURE naming the column,
+    /// the 1-based data row and the text; a lossy cell is never silently rounded.
+    /// The column's scale is the widest fractional part among its cells (counted
+    /// from the text after the point; exponent-form cells count as 0). Empties are
+    /// null; the original text is kept as `sourceText` (§7.5).
+    PRIVATE METHOD buildDecimalColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS (DecimalColumn col | STATUS s) {
+
+        int64 nb = (n + 7) RSHIFT 3
+        uint8[] mask := CREATE(nb)
+        HOTLOOP FOR b = 0 UNTIL nb  {
+            mask[mask.length] = 0
+        }
+        
+        uint8 one = 1
+        decimal128[] vals := CREATE(n)
+        int32 widest = 0
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            decimal128 v = 0
+            IF NOT isNullCell(cells, at) THEN {
+                REFERENCE String cell =@ cells[at]
+                IF significantDigitsAt(cells, at) > 34 THEN {
+                    String wide := cells[at]->clone()
+                    s = FAILURE(("CsvSource: column \"$1\" row $2 cell \"$3\" exceeds 34 significant digits (decimal128 would round it)")->format(colName, i + 1, wide))
+                    RETURN (s)
+                }
+                IF cell INTO decimal128 THEN {
+                    v = $RETURNED
+                }
+                ELSE {
+                    String bad := cells[at]->clone()
+                    s = FAILURE(("CsvSource: column \"$1\" row $2 cell \"$3\" is not an exact decimal")->format(colName, i + 1, bad))
+                    RETURN (s)
+                }
+                int32 digits = fractionDigitsAt(cells, at)
+                IF digits > widest THEN {
+                    widest = digits
+                }
+                int64 bi = i RSHIFT 3
+                uint8 bit = one LSHIFT (i BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            vals[vals.length] = v
+            i = i + 1
+        }
+        mda::Column[decimal128] backing := CREATE mda::Column[decimal128](vals, mask)
+        mda::TextColumn src := buildTextStore(cells, first, stride, n, FALSE)
+        col := CREATE DecimalColumn(colName, backing, src, widest)
+        RETURN (col)
+    }
+
+    /// How many significant digits cell `idx` carries: every digit before an
+    /// exponent marker, ignoring sign, point and leading zeros. The kernel's
+    /// `String INTO decimal128` accepts any coefficient that fits `int128` (39
+    /// digits, gh #292), so Data enforces the 34-digit `decimal128` precision
+    /// here — the declared-schema contract is exact-or-FAILURE, never a rounded
+    /// cell. Drop this guard when #292 lands.
+    PRIVATE METHOD significantDigitsAt(REFERENCE String[] cells, int64 idx) RETURNS int64 {
+        REFERENCE String cell =@ cells[idx]
+        int64 len = cell->length()
+        int64 k = 0
+        int64 count = 0
+        boolean started = FALSE
+        WHILE k < len DO {
+            char32 c = cell[k]
+            IF (c == 0x65) OR (c == 0x45) THEN {
+                RETURN (count)
+            }
+            IF (c >= 0x30) AND (c <= 0x39) THEN {
+                IF c != 0x30 THEN {
+                    started = TRUE
+                }
+                IF started THEN {
+                    count = count + 1
+                }
+            }
+            k = k + 1
+        }
+        RETURN (count)
+    }
+
+    /// How many digits follow the decimal point in cell `idx` (0 when there is no
+    /// point, or when the cell is in exponent form).
+    PRIVATE METHOD fractionDigitsAt(REFERENCE String[] cells, int64 idx) RETURNS int32 {
+        REFERENCE String cell =@ cells[idx]
+        int64 len = cell->length()
+        int64 k = 0
+        int64 dot = -1
+        WHILE k < len DO {
+            char32 c = cell[k]
+            IF (c == 0x65) OR (c == 0x45) THEN {
+                RETURN (0)
+            }
+            IF c == 0x2E THEN {
+                dot = k
+            }
+            k = k + 1
+        }
+        IF dot < 0 THEN {
+            RETURN (0)
+        }
+        int64 count = (len - dot) - 1
+        IF count AS int32 THEN {
+            int32 got = $RETURNED
+            RETURN (got)
+        }
+        RETURN (0)
+    }
+
+    /// Build a NumberColumn from the raw cells: parse each present cell into the
+    /// backing (int64 or float64), mark empties null in the bit-packed mask, and
+    /// keep the original text as `sourceText` for byte-exact round-trip (§7.5).
+    ///
+    /// Column cell `i` is `cells[first + (i * stride)]`, for `n` cells. When
+    /// `scanned`, `classifyColumn` has already parsed the column and `ints` /
+    /// `floats` / `how` carry its results, so no cell is parsed twice. The one
+    /// exception is an integer-looking cell in a FLOAT column (`1` beside
+    /// `2.5`): the scan holds it as an int64, and it is parsed once more as a
+    /// float64 so the value is exactly what `INTO float64` gives.
+    PRIVATE METHOD buildNumberColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n, boolean isFloat, boolean scanned, REFERENCE int64[] ints, REFERENCE float64[] floats, REFERENCE uint8[] how) RETURNS NumberColumn {
+        int64 nb = (n + 7) RSHIFT 3
+        uint8[] mask := CREATE(nb)
+        HOTLOOP FOR b = 0 UNTIL nb  {
+            mask[mask.length] = 0
+        }
+        uint8 one = 1
+        uint8 howInt = 1
+        uint8 howFloat = 2
+        mda::TextColumn src := buildTextStore(cells, first, stride, n, FALSE)
+        IF isFloat THEN {
+            float64[] vals := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                int64 at = first + (i * stride)
+                REFERENCE String cell =@ cells[at]
+                float64 v = 0.0
+                boolean present = FALSE
+                IF scanned AND (how[i] == howFloat) THEN {
+                    v = floats[i]
+                    present = TRUE
+                }
+                ELSE IF scanned AND (how[i] != howInt) THEN {
+                    present = FALSE
+                }
+                ELSE IF NOT isNullCell(cells, at) THEN {
+                    IF cell INTO float64 THEN {
+                        v = $RETURNED
+                        present = TRUE
+                    }
+                }
+                vals[vals.length] = v
+                IF present THEN {
+                    int64 bi = i RSHIFT 3
+                    uint8 bit = one LSHIFT (i BAND 7)
+                    mask[bi] = mask[bi] BOR bit
+                }
+                i = i + 1
+            }
+            mda::Column[float64] backing := CREATE mda::Column[float64](vals, mask)
+            NumberColumn col := CREATE NumberColumn(colName, backing, src)
+            RETURN (col)
+        }
+        ELSE {
+            int64[] vals := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                int64 at = first + (i * stride)
+                REFERENCE String cell =@ cells[at]
+                int64 v = 0
+                boolean present = FALSE
+                IF scanned THEN {
+                    IF how[i] == howInt THEN {
+                        v = ints[i]
+                        present = TRUE
+                    }
+                }
+                ELSE IF NOT isNullCell(cells, at) THEN {
+                    IF cell INTO int64 THEN {
+                        v = $RETURNED
+                        present = TRUE
+                    }
+                }
+                vals[vals.length] = v
+                IF present THEN {
+                    int64 bi = i RSHIFT 3
+                    uint8 bit = one LSHIFT (i BAND 7)
+                    mask[bi] = mask[bi] BOR bit
+                }
+                i = i + 1
+            }
+            mda::Column[int64] backing := CREATE mda::Column[int64](vals, mask)
+            NumberColumn col := CREATE NumberColumn(colName, backing, src)
+            RETURN (col)
+        }
+    }
+
+
+    /// Whether cell `idx` is NULL — an empty field, or one matching a configured
+    /// null sentinel (`NA`/`N/A`/`NULL`). A whitespace-only field is NOT null; it
+    /// is a present *blank* (the two-state null-vs-blank distinction, §7.5).
+    PRIVATE METHOD isNullCell(REFERENCE String[] cells, int64 idx) RETURNS boolean {
+        REFERENCE String cell =@ cells[idx]
+        IF cell->length() == 0 THEN {
+            RETURN (TRUE)
+        }
+        int64 ns = .opts.nullSentinels.length
+        int64 s = 0
+        WHILE s < ns DO {
+            IF cellEqualsSentinel(cells, idx, s) THEN {
+                RETURN (TRUE)
+            }
+            s = s + 1
+        }
+        RETURN (FALSE)
+    }
+
+    /// Content-compare cell `idx` against null sentinel `sentIdx`, code point by
+    /// code point (avoids passing a `String` across a call boundary).
+    PRIVATE METHOD cellEqualsSentinel(REFERENCE String[] cells, int64 idx, int64 sentIdx) RETURNS boolean {
+        REFERENCE String cell =@ cells[idx]
+        REFERENCE String sent =@ .opts.nullSentinels[sentIdx]
+        int64 len = cell->length()
+        IF len != sent->length() THEN {
+            RETURN (FALSE)
+        }
+        int64 k = 0
+        WHILE k < len DO {
+            IF cell[k] != sent[k] THEN {
+                RETURN (FALSE)
+            }
+            k = k + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// Build a named TextColumn with the null model applied: a null cell (empty /
+    /// sentinel) becomes a zero-length slice with its validity bit CLEARED; every
+    /// other cell keeps its UTF-8 bytes with the bit set.
+    PRIVATE METHOD buildTextColumn(REFERENCE String colName, REFERENCE String[] cells, int64 first, int64 stride, int64 n) RETURNS TextColumn {
+        mda::TextColumn store := buildTextStore(cells, first, stride, n, TRUE)
+        TextColumn col := CREATE TextColumn(colName, store)
+        RETURN (col)
+    }
+
+    /// The Arrow buffers (offsets + bytes + bit-packed mask) for one column's
+    /// text, adopted through mda. Column cell `i` is `cells[first + (i * stride)]`,
+    /// for `n` cells.
+    ///
+    /// `applyNulls` picks between the two things a CSV column's text is used
+    /// for. TRUE is a TEXT column's own storage: a null cell is a zero-length
+    /// slice with its bit cleared. FALSE is the `sourceText` a typed column
+    /// keeps for byte-exact write-back: every cell is present and keeps its
+    /// bytes, a sentinel like `NA` included.
+    PRIVATE METHOD buildTextStore(REFERENCE String[] cells, int64 first, int64 stride, int64 n, boolean applyNulls) RETURNS mda::TextColumn {
+        int64 nb = (n + 7) RSHIFT 3
+        // CREATE(N) names the capacity up front, so the three buffers below fill
+        // without a single reallocation. `offsets` and `mask` are exact — one
+        // offset per cell plus the terminator, one mask byte per eight cells.
+        // `bytes` cannot be exact (the UTF-8 total is only known after every
+        // cell is measured), so it takes the lower bound: a String of `length`
+        // code points encodes to at LEAST that many bytes, and to exactly that
+        // many for the ASCII that dominates a CSV.
+        int64 byteFloor = 0
+        FOR c = 0 UNTIL n {
+            REFERENCE String cs =@ cells[first + (c * stride)]
+            byteFloor = byteFloor + cs->length()
+        }
+        int64[] offsets := CREATE(n + 1)
+        binary[] bytes := CREATE(byteFloor)
+        uint8[] mask := CREATE(nb)
+        HOTLOOP FOR b = 0 UNTIL nb  {
+            mask[mask.length] = 0
+        }
+
+        offsets[0] = 0
+        uint8 one = 1
+        int64 i = 0
+        WHILE i < n DO {
+            int64 at = first + (i * stride)
+            IF applyNulls AND isNullCell(cells, at) THEN {
+                offsets[i + 1] = offsets[i]
+            }
+            ELSE {
+                REFERENCE String cell =@ cells[at]
+                ByteBuffer bb := cell INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bdata =@ bb->data()
+                HOTLOOP FOR k = 0 UNTIL blen  {
+                    bytes[bytes.length] = bdata[k]
+                }
+                offsets[i + 1] = offsets[i] + blen
+                int64 bi = i RSHIFT 3
+                uint8 bit = one LSHIFT (i BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(offsets, bytes, mask)
+        RETURN (store)
+    }
+
+    /// The header name for column `j` — cell `j` of the first row when
+    /// `hasHeader`, else a synthesized `col<j>`.
+    PRIVATE METHOD headerName(REFERENCE String[] allCells, int64 ncols, int64 j) RETURNS String {
+        IF .opts.hasHeader THEN {
+            REFERENCE String h =@ allCells[j]
+            RETURN (DUPLICATE h)
+        }
+        RETURN (("col$1")->format(j))
+    }
+}

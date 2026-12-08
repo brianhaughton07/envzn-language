@@ -1,0 +1,309 @@
+/*
+ HashBucket.ev — the lean hash bucket (dict rebuild), as a VALUE CLASS so the
+ dictionary's bucket array stores it INLINE (no per-bucket heap object).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// PARAMETERISED OVER HASH: `uint64` for ChainedHashDictionary (FNV), `uint128` for
+/// ProHashDictionary (SipHash-2-4-128). Every scan rejects on the cached HASH before the
+/// key compare (`CollisionNode.matches`). Equal cached hashes form a contiguous run the
+/// scans walk for the key match.
+///
+/// The lookup returns a TRIVIAL `(boolean found, V value)` multi-return — NOT a
+/// `(V|STATUS)` pipe-XOR — so the hot path never constructs an `_EvStatus` (whose
+/// `_ValueArray` member is non-trivially destructible). The dictionary builds the
+/// interface-mandated `(V|STATUS)` once at its public boundary.
+///
+/// A method may not be chained off an indexed SELF field (`.data[i]->m()` is a parse
+/// error), so an element is bound to a local reference before the call; counted
+/// iteration uses `WHILE`.
+///
+/// See: CollisionNode.ev, HashConstants.ev, ChainedHashDictionary.ev /
+/// ProHashDictionary.ev, ENVZN_CONSTITUTION.md §I.J.vi (VALUE CLASS).
+
+/// HashBucket[K, V, HASH] — one sorted array of CollisionNodes (2 inline).
+TEMPLATE: GIVEN TYPES K, V, HASH;
+            K IS (Hashable AND Equatable[K] AND Comparable[K] AND Cloneable), 
+                  PRIMITIVE(EXCEPT boolean, opaque, complex);
+            V IS Cloneable, PRIMITIVE (EXCEPT boolean);
+            HASH IS int32, int64, int128, uint32, uint64, uint128:
+VALUE CLASS HashBucket[K, V, HASH] IMPLEMENTS Cloneable, 
+                                              Comparable OF HashBucket[K, V, HASH], 
+                                              Equatable OF HashBucket[K, V, HASH] {
+
+    INTERNAL int64 count
+    INTERNAL CollisionNode[K, V, HASH][] data
+
+    /// Bucket-depth crossover (measured 2026-06-25): linear scan wins ≤ this many
+    /// entries, sorted binary search wins beyond it.
+    INTERNAL CONSTANT int64 LINEAR_SCAN_MAX = 24
+
+    INIT() {
+        .count = 0
+    }
+
+    /// Number of entries in this bucket.
+    METHOD size() RETURNS int64 {
+        RETURN (.count)
+    }
+
+    /// Binary search: the first live index whose cachedHash >= `h` (lower bound), in
+    /// [0, count]. The live region is kept sorted, so this is where an entry with hash
+    /// `h` begins (or would be inserted).
+    PRIVATE METHOD lowerBound(HASH h) RETURNS int64 {
+        int64 lo = 0
+        int64 hi = .count
+        WHILE lo < hi DO {
+            int64 mid = lo + ((hi - lo) / 2)
+            REFERENCE CollisionNode[K, V, HASH] node =@ .data[mid]
+            IF node->hashValue() < h THEN {
+                lo = mid + 1
+            }
+            ELSE {
+                hi = mid
+            }
+        }
+        RETURN (lo)
+    }
+
+    /// Insert `key`→`value` (with cached `hash`). TRUE if a new entry was added,
+    /// FALSE if an existing key's value was replaced in place.
+    MODIFY METHOD insert(K key, V value, HASH hash) RETURNS boolean {
+        int64 i = lowerBound(hash)
+        // update an existing key (walk the equal-hash run)
+        boolean scanning = TRUE
+        int64 j = i
+        WHILE scanning AND (j < .count) DO {
+            MUTABLE REFERENCE CollisionNode[K, V, HASH] node =@ .data[j]
+            IF node->hashValue() == hash THEN {
+                IF node->matches(hash, key) THEN {
+                    node->setValue(value)
+                    RETURN (FALSE)
+                }
+                j = j + 1
+            }
+            ELSE {
+                scanning = FALSE
+            }
+        }
+        // new entry: sorted shift-insert at the lower-bound position `i`
+        CollisionNode[K, V, HASH] node := CREATE CollisionNode[K, V, HASH](key, value, hash)
+        insertAt(i, node)
+        RETURN (TRUE)
+    }
+
+    /// Look up `key` (with cached `hash`) — TRIVIAL `(found, value)` multi-return, so
+    /// the hot path never builds an `_EvStatus`. `value` is the type default on a miss.
+    ///
+    /// HYBRID (measured crossover at depth ~24, 2026-06-25): the common shallow bucket
+    /// (≤ LINEAR_SCAN_MAX entries) is a plain linear scan from 0 — no `lowerBound`
+    /// binary search, and one `matches()` per node (no redundant outer hash pre-check).
+    /// Only a deep/flooded bucket (> LINEAR_SCAN_MAX) pays the O(log n) sorted path.
+    /// The sorted invariant is kept by insert, so the deep path stays valid.
+    METHOD lookup(HASH hash, REFERENCE K key) RETURNS (boolean found, V value) {
+        int64 i = 0
+        boolean scanning = TRUE
+        IF .count > LINEAR_SCAN_MAX THEN {
+            i = lowerBound(hash)
+            WHILE scanning AND (i < .count) DO {
+                REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+                IF node->hashValue() == hash THEN {
+                    IF node->matches(hash, key) THEN {
+                        found = TRUE
+                        value := node->valueClone()
+                        RETURN (found, value)
+                    }
+                    i = i + 1
+                }
+                ELSE {
+                    scanning = FALSE
+                }
+            }
+        }
+        ELSE {
+            WHILE i < .count DO {
+                REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+                IF node->matches(hash, key) THEN {
+                    found = TRUE
+                    value := node->valueClone()
+                    RETURN (found, value)
+                }
+                i = i + 1
+            }
+        }
+        found = FALSE
+        RETURN (found, value)
+    }
+
+    /// Look up `key` — a non-owning reference into the stored value, or FAILURE.
+    /// A borrow-propagating ("mirror") accessor: the returned reference mirrors
+    /// the receiver's mutability (a mutable bucket yields a MUTABLE REFERENCE, a
+    /// const bucket a read-only REFERENCE). Binds directly to the matched node's
+    /// INTERNAL `value` field.
+    METHOD lookupRef(HASH hash, REFERENCE K key) RETURNS (MUTABLE REFERENCE V value | STATUS s) {
+        int64 i = lowerBound(hash)
+        boolean scanning = TRUE
+        WHILE scanning AND (i < .count) DO {
+            MUTABLE REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+            IF node->hashValue() == hash THEN {
+                IF node->matches(hash, key) THEN {
+                    value =@ node.value
+                    RETURN (value)
+                }
+                i = i + 1
+            }
+            ELSE {
+                scanning = FALSE
+            }
+        }
+        s = FAILURE("key not found in bucket")
+        RETURN (s)
+    }
+
+    /// Index of `key` in the sorted live region, or -1 if absent.
+    PRIVATE METHOD findPos(HASH hash, REFERENCE K key) RETURNS int64 {
+        int64 i = lowerBound(hash)
+        boolean scanning = TRUE
+        WHILE scanning AND (i < .count) DO {
+            REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+            IF node->hashValue() == hash THEN {
+                IF node->matches(hash, key) THEN {
+                    RETURN (i)
+                }
+                i = i + 1
+            }
+            ELSE {
+                scanning = FALSE
+            }
+        }
+        RETURN (0 - 1)
+    }
+
+    /// TRUE if `key` is present.
+    METHOD containsKey(HASH hash, REFERENCE K key) RETURNS boolean {
+        RETURN (findPos(hash, key) >= 0)
+    }
+
+    /// A clone of the i-th node's key.
+    METHOD keyCloneAt(int64 i) RETURNS K {
+        REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+        RETURN (node->keyClone())
+    }
+
+    /// A clone of the i-th node's value.
+    METHOD valueCloneAt(int64 i) RETURNS V {
+        REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+        RETURN (node->valueClone())
+    }
+
+    /// The cached hash of the i-th node — backs growAndRehash re-bucketing.
+    METHOD hashAt(int64 i) RETURNS HASH {
+        REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+        RETURN (node->hashValue())
+    }
+
+    /// Remove `key` — returns the cloned-out key, or FAILURE. Shift-removes from the
+    /// sorted live region (the tail slides left, count--; the physical array is not
+    /// shrunk — the freed tail slot is reused by the next insert).
+    /// Evict the entry for `key` and hand BOTH halves back, moved — never
+    /// cloned. Replaces the former `removeKey`, which was written as
+    /// read-then-delete (`keyCloneAt(pos)` followed by the shift) and so
+    /// deep-copied the very key it was about to destroy — the `Array.popLast`
+    /// defect shape fixed in 3003ed5f, in its dictionary form.
+    ///
+    /// The survivors still shift down and `data`'s physical length is left
+    /// alone: it is a non-shrinking high-water mark and the vacated tail slot
+    /// is reused by the next insert (see the header note).
+    MODIFY METHOD removeEntry(HASH hash, REFERENCE K key) RETURNS (K removedKey, V removedValue | STATUS s) {
+        int64 pos = findPos(hash, key)
+        IF pos >= 0 THEN {
+            {
+                MUTABLE REFERENCE CollisionNode[K, V, HASH] slot =@ .data[pos]
+                removedKey, removedValue := slot->takeOut()
+            }
+            // takeOut() left the node invalid; it leaves the bucket before
+            // anything can read it (E3026).
+            $? := .data->remove(pos)
+            .count = .count - 1
+            // Return where the slots are filled: no flag for E2081 to correlate (#333).
+            RETURN (removedKey, removedValue)
+        }
+        s = FAILURE("key not found in bucket")
+        RETURN (s)
+    }
+
+    /// Build a node from (key, value, hash) and sorted shift-insert it. No update
+    /// scan; the caller guarantees the key is new (rehash re-place / known-fresh).
+    MODIFY METHOD placeNew(K key, V value, HASH hash) {
+        CollisionNode[K, V, HASH] node := CREATE CollisionNode[K, V, HASH](key, value, hash)
+        int64 i = lowerBound(hash)
+        insertAt(i, node)
+    }
+
+    /// Insert `node` at live index `pos`, preserving order: it lands at the tail
+    /// and swaps down into place, so every slot stays occupied. count++.
+    PRIVATE MODIFY METHOD insertAt(int64 pos, CollisionNode[K, V, HASH] node) {
+        // Move `node` in at the tail (a HWM grow, or over the stale slot a
+        // removal left there), then swap it down to `pos`.
+        .data[.count] := node
+        int64 j = .count
+        WHILE j > pos DO {
+            .data->swap(j, j - 1)
+            j = j - 1
+        }
+        .count = .count + 1
+    }
+
+    /// Deep copy — every live node cloned, in sorted order (so the clone stays sorted).
+    METHOD clone() RETURNS HashBucket[K, V, HASH] {
+        HashBucket[K, V, HASH] result := CREATE HashBucket[K, V, HASH]()
+        int64 i = 0
+        WHILE i < .count DO {
+            REFERENCE CollisionNode[K, V, HASH] node =@ .data[i]
+            result->appendClone(node->clone())
+            i = i + 1
+        }
+        RETURN (result)
+    }
+
+    /// Append an already-cloned node at the live tail (clone() helper).
+    PRIVATE MODIFY METHOD appendClone(CollisionNode[K, V, HASH] node) {
+        .data[.count] := node
+        .count = .count + 1
+    }
+
+        // for Equatable Interface
+    METHOD equals(REFERENCE HashBucket[K, V, HASH] other) RETURNS boolean {
+        boolean result = FALSE
+        IF (.count == other.count) THEN {
+            int64 index = 0
+            WHILE (index < .count) DO {
+                REFERENCE CollisionNode[K, V, uint64] a =@ .data[index]
+                REFERENCE CollisionNode[K, V, uint64] b =@ other.data[index]
+                IF (a->equals(b)) THEN {
+                    result = TRUE
+                    index++
+                }
+                ELSE {
+                    result = FALSE
+                    BREAK
+                }
+            }
+        }
+        RETURN (result)
+    }
+
+    // for Comparable Interface
+    METHOD isLessThan(REFERENCE HashBucket[K, V, HASH] other) RETURNS boolean {
+        IF (.count < other.count) {
+            RETURN (TRUE)
+        }
+        RETURN (FALSE)
+    }
+
+}

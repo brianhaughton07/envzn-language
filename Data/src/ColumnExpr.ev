@@ -1,0 +1,167 @@
+// ColumnExpr.ev — the columnar expression surface (DESIGN §6). `df->col(name)` /
+// `df->cols(names)` binds one or more of the frame's TEXT columns; the chainable
+// transform methods (`lower`/`upper`/`trim`/`title`/`as`) each produce a NEW
+// expression carrying the transformed columns; `df->with([expr, …])` /
+// `df->select([expr, …])` install the results into a new frame.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// EAGER, not lazy. V1 lambdas are non-escaping (§I.F.v.c — a lambda cannot be
+// stored in a field), so the "describe now, evaluate in with()" lazy form the
+// DESIGN sketches cannot store its steps. Instead each method applies IMMEDIATELY
+// over the bound columns and holds only the RESULT columns; `with`/`select` read
+// them. The one-pass FUSION this forgoes (a chain running in a single sweep) is a
+// deferred perf optimization — each method is its own pass over the byte seam.
+//
+// The regex `replace` method is DEFERRED with `TextColumn.replaced` pending the
+// Regex-module refresh (see TextColumn.ev). `map(LAMBDA cell)` (the per-cell
+// escape hatch) lands once block-form lambdas parse (Bug #327) — an
+// expression-form lambda cannot call the MODIFY string transforms.
+MODULE Data
+
+CLASS ColumnExpr {
+    PRIVATE TextColumn[] working
+
+    /// Adopt the bound/transformed column set (built by `DataFrame.col`/`cols`
+    /// and the transform methods). Each column is already materialised.
+    INIT(TextColumn[] cols) {
+        .working := cols
+    }
+
+    // ── result access (read by DataFrame.with / select) ──────────────────
+
+    /// How many columns this expression carries.
+    METHOD resultCount() RETURNS int64 {
+        RETURN (.working.length)
+    }
+
+    /// The name of result column `j`.
+    METHOD resultName(int64 j) RETURNS String {
+        REFERENCE TextColumn t =@ .working[j]
+        RETURN (t->name())
+    }
+
+    /// A fresh owned copy of result column `j`, as the erased `IColumn` face.
+    METHOD resultAt(int64 j) RETURNS IColumn {
+        REFERENCE TextColumn t =@ .working[j]
+        String nm := t->name()
+        RETURN (t->withName(nm))
+    }
+
+    // ── vectorised transforms (each returns a NEW expression) ────────────
+
+    /// ASCII-lowercase every bound column.
+    METHOD lower() RETURNS ColumnExpr {
+        TextColumn[] next := CREATE(.working.length)
+        int64 i = 0
+        WHILE i < .working.length DO {
+            REFERENCE TextColumn t =@ .working[i]
+            next[next.length] := t->lowercase()
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+
+    /// ASCII-uppercase every bound column.
+    METHOD upper() RETURNS ColumnExpr {
+        TextColumn[] next := CREATE(.working.length)
+        int64 i = 0
+        WHILE i < .working.length DO {
+            REFERENCE TextColumn t =@ .working[i]
+            next[next.length] := t->uppercase()
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+
+    /// Trim ASCII whitespace from both ends of every cell of every bound column.
+    METHOD trim() RETURNS ColumnExpr {
+        TextColumn[] next := CREATE(.working.length)
+        int64 i = 0
+        WHILE i < .working.length DO {
+            REFERENCE TextColumn t =@ .working[i]
+            next[next.length] := t->trimmed()
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+
+    /// Title-case every cell of every bound column (word-aware, kernel semantics).
+    METHOD title() RETURNS ColumnExpr {
+        TextColumn[] next := CREATE(.working.length)
+        int64 i = 0
+        WHILE i < .working.length DO {
+            REFERENCE TextColumn t =@ .working[i]
+            next[next.length] := t->titled()
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+
+    /// Every match of `pattern` replaced by `repl` in every bound column (global,
+    /// per cell). The Step-1 `Bob (Bobby) -> Bob` clean.
+    METHOD replace(REFERENCE Regex::Regex pattern, REFERENCE String repl) RETURNS ColumnExpr {
+        TextColumn[] next := CREATE(.working.length)
+        int64 i = 0
+        WHILE i < .working.length DO {
+            REFERENCE TextColumn t =@ .working[i]
+            next[next.length] := t->replaced(pattern, repl)
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+
+    /// The per-cell escape hatch: run `cell` (a `DynamicString -> DynamicString`
+    /// lambda) over every present cell of every bound column. The deliberate slow
+    /// path — materialises a DynamicString per cell — for logic with no vectorised
+    /// form (e.g. a block-form lambda calling the MODIFY string transforms).
+    METHOD map(LAMBDA cell) RETURNS ColumnExpr {
+        TextColumn[] next
+        int64 i = 0
+        WHILE i < .working.length DO {
+            REFERENCE TextColumn t =@ .working[i]
+            int64 n = t->length()
+            String[] values := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 j = 0
+            WHILE j < n DO {
+                IF t->isNull(j) THEN {
+                    values[values.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    String raw := t->get(j)
+                    DynamicString ds := CREATE DynamicString(raw)
+                    DynamicString mapped := cell(ds)
+                    values[values.length] := mapped->toString()
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            next[next.length] := t->rebuiltFrom(values, present)
+            i = i + 1
+        }
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+
+    /// Alias the result column. Single-column expressions only — aliasing a
+    /// multi-column expression to one name is programmer misuse (a `DataError`).
+    METHOD as(REFERENCE String newName) RETURNS ColumnExpr {
+        IF .working.length != 1 THEN {
+            PANIC DataError("as() requires a single-column expression")
+        }
+        TextColumn[] next
+        REFERENCE TextColumn t =@ .working[0]
+        next[next.length] := t->renamed(newName)
+        ColumnExpr e := CREATE ColumnExpr(next)
+        RETURN (e)
+    }
+}

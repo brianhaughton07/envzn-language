@@ -1,0 +1,202 @@
+/* ByteOrderCodec.ev 
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// ByteOrderCodec.ev — endian-aware numeric<->bytes serialization.
+/// Parameterized by Endianness — NOT AS/INTO operators — hosted in a NAMESPACE
+/// of free functions (no instance), called as `ByteOrderCodec.toBytes(n, e)`.
+/// Encoders produce a fresh ByteBuffer in the requested byte order. Decoders are
+/// pipe-XOR — FAILURE if the input size doesn't match the target width.
+/// Endianness.NATIVE resolves to the host CPU order; LITTLE / BIG are explicit.
+/// Float encoding follows IEEE 754 byte-for-byte; the float<->bits reinterpret
+/// (which Envzn can't spell) is a bound shim (EV_convert_native.hpp).
+/// FOREIGN scope is per-file (CONSTITUTION §17), so the binds are redeclared here.
+
+// Bound to the floor rather than routed through `NumericUtilities`: a call into
+// another host is a node edge in the kernel's topological sort, and these are
+// codec/format leaves that must not acquire one. 
+FOREIGN BIND ev_convert_u32_to_i32(uint32 v) RETURNS int32
+FOREIGN BIND ev_convert_u64_to_i64(uint64 v) RETURNS int64
+
+FOREIGN BIND ev_convert_host_is_little() RETURNS int32
+FOREIGN BIND ev_convert_f32_to_bits(float32 v) RETURNS uint32
+FOREIGN BIND ev_convert_f64_to_bits(float64 v) RETURNS uint64
+FOREIGN BIND ev_convert_bits_to_f32(uint32 bits) RETURNS float32
+FOREIGN BIND ev_convert_bits_to_f64(uint64 bits) RETURNS float64
+
+NAMESPACE ByteOrderCodec {
+
+    /// TRUE when the host CPU stores multi-byte integers least-significant
+    /// byte first. Backs Endianness.NATIVE resolution.
+    PRIVATE METHOD hostIsLittleEndian() RETURNS boolean {
+        int32 littleFlag = FOREIGN::ev_convert_host_is_little()
+        RETURN (littleFlag != 0)
+    }
+
+    /// Resolve an Endianness tag to "is little-endian".
+    PRIVATE METHOD endianIsLittle(Endianness endian) RETURNS boolean {
+        IF endian == Endianness.LITTLE THEN {
+            RETURN (TRUE)
+        }
+        IF endian == Endianness.BIG THEN {
+            RETURN (FALSE)
+        }
+        RETURN (hostIsLittleEndian())
+    }
+
+    /// Pack a uint32 into a fresh 4-byte ByteBuffer.
+    PRIVATE METHOD pack32(uint32 v, boolean little) RETURNS ByteBuffer {
+        DynamicByteBuffer acc := CREATE DynamicByteBuffer()
+        FOR i = 0 UNTIL 4 {
+            int64 shift = 8 * i
+            IF NOT little THEN {
+                shift = 8 * (3 - i)
+            }
+            acc->append(((v RSHIFT shift) BAND 0xFF))
+        }
+        RETURN (acc->toByteBuffer())
+    }
+
+    /// Pack a uint64 into a fresh 8-byte ByteBuffer.
+    PRIVATE METHOD pack64(uint64 v, boolean little) RETURNS ByteBuffer {
+        DynamicByteBuffer acc := CREATE DynamicByteBuffer()
+        FOR (int32 i = 0; i<8; i++) {
+            int32 shift = 8 * i
+            IF NOT little THEN {
+                shift = 8 * (7 - i)
+            }
+            acc->append(((v RSHIFT shift) BAND 0xFF))
+        }
+        RETURN (acc->toByteBuffer())
+    }
+
+    /// Assemble a uint32 from a validated 4-byte buffer.
+    PRIVATE METHOD unpack32(REFERENCE ByteBuffer bb, boolean little) RETURNS uint32 {
+        uint32 v = 0
+        FOR (int32 i = 0; i<4; i++) {
+            int32 shift = 8 * i
+            IF NOT little THEN {
+                shift = 8 * (3 - i)
+            }
+            uint32 b = bb[i] INTO uint32
+            v = v BOR (b LSHIFT shift)
+        }
+        RETURN (v)
+    }
+
+    /// Assemble a uint64 from a validated 8-byte buffer.
+    PRIVATE METHOD unpack64(REFERENCE ByteBuffer bb, boolean little) RETURNS uint64 {
+        uint64 v = 0
+        FOR (int32 i = 0; i<8; i++) {
+           int32 shift = 8 * i
+            IF NOT little THEN {
+                shift = 8 * (7 - i)
+            }
+            uint64 b = bb[i] INTO uint64
+            v = v BOR (b LSHIFT shift)
+        }
+        RETURN (v)
+    }
+
+    METHOD toBytes(int32 n, Endianness endian) RETURNS ByteBuffer {
+        // Endian packing is a BIT-PATTERN operation: a negative int32 must reach
+        // the wire as its two's-complement bytes, so the sign cross is the intent.
+        // A full-width mask says exactly that — `BAND` lands unsigned at the same
+        // width and nothing is lost (2026-08-25).
+        uint32 v = n BAND 0xFFFFFFFF
+        RETURN (pack32(v, endianIsLittle(endian)))
+    }
+
+    METHOD toBytes(int64 n, Endianness endian) RETURNS ByteBuffer {
+        uint64 v = n BAND 0xFFFFFFFFFFFFFFFF
+        RETURN (pack64(v, endianIsLittle(endian)))
+    }
+
+    METHOD toBytes(uint32 n, Endianness endian) RETURNS ByteBuffer {
+        RETURN (pack32(n, endianIsLittle(endian)))
+    }
+
+    METHOD toBytes(uint64 n, Endianness endian) RETURNS ByteBuffer {
+        RETURN (pack64(n, endianIsLittle(endian)))
+    }
+
+    /// Float -> bytes: IEEE-754 bit pattern via a bound shim, then packed by the
+    /// same pure-Envzn endian helper the integer overloads use.
+    METHOD toBytes(float32 n, Endianness endian) RETURNS ByteBuffer {
+        uint32 bits := FOREIGN::ev_convert_f32_to_bits(n)
+        RETURN (pack32(bits, endianIsLittle(endian)))
+    }
+
+    METHOD toBytes(float64 n, Endianness endian) RETURNS ByteBuffer {
+        uint64 bits := FOREIGN::ev_convert_f64_to_bits(n)
+        RETURN (pack64(bits, endianIsLittle(endian)))
+    }
+
+    METHOD toInt32(REFERENCE ByteBuffer bb, Endianness endian) RETURNS (int32 result | STATUS status) {
+        IF bb->size() != 4 THEN {
+            status = FAILURE("toInt32: ByteBuffer size must be 4")
+            RETURN (status)
+        }
+        uint32 v = unpack32(bb, endianIsLittle(endian))
+        // The WRAPPING helper, not `toInt32(uint32)` — that one SATURATES at
+        // INT32_MAX, which would silently turn 0xFFFFFFFF into 2147483647
+        // instead of -1 and quietly corrupt every negative round-trip.
+        result = FOREIGN::ev_convert_u32_to_i32(v)
+        RETURN (result)
+    }
+
+    METHOD toInt64(REFERENCE ByteBuffer bb, Endianness endian) RETURNS (int64 result | STATUS status) {
+        IF bb->size() != 8 THEN {
+            status = FAILURE("toInt64: ByteBuffer size must be 8")
+            RETURN (status)
+        }
+        uint64 v = unpack64(bb, endianIsLittle(endian))
+        result = FOREIGN::ev_convert_u64_to_i64(v)
+        RETURN (result)
+    }
+
+    METHOD toUInt32(REFERENCE ByteBuffer bb, Endianness endian) RETURNS (uint32 result | STATUS status) {
+        IF bb->size() != 4 THEN {
+            status = FAILURE("toUInt32: ByteBuffer size must be 4")
+            RETURN (status)
+        }
+        result = unpack32(bb, endianIsLittle(endian))
+        RETURN (result)
+    }
+
+    METHOD toUInt64(REFERENCE ByteBuffer bb, Endianness endian) RETURNS (uint64 result | STATUS status) {
+        IF bb->size() != 8 THEN {
+            status = FAILURE("toUInt64: ByteBuffer size must be 8")
+            RETURN (status)
+        }
+        result = unpack64(bb, endianIsLittle(endian))
+        RETURN (result)
+    }
+
+    /// Bytes -> float: integer bit pattern assembled in pure Envzn, then a
+    /// bound shim reinterprets it as IEEE-754.
+    METHOD toFloat32(REFERENCE ByteBuffer bb, Endianness endian) RETURNS (float32 result | STATUS status) {
+        IF bb->size() != 4 THEN {
+            status = FAILURE("toFloat32: ByteBuffer size must be 4")
+            RETURN (status)
+        }
+        uint32 v = unpack32(bb, endianIsLittle(endian))
+        result = FOREIGN::ev_convert_bits_to_f32(v)
+        RETURN (result)
+    }
+
+    METHOD toFloat64(REFERENCE ByteBuffer bb, Endianness endian) RETURNS (float64 result | STATUS status) {
+        IF bb->size() != 8 THEN {
+            status = FAILURE("toFloat64: ByteBuffer size must be 8")
+            RETURN (status)
+        }
+        uint64 v = unpack64(bb, endianIsLittle(endian))
+        result = FOREIGN::ev_convert_bits_to_f64(v)
+        RETURN (result)
+    }
+}

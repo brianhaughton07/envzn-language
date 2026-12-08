@@ -1,0 +1,114 @@
+// RouterTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Router
+ALIAS Networking::RouteMatch
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+ALIAS Networking::HttpHeader
+ALIAS Networking::HttpMethod
+
+// Unit tests for Router — exact and prefix routes, 404 and 405 + Allow, and
+// a clone that still routes to (clones of) its handlers, which share their
+// SHARED MUTABLE REFERENCE state with the originals (X6). The handlers are
+// this module's classes implementing Networking::RequestHandler, as a
+// developer's would be.
+CLASS RouterTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("Router: matching")
+        testAnExactRouteIsFound(r)
+        testAPrefixRouteMatchesDeeperPaths(r)
+        testExactWinsOverPrefix(r)
+        r->beginSection("Router: refusals")
+        testAnUnknownPathIs404(r)
+        testAWrongMethodIs405WithAllow(r)
+        r->beginSection("Router: clones")
+        testACloneRoutesToItsHandlers(r)
+        testACloneSharesItsHandlersState(r)
+    }
+
+    // A bodiless HTTP/1.1 request for method and path.
+    METHOD request(HttpMethod m, REFERENCE String path) RETURNS HttpRequest {
+        Array[HttpHeader] headers := CREATE Array[HttpHeader]()
+        ByteBuffer empty := CREATE()
+        HttpRequest req := CREATE HttpRequest(m, path, "HTTP/1.1", headers, empty)
+        RETURN (req)
+    }
+
+    // The body of routes' answer to GET path, as text.
+    METHOD answer(REFERENCE Router routes, REFERENCE String path) RETURNS String {
+        HttpRequest req := request(HttpMethod.GET, path)
+        HttpResponse resp := routes->dispatch(req)
+        ByteBuffer body := resp->getBody()
+        RETURN (TestBytes.textOf(body))
+    }
+
+    METHOD testAnExactRouteIsFound(MUTABLE REFERENCE evTest::TestRunner r) {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/hello", CREATE TagHandler("hello"))
+        RouteMatch found := routes->lookup(HttpMethod.GET, "/hello")
+        r->expectInt("an exact route is found", found.status, 200)
+        r->expectString("and named", found.pattern, "/hello")
+        r->expectString("its handler answers", answer(routes, "/hello"), "hello")
+    }
+
+    METHOD testAPrefixRouteMatchesDeeperPaths(MUTABLE REFERENCE evTest::TestRunner r) {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/static/*", CREATE TagHandler("static"))
+        RouteMatch found := routes->lookup(HttpMethod.GET, "/static/a/b")
+        r->expectString("/static/* matches /static/a/b", found.pattern, "/static/*")
+        r->expectString("and its handler answers", answer(routes, "/static/a/b"), "static")
+    }
+
+    METHOD testExactWinsOverPrefix(MUTABLE REFERENCE evTest::TestRunner r) {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/static/*", CREATE TagHandler("prefix"))
+        routes->add(HttpMethod.GET, "/static/index", CREATE TagHandler("exact"))
+        r->expectString("an exact route wins over a prefix route", answer(routes, "/static/index"), "exact")
+    }
+
+    METHOD testAnUnknownPathIs404(MUTABLE REFERENCE evTest::TestRunner r) {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/hello", CREATE TagHandler("hello"))
+        RouteMatch missing := routes->lookup(HttpMethod.GET, "/nowhere")
+        r->expectInt("an unknown path is 404", missing.status, 404)
+        HttpResponse resp := routes->dispatch(request(HttpMethod.GET, "/nowhere"))
+        r->expectInt("and is answered 404", resp->getStatusCode() INTO int64, 404)
+    }
+
+    METHOD testAWrongMethodIs405WithAllow(MUTABLE REFERENCE evTest::TestRunner r) {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/item", CREATE TagHandler("get"))
+        routes->add(HttpMethod.PUT, "/item", CREATE TagHandler("put"))
+        RouteMatch wrong := routes->lookup(HttpMethod.DELETE, "/item")
+        r->expectInt("a known path with the wrong method is 405", wrong.status, 405)
+        r->expectString("Allow lists the path's methods", wrong.allow, "GET, PUT")
+        HttpResponse resp := routes->dispatch(request(HttpMethod.DELETE, "/item"))
+        r->expectString("the 405 response carries Allow", resp->getHeaderValue("Allow"), "GET, PUT")
+    }
+
+    METHOD testACloneRoutesToItsHandlers(MUTABLE REFERENCE evTest::TestRunner r) {
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/hello", CREATE TagHandler("hello"))
+        Router copy := routes->clone()
+        r->expectInt("a clone has every route", copy->routeCount(), 1)
+        r->expectString("a clone still routes to its handler", answer(copy, "/hello"), "hello")
+    }
+
+    METHOD testACloneSharesItsHandlersState(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestTally tally := CREATE RequestTally()
+        Router routes := CREATE Router()
+        routes->add(HttpMethod.GET, "/count", CREATE CountingHandler(tally))
+        Router copy := routes->clone()
+        $? := answer(routes, "/count")
+        $? := answer(copy, "/count")
+        r->expectInt("original and clone count into one tally", tally->total(), 2)
+    }
+}

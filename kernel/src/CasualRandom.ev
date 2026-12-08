@@ -1,0 +1,49 @@
+/*
+ CasualRandom.ev — a fast, OS-seeded Random for games, sampling, jitter,
+ and other non-reproducible, non-security uses. Seeds an xoshiro256**
+ engine once at construction from operating-system entropy; thereafter it
+ is a pure (fast) PRNG. NOT reproducible (the seed is fresh each time) and
+ NOT for secrets — use SecureRandom for tokens/keys.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+FOREIGN BIND ev_random_u64() RETURNS uint64
+
+
+/// A fast, OS-seeded Random for games, sampling, jitter, and other 
+/// non-reproducible, non-security uses. Seeds an xoshiro256** engine 
+/// once at construction from operating-system entropy; thereafter it 
+/// is a pure (fast) PRNG. NOT reproducible (the seed is fresh each time) 
+/// and NOT for secrets — use SecureRandom for tokens/keys.
+///
+/// Thread-affine (see the `Random` interface note): not a SHARED CLASS.
+FINAL CLASS CasualRandom IMPLEMENTS Random {
+    INTERNAL Xoshiro256 engine
+
+    INIT() {
+        uint64 seed = FOREIGN::ev_random_u64()
+        .engine := CREATE Xoshiro256(seed)
+    }
+
+    MODIFY METHOD nextInt(int64 bound) RETURNS int64 {
+        RETURN (.engine->nextInt(bound))
+    }
+
+    MODIFY METHOD nextUInt128() RETURNS uint128 {
+        RETURN (.engine->nextUInt128())
+    }
+
+    MODIFY METHOD nextFloat() RETURNS float64 {
+        RETURN (.engine->nextFloat())
+    }
+
+    MODIFY METHOD nextBoolean() RETURNS boolean {
+        RETURN (.engine->nextBoolean())
+    }
+}

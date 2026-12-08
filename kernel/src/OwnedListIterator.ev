@@ -1,0 +1,126 @@
+/*
+ OwnedListIterator.ev — forward cursor over OwnedList[T].
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Forward cursor over OwnedList[T].
+///
+/// A fresh iterator from `OwnedList.iterator()` is positioned at the
+/// first user node (or the ender sentinel if the list is empty). Drive
+/// it with the pipe-XOR loop:
+///
+///     OwnedListIterator[T] it := list->iterator()
+///     WHILE it->next() DO {
+///         REFERENCE T value =@ $RETURNED
+///         ... use value in place (no copy) ...
+///     }
+///
+/// Mirrors LinkedListIterator (the proven cursor model), bound to
+/// `T IS Shareable` so it can walk a chain of non-Cloneable elements.
+/// `next()` yields a REFERENCE to the element — the consumer operates on
+/// it in place; the element is never copied out of the list.
+///
+/// Plain FINAL class (not `IMPLEMENTS ReferenceIterator`): OwnedList's
+/// consumers drive `next()` directly, and the for-in / ReferenceIterator
+/// protocol carries a Cloneable-shaped contract we don't want here.
+TEMPLATE: GIVEN TYPE T IS Shareable:
+FINAL CLASS OwnedListIterator[T] IMPLEMENTS ReferenceIterator OF T {
+
+    // Non-owning REFERENCE to the source list's head sentinel. Set in
+    // INIT from a by-`&` parameter (§REFERENCE condition 2, mutation-
+    // locked at INIT) — pins the source list against mutation while the
+    // iterator is held, and roots the cursor's reachability.
+    PRIVATE REFERENCE OwnedListNode[T] sourceHeadRef
+
+    // Non-owning REFERENCE to the node about to be read. Reassigned by
+    // next() via `=@`. Sits at a user node (id ≥ 2) or the ender (id 1);
+    // never at the head sentinel.
+    PRIVATE REFERENCE OwnedListNode[T] cursorRef
+
+
+    INIT(REFERENCE OwnedListNode[T] sourceHeadNode) {
+        .sourceHeadRef =@ sourceHeadNode
+        // head.next is the first user node, or the ender if empty —
+        // either way VALID on a well-formed list.
+        IF sourceHeadNode.next IS VALID THEN {
+            .cursorRef =@ sourceHeadNode.next
+        }
+        ELSE {
+            ASSERT(FALSE) => "OwnedListIterator INIT invariant: head.next unexpectedly EMPTY"
+        }
+    }
+
+
+    CLEANUP {
+        // No-op. Both REFERENCEs are non-owning.
+    }
+
+
+    /// Iterator — TRUE while the cursor still sits on a user node. The ender
+    /// sentinel is id 1, which is exactly the condition `next()` refuses on,
+    /// so the two agree by construction.
+    ///
+    /// This class implemented NO interface at all until now, which is why it
+    /// alone of the iterators could not satisfy `Collection.iterator()` —
+    /// ArrayIterator and the rest were already BidirectionalIterator OF T.
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.cursorRef.id != 1)
+    }
+
+    /// ReferenceIterator — the reference at the current cursor WITHOUT
+    /// advancing. Same pipe-XOR shape as `next()` and the same refusal at the
+    /// ender sentinel; it simply does not move `cursorRef`.
+    METHOD peek() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursorRef.id == 1 THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .cursorRef.value
+        RETURN (value)
+    }
+
+    /// ReferenceIterator — advance `n` positions and yield what lands under
+    /// the cursor. `skip(0)` is `next()`; running off the ender fails exactly
+    /// as `next()` does, so a short list refuses rather than walking past the
+    /// sentinel.
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE T value | STATUS s) {
+        uint64 i = 0
+        WHILE i < n DO {
+            IF NOT next() THEN {
+                s = FAILURE("skip ran past the end of iteration")
+                RETURN (s)
+            }
+            i = i + 1
+        }
+        IF next() THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        s = FAILURE("end of iteration")
+        RETURN (s)
+    }
+
+    /// Advance and yield the next element by REFERENCE. Pipe-XOR:
+    /// SUCCESS populates `value`; FAILURE once the cursor reaches the
+    /// ender sentinel (end of iteration).
+    MODIFY METHOD next() RETURNS (REFERENCE T value | STATUS s) {
+        IF .cursorRef.id == 1 THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .cursorRef.value
+        IF .cursorRef.next IS NOT VALID THEN {
+            ASSERT(FALSE) => "OwnedListIterator next invariant: user node next unexpectedly EMPTY"
+            s = FAILURE("user node next unexpectedly EMPTY")
+            RETURN (s)
+        }
+        .cursorRef =@ .cursorRef.next
+        RETURN (value)
+    }
+}

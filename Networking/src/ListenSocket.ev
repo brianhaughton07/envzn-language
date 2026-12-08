@@ -1,0 +1,90 @@
+// ListenSocket.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A listening TCP socket (design §4.2): bind + listen on host:port (port 0 =
+// any free port, read back by port()), and accept with a deadline. A timeout
+// is the distinct FAILURE("accept timed out"), so a caller polling for a stop
+// request can tell it from a real failure.
+//
+// accept() is not MODIFY: accepting changes only the kernel's queue, so a
+// pool job — whose start() may not change its fields (F15) — can accept on a
+// listener it holds. Every C call goes through Posix.
+CLASS ListenSocket {
+    PRIVATE String host
+    PRIVATE int32 requestedPort
+    PRIVATE int32 backlog
+    PRIVATE int32 fd
+    PRIVATE int32 boundPort
+    PRIVATE boolean closed
+
+    INIT(REFERENCE String host, int32 port, int32 backlog) {
+        .host := DUPLICATE host
+        .requestedPort = port
+        .backlog = backlog
+        .fd = -1
+        .boundPort = 0
+        .closed = FALSE
+    }
+
+    // bind + listen; refused with the kernel's reason ("Address already in use").
+    MODIFY METHOD open() RETURNS STATUS {
+        IF .fd >= 0 THEN { RETURN (FAILURE("listener is already open")) }
+        IF Posix.openListener(.host, .requestedPort, .backlog) THEN { .fd = $RETURNED }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        // Read the port back once: for port 0 it is the only way to learn it.
+        IF Posix.boundPort(.fd) THEN { .boundPort = $RETURNED }
+        ELSE {
+            STATUS why = FAILURE($ERR_MESSAGE)
+            close()
+            RETURN (why)
+        }
+        .closed = FALSE
+        RETURN (SUCCESS)
+    }
+
+    // The bound port once open() succeeded; 0 before.
+    METHOD port() RETURNS int32 {
+        RETURN (.boundPort)
+    }
+
+    // One connection within timeoutMillis, as a connected Socket that owns
+    // its descriptor from here.
+    METHOD accept(int32 timeoutMillis) RETURNS (Socket s | STATUS st) {
+        IF .fd < 0 THEN {
+            IF .closed THEN { st = FAILURE("listener is closed") }
+            ELSE { st = FAILURE("listener is not open") }
+            RETURN (st)
+        }
+        IF NOT Posix.waitReadable(.fd, timeoutMillis) THEN {
+            st = FAILURE("accept timed out")
+            RETURN (st)
+        }
+        IF Posix.acceptOne(.fd) THEN {
+            int32 connected := $RETURNED
+            s := CREATE Socket(connected)
+            RETURN (s)
+        }
+        ELSE {
+            st = FAILURE($ERR_MESSAGE)
+            RETURN (st)
+        }
+    }
+
+    // Stops listening; accept() fails from here on.
+    MODIFY METHOD close() {
+        Posix.closeFd(.fd)
+        .fd = -1
+        .boundPort = 0
+        .closed = TRUE
+    }
+
+    // F14: a CLEANUP may call a namespace method; closeFd ignores -1.
+    CLEANUP {
+        Posix.closeFd(.fd)
+    }
+}

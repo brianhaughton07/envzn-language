@@ -1,0 +1,38 @@
+// Address.ev — a type the serde tests use, from smokes_archived/serdeNestedSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// The nested child. It declares no serialize(), no sink and no injectors — it is
+// pulled into the codec purely by being REACHABLE from a serialized type
+// (derive-by-use, I.P.a: the closure follows the field graph, not the call site).
+CLASS Address IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String city
+    INTERNAL number zip
+
+    INIT() {
+        .zip = 0
+    }
+
+    AUTO METHOD clone() { }
+
+    // The child's own invariant. It runs BEFORE the parent's (post-order), so a
+    // SerdeNestedPerson can never be sealed around an invalid Address.
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        IF (.city->isEmpty()) {
+            RETURN (FAILURE("Address: city is required"))
+        }
+        RETURN (SUCCESS)
+    }
+
+    METHOD getCity() RETURNS String {
+        RETURN (.city)
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

@@ -1,0 +1,54 @@
+/*
+ Hasher.ev — pluggable hashing strategy for Dictionary keys and Set
+ elements (renamed from the former KeyHasher interface).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// Hasher
+/// Distinct in shape from `Hashable`: `Hashable` is "this type knows how
+/// to hash itself" (`hash()` on SELF); `Hasher OF K` is "this object
+/// knows how to hash values of type K" (`hash(K key)` on a separate
+/// hasher instance). The latter is the contract for pluggable hashing —
+/// a Dictionary / Set may be constructed with a custom Hasher, and when
+/// none is supplied the impl constructs a kernel default that delegates
+/// to the key's own `Hashable.hash()`.
+///
+/// Implementations should be:
+///   - **Deterministic**: equal K values per `Equatable[K]` produce
+///     equal hashes. Calling `hash()` twice with the same key yields
+///     the same result. The reference checker relies on this: it accepts
+///     a `remove(k)` as releasing what `insert(k, …)` stored (I.I.v(e)),
+///     which holds only if the same key finds the same entry.
+///   - **Pure**: no observable side effects, no I/O, no mutation of
+///     SELF or any reachable state.
+///   - **Well-distributed** for the K-set actually used as keys.
+///
+/// See: interfaces.ev → Hashable; HashConstants.ev → FNV-1a constants.
+///
+
+
+/// Hasher OF K — pluggable hash-function interface for Dictionary
+/// keys and Set elements. Supply a custom implementation at
+/// construction to override the default (which hashes via the key's
+/// own `Hashable.hash()`).
+///
+/// EXTENDS Cloneable — a dictionary's copy must hash with the same hasher,
+/// so every clone DUPLICATEs it (a keyed SipHasher re-seeded in the copy
+/// would lose the caller's DoS protection; gh #505). Implementations name
+/// only `Hasher OF K`: a redundant explicit `Cloneable` would be a second
+/// C++ base.
+TEMPLATE: GIVEN TYPE K IS (CLASS AND Hashable), HashKey:
+INTERFACE Hasher OF K EXTENDS Cloneable {
+    METHOD clone() RETURNS Hasher OF K
+
+    /// The key is BORROWED, not taken. A bare `K key` parameter is a
+    /// type-parameter param, which emits by value — so every call site
+    /// materialises an owned K (`_ev_duplicate`) just to compute a hash.
+    /// Hashing only reads, so it borrows.
+    METHOD hash(REFERENCE K key) RETURNS uint64
+}

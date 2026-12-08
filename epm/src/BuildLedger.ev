@@ -1,0 +1,56 @@
+// BuildLedger.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+/// The set of modules already compiled during ONE `epm build` invocation.
+///
+/// This exists so a workspace build (`epm build envzn`) can treat its workspace member list as an
+/// unordered SET. `Data` declares `mda` and `Regex` as dependencies and all three
+/// are members, so without a ledger the run compiles mda twice — once as Data's
+/// dependency and once in its own right. With it, whichever reaches the module
+/// first builds it and the rest skip.
+///
+/// It is a class rather than a field on Main because `Main.start()` implements
+/// `TaskStarter`, whose `start()` is declared non-`MODIFY` — so the whole dispatch
+/// chain down to the build is non-`MODIFY` and cannot write a field on `Main`.
+/// Passed as `MUTABLE REFERENCE BuildLedger`, a non-`MODIFY` caller can still call
+/// `mark` through it (the borrow ABI makes that a plain `BuildLedger*`).
+///
+/// Skipping is a COMPILE skip only — never a trust skip. The Layer B consent
+/// check runs over the full graph of every target before any of it is built, so a
+/// dependency that was already compiled is still checked against `epm.lock` for
+/// whoever depends on it next.
+CLASS BuildLedger {
+    INTERNAL String[] names
+
+    INIT() {
+    }
+
+    /// TRUE if a module of this manifest name has already been built here.
+    METHOD has(REFERENCE String name) RETURNS (boolean yes) {
+        yes = FALSE
+        FOR i = 0 UNTIL .names.length {
+            IF .names[i]->equals(name) THEN {
+                yes = TRUE
+                RETURN (yes)
+            }
+        }
+        RETURN (yes)
+    }
+
+    /// Record a module as built. Idempotent.
+    MODIFY METHOD mark(REFERENCE String name) {
+        IF NOT has(name) THEN { .names[.names.length] := name->clone() }
+    }
+
+    /// How many distinct modules this invocation compiled — the one honest
+    /// summary line for a workspace build.
+    METHOD count() RETURNS (int64 n) {
+        n = .names.length
+        RETURN (n)
+    }
+}

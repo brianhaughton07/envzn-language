@@ -1,0 +1,58 @@
+// WebSocketMessage.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One whole WebSocket data message (design §7.2): text or binary. A text
+// message is a String (the frame reader has already checked its UTF-8); a
+// binary one is bytes. Cloneable, because a hub fans each message out as a
+// copy per subscriber (MessageBroker and Channel need it) and a session's
+// queue holds them.
+CLASS WebSocketMessage IMPLEMENTS Cloneable {
+    PRIVATE boolean textual
+    PRIVATE String content          // a text message's text; "" for binary
+    PRIVATE ByteBuffer payload      // a binary message's bytes; empty for text
+
+    // A text message.
+    INIT(REFERENCE String text) {
+        .textual = TRUE
+        .content := DUPLICATE text
+        .payload := CREATE ByteBuffer()
+    }
+
+    // A binary message.
+    INIT(ByteBuffer data) {
+        .textual = FALSE
+        .content = ""
+        .payload := data
+    }
+
+    // TRUE for a text message, FALSE for binary.
+    METHOD isText() RETURNS boolean {
+        RETURN (.textual)
+    }
+
+    // The text of a text message; "" for a binary one.
+    METHOD text() RETURNS String {
+        RETURN (.content->clone())
+    }
+
+    // The bytes on the wire: a binary message's payload, a text message's UTF-8.
+    METHOD bytes() RETURNS ByteBuffer {
+        IF .textual THEN { RETURN (.content INTO ByteBuffer) }
+        RETURN (.payload->clone())
+    }
+
+    // A deep copy: a hub hands one to each subscriber.
+    METHOD clone() RETURNS WebSocketMessage {
+        IF .textual THEN {
+            WebSocketMessage t := CREATE WebSocketMessage(.content)
+            RETURN (t)
+        }
+        WebSocketMessage b := CREATE WebSocketMessage(.payload->clone())
+        RETURN (b)
+    }
+}

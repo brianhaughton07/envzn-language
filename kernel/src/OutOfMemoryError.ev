@@ -1,0 +1,28 @@
+/*
+ OutOfMemoryError.ev — kernel error class. Raised when the runtime allocator
+ (`ev_malloc`/`ev_alloc`/`ev_realloc`, kernel/native/EV_memory.c) cannot get a
+ block. Message: "out of memory allocating <n> bytes".
+
+ Which builds RAISE it is a build-time choice (Constitution I.M): the LLVM kernel
+ is built with EV_OOM_RAISE and raises it, so RECOVER can handle it; a C++-backend
+ build prints the same uncaught-PANIC line and aborts, because a C exception must
+ never unwind through C++ frames.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Kernel error class. Raised when the runtime allocator cannot get a block; the message 
+/// is "out of memory allocating <n> bytes". Use RECOVER on the LLVM backend; on the 
+/// C++ backend the same report is printed and the program aborts.
+///
+/// Subclass of ResourceExhaustedError; adds no new fields.
+CLASS OutOfMemoryError EXTENDS ResourceExhaustedError {
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

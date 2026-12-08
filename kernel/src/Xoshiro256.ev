@@ -1,0 +1,133 @@
+/*
+ Xoshiro256.ev — the kernel's pseudo-random engine, shared (by
+ composition) by CasualRandom and SeededRandom. INTERNAL: not part of the
+ public surface — callers use the Random classes.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The kernel's pseudo-random engine, shared (by composition) by CasualRandom and SeededRandom. INTERNAL: not part of the public surface — callers use the Random classes.
+///
+/// Algorithm: xoshiro256** (Blackman & Vigna) — a fast, well-distributed
+/// 64-bit generator with 256 bits of state. The four state words are filled
+/// from a single seed by splitmix64. Both algorithms are fixed and
+/// documented, so SeededRandom is reproducible across runs and platforms.
+///
+/// Bounded draws use Lemire's nearly-divisionless method, made unbiased by
+/// the 128-bit product `(uint128)next64() * bound` (the canonical use the
+/// int128/uint128 primitives unblocked).
+INTERNAL CLASS Xoshiro256 {
+    INTERNAL uint64 s0
+    INTERNAL uint64 s1
+    INTERNAL uint64 s2
+    INTERNAL uint64 s3
+
+    /// Seed the 256-bit state from a single uint64 via splitmix64.
+    INIT(uint64 seed) {
+        uint64 acc = seed
+        acc = acc &+ 0x9e3779b97f4a7c15
+        .s0 = .mix(acc)
+        acc = acc &+ 0x9e3779b97f4a7c15
+        .s1 = .mix(acc)
+        acc = acc &+ 0x9e3779b97f4a7c15
+        .s2 = .mix(acc)
+        acc = acc &+ 0x9e3779b97f4a7c15
+        .s3 = .mix(acc)
+    }
+
+    /// One splitmix64 finalizer step over an already-incremented value.
+    METHOD mix(uint64 z0) RETURNS uint64 {
+        uint64 z = z0
+        z = (z BXOR (z RSHIFT 30)) &* 0xbf58476d1ce4e5b9
+        z = (z BXOR (z RSHIFT 27)) &* 0x94d049bb133111eb
+        RETURN (z BXOR (z RSHIFT 31))
+    }
+
+    /// Left-rotate a 64-bit word by k bits.
+    METHOD rotl(uint64 x, int32 k) RETURNS uint64 {
+        RETURN (x LROTATE k)
+    }
+
+    /// Advance the state and return the next 64-bit output (xoshiro256**).
+    MODIFY METHOD next64() RETURNS uint64 {
+        uint64 result = .rotl(.s1 &* 5, 7) &* 9
+        uint64 t = .s1 LSHIFT 17
+        .s2 = .s2 BXOR .s0
+        .s3 = .s3 BXOR .s1
+        .s1 = .s1 BXOR .s2
+        .s0 = .s0 BXOR .s3
+        .s2 = .s2 BXOR t
+        .s3 = .rotl(.s3, 45)
+        RETURN (result)
+    }
+
+    /// Uniform unsigned in [0, bound) — Lemire nearly-divisionless via a
+    /// 128-bit product, with the rejection step for exact uniformity.
+    /// Assumes bound >= 1 (the public methods guard bound <= 0).
+    MODIFY METHOD bounded(uint64 bound) RETURNS uint64 {
+        uint64 r = .next64()
+        uint128 m = r
+        m = m * bound
+        uint64 low = NumericUtilities.truncateToUint64(m)
+        IF low < bound THEN {
+            uint64 wrapNeg = 0
+            wrapNeg = wrapNeg &- bound
+            uint64 threshold = wrapNeg % bound
+            WHILE low < threshold DO {
+                r = .next64()
+                m = r
+                m = m * bound
+                low = NumericUtilities.truncateToUint64(m)
+            }
+        }
+        uint64 hi = m RSHIFT 64
+        RETURN (hi)
+    }
+
+    /// Uniform in `[0, bound)`. `bound <= 0` will PANIC.
+    ///
+    /// The former `nextLong` — the two collapsed when `Shuffler.nextInt` widened
+    /// to int64 (2026-09-04). They were never two operations: the split was the
+    /// 32-bit one and the 64-bit one, and with int64 the default integer there is
+    /// only the one. `nextInt` is the surviving name because it is the one the
+    /// interface declares and the one `Array.shuffle` calls; `nextLong` had no
+    /// caller in the tree outside the smoke written to exercise it.
+    ///
+    /// The narrow form used `truncateToInt32`, a WRAPPING cast. Nothing wrapped —
+    /// `bound > 0` bounds the draw below INT32_MAX — but the invariant made a
+    /// value-preserving cast available and the code took a lossy one anyway. It
+    /// now takes `toInt64`, which is exact for every value this can produce.
+    MODIFY METHOD nextInt(int64 bound) RETURNS int64 {
+        IF bound <= 0 THEN {
+            PANIC RandomError("Random.nextInt: bound must be positive")
+        }
+        // `bound` is > 0 by the guard above, so the sign cross is value-preserving
+        // in both directions — but it is still a sign cross, and it is now stated.
+        // These are the kernel's own named helpers for exactly this (2026-08-25).
+        uint64 b = NumericUtilities.toUint64(bound)
+        uint64 r = .bounded(b)
+        int64 out = NumericUtilities.toInt64(r)
+        RETURN (out)
+    }
+
+    MODIFY METHOD nextUInt128() RETURNS uint128 {
+        uint128 hi = .next64()
+        uint128 lo = .next64()
+        RETURN ((hi LSHIFT 64) BOR lo)
+    }
+
+    MODIFY METHOD nextFloat() RETURNS float64 {
+        int64 mant = .next64() RSHIFT 11
+        float64 m = mant INTO float64
+        RETURN (m / 9007199254740992.0)
+    }
+
+    MODIFY METHOD nextBoolean() RETURNS boolean {
+        RETURN ((.next64() RSHIFT 63) == 1)
+    }
+}

@@ -1,0 +1,859 @@
+{
+  "schema": 1,
+  "_comment": [
+    "AUTHORED \u2014 edit this file to build on a new machine, port to Linux, or",
+    "cross-compile. Nothing generates it; the compiler never reads it and never",
+    "writes it. `install.sh` renders it to build/platform.mk for make; epm reads",
+    "it directly. See docs/specifications-drafted/build-orchestration-design.md."
+  ],
+  "toolchain": {
+    "cc": {
+      "env": [
+        "EV_CC",
+        "CC"
+      ],
+      "default": "clang"
+    },
+    "cxx": {
+      "env": [
+        "EV_CXX",
+        "CXX"
+      ],
+      "default": "clang++"
+    },
+    "_stackClash_comment": [
+      "M5.D (kernel-runtime-natives-design.md §9.6), on macOS and FreeBSD: a large frame must be",
+      "probed page by page, or it steps over a thread's 64 KB guard into whatever lies below —",
+      "on macOS the main thread's stack, which a worker then overwrites (gh #464, 2026-10-28).",
+      "Apple clang probes by default (___chkstk_darwin), which is why the Linux block's note once",
+      "said macOS needs nothing; Homebrew llvm@22 does NOT, and its driver drops",
+      "-fstack-clash-protection on Darwin as unused. `-Xclang` hands it to cc1, which honours it",
+      "on Darwin and emits the same inline probe loop as on Linux; Apple clang 21 accepts it too.",
+      "flagPolicy's `^-X` rule filters user flags only (EV_EXTRA_CXXFLAGS), not this list.",
+      "kernel/tests/native_tests/stackOracle.c (worker-big) is the check that it is in effect."
+    ],
+    "cflags": [
+      "-std=c11",
+      "-Xclang",
+      "-fstack-clash-protection"
+    ],
+    "cxxflags": [
+      "-std=c++20",
+      "-Xclang",
+      "-fstack-clash-protection"
+    ],
+    "_objflags_comment": [
+      "-MMD writes <obj>.d beside each object, listing every header that unit",
+      "actually included. Both consumers need it and neither can derive it:",
+      "make wires it into -include depfiles, and epm reads it to decide whether",
+      "an object is stale. Without it, editing a kernel header changes no .cpp,",
+      "so every object looks current and the link quietly mixes old objects with",
+      "a new interface. It is here rather than in either consumer because a",
+      "depfile is a property of the COMPILE, and both must ask for the same one.",
+      "-MMD not -MD: system headers are excluded deliberately \u2014 they do not change",
+      "between builds and listing them makes every depfile thousands of lines."
+    ],
+    "objflags": [
+      "-c",
+      "-fPIC",
+      "-MMD"
+    ],
+    "_llflags_comment": [
+      "LLVM IR units (`lang: \"ll\"` in module_plan.json). COMPLETE on their own \u2014",
+      "objflags are NOT appended, unlike the C and C++ arms, and the differences",
+      "are each load-bearing:",
+      "",
+      "  \u00b7 the driver is `cc`, not `cxx`. IR carries no C++ semantics, and running",
+      "    it through clang++ only invites a C++ front end that has nothing to do.",
+      "  \u00b7 NO `-std=`. There is no language standard for IR; clang accepts the flag",
+      "    and ignores it, which is how it would have gone unnoticed.",
+      "  \u00b7 NO `-MMD`. clang reports `argument unused` for it on an .ll and writes no",
+      "    depfile. That is correct \u2014 an .ll has no include graph \u2014 but epm's",
+      "    staleness check treats a MISSING depfile as stale, so an .ll unit would",
+      "    have recompiled on every single build. The `ll` arm is exempted there",
+      "    instead: source-vs-object is the whole question for a unit with no",
+      "    prerequisites but itself.",
+      "",
+      "Measured 2026-09-04 on a hand-written .ll: the C++ arm compiles it to a",
+      "CORRECT object and exits 0, so nothing here fails loudly. It silently drops",
+      "the depfile and overrides the module's target triple with the host's."
+    ],
+    "llflags": [
+      "-c",
+      "-fPIC"
+    ]
+  },
+  "toolchains": {
+    "_order": [
+      "llvm-22",
+      "apple-21",
+      "linux-21",
+      "freebsd-21"
+    ],
+    "_order_comment": [
+      "PREFERENCE ORDER, first usable wins. `llvm-22` is the default (Brian,",
+      "2026-09-04) and `apple-21` is the fallback for a machine that has no LLVM",
+      "22 installed. Selecting a track selects ALL of it \u2014 cc, cxx and llc come",
+      "from one prefix \u2014 because a set is coherent only because its members were",
+      "built together. $EV_CC / $EV_CXX still override, and overriding one",
+      "without the other is the mix this ordering exists to prevent.",
+      "",
+      "The linker is NOT part of the track on macOS: it is pinned to Xcode's ld",
+      "either way, because LLVM's own lld is not what Apple platform binaries",
+      "link with and PATH's first ld here is anaconda's ld64-530."
+    ],
+    "_comment": [
+      "THE VERSION LOCK (2026-09-04). Two named sets. Never mix them: a set is",
+      "coherent because its producer and consumer were built together, and the",
+      "failures from mixing are not link errors but crashes with no source",
+      "location. Measured on this machine: Apple clang 21 IR fed to LLVM 22 llc",
+      "crashes in AArch64FunctionInfo; anaconda's ld64-530 (2022, and FIRST on",
+      "PATH here) cannot parse the DWARF 5 both clangs emit.",
+      "",
+      "`apple-21` is the DEFAULT and is sufficient for everything today, because",
+      "the C++ backend needs no LLVM tools at all. `llvm-22` becomes REQUIRED the",
+      "day a module emits .ll, and on that day clang must come from the same",
+      "prefix as llc \u2014 selecting the track means selecting all of it, not just",
+      "the tool that was missing.",
+      "A PIN IS MAJOR.MINOR, NEVER THE PATCH DIGIT (Brian, 2026-09-19). A three-part",
+      "version like openssl 3.6.2 or llvm 22.1.8 ends in a bug-fix number, so pinning it",
+      "means a routine `brew upgrade` fails a check that had nothing wrong with it. If we",
+      "hardcode the third digit anywhere we compare or require, that is our fault and not",
+      "the upgrade's. The ONE unavoidable exception is a version embedded in a PATH:",
+      "Homebrew's Cellar is /opt/homebrew/Cellar/openssl@3/3.6.4 and there is no way to",
+      "name that directory without its patch number. Such a path is DISCOVERED, never",
+      "written down \u2014 re-run install.sh to re-find it, and when the probe cannot, extend",
+      "install.sh with another branch rather than pasting the path in. The 2026-09-19",
+      "brew upgrade broke the build twice this way: llvm lost its unversioned opt/llvm",
+      "symlink, and openssl@3 went 3.6.2 -> 3.6.4 while a generated plan.mk still named",
+      "3.6.2 as a make prerequisite, which make reported by exiting 2 with no message."
+    ],
+    "apple-21": {
+      "role": "default; sufficient for the C++ backend, which needs no LLVM tools",
+      "platforms": [
+        "darwin"
+      ],
+      "pin": {
+        "clang": "21.0",
+        "clang++": "21.0",
+        "ld": "ld-1267"
+      },
+      "_find_note": [
+        "The /usr/bin WRAPPERS come first, not `xcrun -f`. `xcrun -f clang++` returns the",
+        "toolchain's own binary (/Library/Developer/CommandLineTools/usr/bin/clang++), and",
+        "called directly that binary has NO SDK: Command Line Tools keep libc++'s headers",
+        "inside the SDK, so the first <algorithm> is 'file not found'. The /usr/bin wrappers",
+        "supply the SDK themselves and report the same Apple clang 21. Found on a clean Mac,",
+        "2026-10-07: this track had never been through a full build until then."
+      ],
+      "find": {
+        "clang": [
+          "/usr/bin/clang",
+          "xcrun -f clang"
+        ],
+        "clang++": [
+          "/usr/bin/clang++",
+          "xcrun -f clang++"
+        ],
+        "ld": [
+          "xcrun -f ld"
+        ]
+      },
+      "_ld_note": [
+        "ALWAYS resolve ld through xcrun, never through PATH. On this machine",
+        "PATH's first ld is /opt/anaconda3/bin/ld \u2014 ld64-530 \u2014 and any conda,",
+        "MacPorts or Homebrew binutils install reproduces that. The failure is a",
+        "DWARF parse error deep in a link, which reads as a compiler bug.",
+        "This is why every link line carries --ld-path."
+      ],
+      "install": "Xcode Command Line Tools: `xcode-select --install`, or a full Xcode from the App Store. Apple clang 21 ships with Xcode 26."
+    },
+    "llvm-22": {
+      "role": "required once a module emits .ll; supplies clang, clang++, llc and opt as ONE set. NOT the linker: see the track comment above \u2014 macOS links with Xcode's ld either way, and this keg ships no lld at all (158 binaries, none of lld/ld.lld/ld64.lld), so naming lld here read as an option that does not exist and made the pinned Xcode ld look like a fallback. Verified 2026-09-19",
+      "platforms": [
+        "darwin",
+        "linux",
+        "freebsd"
+      ],
+      "pin": {
+        "llvm": "22.1",
+        "requireExactMinor": false,
+        "requireMajorMatch": true
+      },
+      "find": {
+        "darwin": [
+          "/opt/homebrew/opt/llvm@22/bin",
+          "/opt/homebrew/opt/llvm/bin",
+          "~/.envzn/llvm-22/bin",
+          "~/Developer/llvm-project/build/bin",
+          "/usr/local/opt/llvm/bin"
+        ],
+        "linux": [
+          "/usr/lib/llvm-22/bin",
+          "/usr/local/llvm-22/bin",
+          "~/.envzn/llvm-22/bin",
+          "~/Developer/llvm-project/build/bin"
+        ],
+        "freebsd": [
+          "/usr/local/llvm22/bin",
+          "~/.envzn/llvm-22/bin"
+        ]
+      },
+      "install": {
+        "darwin-brew": "brew install llvm@22   (installs 22.1.8 at /opt/homebrew/opt/llvm@22 \u2014 a VERSIONED formula links to opt/llvm@22, NOT to opt/llvm, which only the unversioned `llvm` formula gets; both are searched, versioned first)",
+        "linux-apt": "https://apt.llvm.org \u2014 `wget https://apt.llvm.org/llvm.sh && chmod +x llvm.sh && sudo ./llvm.sh 22`",
+        "linux-release": "https://github.com/llvm/llvm-project/releases/tag/llvmorg-22.1.8 \u2014 prebuilt tarballs per platform",
+        "_route_comment": [
+          "TWO ROUTES, tried in this order. `binary` is a download; `sourceFetch`",
+          "is a download too, but what it downloads has to be COMPILED before it",
+          "is a toolchain. install.sh will run either fetch after asking. It will",
+          "NOT run `sourceBuild`: that is hours of CPU, it wants a machine the",
+          "developer is not about to close the lid on, and a script that silently",
+          "starts it has misread what it was asked to do. So the source route",
+          "ends by printing sourceBuild and stopping \u2014 the developer starts it and",
+          "re-runs install.sh when it finishes."
+        ],
+        "sourcePrereqs": {
+          "_why": "The source build needs CMake (>= 3.20 for LLVM 22), Ninja and git before sourceFetch. Missing from this route until Ubuntu 26.04 said `cmake: not found` (2026-10-08). dnf and pkg names unverified.",
+          "brew": "brew install cmake ninja",
+          "apt": "sudo apt install -y cmake ninja-build git",
+          "dnf": "sudo dnf install -y cmake ninja-build git",
+          "pkg": "sudo pkg install -y cmake ninja git"
+        },
+        "sourceFetch": [
+          "git clone --depth 1 --branch llvmorg-22.1.8 https://github.com/llvm/llvm-project ~/Developer/llvm-project"
+        ],
+        "sourceBuild": [
+          "cmake -S ~/Developer/llvm-project/llvm -B ~/Developer/llvm-project/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_PROJECTS='clang;lld' -DLLVM_TARGETS_TO_BUILD=host -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF -DCLANG_INCLUDE_TESTS=OFF -DCMAKE_C_FLAGS=-march=native -DCMAKE_CXX_FLAGS=-march=native -DLLVM_PARALLEL_COMPILE_JOBS=$(getconf _NPROCESSORS_ONLN) -DLLVM_PARALLEL_LINK_JOBS=2 -DLLVM_DISTRIBUTION_COMPONENTS='clang;clang-resource-headers;lld;llc;opt;llvm-nm;LTO' -DCMAKE_INSTALL_PREFIX=$HOME/.envzn/llvm-22",
+          "ninja -C ~/Developer/llvm-project/build install-distribution"
+        ],
+        "sourceResult": "~/.envzn/llvm-22/bin (listed in this track's `find` for every platform)",
+        "linux-dnf": "sudo dnf install clang llvm   (Fedora packages one LLVM per release; Fedora 43 ships 21, which the C++ backend accepts through the linux-21 track)",
+        "freebsd-pkg": "sudo pkg install llvm22   (installs to /usr/local/llvm22; llvm21 also satisfies the C++ backend through the freebsd-21 track)",
+        "_sourceBuild_why": [
+          "THE SMALLEST USEFUL LLVM, BUILT FOR THIS MACHINE (Brian, 2026-10-08). MEASURED: about 20 minutes",
+          "on a MacBook Neo (A18 Pro); a FULL LLVM build took about 45 minutes on an M1 Pro, for comparison.",
+          "  What is built: the distribution components and their closure only (clang, its built-in headers,",
+          "  lld, llc, opt), for the host's code generator only. Tests, benchmarks, examples and docs are not",
+          "  even configured. clang-resource-headers is not optional: an installed clang without it cannot",
+          "  find stddef.h.",
+          "  Optimised for the machine: Release, assertions off, -march=native (the binaries never leave it).",
+          "  Parallel: ninja is parallel by default; COMPILE_JOBS says so explicitly, and LINK_JOBS=2 caps the",
+          "  links, each of which can take several GB, so a 16 GB machine does not swap itself to a crawl.",
+          "  Portable spellings, since this one route serves macOS, Linux and FreeBSD: getconf, not nproc;",
+          "  no forced linker, since macOS links with Apple's ld.",
+          "  Not used, deliberately: ThinLTO (5-15% faster compiler for a longer, hungrier build; add",
+          "  -DLLVM_ENABLE_LTO=Thin and LINK_JOBS=1 if wanted) and PGO (doubles the build).",
+          "  Prefer the prebuilt routes above when they exist: minutes, not an hour.",
+          "  NO DOUBLE QUOTES in the commands: JSON stores them as \\\" and a line copied out of this file kept the backslashes, handing cmake an install prefix wrapped in literal quote marks (2026-10-08). Nothing here needs quoting.",
+          "  ON macOS a clang built this way does not know where the SDK is, so it cannot find <algorithm> (2026-10-08). install.sh's compiler check catches it and offers to add `-isysroot <SDK>` to clang.cfg / clang++.cfg beside the binary, which clang reads on every invocation; it is what Homebrew does for its own LLVM. By hand: for c in clang clang++; do echo \"-isysroot $(xcrun --show-sdk-path)\" >> ~/.envzn/llvm-22/bin/$c.cfg; done",
+          "  LTO (libLTO) is in the component list although nothing passes -flto: on macOS a non-Apple clang hands ld64 `-lto_library <its lib>/libLTO.dylib` on EVERY link, and without the file ld warns once per link (2026-10-08). Homebrew's LLVM ships it, which is why it never warned. Adding it to an existing build is minutes: re-run the cmake line with the new component list, then `ninja install-distribution`.",
+          "  llvm-nm is in the component list at Brian's request (2026-10-09). Adding it to an existing build is the same as LTO: re-run the cmake line with the new list, then `ninja install-distribution`.",
+          "  FLANG IS NOT BUILT HERE (Brian, 2026-10-09). The benchmarks compile their Fortran with flang as well as gfortran, and a package covers it: `brew install flang` on macOS (prebuilt, a different LLVM major from this track, which benchmarks/_toolchain.sh reports in one line), `sudo apt install flang-22` from apt.llvm.org on Linux (the same major). Building it here meant MLIR as well and roughly doubled the build and its memory for every source build, to serve the benchmarks alone. It was in this recipe briefly, b9050fa15, which shows the flags (projects mlir;flang, LLVM_ENABLE_RUNTIMES=flang-rt, components flang;runtimes) if a version-matched flang on macOS is ever needed."
+        ]
+      },
+      "_source_state": "The checkout at ~/Developer/llvm-project is on llvmorg-22.1.8 and is NOT built (no build/bin). Homebrew's llvm is the same 22.1.8, so the source route is only needed where Homebrew is unavailable or a patched toolchain is wanted."
+    },
+    "_linux_note": [
+      "There is no Apple track on Linux, so `llvm-22` is the only sanctioned set",
+      "there and is used for the C++ backend too. Distro clang is acceptable for",
+      "the C++ path alone provided clang, clang++ and the linker come from one",
+      "distro package set; it is NOT acceptable once .ll is in play, where the",
+      "major-match rule applies."
+    ],
+    "linux-21": {
+      "role": "Linux default; sufficient for the C++ backend, which needs no LLVM tools. The distribution's clang 21, found on PATH, and the system linker it drives",
+      "platforms": [
+        "linux"
+      ],
+      "pin": {
+        "clang": "21.0",
+        "clang++": "21.0"
+      },
+      "find": {
+        "clang": [
+          "/usr/bin/clang",
+          "/usr/bin/clang-21"
+        ],
+        "clang++": [
+          "/usr/bin/clang++",
+          "/usr/bin/clang++-21"
+        ]
+      },
+      "install": "Debian/Ubuntu: `sudo apt install clang` (Ubuntu 26.04 ships clang 21; Debian 13 ships 19, so use the apt.llvm.org route in the llvm-22 track). Fedora: `sudo dnf install clang` (Fedora 43+ ships 21)."
+    },
+    "freebsd-21": {
+      "role": "FreeBSD default; sufficient for the C++ backend. The base system's clang is older than 21 on FreeBSD 14 and 15, so this takes the llvm21 package's clang21 first and the base clang only if a later release ships 21. UNVERIFIED: written 2026-10-08 without a FreeBSD machine",
+      "platforms": [
+        "freebsd"
+      ],
+      "pin": {
+        "clang": "21.0",
+        "clang++": "21.0"
+      },
+      "find": {
+        "clang": [
+          "/usr/local/bin/clang21",
+          "/usr/bin/clang"
+        ],
+        "clang++": [
+          "/usr/local/bin/clang++21",
+          "/usr/bin/clang++"
+        ]
+      },
+      "install": "`sudo pkg install llvm21` (clang21 and clang++21 in /usr/local/bin)"
+    }
+  },
+  "llvm": {
+    "_comment": [
+      "The .ll path only. clang, the LLVM tools and the linker must be ONE COHERENT",
+      "SET \u2014 not merely present. Apple clang 21 IR fed to Homebrew llc 22 crashes in",
+      "AArch64FunctionInfo with no source location, and a 2022 ld cannot parse the",
+      "DWARF 5 both clangs emit. Measured 2026-09-03.",
+      "Two sanctioned resolutions: (a) use Apple's provided toolchain throughout, or",
+      "(b) build the selective executables from the LLVM source checkout and point",
+      "`bin` at them. `sourceCheckout` records where that source lives."
+    ],
+    "bin": "/opt/homebrew/opt/llvm@22/bin",
+    "llc": "llc",
+    "clang": "clang",
+    "requireMajorMatch": true,
+    "sourceCheckout": "~/Developer/llvm-project"
+  },
+  "linker": {
+    "_comment": [
+      "PINNED, not discovered. Homebrew clang carries no pinned toolchain, so it",
+      "links with the first `ld` on PATH \u2014 on the dev machine /opt/anaconda3/bin/ld,",
+      "ld64-530 from 2022, which rejects DWARF 5. Xcode's ld-1267 reads it.",
+      "One thing this pin DOES mix, harmlessly for now: `ld -v` reports its LTO support as",
+      "LLVM 21, while the llvm-22 track compiles with clang 22. Bitcode from 22 into a plugin",
+      "from 21 is exactly the producer/consumer mismatch the version lock forbids, and it is",
+      "inert ONLY because nothing passes -flto (checked 2026-09-19: none in platform.mk or",
+      "this file). Adding LTO means pinning a linker from the same track, or accepting the",
+      "documented failure mode of a crash with no source location."
+    ],
+    "resolve": [
+      "xcrun -f ld"
+    ],
+    "minVersion": "ld-1200"
+  },
+  "platform": {
+    "sharedLib": {
+      "prefix": "lib",
+      "ext": "dylib"
+    },
+    "_sonameArgs_comment": [
+      "Every shared library's link, by make (EV_SONAME_TEMPLATE) and by epm. Besides the",
+      "install name it carries `-undefined dynamic_lookup` (LENS_LOWERING_DESIGN.md \u00a76.2,",
+      "Option A): a library calls lens dispatchers (`_EV_D...`, `_ev_dispatch_drop`) that only",
+      "the EXECUTABLE defines, over its closed world, and ld64 refuses an undefined symbol in",
+      "a dylib without it. A Linux port drops it: ld allows undefined symbols in a shared",
+      "library by default. It rides this slot because it applies to exactly the same links."
+    ],
+    "sonameArgs": [
+      "-install_name",
+      "@rpath/{lib}",
+      "-Wl,-undefined,dynamic_lookup"
+    ],
+    "_mainStackArgs_comment": [
+      "M5.D: how this platform sizes the MAIN thread's stack, applied at an executable's",
+      "link when its module_plan.json carries a non-zero threadStackBytes (the manifest's",
+      "\"thread-stack-size\"). {hexbytes} is the size in hex, substituted by evbuild like",
+      "sonameArgs' {lib}: ld64's -stack_size takes hex. Task threads are sized at run time",
+      "by ev_thread_start, on every platform."
+    ],
+    "mainStackArgs": [
+      "-Wl,-stack_size,{hexbytes}"
+    ],
+    "_packageRpathArgs_comment": [
+      "P1b (epm-package-publish-design.md \u00a76.3): the rpath `epm package` relinks every image with,",
+      "so bin/<exe> and lib/*.dylib find lib/ beside them wherever the tree is unpacked. Package",
+      "links only; an ordinary build keeps its absolute rpath."
+    ],
+    "packageRpathArgs": [
+      "-Wl,-rpath,@loader_path/../lib"
+    ],
+    "_macosDeploymentTarget_comment": [
+      "Ruling R3: the oldest macOS a package runs on, passed as -mmacosx-version-min on package",
+      "builds only and recorded in the receipt. Without it a package silently needs the builder's",
+      "macOS (E22). A string: epm's JSON reader has no decimals."
+    ],
+    "macosDeploymentTarget": "14.0",
+    "_packageCommands_comment": [
+      "P1b step 1b.4: the rest of what `epm package` runs, resolved by `evbuild package-config`",
+      "and read by Toolchain.ev, so epm neither branches on the platform nor builds an argument.",
+      "{target} is macosDeploymentTarget; {otool} is packageTools.otool. packageTools are found by",
+      "`xcrun -f`, never PATH (E20: PATH's strip/otool/install_name_tool were Anaconda's",
+      "cctools-port, which write a fake signature)."
+    ],
+    "packageDeploymentArgs": [
+      "-mmacosx-version-min={target}"
+    ],
+    "packageShaCommand": [
+      "shasum",
+      "-a",
+      "256"
+    ],
+    "packageLinkTableCommand": [
+      "{otool}",
+      "-L"
+    ],
+    "_packageBrewPrefix_comment": [
+      "Step 1b.6, ruling R1: Homebrew's prefix is fixed per architecture, so a package for a target",
+      "may link <prefix>/opt/<formula>/... for a declared formula, and RuntimeCheck refuses any other prefix."
+    ],
+    "packageBrewPrefix": {
+      "aarch64-apple-darwin": "/opt/homebrew",
+      "x86_64-apple-darwin": "/usr/local"
+    },
+    "packageTools": {
+      "strip": [
+        "xcrun -f strip"
+      ],
+      "install_name_tool": [
+        "xcrun -f install_name_tool"
+      ],
+      "otool": [
+        "xcrun -f otool"
+      ],
+      "codesign": [
+        "xcrun -f codesign"
+      ]
+    }
+  },
+  "profiles": {
+    "dev": {
+      "flags": [
+        "-g"
+      ]
+    },
+    "prod": {
+      "flags": [
+        "-O3",
+        "-march=native"
+      ]
+    }
+  },
+  "defaultProfile": "dev",
+  "_nativeDeps_packages_comment": [
+    "`packages` is what install.sh installs when a module declares this library and it is missing,",
+    "per package manager (epm/tools/externals_needed.py reads it). `install` is the human hint epm prints;",
+    "keep the two in step. dnf and pkg names are UNVERIFIED (2026-10-08): no Fedora or FreeBSD machine yet.",
+    "`runtimePackages` (P1b, design \u00a710.1) is what a USER installs to RUN what links the library, beside the",
+    "build-time `packages`: a receipt and RuntimeCheck read it. Only `brew` is checked on a machine (2026-11-20);",
+    "apt, dnf and pkg are UNVERIFIED until P2, and Ubuntu 24.04 renamed libssl3 to libssl3t64."
+  ],
+  "nativeDeps": {
+    "openssl": {
+      "var": "OPENSSL_PREFIX",
+      "pkgConfig": "openssl",
+      "brew": "openssl@3",
+      "candidates": [
+        "/opt/homebrew/opt/openssl@3",
+        "/usr/local/opt/openssl@3",
+        "/usr",
+        "/usr/local"
+      ],
+      "verify": {
+        "header": "include/openssl/ssl.h",
+        "lib": "lib*/libssl.*"
+      },
+      "install": {
+        "brew": "brew install openssl@3",
+        "apt": "apt-get install libssl-dev"
+      },
+      "packages": {
+        "brew": [
+          "openssl@3"
+        ],
+        "apt": [
+          "libssl-dev"
+        ],
+        "dnf": [
+          "openssl-devel"
+        ],
+        "pkg": [
+          "openssl"
+        ]
+      },
+      "runtimePackages": {
+        "brew": [
+          "openssl@3"
+        ],
+        "apt": [
+          "libssl3"
+        ],
+        "dnf": [
+          "openssl-libs"
+        ],
+        "pkg": [
+          "openssl"
+        ]
+      }
+    },
+    "blas": {
+      "var": "BLAS_PREFIX",
+      "pkgConfig": "openblas",
+      "brew": "openblas",
+      "candidates": [
+        "/usr/local/opt/openblas",
+        "/opt/homebrew/opt/openblas",
+        "/usr",
+        "/usr/local"
+      ],
+      "verify": {
+        "header": "include/cblas.h",
+        "lib": "lib*/libblas.*"
+      },
+      "install": {
+        "brew": "brew install openblas",
+        "apt": "apt-get install libopenblas-dev liblapacke-dev"
+      },
+      "packages": {
+        "brew": [
+          "openblas"
+        ],
+        "apt": [
+          "libopenblas-dev",
+          "liblapacke-dev"
+        ],
+        "dnf": [
+          "openblas-devel",
+          "lapack-devel"
+        ],
+        "pkg": [
+          "openblas"
+        ]
+      },
+      "runtimePackages": {
+        "brew": [
+          "openblas"
+        ],
+        "apt": [
+          "libopenblas0",
+          "liblapacke"
+        ],
+        "dnf": [
+          "openblas",
+          "lapack"
+        ],
+        "pkg": [
+          "openblas"
+        ]
+      }
+    },
+    "pcre2": {
+      "var": "PCRE2_PREFIX",
+      "pkgConfig": "libpcre2-8",
+      "brew": "pcre2",
+      "candidates": [
+        "/opt/homebrew/opt/pcre2",
+        "/usr/local/opt/pcre2",
+        "/usr",
+        "/usr/local"
+      ],
+      "verify": {
+        "header": "include/pcre2.h",
+        "lib": "lib*/libpcre2-8.*"
+      },
+      "install": {
+        "brew": "brew install pcre2",
+        "apt": "apt-get install libpcre2-dev"
+      },
+      "packages": {
+        "brew": [
+          "pcre2"
+        ],
+        "apt": [
+          "libpcre2-dev"
+        ],
+        "dnf": [
+          "pcre2-devel"
+        ],
+        "pkg": [
+          "pcre2"
+        ]
+      },
+      "runtimePackages": {
+        "brew": [
+          "pcre2"
+        ],
+        "apt": [
+          "libpcre2-8-0"
+        ],
+        "dnf": [
+          "pcre2"
+        ],
+        "pkg": [
+          "pcre2"
+        ]
+      }
+    }
+  },
+  "flagPolicy": {
+    "_comment": "Checked POST-expansion. A pre-expansion check is bypassable via ${EVIL}.",
+    "deny": [
+      {
+        "reason": "translation-unit injection",
+        "pattern": "^-(include|imacros)"
+      },
+      {
+        "reason": "clang internal option",
+        "pattern": "^-X"
+      },
+      {
+        "reason": "compiler plugin",
+        "pattern": "^-fplugin"
+      },
+      {
+        "reason": "plugin load",
+        "pattern": "^-load$"
+      },
+      {
+        "reason": "linker pass-through",
+        "pattern": "^-Wl,"
+      },
+      {
+        "reason": "response file",
+        "pattern": "^@"
+      },
+      {
+        "reason": "toolchain directory",
+        "pattern": "^-B"
+      },
+      {
+        "reason": "linker selection",
+        "pattern": "^-fuse-ld"
+      },
+      {
+        "reason": "spec file",
+        "pattern": "^-specs"
+      }
+    ]
+  },
+  "requires": {
+    "python3": {
+      "_why": [
+        "3.13, NOT 3.11 (raised 2026-09-19). mypy.ini pins `python_version = 3.13` and the",
+        "per-segment error counts banked in golden/typecheck.baseline.json are bound to the",
+        "interpreter that produced them \u2014 a different one silently moves the numbers that",
+        "run_typecheck.sh ratchets on, which reads as a regression nobody introduced. The",
+        "floor was 3.11, two minors BELOW the pin, so the probe would have blessed Homebrew's",
+        "python@3.11; the only reason it did not is that anaconda happens to sit first on PATH,",
+        "which is the same accident that handed us anaconda's 2022 ld64-530. A floor lower than",
+        "the real requirement is a trap, not leniency."
+      ],
+      "min": "3.13",
+      "probe": [
+        "python3",
+        "--version"
+      ]
+    },
+    "clang": {
+      "min": "21.0",
+      "probe": [
+        "clang",
+        "--version"
+      ]
+    },
+    "clang++": {
+      "min": "21.0",
+      "probe": [
+        "clang++",
+        "--version"
+      ]
+    },
+    "make": {
+      "min": "3.81",
+      "probe": [
+        "make",
+        "--version"
+      ]
+    },
+    "ld": {
+      "min": "ld-1200",
+      "probe": [
+        "ld",
+        "-v"
+      ],
+      "resolve": "xcrun -f ld"
+    },
+    "pkg-config": {
+      "min": "0.29",
+      "probe": [
+        "pkg-config",
+        "--version"
+      ],
+      "optional": true
+    },
+    "llc": {
+      "min": "22.0",
+      "probe": [
+        "llc",
+        "--version"
+      ],
+      "optional": true,
+      "dirs": [
+        "${llvm.bin}"
+      ]
+    },
+    "mypy": {
+      "_why": [
+        "Probed as `python3 -m mypy`, the form run_typecheck.sh runs, so the version",
+        "checked belongs to the 3.13 interpreter above and not to whichever `mypy` is",
+        "first on PATH. 1.14.1 is the CI pin (typecheck.yml); the baseline counts are",
+        "version-bound. OPTIONAL: it gates the typecheck ratchet, not the build, and a",
+        "required failure would send install.sh down the LLVM acquire route."
+      ],
+      "min": "1.14.1",
+      "probe": [
+        "python3",
+        "-m",
+        "mypy",
+        "--version"
+      ],
+      "optional": true
+    },
+    "ruff": {
+      "_why": [
+        "PART 2 of run_typecheck.sh (the advisory defect ratchet) and the translate/",
+        "formatter. 0.16.6 banked golden/ruff_defects.baseline and the format pass in",
+        ".git-blame-ignore-revs. OPTIONAL for the same reason as mypy."
+      ],
+      "min": "0.16.6",
+      "probe": [
+        "ruff",
+        "--version"
+      ],
+      "optional": true
+    }
+  },
+  "platformOverrides": {
+    "_comment": [
+      "Per-platform values, merged over the file by evbuild.load_config() for the platform",
+      "it runs on, so every reader (make via platform.mk, epm via evbuild, the install",
+      "probe) sees ONE resolved config. Objects merge key by key; anything else",
+      "replaces; null deletes the key. The base file describes macOS, the first platform;",
+      "a Linux port edits this block and nothing in the Makefile (2026-10-08)."
+    ],
+    "linux": {
+      "platform": {
+        "sharedLib": {
+          "prefix": "lib",
+          "ext": "so"
+        },
+        "sonameArgs": [
+          "-Wl,-soname,{lib}"
+        ],
+        "_mainStackArgs_comment": [
+          "Empty: the main thread's stack comes from ulimit -s, and ev_stack_main_enter reads its real bounds."
+        ],
+        "mainStackArgs": [],
+        "_package_comment": ["No package values until P2 (Linux) or a FreeBSD port: the macOS ones must not reach this platform."],
+        "packageRpathArgs": null,
+        "macosDeploymentTarget": null,
+        "packageDeploymentArgs": null,
+        "packageShaCommand": null,
+        "packageLinkTableCommand": null,
+        "packageTools": null,
+        "packageBrewPrefix": null
+      },
+      "linker": {
+        "_comment": [
+          "NOT pinned on Linux. The pin exists because macOS Homebrew clang takes the first",
+          "ld on PATH, which on the dev machine was anaconda's ld64-530. A Linux clang drives",
+          "the system linker through its GCC toolchain detection, which is the linker the",
+          "distribution built and tested it with. An empty resolve list leaves EV_LD empty,",
+          "so make passes no --ld-path and clang chooses."
+        ],
+        "resolve": [],
+        "minVersion": "2.38"
+      },
+      "requires": {
+        "ld": {
+          "_why": "GNU ld (binutils) reports a dotted version, `GNU ld ... 2.46`, not Apple's ld-NNNN tag. 2.38 (Ubuntu 22.04) is the oldest that reads the DWARF 5 clang 21 emits by default.",
+          "min": "2.38",
+          "resolve": null
+        }
+      },
+      "toolchain": {
+        "_comment": [
+          "glibc HIDES POSIX under a strict -std=c11: with no feature-test macro, <time.h>",
+          "declares no clock_gettime, and the kernel's C natives fail with an implicit",
+          "declaration (Ubuntu 26.04, 2026-10-08). macOS exposes them under the same flag,",
+          "which is why it never showed there. _DEFAULT_SOURCE asks glibc for what it gives",
+          "with no -std at all (POSIX 2008 plus the BSD/SVID set): C11 the language, the",
+          "platform's normal library surface. NOT _POSIX_C_SOURCE, which would also hide",
+          "the BSD/SVID names. Lists replace in this merge, so -std=c11 is restated."
+        ],
+        "_stackClash_comment": [
+          "M5.D (kernel-runtime-natives-design.md §9.6): -fstack-clash-protection makes clang",
+          "probe a large frame page by page, so it cannot step over the guard page into",
+          "whatever lies below; the overflow then lands in the guard band and is reported.",
+          "Linux spells it directly. macOS and FreeBSD get it through the base toolchain flags",
+          "as -Xclang -fstack-clash-protection (see `_stackClash_comment` there, gh #464): the",
+          "2026-10-09 measurement that macOS needs nothing was of Apple clang, which probes by",
+          "default; llvm@22 does not. Lists replace, so -std is restated in both."
+        ],
+        "cflags": [
+          "-std=c11",
+          "-D_DEFAULT_SOURCE",
+          "-fstack-clash-protection"
+        ],
+        "cxxflags": [
+          "-std=c++20",
+          "-fstack-clash-protection"
+        ]
+      }
+    },
+    "freebsd": {
+      "_comment": [
+        "UNVERIFIED \u2014 written 2026-10-08 without a FreeBSD machine, from FreeBSD's documented",
+        "behaviour. ELF like Linux, so .so and -soname. The linker is the base system's lld,",
+        "which clang drives by default, so it is not pinned. FreeBSD's libc exposes POSIX under",
+        "-std=c11 without a feature-test macro, so the base cflags stand. `make` on FreeBSD is",
+        "BSD make and cannot read the Makefile; GNU make is `gmake`, which install.sh requires."
+      ],
+      "platform": {
+        "sharedLib": {
+          "prefix": "lib",
+          "ext": "so"
+        },
+        "sonameArgs": [
+          "-Wl,-soname,{lib}"
+        ],
+        "_mainStackArgs_comment": [
+          "Empty: the main thread's stack comes from ulimit -s, and ev_stack_main_enter reads its real bounds."
+        ],
+        "mainStackArgs": [],
+        "_package_comment": ["No package values until P2 (Linux) or a FreeBSD port: the macOS ones must not reach this platform."],
+        "packageRpathArgs": null,
+        "macosDeploymentTarget": null,
+        "packageDeploymentArgs": null,
+        "packageShaCommand": null,
+        "packageLinkTableCommand": null,
+        "packageTools": null,
+        "packageBrewPrefix": null
+      },
+      "linker": {
+        "resolve": [],
+        "minVersion": "15.0"
+      },
+      "requires": {
+        "ld": {
+          "_why": "the base system's lld reports `LLD 19.1.7 (compatible with GNU linkers)`; any lld that reads clang 21's DWARF 5 will do, and 15 is the oldest a supported FreeBSD ships",
+          "min": "15.0",
+          "resolve": null
+        },
+        "make": {
+          "_why": "the Makefile is GNU make; BSD make is `make` on FreeBSD",
+          "min": "3.81",
+          "probe": [
+            "gmake",
+            "--version"
+          ]
+        }
+      }
+    }
+  }
+}

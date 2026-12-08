@@ -1,0 +1,141 @@
+// Router.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The route table (design §7.1): one RequestHandler per method and path. A
+// path ending in `/*` is a prefix route — `/static/*` matches `/static/a/b`.
+// Lookup tries the exact paths first, then the prefix routes (longest
+// first); no route with the path is 404, routes with the path but not the
+// method is 405 with Allow listing the methods they have.
+//
+// Cloneable because HttpServer gives every connection its own copy
+// (`CREATE HttpProtocol(.routes->clone(), …)`): the clone holds clones of
+// the handlers, and a handler's SHARED MUTABLE REFERENCE state is shared by
+// original and clone (X6).
+//
+// Routes are three parallel lists in registration order — the method's
+// name, the path, the handler — so Allow lists methods in the order they
+// were added. A handler is found by a scan: a route table is short.
+CLASS Router IMPLEMENTS Cloneable {
+    PRIVATE Array[RequestHandler] handlers
+    PRIVATE String[] methods
+    PRIVATE String[] paths
+
+    INIT() {
+        .handlers := CREATE Array[RequestHandler]()
+    }
+
+    // Registers handler for method on path; a path ending in `/*` is a prefix
+    // route. Before the server runs: every connection gets a clone of this table.
+    MODIFY METHOD add(HttpMethod method, REFERENCE String path, RequestHandler handler) {
+        addNamed(RequestWriter.methodName(method), path, handler)
+    }
+
+    // Which route answers `method path`: see RouteMatch.
+    METHOD lookup(HttpMethod method, REFERENCE String path) RETURNS RouteMatch {
+        RouteMatch found
+        int64 index = routeFor(RequestWriter.methodName(method), path)
+        IF index >= 0 THEN {
+            found.status = 200
+            found.pattern := .paths[index]->clone()
+            found.allow = ""
+            RETURN (found)
+        }
+        found.pattern = ""
+        found.allow := allowFor(path)
+        found.status = 404
+        IF NOT found.allow->isEmpty() THEN { found.status = 405 }
+        RETURN (found)
+    }
+
+    // The matched handler's response, or the router's own 404 / 405 (with
+    // the Allow header) when nothing matches.
+    METHOD dispatch(REFERENCE HttpRequest request) RETURNS HttpResponse {
+        String path := request->getPath()
+        int64 index = routeFor(RequestWriter.methodName(request->getMethod()), path)
+        IF index >= 0 THEN {
+            REFERENCE RequestHandler handler =@ .handlers[index]
+            RETURN (handler->handle(request))
+        }
+        String allow := allowFor(path)
+        IF allow->isEmpty() THEN {
+            RETURN (ResponseWriter.statusResponse(404, "Not Found"))
+        }
+        HttpResponse refused := ResponseWriter.statusResponse(405, "Method Not Allowed")
+        refused->addHeader("Allow", allow)
+        RETURN (refused)
+    }
+
+    // How many routes have been added.
+    METHOD routeCount() RETURNS int64 {
+        RETURN (.handlers->size())
+    }
+
+    // Every route, each handler cloned; shared handler state stays shared (X6).
+    METHOD clone() RETURNS Router {
+        Router copy := CREATE Router()
+        FOR (int64 i = 0; i < .paths.length; i++) {
+            REFERENCE RequestHandler handler =@ .handlers[i]
+            copy->addNamed(.methods[i], .paths[i], handler->clone())
+        }
+        RETURN (copy)
+    }
+
+    // add, with the method already spelled as text — what clone() replays.
+    PRIVATE MODIFY METHOD addNamed(REFERENCE String methodName, REFERENCE String path, RequestHandler handler) {
+        .methods[.methods.length] := methodName->clone()
+        .paths[.paths.length] := path->clone()
+        .handlers->append(handler)
+    }
+
+    // The route for methodName and path, -1 when none: an exact path first,
+    // then the longest prefix route whose `/x/` starts the path.
+    PRIVATE METHOD routeFor(REFERENCE String methodName, REFERENCE String path) RETURNS int64 {
+        int64 best = -1
+        int64 bestLength = -1
+        FOR (int64 i = 0; i < .paths.length; i++) {
+            IF .methods[i]->equals(methodName) THEN {
+                IF .paths[i]->equals(path) THEN { RETURN (i) }
+                IF matchesPrefix(.paths[i], path) AND (.paths[i]->length() > bestLength) THEN {
+                    best = i
+                    bestLength = .paths[i]->length()
+                }
+            }
+        }
+        RETURN (best)
+    }
+
+    // The methods of every route with this path, in registration order,
+    // as Allow spells them ("GET, PUT"); "" when no route has the path.
+    PRIVATE METHOD allowFor(REFERENCE String path) RETURNS String {
+        DynamicString allow := CREATE()
+        FOR (int64 i = 0; i < .paths.length; i++) {
+            boolean hasPath = .paths[i]->equals(path) OR matchesPrefix(.paths[i], path)
+            IF hasPath AND (NOT listed(allow->toString(), .methods[i])) THEN {
+                IF allow->length() > 0 THEN { allow->append(", ") }
+                allow->append(.methods[i])
+            }
+        }
+        RETURN (allow->toString())
+    }
+
+    // TRUE when pattern is a prefix route (`/x/*`) and path starts with `/x/`.
+    PRIVATE METHOD matchesPrefix(REFERENCE String pattern, REFERENCE String path) RETURNS boolean {
+        IF NOT pattern->endsWith("/*") THEN { RETURN (FALSE) }
+        String stem := pattern->substring(0, pattern->length() - 1)
+        RETURN (path->startsWith(stem))
+    }
+
+    // TRUE when methodName is already in the Allow list being built.
+    PRIVATE METHOD listed(REFERENCE String allow, REFERENCE String methodName) RETURNS boolean {
+        String[] names := allow->split(", ")
+        FOR name IN names {
+            IF name->equals(methodName) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+}

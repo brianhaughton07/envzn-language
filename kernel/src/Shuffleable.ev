@@ -1,0 +1,25 @@
+/*
+ Shuffleable.ev — the interface a shuffleable collection implements.
+ `shuffle(rng)` reorders the collection in place into a uniformly-random
+ permutation, drawing index choices from the supplied `Shuffler`. Array[T]
+ implements it (Fisher-Yates); any future ordered collection can too.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The interface a shuffleable collection implements. `shuffle(rng)` reorders the collection in place into a uniformly-random permutation, drawing index choices from the supplied `Shuffler`. Array[T] implements it (Fisher-Yates); any future ordered collection can too.
+///
+/// Same element bound as Array: T is a Cloneable class or a non-boolean
+/// primitive (the swap clones / moves elements through the backing storage).
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque,boolean):
+INTERFACE Shuffleable OF T {
+    /// Reorder in place into a uniformly-random permutation, drawing from
+    /// `rng`. `MODIFY` — mutates the collection; `rng` is a MUTABLE REFERENCE
+    /// because every draw advances its state.
+    MODIFY METHOD shuffle(MUTABLE REFERENCE Shuffler rng)
+}

@@ -1,0 +1,63 @@
+// Blob.ev — a type the serde tests use, from smokes_archived/serdeByteBufferSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3E — the ByteBuffer cell. A ByteBuffer is not a JSON-native scalar; it travels
+// as a base64 STRING. So it is the first ENCODED cell: its wire type (String)
+// differs from its field type (ByteBuffer), the codec ENCODES on serialize
+// (Base64Codec.toBase64) and DECODES on reconstruct (Base64Codec.fromBase64),
+// and a bad base64 string is a decode FAILURE that propagates out of parse.
+//
+// Two shapes prove the seam: a scalar ByteBuffer field, and an Array[ByteBuffer]
+// (each element encoded/decoded through the same path).
+CLASS Blob IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String name
+    INTERNAL ByteBuffer payload
+    INTERNAL Array[ByteBuffer] chunks
+
+    INIT() {
+        String empty = ""
+        .payload := empty INTO ByteBuffer
+        .chunks := CREATE Array[ByteBuffer]()
+    }
+
+    INIT(REFERENCE String n, REFERENCE ByteBuffer p) {
+        .name := DUPLICATE n
+        .payload := DUPLICATE p
+        .chunks := CREATE Array[ByteBuffer]()
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD addChunk(REFERENCE ByteBuffer c) RETURNS STATUS {
+        RETURN (.chunks->appendCopy(c))
+    }
+
+    METHOD getName() RETURNS String {
+        RETURN (.name)
+    }
+
+    METHOD payloadEquals(REFERENCE ByteBuffer other) RETURNS boolean {
+        RETURN (.payload->equals(other))
+    }
+
+    METHOD chunkCount() RETURNS int64 {
+        RETURN (.chunks->size())
+    }
+
+    METHOD chunkEquals(int32 i, REFERENCE ByteBuffer other) RETURNS boolean {
+        RETURN (.chunks[i]->equals(other))
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

@@ -1,0 +1,73 @@
+/*
+ DirectoryReader.ev — INTERNAL kernel class: one open directory, read one
+ entry at a time. Path.listFiles is its one user.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+// The C reader (EV_fs_native.c, kernel-c-promotion-worklist.md item 1). open
+// is NULL with errno set when the path is not a readable directory; next is
+// 1 for an entry ("." and ".." skipped), 0 at the end, -1 on a read error;
+// name is the current entry's name, BORROWED from the reader (valid until the
+// next call), so the binding copies it into a String and frees nothing — no
+// allocation per entry on the C side; close releases the DIR*.
+FOREIGN BIND ev_fs_dir_open(String path) RETURNS (UNSAFE.HANDLE dir | STATUS status) SETS_ERRNO(EMPTY)
+FOREIGN BIND ev_fs_dir_next(UNSAFE.HANDLE dir) RETURNS int32
+FOREIGN BIND ev_fs_dir_name(UNSAFE.HANDLE dir) RETURNS String
+FOREIGN BIND ev_fs_dir_close(UNSAFE.HANDLE dir)
+
+
+/// One entry per call, so a name may hold any byte but '/' and NUL — a
+/// newline in a filename is one entry. The handle is EMPTY until open
+/// succeeds; CLEANUP closes it, so a listing that ends early, or unwinds,
+/// never leaks the directory.
+INTERNAL CLASS DirectoryReader {
+
+    PRIVATE UNSAFE.HANDLE handle
+
+
+    INIT() {
+        // No directory until open(path).
+    }
+
+
+    CLEANUP {
+        IF .handle IS VALID THEN {
+            FOREIGN::ev_fs_dir_close(.handle)
+            .handle = EMPTY
+        }
+    }
+
+
+    /// Open `path` for reading. FAILURE (with the OS's reason) when it is
+    /// not a readable directory.
+    MODIFY METHOD open(REFERENCE String path) RETURNS STATUS {
+        IF FOREIGN::ev_fs_dir_open(path) THEN {
+            .handle = $RETURNED
+            RETURN (SUCCESS)
+        }
+        ELSE {
+            RETURN (FAILURE($ERR_MESSAGE))
+        }
+    }
+
+
+    /// Advance to the next entry: 1 for an entry, 0 at the end (and on every
+    /// call after it), -1 on a read error.
+    MODIFY METHOD next() RETURNS int32 {
+        int32 entryState = FOREIGN::ev_fs_dir_next(.handle)
+        RETURN (entryState)
+    }
+
+
+    /// The current entry's name — valid after next() returned 1.
+    METHOD name() RETURNS String {
+        String current := FOREIGN::ev_fs_dir_name(.handle)
+        RETURN (current)
+    }
+}

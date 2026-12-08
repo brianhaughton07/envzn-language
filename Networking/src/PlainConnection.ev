@@ -1,0 +1,78 @@
+// PlainConnection.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A Connection over a bare Socket, which it owns: open() has nothing to
+// negotiate, and the Socket's CLEANUP closes the descriptor. Every method
+// forwards to the Socket and changes no field (F15).
+CLASS PlainConnection IMPLEMENTS Connection {
+    PRIVATE Socket socket
+
+    INIT(Socket s) {
+        .socket := s
+    }
+
+    // Plain TCP has no handshake: the socket is already connected.
+    METHOD open(REFERENCE String peerHost) RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    // Writes all of data.
+    METHOD send(REFERENCE binary[] data) RETURNS STATUS {
+        int32 n = 0
+        IF data.length AS int32 THEN { n = $RETURNED }
+        ELSE { RETURN (FAILURE("send larger than one call can address")) }
+        RETURN (.socket->send(data, n))
+    }
+
+    // One read of at most 8 KB; an empty buffer at end of stream.
+    METHOD receiveSome() RETURNS (ByteBuffer b | STATUS s) {
+        IF .socket->receiveSome() THEN {
+            b := $RETURNED
+            RETURN (b)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    // TRUE when bytes (or end of stream) can be read within millis.
+    METHOD waitReadable(int32 millis) RETURNS boolean {
+        RETURN (.socket->waitReadable(millis))
+    }
+
+    // The far end's address; see Socket.peer.
+    METHOD peer() RETURNS Endpoint {
+        RETURN (.socket->peer())
+    }
+
+    // Always FALSE: plain TCP.
+    METHOD isSecure() RETURNS boolean {
+        RETURN (FALSE)
+    }
+
+    // Nothing to say before closing: plain TCP has no close_notify, and the
+    // descriptor is closed by the Socket's CLEANUP when the owner drops this.
+    METHOD shutdown() {
+    }
+
+    // Plain TCP sends no server name, so this is open().
+    METHOD openWithoutSni(REFERENCE String peerHost) RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    // See Socket.setReadTimeout.
+    METHOD setReadTimeout(int32 millis) {
+        .socket->setReadTimeout(millis)
+    }
+
+    // Closes the descriptor; the Socket's CLEANUP then has nothing to do.
+    MODIFY METHOD close() {
+        .socket->close()
+    }
+}

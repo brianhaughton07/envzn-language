@@ -1,0 +1,1470 @@
+/*
+ PrimitiveConversions.ev — CONVERSIONS host for primitive↔primitive numeric and
+ character conversions. The `AS`/`INTO` surface over the number/char
+ conversion matrix.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// CONVERSIONS host for primitive↔primitive numeric and character conversions. The `AS`/`INTO` surface over the number/char conversion matrix.
+///
+///   widening      → OPERATOR INTO (lossless, total)    e.g. int32 INTO int64
+///   narrowing /   → OPERATOR AS   (lossy, fallible)    e.g. int64 AS int32
+///   sign-cross                                          (range-checked → STATUS)
+///
+/// No class dependencies (only primitives + STATUS), so this host orders early in
+/// the kernel include topology and is reachable from every kernel class.
+///
+/// NOT here (they live on NumericUtilities): the deliberate UNCHECKED bit operations
+/// (`truncateTo*`, the saturating `toInt32(uint32)`, the reinterpreting
+/// `toUint64(int32)`) — they would collide with the checked `AS` for the same
+/// type pair; the char-transcoding narrowings (`char16/char32 → char8`,
+/// `char32 → char16`) — they route through UTFCodec; and the character
+/// classifiers (`isAlpha`/`isDigit`/…) — predicates, not conversions.
+CONVERSIONS PrimitiveConversions {
+
+    // ════════════════════════════════════════════════════════════════
+    // WIDENING — lossless, total (INTO)
+    // ════════════════════════════════════════════════════════════════
+
+    // ── integer / float widening ──
+    OPERATOR INTO (FROM int32 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int32 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int32 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    // int32 → char32 is TOTAL (INTO), not fallible (AS): char32 is a 32-bit
+    // storage type, so the bit-level copy never loses information (Bug #189,
+    // Brian's decision). Unicode-scalar validity is not the conversion's concern
+    // — a char32 may hold any 32-bit value. (int8/int16 → char32 stay AS below:
+    // there a negative value is a genuine sign-extension surprise to acknowledge.)
+    OPERATOR INTO (FROM int32 v) RETURNS char32 {
+        char32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int64 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+
+    // ── numeric widenings (Bug #233 / #234) ──
+    // Every implicit widening of I.J.iii.c is also an explicit, total
+    // `OPERATOR INTO`: a same-signedness integer to a wider integer, ANY
+    // integer to a float, and float32 → float64. The analyzer accepts a
+    // widening, and an explicit `x INTO T` ALWAYS lowers to a conversion-
+    // operator call, so each widening pair needs a registered operator or
+    // it would emit malformed C++ (Bug #233). int→float is registered even
+    // where wide (int64 → float32): like the pre-existing int32 → float32 it
+    // follows C++'s value conversion (the widening model treats int→float as
+    // total, I.J.iii.c). The pairs registered above the anchor (int32→int64,
+    // int32→float32/64, int64→float64) are not repeated.
+    // signed int widening
+    OPERATOR INTO (FROM int8 v) RETURNS int16 {
+        int16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int8 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int8 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int8 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int16 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int16 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int16 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int32 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int64 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    // unsigned int widening
+    OPERATOR INTO (FROM uint8 v) RETURNS uint16 {
+        uint16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS uint32 {
+        uint32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS uint128 {
+        uint128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS uint32 {
+        uint32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS uint128 {
+        uint128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint32 v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint32 v) RETURNS uint128 {
+        uint128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint64 v) RETURNS uint128 {
+        uint128 result = v
+        RETURN (result)
+    }
+    // uint64 → int128: a TOTAL cross-sign widen — every uint64 (≤ uint64_max ≈
+    // 1.8e19) fits the signed 128-bit range (≈ 1.7e38) non-negatively, so it is an
+    // INTO, never a fallible AS. It reconstructs the magnitude via the low-bit
+    // split rather than a bare `int128 = uint64` (that direct cross-sign assign is
+    // not itself a registered widen). Backs `number`'s UNSIGNED arm reading its
+    // magnitude into the int128 arithmetic domain (Number.asI128, #38).
+    OPERATOR INTO (FROM uint64 v) RETURNS int128 {
+        int128 half = NumericUtilities.toInt64(v RSHIFT NumericLimits.INT64_ONE) INTO int128
+        int128 result = (half LSHIFT NumericLimits.INT64_ONE) BOR (NumericUtilities.toInt64(v BAND NumericLimits.INT64_ONE) INTO int128)
+        RETURN (result)
+    }
+    // uint32 → int64: the same TOTAL cross-sign widen one width down. Every uint32
+    // (≤ 4,294,967,295) sits inside the non-negative half of int64, so it loses
+    // nothing and is an INTO, never a fallible AS. It goes through
+    // `toInt64(uint64)` rather than a bare `int64 result = v` for the reason the
+    // int128 case above records — a direct cross-sign assign is not itself a
+    // registered widen — and the reinterpretation is exact here because the source
+    // cannot reach INT64_MAX. Added 2026-08-25: with `length`/`capacity` at int64,
+    // an unsigned value meeting the int64 surface is now the ordinary case, and
+    // without this edge the only route was an unchecked cast.
+    OPERATOR INTO (FROM uint32 v) RETURNS int64 {
+        int64 result = NumericUtilities.toInt64(v INTO uint64)
+        RETURN (result)
+    }
+    // int → float widening
+    OPERATOR INTO (FROM int8 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int8 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int16 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int16 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int64 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int128 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM int128 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint32 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint32 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint64 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint64 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint128 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint128 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    // float widening
+    OPERATOR INTO (FROM float32 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+
+    // ── char ↔ integer-twin (bit-equivalent) ──
+    OPERATOR INTO (FROM uint8 v) RETURNS char8 {
+        char8 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS uint8 {
+        uint8 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS char16 {
+        char16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS uint16 {
+        uint16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint32 v) RETURNS char32 {
+        char32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char32 v) RETURNS uint32 {
+        uint32 result = v
+        RETURN (result)
+    }
+
+    // ── integer → char widening ──
+    // Declared BEFORE the char-width widening below, which calls into these: a
+    // CONVERSIONS host emits its operators in source order with no forward
+    // declarations, so a callee must appear above its caller.
+    OPERATOR INTO (FROM uint8 v) RETURNS char16 {
+        char16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS char32 {
+        char32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS char32 {
+        char32 result = v
+        RETURN (result)
+    }
+
+    // binary -> char. The registry keys on the written type NAME, so an octet
+    // could not reach a char even though the identical `uint8` conversion sits
+    // one entry up. `HexCodec.hexDigitOf` builds an ASCII digit from a `binary`
+    // nibble and had nothing to say.
+    OPERATOR INTO (FROM binary v) RETURNS char8 {
+        char8 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS char16 {
+        char16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS char32 {
+        char32 result = v
+        RETURN (result)
+    }
+
+    // NUMERIC WIDENING FROM `binary` — the ladder `uint8` carries, because that
+    // is what a `binary` is: an 8-bit unsigned octet. `primitives.py` says so
+    // outright ("an octet widens as `uint8` does") and settles the shape
+    // of this block in one line — "`binary -> uint32` widens (8 <= 32),
+    // `uint32 -> binary` does not".
+    //
+    // The SIGNED targets int16 and wider are HERE since 2026-09-08. They were
+    // absent while `int32 d = raw[i]` widened implicitly — the sign cross was
+    // "asked for with AS", and a total `AS` was a contradiction. That implicit
+    // edge is gone (I.D.i: an octet is not a number; Brian, "no implicit
+    // widening out"), so reading an octet as a signed word needs a door, and
+    // the door is total: 0x00..0xFF fits every signed type of 16 bits and up.
+    // `int8` alone stays fallible (`AS`), because 0x80..0xFF has no int8
+    // spelling.
+    //
+    // These were missing entirely until the byte axis moved to `binary[]`
+    // storage. Reading a byte out of a ByteBuffer and widening it to a word is
+    // the core move of every hash and every wire codec, and it worked only
+    // because the storage was spelled `char8[]` — which carries the whole
+    // numeric ladder, being signedness-neutral. The type changed and the idiom
+    // vanished with it, in three kernel hot paths at once (SipHasher.hashSlice,
+    // StringKeyedDictionary.hashSlice, System.memoryWord).
+    /// The SAME-WIDTH edge out of `binary`, and total: every octet is a valid
+    /// `uint8` value, so nothing can fail. It was missing because the block
+    /// below was framed as a WIDENING ladder and 8 -> 8 does not widen — but
+    /// `uint8 INTO binary` is total in the inbound ladder, and an edge that
+    /// exists in one direction and not the other is an oversight, not a rule.
+    /// (Added 2026-08-30.)
+    OPERATOR INTO (FROM binary v) RETURNS uint8 {
+        uint8 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS int16 {
+        int16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS uint16 {
+        uint16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS uint32 {
+        uint32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS uint128 {
+        uint128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM binary v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+
+    // ── INTO `binary` — the octet's INBOUND ladder ───────────────────────────
+    // The outbound half above has been here since the byte axis moved to
+    // `binary[]` storage; the inbound half never existed, because until
+    // 2026-08-29 `uint8 -> binary` was IMPLICIT — an octet and a number were
+    // interchangeable at the same width, which is the defect that let
+    // `DynamicByteBuffer.append(uint8)` compile at 15 kernel call sites.
+    // With that implicit edge closed, a developer needs a sanctioned way to
+    // SAY the reinterpretation, and these are it. A check whose remedy cannot
+    // be written is not a check.
+    //
+    // All three are TOTAL: every one of the 256 bit patterns an 8-bit source
+    // holds is a valid octet, so nothing can fail. `INTO`, never `AS`.
+    OPERATOR INTO (FROM uint8 v) RETURNS binary {
+        binary result = v
+        RETURN (result)
+    }
+    /// A UTF-8 code UNIT is already an octet — this is the encode-side twin of
+    /// `binary INTO char8` above, and the pair is why the byte and text axes
+    /// can meet without either becoming the other.
+    OPERATOR INTO (FROM char8 v) RETURNS binary {
+        binary result = v
+        RETURN (result)
+    }
+    /// The sign cross INTO `binary`, and unlike its outbound partner it is
+    /// TOTAL: `binary AS int8` is fallible because 128..255 has no int8
+    /// spelling, but every int8 DOES have an octet spelling — `-1` is `0xFF`.
+    /// The value is reinterpreted, not converted, which is what an octet is for.
+    OPERATOR INTO (FROM int8 v) RETURNS binary {
+        binary result = v
+        RETURN (result)
+    }
+
+    // ── char width widening ──
+    // char8 widens via its uint8 twin: a UTF-8 code unit and a code point are
+    // the same scalar only below 0x80, so the direct char->char form is the one
+    // clang flags (-Wcharacter-conversion). Routing through the integer twin
+    // says what this actually is — a scalar widening, total and exact for every
+    // byte — and leaves multi-byte UTF-8 decoding to UTFCodec, where a full
+    // sequence is available. Identical codegen (zero-extension), no warning.
+    OPERATOR INTO (FROM char8 v) RETURNS char16 {
+        uint8 unit = v INTO uint8
+        char16 result = unit INTO char16
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS char32 {
+        uint8 unit = v INTO uint8
+        char32 result = unit INTO char32
+        RETURN (result)
+    }
+    // char16 -> char32 needs no twin hop: a non-surrogate UTF-16 unit IS the
+    // code point, so this pair is the one clang does not flag.
+    OPERATOR INTO (FROM char16 v) RETURNS char32 {
+        char32 result = v
+        RETURN (result)
+    }
+
+    // ── char → integer / float widening (every value fits) ──
+    OPERATOR INTO (FROM char32 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS int16 {
+        int16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char32 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS uint32 {
+        uint32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS uint32 {
+        uint32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char32 v) RETURNS uint64 {
+        uint64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char32 v) RETURNS float32 {
+        float32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char8 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char16 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM char32 v) RETURNS float64 {
+        float64 result = v
+        RETURN (result)
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // NARROWING / SIGN-CROSS — lossy, fallible (AS, pipe-XOR STATUS)
+    // ════════════════════════════════════════════════════════════════
+
+    // ── float / wide-int → int32 (range-checked; NaN via v != v) ──
+    OPERATOR AS (FROM float32 v) RETURNS (int32 value | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS int32 from float32: out of int32 range or non-finite")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.INT32_MIN_F64) OR (v > NumericLimits.INT32_MAX_F64) THEN {
+            status = FAILURE("AS int32 from float32: out of int32 range or non-finite")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM float64 v) RETURNS (int32 value | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS int32 from float64: out of int32 range or non-finite")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.INT32_MIN_F64) OR (v > NumericLimits.INT32_MAX_F64) THEN {
+            status = FAILURE("AS int32 from float64: out of int32 range or non-finite")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    // int32 -> uint64 — a SIGN-CROSS, which this host's header says is `AS`
+    // (range-checked). It was simply never registered, so `NumericUtilities`
+    // had nothing to call and fell back on the unchecked assignment position.
+    // Only the sign can fail: every non-negative int32 is a valid uint64.
+    OPERATOR AS (FROM int32 v) RETURNS (uint64 value | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS uint64 from int32: negative has no uint64 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (int32 value | STATUS status) {
+        IF (v < NumericLimits.INT32_MIN) OR (v > NumericLimits.INT32_MAX) THEN {
+            status = FAILURE("AS int32 from int64: out of int32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+
+    // Wider integer down-narrowings — generally-useful 128→64 / 64→32
+    // range-checked conversions (fill the gap alongside int64 AS int32).
+    OPERATOR AS (FROM int128 v) RETURNS (int64 value | STATUS status) {
+        IF (v < NumericLimits.INT64_MIN) OR (v > NumericLimits.INT64_MAX) THEN {
+            status = FAILURE("AS int64 from int128: out of int64 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+
+    OPERATOR AS (FROM uint128 v) RETURNS (uint64 value | STATUS status) {
+        IF v > NumericLimits.UINT64_MAX THEN {
+            status = FAILURE("AS uint64 from uint128: out of uint64 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+
+    OPERATOR AS (FROM uint64 v) RETURNS (uint32 value | STATUS status) {
+        IF v > NumericLimits.UINT32_MAX THEN {
+            status = FAILURE("AS uint32 from uint64: out of uint32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+
+    // ── same-width SIGN CROSS, unsigned → signed (2026-08-25) ──
+    // Ruled by Brian: a sign change must be chosen explicitly by the developer,
+    // never applied silently. The analyzer used to admit `uint32 -> int32` with
+    // no keyword at all, on the grounds that it "preserves the bits" — and it
+    // does, but not the VALUE: 0xFFFFFFFF is 4,294,967,295 as a uint32 and -1 as
+    // an int32. That silent value change is now rejected, which means the
+    // language owes a way to SPELL the conversion. These are it.
+    //
+    // Fallible, not total: the upper half of an unsigned range has no signed
+    // counterpart at the same width, so this is an `AS` with a real FAILURE.
+    // A caller who wants the WRAPPING reinterpretation instead writes it out in
+    // Envzn — mask off the sign bit, convert, then subtract the bias — which is
+    // what `truncateToInt32` / `toInt64` in NumericUtilities now do.
+    OPERATOR AS (FROM uint8 v) RETURNS (int8 value | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from uint8: value > int8 max")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    /// The sign cross out of `binary`, fallible for the same reason `uint8`'s
+    /// is: 128..255 has no int8 spelling.
+    OPERATOR AS (FROM binary v) RETURNS (int8 value | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from binary: value > int8 max")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+
+    // ── AS `binary` — the FALLIBLE inbound edges ─────────────────────────────
+    // A source wider than eight bits does not always hold an octet, so these
+    // are `AS` and report a FAILURE rather than truncating. The signed sources
+    // check BOTH bounds: a negative has no octet spelling any more than 256 does.
+    //
+    // The common case in codec code does NOT come here. `acc->append(x BAND
+    // 0xFF)` is a PROVABLY masked value, and `_narrowing_is_provably_safe`
+    // admits it with no operator at all — which is why every hash and wire codec
+    // in the kernel still reads the way it did. These cover the rest: a width
+    // the compiler cannot bound, where the developer must say what happens.
+    OPERATOR AS (FROM uint16 v) RETURNS (binary value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS binary from uint16: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (binary value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS binary from uint32: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (binary value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS binary from uint64: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (binary value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS binary from uint128: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (binary value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS binary from int16: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (binary value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS binary from int32: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (binary value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS binary from int64: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (binary value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS binary from int128: value does not fit an octet")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint16 v) RETURNS (int16 value | STATUS status) {
+        IF v > NumericLimits.INT16_MAX THEN {
+            status = FAILURE("AS int16 from uint16: value > int16 max")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (int32 value | STATUS status) {
+        IF v > NumericLimits.INT32_MAX THEN {
+            status = FAILURE("AS int32 from uint32: value > int32 max")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (int64 value | STATUS status) {
+        IF v > NumericLimits.INT64_MAX THEN {
+            status = FAILURE("AS int64 from uint64: value > int64 max")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+
+    // ── integer / float → char8 ([0, 0xFF]) ──
+    OPERATOR AS (FROM int8 v) RETURNS (char8 result | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS char8 from int8: negative value out of char8 range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (char8 result | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS char8 from int16: value out of [0,255] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (char8 result | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS char8 from int32: value out of [0,255] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (char8 result | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS char8 from int64: value out of [0,255] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM uint16 v) RETURNS (char8 result | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS char8 from uint16: value > 255")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (char8 result | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS char8 from uint32: value > 255")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (char8 result | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS char8 from uint64: value > 255")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM float32 v) RETURNS (char8 result | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS char8 from float32: NaN")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.FLOAT64_ZERO) OR (v > NumericLimits.UINT8_MAX_F64) THEN {
+            status = FAILURE("AS char8 from float32: value out of [0,255] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM float64 v) RETURNS (char8 result | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS char8 from float64: NaN")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.FLOAT64_ZERO) OR (v > NumericLimits.UINT8_MAX_F64) THEN {
+            status = FAILURE("AS char8 from float64: value out of [0,255] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+
+    // ── integer / float → char16 ([0, 0xFFFF]) ──
+    OPERATOR AS (FROM int8 v) RETURNS (char16 result | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS char16 from int8: negative value out of char16 range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (char16 result | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS char16 from int16: negative value out of char16 range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (char16 result | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT16_MAX) THEN {
+            status = FAILURE("AS char16 from int32: value out of [0,65535] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (char16 result | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT16_MAX) THEN {
+            status = FAILURE("AS char16 from int64: value out of [0,65535] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (char16 result | STATUS status) {
+        IF v > NumericLimits.UINT16_MAX THEN {
+            status = FAILURE("AS char16 from uint32: value > 65535")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (char16 result | STATUS status) {
+        IF v > NumericLimits.UINT16_MAX THEN {
+            status = FAILURE("AS char16 from uint64: value > 65535")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM float32 v) RETURNS (char16 result | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS char16 from float32: NaN")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.FLOAT64_ZERO) OR (v > NumericLimits.UINT16_MAX_F64) THEN {
+            status = FAILURE("AS char16 from float32: value out of [0,65535] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM float64 v) RETURNS (char16 result | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS char16 from float64: NaN")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.FLOAT64_ZERO) OR (v > NumericLimits.UINT16_MAX_F64) THEN {
+            status = FAILURE("AS char16 from float64: value out of [0,65535] range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+
+    // ── integer / float → char32 (Unicode scalar [0,0x10FFFF] minus
+    //    surrogate block [0xD800,0xDFFF]) ──
+    OPERATOR AS (FROM int8 v) RETURNS (char32 result | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS char32 from int8: negative value out of char32 range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (char32 result | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS char32 from int16: negative value out of char32 range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    // int32 → char32 is now total (INTO, see the widening section above) — the
+    // fallible AS form was removed (Bug #189). int64 → char32 stays AS: an
+    // int64 genuinely exceeds char32's 32-bit storage, so the narrowing is real.
+    OPERATOR AS (FROM int64 v) RETURNS (char32 result | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.CODE_POINT_MAX) THEN {
+            status = FAILURE("AS char32 from int64: codepoint out of valid Unicode range")
+            RETURN (status)
+        }
+        IF (v >= NumericLimits.SURROGATE_FIRST) AND (v <= NumericLimits.SURROGATE_LAST) THEN {
+            status = FAILURE("AS char32 from int64: codepoint out of valid Unicode range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (char32 result | STATUS status) {
+        IF v > NumericLimits.CODE_POINT_MAX THEN {
+            status = FAILURE("AS char32 from uint64: codepoint out of valid Unicode range")
+            RETURN (status)
+        }
+        IF (v >= NumericLimits.SURROGATE_FIRST) AND (v <= NumericLimits.SURROGATE_LAST) THEN {
+            status = FAILURE("AS char32 from uint64: codepoint out of valid Unicode range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM float32 v) RETURNS (char32 result | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS char32 from float32: NaN")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.FLOAT64_ZERO) OR (v > NumericLimits.CODE_POINT_MAX_F64) THEN {
+            status = FAILURE("AS char32 from float32: codepoint out of valid Unicode range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM float64 v) RETURNS (char32 result | STATUS status) {
+        IF v != v THEN {
+            status = FAILURE("AS char32 from float64: NaN")
+            RETURN (status)
+        }
+        IF (v < NumericLimits.FLOAT64_ZERO) OR (v > NumericLimits.CODE_POINT_MAX_F64) THEN {
+            status = FAILURE("AS char32 from float64: codepoint out of valid Unicode range")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+
+    // ── char → narrow integer ──
+    OPERATOR AS (FROM char8 v) RETURNS (int8 result | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from char8: value > 127")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM char16 v) RETURNS (int8 result | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from char16: value > 127")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM char32 v) RETURNS (int8 result | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from char32: value > 127")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM char16 v) RETURNS (uint8 result | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS uint8 from char16: value > 255")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM char32 v) RETURNS (uint8 result | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS uint8 from char32: value > 255")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM char16 v) RETURNS (int16 result | STATUS status) {
+        IF v > NumericLimits.INT16_MAX THEN {
+            status = FAILURE("AS int16 from char16: value > 32767")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+    OPERATOR AS (FROM char32 v) RETURNS (int16 result | STATUS status) {
+        IF v > NumericLimits.INT16_MAX THEN {
+            status = FAILURE("AS int16 from char32: value > 32767")
+            RETURN (status)
+        }
+        result = v
+        RETURN (result)
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // THE INTEGER MATRIX, COMPLETED (Phase 8 family #2, Brian's ruling 3)
+    // ════════════════════════════════════════════════════════════════
+    // Ten integer types make 90 ordered pairs. Thirty-one were registered as
+    // they were needed, one bug at a time, which left 59 crossings a developer
+    // could NAME but not SPELL: the analyzer refuses all 70 non-widening pairs
+    // with E2007 ("requires IS or Convert"), and for 59 of them there was no
+    // Convert to reach for. The rule that closes it is the one this host's
+    // header already states, applied without exception rather than on demand:
+    // EVERY TOTAL CONVERSION HAS AN `INTO`, EVERY FALLIBLE ONE HAS AN `AS`.
+    // Totality is a range question and nothing else — src's range fits inside
+    // dst's, or it does not — so the keyword is derived, never chosen.
+
+    // ── the 8 remaining TOTAL crossings: unsigned into a wider signed ──
+    // Every value of the source has a destination spelling, so these are
+    // INTO and cannot fail. They are still a SIGN CROSS, which stays explicit
+    // (Brian 2026-08-25): the keyword is what the developer writes to say the
+    // reading changed, even where the value cannot.
+    OPERATOR INTO (FROM uint8 v) RETURNS int16 {
+        int16 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint8 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS int32 {
+        int32 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS int64 {
+        int64 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint16 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+    OPERATOR INTO (FROM uint32 v) RETURNS int128 {
+        int128 result = v
+        RETURN (result)
+    }
+
+    // ── the 51 remaining FALLIBLE crossings ──
+    // Three shapes, one per way a value can fail to arrive: it is negative and
+    // the destination is unsigned; it is larger than the destination holds; or
+    // both, which is every signed narrowing. Each guard names only the bounds
+    // that can actually be crossed — a check that cannot fire is noise.
+    OPERATOR AS (FROM int8 v) RETURNS (uint8 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint8 from int8: negative has no uint8 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int8 v) RETURNS (uint16 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint16 from int8: negative has no uint16 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int8 v) RETURNS (uint32 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint32 from int8: negative has no uint32 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int8 v) RETURNS (uint64 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint64 from int8: negative has no uint64 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int8 v) RETURNS (uint128 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint128 from int8: negative has no uint128 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (int8 value | STATUS status) {
+        IF (v < NumericLimits.INT8_MIN) OR (v > NumericLimits.INT8_MAX) THEN {
+            status = FAILURE("AS int8 from int16: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (uint8 value | STATUS status) {
+        IF (v < NumericLimits.INT32_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS uint8 from int16: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (uint16 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint16 from int16: negative has no uint16 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (uint32 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint32 from int16: negative has no uint32 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (uint64 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint64 from int16: negative has no uint64 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int16 v) RETURNS (uint128 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint128 from int16: negative has no uint128 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (int8 value | STATUS status) {
+        IF (v < NumericLimits.INT8_MIN) OR (v > NumericLimits.INT8_MAX) THEN {
+            status = FAILURE("AS int8 from int32: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (int16 value | STATUS status) {
+        IF (v < NumericLimits.INT16_MIN) OR (v > NumericLimits.INT16_MAX) THEN {
+            status = FAILURE("AS int16 from int32: out of int16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (uint8 value | STATUS status) {
+        IF (v < NumericLimits.INT32_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS uint8 from int32: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (uint16 value | STATUS status) {
+        IF (v < NumericLimits.INT32_ZERO) OR (v > NumericLimits.UINT16_MAX) THEN {
+            status = FAILURE("AS uint16 from int32: out of uint16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (uint32 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint32 from int32: negative has no uint32 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int32 v) RETURNS (uint128 value | STATUS status) {
+        IF v < NumericLimits.INT32_ZERO THEN {
+            status = FAILURE("AS uint128 from int32: negative has no uint128 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (int8 value | STATUS status) {
+        IF (v < NumericLimits.INT8_MIN) OR (v > NumericLimits.INT8_MAX) THEN {
+            status = FAILURE("AS int8 from int64: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (int16 value | STATUS status) {
+        IF (v < NumericLimits.INT16_MIN) OR (v > NumericLimits.INT16_MAX) THEN {
+            status = FAILURE("AS int16 from int64: out of int16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (uint8 value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS uint8 from int64: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (uint16 value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT16_MAX) THEN {
+            status = FAILURE("AS uint16 from int64: out of uint16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (uint32 value | STATUS status) {
+        IF (v < NumericLimits.INT64_ZERO) OR (v > NumericLimits.UINT32_MAX) THEN {
+            status = FAILURE("AS uint32 from int64: out of uint32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (uint64 value | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS uint64 from int64: negative has no uint64 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int64 v) RETURNS (uint128 value | STATUS status) {
+        IF v < NumericLimits.INT64_ZERO THEN {
+            status = FAILURE("AS uint128 from int64: negative has no uint128 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (int8 value | STATUS status) {
+        IF (v < NumericLimits.INT8_MIN) OR (v > NumericLimits.INT8_MAX) THEN {
+            status = FAILURE("AS int8 from int128: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (int16 value | STATUS status) {
+        IF (v < NumericLimits.INT16_MIN) OR (v > NumericLimits.INT16_MAX) THEN {
+            status = FAILURE("AS int16 from int128: out of int16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (int32 value | STATUS status) {
+        IF (v < NumericLimits.INT32_MIN) OR (v > NumericLimits.INT32_MAX) THEN {
+            status = FAILURE("AS int32 from int128: out of int32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (uint8 value | STATUS status) {
+        IF (v < NumericLimits.INT128_ZERO) OR (v > NumericLimits.UINT8_MAX) THEN {
+            status = FAILURE("AS uint8 from int128: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (uint16 value | STATUS status) {
+        IF (v < NumericLimits.INT128_ZERO) OR (v > NumericLimits.UINT16_MAX) THEN {
+            status = FAILURE("AS uint16 from int128: out of uint16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (uint32 value | STATUS status) {
+        IF (v < NumericLimits.INT128_ZERO) OR (v > NumericLimits.UINT32_MAX) THEN {
+            status = FAILURE("AS uint32 from int128: out of uint32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (uint64 value | STATUS status) {
+        IF (v < NumericLimits.INT128_ZERO) OR (v > NumericLimits.UINT64_MAX) THEN {
+            status = FAILURE("AS uint64 from int128: out of uint64 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM int128 v) RETURNS (uint128 value | STATUS status) {
+        IF v < NumericLimits.INT128_ZERO THEN {
+            status = FAILURE("AS uint128 from int128: negative has no uint128 value")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint16 v) RETURNS (int8 value | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from uint16: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint16 v) RETURNS (uint8 value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS uint8 from uint16: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (int8 value | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from uint32: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (int16 value | STATUS status) {
+        IF v > NumericLimits.INT16_MAX THEN {
+            status = FAILURE("AS int16 from uint32: out of int16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (uint8 value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS uint8 from uint32: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint32 v) RETURNS (uint16 value | STATUS status) {
+        IF v > NumericLimits.UINT16_MAX THEN {
+            status = FAILURE("AS uint16 from uint32: out of uint16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (int8 value | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from uint64: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (int16 value | STATUS status) {
+        IF v > NumericLimits.INT16_MAX THEN {
+            status = FAILURE("AS int16 from uint64: out of int16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (int32 value | STATUS status) {
+        IF v > NumericLimits.INT32_MAX THEN {
+            status = FAILURE("AS int32 from uint64: out of int32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (uint8 value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS uint8 from uint64: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint64 v) RETURNS (uint16 value | STATUS status) {
+        IF v > NumericLimits.UINT16_MAX THEN {
+            status = FAILURE("AS uint16 from uint64: out of uint16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (int8 value | STATUS status) {
+        IF v > NumericLimits.INT8_MAX THEN {
+            status = FAILURE("AS int8 from uint128: out of int8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (int16 value | STATUS status) {
+        IF v > NumericLimits.INT16_MAX THEN {
+            status = FAILURE("AS int16 from uint128: out of int16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (int32 value | STATUS status) {
+        IF v > NumericLimits.INT32_MAX THEN {
+            status = FAILURE("AS int32 from uint128: out of int32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (int64 value | STATUS status) {
+        IF v > NumericLimits.INT64_MAX THEN {
+            status = FAILURE("AS int64 from uint128: out of int64 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (int128 value | STATUS status) {
+        IF v > NumericLimits.INT128_MAX THEN {
+            status = FAILURE("AS int128 from uint128: out of int128 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (uint8 value | STATUS status) {
+        IF v > NumericLimits.UINT8_MAX THEN {
+            status = FAILURE("AS uint8 from uint128: out of uint8 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (uint16 value | STATUS status) {
+        IF v > NumericLimits.UINT16_MAX THEN {
+            status = FAILURE("AS uint16 from uint128: out of uint16 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+    OPERATOR AS (FROM uint128 v) RETURNS (uint32 value | STATUS status) {
+        IF v > NumericLimits.UINT32_MAX THEN {
+            status = FAILURE("AS uint32 from uint128: out of uint32 range")
+            RETURN (status)
+        }
+        value = v
+        RETURN (value)
+    }
+}

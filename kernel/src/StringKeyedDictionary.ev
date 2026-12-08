@@ -1,0 +1,580 @@
+/*
+ StringKeyedDictionary.ev — a byte-keyed dictionary: linear-probe open-addressing
+ over a STRUCT-OF-ARRAYS with BYTE-DENSE keys held in ONE FLAT `binary[]` pool, a
+ byte-FNV hash, and a memcmp confirm. The STRING FAST TIER. Pure Envzn, zero-dep.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// A byte-keyed dictionary: linear-probe open-addressing over a STRUCT-OF-ARRAYS with BYTE-DENSE keys held in ONE FLAT `binary[]` pool, a byte-FNV hash, and a memcmp confirm. The STRING FAST TIER. Pure Envzn, zero-dep.
+///
+/// WHY the key is a byte array, NOT `Dictionary[String, V, H]`:
+///   Two compiler realities, met head-on, shaped this class (2026-07-13):
+///   1. The `Dictionary[BinaryWord,V,H]` INTERFACE cannot fix one of its type parameters — an
+///      impl must be parameterised over the SAME type variables as the interface (a
+///      `... IMPLEMENTS Dictionary[String, V, H]` is rejected E2103: the interface body
+///      still references `BinaryWord`, unbound in the impl's scope). So there is no way to write a
+///      String-SPECIALISED Dictionary impl; a generic `[BinaryWord,V,H]` one (ChainedHashDictionary)
+///      is the only shape, and it must hash/compare keys through the pluggable `Hasher`
+///      + `Equatable ==` — the SLOW char32 path (String stores char32 code points; each
+///      hash/equals iterates them through handle-indirected, bounds-checked accessors).
+///   2. The s05 word-dict study (FINDINGS.md #5/#9/#17) proved the fast form is
+///      BYTE-DENSE keys read by DIRECT FLAT-ARRAY INDEXING — "byte-dense IS faster; the
+///      slowness was ByteBuffer method dispatch, not byte-density."
+///   So this class takes the KEY AS `binary[]` bytes (the caller transcodes its String
+///   once, `key INTO ByteBuffer` → bytes, UNTIMED — exactly the s05 benchmark's contract),
+///   sidestepping BOTH the interface-fix wall and the per-lookup String→bytes transcode.
+///   It is a standalone CLASS, constructed directly. The "relocate cost inward" tier for
+///   string/byte keys.
+///
+/// MODELLED ON  benchmarks/s05_worddict/envzn_shimopt/native/native.hpp — the shim's
+/// open-addressing map (byte-FNV + linear probe + stored-hash reject + length reject +
+/// memcmp confirm), REBUILT PURE: what the inline C++ shim did with libc, the new
+/// language performance levers do in-language —
+///   - HOTLOOP            → the byte-FNV hash loop (hoists the per-byte bounds check to
+///                          one up-front range check; the constitution I.H.iii(f) example
+///                          IS this hash).
+///   - System->memoryCompare → the key confirm (`std::memcmp`, one bounds-checked call per
+///                          probe instead of a per-byte Envzn loop). The HOT-path lever.
+///   - System->memoryWord → available for a word-wise long-key hash (not exercised by the
+///                          short Shakespeare words; a length-gated follow-up).
+///
+/// STORAGE — a FLAT byte pool + five parallel per-slot arrays (SoA; the hot probe touches
+/// only the dense `slotState`/`slotHash`, then the pooled key bytes):
+///   - `keyBytes : binary[]` — ONE flat, append-only pool; every key's bytes live here,
+///     contiguous — the cache-dense form the s05 study crowned (#17). A removed key's
+///     bytes linger until `clear()` (no compaction in V1 — a bounded, documented cost;
+///     memoryCopy-based compaction on high-tombstone rehash is the follow-up).
+///   - `slotOff : int32[]`, `slotLen : int32[]` — each slot's key start + length in the pool.
+///   - `slotState : int8[]` — 0 empty / 1 full / 2 tombstone (liveness; any byte content
+///     is a valid key).
+///   - `slotHash : uint64[]` — cached full FNV hash; the `slotHash[s]==h` fast-reject skips
+///     the length + memcmp on almost every non-match (the crucial gate for byte keys).
+///   - `vals : V[]` — parallel per-slot value.
+///
+/// INDEX — `hash & mask` (pow2), probe `(s+1) & mask` — native.hpp's index exactly. FNV
+/// is a MIXING hash so this scatters, but for arbitrary string keys there is no dense-key
+/// structure to exploit; the byte-dense pool + cached-hash reject is the cache lever here,
+/// not index locality (the s05 finding, distinct from IntKeyedDictionary's `key & mask`).
+///
+/// SURFACE — a byte-array analogue of the Dictionary fast tier: `insert`/`lookupFast`/
+/// `lookup` (pipe-XOR)/`lookupRef`/`contains`/`remove`/`size`/`isEmpty`/`clear`/`clone`.
+/// Each comes in a whole-array form (`insert(binary[] key, ...)`, key IS the array) and a
+/// zero-copy SLICE form (`insertSlice(buf, off, len, ...)`) for the s05 flat-query loop
+/// that never allocates per lookup. Iteration over pooled keys is a deferred follow-up.
+TEMPLATE: GIVEN TYPES V,H;
+                    V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT opaque, boolean);
+                    H IS Hasher[BinaryWord]:
+HIDDEN CLASS StringKeyedDictionary[V,H] IMPLEMENTS Dictionary[BinaryWord,V,H] {
+
+    CONSTANT uint64 prime = 0x100000001B3
+    CONSTANT uint64 h_mask = 0xCBF29CE484222325
+
+    INTERNAL binary[] keyBytes
+    INTERNAL int64[] slotOff
+    INTERNAL int64[] slotLen
+    INTERNAL int8[] slotState
+    INTERNAL uint64[] slotHash
+    INTERNAL V[] vals
+    int64 count
+    int64 tombstones
+    int64 cap
+    uint64 mask
+
+    // ── INIT ──────────────────────────────────────────────────────
+
+    INIT() {
+        initState()
+    }
+
+    // ── private helpers ───────────────────────────────────────────
+
+    /// Reset to an empty 16-slot pow2 table and an empty key pool.
+    PRIVATE MODIFY METHOD initState() {
+        .count = 0
+        .tombstones = 0
+        .cap = 16
+        .mask = 15
+        .keyBytes := CREATE(2)
+        allocEmpty(16)
+    }
+
+    /// Fresh parallel SLOT arrays of `n` empty slots (state 0). Leaves the key pool
+    /// untouched — a rehash preserves the pool (offsets stay valid; bytes never move).
+    PRIVATE MODIFY METHOD allocEmpty(int64 n) {
+        int64[] fo  = CREATE(n)
+        int64[] fl  = CREATE(n)
+        int8[] fs   = CREATE(n)
+        uint64[] fh = CREATE(n)
+        V[] fv      := CREATE(n)
+        // pre-size to the EXACT slot count. Appending n times into an
+        // empty array grows on the 79% schedule and overshoots to ~1.5n. The
+        // result is DISCARDED deliberately — the reservation is an optimization,
+        // the loop below is correct either way, and checking it would turn a
+        // recoverable OOM into an abort.
+        // NOTE: the type-parameter arrays are NOT pre-sized. `binary[]`/`V[]` become
+        // `_ObjectArray` when instantiated with a heap class, and that backing has
+        // no `reserveExact`. The kernel alone cannot see this — it
+        // DECLARES the generic without instantiating it with a heap type, so the
+        // break only appears in a smoke that does. 
+        //fo->reserveExact(n)
+        //fl->reserveExact(n)
+        //fs->reserveExact(n)
+        //fh->reserveExact(n)
+        int64 i = 0
+        WHILE i < n DO {
+            fo[fo.length] = 0
+            fl[fl.length] = 0
+            fs[fs.length] = 0
+            fh[fh.length] = 0
+            fv[fv.length] := EMPTY          // the slot's type default, not
+                                            // `0` (an octet / class / decimal V)
+            i = i + 1
+        }
+        .slotOff := fo
+        .slotLen := fl
+        .slotState := fs
+        .slotHash := fh
+        .vals := fv
+    }
+
+    /// byte-FNV-1a over the slice `buf[off .. off+len)`. HOTLOOP hoists the per-byte
+    /// bounds check to one `off + len <= buf.length` range check (I.H.iii(f)); the
+    /// non-zero fold keeps the cached-hash reject honest.
+    PRIVATE METHOD hashSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS uint64 {
+        // `h_mask` is the FNV OFFSET BASIS — the SEED, not an operand. Folding
+        // the constant in on every byte instead of the accumulator made this a
+        // hash of the LAST BYTE ONLY: at most 256 distinct values, so ~30k
+        // distinct keys collapsed onto ~256 buckets and every lookup became an
+        // O(n) chain walk. Results stayed CORRECT — the walk still finds its
+        // entry — which is why nothing failed and only the clock showed it
+        uint64 h = h_mask
+        HOTLOOP FOR i = 0 UNTIL len {
+            h = (h BXOR (buf[off + i] INTO uint64)) &* prime
+        }
+        IF h == 0 THEN {
+            RETURN (1)
+        }
+        RETURN (h)
+    }
+
+    /// Home slot: the low log2(cap) bits of the hash (`hash & mask`).
+    PRIVATE METHOD slotFor(uint64 h) RETURNS int32 {
+        RETURN (NumericUtilities.truncateToInt32(h BAND .mask))
+    }
+
+    /// Next probe slot (wrap).
+    PRIVATE METHOD nextSlot(int64 s) RETURNS int64 {
+        RETURN ((s + 1) BAND NumericUtilities.toInt64(.mask))
+    }
+
+    /// Probe for the byte slice; returns the slot index (>=0) or -1 if absent.
+    /// hash reject → length reject → memcmp confirm (the native.hpp order).
+    PRIVATE METHOD findSlotSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
+        uint64 h = hashSlice(buf, off, len)
+        int64 s = slotFor(h)
+        boolean searching = TRUE
+        WHILE searching DO {
+            int8 st = .slotState[s]
+            IF st == 0 THEN {
+                searching = FALSE
+            }
+            ELSE {
+                IF st == 1 THEN {
+                    IF .slotHash[s] == h THEN {
+                        IF .slotLen[s] == len THEN {
+                            IF (System->memoryCompare(.keyBytes, .slotOff[s], buf, off, len) == 0) THEN {
+                                RETURN (s)
+                            }
+                        }
+                    }
+                }
+                s = nextSlot(s)
+            }
+        }
+        RETURN (-1)
+    }
+
+    /// Append the key slice `buf[off .. off+len)` to the flat pool; return its offset.
+    PRIVATE MODIFY METHOD internKey(REFERENCE binary[] buf, int64 off, int64 len) RETURNS int64 {
+        int64 newOff = .keyBytes.length
+        int64 g = 0
+        WHILE g < len DO {
+            .keyBytes[.keyBytes.length] = buf[off + g]
+            g = g + 1
+        }
+        RETURN (newOff)
+    }
+
+    /// Grow-and-rehash: double for ~0.75 load, rebuild the slot arrays under the new
+    /// mask, re-place live entries by cached hash (no re-hash, no byte move — the pool
+    /// and every slotOff stay valid).
+    PRIVATE MODIFY METHOD rehash() {
+        int64[] lo
+        int64[] ll
+        uint64[] lh
+        V[] lv
+        int64 s0 = 0
+        WHILE s0 < .cap DO {
+            IF .slotState[s0] == 1 THEN {
+                lo[lo.length] = .slotOff[s0]
+                ll[ll.length] = .slotLen[s0]
+                lh[lh.length] = .slotHash[s0]
+                lv[lv.length] := DUPLICATE .vals[s0]
+            }
+            s0 = s0 + 1
+        }
+        int64 live = lh.length
+
+        int64 need = live + (live / 3)
+        int64 newCap = 16
+        WHILE newCap < need DO {
+            newCap = newCap LSHIFT 1
+        }
+        .cap = newCap
+        .mask = NumericUtilities.toUint64(newCap - 1)
+        allocEmpty(newCap)
+
+        // From the TAIL, taking each value with `remove(t)` — O(1), no clone
+        // (see IntKeyedDictionary.rehash; `:= lv[t]` is E6040).
+        int64 t = live - 1
+        WHILE t >= 0 DO {
+            uint64 hh = lh[t]
+            int64 slot = slotFor(hh)
+            WHILE .slotState[slot] != 0 DO {
+                slot = nextSlot(slot)
+            }
+            .slotState[slot] = 1
+            .slotHash[slot] = hh
+            .slotOff[slot] = lo[t]
+            .slotLen[slot] = ll[t]
+            .vals[slot] := lv->remove(t)
+            t = t - 1
+        }
+        .count = live
+        .tombstones = 0
+    }
+
+    // ── SLICE surface (zero-copy hot path) ────────────────────────
+
+    /// Insert the key slice `buf[off .. off+len)` → value (value MOVEd in). New keys
+    /// are interned into the flat pool. Replacing an existing key leaves count unchanged.
+    MODIFY METHOD insertSlice(REFERENCE binary[] buf, int64 off, int64 len, V value) RETURNS STATUS {
+        uint64 h = hashSlice(buf, off, len)
+        int64 s = slotFor(h)
+        int64 firstTomb = -1
+        boolean searching = TRUE
+        WHILE searching DO {
+            int8 st = .slotState[s]
+            IF st == 0 THEN {
+                searching = FALSE
+            }
+            ELSE IF st == 2 THEN {
+                IF firstTomb == -1 THEN {
+                    firstTomb = s
+                }
+                s = nextSlot(s)
+            }
+            ELSE {
+                IF .slotHash[s] == h THEN {
+                    IF .slotLen[s] == len THEN {
+                        IF System->memoryCompare(.keyBytes, .slotOff[s], buf, off, len) == 0 THEN {
+                            .vals[s] := value
+                            RETURN (SUCCESS)
+                        }
+                    }
+                }
+                s = nextSlot(s)
+            }
+        }
+        int64 target = s
+        IF firstTomb != -1 THEN {
+            target = firstTomb
+            .tombstones = .tombstones - 1
+        }
+        int64 koff = internKey(buf, off, len)
+        .slotState[target] = 1
+        .slotHash[target] = h
+        .slotOff[target] = koff
+        .slotLen[target] = len
+        .vals[target] := value
+        .count = .count + 1
+        IF (((.count + .tombstones) * 4) > (.cap * 3)) THEN {
+            rehash()
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// Comma-return lookup over a slice — `boolean f, V v := d->lookupFastSlice(buf,off,len)`.
+    /// No pipe-XOR tuple on the hot path.
+    METHOD lookupFastSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS (boolean found, V value) {
+        int64 s = findSlotSlice(buf, off, len)
+        IF s >= 0 THEN {
+            found = TRUE
+            value := DUPLICATE .vals[s]
+            RETURN (found, value)
+        }
+        // gh #423: the type's default, not the literal `0` — an octet, a class and a
+        // decimal V take no integer (`V zero` is `operator []`'s miss value too).
+        found = FALSE
+        V zero
+        RETURN (found, zero)
+    }
+
+    METHOD lookupSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS (V value | STATUS status) {
+        int64 s = findSlotSlice(buf, off, len)
+        IF s >= 0 THEN {
+            value := DUPLICATE .vals[s]
+            RETURN (value)
+        }
+        status = FAILURE("StringKeyedDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    METHOD containsSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS boolean {
+        RETURN (findSlotSlice(buf, off, len) >= 0)
+    }
+
+    MODIFY METHOD removeSlice(REFERENCE binary[] buf, int64 off, int64 len) RETURNS boolean {
+        int64 s = findSlotSlice(buf, off, len)
+        IF s >= 0 THEN {
+            .slotState[s] = 2
+            // Drop the value now, not at the next rehash: a removed value is gone,
+            // and one that borrows (a window, a view) must not outlive its remove
+            // (I.I.v(e)). The tombstone keeps the probe chain; the slot needs no value.
+            .vals[s] := EMPTY
+            .count = .count - 1
+            .tombstones = .tombstones + 1
+            RETURN (TRUE)
+        }
+        RETURN (FALSE)
+    }
+
+    // ── WHOLE-ARRAY surface (key IS the byte array) ───────────────
+
+    MODIFY METHOD insert(REFERENCE binary[] key, V value) RETURNS STATUS {
+        RETURN (insertSlice(key, 0, key.length, value))
+    }
+
+    METHOD lookupFast(REFERENCE binary[] key) RETURNS (boolean found, V value) {
+        found, value := lookupFastSlice(key, 0, key.length)
+        RETURN (found, value)
+    }
+
+    METHOD lookup(REFERENCE binary[] key) RETURNS (V value | STATUS status) {
+        int64 s = findSlotSlice(key, 0, key.length)
+        IF s >= 0 THEN {
+            value := DUPLICATE .vals[s]
+            RETURN (value)
+        }
+        status = FAILURE("StringKeyedDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    METHOD lookupRef(REFERENCE binary[] key) RETURNS (MUTABLE REFERENCE V value | STATUS s) {
+        int64 idx = findSlotSlice(key, 0, key.length)
+        IF idx >= 0 THEN {
+            value =@ .vals[idx]
+            RETURN (value)
+        }
+        s = FAILURE("StringKeyedDictionary.lookupRef: key not found")
+        RETURN (s)
+    }
+
+    METHOD contains(REFERENCE binary[] key) RETURNS boolean {
+        RETURN (findSlotSlice(key, 0, key.length) >= 0)
+    }
+
+    MODIFY METHOD remove(REFERENCE binary[] key) RETURNS boolean {
+        RETURN (removeSlice(key, 0, key.length))
+    }
+
+    // ── size / lifecycle ──────────────────────────────────────────
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.count == 0)
+    }
+
+    METHOD size() RETURNS int64 {
+        RETURN (.count)
+    }
+
+    MODIFY METHOD clear() {
+        .vals->clear()
+        initState()
+    }
+
+    // ── Dictionary contract: the BinaryWord-shaped surface ────────────────────
+    // A `BinaryWord` IS the (pool, offset, length) triple the `*Slice` fast
+    // paths already take, so each of these unpacks the word and delegates.
+    // Three machine words move; no bytes are copied and nothing is allocated.
+    // The `binary[]`-taking overloads below keep their names — they are the
+    // same operations reached from a raw buffer, and overloading on the
+    // argument is what lets both surfaces coexist.
+
+    MODIFY METHOD insert(BinaryWord key, V value) RETURNS STATUS {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        RETURN (insertSlice(keyPoolRef, key->offset(), key->length(), value))
+    }
+
+    /// Dictionary.lookupFast — the interface-shaped (BinaryWord-keyed) peer of
+    /// the `binary[]` slice form above. K is BinaryWord for this class, so this
+    /// is the overload that satisfies the interface; the slice form stays for
+    /// the zero-copy call sites that already hold a buffer and a range.
+    METHOD lookupFast(REFERENCE BinaryWord key) RETURNS (boolean found, V value) {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        found, value := lookupFastSlice(keyPoolRef, key->offset(), key->length())
+        RETURN (found, value)
+    }
+
+    METHOD lookup(REFERENCE BinaryWord key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        int64 idx = findSlotSlice(keyPoolRef, key->offset(), key->length())
+        IF idx >= 0 THEN {
+            value =@ .vals[idx]
+            RETURN (value)
+        }
+        status = FAILURE("StringKeyedDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    METHOD contains(REFERENCE BinaryWord key) RETURNS boolean {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        RETURN (findSlotSlice(keyPoolRef, key->offset(), key->length()) >= 0)
+    }
+
+    /// The removed key is returned as a word over THIS dictionary's pool, and
+    /// the pool outlives the slot — a tombstone does not reclaim the bytes — so
+    /// the returned word stays readable until the next rehash compacts them.
+    MODIFY METHOD remove(REFERENCE BinaryWord key) RETURNS (BinaryWord removedKey, V removedValue | STATUS status) {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        int64 idx = findSlotSlice(keyPoolRef, key->offset(), key->length())
+        IF idx < 0 THEN {
+            status = FAILURE("StringKeyedDictionary.remove: key not found")
+            RETURN (status)
+        }
+        removedKey := CREATE BinaryWord(.keyBytes, .slotOff[idx], .slotLen[idx])
+        removedValue := DUPLICATE .vals[idx]
+        $? := removeSlice(key->pool(), key->offset(), key->length())
+        RETURN (removedKey, removedValue)
+    }
+
+
+    // Each one delegates to the `*Slice` fast path below by opening the word
+    // and handing over its (pool, offset, length). A `BinaryWord` IS that
+    // triple, so the delegation copies three machine words and no bytes.
+
+    /// One `BinaryWord` per live key, borrowed from this dictionary's pool.
+    /// Valid only while the dictionary is: the words point INTO its storage,
+    /// and a rehash moves that storage.
+    METHOD iterator() RETURNS ReferenceIterator OF BinaryWord {
+        StringKeyedDictionaryIterator[V, H] result := CREATE StringKeyedDictionaryIterator[V, H](.keyBytes, .slotOff, .slotLen, .slotState, .cap)
+        RETURN (result)
+    }
+
+    /// Every live key, as borrowed words. Same lifetime caveat as `iterator()`.
+    METHOD keys() RETURNS LinkedList[BinaryWord] {
+        LinkedList[BinaryWord] result := CREATE LinkedList[BinaryWord]()
+        int64 s = 0
+        WHILE s < .cap DO {
+            IF .slotState[s] == 1 THEN {
+                BinaryWord word := CREATE BinaryWord(.keyBytes, .slotOff[s], .slotLen[s])
+                $? := result->append(word)
+            }
+            s = s + 1
+        }
+        RETURN (result)
+    }
+
+    MODIFY METHOD insertCopy(REFERENCE BinaryWord key, REFERENCE V value) RETURNS STATUS {
+        REFERENCE binary[] keyPoolRef =@ key->pool()
+        // THE clone lives here, as it does in Array.appendCopy (gh #151): `value`
+        // is a `REFERENCE V`, so it arrives as a BORROW, while
+        // `insertSlice` takes a plain, owning `V`. Handing the borrow straight on moved out
+        // of storage the caller still owns — harmless while V was only ever a
+        // primitive (a move of an int is a copy), and a `std::move` of a
+        // `const String*` into an owning slot the moment V became an object.
+        // The *Copy contract is what pays for the duplicate: the caller's value
+        // stays valid and the container gets an independent one.
+        V owned := DUPLICATE value
+        RETURN (insertSlice(keyPoolRef, key->offset(), key->length(), owned))
+    }
+
+    /// Returns the `Dictionary` INTERFACE, not the concrete class — the class
+    /// is HIDDEN, so its name may appear only as a CREATE target, and this is
+    /// the shape `ProHashDictionary.clone()` already had. The copy goes in
+    /// through the interface's own `insert`, since `insertSlice` is this
+    /// class's and not the interface's.
+    METHOD clone() RETURNS Dictionary[BinaryWord, V, H] {
+        Dictionary[BinaryWord, V, H] result := CREATE StringKeyedDictionary[V, H]()
+        int64 s = 0
+        WHILE s < .cap DO {
+            IF .slotState[s] == 1 THEN {
+                V cv := DUPLICATE .vals[s]
+                BinaryWord key := CREATE BinaryWord(.keyBytes, .slotOff[s], .slotLen[s])
+                $? := result->insert(key, cv)
+            }
+            s = s + 1
+        }
+        RETURN (result)
+    }
+
+    /// for Equatable Interface
+    /// Dictionary is equal if all keys between the two dictionaries are equal
+    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
+    /// keys, each mapping to an EQUAL VALUE.
+    ///
+    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
+    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
+    /// could stand in for the other — which is the whole point of an equivalence.
+    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
+    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
+    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
+    /// and it deserves its own name (`hasSameKeys`) rather than this one.
+    ///
+    /// Equal sizes plus a one-way walk is sufficient: with the counts already
+    /// equal, `other` cannot carry a key this one lacks unless this one also
+    /// carries a key `other` lacks — and the walk would have found that.
+    METHOD equals(REFERENCE Dictionary[BinaryWord, V, H] other) RETURNS boolean {
+        IF .size() != other->size() THEN {
+            RETURN (FALSE)
+        }
+        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
+        // previous form seeded `result = FALSE` and only ever set it TRUE from
+        // inside the loop, so an empty pair passed the size test, never entered
+        // the loop, and was reported UNEQUAL.
+        boolean result = TRUE
+        ReferenceIterator[BinaryWord] iter := other->iterator()
+        WHILE (iter->next()) DO {
+            REFERENCE BinaryWord b_key =@ $RETURNED
+            boolean mineFound, V mine := lookupFast(b_key)
+            IF NOT mineFound THEN {
+                result = FALSE
+                BREAK
+            }
+            boolean theirsFound, V theirs := other->lookupFast(b_key)
+            IF NOT theirsFound THEN {
+                result = FALSE
+                BREAK
+            }
+            WHEN V IMPLEMENTS Equatable[V] {
+                IF NOT mine->equals(theirs) THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+            ELSE {
+                IF mine != theirs THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+        }
+        RETURN (result)
+    }
+}

@@ -1,0 +1,38 @@
+// Distinct.ev — the one distinct-count body every column kind shares.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Data
+
+/// How many distinct present values a column holds (pandas `nunique()`), for
+/// `NumberColumn.distinctCount` / `TextColumn.distinctCount`. INTERNAL — a class
+/// rather than a namespace only because INTERNAL does not apply to a namespace.
+///
+/// Hashed through `groupBy` on a one-column frame, so O(n) and the same value
+/// equality grouping uses (by value, not source text). mda's `unique()` would
+/// compare every cell against every value seen so far — O(n·d), which never
+/// finishes on a column of millions of distinct loan ids.
+INTERNAL CLASS Distinct {
+
+    INIT() { }
+
+    /// `column` is the caller's own copy (`withName(name)`); it is moved into a
+    /// one-column frame. A null is its own group in `groupBy`, so it is taken
+    /// back out of the count.
+    METHOD count(IColumn column) RETURNS int64 {
+        boolean hasNull = column->nullCount() > 0
+        String[] key
+        key[0] := column->name()
+        IColumn[] one
+        one[0] := column
+        DataFrame single := CREATE DataFrame(one)
+        GroupBy grouped := single->groupBy(key)
+        int64 groups = grouped->groupCount()
+        IF hasNull THEN {
+            groups = groups - 1
+        }
+        RETURN (groups)
+    }
+}

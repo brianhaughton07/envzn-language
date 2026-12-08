@@ -1,0 +1,166 @@
+// Server.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The abstract server (design §5): listen, accept, hand off, stop. It is
+// handed a Transport (how bytes travel) and asks its subclass for a fresh
+// Protocol (what they mean) for every connection. run(control) blocks until
+// control->requestStop() from any thread: it closes the listener, drains the
+// connections in flight, and calls onStop.
+//
+// Why control is a run parameter, not a field: a job that borrows a server
+// field counts as borrowing the server, and then no MODIFY hook may run while
+// the pool holds jobs (E6087, F11). Why hooks run only on the accept thread:
+// a hook on a worker would need the server shared across threads.
+//
+// Capacity is the server's own rule, not the pool's: a connection is in
+// flight from admission until its job closes it, and once workers +
+// queueCapacity are in flight the next is turned away (onRejected). The
+// kernel's WorkerPool has no reject policy, so the check happens here.
+ABSTRACT CLASS Server {
+    PRIVATE Transport transport
+    PRIVATE String host
+    PRIVATE int32 port
+    PRIVATE int32 workers
+    PRIVATE int32 queueCapacity
+    PRIVATE int32 ioMillis
+    PRIVATE int32 acceptPollMillis
+
+    // Subclasses build the transport inside the call — SUPER(CREATE
+    // TlsTransport(tls)) — because passing an owning parameter on through
+    // SUPER(p) copies the handle (gh #519; design F9).
+    INIT(Transport transport) {
+        .transport := transport
+        .host = "127.0.0.1"
+        .port = 0
+        .workers = 8
+        .queueCapacity = 256
+        .ioMillis = 30000
+        .acceptPollMillis = 100
+    }
+
+    // Configuration, before run, in the module's setter style (as
+    // HttpClient.setTimeouts). The address and port to listen on; default
+    // "127.0.0.1" and 0, which lets the kernel choose — onStart and
+    // control->port() report the real one.
+    MODIFY METHOD listenOn(REFERENCE String host, int32 port) {
+        .host := DUPLICATE host
+        .port = port
+    }
+
+    // Before run: pool threads, and how many more admitted connections may
+    // wait for one; default 8 and 256. Their sum is the in-flight capacity.
+    MODIFY METHOD setWorkers(int32 workers, int32 queueCapacity) {
+        .workers = workers
+        .queueCapacity = queueCapacity
+    }
+
+    // ioMillis bounds every send and receive on an accepted connection;
+    // acceptPollMillis is how long a stop request can wait to be seen.
+    // Default 30 000 and 100; an ioMillis of 0 leaves the descriptor unbounded.
+    MODIFY METHOD setTimeouts(int32 ioMillis, int32 acceptPollMillis) {
+        .ioMillis = ioMillis
+        .acceptPollMillis = acceptPollMillis
+    }
+
+    // The loop, on the calling thread, which becomes the accept thread.
+    // Blocks until control->requestStop() from any thread (a SignalWatcher
+    // included), then closes the listener, drains, calls onStop and returns
+    // SUCCESS. FAILURE("cannot listen (<why>)") or onStart's FAILURE end it
+    // before any accept. Call it once per Server.
+    MODIFY METHOD run(MUTABLE REFERENCE ServerControl control) RETURNS STATUS {
+        ListenSocket listener := CREATE ListenSocket(.host, .port, 128)
+        IF listener->open() THEN { }
+        ELSE { RETURN (FAILURE(("cannot listen ($1)")->format($ERR_MESSAGE))) }
+        control->setPort(listener->port())
+        STATUS started = onStart(listener->port())
+        IF started IS FAILURE THEN {
+            listener->close()
+            RETURN (started)
+        }
+        {
+            // BLOCK, not a drop policy: the in-flight check below keeps the
+            // queue from filling, so a submit waits at most for a finishing
+            // job to leave — and a blocking submit never silently loses one.
+            WorkerPool pool := CREATE WorkerPool(.workers, .queueCapacity, BackpressurePolicy.BLOCK)
+            WHILE NOT control->stopRequested() DO {
+                IF listener->accept(.acceptPollMillis) THEN {
+                    Socket accepted := $RETURNED
+                    IF handOff(accepted, control) THEN {
+                        // The job is built here, not in handOff: a job holding
+                        // `control` must be made where the pool is a local
+                        // that ends inside this call (E3048).
+                        Connection connection := $RETURNED
+                        Protocol protocol := newProtocol()
+                        control->connectionAdmitted()
+                        STATUS handed = pool->submit(CREATE ConnectionJob(connection, protocol, control))
+                        IF handed IS FAILURE THEN { onAcceptFailure("the worker pool refused a connection") }
+                    }
+                }
+                ELSE {
+                    String why := $ERR_MESSAGE
+                    // A failure that persists (EMFILE: no descriptors left) wakes the
+                    // listener at once; pausing one poll keeps the loop from spinning.
+                    IF NOT why->equals("accept timed out") THEN {
+                        onAcceptFailure(why)
+                        Posix.sleepMillis(.acceptPollMillis)
+                    }
+                }
+            }
+            // Refuse new connections first, then let the ones in hand finish.
+            listener->close()
+            control->beginDrain()
+            pool->awaitIdle()
+            pool->shutdown()
+        }
+        onStop()
+        RETURN (SUCCESS)
+    }
+
+    // admit → capacity → prepare: the accepted socket as a Connection ready
+    // for a job, or a FAILURE when it is turned away. A refused socket is
+    // dropped here, and its CLEANUP closes it; it is never counted as opened.
+    PRIVATE MODIFY METHOD handOff(Socket accepted, REFERENCE ServerControl control) RETURNS (Connection c | STATUS s) {
+        Endpoint peer := accepted->peer()
+        IF NOT admit(peer) THEN {
+            s = FAILURE("not admitted")
+            RETURN (s)
+        }
+        IF control->inFlight() >= .workers + .queueCapacity THEN {
+            control->connectionRejected()
+            onRejected(peer)
+            s = FAILURE("the server is full")
+            RETURN (s)
+        }
+        IF .ioMillis > 0 THEN {
+            $? := Posix.setTimeouts(accepted->getFd(), .ioMillis, .ioMillis)
+        }
+        c := .transport->prepare(accepted)
+        RETURN (c)
+    }
+
+    // The one unfilled slot: a fresh protocol for each connection, built on the accept thread.
+    PROTECTED ABSTRACT METHOD newProtocol() RETURNS Protocol
+
+    // The hooks — accept thread only; ServerHooks says when each is called.
+    // Once bound, before the first accept; a FAILURE ends run. Default SUCCESS.
+    PROTECTED MODIFY METHOD onStart(int32 boundPort) RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    // Every accepted socket, before the capacity check; FALSE drops it
+    // uncounted. Default: admit everyone.
+    PROTECTED METHOD admit(REFERENCE Endpoint peer) RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    PROTECTED MODIFY METHOD onRejected(REFERENCE Endpoint peer) { }            // turned away: the server is full
+
+    PROTECTED MODIFY METHOD onAcceptFailure(REFERENCE String reason) { }       // accept, or the pool, failed
+
+    PROTECTED MODIFY METHOD onStop() { }                                      // after the drain, last
+}

@@ -1,0 +1,13 @@
+{
+  "workspace": "envzn",
+  "description": "The modules the Envzn language repo builds as PACKAGES \u2014 the base bundle. The toolchain \u2014 the compiler, the kernel, Networking and epm itself \u2014 is NOT here: it is built by `make bootstrap`, because epm links libENVZN and libNetworking and so structurally cannot build them. Rebuilding the world is therefore `make bootstrap && epm build envzn`. `diagnostics` (the language self-check, built here and run by bin/run_diagnostics.sh) is a member so it builds with the same compiler as every other package and cannot rot. `diagnostics/surface` (level 3) and its path dependency `linkpeer` are NOT members: they are test programs, not packages, and bin/run_diagnostics.sh builds them itself when level 3 runs. The domain stacks ship as their own bundles and have their own workspace files: finance (money, quant) and data-science (AdvancedMath, stats, mlearn). See docs/specifications-drafted/epm-build-integration-design.md \u00a73.1a.",
+  "members": [
+    "Json",
+    "evTest",
+    "Logger",
+    "mda",
+    "Regex",
+    "Data",
+    "diagnostics"
+  ]
+}

@@ -1,0 +1,204 @@
+/*
+ Codec.ev — the public one-call façade for the Json module.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE Json
+
+
+/// `Json::Codec.parse(text)` is the intuitive entry point (the analog of
+/// serde_json::from_str / JSON.parse): it drives a streaming `JsonReader` over
+/// the text into a `DataValueBuilder` sink, yielding a `DataValue` DOM tree.
+/// The DOM is thus built on the ONE streaming reader — there is no separate
+/// tree parser — which is exactly the read-side unification the serde design
+/// calls for (the same JsonReader feeds a synthesized typed sink for treeless
+/// reconstruct). `Codec.serialize(value)` is the mirror: it drives the value's
+/// `serialize` events through a JsonWriter and returns compact RFC-8259 text.
+/// Both are tiny forwarders — the real work lives in the streaming backends
+/// (JsonReader / JsonWriter) and on the data (`DataValue.serialize`).
+///
+/// `Codec` is a standalone NAMESPACE (methods + constants only, no instance
+/// data, no inheritance/interface). Its name is distinct from MODULE Json,
+/// so the cross-module surface is `Json::Codec.parse(...)` — no `Json::Json`
+/// collision. The JsonReader engine stays available directly for advanced
+/// use (streaming into a custom sink) later.
+///
+
+NAMESPACE Codec {
+
+    /// Parse a complete JSON document into the untyped DOM. SUCCESS yields the
+    /// fully-formed DataValue tree; FAILURE carries a message with the error
+    /// position. The streaming JsonReader parses into a DataValueBuilder — the
+    /// DOM is just the tree-building sink over the one treeless reader.
+    ///
+    /// NAMED `parseValue`, not `parse`: `parse` is the TYPED facade below
+    /// (`parse[T]`, I.P), and the two would otherwise be the same signature
+    /// differing only by return type — which Envzn does not overload on. The
+    /// split is also what serde_design §8.1 intends: `parse[T]` names a type,
+    /// `parseValue` is the no-type-named DOM read.
+    METHOD parseValue(REFERENCE String text) RETURNS (DataValue value | STATUS status) {
+        DataValueBuilder builder := CREATE DataValueBuilder(text->length())
+        JsonReader reader := CREATE JsonReader(text)
+        STATUS readStatus = reader->read(builder)
+        IF readStatus IS FAILURE THEN {
+            status = readStatus
+            RETURN (status)
+        }
+        IF builder->takeResult() THEN {
+            // takeResult, not result: `builder` dies at the end of this
+            // method, so cloning the tree just to drop the original is a
+            // full-DOM deep copy for nothing.
+            value := $=
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+    }
+
+    /// parseValue over UTF-8 bytes, which are MOVED in: no String, no copy.
+    METHOD parseValueBytes(binary[] utf8) RETURNS (DataValue value | STATUS status) {
+        DataValueBuilder builder := CREATE DataValueBuilder(utf8.length)
+        JsonReader reader := CREATE JsonReader(utf8)
+        STATUS readStatus = reader->read(builder)
+        IF readStatus IS FAILURE THEN {
+            status = readStatus
+            RETURN (status)
+        }
+        IF builder->takeResult() THEN {
+            value := $=
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($!)
+            RETURN (status)
+        }
+    }
+
+    /// Any Serializable (a typed object or a DataValue document) as compact RFC-8259
+    /// JSON text. The writer is created here; the value only ever sees "a Serializer".
+    METHOD serialize(REFERENCE Serializable value) RETURNS (String text | STATUS status) {
+        JsonWriter w := CREATE JsonWriter()
+        IF value->serialize(w) IS FAILURE THEN {
+            status = FAILURE("Json::Codec.serialize: serialize failed")
+            RETURN (status)
+        }
+        text := w->result()
+        RETURN (text)
+    }
+
+    /// serialize as UTF-8 bytes, copied out of the writer once (no String).
+    METHOD serializeBytes(REFERENCE Serializable value) RETURNS (binary[] utf8 | STATUS status) {
+        JsonWriter w := CREATE JsonWriter()
+        IF value->serialize(w) IS FAILURE THEN {
+            status = FAILURE("Json::Codec.serializeBytes: serialize failed")
+            RETURN (status)
+        }
+        utf8 := CREATE(w->bytes())
+        RETURN (utf8)
+    }
+
+    /// Fill `target` from JSON text through its own `reconstruct`, pulled with no tree.
+    /// `mode` is LENIENT or STRICT. The caller creates the target (until #365, `CREATE T()`
+    /// in a generic method cannot, so `parse[T]` cannot yet do it for them).
+    METHOD parseInto(REFERENCE String text, MUTABLE REFERENCE Reconstructable target, ParseMode mode) RETURNS STATUS {
+        JsonReader reader := CREATE JsonReader(text)
+        RETURN (target->reconstruct(reader, mode))
+    }
+
+    /// parseInto over UTF-8 bytes, which are MOVED in.
+    METHOD parseBytesInto(binary[] utf8, MUTABLE REFERENCE Reconstructable target, ParseMode mode) RETURNS STATUS {
+        JsonReader reader := CREATE JsonReader(utf8)
+        RETURN (target->reconstruct(reader, mode))
+    }
+
+    /// ── the TYPED facade (explicit codecs, I.P; design §4.5) ──────────────────
+    /// `Codec.parse[Person](text)` builds a `Person` and fills it through its own
+    /// `reconstruct` — written by hand or `AUTO` — pulled straight from the text, with no
+    /// tree. LENIENT: an unknown key is skipped and a missing key keeps its INIT value.
+    TEMPLATE: GIVEN TYPE T IS Reconstructable:
+    METHOD parse[T](REFERENCE String text) RETURNS (T value | STATUS status) {
+        JsonReader reader := CREATE JsonReader(text)
+        T v := CREATE T()
+        STATUS st = v->reconstruct(reader, ParseMode.LENIENT)
+        IF st IS FAILURE THEN {
+            status = st
+            RETURN (status)
+        }
+        value := v
+        RETURN (value)
+    }
+
+    /// STRICT read (serde `deny_unknown_fields` + required fields): an unknown key or a
+    /// missing key is a FAILURE, at every depth of the reconstructed tree.
+    TEMPLATE: GIVEN TYPE T IS Reconstructable:
+    METHOD parseStrict[T](REFERENCE String text) RETURNS (T value | STATUS status) {
+        JsonReader reader := CREATE JsonReader(text)
+        T v := CREATE T()
+        STATUS st = v->reconstruct(reader, ParseMode.STRICT)
+        IF st IS FAILURE THEN {
+            status = st
+            RETURN (status)
+        }
+        value := v
+        RETURN (value)
+    }
+
+    /// ── a top-level JSON ARRAY of typed records ───────────────────────────────
+    /// `Codec.parseArrayBytes[Row](bytes)` reads `[ {...}, {...} ]` into an `Array[Row]`,
+    /// each element filled through its own `reconstruct`. The bytes are MOVED in.
+    TEMPLATE: GIVEN TYPE T IS (Reconstructable AND Cloneable):
+    METHOD parseArrayBytes[T](binary[] utf8) RETURNS (Array[T] values | STATUS status) {
+        JsonReader reader := CREATE JsonReader(utf8)
+        Array[T] out := CREATE Array[T]()
+        STATUS opened = reader->beginArray()
+        IF opened IS FAILURE THEN {
+            status = opened
+            RETURN (status)
+        }
+        REPEAT {
+            boolean more = FALSE
+            IF reader->nextElement() THEN { more = $= }
+            ELSE {
+                status = FAILURE($!)
+                RETURN (status)
+            }
+            IF NOT more THEN { BREAK }
+            T v := CREATE T()
+            STATUS st = v->reconstruct(reader, ParseMode.LENIENT)
+            IF st IS FAILURE THEN {
+                status = st
+                RETURN (status)
+            }
+            out->append(v)
+        }
+        values := out
+        RETURN (values)
+    }
+
+    /// An `Array[T]` of Serializable records as one JSON array, in UTF-8 bytes.
+    TEMPLATE: GIVEN TYPE T IS (Serializable AND Cloneable):
+    METHOD serializeArrayBytes[T](REFERENCE Array[T] values) RETURNS (binary[] utf8 | STATUS status) {
+        JsonWriter w := CREATE JsonWriter()
+        IF w->beginArray() IS FAILURE THEN {
+            status = FAILURE("Json::Codec.serializeArrayBytes: beginArray failed")
+            RETURN (status)
+        }
+        FOR v IN values {
+            IF v->serialize(w) IS FAILURE THEN {
+                status = FAILURE("Json::Codec.serializeArrayBytes: serialize failed")
+                RETURN (status)
+            }
+        }
+        IF w->endArray() IS FAILURE THEN {
+            status = FAILURE("Json::Codec.serializeArrayBytes: endArray failed")
+            RETURN (status)
+        }
+        utf8 := CREATE(w->bytes())
+        RETURN (utf8)
+    }
+}

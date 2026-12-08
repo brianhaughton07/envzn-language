@@ -1,0 +1,249 @@
+// Client.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The client mirror of Server (design §8): a host and port, the Transport
+// that says how bytes travel, and the timeouts. openConnection() is the
+// whole connect path — Posix.connectTo under the connect deadline, the I/O
+// timeouts on the descriptor, transport->prepare, then open(host) (the TLS
+// handshake, verifying `host`). A Client and its connection belong to one
+// thread, so its methods are ordinary MODIFY methods.
+//
+// It also keeps the one connection an HTTP client reuses (design §8: one
+// keep-alive connection), and exchange() — one request over it — is the
+// part PlainHttpClient and SecureHttpClient share: it is written once here
+// because the two cannot share a parent below Client (gh #519).
+//
+// What HttpClient brings with it (design §13, R6), so every client has it:
+// a TLS handshake that fails for a host NAME is retried once without SNI on
+// a new connection; a total deadline (setTotalTimeout) bounds one whole
+// request — the connect is cut to it and each read to what is left; one
+// status-0 vocabulary (Connection Failed: / Send Failed / Receive Failed: /
+// Request Too Large); and the idle seams hasIdle, closeIdle and
+// dropIdleTransport.
+ABSTRACT CLASS Client {
+    PRIVATE String host
+    PRIVATE int32 port
+    PRIVATE Transport transport
+    PRIVATE int32 connectMillis
+    PRIVATE int32 ioMillis
+    PRIVATE int32 totalMillis       // 0 = no total deadline
+    PRIVATE Connection live         // the kept-alive connection; EMPTY when none
+    PRIVATE int32 opened
+
+    INIT(REFERENCE String host, int32 port, Transport transport) {
+        .host := DUPLICATE host
+        .port = port
+        .transport := transport
+        .connectMillis = 10000
+        .ioMillis = 30000
+        .totalMillis = 0
+        .live = EMPTY
+        .opened = 0
+    }
+
+    // Default 10 s / 30 s; 0 = no limit.
+    MODIFY METHOD setTimeouts(int32 connectMillis, int32 ioMillis) {
+        .connectMillis = connectMillis
+        .ioMillis = ioMillis
+    }
+
+    // A ceiling on one whole request — connect, send and every read — so a
+    // server that drips a byte at a time cannot outlast it. 0 = none.
+    MODIFY METHOD setTotalTimeout(int32 millis) {
+        .totalMillis = millis
+    }
+
+    // TRUE while a kept-alive connection waits for the next request.
+    METHOD hasIdle() RETURNS boolean {
+        RETURN (.live IS VALID)
+    }
+
+    // Drops the kept connection; the next request opens a new one.
+    MODIFY METHOD closeIdle() {
+        .live = EMPTY
+    }
+
+    // A test seam: closes the kept connection's descriptor and keeps it, which
+    // is what a server dropping an idle connection looks like from here. The
+    // next request finds it stale and replaces it.
+    MODIFY METHOD dropIdleTransport() {
+        IF .live IS VALID THEN { .live->close() }
+    }
+
+    // The one slot a client class fills: "http", "https", "ws" or "wss".
+    // hostHeader reads it to decide whether the port is the default.
+    PROTECTED ABSTRACT METHOD scheme() RETURNS String
+
+    // A new, opened connection to host:port within the connect deadline (cut
+    // to the total deadline when that is shorter). FAILURE is the connect error
+    // as Posix words it ("connect timed out", …) or the TLS one ("TLS
+    // handshake failed (…)"). Counts toward openedCount.
+    PROTECTED MODIFY METHOD openConnection() RETURNS (Connection c | STATUS s) {
+        int32 budget = .connectMillis
+        IF (.totalMillis > 0) AND ((budget <= 0) OR (.totalMillis < budget)) THEN { budget = .totalMillis }
+        String why = ""
+        IF dial(budget, TRUE) THEN {
+            c := $RETURNED
+            .opened = .opened + 1
+            RETURN (c)
+        }
+        ELSE { why := $ERR_MESSAGE }
+        // Some servers fail a handshake that names them; a host NAME gets one
+        // more try with no SNI. An IP literal sends none, so it never retries.
+        boolean retry = .transport->isSecure() AND why->startsWith("TLS handshake failed")
+        IF retry AND (NOT OpenSsl.isIpLiteral(.host)) THEN {
+            IF dial(budget, FALSE) THEN {
+                c := $RETURNED
+                .opened = .opened + 1
+                RETURN (c)
+            }
+            ELSE { why := $ERR_MESSAGE }
+        }
+        s = FAILURE(why)
+        RETURN (s)
+    }
+
+    // Posix connect under connectMillis → I/O timeouts on the descriptor →
+    // transport->prepare → open(host), with or without SNI.
+    PRIVATE METHOD dial(int32 connectMillis, boolean useSni) RETURNS (Connection c | STATUS s) {
+        IF Posix.connectTo(.host, .port, connectMillis) THEN {
+            int32 fd := $RETURNED
+            IF .ioMillis > 0 THEN {
+                $? := Posix.setTimeouts(fd, .ioMillis, .ioMillis)
+            }
+            c := .transport->prepare(CREATE Socket(fd))
+            STATUS opening = SUCCESS
+            IF useSni THEN { opening = c->open(.host) }
+            ELSE { opening = c->openWithoutSni(.host) }
+            IF opening IS SUCCESS THEN { RETURN (c) }
+            s = opening
+            RETURN (s)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    // Every connection openConnection has made.
+    PROTECTED METHOD openedCount() RETURNS int32 {
+        RETURN (.opened)
+    }
+
+    // One HTTP/1.1 request and its response over the kept connection, or a
+    // new one when none is kept. A kept connection the server closed while it
+    // sat idle — the send fails, or the stream ends before any response byte —
+    // is replaced once, invisibly; a timeout is a real failure, not staleness.
+    // Any failure is a status 0 response naming it.
+    PROTECTED MODIFY METHOD exchange(HttpMethod m, REFERENCE String path, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body) RETURNS HttpResponse {
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        ByteBuffer wire := RequestWriter.encode(m, path, hostHeader(), headers, body)
+        IF wire->size() AS int32 THEN { }
+        ELSE { RETURN (failed("Request Too Large")) }
+        binary[] bytes := CREATE(wire->size())
+        FOR i = 0 UNTIL wire->size() { bytes[bytes.length] = wire[i] }
+        boolean forHead = m == HttpMethod.HEAD
+        IF .live IS VALID THEN {
+            Connection kept := .live
+            IF attempt(kept, bytes, forHead, clock) THEN {
+                HttpResponse answered := $RETURNED
+                RETURN (answered)
+            }
+        }
+        IF openConnection() THEN {
+            Connection fresh := $RETURNED
+            IF attempt(fresh, bytes, forHead, clock) THEN {
+                HttpResponse result := $RETURNED
+                RETURN (result)
+            }
+            ELSE { RETURN (failed($ERR_MESSAGE)) }
+        }
+        ELSE { RETURN (failed(("Connection Failed: $1")->format($ERR_MESSAGE))) }
+    }
+
+    // Sends bytes on c and reads one response; c is kept for the next request
+    // when the response framed cleanly (ResponseReader.isReusable). FAILURE
+    // only for staleness — nothing of a response arrived and no timeout fired
+    // — worded as the failure a fresh connection would report.
+    PRIVATE MODIFY METHOD attempt(Connection c, REFERENCE binary[] bytes, boolean forHead, REFERENCE MeasuringTimer clock) RETURNS (HttpResponse r | STATUS stale) {
+        IF c->send(bytes) THEN { }
+        ELSE {
+            stale = FAILURE("Send Failed")
+            RETURN (stale)
+        }
+        ResponseReader reader := CREATE ResponseReader(forHead)
+        WHILE NOT reader->isComplete() DO {
+            boolean cutByDeadline = FALSE
+            IF .totalMillis > 0 THEN {
+                int64 left = (.totalMillis INTO int64) - (clock->elapsedNanos() / 1000000)
+                IF left <= 0 THEN {
+                    r := failed("Receive Failed: total deadline exceeded")
+                    RETURN (r)
+                }
+                int32 budget = .ioMillis
+                IF (budget <= 0) OR (left < (budget INTO int64)) THEN {
+                    IF left AS int32 THEN { budget = $RETURNED }
+                    cutByDeadline = TRUE
+                }
+                c->setReadTimeout(budget)
+            }
+            IF c->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                IF piece->size() > 0 THEN { reader->feed(piece) }
+                ELSE IF reader->hasReceivedAnything() THEN { reader->finish() }
+                ELSE {
+                    stale = FAILURE("Receive Failed: connection closed before a response")
+                    RETURN (stale)
+                }
+            }
+            ELSE {
+                String why := $ERR_MESSAGE
+                boolean timedOut = why->contains("timed out")
+                IF timedOut AND cutByDeadline THEN {
+                    r := failed("Receive Failed: total deadline exceeded")
+                    RETURN (r)
+                }
+                IF (NOT timedOut) AND (NOT reader->hasReceivedAnything()) THEN {
+                    stale = FAILURE(("Receive Failed: $1")->format(why))
+                    RETURN (stale)
+                }
+                r := failed(("Receive Failed: $1")->format(why))
+                RETURN (r)
+            }
+        }
+        r := reader->toResponse()
+        IF reader->isReusable() THEN {
+            // A deadline may have cut the read limit; the next request starts
+            // from the I/O timeout again (0 = none).
+            IF .totalMillis > 0 THEN { c->setReadTimeout(.ioMillis) }
+            .live := c
+        }
+        ELSE { c->shutdown() }
+        RETURN (r)
+    }
+
+    // The Host header: the port is named unless it is the scheme's default
+    // (80 for http and ws, 443 for https and wss).
+    PROTECTED METHOD hostHeader() RETURNS String {
+        String s := scheme()
+        boolean plain = s->equals("http") OR s->equals("ws")
+        boolean secure = s->equals("https") OR s->equals("wss")
+        boolean usual = (plain AND (.port == 80)) OR (secure AND (.port == 443))
+        IF usual THEN { RETURN (.host->clone()) }
+        RETURN (("$1$:$2")->format(.host, .port))
+    }
+
+    // A transport failure: status 0, the reason in the status text.
+    PRIVATE METHOD failed(REFERENCE String reason) RETURNS HttpResponse {
+        Array[HttpHeader] none := CREATE Array[HttpHeader]()
+        ByteBuffer empty := CREATE()
+        HttpResponse r := CREATE HttpResponse(0, reason, none, empty)
+        RETURN (r)
+    }
+}

@@ -1,0 +1,33 @@
+# hello
+shipped @rpath/libENVZN.dylib
+shipped @rpath/libNetworking.dylib
+declared /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib (openssl)
+declared /opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (openssl)
+system /usr/lib/libc++.1.dylib
+system /usr/lib/libSystem.B.dylib
+exit=0
+# framework
+shipped @rpath/libmlearn.dylib
+shipped @rpath/libENVZN.dylib
+system /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate
+system /usr/lib/libSystem.B.dylib
+exit=0
+# anaconda
+runtime-check: FAILED — RuntimeCheck: hello: neither shipped, system nor declared: '/opt/anaconda3/lib/libz.1.dylib'
+exit=1
+# cellar
+runtime-check: FAILED — RuntimeCheck: hello: a versioned Cellar path (link opt/ instead): '/opt/homebrew/Cellar/openssl@3/3.4.0/lib/libssl.3.dylib'
+exit=1
+# prefix
+runtime-check: FAILED — RuntimeCheck: hello: not this target's Homebrew prefix (/opt/homebrew): '/usr/local/opt/openssl@3/lib/libssl.3.dylib'
+exit=1
+# formula
+runtime-check: FAILED — RuntimeCheck: hello: Homebrew formula libpng is not in runtimePackages: '/opt/homebrew/opt/libpng/lib/libpng16.16.dylib'
+exit=1
+# unshipped
+runtime-check: FAILED — RuntimeCheck: hello: not in lib/: '@rpath/libMissing.dylib'
+exit=1
+# live: epm itself
+exit=0
+declared: 2
+refused or unknown: 0

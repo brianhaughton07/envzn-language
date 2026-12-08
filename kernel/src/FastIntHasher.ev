@@ -1,0 +1,58 @@
+/*
+ FastIntHasher.ev — the C-class hasher for TRUSTED primitive keys.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// FastIntHasher implements `Hasher OF K` (Hasher.ev) with an IDENTITY hash: the key widened into
+/// a uint64, no mixing. For integer keys this maps the benchmark's sequential keys
+/// (0..N-1) to sequential slots under the pow2 `& mask` index, so every probe is a
+/// cache-friendly prefetch — the ~1.5 ns/lookup path that C and C++ take (their
+/// `std::hash<int>` is also identity). `char` widens its code point. The `WordKey`
+/// qualifier admits no float, so nothing is reinterpreted here; a 128-bit key keeps
+/// its low half, which collides only above bit 63 and is separated on lookup by
+/// `Equatable`.
+///
+/// The tradeoff is adversarial weakness: an attacker who controls the keys can force
+/// collisions (which is why Rust/Swift default to a slow keyed SipHash). FastIntHasher
+/// is therefore OPT-IN — the default stays `DefaultHasher` (FNV), and untrusted keys
+/// use `SipHasher` / `ProHashDictionary`. It slots into the existing `H` type
+/// parameter, so it is zero dictionary-API change: a caller writes
+/// `Dictionary[int32, V, FastIntHasher[int32]]` when the keys are trusted integers.
+///
+/// Constrained to `WordKey` — the primitives whose value IS an integer bit pattern
+/// (identity on a class key is meaningless, and a float's bits are not its value): a
+/// primitive is Hashable at the type level, so it satisfies the `Hasher OF K` bound
+/// without the `IMPLEMENTS Hashable` class path that DefaultHasher needs.
+///
+/// See: Hasher.ev (the interface), DefaultHasher.ev (the FNV default), SipHasher.ev
+/// (the keyed DoS-resistant hasher).
+
+/// FastIntHasher OF K — identity hasher (widened key) for trusted primitive keys.
+/// The ~1.5 ns C-class path; opt in via the dictionary's `H` slot.
+TEMPLATE: GIVEN TYPE K IS WordKey:
+CLASS FastIntHasher[K] IMPLEMENTS Hasher OF K {
+
+    INIT() { }
+
+    METHOD hash(REFERENCE K key) RETURNS uint64 {
+        // Identity: the key's hash word, `#key` — its value mod 2^64 (an unsigned
+        // key and a char keep their value, a signed key wraps, a 128-bit key keeps
+        // its low half). No mixing — the index does the bucketing, and sequential
+        // integer keys stay sequential (prefetchable).
+        uint64 v = #key
+        RETURN (v)
+    }
+
+    /// Stateless — a fresh instance behaves identically. Cloneable so a dictionary
+    /// that stores the hasher CONCRETELY (`H hasher`, monomorphised) can deep-copy
+    /// itself (clone()) by cloning its hasher.
+    METHOD clone() RETURNS FastIntHasher[K] {
+        FastIntHasher[K] fresh := CREATE FastIntHasher[K]()
+        RETURN (fresh)
+    }
+}

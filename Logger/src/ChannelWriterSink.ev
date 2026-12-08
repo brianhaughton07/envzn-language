@@ -1,0 +1,49 @@
+// ChannelWriterSink.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Cross-task sink — the canonical way to share a Logger across tasks (DESIGN
+// §7.2). Holds a SHARED MUTABLE REFERENCE to a Channel[LogRecord]: the
+// Subscription shape (Channel is a SHARED CLASS, proven shareable by
+// logSharedMonitorProbe / logChannelProbe). Each worker task holds its own
+// ChannelWriterSink — a cheap sender handle — over ONE shared channel; a single
+// writer task owns the real destination sink and drains the channel serially.
+// "Communicate, don't share": the destination is owned by exactly one task, so
+// ordering + backpressure come from the bounded Channel for free.
+//
+// emit clones the record and sends it (Channel.send takes a plain, owning T — the value
+// must be owned to cross the channel). That clone is the inlined FINAL
+// LogRecord.clone() with its Array[Field] local — the construct that parked this
+// phase on Bug #188, now unblocked by the evir backend.
+//
+// flush/close are no-op SUCCESS by design. The channel's lifetime is owned by
+// the enclosing CONCURRENT scope (it closes when the producers finish), and the
+// durability flush happens in the writer task that owns the destination sink — a
+// sender closing the shared channel would cut off the other senders.
+CLASS ChannelWriterSink IMPLEMENTS LogSink {
+    SHARED MUTABLE REFERENCE Channel[LogRecord] channel
+
+    INIT(MUTABLE REFERENCE Channel[LogRecord] ch) {
+        .channel =@ ch
+    }
+
+    METHOD isEnabled(LogLevel level) RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
+        RETURN (.channel->send(record->clone()))
+    }
+
+    MODIFY METHOD flush() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD close() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "_comment": "Phase 2 range-resolution fixture. Candidates live in resolver_base/<name>/<name>.json. widget(^1.2.0 vs 1.9.3) and pinned(=2.0.0 vs 2.0.0) SATISFY; gadget(^1.0.0 vs 3.0.0) and stale(~1.2.0 vs 1.3.0) do NOT.",
+  "dependencies": [
+    { "name": "widget", "version": "^1.2.0" },
+    { "name": "gadget", "version": "^1.0.0" },
+    { "name": "pinned", "version": "=2.0.0" },
+    { "name": "stale",  "version": "~1.2.0" }
+  ]
+}

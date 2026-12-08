@@ -1,0 +1,469 @@
+// TemporalColumn.ev — one date, time or timestamp column.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// One class for the five temporal kinds (Step-1.5 decision S2): the storage is
+// one `int64` either way, and a closed `TemporalKind` keeps `DataFrame` at one
+// accessor. What the int64 means depends on the kind:
+//
+//   DATE           epoch DAYS
+//   TIME           MILLIS of day
+//   TIMESTAMP_NTZ  epoch millis of the wall clock READ AS IF UTC — the only way
+//                  a zone-less clock fits a UTC-instant `DateTime` without
+//                  inventing a zone
+//   TIMESTAMP_LTZ  epoch millis of a true instant
+//   TIMESTAMP_TZ   epoch millis of the true instant, plus a second
+//                  `mda::Column[int32]` of offset minutes; the wall clock is
+//                  instant + offset
+//
+// The value a consumer wants differs by kind, so there is no single `get`
+// (S3): `getEpochMs` hands back the raw int64 in the kind's unit,
+// `getDateTime` a UTC-instant `DateTime` (DATE → midnight UTC; not for TIME),
+// `getTimeOfDay` a `TimeDuration` (TIME only), `getOffsetMinutes` the `_TZ`
+// offset (0 for every other kind).
+//
+// ROUND-TRIP FIDELITY (§7.5): a column read from CSV keeps its `sourceText`;
+// a derived column writes ISO-8601 (`Iso8601`).
+MODULE Data
+
+CLASS TemporalColumn IMPLEMENTS IColumn {
+    PRIVATE String colName
+    PRIVATE TemporalKind temporalKind
+    PRIVATE mda::Column[int64] values
+    PRIVATE mda::Column[int32] offsets      // VALID only for TIMESTAMP_TZ
+    PRIVATE mda::TextColumn sourceText      // EMPTY unless CSV-loaded (§7.5 fidelity)
+
+    /// Adopt a backing in the kind's unit. `offsetMinutes` is the `_TZ` offset
+    /// column (EMPTY for every other kind); `src` the original CSV text or EMPTY.
+    INIT(REFERENCE String columnName, TemporalKind kind, mda::Column[int64] backing, mda::Column[int32] offsetMinutes, mda::TextColumn src) {
+        .colName := DUPLICATE columnName
+        .temporalKind = kind
+        .values := backing
+        .offsets := offsetMinutes
+        .sourceText := src
+    }
+
+    // ── IColumn ──────────────────────────────────────────────────────────
+    METHOD length() RETURNS int64 {
+        RETURN (.values->length())
+    }
+
+    METHOD name() RETURNS String {
+        RETURN (DUPLICATE .colName)
+    }
+
+    METHOD isNull(int64 i) RETURNS boolean {
+        RETURN (.values->isNull(i))
+    }
+
+    METHOD nullCount() RETURNS int64 {
+        RETURN (.values->nullCount())
+    }
+
+    /// A temporal is never blank: null is the only absence.
+    METHOD isNullOrBlank(int64 i) RETURNS boolean {
+        RETURN (.values->isNull(i))
+    }
+
+    METHOD withName(REFERENCE String newName) RETURNS IColumn {
+        RETURN (rebuildAs(newName, allRows()))
+    }
+
+    METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rowsFromKeep(keep)))
+    }
+
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; a `-1` row is a
+    /// null cell. Repeats and reorders are allowed — the gather seam every join,
+    /// sort and group-first rides.
+    METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rows))
+    }
+
+    /// The row list a `keep` mask denotes — every index whose flag is TRUE, in order.
+    PRIVATE METHOD rowsFromKeep(REFERENCE boolean[] keep) RETURNS int64[] {
+        int64[] rows := CREATE(keep.length)
+        int64 n = keep.length
+        int64 i = 0
+        WHILE i < n DO {
+            boolean take = keep[i]
+            IF take THEN {
+                rows[rows.length] = i
+            }
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    /// Every row, in order.
+    PRIVATE METHOD allRows() RETURNS int64[] {
+        int64[] rows := CREATE(length())
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            rows[rows.length] = i
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    // ── the S3 accessors ─────────────────────────────────────────────────
+
+    METHOD kind() RETURNS TemporalKind {
+        RETURN (.temporalKind)
+    }
+
+    /// The raw value in the kind's unit: DATE → epoch millis of midnight UTC,
+    /// TIME → millis of day, timestamps → epoch millis (for `_TZ`, the instant).
+    METHOD getEpochMs(int64 i) RETURNS int64 {
+        int64 raw = rawAt(i)
+        IF .temporalKind == TemporalKind.DATE THEN {
+            RETURN (raw * 86400000)
+        }
+        RETURN (raw)
+    }
+
+    /// A UTC-instant `DateTime`. DATE → midnight UTC of that day; NTZ → the wall
+    /// clock's fields; LTZ / TZ → the instant. Not for TIME (contract).
+    METHOD getDateTime(int64 i) RETURNS DateTime {
+        ASSERT!(.temporalKind != TemporalKind.TIME) => "TemporalColumn.getDateTime: a TIME column has no date — use getTimeOfDay"
+        DateTime dt := CREATE DateTime(getEpochMs(i))
+        RETURN (dt)
+    }
+
+    /// The time of day of a TIME column (contract: kind is TIME).
+    METHOD getTimeOfDay(int64 i) RETURNS TimeDuration {
+        ASSERT!(.temporalKind == TemporalKind.TIME) => "TemporalColumn.getTimeOfDay: only a TIME column has a time of day"
+        TimeDuration d := CREATE TimeDuration(rawAt(i))
+        RETURN (d)
+    }
+
+    /// The `_TZ` offset in minutes east of UTC; 0 for every other kind.
+    METHOD getOffsetMinutes(int64 i) RETURNS int32 {
+        IF .offsets IS VALID THEN {
+            REFERENCE int32 o =@ .offsets[i]
+            int32 raw = DUPLICATE o
+            RETURN (raw)
+        }
+        RETURN (0)
+    }
+
+    METHOD hasSourceText() RETURNS boolean {
+        RETURN (.sourceText IS VALID)
+    }
+
+    /// The cell's original CSV text. Contract: `hasSourceText()`.
+    METHOD sourceTextAt(int64 i) RETURNS String {
+        ASSERT!(.sourceText IS VALID) => "TemporalColumn.sourceTextAt: column has no source text (derived)"
+        RETURN (.sourceText->get(i))
+    }
+
+    /// The cell as ISO-8601: `YYYY-MM-DD`, `HH:MM:SS[.fff]`, or a timestamp with
+    /// no suffix (NTZ), `Z` (LTZ) or the wall clock and its `±HH:MM` (TZ).
+    METHOD canonicalTextAt(int64 i) RETURNS String {
+        int64 raw = rawAt(i)
+        MATCH .temporalKind {
+            WHEN TemporalKind::DATE: {
+                RETURN (Iso8601.formatDate(raw))
+            }
+            WHEN TemporalKind::TIME: {
+                RETURN (Iso8601.formatTime(raw))
+            }
+            WHEN TemporalKind::TIMESTAMP_NTZ: {
+                RETURN (Iso8601.formatWall(raw))
+            }
+            WHEN TemporalKind::TIMESTAMP_LTZ: {
+                DynamicString wallZ := CREATE DynamicString(Iso8601.formatWall(raw))
+                wallZ->append("Z")
+                RETURN (wallZ->toString())
+            }
+            WHEN TemporalKind::TIMESTAMP_TZ: {
+                int32 off = getOffsetMinutes(i)
+                int64 wall = raw + ((off INTO int64) * 60000)
+                DynamicString wallText := CREATE DynamicString(Iso8601.formatWall(wall))
+                wallText->append(Iso8601.formatOffset(off))
+                RETURN (wallText->toString())
+            }
+        }
+        UNREACHABLE! => "TemporalColumn.canonicalTextAt: TemporalKind is closed"
+    }
+
+    /// The raw int64 in the kind's unit — epoch days (DATE), millis of day (TIME),
+    /// epoch millis (timestamps; the instant for `_TZ`). What `where` compares.
+    METHOD valueAt(int64 i) RETURNS int64 {
+        RETURN (rawAt(i))
+    }
+
+    PRIVATE METHOD rawAt(int64 i) RETURNS int64 {
+        REFERENCE int64 v =@ .values[i]
+        int64 raw = DUPLICATE v
+        RETURN (raw)
+    }
+
+    // ── rebuild helpers (the §7.6 structural-transform contract) ────────
+
+    PRIVATE METHOD rebuildValues(REFERENCE int64[] rows) RETURNS mda::Column[int64] {
+        int64[] vals := CREATE(rows.length)
+        boolean[] present := CREATE(rows.length)
+        int64 m = rows.length
+        int64 j = 0
+        WHILE j < m DO {
+            int64 i = rows[j]
+            IF (i < 0) OR .values->isNull(i) THEN {
+                vals[vals.length] = 0
+                present[present.length] = FALSE
+            }
+            ELSE {
+                vals[vals.length] = rawAt(i)
+                present[present.length] = TRUE
+            }
+            j = j + 1
+        }
+        mda::Column[int64] out := CREATE mda::Column[int64](vals, packMask(present))
+        RETURN (out)
+    }
+
+    PRIVATE METHOD rebuildOffsets(REFERENCE int64[] rows) RETURNS mda::Column[int32] {
+        IF .offsets IS VALID THEN {
+            int32[] vals := CREATE(rows.length)
+            int64 m = rows.length
+            int64 j = 0
+            WHILE j < m DO {
+                int64 i = rows[j]
+                IF i < 0 THEN {
+                    vals[vals.length] = 0
+                }
+                ELSE {
+                    REFERENCE int32 o =@ .offsets[i]
+                    int32 raw = DUPLICATE o
+                    vals[vals.length] = raw
+                }
+                j = j + 1
+            }
+            mda::Column[int32] out := CREATE mda::Column[int32](vals)
+            RETURN (out)
+        }
+        UNREACHABLE! => "TemporalColumn.rebuildOffsets: no offset column present"
+    }
+
+    PRIVATE METHOD rebuildSource(REFERENCE int64[] rows) RETURNS mda::TextColumn {
+        IF .sourceText IS VALID THEN {
+            REFERENCE int64[] offs =@ .sourceText->offsets()
+            REFERENCE binary[] bs =@ .sourceText->bytes()
+            int64[] outOffs := CREATE(rows.length)
+            outOffs[0] = 0
+            binary[] outBytes
+            boolean[] present := CREATE(rows.length)
+            int64 m = rows.length
+            int64 j = 0
+            WHILE j < m DO {
+                int64 i = rows[j]
+                IF (i < 0) OR .sourceText->isNull(i) THEN {
+                    outOffs[outOffs.length] = outBytes.length
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    int64 start = offs[i]
+                    int64 stop = offs[i + 1]
+                    int64 k = start
+                    WHILE k < stop DO {
+                        outBytes[outBytes.length] = bs[k]
+                        k = k + 1
+                    }
+                    outOffs[outOffs.length] = outBytes.length
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::TextColumn out := CREATE mda::TextColumn(outOffs, outBytes, packMask(present))
+            RETURN (out)
+        }
+        UNREACHABLE! => "TemporalColumn.rebuildSource: no source text present"
+    }
+
+    /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
+        int64 kept = present.length
+        uint8[] mask
+        int64 nb = (kept + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 j = 0
+        WHILE j < kept DO {
+            boolean bitOn = present[j]
+            IF bitOn THEN {
+                int64 bi = j RSHIFT 3
+                uint8 bit = one LSHIFT (j BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            j = j + 1
+        }
+        RETURN (mask)
+    }
+
+    PRIVATE METHOD rebuildAs(REFERENCE String newName, REFERENCE int64[] rows) RETURNS TemporalColumn {
+        mda::Column[int64] backing := rebuildValues(rows)
+        mda::Column[int32] offs = EMPTY
+        IF .offsets IS VALID THEN {
+            offs := rebuildOffsets(rows)
+        }
+        IF .sourceText IS VALID THEN {
+            mda::TextColumn src := rebuildSource(rows)
+            TemporalColumn col := CREATE TemporalColumn(newName, .temporalKind, backing, offs, src)
+            RETURN (col)
+        }
+        mda::TextColumn none = EMPTY
+        TemporalColumn col := CREATE TemporalColumn(newName, .temporalKind, backing, offs, none)
+        RETURN (col)
+    }
+    // ── concat seam ──────────────────────────────────────────────────────
+
+    /// This column's rows followed by `other`'s — the `DataFrame.concat` seam.
+    /// Contract: `other->kind() == kind()` (the caller checks and raises DataError).
+    METHOD appendColumn(REFERENCE IColumn otherCol) RETURNS TemporalColumn {
+        WHEN otherCol IS TemporalColumn {
+            ASSERT!(otherCol->kind() == .temporalKind) => "TemporalColumn.appendColumn: kinds differ"
+            int64 n = length()
+            int64 m = otherCol->length()
+            int64[] vals := CREATE(n)
+            int32[] offs := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                int64 v = 0
+                IF NOT isNull(i) THEN {
+                    v = rawAt(i)
+                }
+                vals[vals.length] = v
+                offs[offs.length] = getOffsetMinutes(i)
+                present[present.length] = NOT isNull(i)
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                int64 w = 0
+                IF NOT otherCol->isNull(j) THEN {
+                    w = otherCol->valueAt(j)
+                }
+                vals[vals.length] = w
+                offs[offs.length] = otherCol->getOffsetMinutes(j)
+                present[present.length] = NOT otherCol->isNull(j)
+                j = j + 1
+            }
+            mda::Column[int64] backing := CREATE mda::Column[int64](vals, packMask(present))
+            mda::Column[int32] offCol = EMPTY
+            IF .temporalKind == TemporalKind.TIMESTAMP_TZ THEN {
+                offCol := CREATE mda::Column[int32](offs)
+            }
+            mda::TextColumn src := mergeSource(otherCol)
+            String nm := DUPLICATE .colName
+            TemporalColumn col := CREATE TemporalColumn(nm, .temporalKind, backing, offCol, src)
+            RETURN (col)
+        }
+        ELSE {
+            PANIC DataError("TemporalColumn.appendColumn: the other column is not a TemporalColumn")
+        }
+    }
+
+    /// Both sides' source text concatenated when BOTH carry it (§7.5 fidelity
+    /// survives a concat of two loaded columns); EMPTY otherwise.
+    PRIVATE METHOD mergeSource(REFERENCE IColumn otherCol) RETURNS mda::TextColumn {
+        WHEN otherCol IS TemporalColumn {
+            mda::TextColumn none = EMPTY
+            IF NOT (.sourceText IS VALID) THEN {
+                RETURN (none)
+            }
+            IF NOT otherCol->hasSourceText() THEN {
+                RETURN (none)
+            }
+            int64 n = length()
+            int64 m = otherCol->length()
+            String[] vals := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                IF isNull(i) THEN {
+                    vals[vals.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    vals[vals.length] := sourceTextAt(i)
+                    present[present.length] = TRUE
+                }
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                IF otherCol->isNull(j) THEN {
+                    vals[vals.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    vals[vals.length] := otherCol->sourceTextAt(j)
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::TextColumn merged := storeFromStrings(vals, present)
+            RETURN (merged)
+        }
+        ELSE {
+            PANIC DataError("TemporalColumn.mergeSource: the other column is not a TemporalColumn")
+        }
+    }
+
+    /// An mda text store from per-row strings + presence: a null row is a
+    /// zero-length slice with its validity bit clear.
+    PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
+        int64 n = vals.length
+        int64[] offs2
+        offs2[0] = 0
+        binary[] bytes
+        int64 i = 0
+        WHILE i < n DO {
+            boolean here = present[i]
+            IF here THEN {
+                REFERENCE String cell =@ vals[i]
+                ByteBuffer bb := cell INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bdata =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    bytes[bytes.length] = bdata[k]
+                    k = k + 1
+                }
+            }
+            offs2[i + 1] = bytes.length
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(offs2, bytes, packMask(present))
+        RETURN (store)
+    }
+
+    // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
+
+    /// Order cell `a` against cell `b` by the raw int64 in this kind's unit —
+    /// chronological for every kind, since a column holds one kind. For `_TZ`
+    /// that orders by the true instant, not by the local wall clock.
+    /// Contract: both cells are present.
+    METHOD compareRows(int64 a, int64 b) RETURNS int32 {
+        int64 x = valueAt(a)
+        int64 y = valueAt(b)
+        IF x < y THEN {
+            RETURN (-1)
+        }
+        IF x > y THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+}

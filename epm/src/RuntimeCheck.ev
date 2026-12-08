@@ -1,0 +1,155 @@
+// RuntimeCheck.ev — what an image links, judged before it is packaged.
+//
+// Design §10.1, ruling R1, step 1b.6. A package must run on a machine with no
+// Envzn checkout, so every library an image links is one of three things:
+//
+//   - shipped  — `@rpath/…` (or `@loader_path/…`, `@executable_path/…`) whose
+//                file is in the package's lib/
+//   - system   — /usr/lib/… or /System/Library/… (libc++, libSystem, a framework)
+//   - declared — <this target's Homebrew prefix>/opt/<formula>/… for a formula some
+//                nativeDeps entry names as a runtime brew package; the receipt
+//                tells the user to `brew install` it
+//
+// Anything else refuses the package: a library from Anaconda or /usr/local on an
+// arm64 Mac, a versioned Cellar path (it breaks on the next `brew upgrade`), a
+// formula nobody declared, an @rpath library the package does not carry. Each
+// refusal names its reason before the library: a STATUS message holds 127
+// bytes (gh #241), so a long path may be cut, never the reason.
+//
+// It reads `otool -L` output as text, so the rules can be checked without a
+// build; the caller runs the tool (Toolchain.linkTableCommand).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+NAMESPACE RuntimeCheck {
+
+    /// Every library one image links, classified, in otool's order; or the first
+    /// that cannot run on another machine. `shipped` holds the file names in the
+    /// package's lib/; `formulas[i]` belongs to the nativeDeps entry `packages[i]`.
+    METHOD check(REFERENCE String otoolOutput, REFERENCE String[] shipped, REFERENCE String brewPrefix,
+                 REFERENCE String[] formulas, REFERENCE String[] packages) RETURNS (RuntimeLibrary[] libs | STATUS refused) {
+        String image := imageName(otoolOutput)
+        String[] names := linkedLibraries(otoolOutput)
+        FOR name IN names {
+            IF classify(name, shipped, brewPrefix, formulas, packages) THEN {
+                RuntimeLibrary lib := $RETURNED
+                libs[libs.length] := lib
+            }
+            ELSE {
+                refused = FAILURE(("RuntimeCheck: $1$: $2")->format(image, $ERR_MESSAGE))
+                RETURN (refused)
+            }
+        }
+        RETURN (libs)
+    }
+
+    /// The image's file name: otool's first line is "<path>:".
+    METHOD imageName(REFERENCE String otoolOutput) RETURNS String {
+        String[] lines := otoolOutput->split("\n")
+        IF lines.length == 0 THEN { RETURN ("") }
+        String first := lines[0]->trim()
+        IF first->endsWith(":") THEN { first := first->substring(0, first->length() - 1) }
+        Path p := CREATE Path(first)
+        RETURN (p->basename())
+    }
+
+    /// The install names otool lists: each indented line, up to " (compatibility …)".
+    METHOD linkedLibraries(REFERENCE String otoolOutput) RETURNS String[] {
+        String[] names
+        String[] lines := otoolOutput->split("\n")
+        FOR i = 1 UNTIL lines.length {
+            String line := lines[i]->trim()
+            IF line->length() > 0 THEN {
+                IF line->find(" (") THEN {
+                    int64 cut = $RETURNED
+                    names[names.length] := line->substring(0, cut)
+                }
+                ELSE { names[names.length] := line->clone() }
+            }
+        }
+        RETURN (names)
+    }
+
+    /// One install name's kind, or why it cannot ship.
+    METHOD classify(REFERENCE String name, REFERENCE String[] shipped, REFERENCE String brewPrefix,
+                    REFERENCE String[] formulas, REFERENCE String[] packages) RETURNS (RuntimeLibrary lib | STATUS why) {
+        boolean loaderRelative = name->startsWith("@rpath/") OR name->startsWith("@loader_path/") OR name->startsWith("@executable_path/")
+        IF loaderRelative THEN {
+            Path p := CREATE Path(name)
+            IF contains(shipped, p->basename()) THEN {
+                lib := CREATE RuntimeLibrary(name->clone(), RuntimeKind.runtimeSHIPPED, "")
+                RETURN (lib)
+            }
+            why = FAILURE(("not in lib/: '$1'")->format(name))
+            RETURN (why)
+        }
+        IF name->startsWith("/usr/lib/") OR name->startsWith("/System/Library/") THEN {
+            lib := CREATE RuntimeLibrary(name->clone(), RuntimeKind.runtimeSYSTEM, "")
+            RETURN (lib)
+        }
+        IF fromHomebrew(name, brewPrefix, formulas, packages) THEN {
+            lib := $RETURNED
+            RETURN (lib)
+        }
+        ELSE {
+            why = FAILURE($ERR_MESSAGE)
+            RETURN (why)
+        }
+    }
+
+    /// A Homebrew library: declared when it is under this target's prefix, by
+    /// its stable `opt/<formula>` path, for a formula in runtimePackages.
+    METHOD fromHomebrew(REFERENCE String name, REFERENCE String brewPrefix,
+                        REFERENCE String[] formulas, REFERENCE String[] packages) RETURNS (RuntimeLibrary lib | STATUS why) {
+        boolean underBrew = name->startsWith("/opt/homebrew/") OR name->startsWith("/usr/local/")
+        IF underBrew AND name->contains("/Cellar/") THEN {
+            why = FAILURE(("a versioned Cellar path (link opt/ instead): '$1'")->format(name))
+            RETURN (why)
+        }
+        String optDir := ("$1/opt/")->format(brewPrefix)
+        IF name->startsWith(optDir) THEN {
+            String rest := name->substring(optDir->length(), name->length() - optDir->length())
+            String formula := rest->clone()
+            IF rest->find("/") THEN {
+                int64 slash = $RETURNED
+                formula := rest->substring(0, slash)
+            }
+            FOR i = 0 UNTIL formulas.length {
+                IF formulas[i]->equals(formula) THEN {
+                    lib := CREATE RuntimeLibrary(name->clone(), RuntimeKind.runtimeDECLARED, packages[i]->clone())
+                    RETURN (lib)
+                }
+            }
+            why = FAILURE(("Homebrew formula $1 is not in runtimePackages: '$2'")->format(formula, name))
+            RETURN (why)
+        }
+        IF name->startsWith("/opt/homebrew/opt/") OR name->startsWith("/usr/local/opt/") THEN {
+            why = FAILURE(("not this target's Homebrew prefix ($1): '$2'")->format(brewPrefix, name))
+            RETURN (why)
+        }
+        why = FAILURE(("neither shipped, system nor declared: '$1'")->format(name))
+        RETURN (why)
+    }
+
+    /// TRUE when `item` is one of `items`.
+    METHOD contains(REFERENCE String[] items, REFERENCE String item) RETURNS boolean {
+        FOR x IN items {
+            IF x->equals(item) THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// The kind as a word: "shipped", "system" or "declared".
+    METHOD kindName(RuntimeKind kind) RETURNS String {
+        MATCH kind {
+            WHEN runtimeSHIPPED:  { RETURN ("shipped") }
+            WHEN runtimeSYSTEM:   { RETURN ("system") }
+            WHEN runtimeDECLARED: { RETURN ("declared") }
+        }
+        RETURN ("")
+    }
+}

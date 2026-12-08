@@ -1,0 +1,120 @@
+/*
+ MessageBroker.ev — typed broadcast pub/sub.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Typed broadcast pub/sub.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// USER-FACING API
+/// ──────────────────────────────────────────────────────────────────
+///
+/// `MessageBroker[T]` fans a published value out to every current subscriber.
+/// One MessageBroker per typed message. Each subscriber gets its own buffered
+/// `Channel[T]`, so a slow subscriber is governed by its own
+/// BackpressurePolicy and does not block a fast one.
+///
+///     MessageBroker[Match] broker := CREATE MessageBroker[Match]()
+///     CONCURRENT {
+///         PARALLEL {                                   // a subscriber task
+///             Subscription[Match] sub := broker->subscribe(16, BackpressurePolicy.DROP_OLDEST)
+///             WHILE sub->receive() DO {
+///                 Match got := $RETURNED
+///                 handle(got)
+///             }
+///         }
+///         PARALLEL { broker->publish(m) }              // a publisher task
+///     }
+///
+///   - publish(value)            — clone the value out to every live
+///                                 subscriber's channel (fan-out).
+///   - subscribe(capacity, policy) — register a new subscriber; returns a
+///                                 scope-bound Subscription[T].
+///
+/// ──────────────────────────────────────────────────────────────────
+/// OWNERSHIP / LIFETIME
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Each subscriber's `Channel` is *co-owned*: the MessageBroker holds one strong
+/// (reference-counted) handle in an `OwnedList[Channel[T]]` (the move-only,
+/// non-Cloneable collection — standard collections reject a non-Cloneable
+/// `Channel`), and the returned `Subscription` holds a SHARED MUTABLE
+/// REFERENCE that, because `Channel` is shared-eligible (§9.1), is a strong
+/// handle too. Unsubscribe is lazy: the Subscription's CLEANUP closes its
+/// channel, and `publish` skips closed channels. A channel is freed when its
+/// last owner drops — so a Subscription may safely outlive the MessageBroker (it
+/// keeps its channel alive and can still drain it), and the MessageBroker need not
+/// outlive its subscriptions. This is the ARC guarantee that closes the
+/// prior write-after-free.
+///
+/// The MessageBroker is itself shared across tasks by PARALLEL capture (like any
+/// channel/mutex), not by a SHARED MUTABLE REFERENCE field — so it is an
+/// ordinary class, internally synchronized by `.lock`.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+CLASS MessageBroker[T] {
+
+    // Per-subscriber channels — the MessageBroker's strong (refcounted) share of
+    // each. OwnedList is the move-only collection that can hold a
+    // non-Cloneable SHARED CLASS; with Channel shared-eligible it stores
+    // `_ev_shared<Channel>`, co-owned with each live Subscription.
+    PRIVATE OwnedList[Channel[T]] subscribers
+
+    // Serialises subscribe / publish against the subscriber registry.
+    PRIVATE Lock lock
+
+
+    INIT() {
+        .subscribers := CREATE OwnedList[Channel[T]]()
+        .lock := CREATE Lock()
+    }
+
+
+    CLEANUP {
+        // Drops the MessageBroker's strong share of each channel. A channel with a
+        // surviving Subscription stays alive (freed at that last drop); one
+        // with no surviving subscriber is freed here.
+    }
+
+
+    /// Fan `value` out to every live subscriber. Each subscriber gets its
+    /// own clone (class T) or copy (primitive T); a closed (unsubscribed)
+    /// channel is skipped. Walks the owned registry with a MUTABLE
+    /// REFERENCE local cursor — ownership grants mutable access, so no
+    /// SHARED carve-out is needed on the MessageBroker side.
+    MODIFY METHOD publish(REFERENCE T value) {
+        SYNCHRONIZED .lock {
+            MUTABLE REFERENCE OwnedListNode[Channel[T]] cursor =@ .subscribers.head
+            WHILE cursor.next IS VALID DO {
+                IF cursor.next.id == 1 THEN {
+                    BREAK
+                }
+                MUTABLE REFERENCE Channel[T] ch =@ cursor.next.value
+                IF NOT ch->isClosed() THEN {
+                    ch->send(DUPLICATE value)     // owning-handle T → clone; value-class T → copy
+                }
+                cursor =@ cursor.next
+            }
+        }
+    }
+
+
+    /// Register a new subscriber with its own buffered channel. Returns a
+    /// scope-bound Subscription holding a SHARED MUTABLE REFERENCE to the
+    /// channel. The Subscription is created from the channel handle BEFORE
+    /// the handle is moved into the registry — the heap channel object is
+    /// not moved by the handle transfer, so the reference stays valid.
+    MODIFY METHOD subscribe(int32 capacity, BackpressurePolicy policy) RETURNS Subscription[T] {
+        SYNCHRONIZED .lock {
+            Channel[T] ch := CREATE Channel[T](capacity, policy)
+            Subscription[T] sub := CREATE Subscription[T](ch)
+            .subscribers->add(ch)
+            RETURN (sub)
+        }
+    }
+}

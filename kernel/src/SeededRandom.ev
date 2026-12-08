@@ -1,0 +1,45 @@
+/*
+ SeededRandom.ev — a deterministic Random seeded from a developer-supplied
+ int64. Same seed → same sequence, across runs and platforms (xoshiro256**
+ + splitmix64 are fixed algorithms). For reproducible simulations, tests,
+ and property-based testing.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// A deterministic Random seeded from a developer-supplied int64. Same seed → same sequence, across runs and platforms (xoshiro256** + splitmix64 are fixed algorithms). For reproducible simulations, tests, and property-based testing.
+///
+/// Thread-affine (see the `Random` interface note): not a SHARED CLASS, so it
+/// cannot be shared across threads; move it if a task needs sole ownership.
+FINAL CLASS SeededRandom IMPLEMENTS Random {
+    INTERNAL Xoshiro256 engine
+
+    INIT(int64 seed) {
+        // A seed is a BIT PATTERN, not a magnitude — a negative seed is valid
+        // input and must reach the engine unchanged. `toUint64` is the stated
+        // reinterpretation (a full-width mask); it is not a range check.
+        uint64 s = NumericUtilities.toUint64(seed)
+        .engine := CREATE Xoshiro256(s)
+    }
+
+    MODIFY METHOD nextInt(int64 bound) RETURNS int64 {
+        RETURN (.engine->nextInt(bound))
+    }
+
+    MODIFY METHOD nextUInt128() RETURNS uint128 {
+        RETURN (.engine->nextUInt128())
+    }
+
+    MODIFY METHOD nextFloat() RETURNS float64 {
+        RETURN (.engine->nextFloat())
+    }
+
+    MODIFY METHOD nextBoolean() RETURNS boolean {
+        RETURN (.engine->nextBoolean())
+    }
+}

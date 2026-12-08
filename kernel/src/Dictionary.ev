@@ -1,0 +1,131 @@
+/*
+ Dictionary.ev — the Dictionary INTERFACE.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+MODULE ENVZN
+
+
+/// Dictionary is a pure INTERFACE, not a concrete class, and is no longer 
+/// special-cased by the compiler. It is an ordinary parametric interface the
+/// compiler treats like any other.
+///
+/// THREE TYPE PARAMETERS  Dictionary[K, V, H]:
+///   - K — key type. Hashable + Equatable (primitives, String, or a class
+///     implementing both).
+///   - V — value type. Cloneable / primitive (the clone()-bearing surface
+///     requires it; see EXTENDS Cloneable below).
+///   - H — the Hasher OF K used to hash keys. Callers name a concrete
+///     hasher here (e.g. `Dictionary[String, int32, StringHasher]`); the
+///     hidden impls store it as the `Hasher OF K` interface type and, when
+///     constructed without one, CREATE a `DefaultHasher[K]`.
+///
+/// IMPLEMENTATIONS (both HIDDEN, pure Envzn, no FOREIGN / std::):
+///   - ChainedHashDictionary[K,V,H] — bucket array + chaining; unordered.
+///   - SkipListDictionary[K,V,H]     — skip list; sorted iteration (K also
+///     Comparable). (lands in a later #16 phase.)
+///
+/// Callers construct an impl and hold the interface:
+///   Dictionary[String, int32, StringHasher] scores :=
+///       CREATE ChainedHashDictionary[String, int32, StringHasher]()
+///
+/// EXTENDS Cloneable — every Dictionary deep-copies. 
+///
+/// ITERATION yields KEYS (forward-only), per spec §Iterator. Order is
+/// unspecified for the chained-hash impl; the skip-list impl iterates in
+/// sorted key order.
+
+/// Dictionary[K, V, H] — unordered key→value map interface. Keys are
+/// hashed by the H hasher; values are Cloneable. Construct a concrete
+/// impl (ChainedHashDictionary / SkipListDictionary) and hold this
+/// interface type.
+TEMPLATE: GIVEN TYPES K, V, H;
+    K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]), 
+          PRIMITIVE(EXCEPT opaque,boolean,complex);
+    V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT boolean);
+    H IS Hasher[K]:
+INTERFACE Dictionary[K, V, H] EXTENDS Cloneable,        // clone()
+                                      Collection OF K,  // iterator(), size(), isEmpty()
+                                      Equatable OF Dictionary[K, V, H] { // equals()
+
+    /// Deep copy. (Cloneable contract; covariant return — an impl
+    /// returns its own concrete type.)
+    METHOD clone() RETURNS Dictionary[K, V, H]
+
+    /// Forward-only iterator over the keys. FOR/IN over a Dictionary
+    /// visits each key once.
+    METHOD iterator() RETURNS ReferenceIterator OF K
+
+    /// Snapshot of all keys in a fresh LinkedList (each key cloned).
+    METHOD keys() RETURNS LinkedList[K]
+
+    /// check if the dictionary is empty
+    METHOD isEmpty() RETURNS boolean
+
+    /// Number of key→value pairs currently stored. All three impls already
+    /// provide it; declaring it here makes it callable through a `Dictionary`
+    /// interface handle (Bug #179).
+    METHOD size() RETURNS int64
+
+    MODIFY METHOD clear()
+
+    /// insert (key, value). BOTH are MOVEd in (consumed) — the dictionary
+    /// owns what it stores, so there is nothing for it to clone. Replacing an
+    /// existing key destroys the old value and leaves the count unchanged.
+    /// SUCCESS always (FAILURE only on an EMPTY key/value where the type is
+    /// Cloneable). Use `insertCopy` to keep your own key and value.
+    MODIFY METHOD insert(K key, V value) RETURNS STATUS
+
+    /// Deep-copy insert — both key and value stay valid for the caller.
+    MODIFY METHOD insertCopy(REFERENCE K key, REFERENCE V value) RETURNS STATUS
+
+    /// Lookup — a reference into the stored value, or FAILURE if the key is
+    /// absent. Gate on STATUS, not on the returned V. A borrow-propagating
+    /// ("mirror") accessor: the returned reference mirrors the receiver's
+    /// mutability — a mutable dictionary yields a MUTABLE REFERENCE (modify the
+    /// value in place), a const one a read-only REFERENCE.
+    /// Valid while the dictionary is not mutated (iterator mutation lock).
+    ///
+    /// There is deliberately NO value-cloning lookup: borrowing is the default
+    /// and owning is explicit. To own a copy, clone the borrow; to own the
+    /// value itself, `remove` it.
+    METHOD lookup(REFERENCE K key) RETURNS (MUTABLE REFERENCE V value | STATUS status)
+
+    /// Allocation-free lookup — `found` plus the value, no pipe and no STATUS.
+    ///
+    /// This is not a faster `lookup`; it is a lookup with a different COST on
+    /// the miss. `lookup` builds a `FAILURE("...key not found")` when the key
+    /// is absent, so a loop that misses once per distinct key — a group-by, a
+    /// join, a dedupe — allocates a formatted String per miss, a cost the pipe
+    /// hides completely at the call site. Every implementation already knows
+    /// whether the key is present before it decides what to return, so making
+    /// this part of the interface costs nothing and is what lets a consumer
+    /// stay on the interface instead of reaching for the concrete class.
+    ///
+    /// On a miss `value` is the type's absent form (EMPTY for a class V, zero
+    /// for a primitive) and MUST NOT be read: `found` is the only valid
+    /// discriminator. C# spells the same contract `TryGetValue`.
+    METHOD lookupFast(REFERENCE K key) RETURNS (boolean found, V value)
+
+    /// remove — MOVES both halves out, or FAILURE if the key is absent.
+    /// Nothing is cloned: the stored key and value are handed to the caller
+    /// rather than copied and destroyed. The returned key is the STORED one,
+    /// which is equal to — but not necessarily the same object as — the probe
+    /// key, which is why it is worth returning.
+    MODIFY METHOD remove(REFERENCE K key) RETURNS (K removedKey, V removedValue | STATUS status)
+
+    /// contains - like lookup() but only returns a boolean if the key-value pair is found 
+    METHOD contains(REFERENCE K key) RETURNS boolean
+
+    // 
+    // -------------------------------------------------------------------
+    // THESE ARE INHERITED BY EXTENDS 
+    // THEY ARE ONLY MENTIONED HERE SO A FUTURE DEVELOPER DOESN'T MISS THEM
+    // 
+    /// for Equatable Interface
+    /// Dictionary is equal if all keys between the two dictionaries are equal
+    // METHOD equals(Dictionary[K, V, H] other) RETURNS boolean
+
+}

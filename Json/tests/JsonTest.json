@@ -1,0 +1,14 @@
+{
+  "name": "JsonTest",
+  "version": "0.1.0",
+  "target": "executable",
+  "entrypoint": "JsonTest::Main::start",
+  "dependencies": [
+    {
+      "name": "Json", "path": "../"
+    },
+    {
+      "name": "evTest", "path": "../../evTest"
+    }
+  ]
+}

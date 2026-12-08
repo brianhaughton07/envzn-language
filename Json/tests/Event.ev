@@ -1,0 +1,64 @@
+// Event.ev — a type the serde tests use, from smokes_archived/serdeDateTimeSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3E — the DateTime cell. Like ByteBuffer, DateTime has no native document shape,
+// so it travels ENCODED as an RFC-3339 string. The synthesized codec encodes with
+// the value's own `format` (total) and decodes with `DateTimeFactory.parseDateTime`
+// (fallible — a malformed date is a decode FAILURE out of parse). A scalar field
+// and an Array[DateTime] both go through the encoded-scalar seam.
+CLASS Event IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String label
+    INTERNAL DateTime at
+    INTERNAL Array[DateTime] log
+
+    INIT() {
+        .at := CREATE DateTime()
+        .log := CREATE Array[DateTime]()
+    }
+
+    INIT(REFERENCE String l, REFERENCE DateTime a) {
+        .label := DUPLICATE l
+        .at := DUPLICATE a
+        .log := CREATE Array[DateTime]()
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD addLog(REFERENCE DateTime d) RETURNS STATUS {
+        RETURN (.log->appendCopy(d))
+    }
+
+    METHOD getLabel() RETURNS String {
+        RETURN (.label)
+    }
+
+    // `REFERENCE DateTime`, not a plain `DateTime`, to sidestep Bug #263: a plain
+    // borrow param is a `DateTime*` (the #292 ABI), and `DateTime.equals` — an
+    // Equatable override — takes `const DateTime&`, which a `T*` cannot bind to
+    // yet. The reference param is already `const DateTime&`. Drop the REFERENCE
+    // when #263 lands the borrow→const-ref deref.
+    METHOD atEquals(REFERENCE DateTime other) RETURNS boolean {
+        RETURN (.at->equals(other))
+    }
+
+    METHOD logCount() RETURNS int64 {
+        RETURN (.log->size())
+    }
+
+    METHOD logEquals(int32 i, REFERENCE DateTime other) RETURNS boolean {
+        RETURN (.log[i]->equals(other))
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

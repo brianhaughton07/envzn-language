@@ -1,0 +1,51 @@
+// Session.ev — a type the serde tests use, from smokes_archived/serdeTimeDurationSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3E — the TimeDuration cell. Like DateTime, a TimeDuration has no native document
+// shape, so it travels ENCODED as an ISO-8601 duration string. The synthesized
+// codec encodes with the value's own `format()` (total) and decodes with
+// `DurationText.parse` (fallible — a malformed duration is a decode FAILURE out of
+// parse). A scalar field and an Array[TimeDuration] both ride the encoded-scalar seam.
+CLASS Session IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String label
+    INTERNAL TimeDuration elapsed
+    INTERNAL Array[TimeDuration] laps
+
+    INIT() {
+        .elapsed := CREATE TimeDuration()
+        .laps := CREATE Array[TimeDuration]()
+    }
+
+    INIT(REFERENCE String l, REFERENCE TimeDuration e) {
+        .label := DUPLICATE l
+        .elapsed := DUPLICATE e
+        .laps := CREATE Array[TimeDuration]()
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD addLap(REFERENCE TimeDuration d) RETURNS STATUS {
+        RETURN (.laps->appendCopy(d))
+    }
+
+    METHOD getLabel() RETURNS String {
+        RETURN (.label)
+    }
+
+    METHOD lapCount() RETURNS int64 {
+        RETURN (.laps->size())
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

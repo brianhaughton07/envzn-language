@@ -1,0 +1,235 @@
+// RequestReaderTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestReader
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpMethod
+
+// Unit tests for RequestReader — HTTP/1.1 request framing fed one piece at a
+// time, with no socket: the request line and headers, both body framings,
+// pipelining, the three limits (400 / 413 / 431) and the keep-alive and
+// 100-continue facts a server acts on.
+CLASS RequestReaderTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("RequestReader: the request line and headers")
+        testGetLineAndHeadersParse(r)
+        testHeaderLookupIsCaseInsensitive(r)
+        testQueryIsSplitFromThePathAndDecoded(r)
+        r->beginSection("RequestReader: bodies and delivery")
+        testContentLengthBodyIsReadExactly(r)
+        testChunkedBodyIsAssembled(r)
+        testOneBytePerFeedParses(r)
+        testPipelinedRequestsComeOutInOrder(r)
+        r->beginSection("RequestReader: refusals")
+        testMalformedRequestLineIs400(r)
+        testHttp11WithoutHostIs400(r)
+        testContentLengthAboveTheLimitIs413(r)
+        testNineKilobytesOfHeadersIs431(r)
+        r->beginSection("RequestReader: keep-alive and 100-continue")
+        testHttp10WithoutKeepAliveDoesNotKeepAlive(r)
+        testHttp11KeepsAliveByDefault(r)
+        testConnectionCloseEndsKeepAlive(r)
+        testExpectContinueIsSeen(r)
+        testAHeadWithExpectContinueAsksForContinue(r)
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    // Feeds text to rd as one piece of UTF-8.
+    METHOD feedText(MUTABLE REFERENCE RequestReader rd, REFERENCE String text) {
+        ByteBuffer piece := text INTO ByteBuffer
+        rd->feed(piece)
+    }
+
+    // The one request in text, with a 1 MiB body limit.
+    METHOD parse(REFERENCE String text) RETURNS (HttpRequest req | STATUS s) {
+        RequestReader rd := CREATE RequestReader(1048576)
+        feedText(rd, text)
+        IF rd->takeRequest() THEN {
+            req := $RETURNED
+            RETURN (req)
+        }
+        ELSE {
+            s = FAILURE(("no request ($1)")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+    }
+
+    // The status a reader with this body limit reports after text; 0 when none.
+    METHOD errorAfter(REFERENCE String text, int64 maxBody) RETURNS int32 {
+        RequestReader rd := CREATE RequestReader(maxBody)
+        feedText(rd, text)
+        RETURN (rd->errorStatus())
+    }
+
+    // The request's body as text.
+    METHOD bodyText(REFERENCE HttpRequest req) RETURNS String {
+        ByteBuffer body := req->getBody()
+        RETURN (TestBytes.textOf(body))
+    }
+
+    // ── the request line and headers ─────────────────────────────────────
+
+    METHOD testGetLineAndHeadersParse(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("GET /hello HTTP/1.1\r\nHost: localhost\r\nX-Thing: a b \r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectBool("the method is GET", req->getMethod() == HttpMethod.GET, TRUE)
+            r->expectString("the path", req->getPath(), "/hello")
+            r->expectString("the version", req->getVersion(), "HTTP/1.1")
+            r->expectString("a header's value, trimmed", req->getHeaderValue("X-Thing"), "a b")
+            r->expectInt("both headers are kept", req->getHeaderCount(), 2)
+        }
+        ELSE { r->fail("a GET line and headers parse", $ERR_MESSAGE) }
+    }
+
+    METHOD testHeaderLookupIsCaseInsensitive(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("GET / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("header lookup ignores case", req->getHeaderValue("content-TYPE"), "text/plain")
+        }
+        ELSE { r->fail("header lookup ignores case", $ERR_MESSAGE) }
+    }
+
+    METHOD testQueryIsSplitFromThePathAndDecoded(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("GET /a?x=1%202&y= HTTP/1.1\r\nHost: localhost\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("the path stops at the query", req->getPath(), "/a")
+            String x = "<absent>"
+            IF req->getQueryValue("x") THEN { x := $RETURNED }
+            r->expectString("x is decoded", x, "1 2")
+            String y = "<absent>"
+            IF req->getQueryValue("y") THEN { y := $RETURNED }
+            r->expectString("y is present and empty", y, "")
+        }
+        ELSE { r->fail("the query is split and decoded", $ERR_MESSAGE) }
+    }
+
+    // ── bodies and delivery ──────────────────────────────────────────────
+
+    METHOD testContentLengthBodyIsReadExactly(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := CREATE RequestReader(1048576)
+        feedText(rd, "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhel")
+        r->expectBool("three of five body bytes: no request yet", rd->hasRequest(), FALSE)
+        feedText(rd, "lo")
+        IF rd->takeRequest() THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("the body is exactly Content-Length bytes", bodyText(req), "hello")
+        }
+        ELSE { r->fail("a Content-Length body is read exactly", $ERR_MESSAGE) }
+    }
+
+    METHOD testChunkedBodyIsAssembled(MUTABLE REFERENCE evTest::TestRunner r) {
+        String text = "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"
+        IF parse(text) THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("two chunks are joined", bodyText(req), "abcde")
+        }
+        ELSE { r->fail("a chunked body is assembled", $ERR_MESSAGE) }
+    }
+
+    METHOD testOneBytePerFeedParses(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := CREATE RequestReader(1048576)
+        String text = "POST /one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok"
+        ByteBuffer all := text INTO ByteBuffer
+        FOR i = 0 UNTIL all->size() {
+            ByteBuffer one := all->subBuffer(i, 1)
+            rd->feed(one)
+        }
+        IF rd->takeRequest() THEN {
+            HttpRequest req := $RETURNED
+            r->expectString("a byte-at-a-time request has its path", req->getPath(), "/one")
+            r->expectString("and its body", bodyText(req), "ok")
+        }
+        ELSE { r->fail("a request delivered one byte per feed parses", $ERR_MESSAGE) }
+    }
+
+    METHOD testPipelinedRequestsComeOutInOrder(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := CREATE RequestReader(1048576)
+        feedText(rd, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        String first = "<none>"
+        IF rd->takeRequest() THEN {
+            HttpRequest a := $RETURNED
+            first := a->getPath()
+        }
+        String second = "<none>"
+        IF rd->takeRequest() THEN {
+            HttpRequest b := $RETURNED
+            second := b->getPath()
+        }
+        r->expectString("the first pipelined request comes out first", first, "/first")
+        r->expectString("then the second", second, "/second")
+    }
+
+    // ── refusals ─────────────────────────────────────────────────────────
+
+    METHOD testMalformedRequestLineIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("a malformed request line is 400", errorAfter("GARBAGE\r\nHost: localhost\r\n\r\n", 1048576), 400)
+    }
+
+    METHOD testHttp11WithoutHostIs400(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("an HTTP/1.1 request without Host is 400", errorAfter("GET / HTTP/1.1\r\nAccept: */*\r\n\r\n", 1048576), 400)
+    }
+
+    // The head alone says the body is too large: refused before it arrives.
+    METHOD testContentLengthAboveTheLimitIs413(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("Content-Length above the limit is 413", errorAfter("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n", 16), 413)
+    }
+
+    METHOD testNineKilobytesOfHeadersIs431(MUTABLE REFERENCE evTest::TestRunner r) {
+        DynamicString text := CREATE()
+        text->append("GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: ")
+        FOR i = 0 UNTIL 9216 { text->append('a') }
+        text->append("\r\n\r\n")
+        r->expectInt("9 KB of headers is 431", errorAfter(text->toString(), 1048576), 431)
+    }
+
+    // ── keep-alive and 100-continue ──────────────────────────────────────
+
+    METHOD testHttp10WithoutKeepAliveDoesNotKeepAlive(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("GET / HTTP/1.0\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectBool("HTTP/1.0 without keep-alive does not keep alive", req->wantsKeepAlive(), FALSE)
+        }
+        ELSE { r->fail("HTTP/1.0 without keep-alive does not keep alive", $ERR_MESSAGE) }
+    }
+
+    METHOD testHttp11KeepsAliveByDefault(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectBool("HTTP/1.1 keeps alive by default", req->wantsKeepAlive(), TRUE)
+        }
+        ELSE { r->fail("HTTP/1.1 keeps alive by default", $ERR_MESSAGE) }
+    }
+
+    METHOD testConnectionCloseEndsKeepAlive(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") THEN {
+            HttpRequest req := $RETURNED
+            r->expectBool("Connection: close does not keep alive", req->wantsKeepAlive(), FALSE)
+        }
+        ELSE { r->fail("Connection: close does not keep alive", $ERR_MESSAGE) }
+    }
+
+    METHOD testExpectContinueIsSeen(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF parse("POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nok") THEN {
+            HttpRequest req := $RETURNED
+            r->expectBool("Expect: 100-continue is seen", req->expectsContinue(), TRUE)
+        }
+        ELSE { r->fail("Expect: 100-continue is seen", $ERR_MESSAGE) }
+    }
+
+    // The head is in, the body is not: the moment the server answers 100.
+    METHOD testAHeadWithExpectContinueAsksForContinue(MUTABLE REFERENCE evTest::TestRunner r) {
+        RequestReader rd := CREATE RequestReader(1048576)
+        feedText(rd, "POST /echo HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+        r->expectBool("a head with Expect: 100-continue asks for 100", rd->needsContinue(), TRUE)
+        rd->noteContinueSent()
+        r->expectBool("and stops asking once it is sent", rd->needsContinue(), FALSE)
+    }
+}

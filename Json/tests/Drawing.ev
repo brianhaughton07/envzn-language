@@ -1,0 +1,110 @@
+// Drawing.ev — a type the serde tests use, from smokes_archived/serdeGroupSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// A data class with a GROUP-typed field — closed polymorphism. Serde carries the
+// active member tagged by its type name: {"Circle": {...}} / {"Square": {...}}.
+CLASS Drawing IMPLEMENTS Serializable, Reconstructable {
+    INTERNAL String label
+    INTERNAL Shape shape
+
+    INIT() { }
+
+    INIT(REFERENCE String l, REFERENCE Circle c) {
+        .label := DUPLICATE l
+        .shape := DUPLICATE c
+    }
+
+    INIT(REFERENCE String l, REFERENCE Square sq) {
+        .label := DUPLICATE l
+        .shape := DUPLICATE sq
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS { RETURN (SUCCESS) }
+
+    METHOD getLabel() RETURNS String { RETURN (.label) }
+
+    // A GROUP field is deferred in the AUTO generator (I.P, Brian 2026-10-21), so this
+    // codec is written by hand. The wire form is externally tagged,
+    // `{"Circle":{"radius":5}}`; the tag key is read through a small DOM, because the
+    // pull surface matches keys only against a type's data fields and a GROUP has none.
+    METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS {
+        STATUS st = s->beginObject()
+        IF st IS SUCCESS THEN { st = Fields.putKey(s, IDENTITY(Drawing), 0) }
+        IF st IS SUCCESS THEN { st = s->putString(.label) }
+        IF st IS SUCCESS THEN { st = Fields.putKey(s, IDENTITY(Drawing), 1) }
+        IF st IS SUCCESS THEN { st = s->beginObject() }
+        IF st IS FAILURE THEN { RETURN (st) }
+        MATCH (.shape) {
+            WHEN Circle c: {
+                st = s->putKey("Circle")
+                IF st IS SUCCESS THEN { st = c->serialize(s) }
+            }
+            WHEN Square q: {
+                st = s->putKey("Square")
+                IF st IS SUCCESS THEN { st = q->serialize(s) }
+            }
+        }
+        IF st IS SUCCESS THEN { st = s->endObject() }
+        IF st IS FAILURE THEN { RETURN (st) }
+        RETURN (s->endObject())
+    }
+
+    MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        STATUS st = source->beginObject()
+        IF st IS FAILURE THEN { RETURN (st) }
+        int64 seen = 0
+        REPEAT {
+            int32 i = 0
+            IF source->nextField(IDENTITY(Drawing)) THEN { i = $= } ELSE { RETURN (FAILURE($!)) }
+            IF i == Fields.END_OF_OBJECT THEN { BREAK }
+            IF i == 0 THEN {
+                IF source->readString() THEN { .label := $= } ELSE { RETURN (Fields.mismatch("Drawing", "label")) }
+            }
+            ELSE IF i == 1 THEN {
+                st = readShape(source, mode)
+                IF st IS FAILURE THEN { RETURN (st) }
+            }
+            ELSE {
+                st = Fields.unknown(source, mode)
+                IF st IS FAILURE THEN { RETURN (st) }
+            }
+            seen = Fields.mark(seen, i)
+        }
+        st = Fields.complete(seen, IDENTITY(Drawing), mode)
+        IF st IS FAILURE THEN { RETURN (st) }
+        RETURN (RESTORE())
+    }
+
+    PRIVATE MODIFY METHOD readShape(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        DataValueBuilder b := CREATE DataValueBuilder()
+        STATUS st = source->read(b)
+        IF st IS FAILURE THEN { RETURN (st) }
+        DataValue tagged := CREATE DataValue()
+        IF b->takeResult() THEN { tagged := $= } ELSE { RETURN (FAILURE($!)) }
+        int64 top = tagged->root()
+        IF tagged->lookupReference(top, "Circle") THEN {
+            int64 inner = $=
+            DataValueReader rd := CREATE DataValueReader(tagged, inner)
+            Circle c := CREATE Circle()
+            st = c->reconstruct(rd, mode)
+            IF st IS FAILURE THEN { RETURN (st) }
+            .shape := c
+            RETURN (SUCCESS)
+        }
+        IF tagged->lookupReference(top, "Square") THEN {
+            int64 inner = $=
+            DataValueReader rd := CREATE DataValueReader(tagged, inner)
+            Square q := CREATE Square()
+            st = q->reconstruct(rd, mode)
+            IF st IS FAILURE THEN { RETURN (st) }
+            .shape := q
+            RETURN (SUCCESS)
+        }
+        RETURN (Fields.mismatch("Drawing", "shape"))
+    }
+}

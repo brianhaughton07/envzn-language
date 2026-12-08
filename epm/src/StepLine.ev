@@ -1,0 +1,45 @@
+// StepLine.ev — the one formatter for epm's progress lines.
+//
+// epm's progress output takes make's form (design §23, T1): two spaces, `[`,
+// the tag left-justified and padded to exactly 7 characters, `] `, then the
+// subject. One place builds that line, so no call site pads a tag by hand and
+// the column cannot drift between commands:
+//
+//     [tool   ] kernel 8.1.5 · epm 0.1.0 · evc 0.8.3646 · evir f4bd86e2 · … · dev · emit cxx
+//     [evc    ] Regex: 4 .ev
+//     [cxx    ] Regex.cpp
+//     [link   ] libRegex.dylib
+//
+// The tags are a closed vocabulary — a new one is a change to this list (and to
+// §23.3's table), never invented at a call site:
+//
+//     tool, evc, cxx, cc, ll, link, current, clean, extern, fetch, install,
+//     lock, remove, package
+//
+// Progress lines only (T5). Refusals, errors, usage and help keep their
+// sentence form and never come through here.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+NAMESPACE StepLine {
+
+    /// `  [<tag padded to 7>] <text>` — make's bracket form.
+    METHOD line(REFERENCE String tag, REFERENCE String text) RETURNS String {
+        RETURN (("  [$1:<7] $2")->format(tag, text))
+    }
+
+    /// The tag for compiling one plan unit, by its language: `c` → `cc`,
+    /// `ll` → `ll`, anything else (`cxx`) → `cxx`. Here rather than at the two
+    /// call sites (`Builder.compileAndLink`, `epm plan`) so a build and a plan
+    /// can never label the same unit differently.
+    METHOD tagForLanguage(REFERENCE String lang) RETURNS (String tag) {
+        tag = "cxx"
+        IF lang->equals("c") THEN { tag = "cc" }
+        ELSE IF lang->equals("ll") THEN { tag = "ll" }
+        RETURN (tag)
+    }
+}

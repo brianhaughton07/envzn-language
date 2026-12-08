@@ -1,0 +1,17 @@
+// diagnostics / src/Plain.ev — a type that does NOT implement Labelled.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Its existence is the point: with only a conforming type, the WHEN arm and
+// the ELSE arm cannot both be shown reachable, and a dispatch that always
+// takes the same branch proves nothing about the dispatch.
+
+MODULE diagnostics
+
+CLASS Plain IMPLEMENTS Cloneable {
+    INIT() { }
+
+    AUTO METHOD clone() { }
+}

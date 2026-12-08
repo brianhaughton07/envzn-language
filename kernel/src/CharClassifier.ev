@@ -1,0 +1,43 @@
+// CharClassifier.ev — character-classification predicates. These are NOT
+// conversions — boolean tests over a char32 code point — so they live in a
+// NAMESPACE of free functions (no instance) rather than a god-singleton.
+// Called as `CharClassifier.isDigit(c)` (lowers to
+// `CharClassifier::isDigit(c)`).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// ASCII fast path: every classifier returns FALSE for code points > 127 by
+// virtue of the ranges below. `char32` is unsigned across [0, 0x10FFFF], so
+// there is no negative-input concern that C's signed-`char` `is*` family has.
+
+MODULE ENVZN
+
+NAMESPACE CharClassifier {
+
+    METHOD isAlpha(char32 c) RETURNS boolean {
+        RETURN (((c >= 'A') AND (c <= 'Z')) OR ((c >= 'a') AND (c <= 'z')))
+    }
+
+    METHOD isDigit(char32 c) RETURNS boolean {
+        RETURN ((c >= '0') AND (c <= '9'))
+    }
+
+    METHOD isAlnum(char32 c) RETURNS boolean {
+        RETURN (isAlpha(c) OR isDigit(c))
+    }
+
+    METHOD isSpace(char32 c) RETURNS boolean {
+        // POSIX `isspace`: space, \t, \n, \v (0x0B), \f (0x0C), \r.
+        RETURN ((c == ' ') OR (c == '\t') OR (c == '\n') OR (c == 0x0B) OR (c == 0x0C) OR (c == '\r'))
+    }
+
+    METHOD isUpper(char32 c) RETURNS boolean {
+        RETURN ((c >= 'A') AND (c <= 'Z'))
+    }
+
+    METHOD isLower(char32 c) RETURNS boolean {
+        RETURN ((c >= 'a') AND (c <= 'z'))
+    }
+}

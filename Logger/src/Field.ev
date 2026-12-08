@@ -1,0 +1,39 @@
+// Field.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// One structured key/value pair. Cloneable so it can be an Array[Field] element.
+CLASS Field IMPLEMENTS Cloneable {
+    String   key
+    LogValue value
+
+    INIT(String fieldKey, LogValue fieldValue) {
+        .key := fieldKey
+        .value := fieldValue
+    }
+
+    METHOD getKey() RETURNS String {
+        RETURN (.key->clone())
+    }
+
+    METHOD renderText() RETURNS String {
+        RETURN (.value->renderText())
+    }
+
+    METHOD renderJson() RETURNS String {
+        RETURN (.value->renderJson())
+    }
+
+    // Hand-written: AUTO clone() needs a zero-arg INIT, which Field's class-typed
+    // `value` field cannot satisfy without a throwaway default.
+    METHOD clone() RETURNS Field {
+        String   kc := .key->clone()
+        LogValue vc := .value->clone()
+        Field    fresh := CREATE Field(kc, vc)
+        RETURN (fresh)
+    }
+}

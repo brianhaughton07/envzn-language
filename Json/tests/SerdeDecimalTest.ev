@@ -1,0 +1,63 @@
+// SerdeDecimalTest.ev — the serdeDecimalSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeDecimalSmoke — serde 3E: the decimal128 (canonical text) cell.
+//
+// Merged into Json/tests from smokes_archived/serdeDecimalSmoke as SerdeDecimalTest.
+
+MODULE JsonTest
+
+CLASS SerdeDecimalTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — decimal128 serialize (canonical text, exact)")
+
+        decimal128 amt = 19.99
+        Money m := CREATE Money("invoice", amt)
+        decimal128 h1 = 0.01
+        decimal128 h2 = -3
+        m->addHistory(h1)
+        m->addHistory(h2)
+
+        String expected = "{\"label\":\"invoice\",\"amount\":\"19.99\",\"history\":[\"0.01\",\"-3\"]}"
+        IF Json::Codec.serialize(m) THEN {
+            String got := $=
+            r->expectString("decimal128 serializes as exact text, arrays too", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — decimal128 reconstruct (parse)")
+
+        IF Json::Codec.parse[Money](expected) THEN {
+            Money q := $=
+            r->expectString("label round-tripped", q->getLabel(), "invoice")
+            r->expectInt("both array elements decoded", q->historyCount(), 2)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip is exact", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Money]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — a non-numeric string is a decode FAILURE")
+
+        IF Json::Codec.parse[Money]("{\"label\":\"x\",\"amount\":\"not-a-number\",\"history\":[]}") THEN {
+            r->fail("bad decimal", "expected a decode FAILURE, got a value")
+        }
+        ELSE {
+            r->pass("a non-numeric amount fails the parse")
+        }
+    }
+}

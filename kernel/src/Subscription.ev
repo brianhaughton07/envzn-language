@@ -1,0 +1,76 @@
+/*
+ Subscription.ev — a scope-bound handle to a MessageBroker subscription.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// A scope-bound handle to a MessageBroker subscription.
+///
+/// Returned by `MessageBroker[T].subscribe(...)`. It holds a SHARED MUTABLE
+/// REFERENCE to its `Channel[T]` — the carve-out (§9.6) that lets the
+/// subscription drive the channel's MODIFY methods (`receive`/`tryReceive`),
+/// sound because `Channel` is a `SHARED CLASS` monitor. Because `Channel`
+/// is shared-eligible (§9.1) the reference is a *strong* (reference-counted)
+/// handle: the subscription co-owns the channel with the MessageBroker's registry.
+///
+/// Lifecycle: scope-bound. When the subscription's declaring scope ends,
+/// CLEANUP closes the channel; the MessageBroker skips closed channels on future
+/// publishes (lazy unsubscribe). The channel is freed when its last owner
+/// drops — so a subscription may outlive the MessageBroker and still drain its
+/// (closed) channel safely; there is no dangling reference.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+CLASS Subscription[T] {
+
+    // Strong (refcounted), aliased-mutable handle to this subscriber's
+    // channel — co-owned with the MessageBroker's registry. The SHARED carve-out
+    // is legal because Channel is a SHARED CLASS (monitor); shared-eligible,
+    // so this lowers to `_ev_shared<Channel>`. Bound once at INIT (retains).
+    SHARED MUTABLE REFERENCE Channel[T] channelRef
+
+
+    INIT(MUTABLE REFERENCE Channel[T] channel) {
+        .channelRef =@ channel
+    }
+
+
+    CLEANUP {
+        // Scope-bound unsubscribe: close the channel so the MessageBroker stops
+        // delivering to it, then drop this subscription's strong share. The
+        // channel is freed once its last owner (this or the MessageBroker) drops.
+        .channelRef->close()
+    }
+
+
+    /// Blocking receive of the next published value. Pipe-XOR: SUCCESS
+    /// yields the value; FAILURE once the channel is closed and drained.
+    MODIFY METHOD receive() RETURNS (T value | STATUS status) {
+        IF .channelRef->receive() THEN {
+            value := $RETURNED
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+
+    /// Non-blocking receive. Pipe-XOR: SUCCESS if a value is buffered;
+    /// FAILURE immediately otherwise. A `WHILE sub->tryReceive() DO { … }`
+    /// loop drains whatever is currently buffered and exits.
+    MODIFY METHOD tryReceive() RETURNS (T value | STATUS status) {
+        IF .channelRef->tryReceive() THEN {
+            value := $RETURNED
+            RETURN (value)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+}

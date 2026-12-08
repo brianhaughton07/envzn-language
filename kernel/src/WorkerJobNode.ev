@@ -1,0 +1,65 @@
+/*
+ WorkerJobNode.ev — internal queue cell for WorkerPool's job buffer.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Internal queue cell for WorkerPool's job buffer.
+///
+/// The storage cell of WorkerPoolCore's singly-linked, owning-forward job
+/// queue. INTERNAL — only WorkerPoolCore names it.
+///
+/// Each user node owns one moved-in `TaskStarter` job. The job is an
+/// interface-typed owned field, moved in via `INIT(TaskStarter)` and
+/// never copied or cloned — exactly the interface-typed move-ownership
+/// unblocked by Bug #119. Because the job is only ever moved, the node
+/// imposes no Cloneable / Shareable requirement on the concrete job class.
+///
+/// Two node flavours (mirrors OwnedListNode):
+///   - Head sentinel — created with INIT(); its `job` stays EMPTY, the
+///     queue's front is always `head.next`.
+///   - User nodes — hold a moved-in job, appended at the tail by
+///     WorkerPoolCore.submit and spliced off the front by processNext.
+///
+/// The forward `next` link is owning + EMPTY-terminated: dropping the head
+/// sentinel cascade-frees the whole queue (any jobs still buffered at
+/// teardown are dropped, never run).
+///
+/// STATUS: V1 Part H.4.1 (2026-05-29). Built to back WorkerPool.
+INTERNAL CLASS WorkerJobNode {
+
+    // The owned job. The head sentinel leaves this EMPTY; user nodes hold
+    // a moved-in TaskStarter. Only ever moved in / dropped — never cloned.
+    TaskStarter job
+
+    // Owning forward link. EMPTY at the tail. Dropping a node cascade-
+    // frees the rest of the queue through this field.
+    WorkerJobNode next
+
+
+    // ── INIT — head sentinel ──────────────────────────────────────
+    INIT() {
+        .job = EMPTY
+        .next = EMPTY
+    }
+
+
+    // ── INIT — user node ──────────────────────────────────────────
+    // A plain `TaskStarter job` transfers ownership in; `.job := job` lowers
+    // to a C++ move of the owning handle (Bug #119), never a copy/clone.
+    INIT(TaskStarter job) {
+        .next = EMPTY
+        .job := job
+    }
+
+
+    CLEANUP {
+        // No-op. The owning `next` field auto-frees the forward chain;
+        // `job` (if present) is dropped with this node.
+    }
+}

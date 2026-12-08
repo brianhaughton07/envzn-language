@@ -1,0 +1,74 @@
+// Logger.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Frontend the application calls. Owns its sink (moved in). The level methods
+// and log() are MODIFY because they drive a MODIFY emit through the sink field.
+// (Child loggers / bound contextual fields — `with()` — are deferred to a later
+// step; for now each call supplies its own Array[Field].)
+FINAL CLASS Logger {
+    String   label
+    LogLevel threshold
+    LogSink  sink
+
+    INIT(String loggerLabel, LogLevel minLevel, LogSink backend) {
+        .label := loggerLabel
+        .threshold = minLevel
+        .sink := backend
+    }
+
+    // Rank ladder for threshold comparison — lives here, the one place that
+    // gates (raw-value enum `.value` is unimplemented; enums aren't Comparable).
+    PRIVATE METHOD levelRank(LogLevel l) RETURNS int32 {
+        IF l == LogLevel.TRACE THEN { RETURN (0) }
+        IF l == LogLevel.DEBUG THEN { RETURN (1) }
+        IF l == LogLevel.INFO  THEN { RETURN (2) }
+        IF l == LogLevel.WARN  THEN { RETURN (3) }
+        IF l == LogLevel.ERROR THEN { RETURN (4) }
+        IF l == LogLevel.FATAL THEN { RETURN (5) }
+        RETURN (6)
+    }
+
+    METHOD isEnabled(LogLevel level) RETURNS boolean {
+        RETURN (levelRank(level) >= levelRank(.threshold))
+    }
+
+    MODIFY METHOD log(LogLevel level, String msg, Array[Field] fields) RETURNS STATUS {
+        IF NOT (isEnabled(level)) THEN {
+            RETURN (SUCCESS)
+        }
+        DateTime now := CREATE DateTime()
+        int64 ms = now->getEpochMs()
+        String lbl := .label->clone()
+        LogRecord rec := CREATE LogRecord(level, msg, lbl, ms, fields)
+        RETURN (.sink->emit(rec))
+    }
+
+    MODIFY METHOD trace(String msg, Array[Field] fields) RETURNS STATUS {
+        RETURN (log(LogLevel.TRACE, msg, fields))
+    }
+
+    MODIFY METHOD debug(String msg, Array[Field] fields) RETURNS STATUS {
+        RETURN (log(LogLevel.DEBUG, msg, fields))
+    }
+
+    MODIFY METHOD info(String msg, Array[Field] fields) RETURNS STATUS {
+        RETURN (log(LogLevel.INFO, msg, fields))
+    }
+
+    MODIFY METHOD warn(String msg, Array[Field] fields) RETURNS STATUS {
+        RETURN (log(LogLevel.WARN, msg, fields))
+    }
+
+    MODIFY METHOD error(String msg, Array[Field] fields) RETURNS STATUS {
+        RETURN (log(LogLevel.ERROR, msg, fields))
+    }
+
+    MODIFY METHOD fatal(String msg, Array[Field] fields) RETURNS STATUS {
+        RETURN (log(LogLevel.FATAL, msg, fields))
+    }
+}

@@ -1,0 +1,1132 @@
+// Builder does not extend System: an executable module may only have one
+// class with METHOD start(). All logging is handled by Main.ev; Builder
+// returns status codes and any captured compiler output via fields.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Builder {
+    String compilerSetting       // from config.compiler: "auto" or explicit path
+    String selfPath              // System->programPath() — where epm itself lives, so the
+                                 // compiler can be found beside it (see the
+                                 // Makefile: epm installs into bin/ next to evc)
+    String lastCompilerOut       // stdout captured from the last compiler invocation
+    String lastCompilerErr       // stderr captured from the last compiler invocation
+    String lastMessage           // one-line human message from the last build step (e.g. "packaged ...")
+    boolean forceBuild           // `--force`: rebuild regardless of what timestamps say
+    boolean noInline             // `--no-inline`: forwarded to the compiler's EMIT
+    boolean quiet                // `--quiet`: forwarded to the compiler's OUTPUT
+    String emit                  // `--emit=cxx|llvm`: which emitter evc renders with
+    String entry                 // `--entry <Class>`: a single file's entry class, or "" (gh #386)
+
+    INIT(REFERENCE String compilerSetting, REFERENCE String selfPath) {
+        .compilerSetting := DUPLICATE compilerSetting
+        .selfPath := DUPLICATE selfPath
+        .lastCompilerOut = ""
+        .lastCompilerErr = ""
+        .lastMessage = ""
+        .forceBuild = FALSE
+        .noInline = FALSE
+        .quiet = FALSE
+        .emit = "cxx"
+        .entry = ""
+    }
+
+    // External-dependency flags for this invocation. See setExternalFlags.
+    INTERNAL String[] extCompiler
+    INTERNAL String[] extLinker
+
+    // The progress lines of the last build (design §23.3), already formatted by
+    // StepLine. A helper never prints, so the steps it took are recorded here
+    // and Main prints them — or carries them back from a worker in a
+    // BuildOutcome, so a parallel transcript stays in member order. Main clears
+    // them before each build so one call's steps never leak into the next.
+    INTERNAL String[] steps
+    CONSTANT int32 MAX_EV_DEPTH = 12
+
+    /// A copy of the step lines recorded since the last `clearSteps`.
+    METHOD stepLines() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .steps.length { out[out.length] := .steps[i]->clone() }
+        RETURN (out)
+    }
+
+    MODIFY METHOD clearSteps() { .steps->clear() }
+
+    PRIVATE MODIFY METHOD addStep(REFERENCE String tag, REFERENCE String text) {
+        .steps[.steps.length] := StepLine.line(tag, text)
+    }
+
+    /// How many `.ev` files lie under `dirPath`, recursively — the N in
+    /// `[evc    ] <Name>: <N> .ev`. An absent folder counts 0. Depth-bounded like
+    /// every other walk in epm, so an odd filesystem cannot spin it.
+    /// Called at depth MAX_EV_DEPTH, it counts `dirPath`'s own files and no subfolder.
+    PRIVATE METHOD countEvFiles(REFERENCE String dirPath, int32 depth) RETURNS (int64 count) {
+        count = 0
+        IF depth > MAX_EV_DEPTH THEN { RETURN (count) }
+        Path d := CREATE(dirPath)
+        IF NOT d->isDirectory() THEN { RETURN (count) }
+        IF d->listFiles() THEN {
+            Array[Path] entries := $=
+            FOR i = 0 UNTIL entries->size() {
+                REFERENCE Path f =@ entries[i]
+                IF f->isDirectory() THEN { count = count + countEvFiles(f->toString(), depth + 1) }
+                ELSE IF f->extension()->equals(".ev") THEN { count = count + 1 }
+            }
+        }
+        RETURN (count)
+    }
+
+    MODIFY METHOD setForce(boolean on) { .forceBuild = on }
+
+    // `--no-inline` changes the code the compiler EMITS, so it belongs beside
+    // the profile rather than beside the compile flags: both are questions the
+    // front half answers, and epm forwards them rather than deciding them.
+    // `run_inline_tests.sh` builds the same module twice, once each way, and
+    // compares the OUTPUT of the two binaries — so it needs a build system that
+    // can ask for a different emit. Before this it could only ask evc directly.
+    MODIFY METHOD setNoInline(boolean on) { .noInline = on }
+
+    /// `--emit=cxx|llvm`, the emitter evc renders the EvIR with (design §19).
+    ///
+    /// Like `--no-inline` it is a question the front half answers, so epm
+    /// forwards it and decides nothing. It is passed to evc explicitly on every
+    /// invocation, never through `EV_EMIT`: an environment variable inherited
+    /// from some other shell would choose the emitter without the build saying so.
+    MODIFY METHOD setEmit(REFERENCE String name) { .emit := name->clone() }
+    MODIFY METHOD setEntry(REFERENCE String name) { .entry := name->clone() }
+
+    /// `--quiet`, forwarded rather than assumed.
+    ///
+    /// epm used to pass `--quiet` to the compiler on every invocation. That is a
+    /// decision about what the DEVELOPER sees, and epm was making it for them:
+    /// `--quiet` suppresses info and warning output, so every warning the
+    /// compiler raised was discarded before anyone could read it — including in
+    /// `run_smokes.sh`, which builds the whole smoke corpus through epm. Errors
+    /// were never affected, which is why this went unnoticed: the builds that
+    /// failed still said why, and the ones that merely warned said nothing.
+    /// Now it is off by default and passed through only when asked for.
+    MODIFY METHOD setQuiet(boolean on) { .quiet = on }
+
+    /// The compiler and linker flags contributed by this target's external
+    /// dependencies, resolved ONCE by `Main` and handed down.
+    ///
+    /// Builder does not resolve them itself for two reasons. It has no view of
+    /// the dependency graph — `Main.buildTarget` owns that — and resolving per
+    /// module would re-run `pkg-config` and the installer query for every module
+    /// in a graph, where the design says once per build.
+    ///
+    /// The set is the UNION over the whole target graph, so a dependency may
+    /// receive a flag only its sibling needed. That is benign and is already how
+    /// manifest `buildFlags` behave, and narrowing it per module would mean
+    /// carrying a separate graph per dependency for no gain anyone can observe.
+    MODIFY METHOD setExternalFlags(REFERENCE String[] compilerFlags, REFERENCE String[] linkerFlags) {
+        FOR i = 0 UNTIL compilerFlags.length { .extCompiler[.extCompiler.length] := compilerFlags[i]->clone() }
+        FOR i = 0 UNTIL linkerFlags.length { .extLinker[.extLinker.length] := linkerFlags[i]->clone() }
+    }
+
+    // Invoke the Envzn compiler on a module folder. Captures out/err into fields.
+    // compilerSetting == "auto" → `python3 evc <module>`
+    // anything else            → `<compilerSetting> <module>`
+    /// Locate the compiler, or return "" — never a guess.
+    ///
+    /// The ladder, in order:
+    ///   1. `EV_COMPILER` — an explicit override always wins.
+    ///   2. **Beside epm itself**, then `bin/evc` walking up from epm's own
+    ///      directory. This is the rule the Makefile states: epm is installed
+    ///      into `bin/` next to the compiler so one directory on `$PATH` gives
+    ///      both. It holds wherever the toolchain lives and does not care where
+    ///      the user's project is.
+    ///   3. The module being built — for an in-repo module when epm was invoked
+    ///      by a bare name carrying no directory.
+    ///   4. `PATH`.
+    ///
+    /// It previously fell back to the BARE STRING "evc" and handed that to
+    /// python3 unchecked, which resolved against the caller's cwd. In this repo
+    /// `bin/` is not on PATH, so every build died with a raw interpreter error
+    /// naming a path nobody wrote:
+    ///     python3: can't open file '/Users/…/Envzn/evc': No such file or directory
+    /// Returning "" instead lets the caller say what actually went wrong.
+    METHOD findCompilerScript(REFERENCE String moduleFolder, REFERENCE String selfPath) RETURNS (String scriptPath) {
+        scriptPath = ""
+        IF (System->getenv("EV_COMPILER")) THEN {
+            String e := $=
+            Path ep := CREATE(e)
+            IF ep->exists() THEN {
+                scriptPath := e->clone()
+                RETURN (scriptPath)
+            }
+        }
+        // EPM'S OWN LOCATION, and this is the rule that matters. `make epm`
+        // installs the binary into `bin/` beside the compiler precisely so that
+        // one directory on $PATH yields both — so `<dir of epm>/evc` is the
+        // toolchain's own answer wherever it was installed.
+        //
+        // An earlier version anchored on the MODULE being built instead. That
+        // works only for a module inside the Envzn tree, which is the opposite of
+        // the point: a user's project lives anywhere, and building one in /tmp
+        // walked up to / and found nothing. Caught on the first command run
+        // outside the repo.
+        IF selfPath->length() > 0 THEN {
+            Path self := CREATE(selfPath)
+            Path selfDir := self->parent()
+            Path beside := selfDir->join("evc")
+            IF beside->exists() THEN {
+                scriptPath := beside->toString()
+                RETURN (scriptPath)
+            }
+            // Dev tree: epm runs from `epm/build/epm`, so the compiler is at
+            // `<root>/bin/evc` a couple of levels up rather than beside it.
+            Path up := selfDir
+            FOR i = 0 UNTIL 6 {
+                Path cand := up->join("bin")->join("evc")
+                IF cand->exists() THEN {
+                    scriptPath := cand->toString()
+                    RETURN (scriptPath)
+                }
+                Path parent := up->parent()
+                IF parent->toString()->equals(up->toString()) THEN { BREAK }
+                up := parent
+            }
+        }
+        // Then the module being built — covers an in-repo module when epm was
+        // invoked by a bare name that carries no directory.
+        Path walk := CREATE(moduleFolder)
+        IF (walk->resolve()) THEN { walk := $= }
+        // Bounded rather than "until the parent stops changing": a fixed ceiling
+        // cannot spin on a filesystem that reports an odd root, and no real tree
+        // is 24 levels below the toolchain root.
+        FOR i = 0 UNTIL 24 {
+            Path cand := walk->join("bin")->join("evc")
+            IF cand->exists() THEN {
+                scriptPath := cand->toString()
+                RETURN (scriptPath)
+            }
+            Path up := walk->parent()
+            IF up->toString()->equals(walk->toString()) THEN { BREAK }
+            walk := up
+        }
+        IF (System->getenv("PATH")) THEN {
+            String pathVar := $=
+            String[] dirs := pathVar->split(":")
+            FOR i = 0 UNTIL dirs.length {
+                String cand := ("$1/evc")->format(dirs[i])
+                Path cp := CREATE(cand)
+                IF cp->exists() THEN {
+                    scriptPath := cand->clone()
+                    RETURN (scriptPath)
+                }
+            }
+        }
+        RETURN (scriptPath)
+    }
+
+    /// A module's C signature catalog, `<module>/build/c-catalog.json`
+    /// (c-signature-catalog-design.md §3). Made only when the file is ABSENT and
+    /// never regenerated otherwise: a developer who adds a FOREIGN BIND deletes
+    /// it and rebuilds. Made BEFORE emit, because the analyzer reads it, and with
+    /// the toolchain's own clang, so it matches the compiler the build uses. The
+    /// toolchain is loaded only when the file is missing — a present catalog
+    /// costs one `exists`. `epm clean` deletes it, so a clean rebuild makes a fresh one. The generator is silent unless clang rejects a name the
+    /// module binds; that text is left in `.lastCompilerErr` for the caller.
+    PRIVATE MODIFY METHOD ensureCatalog(REFERENCE String moduleFolder, REFERENCE String selfPath) RETURNS boolean {
+        .lastCompilerErr := ""
+        Path catalog := CREATE Path(("$1/build/c-catalog.json")->format(moduleFolder))
+        IF catalog->exists() THEN { RETURN (TRUE) }
+        // A module with external-dependencies is made here too, flags or not: the
+        // generator finds an external's headers itself, through the same registry
+        // evbuild reads (`nativeDeps`), so a workspace worker that carries no
+        // external flags still makes a catalog that resolves (2026-12-02; it used
+        // to skip such a module, and evc then had no catalog to read).
+        Toolchain tc := CREATE Toolchain()
+        String evbuild := tc->findEvbuild(selfPath)
+        IF evbuild->length() == 0 THEN {
+            .lastCompilerErr := "epm: cannot find epm/tools/c_catalog.py"
+            RETURN (FALSE)
+        }
+        String noLib = ""
+        IF NOT tc->load(selfPath, "", noLib) THEN {
+            .lastCompilerErr := tc->error()
+            RETURN (FALSE)
+        }
+        Path tools := CREATE Path(evbuild)
+        String[] a
+        a[a.length] := ("CC=$1")->format(tc->ccPath())
+        a[a.length] := "python3"
+        a[a.length] := tools->parent()->join("c_catalog.py")->toString()
+        a[a.length] := moduleFolder->clone()
+        IF .extCompiler.length > 0 THEN {
+            a[a.length] := "--"
+            FOR k = 0 UNTIL .extCompiler.length { a[a.length] := .extCompiler[k]->clone() }
+        }
+        ProcessResult r = Process->run("env", a)
+        .lastCompilerErr := r.err->clone()
+        RETURN (r.exitCode == 0)
+    }
+
+    /// Build a module through the PLAN: `evc --emit-only` for the front half,
+    /// then compile and link from `module_plan.json` + `evbuild`.
+    ///
+    /// Phase 7: this is the DEFAULT path, so the compiler's own compile/link
+    /// half now has no callers left. `EV_EPM_NATIVE_BUILD=0` still selects the
+    /// old delegating `invokeCompiler`, which hands the whole build to evc —
+    /// kept as the oracle this path is diffed against, and as the rollback.
+    MODIFY METHOD buildViaPlan(REFERENCE String moduleFolder, boolean install, boolean optimize, boolean release, boolean force, REFERENCE String selfPath) RETURNS (int32 exitCode) {
+        String script := findCompilerScript(moduleFolder, selfPath)
+        IF script->length() == 0 THEN {
+            .lastCompilerErr := "epm: cannot find the Envzn compiler"
+            exitCode = 127
+            RETURN (exitCode)
+        }
+        // 0. the C signature catalog, when absent — the emit's analyzer reads it.
+        IF NOT ensureCatalog(moduleFolder, selfPath) THEN {
+            exitCode = 1
+            RETURN (exitCode)
+        }
+        String catalogErr := .lastCompilerErr->clone()
+        // Whether evc re-emitted is read from the plan file's mtime, never from
+        // evc's stdout (design §23.3, experiment E33): evc rewrites
+        // module_plan.json only when it emits. Both candidate locations, since a
+        // flat module's plan lands beside its sources.
+        String nestedPlan := ("$1/build/module_plan.json")->format(moduleFolder)
+        String flatPlan := ("$1/module_plan.json")->format(moduleFolder)
+        int64 nestedBefore = mtimeOf(nestedPlan)
+        int64 flatBefore = mtimeOf(flatPlan)
+        // 1. the front half — emit only. The profile reaches EMIT, not just the
+        //    compile line: a prod emit strips non-always_on ASSERT! blocks.
+        String[] a1
+        a1[a1.length] := script->clone()
+        a1[a1.length] := moduleFolder->clone()
+        a1[a1.length] := "--emit-only"
+        a1[a1.length] := "--non-interactive"
+        a1[a1.length] := ("--emit=$1")->format(.emit)
+        IF .quiet THEN { a1[a1.length] := "--quiet" }
+        // `--incremental` asks the compiler to apply the same staleness gate a
+        // full `evc <module>` would. It is NOT re-implemented here: the gate
+        // reads the compiler's OWN sources as an input, so only the compiler can
+        // answer it — a change to the emitter makes every module stale while
+        // nothing in the module tree has a newer timestamp at all. epm's own
+        // checks below are a different question (which OBJECT is stale), which
+        // the compiler never asks because its gate is whole-module.
+        a1[a1.length] := "--incremental"
+        IF force THEN { a1[a1.length] := "--force" }
+        IF .noInline THEN { a1[a1.length] := "--no-inline" }
+        // TWO facts, not one. `-prod` is the emit POSTURE — it strips
+        // non-always_on ASSERT and selects the `WHEN Build IS RELEASE` arm — and
+        // `--optimize` is the compile flags. A test corpus wants the second
+        // without the first: optimised code, assertions still live. Conflating
+        // them is why adding `--prod` to the harnesses silently removed 2 of 7
+        // assert sites from every smoke. (2026-09-04.)
+        IF release THEN { a1[a1.length] := "-prod" }
+        ELSE IF optimize THEN { a1[a1.length] := "--optimize" }
+        ProcessResult r1 = Process->run("python3", a1)
+        .lastCompilerOut := r1.out->clone()
+        .lastCompilerErr := ("$1$2")->format(catalogErr, r1.err)
+        IF r1.exitCode != 0 THEN {
+            exitCode = r1.exitCode
+            RETURN (exitCode)
+        }
+
+        // 2. the back half — from the plan.
+        String outDir := ("$1/build")->format(moduleFolder)
+        Path probe := CREATE Path(("$1/module_plan.json")->format(outDir))
+        IF NOT probe->exists() THEN { outDir := moduleFolder->clone() }
+        BuildPlan plan := CREATE BuildPlan()
+        IF NOT plan->load(outDir) THEN {
+            .lastCompilerErr := ("epm: no module_plan.json under $1")->format(moduleFolder)
+            exitCode = 1
+            RETURN (exitCode)
+        }
+        // The plan that was loaded is the one compared: absent → present counts
+        // as a change, because -1 differs from any real time.
+        int64 planBefore = flatBefore
+        String planUsed := flatPlan->clone()
+        IF outDir->equals(("$1/build")->format(moduleFolder)) THEN {
+            planBefore = nestedBefore
+            planUsed := nestedPlan->clone()
+        }
+        IF mtimeOf(planUsed) != planBefore THEN {
+            // The standard layout keeps sources in src/; a flat module (a
+            // `tests/` folder, the older layout) keeps them beside its manifest,
+            // where its build/ is a sibling, so only that folder's own files count.
+            String srcDir := ("$1/src")->format(moduleFolder)
+            Path srcPath := CREATE Path(srcDir)
+            int64 evCount = 0
+            IF srcPath->isDirectory() THEN { evCount = countEvFiles(srcDir, 0) }
+            ELSE { evCount = countEvFiles(moduleFolder, MAX_EV_DEPTH) }
+            addStep("evc", ("$1$: $2 .ev")->format(plan->name(), evCount))
+        }
+        exitCode = compileAndLink(plan, install, optimize, force, selfPath)
+        RETURN (exitCode)
+    }
+
+    /// Build ONE `.ev` FILE — `evc --single`, then this toolchain.
+    ///
+    /// The compiler emits the C++ and publishes a plan; everything after that is
+    /// the same path a module takes. Single mode used to do its own compile and
+    /// link, composing a clang line from the compiler's own `_CXX`,
+    /// `_BASE_CXXFLAGS` and kernel paths — so it was the one entry point a build
+    /// system could not drive, and the one place a flag could differ from every
+    /// other build without anything noticing.
+    ///
+    /// It also linked with no `-o`, which is why a stray `a.out` appears in
+    /// whatever directory the compiler ran from. The plan names the output.
+    ///
+    /// When `--single` emits `.ll` instead of `.cpp`, nothing here changes: the
+    /// unit's `lang` becomes "ll" and `compilePrefix` already has that arm.
+    MODIFY METHOD buildSingleFile(REFERENCE String evPath, boolean prod, REFERENCE String selfPath) RETURNS (int32 exitCode) {
+        String script := findCompilerScript(evPath, selfPath)
+        IF script->length() == 0 THEN {
+            .lastCompilerErr := "epm: cannot find the Envzn compiler"
+            exitCode = 127
+            RETURN (exitCode)
+        }
+        String[] a1
+        // The same mtime signal as a module's (E33), on the plan `--single`
+        // writes beside the file.
+        Path ev := CREATE Path(evPath)
+        String planPath := ("$1/$2.plan.json")->format(ev->parent()->toString(), ev->stem())
+        int64 planBefore = mtimeOf(planPath)
+        a1[a1.length] := script->clone()
+        a1[a1.length] := "--single"
+        a1[a1.length] := evPath->clone()
+        a1[a1.length] := "--emit-only"
+        a1[a1.length] := "--non-interactive"
+        a1[a1.length] := ("--emit=$1")->format(.emit)
+        // A single file is an executable only when its entry class is named (gh #386).
+        IF .entry->length() > 0 THEN {
+            a1[a1.length] := "--entry"
+            a1[a1.length] := .entry->clone()
+        }
+        IF .quiet THEN { a1[a1.length] := "--quiet" }
+        IF prod THEN { a1[a1.length] := "-prod" }
+        ProcessResult r1 = Process->run("python3", a1)
+        .lastCompilerOut := r1.out->clone()
+        .lastCompilerErr := r1.err->clone()
+        IF r1.exitCode != 0 THEN {
+            exitCode = r1.exitCode
+            RETURN (exitCode)
+        }
+        IF mtimeOf(planPath) != planBefore THEN {
+            addStep("evc", ("$1$: 1 .ev")->format(ev->stem()))
+        }
+
+        BuildPlan plan := CREATE BuildPlan()
+        IF NOT plan->loadFile(planPath) THEN {
+            .lastCompilerErr := ("epm: no plan at $1")->format(planPath)
+            exitCode = 1
+            RETURN (exitCode)
+        }
+        // Never stages: a single file is not a module and has no interface for
+        // anything to resolve against.
+        exitCode = compileAndLink(plan, FALSE, prod, .forceBuild, selfPath)
+        RETURN (exitCode)
+    }
+
+    /// The link argv for `plan`: THE one composition, called by `compileAndLink`,
+    /// by `Main.runPlan` (so `epm plan` shows exactly what `epm build` runs) and by
+    /// the package relink (design §6.3, step 1b.5). It used to be written twice,
+    /// and `epm/CLAUDE.md` warned that the two had to change together.
+    ///
+    /// Driver, `-shared` + soname or the main-thread stack, the objects, `-o`, the
+    /// plan's link arguments, the manifest's linker flags, the external
+    /// libraries' (`externalLinker`), the pinned linker, then `extraArgs`.
+    /// `relocatable` (a package, §6.3) leaves out every `-Wl,-rpath,…` those carry,
+    /// so the build machine's absolute paths stay behind; the caller puts the
+    /// relative rpath in `extraArgs`. Policy from the toolchain, facts from the
+    /// plan: epm constructs no flag here but `--ld-path`, as it always has.
+    METHOD linkCommand(REFERENCE Toolchain tc, REFERENCE BuildPlan plan, REFERENCE String[] externalLinker,
+                       REFERENCE String[] extraArgs, boolean relocatable) RETURNS String[] {
+        String[] link
+        link[link.length] := tc->cxxPath()
+        IF plan->targetKind()->equals("shared_library") THEN {
+            link[link.length] := "-shared"
+            String[] sn := tc->sonameArgsResolved()
+            FOR k = 0 UNTIL sn.length { link[link.length] := sn[k]->clone() }
+        }
+        // M5.D: an executable's main-thread stack size, in the platform's spelling.
+        IF plan->targetKind()->equals("executable") THEN {
+            String[] ms := tc->mainStackArgsResolved()
+            FOR k = 0 UNTIL ms.length { link[link.length] := ms[k]->clone() }
+        }
+        int64 i = 0
+        WHILE i < plan->unitCount() DO {
+            IF plan->unitAt(i) THEN {
+                BuildUnit u := $=
+                link[link.length] := u->objectPath()
+            }
+            i = i + 1
+        }
+        link[link.length] := "-o"
+        link[link.length] := plan->outputPath()
+        String[] la := plan->linkArgs()
+        appendLinkArgs(link, la, relocatable)
+        String[] mfl := plan->manifestLinkerFlags()
+        appendLinkArgs(link, mfl, relocatable)
+        appendLinkArgs(link, externalLinker, relocatable)
+        IF tc->ldPath()->length() > 0 THEN {
+            link[link.length] := ("--ld-path=$1")->format(tc->ldPath())
+        }
+        FOR k = 0 UNTIL extraArgs.length { link[link.length] := extraArgs[k]->clone() }
+        RETURN (link)
+    }
+
+    /// Appends args to link, without the rpaths when relocatable.
+    METHOD appendLinkArgs(MUTABLE REFERENCE String[] link, REFERENCE String[] args, boolean relocatable) {
+        FOR k = 0 UNTIL args.length {
+            boolean rpath = args[k]->startsWith("-Wl,-rpath,")
+            IF NOT (relocatable AND rpath) THEN { link[link.length] := args[k]->clone() }
+        }
+    }
+
+    /// Compile and link one loaded plan. The BACK HALF, shared.
+    ///
+    /// A module and a `--single` file differ only in how their plan is produced:
+    /// `evc <folder> --emit-only` versus `evc --single <file> --emit-only`, and
+    /// where the plan lands. From here down they are the same object — units,
+    /// include paths, link arguments, an output — which is the point of the plan
+    /// being a description rather than a procedure. Sharing this is not a tidy-up:
+    /// two copies would be two places for the flag order to drift, and the whole
+    /// invariant is that argv is composed once.
+    /// `optimize`, not `prod`: this half never emits, so posture cannot reach it.
+    /// It selects the toolchain profile — -O3 -march=native versus -g — and
+    /// nothing else.
+    MODIFY METHOD compileAndLink(REFERENCE BuildPlan plan, boolean install, boolean optimize,
+                                 boolean force, REFERENCE String selfPath) RETURNS (int32 exitCode) {
+        Toolchain tc := CREATE Toolchain()
+        // The TOOLCHAIN profile follows optimisation, not posture: `prod` here
+        // means -O3 -march=native on the compile line and nothing about emit.
+        String wantProfile = "dev"
+        IF optimize THEN { wantProfile := "prod" }
+        String libName := plan->name()
+        tc->wantMainStack(plan->threadStackBytes())
+        IF NOT tc->load(selfPath, wantProfile, libName) THEN {
+            .lastCompilerErr := tc->error()
+            exitCode = 1
+            RETURN (exitCode)
+        }
+        // The driver has to EXIST before anything is worth attempting. A missing
+        // one is E9023, and reporting it here — once, by name — beats letting
+        // every unit fail in turn with whatever the OS says about exec.
+        // A non-absolute driver is left alone: it resolves through PATH, which
+        // this cannot answer, and guessing would report a false E9023.
+        String[] probe := tc->compilePrefix("cxx")
+        IF probe.length > 0 THEN {
+            REFERENCE String driver =@ probe[0]
+            IF driver->startsWith("/") THEN {
+                Path dp := CREATE Path(driver)
+                IF NOT dp->exists() THEN {
+                    reportToolMissing(plan, driver)
+                    exitCode = 1
+                    RETURN (exitCode)
+                }
+            }
+        }
+        String[] inc := plan->includeFlags()
+        String[] mfc := plan->manifestCompilerFlags()
+        boolean anyCompiled = FALSE
+        int64 i = 0
+        WHILE i < plan->unitCount() DO {
+            IF plan->unitAt(i) THEN {
+                BuildUnit u := $=
+                IF force OR unitIsStale(u) THEN {
+                    anyCompiled = TRUE
+                    String[] cmd := tc->compilePrefix(u->language())
+                    FOR k = 0 UNTIL inc.length { cmd[cmd.length] := inc[k]->clone() }
+                    FOR k = 0 UNTIL mfc.length { cmd[cmd.length] := mfc[k]->clone() }
+                    // External dependencies, after the manifest's own flags so a
+                    // module can still override with the escape hatch. Applied to
+                    // EVERY unit including native C ones, which is what carries a
+                    // vendored package's defines into its own `.c`.
+                    FOR k = 0 UNTIL .extCompiler.length { cmd[cmd.length] := .extCompiler[k]->clone() }
+                    cmd[cmd.length] := u->sourcePath()
+                    cmd[cmd.length] := "-o"
+                    cmd[cmd.length] := u->objectPath()
+                    IF NOT runProcess(cmd) THEN {
+                        reportCompileFailure(plan, u->sourcePath())
+                        exitCode = 1
+                        RETURN (exitCode)
+                    }
+                    Path srcPath := CREATE Path(u->sourcePath())
+                    addStep(StepLine.tagForLanguage(u->language()), srcPath->basename())
+                }
+            }
+            i = i + 1
+        }
+        // Relinking is not free (the kernel dylib is ~4 MB of symbols), and an
+        // output newer than every object it was made from is by definition
+        // current. `anyCompiled` alone is not the test: a link that FAILED last
+        // time leaves objects current and no output at all, so the output's own
+        // existence has to be part of the question.
+        IF (NOT force) AND (NOT anyCompiled) AND outputIsCurrent(plan, install) THEN {
+            IF install THEN {
+                IF NOT stageArtifacts(plan) THEN {
+                    exitCode = 1
+                    RETURN (exitCode)
+                }
+            }
+            exitCode = 0
+            RETURN (exitCode)
+        }
+        // A class-definition-only `--single` file has no entry point, so there is
+        // nothing to link: the OBJECT is the artifact, and the plan says so with
+        // `target: "object"`. Falling through to the executable branch made the
+        // link `clang++ Widget.o -o Widget.o` — which fails on a missing `_main`
+        // AND truncates the object it was given, so the one real output of the
+        // build was destroyed by the step that had no work to do.
+        IF plan->targetKind()->equals("object") THEN {
+            IF install THEN {
+                IF NOT stageArtifacts(plan) THEN {
+                    exitCode = 1
+                    RETURN (exitCode)
+                }
+            }
+            exitCode = 0
+            RETURN (exitCode)
+        }
+        String[] noExtra
+        String[] link := linkCommand(tc, plan, .extLinker, noExtra, FALSE)
+        IF NOT runProcess(link) THEN {
+            // The LINK step raises E9028 too. It is the same code for the same
+            // reason the compiler used both: what failed is clang rejecting what
+            // this build produced, and a linker error rarely carries a `.ev`
+            // location — so the fallback names the artifact being linked.
+            reportCompileFailure(plan, plan->outputPath())
+            exitCode = 1
+            RETURN (exitCode)
+        }
+        Path outPath := CREATE Path(plan->outputPath())
+        addStep("link", outPath->basename())
+
+        // 3. staging. A library that is never copied into `lib/` cannot be
+        //    linked by the next module in the chain — and the failure is not a
+        //    link error, it is a SUCCESSFUL link against whatever an earlier
+        //    build left there. So this is not an optional last step; it is the
+        //    half that makes a dependency graph mean anything.
+        //
+        //    The pair list is the compiler's, published in the plan. It is not
+        //    reconstructed here from the module name plus a set of extensions,
+        //    for the same reason `output` is not: reconstructing it is the flag
+        //    construction the plan exists to remove, and the two lists drifting
+        //    apart is silent.
+        IF install THEN {
+            IF NOT stageArtifacts(plan) THEN {
+                exitCode = 1
+                RETURN (exitCode)
+            }
+        }
+        exitCode = 0
+        RETURN (exitCode)
+    }
+
+    /// Modification time of `p`, or -1 when it does not exist.
+    ///
+    /// -1 rather than 0 or a STATUS because every comparison below wants the
+    /// same answer for a missing file: it loses. A missing TARGET is older than
+    /// any input (so rebuild); a missing INPUT is older than any target (so it
+    /// cannot, by itself, force one) — and a genuinely missing input surfaces at
+    /// the compile step with the compiler's own message, which is better than
+    /// anything this could say.
+    PRIVATE METHOD mtimeOf(REFERENCE String path) RETURNS int64 {
+        Path p := CREATE Path(path)
+        IF NOT p->exists() THEN { RETURN (0 - 1) }
+        IF (p->modifiedAt()) THEN {
+            int64 got = $=
+            RETURN (got)
+        }
+        RETURN (0 - 1)
+    }
+
+    /// Does this unit need recompiling?
+    ///
+    /// Stale when the object is missing, older than its source, or older than
+    /// ANY header the last compile actually read. The header set comes from the
+    /// `-MMD` depfile beside the object, not from a guess: a unit's real header
+    /// closure is only knowable after the preprocessor has run, and this is
+    /// exactly the case that makes a timestamp check unsound without it —
+    /// editing a kernel header changes no `.cpp`, so source-vs-object alone
+    /// reports every object current and the link mixes stale code with a new
+    /// interface. No error, wrong binary.
+    ///
+    /// A missing depfile means STALE, not clean: the only ways to have no
+    /// depfile are never having compiled, or having compiled before `-MMD` was
+    /// on, and both want a rebuild.
+    PRIVATE METHOD unitIsStale(REFERENCE BuildUnit u) RETURNS boolean {
+        int64 objAt := mtimeOf(u->objectPath())
+        IF objAt < 0 THEN { RETURN (TRUE) }
+        IF mtimeOf(u->sourcePath()) > objAt THEN { RETURN (TRUE) }
+
+        // An LLVM IR unit has no include graph, so clang writes no depfile for
+        // it — correctly. But "no depfile" means STALE below, which would have
+        // recompiled every .ll on every build forever: a silent, permanent loss
+        // of incrementality on exactly the units the LLVM emitter will add.
+        // Source-versus-object IS the whole question for a unit whose only
+        // prerequisite is itself.
+        IF u->language()->equals("ll") THEN { RETURN (FALSE) }
+
+        String dep := depfilePathFor(u->objectPath())
+        Path dp := CREATE Path(dep)
+        IF NOT dp->exists() THEN { RETURN (TRUE) }
+        String[] headers := depfileInputs(dp->readText())
+        FOR k = 0 UNTIL headers.length {
+            IF mtimeOf(headers[k]) > objAt THEN { RETURN (TRUE) }
+        }
+        RETURN (FALSE)
+    }
+
+    /// `<obj>.d` for `<obj>.o` — the name clang chose, not one invented here.
+    /// With `-c -o foo.o -MMD` the depfile is `foo.d` beside the object, so the
+    /// rule is "swap the final extension" and nothing more.
+    PRIVATE METHOD depfilePathFor(REFERENCE String objPath) RETURNS String {
+        Path o := CREATE Path(objPath)
+        Path d := o->withExtension("d")
+        RETURN (d->toString())
+    }
+
+    /// The prerequisite paths out of a make-syntax depfile.
+    ///
+    /// The shape clang writes is one rule: a target, a colon, then the
+    /// prerequisites, folded across lines with a trailing backslash. Everything
+    /// up to and including the FIRST colon is the target and is dropped.
+    ///
+    /// Scanned a character at a time rather than split on whitespace, because
+    /// make's one quoting rule here is a backslash-escaped space inside a path,
+    /// and a split cannot see it. A path with a space in it is not exotic on
+    /// macOS — `~/Library/Application Support` is one — and getting it wrong
+    /// yields two nonexistent prerequisites, both of which read as "missing", so
+    /// the unit silently never goes stale again.
+    PRIVATE METHOD depfileInputs(REFERENCE String text) RETURNS String[] {
+        String[] out
+        int64 n := text->length()
+        int64 i = 0
+        boolean seenColon = FALSE
+        WHILE (i < n) AND (NOT seenColon) DO {
+            IF text[i] == ':' THEN { seenColon = TRUE }
+            i = i + 1
+        }
+        IF NOT seenColon THEN { RETURN (out) }
+
+        DynamicString tok := CREATE DynamicString()
+        WHILE i < n DO {
+            char32 c := text[i]
+            IF c == '\\' THEN {
+                // A backslash escapes the next character: a space belongs to the
+                // path, a newline is the line fold and separates nothing.
+                IF (i + 1) < n THEN {
+                    IF text[i + 1] == ' ' THEN {
+                        $? := tok->append(' ')
+                        i = i + 2
+                        CONTINUE
+                    }
+                }
+                i = i + 1
+                CONTINUE
+            }
+            IF (c == ' ') OR (c == '\t') OR (c == '\n') OR (c == '\r') THEN {
+                IF tok->length() > 0 THEN {
+                    out[out.length] := tok->toString()
+                    tok := CREATE DynamicString()
+                }
+                i = i + 1
+                CONTINUE
+            }
+            $? := tok->append(c)
+            i = i + 1
+        }
+        IF tok->length() > 0 THEN { out[out.length] := tok->toString() }
+        RETURN (out)
+    }
+
+    /// Is the linked artifact newer than every object that goes into it?
+    ///
+    /// Also FALSE when a staged copy is missing or older than what it was copied
+    /// from — staging is part of "this module is built", and a `lib/` that has
+    /// been wiped must not read as current just because the build tree survived.
+    ///
+    /// `install` says whether THIS build stages. The staged copies are only part
+    /// of the question when it does: the compiler still lists a stage pair for
+    /// an executable (`Json/tests/JsonTest → bin/JsonTest`), but epm never stages
+    /// an executable (Main.buildTarget stages shared libraries only), so the
+    /// destination never exists and a current test binary was relinked on every
+    /// build. That stayed invisible until the step lines printed `[link]` for it
+    /// (2026-11-12).
+    PRIVATE METHOD outputIsCurrent(REFERENCE BuildPlan plan, boolean install) RETURNS boolean {
+        int64 outAt := mtimeOf(plan->outputPath())
+        IF outAt < 0 THEN { RETURN (FALSE) }
+        int64 i = 0
+        WHILE i < plan->unitCount() DO {
+            IF plan->unitAt(i) THEN {
+                BuildUnit u := $=
+                IF mtimeOf(u->objectPath()) > outAt THEN { RETURN (FALSE) }
+            }
+            i = i + 1
+        }
+        IF NOT install THEN { RETURN (TRUE) }
+        i = 0
+        WHILE i < plan->stagePairCount() DO {
+            IF plan->stageSourceAt(i) THEN {
+                String src := $=
+                IF plan->stageDestAt(i) THEN {
+                    String dst := $=
+                    // A MISSING SOURCE is stale, not "skip it". Every entry
+                    // here is something the build said it would produce — the
+                    // `.evir` body face above all, which is emitted on every
+                    // build and staged for consumers. Skipping an absent one
+                    // meant a deleted `.evir` left every layer content: evc
+                    // called the module current, epm passed over a file it
+                    // could not see, and the gap surfaced only when something
+                    // downstream tried to read it.
+                    //
+                    // This converges because evc runs FIRST and now counts the
+                    // `.evir` among its own targets, so a missing one is
+                    // regenerated before this check ever sees it. The stage
+                    // list is also restricted to shared libraries now, so it no
+                    // longer names an executable's non-existent dylib — which
+                    // is precisely the entry that would have made this loop.
+                    IF mtimeOf(src) < 0 THEN { RETURN (FALSE) }
+                    IF mtimeOf(dst) < mtimeOf(src) THEN { RETURN (FALSE) }
+                }
+            }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// Turn a clang failure back into an Envzn location.
+    ///
+    /// The emitted C++ carries `#line` directives back to the `.ev` it came
+    /// from, so clang's own diagnostics already name the Envzn file and line —
+    /// but only inside a wall of C++ template text. Without this the developer
+    /// gets raw clang output about generated code they did not write, which is
+    /// the single biggest regression in moving the compile step out of evc.
+    ///
+    /// Warnings and notes are skipped on purpose: the wanted location is the one
+    /// that broke the build, not a warning that happened to fire earlier.
+    PRIVATE MODIFY METHOD reportCompileFailure(REFERENCE BuildPlan plan, REFERENCE String src) {
+        // The `.ev` location, recovered from clang's own diagnostic. The emitted
+        // C++ carries `#line` directives back to the source it came from, so
+        // clang already names the file and line — the work here is finding that
+        // line among the C++ template text and keeping the FIRST one, which is
+        // what broke the build.
+        String where := ""
+        String[] lines := .lastCompilerErr->split("\n")
+        FOR i = 0 UNTIL lines.length {
+            REFERENCE String ln =@ lines[i]
+            IF NOT ln->contains(".ev:") THEN { CONTINUE }
+            IF (NOT ln->contains(": error:")) AND (NOT ln->contains(": fatal error:")) THEN { CONTINUE }
+            // Keep ONLY `file:line:col`. Everything from `: error:` on is
+            // clang's own message, which is already printed below in full —
+            // the CES `at` line is a LOCATION, and pasting a sentence into it
+            // makes it stop being one.
+            where := ln->trim()
+            String errLit := ": error:"
+            char32[] errN := errLit->view(0, errLit->length())->copy()
+            IF where->view(0, where->length())->find(errN) THEN {
+                int64 cut := $=
+                where := where->substring(0, cut)
+            }
+            ELSE {
+                String fatalLit := ": fatal error:"
+                char32[] fatalN := fatalLit->view(0, fatalLit->length())->copy()
+                IF where->view(0, where->length())->find(fatalN) THEN {
+                    int64 cut2 := $=
+                    where := where->substring(0, cut2)
+                }
+            }
+            BREAK
+        }
+        IF where->length() == 0 THEN { where := ("$1:0:0")->format(src) }
+        reportPlanDiagnostic(plan, "9028", where, src)
+    }
+
+    /// The compiler driver named in the plan is not there.
+    ///
+    /// E9023 (`module:clang-not-found`). Like E9028 this used to be raised by
+    /// the compiler, from the compile step that left in phase 7 — and unlike
+    /// E9028 nothing noticed it had become un-fireable, because it has no
+    /// battery case. Checked BEFORE the first compile rather than inferred from
+    /// a failure afterwards: a missing driver and a rejected translation unit
+    /// are different problems and deserve different reports.
+    PRIVATE MODIFY METHOD reportToolMissing(REFERENCE BuildPlan plan, REFERENCE String tool) {
+        reportPlanDiagnostic(plan, "9023", tool, tool)
+    }
+
+    /// Report E9028 in the CES protocol — a code, a location, a remedy and a
+    /// constitution reference.
+    ///
+    /// This diagnostic used to be raised by the compiler, from the compile and
+    /// link steps that phase 7 moved out. The code moved with them: whoever runs
+    /// clang is who can see clang fail. What it SAYS did not move — the text
+    /// comes from `plan.diagnostics`, which the compiler renders out of its own
+    /// catalog, so there is still exactly one definition of E9028 and epm cannot
+    /// drift from it. (envzn-internals#264.)
+    ///
+    /// A plan without the block — an older one, written before this shipped —
+    /// leaves the bare clang line rather than inventing a report. Degrading is
+    /// the right failure here: a fabricated diagnostic is worse than a missing
+    /// one, because the battery verdicts on the code appearing in the output.
+    PRIVATE MODIFY METHOD reportPlanDiagnostic(REFERENCE BuildPlan plan, REFERENCE String code,
+                                               REFERENCE String where, REFERENCE String src) {
+        int64 ix := plan->diagnosticIndex(code)
+        IF ix < 0 THEN {
+            .lastMessage := ("$1")->format(where)
+            RETURN
+        }
+        Stdio->printline("")
+        // The separator is an ARGUMENT, not a literal `: ` in the template. A
+        // colon directly after `$N` opens a FORMAT SPEC (`"#$1:0>6X"`), so
+        // `"$2: $3"` parses as `$2` with a spec and the colon never reaches the
+        // output — which is exactly how this line lost its separator once.
+        String sep := ": "
+        Stdio->printline(("error [E$1] $2$3$4")->format(code,
+                                                       plan->diagCategory(ix),
+                                                       sep,
+                                                       plan->diagMessage(ix)))
+        Stdio->printline(("  at $1")->format(where))
+        IF plan->diagExample(ix)->length() > 0 THEN {
+            Stdio->printline("")
+            Stdio->printline(("  Example:    $1")->format(plan->diagExample(ix)))
+        }
+        IF plan->diagCorrected(ix)->length() > 0 THEN {
+            Stdio->printline(("  Corrected:  $1")->format(plan->diagCorrected(ix)))
+        }
+        IF plan->diagSee(ix)->length() > 0 THEN {
+            Stdio->printline(("  See: $1")->format(plan->diagSee(ix)))
+        }
+        .lastMessage := ("E$1 $2")->format(code, src)
+    }
+
+    /// Copy every published `[src, dst]` pair into the toolchain's `lib/`.
+    ///
+    /// `cp -p`, not `cp`: the compiler's own `--install` uses `shutil.copy2`,
+    /// which preserves the modification time, and a staged interface's mtime is
+    /// exactly what a dependent module's staleness check reads. Dropping `-p`
+    /// would stamp every staged file `now`, so every consumer would look stale
+    /// after any build of anything — the two paths must agree on this or
+    /// incrementality behaves differently depending on who built the dependency.
+    PRIVATE MODIFY METHOD stageArtifacts(REFERENCE BuildPlan plan) RETURNS boolean {
+        int64 i = 0
+        WHILE i < plan->stagePairCount() DO {
+            IF plan->stageSourceAt(i) THEN {
+                String src := $=
+                IF plan->stageDestAt(i) THEN {
+                    String dst := $=
+                    Path sp := CREATE Path(src)
+                    // A module with no FOREIGN block emits no `.evir` sidecar in
+                    // some configurations; a missing source is skipped rather
+                    // than failed, which is what `--install` does too.
+                    IF sp->exists() THEN {
+                        // COPY BESIDE, THEN RENAME — never copy over. `cp` onto an
+                        // existing file rewrites it IN PLACE, and a process that
+                        // has that library loaded sees its pages change under it.
+                        // epm is linked against the libraries it stages, so
+                        // `epm build test` in Networking rebuilt libNetworking,
+                        // overwrote the copy epm itself had mapped, and died at
+                        // exit inside glibc's _dl_fini, calling Networking's
+                        // destructors from the rewritten file (Ubuntu 26.04,
+                        // 2026-10-08). A rename gives `dst` a NEW file: the
+                        // running process keeps the old one intact, the next one
+                        // loads the new one. The temp sits in the destination
+                        // directory so the rename never crosses a filesystem.
+                        //
+                        // THE TEMP NAME CARRIES THE PID. It was `<dst>.epm-tmp`
+                        // for every process, so two builds staging the same
+                        // dependency at once (`run_smokes.sh` runs eight, and
+                        // every smoke stages evTest) shared ONE temp: A copied,
+                        // B copied over it, A renamed it away, and B's `mv`
+                        // failed with ENOENT — "dependency 'evTest' failed".
+                        // A process ID is unique among the processes alive at
+                        // the same moment, which is exactly the set that can
+                        // collide; the rename itself is atomic, so the last
+                        // writer wins with a whole file.
+                        String tmp := ("$1.$2.epm-tmp")->format(dst, Process->id())
+                        String[] cp
+                        cp[cp.length] := "cp"
+                        cp[cp.length] := "-p"
+                        cp[cp.length] := src->clone()
+                        cp[cp.length] := tmp->clone()
+                        IF NOT runProcess(cp) THEN { RETURN (FALSE) }
+                        String[] mv
+                        mv[mv.length] := "mv"
+                        mv[mv.length] := "-f"
+                        mv[mv.length] := tmp->clone()
+                        mv[mv.length] := dst->clone()
+                        IF NOT runProcess(mv) THEN { RETURN (FALSE) }
+                        // RE-SIGN AN EXECUTABLE AFTER THE COPY. On Apple silicon
+                        // a Mach-O needs a valid signature to run, and the ad-hoc
+                        // one the linker applies does not survive `cp` — the
+                        // copy is killed with SIGKILL and no message, which
+                        // reads as "the tool is broken" rather than "the tool is
+                        // unsigned". The Makefile has carried this step for
+                        // `bin/epm` all along; staging an executable from here
+                        // has to carry it too or the two paths install the same
+                        // binary and only one of them runs.
+                        IF src->equals(plan->outputPath()) THEN {
+                            IF NOT plan->targetKind()->equals("shared_library") THEN {
+                                String[] sign
+                                sign[sign.length] := "codesign"
+                                sign[sign.length] := "-s"
+                                sign[sign.length] := "-"
+                                sign[sign.length] := "-f"
+                                sign[sign.length] := dst->clone()
+                                // Best effort: a platform without codesign is
+                                // one where the signature was never required.
+                                $? := runProcess(sign)
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// Run one composed step. The argv LIST goes straight to Process->run, never
+    /// a joined string, so no quoting rule is load-bearing.
+    MODIFY METHOD runProcess(REFERENCE String[] cmd) RETURNS boolean {
+        IF cmd.length == 0 THEN { RETURN (FALSE) }
+        String exe := cmd[0]->clone()
+        String[] args
+        FOR i = 1 UNTIL cmd.length { args[args.length] := cmd[i]->clone() }
+        ProcessResult r = Process->run(exe, args)
+        IF r.err->length() > 0 THEN { .lastCompilerErr := r.err->clone() }
+        IF r.out->length() > 0 THEN { .lastCompilerOut := r.out->clone() }
+        RETURN (r.exitCode == 0)
+    }
+
+    MODIFY METHOD invokeCompiler(REFERENCE String moduleFolder, boolean install, boolean optimize, boolean release) RETURNS (int32 exitCode) {
+        // Phase 7: the PLAN path is the default. The corpora have run on it, so
+        // the question is no longer whether it works but whether anything still
+        // needs the old one — and `EV_EPM_NATIVE_BUILD=0` answers that, selecting
+        // delegation for one build without a rebuild of epm. It stays for two
+        // reasons: it is the oracle this path is diffed against (same module,
+        // both builders, one profile, byte-identical object), and it is the
+        // rollback if a corpus finds a gap. `=1` still names the plan path, so
+        // anything that opted in early keeps working.
+        boolean delegate = FALSE
+        IF (System->getenv("EV_EPM_NATIVE_BUILD")) THEN {
+            String flag := $=
+            IF flag->equals("0") THEN { delegate = TRUE }
+        }
+        IF NOT delegate THEN {
+            exitCode = buildViaPlan(moduleFolder, install, optimize, release, .forceBuild, .selfPath)
+            RETURN (exitCode)
+        }
+        String cmd = ""
+        String[] args
+        IF .compilerSetting->equals("auto") THEN {
+            String script := findCompilerScript(moduleFolder, .selfPath)
+            IF script->length() == 0 THEN {
+                .lastCompilerErr := ("epm: cannot find the Envzn compiler. Tried $$EV_COMPILER, then evc beside epm ($1), then bin/evc up from $2, then $$PATH. Set EV_COMPILER to the compiler path.")->format(.selfPath, moduleFolder)
+                exitCode = 127
+                RETURN (exitCode)
+            }
+            cmd := "python3"
+            args[args.length] := script->clone()
+            args[args.length] := moduleFolder->clone()
+        }
+        ELSE {
+            cmd := .compilerSetting->clone()
+            args[args.length] := moduleFolder->clone()
+        }
+        args[args.length] := "--non-interactive"
+        args[args.length] := ("--emit=$1")->format(.emit)
+        IF .quiet THEN { args[args.length] := "--quiet" }
+        IF install THEN { args[args.length] := "--install" }
+        IF release THEN { args[args.length] := "-prod" }
+        ELSE IF optimize THEN { args[args.length] := "--optimize" }
+        // The delegating path has to honour it too, or `--force` would mean
+        // different things depending on which builder happened to be selected.
+        IF .forceBuild THEN { args[args.length] := "--force" }
+        // The delegating path forwards it too, for the same reason `--force` does:
+        // a flag that means something different depending on which builder ran is
+        // worse than a flag that is missing.
+        IF .noInline THEN { args[args.length] := "--no-inline" }
+        ProcessResult r = Process->run(cmd, args)
+        .lastCompilerOut := r.out->clone()
+        .lastCompilerErr := r.err->clone()
+        exitCode = r.exitCode
+        RETURN (exitCode)
+    }
+
+    // Extract a string field from a JsonValue object (returns "" if absent).
+    METHOD getStr(REFERENCE JsonValue obj, REFERENCE String field) RETURNS (String result) {
+        result = ""
+        FOR i = 0 UNTIL obj.fieldNames.length {
+            IF obj.fieldNames[i]->equals(field) THEN {
+                result := obj.fieldValues[i].strVal->clone()
+                RETURN (result)
+            }
+        }
+        RETURN (result)
+    }
+
+    /// `stage` asks the compiler to ALSO install this module's artifacts into
+    /// `lib/` (`--install`), which a library must do if anything is to link it
+    /// later. Callers pass TRUE for a shared library and FALSE for an executable.
+    ///
+    /// It is a parameter rather than always-on because it is only correct for a
+    /// library: `epm build` in a user's application should not scatter that
+    /// application into the toolchain's `lib/`.
+    ///
+    /// This is what the deleted per-module Makefile targets did — every one of
+    /// them passed `--install` — and omitting it made a workspace build *look*
+    /// like it worked while the modules downstream quietly linked whatever an
+    /// earlier `make bootstrap` had staged. A workspace build on a clean `lib/`
+    /// is the case that exposes it, and that is precisely the case workspace builds exist
+    /// to serve.
+    MODIFY METHOD buildDev(REFERENCE String moduleFolder, boolean stage, boolean optimize, boolean release) RETURNS (int32 exitCode) {
+        // Install-first is NOT done here. `Main.runBuild` resolves the graph and
+        // stages every dependency before calling this, so a Builder that also
+        // resolved would resolve twice and could disagree with the caller about
+        // build order. (Supersedes a "TODO(Phase 6+): run install first" that
+        // predated Main.runBuild owning the graph walk.)
+        exitCode = invokeCompiler(moduleFolder, stage, optimize, release)
+        // No message on success: the recorded step lines (or Main's
+        // `[current]`) say what happened.
+        RETURN (exitCode)
+    }
+
+    /// The staged path of one kernel artifact under `<root>/lib`, or "" when it
+    /// is not there. epm is a CONSUMER of the kernel and never builds it — that
+    /// is make's job — so every artifact a module needs must already be staged
+    /// before the compiler is started. Checking here rather than letting evc
+    /// discover it is the difference between one true sentence and a cascade of
+    /// diagnostics against the developer's own code: with `ENVZN.headers`
+    /// missing, a module that names `Serializable` was told it does not exist.
+    METHOD kernelStagedPath(REFERENCE String fileName) RETURNS (String result) {
+        result = ""
+        String script := findCompilerScript(".", .selfPath)
+        IF script->length() == 0 THEN { RETURN (result) }
+        Path sp := CREATE(script)
+        Path root := sp->parent()->parent()
+        Path cand := root->join("lib")->join(fileName)
+        IF cand->exists() THEN { result := cand->toString() }
+        RETURN (result)
+    }
+
+    /// The emitter that built the staged kernel: the stamp make writes beside it,
+    /// `lib/ENVZN.emit`. LLVM L3 is one emitter per build, kernel included, so a
+    /// module asking for a different one than `lib/` holds must be refused before
+    /// evc starts. An absent stamp reads as `cxx`: every tree staged before P1a
+    /// was built by the C++ emitter, and none of them wrote one.
+    METHOD stagedEmitter() RETURNS (String name) {
+        name = "cxx"
+        String stamp := kernelStagedPath("ENVZN.emit")
+        IF stamp->length() == 0 THEN { RETURN (name) }
+        Path p := CREATE(stamp)
+        String src := p->readText()
+        String[] lines := src->split("\n")
+        IF lines.length > 0 THEN {
+            // An empty stamp says nothing, so it reads like an absent one.
+            String first := lines[0]->trim()
+            IF first->length() > 0 THEN { name := first }
+        }
+        RETURN (name)
+    }
+
+}

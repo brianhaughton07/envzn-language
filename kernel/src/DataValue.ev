@@ -1,0 +1,464 @@
+/*
+ DataValue.ev — the kernel's neutral, format-independent value model: a whole
+ document as ONE object.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The kernel's neutral, format-independent value model — the abstract shape shared
+/// by JSON, BSON, CBOR, MessagePack and DB rows — as a whole DOCUMENT in one object
+/// (the two-layer cake, ENVZN_USER_GUIDE §2e): a storage layer of primitive arrays,
+/// and the public face composed over it. No object per node: no DataValue, String,
+/// Dictionary or frame per value. Ported from benchmarks/s09_json/envzn_newJson
+/// (serde-explicit-codecs design §6).
+///
+/// Storage:
+///   nodes          every node, a tagged slot (`DataNode`, structs.ev); a node is its
+///                  int64 index
+///   items          an array's elements, one contiguous run per array
+///   keys / vals    an object's members, one contiguous run per object: the member's
+///                  interned key id and its value node
+///   bytes          every string value, UTF-8, as (offset, length) windows
+///   kOff / kLen /  the interned keys — each distinct key stored ONCE in kBytes and
+///   kHash /        found through an open-addressed hash (slots); a member lookup
+///   kBytes / slots compares integer ids, not bytes
+///
+/// Face: the reading surface, with the node as an explicit argument — a document
+/// cannot hand out handles to itself, so the caller holds the document and passes
+/// node indices. `root()` is where a walk starts (-1 for an empty document).
+///
+///   - `kind(v)`, `isNull(v)` … `isObject(v)`          — the node's kind
+///   - `asBool(v)`, `asNumber(v)`, `asString(v)`        — by value, `(T | STATUS)`
+///   - `asStringBytes(v)` + `bytesRef()`                — the string as a UTF-8 window
+///   - `count(v)`, `element(a, i)`, `lookupReference(o, key)` — containers
+///
+/// An object keeps every member in the order it was written, duplicate keys
+/// included; `lookupReference` finds the FIRST. An integer past int64 is its own
+/// node kind (JUINT) and reads back as an UNSIGNED `number`.
+///
+/// Built by DataValueBuilder through the INTERNAL MODIFY methods below (kernel only);
+/// read by anyone through the face; walked into any Serializer by `serialize()`, or
+/// pulled from by DataValueReader (a Reconstructor).
+FINAL CLASS DataValue IMPLEMENTS Serializable, Cloneable {
+    INTERNAL DataNode[] nodes
+    INTERNAL int64[] items
+    INTERNAL int64[] keys
+    INTERNAL int64[] vals
+    INTERNAL binary[] bytes
+    INTERNAL int64[] kOff
+    INTERNAL int64[] kLen
+    INTERNAL int64[] kHash
+    INTERNAL binary[] kBytes
+    INTERNAL int64[] slots           // key id + 1 per occupied slot; 0 = empty
+    INTERNAL int64 rootNode
+
+    // An empty document, sized small; it grows as it is built.
+    INIT() {
+        .nodes := CREATE(16)
+        .items := CREATE(16)
+        .keys := CREATE(16)
+        .vals := CREATE(16)
+        .bytes := CREATE(64)
+        initKeys()
+        .rootNode = -1
+    }
+
+    // An empty document pre-sized for about `sizeHint` bytes of JSON text, so building
+    // it does not reallocate the pools: a node per ~8 bytes, a member or element per ~16.
+    INIT(int64 sizeHint) {
+        .nodes := CREATE((sizeHint / 8) + 16)
+        .items := CREATE((sizeHint / 16) + 16)
+        .keys := CREATE((sizeHint / 16) + 16)
+        .vals := CREATE((sizeHint / 16) + 16)
+        .bytes := CREATE((sizeHint / 4) + 64)
+        initKeys()
+        .rootNode = -1
+    }
+
+    PRIVATE MODIFY METHOD initKeys() {
+        .kOff := CREATE(64)
+        .kLen := CREATE(64)
+        .kHash := CREATE(64)
+        .kBytes := CREATE(512)
+        .slots := CREATE(64)
+        FOR (int64 i = 0; i < 64; i++) { .slots[.slots.length] = 0 }
+    }
+
+    METHOD clone() RETURNS DataValue {
+        DataValue c := CREATE DataValue()
+        c->adopt(DUPLICATE .nodes, DUPLICATE .items, DUPLICATE .keys, DUPLICATE .vals, DUPLICATE .bytes)
+        c->adoptKeys(DUPLICATE .kOff, DUPLICATE .kLen, DUPLICATE .kHash, DUPLICATE .kBytes, DUPLICATE .slots, .rootNode)
+        RETURN (c)
+    }
+
+    INTERNAL MODIFY METHOD adopt(DataNode[] n, int64[] it, int64[] k, int64[] v, binary[] b) {
+        .nodes := n
+        .items := it
+        .keys := k
+        .vals := v
+        .bytes := b
+    }
+
+    INTERNAL MODIFY METHOD adoptKeys(int64[] o, int64[] l, int64[] h, binary[] kb, int64[] sl, int64 r) {
+        .kOff := o
+        .kLen := l
+        .kHash := h
+        .kBytes := kb
+        .slots := sl
+        .rootNode = r
+    }
+
+    // ── the face: reading ───────────────────────────────────────────────────
+
+    // The node a walk starts at; -1 for an empty document.
+    METHOD root() RETURNS int64 { RETURN (.rootNode) }
+
+    METHOD kind(int64 v) RETURNS DataKind {
+        DataNodeKind k = .nodes[v].k
+        IF k == DataNodeKind.JNULL THEN { RETURN (DataKind.NULL_KIND) }
+        IF k == DataNodeKind.JBOOL THEN { RETURN (DataKind.BOOL_KIND) }
+        IF (k == DataNodeKind.JINT) OR (k == DataNodeKind.JUINT) OR (k == DataNodeKind.JFLT) THEN { RETURN (DataKind.NUMBER_KIND) }
+        IF k == DataNodeKind.JSTR THEN { RETURN (DataKind.STRING_KIND) }
+        IF k == DataNodeKind.JARR THEN { RETURN (DataKind.ARRAY_KIND) }
+        RETURN (DataKind.OBJECT_KIND)
+    }
+
+    METHOD isNull(int64 v) RETURNS boolean   { RETURN (.nodes[v].k == DataNodeKind.JNULL) }
+    METHOD isBool(int64 v) RETURNS boolean   { RETURN (.nodes[v].k == DataNodeKind.JBOOL) }
+    METHOD isNumber(int64 v) RETURNS boolean {
+        DataNodeKind k = .nodes[v].k
+        RETURN ((k == DataNodeKind.JINT) OR (k == DataNodeKind.JUINT) OR (k == DataNodeKind.JFLT))
+    }
+    METHOD isString(int64 v) RETURNS boolean { RETURN (.nodes[v].k == DataNodeKind.JSTR) }
+    METHOD isArray(int64 v) RETURNS boolean  { RETURN (.nodes[v].k == DataNodeKind.JARR) }
+    METHOD isObject(int64 v) RETURNS boolean { RETURN (.nodes[v].k == DataNodeKind.JOBJ) }
+
+    METHOD asBool(int64 v) RETURNS (boolean value | STATUS status) {
+        IF .nodes[v].k != DataNodeKind.JBOOL THEN {
+            status = FAILURE("DataValue: not a bool")
+            RETURN (status)
+        }
+        value = .nodes[v].p == 1
+        RETURN (value)
+    }
+
+    METHOD asNumber(int64 v) RETURNS (number value | STATUS status) {
+        REFERENCE DataNode j =@ .nodes[v]
+        IF j.k == DataNodeKind.JINT THEN {
+            value = j.p
+            RETURN (value)
+        }
+        IF j.k == DataNodeKind.JFLT THEN {
+            value = j.d
+            RETURN (value)
+        }
+        IF j.k == DataNodeKind.JUINT THEN {
+            uint64 u = NumericUtilities.toUint64(j.p)
+            value = u
+            RETURN (value)
+        }
+        status = FAILURE("DataValue: not a number")
+        RETURN (status)
+    }
+
+    // The string as a UTF-8 window into the document: bytes()[off, off + len).
+    // No allocation (asString makes the String when one is wanted).
+    METHOD asStringBytes(int64 v) RETURNS (int64 off, int64 len | STATUS status) {
+        IF .nodes[v].k != DataNodeKind.JSTR THEN {
+            status = FAILURE("DataValue: not a string")
+            RETURN (status)
+        }
+        off = .nodes[v].p
+        len = .nodes[v].n
+        RETURN (off, len)
+    }
+
+    // The bytes asStringBytes windows into.
+    METHOD bytesRef() RETURNS REFERENCE binary[] { RETURN (.bytes) }
+
+    // ≈ asStringReference: the string as a String — one allocation.
+    METHOD asString(int64 v) RETURNS (String value | STATUS status) {
+        IF .nodes[v].k != DataNodeKind.JSTR THEN {
+            status = FAILURE("DataValue: not a string")
+            RETURN (status)
+        }
+        value := utf8Text(.bytes, .nodes[v].p, .nodes[v].n)
+        RETURN (value)
+    }
+
+    // The element / member count of an array / object node.
+    METHOD count(int64 v) RETURNS (int64 n | STATUS status) {
+        DataNodeKind k = .nodes[v].k
+        IF (k != DataNodeKind.JARR) AND (k != DataNodeKind.JOBJ) THEN {
+            status = FAILURE("DataValue: not an array or object")
+            RETURN (status)
+        }
+        n = .nodes[v].n
+        RETURN (n)
+    }
+
+    // ≈ asArrayReference[i]: element `i` of array node `a`.
+    METHOD element(int64 a, int64 i) RETURNS (int64 node | STATUS status) {
+        IF .nodes[a].k != DataNodeKind.JARR THEN {
+            status = FAILURE("DataValue: not an array")
+            RETURN (status)
+        }
+        IF (i < 0) OR (i >= .nodes[a].n) THEN {
+            status = FAILURE("DataValue: element index out of range")
+            RETURN (status)
+        }
+        node = .items[.nodes[a].p + i]
+        RETURN (node)
+    }
+
+    // lookupReference: the member of object `o` named `key`. The name is hashed ONCE
+    // to its key id (no allocation — ASCII code points hash as their bytes); the
+    // members are then compared by id.
+    METHOD lookupReference(int64 o, REFERENCE String key) RETURNS (int64 value | STATUS status) {
+        IF .nodes[o].k != DataNodeKind.JOBJ THEN {
+            status = FAILURE("DataValue: not an object")
+            RETURN (status)
+        }
+        int64 id = findKeyText(key)
+        IF id >= 0 THEN {
+            int64 first = .nodes[o].p
+            int64 cnt = .nodes[o].n
+            HOTLOOP FOR i = 0 UNTIL cnt {
+                IF .keys[first + i] == id THEN {
+                    value = .vals[first + i]
+                    RETURN (value)
+                }
+            }
+        }
+        status = FAILURE("DataValue: no such key")
+        RETURN (status)
+    }
+
+    // ── serialize (the Serializable side) ───────────────────────────────────
+
+    METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS {
+        IF .rootNode < 0 THEN { RETURN (FAILURE("DataValue: empty document")) }
+        RETURN (serializeNode(.rootNode, s))
+    }
+
+    // One node and everything under it — what DataValueReader drives.
+    METHOD serializeNode(int64 v, MUTABLE REFERENCE Serializer s) RETURNS STATUS {
+        REFERENCE DataNode j =@ .nodes[v]
+        MATCH j.k {
+        WHEN JNULL: { RETURN (s->putNull()) }
+        WHEN JBOOL: { RETURN (s->putBool(j.p == 1)) }
+        WHEN JINT: { RETURN (s->putInt64(j.p)) }
+        WHEN JUINT: { RETURN (s->putUint64(NumericUtilities.toUint64(j.p))) }
+        WHEN JFLT: { RETURN (s->putFloat64(j.d)) }
+        WHEN JSTR: { RETURN (s->putStringBytes(.bytes, j.p, j.n)) }
+        WHEN JARR: {
+            IF s->beginArray() IS FAILURE THEN { RETURN (FAILURE("DataValue: beginArray")) }
+            FOR (int64 i = 0; i < j.n; i++) {
+                STATUS es = serializeNode(.items[j.p + i], s)
+                IF es IS FAILURE THEN { RETURN (es) }
+            }
+            RETURN (s->endArray())
+        }
+        WHEN JOBJ: {
+            IF s->beginObject() IS FAILURE THEN { RETURN (FAILURE("DataValue: beginObject")) }
+            FOR (int64 k = 0; k < j.n; k++) {
+                int64 id = .keys[j.p + k]
+                IF s->putKeyBytes(.kBytes, .kOff[id], .kLen[id]) IS FAILURE THEN { RETURN (FAILURE("DataValue: putKey")) }
+                STATUS vs = serializeNode(.vals[j.p + k], s)
+                IF vs IS FAILURE THEN { RETURN (vs) }
+            }
+            RETURN (s->endObject())
+        }
+        }
+        RETURN (FAILURE("DataValue: unknown node kind"))
+    }
+
+    // ── the storage layer's write side (INTERNAL: DataValueBuilder only) ──
+
+    INTERNAL MODIFY METHOD addNode(DataNodeKind k, int64 p, int64 n, float64 d) RETURNS int64 {
+        int64 at = .nodes.length
+        DataNode v := CREATE DataNode(k, p, n, d)
+        .nodes[at] = v
+        RETURN (at)
+    }
+
+    // Copies `src[off, off + len)` into the string pool; returns where it landed.
+    INTERNAL MODIFY METHOD addBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
+        int64 at = .bytes.length
+        FOR i = 0 UNTIL len { .bytes[.bytes.length] = src[off + i] }
+        RETURN (at)
+    }
+
+    // An array's elements land at items[at]; the run is written last element first,
+    // so the first write (the highest index) extends the pool and the rest fill in.
+    INTERNAL METHOD itemsEnd() RETURNS int64 { RETURN (.items.length) }
+    INTERNAL MODIFY METHOD setItem(int64 at, int64 v) { .items[at] = v }
+
+    INTERNAL METHOD membersEnd() RETURNS int64 { RETURN (.keys.length) }
+    INTERNAL MODIFY METHOD setMember(int64 at, int64 keyId, int64 v) {
+        .keys[at] = keyId
+        .vals[at] = v
+    }
+
+    INTERNAL MODIFY METHOD setRoot(int64 v) { .rootNode = v }
+
+    // ── key interning ───────────────────────────────────────────────────────
+
+    // A polynomial hash of the key bytes (wrapping on purpose: a hash is modular).
+    PRIVATE METHOD hashBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
+        int64 h = len
+        HOTLOOP FOR i = 0 UNTIL len { h = (h &* 31) &+ (src[off + i] INTO int64) }
+        RETURN (h)
+    }
+
+    PRIVATE METHOD keyBytesAre(int64 id, REFERENCE binary[] src, int64 off, int64 len) RETURNS boolean {
+        IF .kLen[id] != len THEN { RETURN (FALSE) }
+        int64 at = .kOff[id]
+        FOR j = 0 UNTIL len {
+            IF .kBytes[at + j] != src[off + j] THEN { RETURN (FALSE) }
+        }
+        RETURN (TRUE)
+    }
+
+    // The id of key `src[off, off + len)`, adding it on first sight.
+    INTERNAL MODIFY METHOD internKey(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
+        int64 h = hashBytes(src, off, len)
+        int64 mask = .slots.length - 1
+        int64 i = h BAND mask
+        WHILE .slots[i] != 0 DO {
+            int64 found = .slots[i] - 1
+            IF (.kHash[found] == h) AND keyBytesAre(found, src, off, len) THEN { RETURN (found) }
+            i = (i + 1) BAND mask
+        }
+        int64 id = .kOff.length
+        .kOff[.kOff.length] = .kBytes.length
+        .kLen[.kLen.length] = len
+        .kHash[.kHash.length] = h
+        FOR j = 0 UNTIL len { .kBytes[.kBytes.length] = src[off + j] }
+        .slots[i] = id + 1
+        IF (.kOff.length * 2) > .slots.length THEN { growSlots() }
+        RETURN (id)
+    }
+
+    // Double the table and re-seat every key (load factor kept <= 1/2).
+    PRIVATE MODIFY METHOD growSlots() {
+        int64 size = .slots.length * 2
+        .slots := CREATE(size)
+        FOR (int64 z = 0; z < size; z++) { .slots[.slots.length] = 0 }
+        int64 mask = size - 1
+        FOR id = 0 UNTIL .kOff.length {
+            int64 i = .kHash[id] BAND mask
+            WHILE .slots[i] != 0 DO { i = (i + 1) BAND mask }
+            .slots[i] = id + 1
+        }
+    }
+
+    // The id of a String key, or -1. An ASCII key hashes and compares code point by
+    // code point against the key bytes — no encode, no allocation. A non-ASCII key
+    // is encoded once.
+    PRIVATE METHOD findKeyText(REFERENCE String key) RETURNS int64 {
+        int64 len = key->length()
+        int64 h = len
+        boolean ascii = TRUE
+        FOR (int64 i = 0; i < len; i++) {
+            char32 ch = key[i]
+            int64 c = ch INTO int64
+            IF c >= 128 THEN {
+                ascii = FALSE
+                BREAK
+            }
+            h = (h &* 31) &+ c
+        }
+        IF NOT ascii THEN {
+            ByteBuffer utf8 := key INTO ByteBuffer
+            REFERENCE binary[] kb =@ utf8->data()
+            RETURN (findKeyBytes(kb, 0, kb.length))
+        }
+        int64 mask = .slots.length - 1
+        int64 i = h BAND mask
+        WHILE .slots[i] != 0 DO {
+            int64 id = .slots[i] - 1
+            IF (.kHash[id] == h) AND (.kLen[id] == len) THEN {
+                int64 at = .kOff[id]
+                boolean same = TRUE
+                FOR (int64 j = 0; j < len; j++) {
+                    char32 kc = key[j]
+                    IF (.kBytes[at + j] INTO int64) != (kc INTO int64) THEN {
+                        same = FALSE
+                        BREAK
+                    }
+                }
+                IF same THEN { RETURN (id) }
+            }
+            i = (i + 1) BAND mask
+        }
+        RETURN (-1)
+    }
+
+    PRIVATE METHOD findKeyBytes(REFERENCE binary[] src, int64 off, int64 len) RETURNS int64 {
+        int64 h = hashBytes(src, off, len)
+        int64 mask = .slots.length - 1
+        int64 i = h BAND mask
+        WHILE .slots[i] != 0 DO {
+            int64 id = .slots[i] - 1
+            IF (.kHash[id] == h) AND keyBytesAre(id, src, off, len) THEN { RETURN (id) }
+            i = (i + 1) BAND mask
+        }
+        RETURN (-1)
+    }
+
+    // Whether interned key `id` spells `name`: its UTF-8 bytes compared against the
+    // name in place. An ASCII name compares code point to byte, with no allocation; a
+    // name with a non-ASCII code point is encoded once. (DataValueReader.nextField.)
+    INTERNAL METHOD keyIs(int64 id, REFERENCE String name) RETURNS boolean {
+        int64 len = name->length()
+        int64 at = .kOff[id]
+        int64 klen = .kLen[id]
+        FOR (int64 i = 0; i < len; i++) {
+            char32 ch = name[i]
+            int64 c = ch INTO int64
+            IF c >= 128 THEN {
+                ByteBuffer utf8 := name INTO ByteBuffer
+                REFERENCE binary[] nb =@ utf8->data()
+                RETURN (keyBytesAre(id, nb, 0, nb.length))
+            }
+            IF i >= klen THEN { RETURN (FALSE) }
+            IF (.kBytes[at + i] INTO int64) != c THEN { RETURN (FALSE) }
+        }
+        RETURN (klen == len)
+    }
+
+    // A UTF-8 window as a String. ASCII: one char32[] filled byte-for-byte and adopted.
+    // Otherwise the kernel's UTF-8 decode.
+    PRIVATE METHOD utf8Text(REFERENCE binary[] src, int64 off, int64 n) RETURNS String {
+        boolean ascii = TRUE
+        HOTLOOP FOR i = 0 UNTIL n {
+            IF src[off + i] >= 0x80 THEN {
+                ascii = FALSE
+                BREAK
+            }
+        }
+        IF ascii THEN {
+            char32[] cps := CREATE(n)
+            FOR (int64 i = 0; i < n; i++) {
+                binary b = src[off + i]
+                cps[cps.length] = b INTO char32
+            }
+            String t := CREATE String(cps, n)
+            RETURN (t)
+        }
+        binary[] part := CREATE(n)
+        FOR (int64 i = 0; i < n; i++) { part[part.length] = src[off + i] }
+        ByteBuffer bb := CREATE ByteBuffer(part)
+        IF (bb INTO String) THEN {
+            String u := $RETURNED
+            RETURN (u)
+        }
+        RETURN ("")
+    }
+}

@@ -1,0 +1,137 @@
+/*
+ HashBucketIterator.ev — forward key iterator shared by BOTH hash dictionaries
+ (ChainedHashDictionary at HASH=uint64, ProHashDictionary at HASH=uint128). Replaces
+ the former per-dictionary ChainedHashDictionaryIterator / ProHashDictionaryIterator,
+ now that both store the same `HashBucket[K,V,HASH][]`.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// HashBucketIterator walks the dictionary's `HashBucket[K,V,HASH][] buckets` (a raw value-array of inline
+/// buckets) in bucket order, yielding a non-owning REFERENCE to each entry's key. Holds
+/// a mutation-locked REFERENCE to the buckets array (set in INIT from a by-reference
+/// parameter — §REFERENCE condition 2); the lock pins the source dictionary against
+/// mutation for the iterator's declaring-block lifetime.
+///
+/// CURSOR MODEL: `(bi, ei)` is the NEXT position to read — bucket `bi`, entry `ei`
+/// within that bucket (0→slot0, 1→slot1, k≥2→spill[k-2]). `advanceToValid()` normalises
+/// the pair so it either names a live entry (`bi < nbuckets`, `ei < bucket.size()`) or
+/// sits at end (`bi >= nbuckets`). hasNext is `bi < nbuckets`. Iteration order is
+/// unspecified (bucket order, and within a bucket the 2 slots then the hash-sorted
+/// spill) — the Dictionary interface promises no order for the hash impls.
+///
+/// The per-entry key is reached by binding directly to the bucket's / node's INTERNAL
+/// fields (same ENVZN module) — `=@ node.key` — rather than via a value-class accessor
+/// method, whose inlining into a `=@` bind would drop the reference and copy the
+/// move-only key (the long-standing key-bind gotcha). The bucket count is read through
+/// `size()`.
+///
+/// Parameterised over [K, V, HASH] — the dictionary's hasher type is not needed here
+/// (the iterator never hashes), so it is left off the iterator's contract; HASH is
+/// carried only to name the bucket/node types.
+
+/// HashBucketIterator[K, V, HASH] — forward-only key iterator over a bucket array.
+TEMPLATE: GIVEN TYPES K, V, HASH;
+    K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]),  
+          PRIMITIVE(EXCEPT opaque,boolean,complex);
+    V IS Cloneable, PRIMITIVE (EXCEPT boolean);
+    HASH IS int32, int64, int128, uint32, uint64, uint128:
+FINAL CLASS HashBucketIterator[K, V, HASH] IMPLEMENTS ReferenceIterator OF K {
+
+    // Non-owning REFERENCE to the source dictionary's bucket array.
+    // Mutation-locks the dictionary while this iterator is held.
+    PRIVATE REFERENCE HashBucket[K, V, HASH][] buckets_ref
+
+    PRIVATE int64 nbuckets
+    // Next position to read: bucket bi, entry ei within bucket bi.
+    PRIVATE int64 bi
+    PRIVATE int64 ei
+
+
+    INIT(REFERENCE HashBucket[K, V, HASH][] buckets) {
+        .buckets_ref =@ buckets
+        .nbuckets = buckets.length
+        .bi = 0
+        .ei = 0
+        advanceToValid()
+    }
+
+
+    // Normalise (bi, ei) to the next live entry, or to end (bi >= nbuckets).
+    PRIVATE MODIFY METHOD advanceToValid() {
+        boolean settled = FALSE
+        WHILE NOT settled DO {
+            IF .bi >= .nbuckets THEN {
+                settled = TRUE
+            }
+            ELSE {
+                REFERENCE HashBucket[K, V, HASH] b =@ .buckets_ref[.bi]
+                int64 blen = b->size()
+                IF .ei < blen THEN {
+                    settled = TRUE
+                }
+                ELSE {
+                    .bi = .bi + 1
+                    .ei = 0
+                }
+            }
+        }
+    }
+
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.bi < .nbuckets)
+    }
+
+
+    MODIFY METHOD next() RETURNS (REFERENCE K key | STATUS s) {
+        IF .bi >= .nbuckets THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        REFERENCE HashBucket[K, V, HASH] b =@ .buckets_ref[.bi]
+        REFERENCE CollisionNode[K, V, HASH] node =@ b.data[.ei]
+        key =@ node.key
+        .ei = .ei + 1
+        advanceToValid()
+        RETURN (key)
+    }
+
+
+    METHOD peek() RETURNS (REFERENCE K key | STATUS s) {
+        IF .bi >= .nbuckets THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        REFERENCE HashBucket[K, V, HASH] b =@ .buckets_ref[.bi]
+        REFERENCE CollisionNode[K, V, HASH] node =@ b.data[.ei]
+        key =@ node.key
+        RETURN (key)
+    }
+
+
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE K key | STATUS s) {
+        uint32 stepsTaken = 0
+        WHILE stepsTaken < n DO {
+            IF .bi >= .nbuckets THEN {
+                s = FAILURE("skip past end")
+                RETURN (s)
+            }
+            .ei = .ei + 1
+            advanceToValid()
+            stepsTaken = stepsTaken + 1
+        }
+        IF .bi >= .nbuckets THEN {
+            s = FAILURE("skip landed past end")
+            RETURN (s)
+        }
+        REFERENCE HashBucket[K, V, HASH] b =@ .buckets_ref[.bi]
+        REFERENCE CollisionNode[K, V, HASH] node =@ b.data[.ei]
+        key =@ node.key
+        RETURN (key)
+    }
+}

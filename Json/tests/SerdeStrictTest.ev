@@ -1,0 +1,125 @@
+// SerdeStrictTest.ev — the serdeStrictSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeStrictSmoke — gates 3F: `Json::Codec.parseStrict[T]` (serde's
+// deny_unknown_fields + required fields). `parse[T]` stays LENIENT (an unknown
+// key is skipped, a missing key is defaulted); `parseStrict[T]` rejects EITHER
+// with a hard FAILURE. Strictness rides down the whole reconstructed tree, so an
+// unknown key inside a nested object fails a strict parse of the document.
+//
+// Merged into Json/tests from smokes_archived/serdeStrictSmoke as SerdeStrictTest.
+
+MODULE JsonTest
+
+CLASS SerdeStrictTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3F — lenient parse skips an unknown key")
+
+        // parse (lenient): an extra key is skipped, reconstruction succeeds.
+        IF Json::Codec.parse[Account]("{\"owner\":\"Ada\",\"balance\":100,\"extra\":1}") THEN {
+            Account a := $=
+            r->expectString("parse skips the unknown key", a->getOwner(), "Ada")
+        }
+        ELSE {
+            r->fail("parse lenient", "expected SUCCESS with an unknown key present")
+        }
+
+        r->beginSection("3F — parseStrict rejects an unknown key")
+
+        // parseStrict: a SCALAR-valued unknown key is fatal.
+        IF Json::Codec.parseStrict[Account]("{\"owner\":\"Ada\",\"balance\":100,\"extra\":1}") THEN {
+            Account a := $=
+            r->fail("strict scalar extra", "expected FAILURE on an unknown scalar key")
+        }
+        ELSE {
+            r->pass("parseStrict rejects an unknown scalar key")
+        }
+
+        // parseStrict: an OBJECT-valued unknown key is fatal (begin_object path).
+        IF Json::Codec.parseStrict[Account]("{\"owner\":\"Ada\",\"balance\":100,\"meta\":{\"x\":1}}") THEN {
+            Account a := $=
+            r->fail("strict object extra", "expected FAILURE on an unknown object key")
+        }
+        ELSE {
+            r->pass("parseStrict rejects an unknown object key")
+        }
+
+        // parseStrict: an ARRAY-valued unknown key is fatal (begin_array path).
+        IF Json::Codec.parseStrict[Account]("{\"owner\":\"Ada\",\"balance\":100,\"tags\":[1,2]}") THEN {
+            Account a := $=
+            r->fail("strict array extra", "expected FAILURE on an unknown array key")
+        }
+        ELSE {
+            r->pass("parseStrict rejects an unknown array key")
+        }
+
+        r->beginSection("3F — parseStrict rejects a missing key")
+
+        IF Json::Codec.parseStrict[Account]("{\"owner\":\"Ada\"}") THEN {
+            Account a := $=
+            r->fail("strict missing", "expected FAILURE on a missing required key")
+        }
+        ELSE {
+            r->pass("parseStrict rejects a missing required key")
+        }
+
+        r->beginSection("3F — parseStrict accepts an exact document")
+
+        IF Json::Codec.parseStrict[Account]("{\"owner\":\"Ada\",\"balance\":100}") THEN {
+            Account a := $=
+            r->expectString("parseStrict accepts exact keys", a->getOwner(), "Ada")
+        }
+        ELSE {
+            r->fail("strict exact", "expected SUCCESS on an exact document")
+        }
+
+        r->beginSection("3F — strictness rides into a nested object")
+
+        // Exact nested document: success.
+        IF Json::Codec.parseStrict[Profile]("{\"name\":\"Ada\",\"addr\":{\"city\":\"NYC\"}}") THEN {
+            Profile p := $=
+            r->expectString("parseStrict nested exact", p->getCity(), "NYC")
+        }
+        ELSE {
+            r->fail("strict nested exact", "expected SUCCESS on an exact nested document")
+        }
+
+        // An unknown key INSIDE the nested object fails the strict parse — proving
+        // the flag propagated to the child sink.
+        IF Json::Codec.parseStrict[Profile]("{\"name\":\"Ada\",\"addr\":{\"city\":\"NYC\",\"zzz\":1}}") THEN {
+            Profile p := $=
+            r->fail("strict nested extra", "expected FAILURE on an unknown nested key")
+        }
+        ELSE {
+            r->pass("parseStrict rejects an unknown key inside a nested object")
+        }
+
+        // The SAME nested-extra document parses fine under lenient parse.
+        IF Json::Codec.parse[Profile]("{\"name\":\"Ada\",\"addr\":{\"city\":\"NYC\",\"zzz\":1}}") THEN {
+            Profile p := $=
+            r->expectString("parse tolerates a nested unknown key", p->getCity(), "NYC")
+        }
+        ELSE {
+            r->fail("parse nested lenient", "expected SUCCESS tolerating a nested unknown key")
+        }
+
+        r->beginSection("3F — parseStrict ignores a DERIVED field")
+
+        // A DERIVED field never appears in the document, so an exact strict parse
+        // names only the real fields — it must NOT be reported as a missing key.
+        IF Json::Codec.parseStrict[SerdeStrictTicket]("{\"id\":7}") THEN {
+            SerdeStrictTicket t := $=
+            r->expectString("parseStrict does not require the DERIVED field",
+                            t->getTag(), "T-7")
+        }
+        ELSE {
+            r->fail("strict derived", "expected SUCCESS; DERIVED must not count as missing")
+        }
+    }
+}

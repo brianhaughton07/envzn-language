@@ -1,0 +1,41 @@
+// ConsoleLoggerTest.ev — the loggerSmoke reproducer, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// ConsoleLoggerTest.ev — from smokes_archived/loggerSmoke (a reproducer: it has no checks of its own,
+// so it passes when it builds and runs to the end).
+
+MODULE LoggerTest
+
+CLASS ConsoleLoggerTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("logger (loggerSmoke)")
+        // Concrete-typed handles passed into cross-module `INIT(<iface>)`
+        // params — the Bug #146 regression. `te` (concrete TextEncoder) goes
+        // into ConsoleSink.INIT(LogEncoder); `cs` (concrete ConsoleSink)
+        // goes into Logger.INIT(..., LogSink). Each needs the call-site
+        // `std::move` + the `_ev_unique<Concrete> → _ev_unique<Iface>`
+        // converting move, which only fires when the emitter can see the dep
+        // class's INIT params (fixed in lookup._lookup_init_params). Before the
+        // fix this required interface-typed handles as a workaround.
+        Logger::TextEncoder te := CREATE Logger::TextEncoder()
+        Logger::ConsoleSink cs := CREATE Logger::ConsoleSink(te)
+        Logger::Logger      lg := CREATE Logger::Logger("smoke", Logger::LogLevel.INFO, cs)
+
+        // INFO with one structured field — should print.
+        Logger::LogValue uv := CREATE Logger::LogValue("alice")
+        Logger::Field uf := CREATE Logger::Field("user", uv)
+        Array[Logger::Field] fs := CREATE Array[Logger::Field]()
+        $? := fs->append(uf)
+        $? := lg->info("login", fs)
+
+        // DEBUG — below the INFO threshold, gated out (no output).
+        Array[Logger::Field] empty := CREATE Array[Logger::Field]()
+        $? := lg->debug("verbose detail", empty)
+        r->pass("loggerSmoke builds and runs to the end")
+    }
+}

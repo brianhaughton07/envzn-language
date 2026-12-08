@@ -1,0 +1,162 @@
+/*
+ OwnedList.ev — owning, move-only, non-Cloneable list.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Owning, move-only, non-Cloneable list.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// WHAT IT IS
+/// ──────────────────────────────────────────────────────────────────
+///
+/// `OwnedList[T]` is a singly-linked list that OWNS its elements and only
+/// ever MOVES them — it never copies or clones. Because it is not itself
+/// Cloneable, it imposes no Cloneable requirement on `T`; its bound is
+/// `T IS Shareable`, so it can hold non-Cloneable kernel concurrency
+/// primitives (Channel, Mutex, Future, …) that the standard collections
+/// (Array / Dictionary / LinkedList / Set, all `IMPLEMENTS Cloneable`)
+/// reject.
+///
+/// It is the registry behind `MessageBroker[T]` (a list of per-subscriber
+/// Channels), and is reusable for any "hold a set of owned, non-copyable
+/// objects, walk them, add/remove by id" need.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// API (minimal)
+/// ──────────────────────────────────────────────────────────────────
+///
+///   - add(T value) RETURNS uint64   — take ownership, prepend,
+///                                          return a stable id for removal
+///   - removeById(uint64 id) RETURNS boolean — splice out that node
+///                                          (close/drop its element)
+///   - iterator() RETURNS OwnedListIterator[T] — forward walk by REFERENCE
+///   - length (field) / isEmpty()         — count of user nodes
+///
+/// Structure mirrors LinkedList: a head sentinel (id 0) and an ender
+/// sentinel (id 1) bracket the user nodes (id ≥ 2). Splices use the
+/// move-out-before-overwrite ordering. Singly-linked, owning-
+/// forward; dropping `.head` cascade-frees the chain.
+///
+/// Built to back MessageBroker[T].
+TEMPLATE: GIVEN TYPE T IS Shareable:
+FINAL CLASS OwnedList[T] IMPLEMENTS Collection OF T {
+
+    // Owning head sentinel; holds the whole forward chain via `.next`.
+    INTERNAL OwnedListNode[T] head
+
+    // Monotonic id counter for new user nodes. Starts at 2 (0 = head
+    // sentinel, 1 = ender sentinel). Never decremented.
+    INTERNAL uint64 nextId
+
+    // Public count of user nodes (sentinels excluded). Kept in sync on
+    // every add / removeById.
+    int32 length
+
+
+    INIT() {
+        .length = 0
+        .nextId = 2
+        .head := CREATE OwnedListNode[T](0)
+        .head.next := CREATE OwnedListNode[T](1)
+    }
+
+
+    CLEANUP {
+        // No-op. `head` is owning; dropping it cascade-frees the chain.
+    }
+
+
+    /// Take ownership of `value` and prepend it (right after the head
+    /// sentinel). O(1). Returns the new node's stable id, which the
+    /// caller passes to removeById later.
+    ///
+    /// Splice ordering (Bug #32 move-out-before-overwrite):
+    ///   step 1: newNode.next := .head.next   (move old first into newNode.next)
+    ///   step 2: .head.next := newNode         (move newNode into .head.next)
+    MODIFY METHOD add(T value) RETURNS uint64 {
+        OwnedListNode[T] newNode := CREATE OwnedListNode[T](.nextId, value)
+        uint64 assignedId = .nextId
+        .nextId = .nextId + 1
+
+        newNode.next := .head.next
+        .head.next := newNode
+
+        .length = .length + 1
+        RETURN (assignedId)
+    }
+
+
+    /// Remove the user node with the given id. Returns TRUE if found and
+    /// removed; FALSE if no live node carries that id. Walks from the
+    /// head sentinel tracking the predecessor, then splices the target
+    /// out (its owned element is dropped as `popped` leaves scope).
+    MODIFY METHOD removeById(uint64 id) RETURNS boolean {
+        MUTABLE REFERENCE OwnedListNode[T] cursor =@ .head
+        WHILE cursor.next IS VALID DO {
+            // Reached the ender without a match.
+            IF cursor.next.id == 1 THEN {
+                RETURN (FALSE)
+            }
+            IF cursor.next.id == id THEN {
+                // Splice out cursor.next (move-out-before-overwrite):
+                //   step 1: popped := cursor.next     (move; cursor.next now EMPTY)
+                //   step 2: cursor.next := popped.next (move successor in)
+                OwnedListNode[T] popped := cursor.next
+                cursor.next := popped.next
+                .length = .length - 1
+                RETURN (TRUE)
+            }
+            cursor =@ cursor.next
+        }
+        RETURN (FALSE)
+    }
+
+
+    /// Return a REFERENCE to the element of the node with the given id.
+    /// Pipe-XOR: SUCCESS yields the reference; FAILURE if no live node
+    /// carries that id. Used by MessageBroker.subscribe to hand a Subscription
+    /// a non-owning handle to its just-added channel.
+    METHOD findById(uint64 id) RETURNS (REFERENCE T value | STATUS s) {
+        MUTABLE REFERENCE OwnedListNode[T] cursor =@ .head
+        WHILE cursor.next IS VALID DO {
+            IF cursor.next.id == 1 THEN {
+                BREAK
+            }
+            IF cursor.next.id == id THEN {
+                value =@ cursor.next.value
+                RETURN (value)
+            }
+            cursor =@ cursor.next
+        }
+        s = FAILURE("OwnedList.findById: id not found")
+        RETURN (s)
+    }
+
+
+    /// Countable — the count of user nodes (sentinels excluded). `.length` is
+    /// the int32 field; `size()` is the int64 contract, and int32 -> int64 is
+    /// a widening, so the assignment carries it with no stated conversion.
+    METHOD size() RETURNS int64 {
+        int64 n = .length
+        RETURN (n)
+    }
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.length == 0)
+    }
+
+
+    /// Fresh forward cursor positioned at the first user node (or the
+    /// ender if empty). Pass `.head` by-`&` so the iterator's REFERENCE
+    /// binding is mutation-locked at INIT without moving `.head` out.
+    METHOD iterator() RETURNS OwnedListIterator[T] {
+        OwnedListIterator[T] result := CREATE OwnedListIterator[T](.head)
+        RETURN (result)
+    }
+}

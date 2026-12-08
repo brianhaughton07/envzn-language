@@ -1,0 +1,2609 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// datatest / Main.ev — regression suite for the Data module (evTest). Phase 5:
+// builds a mixed text+number DataFrame through FrameBuilder, then exercises the
+// frame surface: shape (rowCount / columnCount / hasColumn), the dtype-agnostic
+// `column()` face, the typed accessors (textColumn / numberColumn via the runtime
+// WHEN-IS downcast), and the DataError panics for a missing name and a wrong-dtype
+// access. Phase 6: writes a CSV (with an RFC-4180 quoted embedded-comma cell) and
+// reads it back through CsvSource into an all-text frame. Expected: `datatest ok`
+MODULE datatest
+
+CLASS Main IMPLEMENTS TaskStarter {
+
+    /// Write `text` to `path` (open/write/close); FALSE on any I/O failure.
+    PRIVATE METHOD writeFile(REFERENCE String path, REFERENCE String text) RETURNS boolean {
+        File f := CREATE File(path)
+        STATUS o = f->openWrite()
+        IF o IS FAILURE THEN {
+            RETURN (FALSE)
+        }
+        STATUS w = f->writeText(text)
+        IF w IS FAILURE THEN {
+            RETURN (FALSE)
+        }
+        STATUS c = f->close()
+        IF c IS FAILURE THEN {
+            RETURN (FALSE)
+        }
+        RETURN (TRUE)
+    }
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        // ── build a mixed frame ───────────────────────────────────────────
+        r->beginSection("build a mixed text+number frame")
+
+        String[] nameVals
+        nameVals[0] := "alice"
+        nameVals[1] := "bob"
+        nameVals[2] := "carol"
+        mda::TextColumn nameStore := CREATE mda::TextColumn(nameVals)
+        String nameCol := "name"
+        Data::TextColumn names := CREATE Data::TextColumn(nameCol, nameStore)
+
+        int64[] ageVals
+        ageVals[0] = 25
+        ageVals[1] = 30
+        ageVals[2] = 41
+        mda::Column[int64] ageBacking := CREATE mda::Column[int64](ageVals)
+        String[] ageText
+        ageText[0] := "25"
+        ageText[1] := "30"
+        ageText[2] := "41"
+        mda::TextColumn ageSrc := CREATE mda::TextColumn(ageText)
+        String ageCol := "age"
+        Data::NumberColumn ages := CREATE Data::NumberColumn(ageCol, ageBacking, ageSrc)
+
+        Data::FrameBuilder fb := CREATE Data::FrameBuilder()
+        fb->addColumn(names)
+        fb->addColumn(ages)
+        Data::DataFrame df := fb->build()
+
+        // ── shape ─────────────────────────────────────────────────────────
+        r->beginSection("shape")
+        r->expectInt("rowCount", df->rowCount(), 3)
+        r->expectInt("columnCount", df->columnCount(), 2)
+        r->expectBool("hasColumn(name)", df->hasColumn("name"), TRUE)
+        r->expectBool("hasColumn(age)", df->hasColumn("age"), TRUE)
+        r->expectBool("hasColumn(missing)", df->hasColumn("missing"), FALSE)
+
+        // ── dtype-agnostic access ─────────────────────────────────────────
+        r->beginSection("column() face")
+        REFERENCE Data::IColumn c0 =@ df->column("name")
+        r->expectString("column(name)->name()", c0->name(), "name")
+        r->expectInt("column(name)->length()", c0->length(), 3)
+
+        // ── typed accessors (WHEN-IS downcast) ────────────────────────────
+        r->beginSection("typed accessors")
+        REFERENCE Data::TextColumn tc =@ df->textColumn("name")
+        r->expectString("name[0]", tc->get(0), "alice")
+        r->expectString("name[2]", tc->get(2), "carol")
+
+        REFERENCE Data::NumberColumn nc =@ df->numberColumn("age")
+        r->expectInt("age length", nc->length(), 3)
+        r->expectBool("age kind is INTEGER", nc->kind() == NumberKind.INTEGER, TRUE)
+
+        // ── DataError: missing name ───────────────────────────────────────
+        r->beginSection("DataError panics")
+        boolean caughtMissing = FALSE
+        TRY {
+            REFERENCE Data::TextColumn miss =@ df->textColumn("nope")
+            r->expectString("unreachable", miss->get(0), "x")
+        }
+        RECOVER (Data::DataError e) {
+            caughtMissing = TRUE
+        }
+        r->expectBool("missing column panics DataError", caughtMissing, TRUE)
+
+        // ── DataError: wrong dtype ────────────────────────────────────────
+        boolean caughtWrong = FALSE
+        TRY {
+            REFERENCE Data::NumberColumn bad =@ df->numberColumn("name")
+            r->expectInt("unreachable", bad->length(), 0)
+        }
+        RECOVER (Data::DataError e) {
+            caughtWrong = TRUE
+        }
+        r->expectBool("wrong-dtype panics DataError", caughtWrong, TRUE)
+
+        // ── CsvSource: read a CSV (all-text; RFC-4180 quoting) ────────────
+        r->beginSection("CsvSource read")
+        String csvText := "name,age,city\nalice,25,\"New York, NY\"\nbob,30,LA\ncarol,41,SF\n"
+        String csvPath := "/tmp/envzn_datatest_sample.csv"
+        File wf := CREATE File(csvPath)
+        STATUS wo = wf->openWrite()
+        IF wo IS FAILURE THEN {
+            RETURN (FAILURE("csv: open write"))
+        }
+        STATUS ws = wf->writeText(csvText)
+        IF ws IS FAILURE THEN {
+            RETURN (FAILURE("csv: write"))
+        }
+        STATUS wc = wf->close()
+        IF wc IS FAILURE THEN {
+            RETURN (FAILURE("csv: close"))
+        }
+
+        Data::CsvSource src := CREATE Data::CsvSource(csvPath)
+        IF src->read() THEN {
+            Data::DataFrame cdf := $RETURNED
+            r->expectInt("csv rowCount", cdf->rowCount(), 3)
+            r->expectInt("csv columnCount", cdf->columnCount(), 3)
+            r->expectBool("csv hasColumn(city)", cdf->hasColumn("city"), TRUE)
+            REFERENCE Data::TextColumn csvNameCol =@ cdf->textColumn("name")
+            r->expectString("csv name[0]", csvNameCol->get(0), "alice")
+            r->expectString("csv name[2]", csvNameCol->get(2), "carol")
+            REFERENCE Data::NumberColumn csvAgeCol =@ cdf->numberColumn("age")
+            r->expectBool("csv age inferred NUMBER(int)", csvAgeCol->kind() == NumberKind.INTEGER, TRUE)
+            REFERENCE Data::TextColumn csvCityCol =@ cdf->textColumn("city")
+            r->expectString("csv quoted embedded comma", csvCityCol->get(0), "New York, NY")
+            r->expectString("csv city[1]", csvCityCol->get(1), "LA")
+        }
+        ELSE {
+            r->fail("csv read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── CsvSource: sanitize a non-string-safe cell (U+0083 -> U+FFFD) ──
+        // A String literal can't hold the control byte, so write raw bytes:
+        // header "c\n", then a row "ab" + C2 83 (U+0083) + "cd\n". The read must
+        // not crash; the cell reads as 5 code points (a b U+FFFD c d).
+        r->beginSection("CsvSource sanitize")
+        binary[] raw
+        raw[raw.length] = 0x63
+        raw[raw.length] = 0x0A
+        raw[raw.length] = 0x61
+        raw[raw.length] = 0x62
+        raw[raw.length] = 0xC2
+        raw[raw.length] = 0x83
+        raw[raw.length] = 0x63
+        raw[raw.length] = 0x64
+        raw[raw.length] = 0x0A
+        String rawPath := "/tmp/envzn_datatest_ctrl.csv"
+        File rf := CREATE File(rawPath)
+        STATUS ro = rf->openWrite()
+        IF ro IS FAILURE THEN {
+            RETURN (FAILURE("ctrl: open write"))
+        }
+        IF rf->write(raw) THEN {
+            int64 wrote = $RETURNED
+        }
+        ELSE {
+            RETURN (FAILURE("ctrl: write"))
+        }
+        STATUS rc = rf->close()
+        IF rc IS FAILURE THEN {
+            RETURN (FAILURE("ctrl: close"))
+        }
+        Data::CsvSource ctrlSrc := CREATE Data::CsvSource(rawPath)
+        IF ctrlSrc->read() THEN {
+            Data::DataFrame ctrlDf := $RETURNED
+            r->expectInt("sanitize rowCount", ctrlDf->rowCount(), 1)
+            REFERENCE Data::TextColumn ctrlCol =@ ctrlDf->textColumn("c")
+            r->expectInt("sanitized cell length (a b FFFD c d)", ctrlCol->get(0)->length(), 5)
+        }
+        ELSE {
+            r->fail("sanitize read", "CsvSource->read() returned FAILURE on control byte")
+        }
+
+        // ── CsvSource: strip a leading UTF-8 BOM (EF BB BF) — issue #145 ──
+        // Excel / pandas to_csv(encoding="utf-8-sig") prefix a BOM; unstripped
+        // it folds into the first column name and breaks name-based access.
+        // File: BOM + "col1,col2\n1,2\n". Read must see col1 (not U+FEFF col1).
+        r->beginSection("CsvSource BOM")
+        binary[] bomRaw
+        bomRaw[bomRaw.length] = 0xEF
+        bomRaw[bomRaw.length] = 0xBB
+        bomRaw[bomRaw.length] = 0xBF
+        bomRaw[bomRaw.length] = 0x63
+        bomRaw[bomRaw.length] = 0x6F
+        bomRaw[bomRaw.length] = 0x6C
+        bomRaw[bomRaw.length] = 0x31
+        bomRaw[bomRaw.length] = 0x2C
+        bomRaw[bomRaw.length] = 0x63
+        bomRaw[bomRaw.length] = 0x6F
+        bomRaw[bomRaw.length] = 0x6C
+        bomRaw[bomRaw.length] = 0x32
+        bomRaw[bomRaw.length] = 0x0A
+        bomRaw[bomRaw.length] = 0x31
+        bomRaw[bomRaw.length] = 0x2C
+        bomRaw[bomRaw.length] = 0x32
+        bomRaw[bomRaw.length] = 0x0A
+        String bomPath := "/tmp/envzn_datatest_bom.csv"
+        File bomf := CREATE File(bomPath)
+        STATUS bomo = bomf->openWrite()
+        IF bomo IS FAILURE THEN {
+            RETURN (FAILURE("bom: open write"))
+        }
+        IF bomf->write(bomRaw) THEN {
+            int64 bomWrote = $RETURNED
+        }
+        ELSE {
+            RETURN (FAILURE("bom: write"))
+        }
+        STATUS bomc = bomf->close()
+        IF bomc IS FAILURE THEN {
+            RETURN (FAILURE("bom: close"))
+        }
+        Data::CsvSource bomSrc := CREATE Data::CsvSource(bomPath)
+        IF bomSrc->read() THEN {
+            Data::DataFrame bomDf := $RETURNED
+            r->expectBool("bom hasColumn(col1)", bomDf->hasColumn("col1"), TRUE)
+            r->expectBool("bom hasColumn(col2)", bomDf->hasColumn("col2"), TRUE)
+            r->expectInt("bom columnCount", bomDf->columnCount(), 2)
+            r->expectInt("bom rowCount", bomDf->rowCount(), 1)
+        }
+        ELSE {
+            r->fail("bom read", "CsvSource->read() returned FAILURE on BOM-prefixed file")
+        }
+
+        // ── CsvSource: type inference (int / float / leading-zero text) ───
+        r->beginSection("CsvSource inference")
+        String infText := "name,age,score,zip\nalice,30,9.5,00123\nbob,25,8.0,04567\n"
+        String infPath := "/tmp/envzn_datatest_infer.csv"
+        File inf := CREATE File(infPath)
+        STATUS io = inf->openWrite()
+        IF io IS FAILURE THEN {
+            RETURN (FAILURE("infer: open"))
+        }
+        STATUS iw = inf->writeText(infText)
+        IF iw IS FAILURE THEN {
+            RETURN (FAILURE("infer: write"))
+        }
+        STATUS ic = inf->close()
+        IF ic IS FAILURE THEN {
+            RETURN (FAILURE("infer: close"))
+        }
+        Data::CsvSource infSrc := CREATE Data::CsvSource(infPath)
+        IF infSrc->read() THEN {
+            Data::DataFrame idf := $RETURNED
+            r->expectInt("infer rowCount", idf->rowCount(), 2)
+            REFERENCE Data::NumberColumn ageC =@ idf->numberColumn("age")
+            r->expectBool("age inferred INTEGER", ageC->kind() == NumberKind.INTEGER, TRUE)
+            REFERENCE Data::NumberColumn scoreC =@ idf->numberColumn("score")
+            r->expectBool("score inferred FLOAT", scoreC->kind() == NumberKind.FLOAT, TRUE)
+            REFERENCE Data::TextColumn zipC =@ idf->textColumn("zip")
+            r->expectString("leading-zero zip stays TEXT", zipC->get(0), "00123")
+            REFERENCE Data::TextColumn nameC2 =@ idf->textColumn("name")
+            r->expectString("name stays TEXT", nameC2->get(0), "alice")
+        }
+        ELSE {
+            r->fail("infer read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── CsvSource: null model (empty -> null, NA sentinel -> null) ────
+        r->beginSection("CsvSource null model")
+        String nullText := "name,note\nalice,hello\n,world\nbob,NA\n"
+        String nullPath := "/tmp/envzn_datatest_null.csv"
+        File nf := CREATE File(nullPath)
+        STATUS nfo = nf->openWrite()
+        IF nfo IS FAILURE THEN {
+            RETURN (FAILURE("null: open"))
+        }
+        STATUS nfw = nf->writeText(nullText)
+        IF nfw IS FAILURE THEN {
+            RETURN (FAILURE("null: write"))
+        }
+        STATUS nfc = nf->close()
+        IF nfc IS FAILURE THEN {
+            RETURN (FAILURE("null: close"))
+        }
+        Data::CsvSource nullSrc := CREATE Data::CsvSource(nullPath)
+        IF nullSrc->read() THEN {
+            Data::DataFrame ndf := $RETURNED
+            REFERENCE Data::TextColumn nullNameCol =@ ndf->textColumn("name")
+            r->expectInt("empty cell -> null (nullCount)", nullNameCol->nullCount(), 1)
+            r->expectBool("empty cell isNull", nullNameCol->isNull(1), TRUE)
+            r->expectBool("present cell not null", nullNameCol->isNull(0), FALSE)
+            r->expectString("present cell preserved", nullNameCol->get(0), "alice")
+            REFERENCE Data::TextColumn nullNoteCol =@ ndf->textColumn("note")
+            r->expectInt("NA sentinel -> null (nullCount)", nullNoteCol->nullCount(), 1)
+            r->expectBool("sentinel isNull", nullNoteCol->isNull(2), TRUE)
+            r->expectString("non-sentinel text preserved", nullNoteCol->get(0), "hello")
+        }
+        ELSE {
+            r->fail("null read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── CsvSource: column(name, type) override ────────────────────────
+        r->beginSection("CsvSource column override")
+        String ovText := "name,age\nalice,30\nbob,25\n"
+        String ovPath := "/tmp/envzn_datatest_override.csv"
+        File ovf := CREATE File(ovPath)
+        STATUS ovo = ovf->openWrite()
+        IF ovo IS FAILURE THEN {
+            RETURN (FAILURE("override: open"))
+        }
+        STATUS ovw = ovf->writeText(ovText)
+        IF ovw IS FAILURE THEN {
+            RETURN (FAILURE("override: write"))
+        }
+        STATUS ovc = ovf->close()
+        IF ovc IS FAILURE THEN {
+            RETURN (FAILURE("override: close"))
+        }
+        Data::CsvSource ovSrc := CREATE Data::CsvSource(ovPath)
+        ovSrc->column("age", ColumnType.TEXT)
+        IF ovSrc->read() THEN {
+            Data::DataFrame odf := $RETURNED
+            REFERENCE Data::TextColumn ageAsText =@ odf->textColumn("age")
+            r->expectString("forced-TEXT age stays text", ageAsText->get(0), "30")
+            REFERENCE Data::TextColumn odfName =@ odf->textColumn("name")
+            r->expectString("undeclared name still text", odfName->get(1), "bob")
+        }
+        ELSE {
+            r->fail("override read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── CsvSource: numeric-prefixed text infers TEXT, not NUMBER (victim 5) ──
+        // Regression: the strtod shim once accepted trailing garbage ("1.5abc"→1.5),
+        // so a column of numeric-prefixed text mis-inferred as NUMBER. The strictness
+        // fix (EV_convert_native.c) makes `INTO float64` reject it → the column stays TEXT.
+        r->beginSection("CsvSource numeric-prefixed text stays TEXT (victim 5)")
+        String v5Text := "tag,n\n1.5abc,10\n2.0x,20\n"
+        String v5Path := "/tmp/envzn_datatest_victim5.csv"
+        File v5f := CREATE File(v5Path)
+        STATUS v5o = v5f->openWrite()
+        IF v5o IS FAILURE THEN {
+            RETURN (FAILURE("victim5: open"))
+        }
+        STATUS v5w = v5f->writeText(v5Text)
+        IF v5w IS FAILURE THEN {
+            RETURN (FAILURE("victim5: write"))
+        }
+        STATUS v5c = v5f->close()
+        IF v5c IS FAILURE THEN {
+            RETURN (FAILURE("victim5: close"))
+        }
+        Data::CsvSource v5Src := CREATE Data::CsvSource(v5Path)
+        IF v5Src->read() THEN {
+            Data::DataFrame v5df := $RETURNED
+            REFERENCE Data::TextColumn tagCol =@ v5df->textColumn("tag")
+            r->expectString("numeric-prefixed cell stays text", tagCol->get(0), "1.5abc")
+            r->expectString("second numeric-prefixed cell stays text", tagCol->get(1), "2.0x")
+        }
+        ELSE {
+            r->fail("victim5 read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── CsvSource: requireColumns strict schema ──────────────────────
+        r->beginSection("CsvSource requireColumns")
+        String reqText := "name,age\nalice,30\nbob,25\n"
+        String reqPath := "/tmp/envzn_datatest_require.csv"
+        File reqFile := CREATE File(reqPath)
+        STATUS reqOpen = reqFile->openWrite()
+        IF reqOpen IS FAILURE THEN {
+            RETURN (FAILURE("require: open"))
+        }
+        STATUS reqWrite = reqFile->writeText(reqText)
+        IF reqWrite IS FAILURE THEN {
+            RETURN (FAILURE("require: write"))
+        }
+        STATUS reqClose = reqFile->close()
+        IF reqClose IS FAILURE THEN {
+            RETURN (FAILURE("require: close"))
+        }
+        // exact-match schema [name:TEXT, age:NUMBER]
+        Data::ColumnSpec[] schema
+        Data::ColumnSpec sp0
+        sp0.name = "name"
+        sp0.type = Data::ColumnType.TEXT
+        schema[schema.length] = sp0
+        Data::ColumnSpec sp1
+        sp1.name = "age"
+        sp1.type = Data::ColumnType.NUMBER
+        schema[schema.length] = sp1
+        Data::CsvSource reqSrc := CREATE Data::CsvSource(reqPath)
+        reqSrc->requireColumns(schema)
+        IF reqSrc->read() THEN {
+            Data::DataFrame rdf := $RETURNED
+            r->expectInt("requireColumns exact match reads", rdf->columnCount(), 2)
+            REFERENCE Data::NumberColumn rAge =@ rdf->numberColumn("age")
+            r->expectBool("schema forced age NUMBER", rAge->kind() == NumberKind.INTEGER, TRUE)
+        }
+        ELSE {
+            r->fail("require exact", "read FAILED on an exact schema")
+        }
+        // mismatched schema [name, email] -> the read must FAIL (email missing / age extra)
+        Data::ColumnSpec[] badSchema
+        Data::ColumnSpec bp0
+        bp0.name = "name"
+        bp0.type = Data::ColumnType.TEXT
+        badSchema[badSchema.length] = bp0
+        Data::ColumnSpec bp1
+        bp1.name = "email"
+        bp1.type = Data::ColumnType.TEXT
+        badSchema[badSchema.length] = bp1
+        Data::CsvSource badSrc := CREATE Data::CsvSource(reqPath)
+        badSrc->requireColumns(badSchema)
+        boolean reqFailed = FALSE
+        IF badSrc->read() THEN {
+            r->fail("require mismatch", "read should have FAILED on a mismatched schema")
+        }
+        ELSE {
+            reqFailed = TRUE
+        }
+        r->expectBool("requireColumns mismatch fails the read", reqFailed, TRUE)
+
+        // ── CsvSink: byte-exact round-trip ────────────────────────────────
+        // score mixes 42.50 (float) and 42 -> a FLOAT column; sourceText makes
+        // 42.50 stay 42.50 and 42 stay 42 on write-back.
+        r->beginSection("CsvSink round-trip")
+        String rtText := "name,age,score\nalice,30,42.50\nbob,25,42\n"
+        String rtInPath := "/tmp/envzn_datatest_rt_in.csv"
+        File rtInFile := CREATE File(rtInPath)
+        STATUS rtIo = rtInFile->openWrite()
+        IF rtIo IS FAILURE THEN {
+            RETURN (FAILURE("rt: open in"))
+        }
+        STATUS rtIw = rtInFile->writeText(rtText)
+        IF rtIw IS FAILURE THEN {
+            RETURN (FAILURE("rt: write in"))
+        }
+        STATUS rtIc = rtInFile->close()
+        IF rtIc IS FAILURE THEN {
+            RETURN (FAILURE("rt: close in"))
+        }
+        Data::CsvSource rtSrc := CREATE Data::CsvSource(rtInPath)
+        IF rtSrc->read() THEN {
+            Data::DataFrame rtFrame := $RETURNED
+            String rtOutPath := "/tmp/envzn_datatest_rt_out.csv"
+            Data::CsvSink sink := CREATE Data::CsvSink(rtOutPath)
+            STATUS sw = sink->write(rtFrame)
+            IF sw IS FAILURE THEN {
+                r->fail("rt write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File rtBack := CREATE File(rtOutPath)
+                STATUS rbo = rtBack->openRead()
+                IF rbo IS FAILURE THEN {
+                    RETURN (FAILURE("rt: reopen"))
+                }
+                IF rtBack->readText() THEN {
+                    String written := $RETURNED
+                    r->expectString("round-trip byte-exact", written, rtText)
+                }
+                ELSE {
+                    r->fail("rt readback", "could not read the written file")
+                }
+            }
+        }
+        ELSE {
+            r->fail("rt read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 7: normalizeHeaders (trim + lowercase + snake_case) ─────
+        r->beginSection("normalizeHeaders")
+        String nhText := "Name , Work Email ,LinkedIn Profile\nalice,a@x.com,in/alice\n"
+        String nhPath := "/tmp/envzn_datatest_nh.csv"
+        IF NOT writeFile(nhPath, nhText) THEN {
+            RETURN (FAILURE("nh: write"))
+        }
+        Data::CsvSource nhSrc := CREATE Data::CsvSource(nhPath)
+        IF nhSrc->read() THEN {
+            Data::DataFrame nhRaw := $RETURNED
+            Data::DataFrame nhNorm := nhRaw->normalizeHeaders()
+            r->expectBool("' Work Email ' -> work_email", nhNorm->hasColumn("work_email"), TRUE)
+            r->expectBool("'LinkedIn Profile' -> linkedin_profile", nhNorm->hasColumn("linkedin_profile"), TRUE)
+            r->expectBool("original 'Work Email' gone", nhNorm->hasColumn("Work Email"), FALSE)
+            r->expectInt("column count unchanged", nhNorm->columnCount(), 3)
+            REFERENCE Data::TextColumn nhEmail =@ nhNorm->textColumn("work_email")
+            r->expectString("rename preserves cell data", nhEmail->get(0), "a@x.com")
+            // the source frame is immutable — the transform derived a new frame
+            r->expectBool("source frame untouched", nhRaw->hasColumn("work_email"), FALSE)
+            r->expectInt("source frame still 3 cols", nhRaw->columnCount(), 3)
+        }
+        ELSE {
+            r->fail("nh read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 7: dropDuplicateColumns (keep-first, post-normalize) ────
+        r->beginSection("dropDuplicateColumns")
+        String ddText := "Work Email,work_email,age\na@x.com,a@x.com,30\nb@y.com,b@y.com,25\n"
+        String ddPath := "/tmp/envzn_datatest_dd.csv"
+        IF NOT writeFile(ddPath, ddText) THEN {
+            RETURN (FAILURE("dd: write"))
+        }
+        Data::CsvSource ddSrc := CREATE Data::CsvSource(ddPath)
+        IF ddSrc->read() THEN {
+            Data::DataFrame ddRaw := $RETURNED
+            Data::DataFrame ddNorm := ddRaw->normalizeHeaders()
+            r->expectInt("collision makes two work_email", ddNorm->columnCount(), 3)
+            Data::DataFrame ddUniq := ddNorm->dropDuplicateColumns()
+            r->expectInt("duplicate collapsed", ddUniq->columnCount(), 2)
+            r->expectBool("kept work_email", ddUniq->hasColumn("work_email"), TRUE)
+            r->expectBool("kept age", ddUniq->hasColumn("age"), TRUE)
+            REFERENCE Data::TextColumn ddEmail =@ ddUniq->textColumn("work_email")
+            r->expectString("kept first column's data", ddEmail->get(0), "a@x.com")
+        }
+        ELSE {
+            r->fail("dd read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 7: dropEmptyColumns (all-null / all-blank) ──────────────
+        r->beginSection("dropEmptyColumns")
+        String deText := "name,notes,age\nalice,,30\nbob,,25\n"
+        String dePath := "/tmp/envzn_datatest_de.csv"
+        IF NOT writeFile(dePath, deText) THEN {
+            RETURN (FAILURE("de: write"))
+        }
+        Data::CsvSource deSrc := CREATE Data::CsvSource(dePath)
+        IF deSrc->read() THEN {
+            Data::DataFrame deRaw := $RETURNED
+            Data::DataFrame deClean := deRaw->dropEmptyColumns()
+            r->expectInt("empty column dropped", deClean->columnCount(), 2)
+            r->expectBool("all-null notes dropped", deClean->hasColumn("notes"), FALSE)
+            r->expectBool("name kept", deClean->hasColumn("name"), TRUE)
+            r->expectBool("age kept", deClean->hasColumn("age"), TRUE)
+        }
+        ELSE {
+            r->fail("de read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 7: requireValues (drop rows null OR whitespace-blank) ───
+        r->beginSection("requireValues")
+        String rvText := "name,email\nalice,a@x.com\nbob,   \ncarol,c@z.com\ndave,\n"
+        String rvPath := "/tmp/envzn_datatest_rv.csv"
+        IF NOT writeFile(rvPath, rvText) THEN {
+            RETURN (FAILURE("rv: write"))
+        }
+        Data::CsvSource rvSrc := CREATE Data::CsvSource(rvPath)
+        IF rvSrc->read() THEN {
+            Data::DataFrame rvRaw := $RETURNED
+            r->expectInt("before: 4 rows", rvRaw->rowCount(), 4)
+            String[] rvNeed
+            rvNeed[0] := "email"
+            Data::DataFrame rvClean := rvRaw->requireValues(rvNeed)
+            r->expectInt("blank + null rows dropped", rvClean->rowCount(), 2)
+            REFERENCE Data::TextColumn rvName =@ rvClean->textColumn("name")
+            r->expectString("survivor 0 is alice", rvName->get(0), "alice")
+            r->expectString("survivor 1 is carol (bob blank, dave null)", rvName->get(1), "carol")
+            REFERENCE Data::TextColumn rvEmail =@ rvClean->textColumn("email")
+            r->expectString("email realigned to survivors", rvEmail->get(1), "c@z.com")
+        }
+        ELSE {
+            r->fail("rv read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 7: select (structural pick + reorder; unknown panics) ───
+        r->beginSection("select")
+        String selText := "name,email,age\nalice,a@x.com,30\nbob,b@y.com,25\n"
+        String selPath := "/tmp/envzn_datatest_sel.csv"
+        IF NOT writeFile(selPath, selText) THEN {
+            RETURN (FAILURE("sel: write"))
+        }
+        Data::CsvSource selSrc := CREATE Data::CsvSource(selPath)
+        IF selSrc->read() THEN {
+            Data::DataFrame selRaw := $RETURNED
+            String[] selCols
+            selCols[0] := "age"
+            selCols[1] := "name"
+            Data::DataFrame selOut := selRaw->select(selCols)
+            r->expectInt("select column count", selOut->columnCount(), 2)
+            String[] selNames := selOut->columnNames()
+            r->expectString("select reorders [0]=age", selNames[0]->clone(), "age")
+            r->expectString("select reorders [1]=name", selNames[1]->clone(), "name")
+            r->expectBool("unselected email excluded", selOut->hasColumn("email"), FALSE)
+            boolean selPanic = FALSE
+            String[] selBad
+            selBad[0] := "ghost"
+            TRY {
+                Data::DataFrame selNope := selRaw->select(selBad)
+                r->expectInt("unreachable", selNope->columnCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                selPanic = TRUE
+            }
+            r->expectBool("select unknown column panics DataError", selPanic, TRUE)
+        }
+        ELSE {
+            r->fail("sel read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 7: a structural transform preserves round-trip fidelity ─
+        // Score (42.50 + 42 -> FLOAT with sourceText) survives normalizeHeaders
+        // byte-exact: withName carries the numeric column's source text across.
+        r->beginSection("transform preserves fidelity")
+        String rtfText := "Age,Score\n30,42.50\n25,42\n"
+        String rtfPath := "/tmp/envzn_datatest_rtf.csv"
+        IF NOT writeFile(rtfPath, rtfText) THEN {
+            RETURN (FAILURE("rtf: write"))
+        }
+        Data::CsvSource rtfSrc := CREATE Data::CsvSource(rtfPath)
+        IF rtfSrc->read() THEN {
+            Data::DataFrame rtfRaw := $RETURNED
+            Data::DataFrame rtfNorm := rtfRaw->normalizeHeaders()
+            String rtfOutPath := "/tmp/envzn_datatest_rtf_out.csv"
+            Data::CsvSink rtfSink := CREATE Data::CsvSink(rtfOutPath)
+            STATUS rtfw = rtfSink->write(rtfNorm)
+            IF rtfw IS FAILURE THEN {
+                r->fail("rtf write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File rtfBack := CREATE File(rtfOutPath)
+                STATUS rtfo = rtfBack->openRead()
+                IF rtfo IS FAILURE THEN {
+                    RETURN (FAILURE("rtf: reopen"))
+                }
+                IF rtfBack->readText() THEN {
+                    String rtfWritten := $RETURNED
+                    r->expectString("renamed numeric column still byte-exact", rtfWritten, "age,score\n30,42.50\n25,42\n")
+                }
+                ELSE {
+                    r->fail("rtf readback", "could not read the written file")
+                }
+            }
+        }
+        ELSE {
+            r->fail("rtf read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 8: ColumnExpr vectorised transforms + with/select ───────
+        r->beginSection("ColumnExpr transforms")
+        String exText := "name,city\nLAURA WILLIAMS,  new york  \nbob smith,LA\n"
+        String exPath := "/tmp/envzn_datatest_expr.csv"
+        IF NOT writeFile(exPath, exText) THEN {
+            RETURN (FAILURE("expr: write"))
+        }
+        Data::CsvSource exSrc := CREATE Data::CsvSource(exPath)
+        IF exSrc->read() THEN {
+            Data::DataFrame exRaw := $RETURNED
+
+            // title() via with() — replaces the name column in place
+            Data::ColumnExpr[] tExprs
+            tExprs[0] := exRaw->col("name")->title()
+            Data::DataFrame tFrame := exRaw->with(tExprs)
+            REFERENCE Data::TextColumn tName =@ tFrame->textColumn("name")
+            r->expectString("title: LAURA WILLIAMS -> Laura Williams", tName->get(0), "Laura Williams")
+            r->expectString("title: bob smith -> Bob Smith", tName->get(1), "Bob Smith")
+            r->expectInt("with() preserves column count", tFrame->columnCount(), 2)
+
+            // trim()->upper() fused chain on a single column
+            Data::ColumnExpr[] uExprs
+            uExprs[0] := exRaw->col("city")->trim()->upper()
+            Data::DataFrame uFrame := exRaw->with(uExprs)
+            REFERENCE Data::TextColumn uCity =@ uFrame->textColumn("city")
+            r->expectString("trim+upper: '  new york  ' -> 'NEW YORK'", uCity->get(0), "NEW YORK")
+
+            // lower() over a MULTI-column expression
+            String[] bothNames
+            bothNames[0] := "name"
+            bothNames[1] := "city"
+            Data::ColumnExpr[] lExprs
+            lExprs[0] := exRaw->cols(bothNames)->lower()
+            Data::DataFrame lFrame := exRaw->with(lExprs)
+            REFERENCE Data::TextColumn lName =@ lFrame->textColumn("name")
+            r->expectString("multi-col lower: name", lName->get(0), "laura williams")
+            REFERENCE Data::TextColumn lCity =@ lFrame->textColumn("city")
+            r->expectString("multi-col lower: city (untrimmed)", lCity->get(0), "  new york  ")
+
+            // as() aliases into a NEW appended column
+            Data::ColumnExpr[] aExprs
+            aExprs[0] := exRaw->col("name")->upper()->as("shout")
+            Data::DataFrame aFrame := exRaw->with(aExprs)
+            r->expectInt("as() appends -> 3 columns", aFrame->columnCount(), 3)
+            r->expectBool("original name kept", aFrame->hasColumn("name"), TRUE)
+            r->expectBool("aliased column 'shout' added", aFrame->hasColumn("shout"), TRUE)
+            REFERENCE Data::TextColumn aShout =@ aFrame->textColumn("shout")
+            r->expectString("shout = UPPER(name)", aShout->get(0), "LAURA WILLIAMS")
+
+            // select() — only the expression results
+            Data::ColumnExpr[] sExprs
+            sExprs[0] := exRaw->col("name")->title()
+            Data::DataFrame sFrame := exRaw->select(sExprs)
+            r->expectInt("select: 1 column", sFrame->columnCount(), 1)
+            r->expectBool("select keeps name", sFrame->hasColumn("name"), TRUE)
+            r->expectBool("select drops city", sFrame->hasColumn("city"), FALSE)
+
+            // the source frame is untouched by every transform above
+            REFERENCE Data::TextColumn exOrig =@ exRaw->textColumn("name")
+            r->expectString("source frame untouched", exOrig->get(0), "LAURA WILLIAMS")
+        }
+        ELSE {
+            r->fail("expr read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 8: ColumnExpr.replace (regex) — the Bob (Bobby) clean ───
+        r->beginSection("ColumnExpr replace (regex)")
+        String rpText := "name\nBob (Bobby)\nAlice\nMike (Mikey) Jones\n"
+        String rpPath := "/tmp/envzn_datatest_replace.csv"
+        IF NOT writeFile(rpPath, rpText) THEN {
+            RETURN (FAILURE("replace: write"))
+        }
+        Data::CsvSource rpSrc := CREATE Data::CsvSource(rpPath)
+        IF rpSrc->read() THEN {
+            Data::DataFrame rpRaw := $RETURNED
+            Regex::Regex paren := CREATE Regex::Regex(" \\([^)]*\\)", "")
+            Data::ColumnExpr[] rpExprs
+            rpExprs[0] := rpRaw->col("name")->replace(paren, "")
+            Data::DataFrame rpFrame := rpRaw->with(rpExprs)
+            REFERENCE Data::TextColumn rpName =@ rpFrame->textColumn("name")
+            r->expectString("Bob (Bobby) -> Bob", rpName->get(0), "Bob")
+            r->expectString("Alice unchanged", rpName->get(1), "Alice")
+            r->expectString("Mike (Mikey) Jones -> Mike Jones", rpName->get(2), "Mike Jones")
+        }
+        ELSE {
+            r->fail("replace read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 8: fused cols->replace->map (multi-column escape hatch) ─
+        r->beginSection("ColumnExpr fused replace+map")
+        String mpText := "first,last\nBOB (BOBBY),SMITH (SMITTY)\nALICE,JONES\n"
+        String mpPath := "/tmp/envzn_datatest_map.csv"
+        IF NOT writeFile(mpPath, mpText) THEN {
+            RETURN (FAILURE("map: write"))
+        }
+        Data::CsvSource mpSrc := CREATE Data::CsvSource(mpPath)
+        IF mpSrc->read() THEN {
+            Data::DataFrame mpRaw := $RETURNED
+            Regex::Regex mpParen := CREATE Regex::Regex(" \\([^)]*\\)", "")
+            String[] mpCols
+            mpCols[0] := "first"
+            mpCols[1] := "last"
+            // one fused expression over BOTH columns: strip "(...)" then title-case
+            Data::ColumnExpr[] mpExprs
+            mpExprs[0] := mpRaw->cols(mpCols)->replace(mpParen, "")->map(LAMBDA (c) {
+                STATUS s = c->toTitleCase()
+                IF s IS FAILURE THEN { }
+                // HACK(gh #291): a LAMBDA return of a class handle is emitted
+                // as a copy, which DynamicString no longer permits; the clone
+                // yields an rvalue the emitter can adopt. Restore `RETURN (c)`
+                // when #291 lands.
+                RETURN (c->clone())
+            })
+            Data::DataFrame mpFrame := mpRaw->with(mpExprs)
+            REFERENCE Data::TextColumn mpFirst =@ mpFrame->textColumn("first")
+            r->expectString("first: BOB (BOBBY) -> Bob", mpFirst->get(0), "Bob")
+            r->expectString("first: ALICE -> Alice", mpFirst->get(1), "Alice")
+            REFERENCE Data::TextColumn mpLast =@ mpFrame->textColumn("last")
+            r->expectString("last: SMITH (SMITTY) -> Smith", mpLast->get(0), "Smith")
+            r->expectString("last: JONES -> Jones", mpLast->get(1), "Jones")
+        }
+        ELSE {
+            r->fail("map read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 8: withColumn (Row -> DynamicString row lambda) ─────────
+        r->beginSection("withColumn (row lambda)")
+        String wcText := "first,last\nJohn,Doe\nJane,Smith\n"
+        String wcPath := "/tmp/envzn_datatest_wc.csv"
+        IF NOT writeFile(wcPath, wcText) THEN {
+            RETURN (FAILURE("wc: write"))
+        }
+        Data::CsvSource wcSrc := CREATE Data::CsvSource(wcPath)
+        IF wcSrc->read() THEN {
+            Data::DataFrame wcRaw := $RETURNED
+            Data::DataFrame wcFrame := wcRaw->withColumn("full", LAMBDA (row) {
+                DynamicString d := CREATE DynamicString(row->text("first"))
+                STATUS s1 = d->append(" ")
+                IF s1 IS FAILURE THEN { }
+                STATUS s2 = d->append(row->text("last"))
+                IF s2 IS FAILURE THEN { }
+                // HACK(gh #291): see the map lambda above — `RETURN (d)` of an
+                // owned local should move; the emitter copies. Restore when fixed.
+                RETURN (d->clone())
+            })
+            r->expectInt("withColumn appends -> 3 columns", wcFrame->columnCount(), 3)
+            r->expectBool("withColumn adds 'full'", wcFrame->hasColumn("full"), TRUE)
+            REFERENCE Data::TextColumn wcFull =@ wcFrame->textColumn("full")
+            r->expectString("row 0: John + Doe", wcFull->get(0), "John Doe")
+            r->expectString("row 1: Jane + Smith", wcFull->get(1), "Jane Smith")
+            // source untouched
+            r->expectInt("source frame still 2 columns", wcRaw->columnCount(), 2)
+        }
+        ELSE {
+            r->fail("wc read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 8: FOR row IN frame (ObjectIterator OF Row) ─────────────
+        r->beginSection("FOR row IN frame")
+        String fiText := "name,notes\nAlice,hi\nBob,\nCarol,yo\n"
+        String fiPath := "/tmp/envzn_datatest_forin.csv"
+        IF NOT writeFile(fiPath, fiText) THEN {
+            RETURN (FAILURE("forin: write"))
+        }
+        Data::CsvSource fiSrc := CREATE Data::CsvSource(fiPath)
+        IF fiSrc->read() THEN {
+            Data::DataFrame fiFrame := $RETURNED
+            DynamicString fiAcc := CREATE DynamicString("")
+            int64 fiRows = 0
+            int64 fiEmpties = 0
+            FOR fRow IN fiFrame {
+                STATUS a1 = fiAcc->append(fRow->text("name"))
+                IF a1 IS FAILURE THEN { }
+                STATUS a2 = fiAcc->append("-")
+                IF a2 IS FAILURE THEN { }
+                fiEmpties = fiEmpties + fRow->emptyCount()
+                fiRows = fiRows + 1
+            }
+            r->expectInt("FOR-IN visited every row", fiRows, 3)
+            r->expectString("FOR-IN order preserved", fiAcc->toString(), "Alice-Bob-Carol-")
+            r->expectInt("row->emptyCount summed (Bob's blank notes)", fiEmpties, 1)
+            // a second pass proves iterator() hands back a fresh walk
+            int64 fiRows2 = 0
+            FOR fRow2 IN fiFrame {
+                fiRows2 = fiRows2 + 1
+            }
+            r->expectInt("second FOR-IN is a fresh walk", fiRows2, 3)
+        }
+        ELSE {
+            r->fail("forin read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── D-1: BoolColumn from literal 0/1 + mask ───────────────────────
+        r->beginSection("D-1 BoolColumn literal")
+        uint8[] bVals
+        bVals[0] = 1
+        bVals[1] = 0
+        bVals[2] = 1
+        bVals[3] = 0
+        uint8[] bMask
+        bMask[0] = 11          // bits 0,1,3 present; bit 2 (row 2) null
+        mda::Column[uint8] bBacking := CREATE mda::Column[uint8](bVals, bMask)
+        mda::TextColumn bNoSrc = EMPTY
+        String bName := "flag"
+        Data::BoolColumn flags := CREATE Data::BoolColumn(bName, bBacking, bNoSrc)
+        r->expectInt("bool length", flags->length(), 4)
+        r->expectString("bool name", flags->name(), "flag")
+        r->expectBool("bool get(0)", flags->get(0), TRUE)
+        r->expectBool("bool get(1)", flags->get(1), FALSE)
+        r->expectBool("bool isNull(2)", flags->isNull(2), TRUE)
+        r->expectBool("bool isNullOrBlank(2)", flags->isNullOrBlank(2), TRUE)
+        r->expectBool("bool isNull(3)", flags->isNull(3), FALSE)
+        r->expectInt("bool nullCount", flags->nullCount(), 1)
+        r->expectInt("bool trueCount", flags->trueCount(), 1)
+        r->expectInt("bool falseCount", flags->falseCount(), 2)
+        r->expectBool("literal bool has no source text", flags->hasSourceText(), FALSE)
+        Data::BoolColumn filled := flags->fillNull(TRUE)
+        r->expectInt("fillNull nullCount", filled->nullCount(), 0)
+        r->expectInt("fillNull trueCount", filled->trueCount(), 2)
+        r->expectBool("fillNull get(2)", filled->get(2), TRUE)
+        r->expectInt("source untouched by fillNull", flags->nullCount(), 1)
+        boolean[] bKeep
+        bKeep[0] = TRUE
+        bKeep[1] = FALSE
+        bKeep[2] = TRUE
+        bKeep[3] = TRUE
+        Data::IColumn kept := flags->filterRows(bKeep)
+        r->expectInt("filterRows length", kept->length(), 3)
+        r->expectInt("filterRows nullCount", kept->nullCount(), 1)
+        r->expectBool("filterRows isNull(1)", kept->isNull(1), TRUE)
+        Data::IColumn renamed := flags->withName("renamed")
+        r->expectString("withName name", renamed->name(), "renamed")
+        r->expectInt("withName length", renamed->length(), 4)
+
+        // ── D-1: BoolColumn in a frame (FrameBuilder + boolColumn accessor) ──
+        r->beginSection("D-1 BoolColumn accessor")
+        Data::FrameBuilder bfb := CREATE Data::FrameBuilder()
+        bfb->addColumn(filled)
+        Data::DataFrame bdf := bfb->build()
+        r->expectInt("bool frame rowCount", bdf->rowCount(), 4)
+        REFERENCE Data::BoolColumn bacc =@ bdf->boolColumn("flag")
+        r->expectInt("boolColumn trueCount", bacc->trueCount(), 2)
+        REFERENCE Data::IColumn bface =@ bdf->column("flag")
+        r->expectInt("bool column() face length", bface->length(), 4)
+        boolean caughtBoolWrong = FALSE
+        TRY {
+            REFERENCE Data::NumberColumn badB =@ bdf->numberColumn("flag")
+            r->expectInt("unreachable", badB->length(), 0)
+        }
+        RECOVER (Data::DataError e) {
+            caughtBoolWrong = TRUE
+        }
+        r->expectBool("numberColumn on a bool panics DataError", caughtBoolWrong, TRUE)
+        boolean caughtBoolMissing = FALSE
+        TRY {
+            REFERENCE Data::BoolColumn missB =@ bdf->boolColumn("nope")
+            r->expectInt("unreachable", missB->length(), 0)
+        }
+        RECOVER (Data::DataError e) {
+            caughtBoolMissing = TRUE
+        }
+        r->expectBool("boolColumn missing panics DataError", caughtBoolMissing, TRUE)
+
+        // ── D-1: derived (no source text) bool writes canonical true/false ──
+        String bcOutPath := "/tmp/envzn_datatest_bool_canon.csv"
+        Data::CsvSink bcSink := CREATE Data::CsvSink(bcOutPath)
+        STATUS bcw = bcSink->write(bdf)
+        IF bcw IS FAILURE THEN {
+            r->fail("bool canonical write", "CsvSink->write() returned FAILURE")
+        }
+        ELSE {
+            File bcBack := CREATE File(bcOutPath)
+            STATUS bcbo = bcBack->openRead()
+            IF bcbo IS FAILURE THEN {
+                RETURN (FAILURE("bool canon: reopen"))
+            }
+            IF bcBack->readText() THEN {
+                String bcWritten := $RETURNED
+                r->expectString("derived bool writes canonical", bcWritten, "flag\ntrue\nfalse\ntrue\nfalse\n")
+            }
+            ELSE {
+                r->fail("bool canon readback", "could not read the written file")
+            }
+        }
+
+        // ── D-1: CSV inference — a true/False/TRUE column is BOOL, round-trips byte-exact ──
+        r->beginSection("D-1 CsvSource bool inference")
+        String biText := "name,active,n\nalice,true,1\nbob,False,0\ncarol,TRUE,1\ndave,,0\n"
+        String biPath := "/tmp/envzn_datatest_bool_infer.csv"
+        IF NOT writeFile(biPath, biText) THEN {
+            RETURN (FAILURE("bool infer: write"))
+        }
+        Data::CsvSource biSrc := CREATE Data::CsvSource(biPath)
+        IF biSrc->read() THEN {
+            Data::DataFrame bidf := $RETURNED
+            REFERENCE Data::BoolColumn activeC =@ bidf->boolColumn("active")
+            r->expectBool("inferred active[0]", activeC->get(0), TRUE)
+            r->expectBool("inferred active[1]", activeC->get(1), FALSE)
+            r->expectBool("inferred active[2]", activeC->get(2), TRUE)
+            r->expectBool("inferred active[3] null", activeC->isNull(3), TRUE)
+            r->expectInt("inferred active nullCount", activeC->nullCount(), 1)
+            r->expectInt("inferred active trueCount", activeC->trueCount(), 2)
+            r->expectBool("inferred bool keeps source text", activeC->hasSourceText(), TRUE)
+            r->expectString("source text False preserved", activeC->sourceTextAt(1), "False")
+            REFERENCE Data::NumberColumn nC =@ bidf->numberColumn("n")
+            r->expectBool("a 0/1 column stays NUMBER", nC->kind() == NumberKind.INTEGER, TRUE)
+            String biOutPath := "/tmp/envzn_datatest_bool_infer_out.csv"
+            Data::CsvSink biSink := CREATE Data::CsvSink(biOutPath)
+            STATUS biw = biSink->write(bidf)
+            IF biw IS FAILURE THEN {
+                r->fail("bool infer write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File biBack := CREATE File(biOutPath)
+                STATUS bibo = biBack->openRead()
+                IF bibo IS FAILURE THEN {
+                    RETURN (FAILURE("bool infer: reopen"))
+                }
+                IF biBack->readText() THEN {
+                    String biWritten := $RETURNED
+                    r->expectString("bool round-trip byte-exact", biWritten, biText)
+                }
+                ELSE {
+                    r->fail("bool infer readback", "could not read the written file")
+                }
+            }
+        }
+        ELSE {
+            r->fail("bool infer read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── D-1: a mixed column stays TEXT; declared BOOL on a non-boolean cell fails ──
+        r->beginSection("D-1 CsvSource bool declared")
+        String bmText := "name,flag\nalice,true\nbob,yes\n"
+        String bmPath := "/tmp/envzn_datatest_bool_mixed.csv"
+        IF NOT writeFile(bmPath, bmText) THEN {
+            RETURN (FAILURE("bool mixed: write"))
+        }
+        Data::CsvSource bmSrc := CREATE Data::CsvSource(bmPath)
+        IF bmSrc->read() THEN {
+            Data::DataFrame bmdf := $RETURNED
+            REFERENCE Data::TextColumn mixedC =@ bmdf->textColumn("flag")
+            r->expectString("mixed true/yes stays TEXT", mixedC->get(1), "yes")
+        }
+        ELSE {
+            r->fail("bool mixed read", "CsvSource->read() returned FAILURE")
+        }
+        Data::CsvSource bdSrc := CREATE Data::CsvSource(bmPath)
+        bdSrc->column("flag", Data::ColumnType.BOOL)
+        boolean declaredBoolFailed = FALSE
+        IF bdSrc->read() THEN {
+            Data::DataFrame ignored := $RETURNED
+            r->expectInt("unreachable", ignored->rowCount(), 0)
+        }
+        ELSE {
+            declaredBoolFailed = TRUE
+            String bdMsg := $ERR_MESSAGE
+            r->expectBool("declared BOOL failure names the cell", bdMsg->contains("yes"), TRUE)
+        }
+        r->expectBool("declared BOOL on non-boolean cell fails the read", declaredBoolFailed, TRUE)
+        String bokText := "name,flag\nalice,true\nbob,false\n"
+        String bokPath := "/tmp/envzn_datatest_bool_decl_ok.csv"
+        IF NOT writeFile(bokPath, bokText) THEN {
+            RETURN (FAILURE("bool decl ok: write"))
+        }
+        Data::CsvSource bokSrc := CREATE Data::CsvSource(bokPath)
+        Data::ColumnSpec[] bokSchema
+        Data::ColumnSpec bok0
+        bok0.name = "name"
+        bok0.type = Data::ColumnType.TEXT
+        bokSchema[bokSchema.length] = bok0
+        Data::ColumnSpec bok1
+        bok1.name = "flag"
+        bok1.type = Data::ColumnType.BOOL
+        bokSchema[bokSchema.length] = bok1
+        bokSrc->requireColumns(bokSchema)
+        IF bokSrc->read() THEN {
+            Data::DataFrame bokdf := $RETURNED
+            REFERENCE Data::BoolColumn bokC =@ bokdf->boolColumn("flag")
+            r->expectBool("schema-declared BOOL[1]", bokC->get(1), FALSE)
+        }
+        ELSE {
+            r->fail("bool decl ok read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── D-2: DecimalColumn from literal values + mask ─────────────────
+        r->beginSection("D-2 DecimalColumn literal")
+        decimal128[] dVals
+        decimal128 d0 = 19.99
+        decimal128 d1 = 0.1
+        decimal128 d2 = 0.2
+        decimal128 d3 = 0
+        dVals[0] = d0
+        dVals[1] = d1
+        dVals[2] = d2
+        dVals[3] = d3
+        uint8[] dMask
+        dMask[0] = 7           // rows 0,1,2 present; row 3 null
+        mda::Column[decimal128] dBacking := CREATE mda::Column[decimal128](dVals, dMask)
+        mda::TextColumn dNoSrc = EMPTY
+        String dName := "price"
+        Data::DecimalColumn prices := CREATE Data::DecimalColumn(dName, dBacking, dNoSrc, 2)
+        r->expectInt("decimal length", prices->length(), 4)
+        r->expectString("decimal name", prices->name(), "price")
+        r->expectInt("decimal scale", prices->scale(), 2)
+        decimal128 p0 = prices->get(0)
+        r->expectString("decimal get(0)", p0 INTO String, "19.99")
+        decimal128 pSum = prices->get(1) + prices->get(2)
+        r->expectString("0.1 + 0.2 is exactly 0.3", pSum INTO String, "0.3")
+        r->expectBool("decimal isNull(3)", prices->isNull(3), TRUE)
+        r->expectInt("decimal nullCount", prices->nullCount(), 1)
+        r->expectBool("literal decimal has no source text", prices->hasSourceText(), FALSE)
+        decimal128 zero = 0
+        Data::DecimalColumn dFilled := prices->fillNull(zero)
+        r->expectInt("decimal fillNull nullCount", dFilled->nullCount(), 0)
+        decimal128 f3 = dFilled->get(3)
+        r->expectString("decimal fillNull get(3)", f3 INTO String, "0")
+        r->expectInt("decimal fillNull keeps scale", dFilled->scale(), 2)
+        boolean[] dKeep
+        dKeep[0] = TRUE
+        dKeep[1] = FALSE
+        dKeep[2] = FALSE
+        dKeep[3] = TRUE
+        Data::IColumn dKept := prices->filterRows(dKeep)
+        r->expectInt("decimal filterRows length", dKept->length(), 2)
+        r->expectInt("decimal filterRows nullCount", dKept->nullCount(), 1)
+        Data::IColumn dRenamed := prices->withName("cost")
+        r->expectString("decimal withName", dRenamed->name(), "cost")
+
+        // ── D-2: DecimalColumn in a frame + canonical write at scale ──────
+        r->beginSection("D-2 DecimalColumn accessor")
+        Data::FrameBuilder dfb := CREATE Data::FrameBuilder()
+        dfb->addColumn(dFilled)
+        Data::DataFrame ddf := dfb->build()
+        REFERENCE Data::DecimalColumn dacc =@ ddf->decimalColumn("price")
+        r->expectInt("decimalColumn scale", dacc->scale(), 2)
+        boolean caughtDecWrong = FALSE
+        TRY {
+            REFERENCE Data::NumberColumn badD =@ ddf->numberColumn("price")
+            r->expectInt("unreachable", badD->length(), 0)
+        }
+        RECOVER (Data::DataError e) {
+            caughtDecWrong = TRUE
+        }
+        r->expectBool("numberColumn on a decimal panics DataError", caughtDecWrong, TRUE)
+        String dcOutPath := "/tmp/envzn_datatest_dec_canon.csv"
+        Data::CsvSink dcSink := CREATE Data::CsvSink(dcOutPath)
+        STATUS dcw = dcSink->write(ddf)
+        IF dcw IS FAILURE THEN {
+            r->fail("decimal canonical write", "CsvSink->write() returned FAILURE")
+        }
+        ELSE {
+            File dcBack := CREATE File(dcOutPath)
+            STATUS dcbo = dcBack->openRead()
+            IF dcbo IS FAILURE THEN {
+                RETURN (FAILURE("decimal canon: reopen"))
+            }
+            IF dcBack->readText() THEN {
+                String dcWritten := $RETURNED
+                r->expectString("derived decimal writes canonical at scale", dcWritten, "price\n19.99\n0.10\n0.20\n0.00\n")
+            }
+            ELSE {
+                r->fail("decimal canon readback", "could not read the written file")
+            }
+        }
+
+        // ── D-2: declared DECIMAL from CSV round-trips; undeclared stays NUMBER ──
+        r->beginSection("D-2 CsvSource decimal declared")
+        String decText := "item,price\napple,1.10\npear,2\nfig,\nplum,0.005\n"
+        String decPath := "/tmp/envzn_datatest_dec_decl.csv"
+        IF NOT writeFile(decPath, decText) THEN {
+            RETURN (FAILURE("decimal decl: write"))
+        }
+        Data::CsvSource decSrc := CREATE Data::CsvSource(decPath)
+        decSrc->column("price", Data::ColumnType.DECIMAL)
+        IF decSrc->read() THEN {
+            Data::DataFrame decdf := $RETURNED
+            REFERENCE Data::DecimalColumn priceC =@ decdf->decimalColumn("price")
+            decimal128 pc0 = priceC->get(0)
+            r->expectString("declared decimal get(0)", pc0 INTO String, "1.10")
+            decimal128 pc1 = priceC->get(1)
+            r->expectString("declared decimal get(1)", pc1 INTO String, "2")
+            r->expectBool("declared decimal null cell", priceC->isNull(2), TRUE)
+            r->expectInt("declared decimal scale is the widest cell", priceC->scale(), 3)
+            r->expectBool("declared decimal keeps source text", priceC->hasSourceText(), TRUE)
+            r->expectString("declared decimal source text", priceC->sourceTextAt(1), "2")
+            String decOutPath := "/tmp/envzn_datatest_dec_decl_out.csv"
+            Data::CsvSink decSink := CREATE Data::CsvSink(decOutPath)
+            STATUS decw = decSink->write(decdf)
+            IF decw IS FAILURE THEN {
+                r->fail("decimal decl write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File decBack := CREATE File(decOutPath)
+                STATUS decbo = decBack->openRead()
+                IF decbo IS FAILURE THEN {
+                    RETURN (FAILURE("decimal decl: reopen"))
+                }
+                IF decBack->readText() THEN {
+                    String decWritten := $RETURNED
+                    r->expectString("declared decimal round-trip byte-exact", decWritten, decText)
+                }
+                ELSE {
+                    r->fail("decimal decl readback", "could not read the written file")
+                }
+            }
+        }
+        ELSE {
+            r->fail("decimal decl read", "CsvSource->read() returned FAILURE")
+        }
+        Data::CsvSource dnSrc := CREATE Data::CsvSource(decPath)
+        IF dnSrc->read() THEN {
+            Data::DataFrame dndf := $RETURNED
+            REFERENCE Data::NumberColumn undeclared =@ dndf->numberColumn("price")
+            r->expectBool("undeclared numeric column is not inferred DECIMAL", undeclared->kind() == NumberKind.FLOAT, TRUE)
+        }
+        ELSE {
+            r->fail("decimal undeclared read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── D-2: a cell that cannot be an exact decimal FAILs the read ────
+        r->beginSection("D-2 CsvSource decimal inexact")
+        String dbText := "item,price\napple,1.10\npear,abc\n"
+        String dbPath := "/tmp/envzn_datatest_dec_bad.csv"
+        IF NOT writeFile(dbPath, dbText) THEN {
+            RETURN (FAILURE("decimal bad: write"))
+        }
+        Data::CsvSource dbSrc := CREATE Data::CsvSource(dbPath)
+        dbSrc->column("price", Data::ColumnType.DECIMAL)
+        boolean decBadFailed = FALSE
+        IF dbSrc->read() THEN {
+            Data::DataFrame ignoredD := $RETURNED
+            r->expectInt("unreachable", ignoredD->rowCount(), 0)
+        }
+        ELSE {
+            decBadFailed = TRUE
+            String dbMsg := $ERR_MESSAGE
+            r->expectBool("decimal failure names the cell", dbMsg->contains("abc"), TRUE)
+        }
+        r->expectBool("non-decimal cell fails a declared DECIMAL read", decBadFailed, TRUE)
+        String dwText := "item,price\napple,1234567890123456789012345678901234567\n"
+        String dwPath := "/tmp/envzn_datatest_dec_wide.csv"
+        IF NOT writeFile(dwPath, dwText) THEN {
+            RETURN (FAILURE("decimal wide: write"))
+        }
+        Data::CsvSource dwSrc := CREATE Data::CsvSource(dwPath)
+        dwSrc->column("price", Data::ColumnType.DECIMAL)
+        boolean decWideFailed = FALSE
+        IF dwSrc->read() THEN {
+            Data::DataFrame ignoredW := $RETURNED
+            r->expectInt("unreachable", ignoredW->rowCount(), 0)
+        }
+        ELSE {
+            decWideFailed = TRUE
+        }
+        r->expectBool("a 37-digit cell fails a declared DECIMAL read (never rounds)", decWideFailed, TRUE)
+
+        // ── D-3: TemporalColumn — each kind from literals ─────────────────
+        r->beginSection("D-3 TemporalColumn literal")
+        int64 dayMs = 86400000
+        int64 jan1 = 1704067200000          // 2024-01-01T00:00:00Z
+        int64 tod = 3723000                 // 01:02:03
+
+        int64[] dateVals
+        dateVals[0] = 0
+        dateVals[1] = 19723                 // 2024-01-01
+        dateVals[2] = 0
+        uint8[] dateMask
+        dateMask[0] = 3                     // row 2 null
+        mda::Column[int64] dateBacking := CREATE mda::Column[int64](dateVals, dateMask)
+        String dateName := "when"
+        mda::Column[int32] dateOff = EMPTY
+        mda::TextColumn dateSrc = EMPTY
+        Data::TemporalColumn dates := CREATE Data::TemporalColumn(dateName, Data::TemporalKind.DATE, dateBacking, dateOff, dateSrc)
+        r->expectInt("date length", dates->length(), 3)
+        r->expectBool("date kind", dates->kind() == Data::TemporalKind.DATE, TRUE)
+        r->expectInt("date epochMs(0)", dates->getEpochMs(0), 0)
+        r->expectInt("date epochMs(1)", dates->getEpochMs(1), jan1)
+        DateTime dt1 := dates->getDateTime(1)
+        r->expectInt("date getDateTime year", dt1.year, 2024)
+        r->expectInt("date getDateTime month", dt1.month, 1)
+        r->expectInt("date getDateTime day", dt1.day, 1)
+        r->expectInt("date getDateTime hour is midnight UTC", dt1.hour, 0)
+        r->expectString("date canonical", dates->canonicalTextAt(1), "2024-01-01")
+        r->expectString("date canonical epoch", dates->canonicalTextAt(0), "1970-01-01")
+        r->expectBool("date isNull(2)", dates->isNull(2), TRUE)
+        r->expectInt("date nullCount", dates->nullCount(), 1)
+        r->expectInt("date offset is 0", dates->getOffsetMinutes(1), 0)
+
+        int64[] timeVals
+        timeVals[0] = tod
+        timeVals[1] = tod + 45
+        mda::Column[int64] timeBacking := CREATE mda::Column[int64](timeVals)
+        String timeName := "at"
+        mda::Column[int32] timeOff = EMPTY
+        mda::TextColumn timeSrc = EMPTY
+        Data::TemporalColumn times := CREATE Data::TemporalColumn(timeName, Data::TemporalKind.TIME, timeBacking, timeOff, timeSrc)
+        TimeDuration tod0 := times->getTimeOfDay(0)
+        r->expectInt("time getTimeOfDay totalMs", tod0->getTotalMs(), tod)
+        r->expectInt("time epochMs is millis-of-day", times->getEpochMs(1), tod + 45)
+        r->expectString("time canonical", times->canonicalTextAt(0), "01:02:03")
+        r->expectString("time canonical with millis", times->canonicalTextAt(1), "01:02:03.045")
+
+        int64[] ntzVals
+        ntzVals[0] = jan1 + tod
+        mda::Column[int64] ntzBacking := CREATE mda::Column[int64](ntzVals)
+        String ntzName := "wall"
+        mda::Column[int32] ntzOff = EMPTY
+        mda::TextColumn ntzSrc = EMPTY
+        Data::TemporalColumn ntz := CREATE Data::TemporalColumn(ntzName, Data::TemporalKind.TIMESTAMP_NTZ, ntzBacking, ntzOff, ntzSrc)
+        DateTime ndt := ntz->getDateTime(0)
+        r->expectInt("ntz hour", ndt.hour, 1)
+        r->expectInt("ntz minute", ndt.minute, 2)
+        r->expectInt("ntz second", ndt.second, 3)
+        r->expectString("ntz canonical has no zone", ntz->canonicalTextAt(0), "2024-01-01T01:02:03")
+
+        int64[] ltzVals
+        ltzVals[0] = jan1 + tod
+        mda::Column[int64] ltzBacking := CREATE mda::Column[int64](ltzVals)
+        String ltzName := "instant"
+        mda::Column[int32] ltzOff = EMPTY
+        mda::TextColumn ltzSrc = EMPTY
+        Data::TemporalColumn ltz := CREATE Data::TemporalColumn(ltzName, Data::TemporalKind.TIMESTAMP_LTZ, ltzBacking, ltzOff, ltzSrc)
+        r->expectString("ltz canonical is Z", ltz->canonicalTextAt(0), "2024-01-01T01:02:03Z")
+
+        int64[] tzVals
+        tzVals[0] = jan1
+        int32[] tzOffs
+        tzOffs[0] = 330
+        mda::Column[int64] tzBacking := CREATE mda::Column[int64](tzVals)
+        mda::Column[int32] tzOffsets := CREATE mda::Column[int32](tzOffs)
+        String tzName := "local"
+        mda::TextColumn tzSrc = EMPTY
+        Data::TemporalColumn tz := CREATE Data::TemporalColumn(tzName, Data::TemporalKind.TIMESTAMP_TZ, tzBacking, tzOffsets, tzSrc)
+        r->expectInt("tz epochMs is the instant", tz->getEpochMs(0), jan1)
+        r->expectInt("tz keeps its offset", tz->getOffsetMinutes(0), 330)
+        DateTime tdt := tz->getDateTime(0)
+        r->expectInt("tz getDateTime is the UTC instant", tdt.hour, 0)
+        r->expectString("tz canonical shows the wall clock and offset", tz->canonicalTextAt(0), "2024-01-01T05:30:00+05:30")
+        boolean[] tKeep
+        tKeep[0] = FALSE
+        tKeep[1] = TRUE
+        tKeep[2] = TRUE
+        Data::IColumn dKeptT := dates->filterRows(tKeep)
+        r->expectInt("temporal filterRows length", dKeptT->length(), 2)
+        r->expectInt("temporal filterRows nullCount", dKeptT->nullCount(), 1)
+        Data::IColumn tRenamed := tz->withName("renamed")
+        r->expectString("temporal withName", tRenamed->name(), "renamed")
+
+        // ── D-3: frame accessor + derived canonical write ─────────────────
+        r->beginSection("D-3 TemporalColumn accessor")
+        Data::FrameBuilder tfb := CREATE Data::FrameBuilder()
+        tfb->addColumn(dates)
+        Data::DataFrame tdf := tfb->build()
+        REFERENCE Data::TemporalColumn tacc =@ tdf->temporalColumn("when")
+        r->expectBool("temporalColumn kind", tacc->kind() == Data::TemporalKind.DATE, TRUE)
+        boolean caughtTemporalWrong = FALSE
+        TRY {
+            REFERENCE Data::TextColumn badT =@ tdf->textColumn("when")
+            r->expectInt("unreachable", badT->length(), 0)
+        }
+        RECOVER (Data::DataError e) {
+            caughtTemporalWrong = TRUE
+        }
+        r->expectBool("textColumn on a temporal panics DataError", caughtTemporalWrong, TRUE)
+        String tcOutPath := "/tmp/envzn_datatest_temporal_canon.csv"
+        Data::CsvSink tcSink := CREATE Data::CsvSink(tcOutPath)
+        STATUS tcw = tcSink->write(tdf)
+        IF tcw IS FAILURE THEN {
+            r->fail("temporal canonical write", "CsvSink->write() returned FAILURE")
+        }
+        ELSE {
+            File tcBack := CREATE File(tcOutPath)
+            STATUS tcbo = tcBack->openRead()
+            IF tcbo IS FAILURE THEN {
+                RETURN (FAILURE("temporal canon: reopen"))
+            }
+            IF tcBack->readText() THEN {
+                String tcWritten := $RETURNED
+                r->expectString("derived temporal writes ISO-8601", tcWritten, "when\n1970-01-01\n2024-01-01\n\n")
+            }
+            ELSE {
+                r->fail("temporal canon readback", "could not read the written file")
+            }
+        }
+
+        // ── D-3: CSV inference of ISO-8601 dates and timestamps ───────────
+        r->beginSection("D-3 CsvSource temporal inference")
+        String tiText := "when,stamp,wall,local,mixed,note\n2024-01-01,2024-01-01T01:02:03Z,2024-01-01T01:02:03,2024-01-01T01:02:03.500+05:30,2024-01-01T00:00:00Z,x\n2023-12-31,,2023-12-31T23:59:59,2023-12-31T23:59:59-08:00,2024-01-01T00:00:00,2024-01-01\n"
+        String tiPath := "/tmp/envzn_datatest_temporal_infer.csv"
+        IF NOT writeFile(tiPath, tiText) THEN {
+            RETURN (FAILURE("temporal infer: write"))
+        }
+        Data::CsvSource tiSrc := CREATE Data::CsvSource(tiPath)
+        IF tiSrc->read() THEN {
+            Data::DataFrame tidf := $RETURNED
+            REFERENCE Data::TemporalColumn whenC =@ tidf->temporalColumn("when")
+            r->expectBool("inferred DATE", whenC->kind() == Data::TemporalKind.DATE, TRUE)
+            DateTime w1 := whenC->getDateTime(1)
+            r->expectInt("inferred date day", w1.day, 31)
+            r->expectBool("inferred temporal keeps source text", whenC->hasSourceText(), TRUE)
+            REFERENCE Data::TemporalColumn stampC =@ tidf->temporalColumn("stamp")
+            r->expectBool("Z infers TIMESTAMP_LTZ", stampC->kind() == Data::TemporalKind.TIMESTAMP_LTZ, TRUE)
+            r->expectInt("ltz epochMs", stampC->getEpochMs(0), jan1 + tod)
+            r->expectBool("ltz null cell", stampC->isNull(1), TRUE)
+            REFERENCE Data::TemporalColumn wallC =@ tidf->temporalColumn("wall")
+            r->expectBool("no zone infers TIMESTAMP_NTZ", wallC->kind() == Data::TemporalKind.TIMESTAMP_NTZ, TRUE)
+            DateTime wl1 := wallC->getDateTime(1)
+            r->expectInt("ntz read-back is the same wall clock", wl1.hour, 23)
+            REFERENCE Data::TemporalColumn localC =@ tidf->temporalColumn("local")
+            r->expectBool("offset infers TIMESTAMP_TZ", localC->kind() == Data::TemporalKind.TIMESTAMP_TZ, TRUE)
+            r->expectInt("tz offset +05:30", localC->getOffsetMinutes(0), 330)
+            r->expectInt("tz offset -08:00", localC->getOffsetMinutes(1), -480)
+            r->expectInt("tz instant is wall minus offset", localC->getEpochMs(0), ((jan1 + tod) + 500) - (330 * 60000))
+            REFERENCE Data::TextColumn mixedT =@ tidf->textColumn("mixed")
+            r->expectString("mixed zone classes stay TEXT", mixedT->get(1), "2024-01-01T00:00:00")
+            REFERENCE Data::TextColumn noteT =@ tidf->textColumn("note")
+            r->expectString("mixed date and text stays TEXT", noteT->get(0), "x")
+            String tiOutPath := "/tmp/envzn_datatest_temporal_infer_out.csv"
+            Data::CsvSink tiSink := CREATE Data::CsvSink(tiOutPath)
+            STATUS tiw = tiSink->write(tidf)
+            IF tiw IS FAILURE THEN {
+                r->fail("temporal infer write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File tiBack := CREATE File(tiOutPath)
+                STATUS tibo = tiBack->openRead()
+                IF tibo IS FAILURE THEN {
+                    RETURN (FAILURE("temporal infer: reopen"))
+                }
+                IF tiBack->readText() THEN {
+                    String tiWritten := $RETURNED
+                    r->expectString("temporal round-trip byte-exact", tiWritten, tiText)
+                }
+                ELSE {
+                    r->fail("temporal infer readback", "could not read the written file")
+                }
+            }
+        }
+        ELSE {
+            r->fail("temporal infer read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── D-3: declared temporal with a pattern; a bad cell fails ───────
+        r->beginSection("D-3 CsvSource temporal declared")
+        String tpText := "d,t,s\n01/02/2024,13:45:00,2024-01-01 01:02:03\n"
+        String tpPath := "/tmp/envzn_datatest_temporal_pattern.csv"
+        IF NOT writeFile(tpPath, tpText) THEN {
+            RETURN (FAILURE("temporal pattern: write"))
+        }
+        Data::CsvSource tpSrc := CREATE Data::CsvSource(tpPath)
+        tpSrc->column("d", Data::ColumnType.DATE, "MM/DD/YYYY")
+        tpSrc->column("t", Data::ColumnType.TIME, "HH:mm:ss")
+        tpSrc->column("s", Data::ColumnType.TIMESTAMP, "YYYY-MM-DD HH:mm:ss")
+        IF tpSrc->read() THEN {
+            Data::DataFrame tpdf := $RETURNED
+            REFERENCE Data::TemporalColumn dC =@ tpdf->temporalColumn("d")
+            DateTime pd := dC->getDateTime(0)
+            r->expectInt("pattern DATE month", pd.month, 1)
+            r->expectInt("pattern DATE day", pd.day, 2)
+            r->expectString("pattern DATE keeps source text on write", dC->sourceTextAt(0), "01/02/2024")
+            REFERENCE Data::TemporalColumn tC =@ tpdf->temporalColumn("t")
+            TimeDuration pt := tC->getTimeOfDay(0)
+            r->expectInt("pattern TIME totalMs", pt->getTotalMs(), 49500000)
+            REFERENCE Data::TemporalColumn sC =@ tpdf->temporalColumn("s")
+            r->expectBool("pattern TIMESTAMP is NTZ", sC->kind() == Data::TemporalKind.TIMESTAMP_NTZ, TRUE)
+            r->expectInt("pattern TIMESTAMP epochMs", sC->getEpochMs(0), jan1 + tod)
+        }
+        ELSE {
+            String tpMsg := $ERR_MESSAGE
+            r->fail("temporal pattern read", tpMsg)
+        }
+        String tbText := "d\n2024-01-01\nyesterday\n"
+        String tbPath := "/tmp/envzn_datatest_temporal_bad.csv"
+        IF NOT writeFile(tbPath, tbText) THEN {
+            RETURN (FAILURE("temporal bad: write"))
+        }
+        Data::CsvSource tbSrc := CREATE Data::CsvSource(tbPath)
+        tbSrc->column("d", Data::ColumnType.DATE)
+        boolean temporalBadFailed = FALSE
+        IF tbSrc->read() THEN {
+            Data::DataFrame ignoredT := $RETURNED
+            r->expectInt("unreachable", ignoredT->rowCount(), 0)
+        }
+        ELSE {
+            temporalBadFailed = TRUE
+            String tbMsg := $ERR_MESSAGE
+            r->expectBool("temporal failure names the cell", tbMsg->contains("yesterday"), TRUE)
+        }
+        r->expectBool("non-date cell fails a declared DATE read", temporalBadFailed, TRUE)
+        Data::CsvSource tuSrc := CREATE Data::CsvSource(tbPath)
+        IF tuSrc->read() THEN {
+            Data::DataFrame tudf := $RETURNED
+            REFERENCE Data::TextColumn undeclaredT =@ tudf->textColumn("d")
+            r->expectString("undeclared mixed column stays TEXT", undeclaredT->get(1), "yesterday")
+        }
+        ELSE {
+            r->fail("temporal undeclared read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── D-4: Row reach — a row lambda reads every column kind ─────────
+        r->beginSection("D-4 Row reach")
+        String r4Text := "name,age,active,price,when,stamp\nalice,30,true,19.99,2024-01-01,2024-01-01T01:02:03Z\nbob,25,,2,2023-12-31,\n"
+        String r4Path := "/tmp/envzn_datatest_d4.csv"
+        IF NOT writeFile(r4Path, r4Text) THEN {
+            RETURN (FAILURE("d4: write"))
+        }
+        Data::CsvSource r4Src := CREATE Data::CsvSource(r4Path)
+        r4Src->column("price", Data::ColumnType.DECIMAL)
+        IF r4Src->read() THEN {
+            Data::DataFrame r4df := $RETURNED
+            r->expectInt("six-kind frame columnCount", r4df->columnCount(), 6)
+            Data::DataFrame r4With := r4df->withColumn("summary", LAMBDA (row) {
+                DynamicString d := CREATE DynamicString(row->text("name"))
+                IF row->bool("active") THEN {
+                    $? = d->append("+")
+                }
+                ELSE {
+                    $? = d->append("-")
+                }
+                decimal128 p = row->decimal("price")
+                decimal128 doubled = p + p
+                $? = d->append(doubled INTO String)
+                $? = d->append("@")
+                DateTime w := row->dateTime("when")
+                $? = d->append(w.day INTO String)
+                $? = d->append("/")
+                $? = d->append(row->text("stamp"))
+                $? = d->append("/")
+                $? = d->append(row->text("active"))
+                RETURN (d->clone())     // HACK(gh #291): LAMBDA return copies an owned local
+            })
+            REFERENCE Data::TextColumn summaryC =@ r4With->textColumn("summary")
+            r->expectString("row lambda reads bool/decimal/date/text", summaryC->get(0), "alice+39.98@1/2024-01-01T01:02:03Z/true")
+            r->expectString("row lambda on nulls: FALSE, 4, '' ", summaryC->get(1), "bob-4@31//")
+            REFERENCE Data::BoolColumn r4Active =@ r4With->boolColumn("active")
+            r->expectInt("withColumn keeps the bool column typed", r4Active->trueCount(), 1)
+
+            // select(names) over every kind keeps each typed
+            String[] r4Names
+            r4Names[0] := "stamp"
+            r4Names[1] := "price"
+            r4Names[2] := "active"
+            r4Names[3] := "when"
+            r4Names[4] := "age"
+            r4Names[5] := "name"
+            Data::DataFrame r4Sel := r4df->select(r4Names)
+            REFERENCE Data::TemporalColumn selStamp =@ r4Sel->temporalColumn("stamp")
+            r->expectBool("select keeps TemporalColumn kind", selStamp->kind() == Data::TemporalKind.TIMESTAMP_LTZ, TRUE)
+            r->expectBool("select keeps temporal source text", selStamp->hasSourceText(), TRUE)
+            REFERENCE Data::DecimalColumn selPrice =@ r4Sel->decimalColumn("price")
+            r->expectInt("select keeps DecimalColumn scale", selPrice->scale(), 2)
+            REFERENCE Data::BoolColumn selActive =@ r4Sel->boolColumn("active")
+            r->expectInt("select keeps BoolColumn nulls", selActive->nullCount(), 1)
+            REFERENCE Data::TemporalColumn selWhen =@ r4Sel->temporalColumn("when")
+            r->expectBool("select keeps DATE kind", selWhen->kind() == Data::TemporalKind.DATE, TRUE)
+            REFERENCE Data::NumberColumn selAge =@ r4Sel->numberColumn("age")
+            r->expectInt("select keeps NumberColumn", selAge->length(), 2)
+            REFERENCE Data::TextColumn selName =@ r4Sel->textColumn("name")
+            r->expectString("select keeps TextColumn", selName->get(1), "bob")
+
+            // requireValues over a bool column drops the null row, keeping kinds
+            String[] r4Req
+            r4Req[0] := "active"
+            Data::DataFrame r4Rows := r4df->requireValues(r4Req)
+            r->expectInt("requireValues on a bool column drops its null row", r4Rows->rowCount(), 1)
+            REFERENCE Data::TemporalColumn reqStamp =@ r4Rows->temporalColumn("stamp")
+            r->expectInt("filtered temporal keeps its instant", reqStamp->getEpochMs(0), jan1 + tod)
+            REFERENCE Data::DecimalColumn reqPrice =@ r4Rows->decimalColumn("price")
+            decimal128 rp0 = reqPrice->get(0)
+            r->expectString("filtered decimal keeps its value", rp0 INTO String, "19.99")
+            Data::DataFrame r4Head := r4df->head(1)
+            r->expectInt("head keeps every column", r4Head->columnCount(), 6)
+
+            // a written six-kind frame round-trips byte-exact
+            String r4OutPath := "/tmp/envzn_datatest_d4_out.csv"
+            Data::CsvSink r4Sink := CREATE Data::CsvSink(r4OutPath)
+            STATUS r4w = r4Sink->write(r4df)
+            IF r4w IS FAILURE THEN {
+                r->fail("d4 write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File r4Back := CREATE File(r4OutPath)
+                STATUS r4bo = r4Back->openRead()
+                IF r4bo IS FAILURE THEN {
+                    RETURN (FAILURE("d4: reopen"))
+                }
+                IF r4Back->readText() THEN {
+                    String r4Written := $RETURNED
+                    r->expectString("six-kind frame round-trip byte-exact", r4Written, r4Text)
+                }
+                ELSE {
+                    r->fail("d4 readback", "could not read the written file")
+                }
+            }
+
+            // col() on a non-text column is a clear DataError, not a silent text view
+            boolean caughtColKind = FALSE
+            TRY {
+                Data::ColumnExpr badExpr := r4df->col("active")
+                r->expectInt("unreachable", badExpr->resultCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtColKind = TRUE
+            }
+            r->expectBool("col() on a bool column panics DataError", caughtColKind, TRUE)
+        }
+        ELSE {
+            r->fail("d4 read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── B-0: gatherRows on every kind (-1 = null), typed cell access ──
+        r->beginSection("B-0 gatherRows")
+        String g0Text := "name,age,score,active,price,when\nalice,30,1.5,true,19.99,2024-01-01\nbob,25,2.5,false,2,2023-12-31\ncarol,41,3.5,true,0.50,2022-06-15\n"
+        String g0Path := "/tmp/envzn_datatest_b0.csv"
+        IF NOT writeFile(g0Path, g0Text) THEN {
+            RETURN (FAILURE("b0: write"))
+        }
+        Data::CsvSource g0Src := CREATE Data::CsvSource(g0Path)
+        g0Src->column("price", Data::ColumnType.DECIMAL)
+        IF g0Src->read() THEN {
+            Data::DataFrame g0df := $RETURNED
+            int64[] pick
+            pick[0] = 2
+            pick[1] = 0
+            pick[2] = -1
+            pick[3] = 0
+            REFERENCE Data::TextColumn gName =@ g0df->textColumn("name")
+            Data::IColumn gNameOut := gName->gatherRows(pick)
+            r->expectInt("text gather length", gNameOut->length(), 4)
+            r->expectString("text gather name kept", gNameOut->name(), "name")
+            r->expectBool("text gather -1 is null", gNameOut->isNull(2), TRUE)
+            r->expectInt("text gather nullCount", gNameOut->nullCount(), 1)
+            REFERENCE Data::NumberColumn gAge =@ g0df->numberColumn("age")
+            r->expectInt("int64At", gAge->int64At(2), 41)
+            REFERENCE Data::NumberColumn gScore =@ g0df->numberColumn("score")
+            r->expectBool("float64At", gScore->float64At(1) == 2.5, TRUE)
+            Data::IColumn gAgeOut := gAge->gatherRows(pick)
+            r->expectBool("number gather null", gAgeOut->isNull(2), TRUE)
+            REFERENCE Data::BoolColumn gActive =@ g0df->boolColumn("active")
+            Data::IColumn gActiveOut := gActive->gatherRows(pick)
+            r->expectInt("bool gather nullCount", gActiveOut->nullCount(), 1)
+            REFERENCE Data::DecimalColumn gPrice =@ g0df->decimalColumn("price")
+            Data::IColumn gPriceOut := gPrice->gatherRows(pick)
+            r->expectInt("decimal gather length", gPriceOut->length(), 4)
+            REFERENCE Data::TemporalColumn gWhen =@ g0df->temporalColumn("when")
+            Data::IColumn gWhenOut := gWhen->gatherRows(pick)
+            r->expectBool("temporal gather null", gWhenOut->isNull(2), TRUE)
+
+            // rebuild a frame from the gathered columns; typed reads + byte-exact write
+            Data::FrameBuilder gfb := CREATE Data::FrameBuilder()
+            gfb->addColumn(gNameOut)
+            gfb->addColumn(gAgeOut)
+            Data::IColumn gScoreOut := gScore->gatherRows(pick)
+            gfb->addColumn(gScoreOut)
+            gfb->addColumn(gActiveOut)
+            gfb->addColumn(gPriceOut)
+            gfb->addColumn(gWhenOut)
+            Data::DataFrame gdf := gfb->build()
+            REFERENCE Data::TextColumn gName2 =@ gdf->textColumn("name")
+            r->expectString("gathered text[0] is row 2", gName2->get(0), "carol")
+            r->expectString("gathered text[3] repeats row 0", gName2->get(3), "alice")
+            REFERENCE Data::NumberColumn gAge2 =@ gdf->numberColumn("age")
+            r->expectInt("gathered number[1]", gAge2->int64At(1), 30)
+            r->expectBool("gathered number keeps INTEGER", gAge2->kind() == NumberKind.INTEGER, TRUE)
+            REFERENCE Data::BoolColumn gActive2 =@ gdf->boolColumn("active")
+            r->expectBool("gathered bool[1]", gActive2->get(1), TRUE)
+            REFERENCE Data::DecimalColumn gPrice2 =@ gdf->decimalColumn("price")
+            decimal128 gp0 = gPrice2->get(0)
+            r->expectString("gathered decimal[0]", gp0 INTO String, "0.50")
+            r->expectInt("gathered decimal keeps scale", gPrice2->scale(), 2)
+            REFERENCE Data::TemporalColumn gWhen2 =@ gdf->temporalColumn("when")
+            DateTime gw0 := gWhen2->getDateTime(0)
+            r->expectInt("gathered temporal[0] year", gw0.year, 2022)
+            r->expectBool("gathered temporal keeps kind", gWhen2->kind() == Data::TemporalKind.DATE, TRUE)
+            String g0OutPath := "/tmp/envzn_datatest_b0_out.csv"
+            Data::CsvSink g0Sink := CREATE Data::CsvSink(g0OutPath)
+            STATUS g0w = g0Sink->write(gdf)
+            IF g0w IS FAILURE THEN {
+                r->fail("b0 write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File g0Back := CREATE File(g0OutPath)
+                STATUS g0bo = g0Back->openRead()
+                IF g0bo IS FAILURE THEN {
+                    RETURN (FAILURE("b0: reopen"))
+                }
+                IF g0Back->readText() THEN {
+                    String g0Written := $RETURNED
+                    r->expectString("gathered frame writes source text byte-exact", g0Written, "name,age,score,active,price,when\ncarol,41,3.5,true,0.50,2022-06-15\nalice,30,1.5,true,19.99,2024-01-01\n,,,,,\nalice,30,1.5,true,19.99,2024-01-01\n")
+                }
+                ELSE {
+                    r->fail("b0 readback", "could not read the written file")
+                }
+            }
+            // an empty gather is an empty column; a derived (no source text) column gathers too
+            int64[] none
+            Data::IColumn gEmpty := gAge->gatherRows(none)
+            r->expectInt("empty gather", gEmpty->length(), 0)
+            Data::BoolColumn gFilled := gActive->fillNull(FALSE)
+            Data::IColumn gDerived := gFilled->gatherRows(pick)
+            r->expectInt("derived column gathers", gDerived->length(), 4)
+            r->expectBool("derived gather -1 null", gDerived->isNull(2), TRUE)
+        }
+        ELSE {
+            r->fail("b0 read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── B-1: where / whereText / filter(LAMBDA) / concat ──────────────
+        r->beginSection("B-1 where")
+        String w1Text := "name,age,score,active,price,when\nalice,30,1.5,true,19.99,2024-01-01\nbob,25,2.5,false,2,2023-12-31\ncarol,41,3.5,,0.50,2022-06-15\ndave,,2.5,true,,\n"
+        String w1Path := "/tmp/envzn_datatest_b1.csv"
+        IF NOT writeFile(w1Path, w1Text) THEN {
+            RETURN (FAILURE("b1: write"))
+        }
+        Data::CsvSource w1Src := CREATE Data::CsvSource(w1Path)
+        w1Src->column("price", Data::ColumnType.DECIMAL)
+        IF w1Src->read() THEN {
+            Data::DataFrame w1 := $RETURNED
+            Data::DataFrame wGt := w1->where("age", Data::Compare.GT, 28)
+            r->expectInt("where GT on INTEGER (null never matches)", wGt->rowCount(), 2)
+            REFERENCE Data::TextColumn wGtNames =@ wGt->textColumn("name")
+            r->expectString("where keeps row order", wGtNames->get(1), "carol")
+            Data::DataFrame wEqF := w1->where("score", Data::Compare.EQ, 2.5)
+            r->expectInt("where EQ on FLOAT", wEqF->rowCount(), 2)
+            Data::DataFrame wNe := w1->where("age", Data::Compare.NE, 30)
+            r->expectInt("where NE skips nulls", wNe->rowCount(), 2)
+            Data::DataFrame wLe := w1->where("price", Data::Compare.LE, 2)
+            r->expectInt("where LE on DECIMAL", wLe->rowCount(), 2)
+            REFERENCE Data::DecimalColumn wLePrice =@ wLe->decimalColumn("price")
+            decimal128 wl0 = wLePrice->get(0)
+            r->expectString("where keeps DecimalColumn typed", wl0 INTO String, "2")
+            Data::DataFrame wBool := w1->where("active", Data::Compare.EQ, 1)
+            r->expectInt("where EQ 1 on BOOL", wBool->rowCount(), 2)
+            Data::DataFrame wDays := w1->where("when", Data::Compare.GE, 19723)
+            r->expectInt("where on DATE in epoch days", wDays->rowCount(), 1)
+            Data::DataFrame wtText := w1->whereText("name", Data::Compare.EQ, "bob")
+            r->expectInt("whereText EQ", wtText->rowCount(), 1)
+            Data::DataFrame wtLt := w1->whereText("name", Data::Compare.LT, "c")
+            r->expectInt("whereText LT is code-point order", wtLt->rowCount(), 2)
+            Data::DataFrame wtDate := w1->whereText("when", Data::Compare.GE, "2023-12-31")
+            r->expectInt("whereText on DATE parses ISO once", wtDate->rowCount(), 2)
+            REFERENCE Data::TemporalColumn wtWhen =@ wtDate->temporalColumn("when")
+            r->expectBool("whereText keeps TemporalColumn kind", wtWhen->kind() == Data::TemporalKind.DATE, TRUE)
+            Data::DataFrame wtBool := w1->whereText("active", Data::Compare.EQ, "True")
+            r->expectInt("whereText on BOOL is case-insensitive", wtBool->rowCount(), 2)
+            Data::DataFrame wtNum := w1->whereText("age", Data::Compare.EQ, "25")
+            r->expectInt("whereText on NUMBER parses the value", wtNum->rowCount(), 1)
+            boolean caughtWhereKind = FALSE
+            TRY {
+                Data::DataFrame badW := w1->where("name", Data::Compare.EQ, 1)
+                r->expectInt("unreachable", badW->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtWhereKind = TRUE
+            }
+            r->expectBool("where on a text column panics DataError", caughtWhereKind, TRUE)
+            boolean caughtWhereMissing = FALSE
+            TRY {
+                Data::DataFrame badW2 := w1->where("nope", Data::Compare.EQ, 1)
+                r->expectInt("unreachable", badW2->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtWhereMissing = TRUE
+            }
+            r->expectBool("where on a missing column panics DataError", caughtWhereMissing, TRUE)
+            boolean caughtWhereTextBad = FALSE
+            TRY {
+                Data::DataFrame badW3 := w1->whereText("when", Data::Compare.EQ, "yesterday")
+                r->expectInt("unreachable", badW3->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtWhereTextBad = TRUE
+            }
+            r->expectBool("whereText with an unparsable value panics DataError", caughtWhereTextBad, TRUE)
+
+            // ── filter(LAMBDA row -> boolean) ─────────────────────────────
+            r->beginSection("B-1 filter")
+            Data::DataFrame fl := w1->filter(LAMBDA (row) {
+                boolean keepIt = row->bool("active") AND (NOT row->isBlank("price"))
+                RETURN (keepIt)
+            })
+            r->expectInt("filter lambda reads two kinds", fl->rowCount(), 1)
+            REFERENCE Data::TextColumn flNames =@ fl->textColumn("name")
+            r->expectString("filter kept alice", flNames->get(0), "alice")
+            r->expectInt("filter keeps every column", fl->columnCount(), 6)
+
+            // ── concat ────────────────────────────────────────────────────
+            r->beginSection("B-1 concat")
+            Data::DataFrame cc := wGt->concat(wtText)
+            r->expectInt("concat rowCount", cc->rowCount(), 3)
+            r->expectInt("concat columnCount", cc->columnCount(), 6)
+            REFERENCE Data::TextColumn ccNames =@ cc->textColumn("name")
+            r->expectString("concat order: left then right", ccNames->get(2), "bob")
+            REFERENCE Data::NumberColumn ccAge =@ cc->numberColumn("age")
+            r->expectBool("concat INTEGER+INTEGER stays INTEGER", ccAge->kind() == NumberKind.INTEGER, TRUE)
+            REFERENCE Data::DecimalColumn ccPrice =@ cc->decimalColumn("price")
+            r->expectInt("concat decimal scale is the wider", ccPrice->scale(), 2)
+            REFERENCE Data::TemporalColumn ccWhen =@ cc->temporalColumn("when")
+            r->expectBool("concat temporal kind kept", ccWhen->kind() == Data::TemporalKind.DATE, TRUE)
+            REFERENCE Data::BoolColumn ccActive =@ cc->boolColumn("active")
+            r->expectInt("concat bool nulls carried", ccActive->nullCount(), 1)
+            String ccOutPath := "/tmp/envzn_datatest_b1_concat.csv"
+            Data::CsvSink ccSink := CREATE Data::CsvSink(ccOutPath)
+            STATUS ccw = ccSink->write(cc)
+            IF ccw IS FAILURE THEN {
+                r->fail("concat write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File ccBack := CREATE File(ccOutPath)
+                STATUS ccbo = ccBack->openRead()
+                IF ccbo IS FAILURE THEN {
+                    RETURN (FAILURE("concat: reopen"))
+                }
+                IF ccBack->readText() THEN {
+                    String ccWritten := $RETURNED
+                    r->expectString("concat writes both sources byte-exact", ccWritten, "name,age,score,active,price,when\nalice,30,1.5,true,19.99,2024-01-01\ncarol,41,3.5,,0.50,2022-06-15\nbob,25,2.5,false,2,2023-12-31\n")
+                }
+                ELSE {
+                    r->fail("concat readback", "could not read the written file")
+                }
+            }
+            // INTEGER + FLOAT number columns concat to FLOAT
+            String cfText := "n\n1\n2\n"
+            String cfPath := "/tmp/envzn_datatest_b1_cf.csv"
+            IF NOT writeFile(cfPath, cfText) THEN {
+                RETURN (FAILURE("b1 cf: write"))
+            }
+            String cgText := "n\n2.5\n"
+            String cgPath := "/tmp/envzn_datatest_b1_cg.csv"
+            IF NOT writeFile(cgPath, cgText) THEN {
+                RETURN (FAILURE("b1 cg: write"))
+            }
+            Data::CsvSource cfSrc := CREATE Data::CsvSource(cfPath)
+            Data::CsvSource cgSrc := CREATE Data::CsvSource(cgPath)
+            IF cfSrc->read() THEN {
+                Data::DataFrame cf := $RETURNED
+                IF cgSrc->read() THEN {
+                    Data::DataFrame cg := $RETURNED
+                    Data::DataFrame cfg := cf->concat(cg)
+                    REFERENCE Data::NumberColumn cfgN =@ cfg->numberColumn("n")
+                    r->expectBool("concat INTEGER+FLOAT promotes to FLOAT", cfgN->kind() == NumberKind.FLOAT, TRUE)
+                    r->expectBool("promoted value exact", cfgN->float64At(2) == 2.5, TRUE)
+                    r->expectBool("promoted int exact", cfgN->float64At(0) == 1.0, TRUE)
+                    r->expectBool("promoted concat keeps source text", cfgN->hasSourceText(), TRUE)
+                }
+                ELSE {
+                    r->fail("b1 cg read", "CsvSource->read() returned FAILURE")
+                }
+            }
+            ELSE {
+                r->fail("b1 cf read", "CsvSource->read() returned FAILURE")
+            }
+            // kind mismatch and name mismatch are DataErrors
+            boolean caughtConcatKind = FALSE
+            TRY {
+                String[] onlyName
+                onlyName[0] := "name"
+                String[] onlyAge
+                onlyAge[0] := "age"
+                Data::DataFrame leftN := w1->select(onlyName)
+                Data::DataFrame rightA := w1->select(onlyAge)
+                Data::DataFrame renamedA := rightA->normalizeHeaders()
+                Data::DataFrame bad := leftN->concat(renamedA)
+                r->expectInt("unreachable", bad->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtConcatKind = TRUE
+            }
+            r->expectBool("concat with different columns panics DataError", caughtConcatKind, TRUE)
+        }
+        ELSE {
+            r->fail("b1 read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── B-2: groupBy — keys, aggregates, first-seen order ─────────────
+        r->beginSection("B-2 groupBy keys")
+        String g2Text := "k,g,v,f,name,active\na,1,10,1.5,alice,true\nb,2,20,2.5,bob,false\na,1,,3.5,carol,true\nb,3,40,4.5,dave,\na,2,5,5.5,erin,true\nc,4,,6.5,frank,false\n"
+        String g2Path := "/tmp/envzn_datatest_b2.csv"
+        IF NOT writeFile(g2Path, g2Text) THEN {
+            RETURN (FAILURE("b2: write"))
+        }
+        Data::CsvSource g2Src := CREATE Data::CsvSource(g2Path)
+        IF g2Src->read() THEN {
+            Data::DataFrame g2 := $RETURNED
+            String[] byK
+            byK[0] := "k"
+            Data::GroupBy gbK := g2->groupBy(byK)
+            r->expectInt("one text key: group count", gbK->groupCount(), 3)
+
+            Data::DataFrame kCount := gbK->count()
+            r->expectInt("count() rowCount is the group count", kCount->rowCount(), 3)
+            r->expectInt("count() columnCount is key + count", kCount->columnCount(), 2)
+            REFERENCE Data::TextColumn kcKeys =@ kCount->textColumn("k")
+            r->expectString("groups are in first-seen order [0]", kcKeys->get(0), "a")
+            r->expectString("groups are in first-seen order [1]", kcKeys->get(1), "b")
+            r->expectString("groups are in first-seen order [2]", kcKeys->get(2), "c")
+            REFERENCE Data::NumberColumn kcN =@ kCount->numberColumn("count")
+            r->expectInt("count() counts rows, nulls included", kcN->int64At(0), 3)
+            r->expectInt("count() of a one-row group", kcN->int64At(2), 1)
+            r->expectBool("count() is INTEGER", kcN->kind() == NumberKind.INTEGER, TRUE)
+
+            Data::DataFrame kSum := gbK->sum("v")
+            REFERENCE Data::NumberColumn ksN =@ kSum->numberColumn("v")
+            r->expectInt("sum skips nulls", ksN->int64At(0), 15)
+            r->expectInt("sum of a full group", ksN->int64At(1), 60)
+            r->expectInt("sum of an all-null group is 0", ksN->int64At(2), 0)
+            r->expectBool("sum over INTEGER stays INTEGER", ksN->kind() == NumberKind.INTEGER, TRUE)
+
+            Data::DataFrame kMean := gbK->mean("v")
+            REFERENCE Data::NumberColumn kmN =@ kMean->numberColumn("v")
+            r->expectBool("mean is FLOAT", kmN->kind() == NumberKind.FLOAT, TRUE)
+            r->expectBool("mean skips nulls", kmN->float64At(0) == 7.5, TRUE)
+            r->expectBool("mean of an all-null group is null", kmN->isNull(2), TRUE)
+
+            Data::DataFrame kFirst := gbK->first()
+            r->expectInt("first() keeps every column", kFirst->columnCount(), 6)
+            r->expectInt("first() has one row per group", kFirst->rowCount(), 3)
+            REFERENCE Data::TextColumn kfName =@ kFirst->textColumn("name")
+            r->expectString("first() takes the first row of each group", kfName->get(0), "alice")
+            r->expectString("first() group b", kfName->get(1), "bob")
+            REFERENCE Data::BoolColumn kfActive =@ kFirst->boolColumn("active")
+            r->expectBool("first() keeps BoolColumn typed", kfActive->get(1), FALSE)
+            REFERENCE Data::NumberColumn kfF =@ kFirst->numberColumn("f")
+            r->expectBool("first() keeps FLOAT typed", kfF->float64At(2) == 6.5, TRUE)
+
+            // ── an INTEGER key takes the fast path; same answers ───────────
+            r->beginSection("B-2 groupBy int key")
+            String[] byG
+            byG[0] := "g"
+            Data::GroupBy gbG := g2->groupBy(byG)
+            r->expectInt("one int key: group count", gbG->groupCount(), 4)
+            Data::DataFrame gSum := gbG->sum("v")
+            REFERENCE Data::NumberColumn gsKeys =@ gSum->numberColumn("g")
+            r->expectInt("int key kept as a NumberColumn", gsKeys->int64At(0), 1)
+            r->expectInt("int keys in first-seen order", gsKeys->int64At(3), 4)
+            REFERENCE Data::NumberColumn gsN =@ gSum->numberColumn("v")
+            r->expectInt("int-key group 1 sum", gsN->int64At(0), 10)
+            r->expectInt("int-key group 2 sum", gsN->int64At(1), 25)
+
+            // ── two keys ──────────────────────────────────────────────────
+            r->beginSection("B-2 groupBy two keys")
+            String[] byKG
+            byKG[0] := "k"
+            byKG[1] := "g"
+            Data::GroupBy gbKG := g2->groupBy(byKG)
+            r->expectInt("two keys: group count", gbKG->groupCount(), 5)
+            Data::DataFrame kgCount := gbKG->count()
+            r->expectInt("two-key result carries both keys + count", kgCount->columnCount(), 3)
+            REFERENCE Data::TextColumn kgK =@ kgCount->textColumn("k")
+            REFERENCE Data::NumberColumn kgG =@ kgCount->numberColumn("g")
+            r->expectString("two-key first group k", kgK->get(0), "a")
+            r->expectInt("two-key first group g", kgG->int64At(0), 1)
+            REFERENCE Data::NumberColumn kgN =@ kgCount->numberColumn("count")
+            r->expectInt("two-key group (a,1) has 2 rows", kgN->int64At(0), 2)
+            r->expectInt("two-key group (b,2) has 1 row", kgN->int64At(1), 1)
+
+            // ── agg(AggSpec[]) — several measures at once ─────────────────
+            r->beginSection("B-2 agg")
+            Data::AggSpec[] specs
+            Data::AggSpec ag0
+            ag0.column = "v"
+            ag0.fn = Data::Agg.COUNT
+            ag0.as = "vPresent"
+            specs[specs.length] = ag0
+            Data::AggSpec ag1
+            ag1.column = "v"
+            ag1.fn = Data::Agg.MIN
+            ag1.as = "vMin"
+            specs[specs.length] = ag1
+            Data::AggSpec ag2
+            ag2.column = "v"
+            ag2.fn = Data::Agg.MAX
+            ag2.as = "vMax"
+            specs[specs.length] = ag2
+            Data::AggSpec ag3
+            ag3.column = "f"
+            ag3.fn = Data::Agg.SUM
+            ag3.as = "fTotal"
+            specs[specs.length] = ag3
+            Data::DataFrame aggFrame := gbK->agg(specs)
+            r->expectInt("agg result is key + one column per spec", aggFrame->columnCount(), 5)
+            REFERENCE Data::NumberColumn agCount =@ aggFrame->numberColumn("vPresent")
+            r->expectInt("COUNT counts present cells only", agCount->int64At(0), 2)
+            r->expectInt("COUNT of an all-null group is 0", agCount->int64At(2), 0)
+            REFERENCE Data::NumberColumn agMin =@ aggFrame->numberColumn("vMin")
+            r->expectInt("MIN skips nulls", agMin->int64At(0), 5)
+            r->expectBool("MIN of an all-null group is null", agMin->isNull(2), TRUE)
+            REFERENCE Data::NumberColumn agMax =@ aggFrame->numberColumn("vMax")
+            r->expectInt("MAX skips nulls", agMax->int64At(0), 10)
+            REFERENCE Data::NumberColumn agF =@ aggFrame->numberColumn("fTotal")
+            r->expectBool("SUM over FLOAT is FLOAT", agF->kind() == NumberKind.FLOAT, TRUE)
+            r->expectBool("SUM over FLOAT value", agF->float64At(0) == 10.5, TRUE)
+
+            // ── the int fast path and the composite path must agree ───────
+            // groupBy(["g"]) hashes int64 keys; groupBy(["g","g"]) builds a
+            // composite byte key. Duplicating a key cannot change the partition,
+            // so the two code paths must report the same groups in the same order.
+            r->beginSection("B-2 groupBy path agreement")
+            String[] byGG
+            byGG[0] := "g"
+            byGG[1] := "g"
+            Data::GroupBy gbGG := g2->groupBy(byGG)
+            r->expectInt("composite path finds the same group count", gbGG->groupCount(), gbG->groupCount())
+            Data::DataFrame ggSum := gbGG->sum("v")
+            REFERENCE Data::NumberColumn ggN =@ ggSum->numberColumn("v")
+            r->expectInt("composite path sum [0] matches fast path", ggN->int64At(0), 10)
+            r->expectInt("composite path sum [1] matches fast path", ggN->int64At(1), 25)
+            r->expectInt("composite path sum [3] matches fast path", ggN->int64At(3), 0)
+            REFERENCE Data::NumberColumn ggKeys =@ ggSum->numberColumn("g")
+            r->expectInt("composite path key order matches", ggKeys->int64At(3), 4)
+
+            // ── a null key is a group, not a dropped row ──────────────────
+            r->beginSection("B-2 groupBy null keys")
+            String nkText := "t,n,v\nx,1,5\n,,7\nx,1,9\n,,11\ny,2,13\n"
+            String nkPath := "/tmp/envzn_datatest_b2_nullkey.csv"
+            IF NOT writeFile(nkPath, nkText) THEN {
+                RETURN (FAILURE("b2 nullkey: write"))
+            }
+            Data::CsvSource nkSrc := CREATE Data::CsvSource(nkPath)
+            IF nkSrc->read() THEN {
+                Data::DataFrame nk := $RETURNED
+                String[] byT
+                byT[0] := "t"
+                Data::GroupBy gbT := nk->groupBy(byT)
+                r->expectInt("text null key forms its own group", gbT->groupCount(), 3)
+                Data::DataFrame tSum := gbT->sum("v")
+                REFERENCE Data::NumberColumn tsN =@ tSum->numberColumn("v")
+                r->expectInt("null-key group sums its rows", tsN->int64At(1), 18)
+                REFERENCE Data::TextColumn tsK =@ tSum->textColumn("t")
+                r->expectBool("the null key stays null in the result", tsK->isNull(1), TRUE)
+                String[] byN
+                byN[0] := "n"
+                Data::GroupBy gbN := nk->groupBy(byN)
+                r->expectInt("int null key forms its own group (fast path)", gbN->groupCount(), 3)
+                Data::DataFrame nSum := gbN->sum("v")
+                REFERENCE Data::NumberColumn nsN =@ nSum->numberColumn("v")
+                r->expectInt("int null-key group sums its rows", nsN->int64At(1), 18)
+                REFERENCE Data::NumberColumn nsK =@ nSum->numberColumn("n")
+                r->expectBool("the null int key stays null in the result", nsK->isNull(1), TRUE)
+                r->expectInt("every row is accounted for", (tsN->int64At(0) + tsN->int64At(1)) + tsN->int64At(2), 45)
+            }
+            ELSE {
+                r->fail("b2 nullkey read", "CsvSource->read() returned FAILURE")
+            }
+
+            // ── misuse is a DataError ─────────────────────────────────────
+            r->beginSection("B-2 groupBy errors")
+            boolean caughtAggText = FALSE
+            TRY {
+                Data::DataFrame badAgg := gbK->sum("name")
+                r->expectInt("unreachable", badAgg->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtAggText = TRUE
+            }
+            r->expectBool("sum over a text column panics DataError", caughtAggText, TRUE)
+            boolean caughtAggMissing = FALSE
+            TRY {
+                Data::DataFrame badAgg2 := gbK->sum("nope")
+                r->expectInt("unreachable", badAgg2->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtAggMissing = TRUE
+            }
+            r->expectBool("sum over a missing column panics DataError", caughtAggMissing, TRUE)
+            boolean caughtKeyMissing = FALSE
+            TRY {
+                String[] badKeys
+                badKeys[0] := "nope"
+                Data::GroupBy badGb := g2->groupBy(badKeys)
+                r->expectInt("unreachable", badGb->groupCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtKeyMissing = TRUE
+            }
+            r->expectBool("groupBy on a missing column panics DataError", caughtKeyMissing, TRUE)
+        }
+        ELSE {
+            r->fail("b2 read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── B-3: join — INNER / LEFT, fan-out, collisions, kinds ──────────
+        r->beginSection("B-3 join two text keys")
+        String jlText := "oid,cust,region,amt\n1,a,east,10\n2,b,west,20\n3,c,east,30\n4,a,west,40\n"
+        String jlPath := "/tmp/envzn_datatest_b3_left.csv"
+        IF NOT writeFile(jlPath, jlText) THEN {
+            RETURN (FAILURE("b3 left: write"))
+        }
+        String jrText := "cust,region,city,amt\na,east,Austin,100\nb,west,Boston,200\na,east,Atlanta,300\n"
+        String jrPath := "/tmp/envzn_datatest_b3_right.csv"
+        IF NOT writeFile(jrPath, jrText) THEN {
+            RETURN (FAILURE("b3 right: write"))
+        }
+        Data::CsvSource jlSrc := CREATE Data::CsvSource(jlPath)
+        Data::CsvSource jrSrc := CREATE Data::CsvSource(jrPath)
+        IF jlSrc->read() THEN {
+            Data::DataFrame jl := $RETURNED
+            IF jrSrc->read() THEN {
+                Data::DataFrame jr := $RETURNED
+                String[] onCR
+                onCR[0] := "cust"
+                onCR[1] := "region"
+
+                Data::DataFrame inner := jl->join(jr, onCR, Data::JoinKind.INNER)
+                r->expectInt("INNER drops unmatched left rows", inner->rowCount(), 3)
+                r->expectInt("INNER column set is left + right non-key", inner->columnCount(), 6)
+                REFERENCE Data::NumberColumn inOid =@ inner->numberColumn("oid")
+                r->expectInt("fan-out repeats the left row [0]", inOid->int64At(0), 1)
+                r->expectInt("fan-out repeats the left row [1]", inOid->int64At(1), 1)
+                r->expectInt("next left row follows [2]", inOid->int64At(2), 2)
+                REFERENCE Data::TextColumn inCity =@ inner->textColumn("city")
+                r->expectString("matches come in right-row order [0]", inCity->get(0), "Austin")
+                r->expectString("matches come in right-row order [1]", inCity->get(1), "Atlanta")
+                r->expectString("second left row's match", inCity->get(2), "Boston")
+                REFERENCE Data::TextColumn inCust =@ inner->textColumn("cust")
+                r->expectString("key column comes from the left", inCust->get(0), "a")
+                REFERENCE Data::NumberColumn inAmt =@ inner->numberColumn("amt")
+                r->expectInt("left amt keeps its own values", inAmt->int64At(0), 10)
+                REFERENCE Data::NumberColumn inAmtR =@ inner->numberColumn("amt_right")
+                r->expectInt("colliding right column gets the _right suffix", inAmtR->int64At(0), 100)
+                r->expectBool("right column keeps its kind", inAmtR->kind() == NumberKind.INTEGER, TRUE)
+
+                Data::DataFrame left := jl->join(jr, onCR, Data::JoinKind.LEFT)
+                r->expectInt("LEFT keeps unmatched left rows", left->rowCount(), 5)
+                REFERENCE Data::NumberColumn lfOid =@ left->numberColumn("oid")
+                r->expectInt("unmatched left row is present [3]", lfOid->int64At(3), 3)
+                r->expectInt("unmatched left row is present [4]", lfOid->int64At(4), 4)
+                REFERENCE Data::TextColumn lfCity =@ left->textColumn("city")
+                r->expectBool("unmatched right cell is NULL, not empty text", lfCity->isNull(3), TRUE)
+                r->expectBool("unmatched right cell [4]", lfCity->isNull(4), TRUE)
+                r->expectString("matched right cell still there", lfCity->get(0), "Austin")
+                REFERENCE Data::NumberColumn lfAmt =@ left->numberColumn("amt")
+                r->expectInt("unmatched left cell keeps its value", lfAmt->int64At(3), 30)
+
+                // leftJoin is join(LEFT) — same frame, same order
+                Data::DataFrame viaWrapper := jl->leftJoin(jr, onCR)
+                r->expectInt("leftJoin rowCount matches join(LEFT)", viaWrapper->rowCount(), 5)
+                r->expectInt("leftJoin columnCount matches join(LEFT)", viaWrapper->columnCount(), 6)
+                REFERENCE Data::TextColumn wrCity =@ viaWrapper->textColumn("city")
+                r->expectString("leftJoin keeps the match", wrCity->get(1), "Atlanta")
+                r->expectBool("leftJoin leaves a miss NULL", wrCity->isNull(3), TRUE)
+                REFERENCE Data::NumberColumn wrAmtR =@ viaWrapper->numberColumn("amt_right")
+                r->expectBool("leftJoin no longer degrades right columns to text", wrAmtR->kind() == NumberKind.INTEGER, TRUE)
+            }
+            ELSE {
+                r->fail("b3 right read", "CsvSource->read() returned FAILURE")
+            }
+
+            // ── an INTEGER key ────────────────────────────────────────────
+            r->beginSection("B-3 join int key")
+            String j2Text := "oid,score\n2,7.5\n1,8.5\n1,9.5\n"
+            String j2Path := "/tmp/envzn_datatest_b3_int.csv"
+            IF NOT writeFile(j2Path, j2Text) THEN {
+                RETURN (FAILURE("b3 int: write"))
+            }
+            Data::CsvSource j2Src := CREATE Data::CsvSource(j2Path)
+            IF j2Src->read() THEN {
+                Data::DataFrame j2 := $RETURNED
+                String[] onOid
+                onOid[0] := "oid"
+                Data::DataFrame iInner := jl->join(j2, onOid, Data::JoinKind.INNER)
+                r->expectInt("int-key INNER row count", iInner->rowCount(), 3)
+                REFERENCE Data::NumberColumn iiOid =@ iInner->numberColumn("oid")
+                r->expectInt("int-key fan-out [0]", iiOid->int64At(0), 1)
+                r->expectInt("int-key fan-out [1]", iiOid->int64At(1), 1)
+                r->expectInt("int-key next row", iiOid->int64At(2), 2)
+                REFERENCE Data::NumberColumn iiScore =@ iInner->numberColumn("score")
+                r->expectBool("right FLOAT column keeps its kind", iiScore->kind() == NumberKind.FLOAT, TRUE)
+                r->expectBool("int-key match order is right-row order", iiScore->float64At(0) == 8.5, TRUE)
+                r->expectBool("int-key second match", iiScore->float64At(1) == 9.5, TRUE)
+                Data::DataFrame iLeft := jl->join(j2, onOid, Data::JoinKind.LEFT)
+                r->expectInt("int-key LEFT row count", iLeft->rowCount(), 5)
+                REFERENCE Data::NumberColumn ilScore =@ iLeft->numberColumn("score")
+                r->expectBool("int-key miss is NULL", ilScore->isNull(3), TRUE)
+                r->expectInt("int-key LEFT null count", ilScore->nullCount(), 2)
+            }
+            ELSE {
+                r->fail("b3 int read", "CsvSource->read() returned FAILURE")
+            }
+
+            // ── a NULL key never matches, not even another NULL ───────────
+            // SQL's rule, and the one `where` already follows: null is the absence
+            // of a value, so equality with it is not determinable.
+            r->beginSection("B-3 join null keys")
+            String jnlText := "id,tag\n1,p\n,q\n2,r\n"
+            String jnlPath := "/tmp/envzn_datatest_b3_nl.csv"
+            IF NOT writeFile(jnlPath, jnlText) THEN {
+                RETURN (FAILURE("b3 nl: write"))
+            }
+            String jnrText := "id,extra\n1,alpha\n,beta\n"
+            String jnrPath := "/tmp/envzn_datatest_b3_nr.csv"
+            IF NOT writeFile(jnrPath, jnrText) THEN {
+                RETURN (FAILURE("b3 nr: write"))
+            }
+            Data::CsvSource jnlSrc := CREATE Data::CsvSource(jnlPath)
+            Data::CsvSource jnrSrc := CREATE Data::CsvSource(jnrPath)
+            IF jnlSrc->read() THEN {
+                Data::DataFrame jnl := $RETURNED
+                IF jnrSrc->read() THEN {
+                    Data::DataFrame jnr := $RETURNED
+                    String[] onId
+                    onId[0] := "id"
+                    Data::DataFrame nInner := jnl->join(jnr, onId, Data::JoinKind.INNER)
+                    r->expectInt("two null keys do not join", nInner->rowCount(), 1)
+                    REFERENCE Data::TextColumn niTag =@ nInner->textColumn("tag")
+                    r->expectString("only the real key matched", niTag->get(0), "p")
+                    Data::DataFrame nLeft := jnl->join(jnr, onId, Data::JoinKind.LEFT)
+                    r->expectInt("LEFT keeps the null-key row unmatched", nLeft->rowCount(), 3)
+                    REFERENCE Data::TextColumn nlExtra =@ nLeft->textColumn("extra")
+                    r->expectString("matched row keeps its right cell", nlExtra->get(0), "alpha")
+                    r->expectBool("null-key left row gets NULL, not beta", nlExtra->isNull(1), TRUE)
+                    r->expectBool("unmatched non-null row also NULL", nlExtra->isNull(2), TRUE)
+                    REFERENCE Data::NumberColumn nlId =@ nLeft->numberColumn("id")
+                    r->expectBool("the left null key survives as null", nlId->isNull(1), TRUE)
+                }
+                ELSE {
+                    r->fail("b3 nr read", "CsvSource->read() returned FAILURE")
+                }
+            }
+            ELSE {
+                r->fail("b3 nl read", "CsvSource->read() returned FAILURE")
+            }
+
+            // ── misuse is a DataError ─────────────────────────────────────
+            r->beginSection("B-3 join errors")
+            boolean caughtJoinMissingLeft = FALSE
+            TRY {
+                String[] badOn
+                badOn[0] := "nope"
+                Data::DataFrame bad := jl->join(jl, badOn, Data::JoinKind.INNER)
+                r->expectInt("unreachable", bad->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtJoinMissingLeft = TRUE
+            }
+            r->expectBool("a key missing from a frame panics DataError", caughtJoinMissingLeft, TRUE)
+            boolean caughtJoinNoKeys = FALSE
+            TRY {
+                String[] noOn
+                Data::DataFrame bad2 := jl->join(jl, noOn, Data::JoinKind.INNER)
+                r->expectInt("unreachable", bad2->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtJoinNoKeys = TRUE
+            }
+            r->expectBool("an empty key list panics DataError", caughtJoinNoKeys, TRUE)
+        }
+        ELSE {
+            r->fail("b3 left read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── B-4: sortBy — stable, nulls last, every kind ──────────────────
+        r->beginSection("B-4 sortBy")
+        String s4Text := "k,n,f,b,d,t,name\nb,2,2.5,true,1.10,2024-01-01,first\na,1,1.5,false,0.50,2023-12-31,second\nb,1,2.5,true,1.10,2024-01-01,third\na,,3.5,,2.00,,fourth\nc,3,0.5,false,0.05,2022-06-15,fifth\n"
+        String s4Path := "/tmp/envzn_datatest_b4.csv"
+        IF NOT writeFile(s4Path, s4Text) THEN {
+            RETURN (FAILURE("b4: write"))
+        }
+        Data::CsvSource s4Src := CREATE Data::CsvSource(s4Path)
+        s4Src->column("d", Data::ColumnType.DECIMAL)
+        IF s4Src->read() THEN {
+            Data::DataFrame s4 := $RETURNED
+
+            String[] byKey
+            byKey[0] := "k"
+            Data::DataFrame sortK := s4->sortBy(byKey, TRUE)
+            r->expectInt("sortBy keeps every row", sortK->rowCount(), 5)
+            r->expectInt("sortBy keeps every column", sortK->columnCount(), 7)
+            REFERENCE Data::TextColumn skName =@ sortK->textColumn("name")
+            r->expectString("text sort [0]", skName->get(0), "second")
+            r->expectString("ties keep source order [1]", skName->get(1), "fourth")
+            r->expectString("text sort [2]", skName->get(2), "first")
+            r->expectString("ties keep source order [3]", skName->get(3), "third")
+            r->expectString("text sort [4]", skName->get(4), "fifth")
+
+            String[] byN
+            byN[0] := "n"
+            Data::DataFrame sortN := s4->sortBy(byN, TRUE)
+            REFERENCE Data::TextColumn snName =@ sortN->textColumn("name")
+            r->expectString("int sort ascending [0]", snName->get(0), "second")
+            r->expectString("int sort stable on a tie [1]", snName->get(1), "third")
+            r->expectString("int sort ascending [2]", snName->get(2), "first")
+            r->expectString("int sort ascending [3]", snName->get(3), "fifth")
+            r->expectString("nulls sort last ascending", snName->get(4), "fourth")
+
+            Data::DataFrame sortNd := s4->sortBy(byN, FALSE)
+            REFERENCE Data::TextColumn sndName =@ sortNd->textColumn("name")
+            r->expectString("int sort descending [0]", sndName->get(0), "fifth")
+            r->expectString("int sort descending [1]", sndName->get(1), "first")
+            r->expectString("descending is stable on a tie [2]", sndName->get(2), "second")
+            r->expectString("descending is stable on a tie [3]", sndName->get(3), "third")
+            r->expectString("nulls sort last descending too", sndName->get(4), "fourth")
+
+            String[] byKN
+            byKN[0] := "k"
+            byKN[1] := "n"
+            Data::DataFrame sortKN := s4->sortBy(byKN, TRUE)
+            REFERENCE Data::TextColumn sknName =@ sortKN->textColumn("name")
+            r->expectString("two keys [0]", sknName->get(0), "second")
+            r->expectString("second key breaks the tie, null last [1]", sknName->get(1), "fourth")
+            r->expectString("two keys [2]", sknName->get(2), "third")
+            r->expectString("two keys [3]", sknName->get(3), "first")
+            r->expectString("two keys [4]", sknName->get(4), "fifth")
+
+            String[] byF
+            byF[0] := "f"
+            Data::DataFrame sortF := s4->sortBy(byF, TRUE)
+            REFERENCE Data::TextColumn sfName =@ sortF->textColumn("name")
+            r->expectString("float sort [0]", sfName->get(0), "fifth")
+            r->expectString("float sort [1]", sfName->get(1), "second")
+            r->expectString("float sort stable on a tie [2]", sfName->get(2), "first")
+            r->expectString("float sort [4]", sfName->get(4), "fourth")
+
+            String[] byB
+            byB[0] := "b"
+            Data::DataFrame sortB := s4->sortBy(byB, TRUE)
+            REFERENCE Data::TextColumn sbName =@ sortB->textColumn("name")
+            r->expectString("bool sort puts false first", sbName->get(0), "second")
+            r->expectString("bool sort [1]", sbName->get(1), "fifth")
+            r->expectString("bool sort [2]", sbName->get(2), "first")
+            r->expectString("bool null last", sbName->get(4), "fourth")
+
+            String[] byD
+            byD[0] := "d"
+            Data::DataFrame sortD := s4->sortBy(byD, TRUE)
+            REFERENCE Data::TextColumn sdName =@ sortD->textColumn("name")
+            r->expectString("decimal sort [0]", sdName->get(0), "fifth")
+            r->expectString("decimal sort [1]", sdName->get(1), "second")
+            r->expectString("decimal sort stable on a tie [2]", sdName->get(2), "first")
+            r->expectString("decimal sort [4]", sdName->get(4), "fourth")
+
+            String[] byT
+            byT[0] := "t"
+            Data::DataFrame sortT := s4->sortBy(byT, TRUE)
+            REFERENCE Data::TextColumn stName =@ sortT->textColumn("name")
+            r->expectString("date sort [0]", stName->get(0), "fifth")
+            r->expectString("date sort [1]", stName->get(1), "second")
+            r->expectString("date sort stable on a tie [2]", stName->get(2), "first")
+            r->expectString("date null last", stName->get(4), "fourth")
+
+            // kinds and fidelity survive the sort
+            REFERENCE Data::NumberColumn skN =@ sortK->numberColumn("n")
+            r->expectBool("sorted number keeps INTEGER", skN->kind() == NumberKind.INTEGER, TRUE)
+            REFERENCE Data::DecimalColumn skD =@ sortK->decimalColumn("d")
+            r->expectInt("sorted decimal keeps its scale", skD->scale(), 2)
+            REFERENCE Data::TemporalColumn skT =@ sortK->temporalColumn("t")
+            r->expectBool("sorted temporal keeps its kind", skT->kind() == Data::TemporalKind.DATE, TRUE)
+            REFERENCE Data::BoolColumn skB =@ sortK->boolColumn("b")
+            r->expectInt("sorted bool keeps its nulls", skB->nullCount(), 1)
+            String s4OutPath := "/tmp/envzn_datatest_b4_out.csv"
+            Data::CsvSink s4Sink := CREATE Data::CsvSink(s4OutPath)
+            STATUS s4w = s4Sink->write(sortK)
+            IF s4w IS FAILURE THEN {
+                r->fail("b4 write", "CsvSink->write() returned FAILURE")
+            }
+            ELSE {
+                File s4Back := CREATE File(s4OutPath)
+                STATUS s4bo = s4Back->openRead()
+                IF s4bo IS FAILURE THEN {
+                    RETURN (FAILURE("b4: reopen"))
+                }
+                IF s4Back->readText() THEN {
+                    String s4Written := $RETURNED
+                    r->expectString("a sorted frame still writes its source text", s4Written, "k,n,f,b,d,t,name\na,1,1.5,false,0.50,2023-12-31,second\na,,3.5,,2.00,,fourth\nb,2,2.5,true,1.10,2024-01-01,first\nb,1,2.5,true,1.10,2024-01-01,third\nc,3,0.5,false,0.05,2022-06-15,fifth\n")
+                }
+                ELSE {
+                    r->fail("b4 readback", "could not read the written file")
+                }
+            }
+
+            // ── the merge sort's boundaries: 0, 1 and 2 rows ──────────────
+            Data::DataFrame oneRow := s4->where("n", Data::Compare.EQ, 3)
+            r->expectInt("a one-row frame is the setup", oneRow->rowCount(), 1)
+            Data::DataFrame oneSorted := oneRow->sortBy(byN, TRUE)
+            r->expectInt("sorting one row keeps it", oneSorted->rowCount(), 1)
+            REFERENCE Data::TextColumn osName =@ oneSorted->textColumn("name")
+            r->expectString("the one row is intact", osName->get(0), "fifth")
+            Data::DataFrame noRows := s4->where("n", Data::Compare.GT, 99)
+            r->expectInt("an empty frame is the setup", noRows->rowCount(), 0)
+            Data::DataFrame noneSorted := noRows->sortBy(byN, TRUE)
+            r->expectInt("sorting no rows yields no rows", noneSorted->rowCount(), 0)
+            r->expectInt("an empty sort keeps the columns", noneSorted->columnCount(), 7)
+            Data::DataFrame twoRows := s4->where("n", Data::Compare.GE, 2)
+            r->expectInt("a two-row frame is the setup", twoRows->rowCount(), 2)
+            Data::DataFrame twoSorted := twoRows->sortBy(byN, TRUE)
+            REFERENCE Data::TextColumn tsName2 =@ twoSorted->textColumn("name")
+            r->expectString("two rows sort [0]", tsName2->get(0), "first")
+            r->expectString("two rows sort [1]", tsName2->get(1), "fifth")
+
+            // ── misuse is a DataError ─────────────────────────────────────
+            boolean caughtSortMissing = FALSE
+            TRY {
+                String[] badSort
+                badSort[0] := "nope"
+                Data::DataFrame bad := s4->sortBy(badSort, TRUE)
+                r->expectInt("unreachable", bad->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtSortMissing = TRUE
+            }
+            r->expectBool("sortBy on a missing column panics DataError", caughtSortMissing, TRUE)
+            boolean caughtSortEmpty = FALSE
+            TRY {
+                String[] noSort
+                Data::DataFrame bad2 := s4->sortBy(noSort, TRUE)
+                r->expectInt("unreachable", bad2->rowCount(), 0)
+            }
+            RECOVER (Data::DataError e) {
+                caughtSortEmpty = TRUE
+            }
+            r->expectBool("sortBy with no keys panics DataError", caughtSortEmpty, TRUE)
+        }
+        ELSE {
+            r->fail("b4 read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── std: the fifth reduction, null-skipping, ddof = 1 ────────────
+        // Phase 1 specified sum/mean/std/min/max delegating to AdvancedMath.
+        // Four went in-module and `std` was never built; this is the fifth,
+        // also in-module. See `NumberColumn.std`'s header for why it does not
+        // call `stats::Descriptive` — the short version is that Descriptive
+        // takes a DENSE vector and a column carries a validity mask.
+        r->beginSection("std — sample standard deviation")
+        // 2,4,4,4,5,5,7,9 -> mean 5, Σ(x-mean)² = 32, ddof=1 -> 32/7,
+        // std = 2.138089935299395. A textbook set, so a reader can check the
+        // number against the formula rather than against this code.
+        String sdPath := "/tmp/envzn_datatest_std.csv"
+        IF NOT writeFile(sdPath, "v\n2\n4\n4\n4\n5\n5\n7\n9\n") THEN {
+            RETURN (FAILURE("std: write"))
+        }
+        Data::CsvSource sdSrc := CREATE Data::CsvSource(sdPath)
+        IF sdSrc->read() THEN {
+            Data::DataFrame sdF := $RETURNED
+            REFERENCE Data::NumberColumn sdC =@ sdF->numberColumn("v")
+            r->expectInt("std: count", sdC->count(), 8)
+            r->expectFloat("std: mean is 5", sdC->mean(), 5.0, 0.0000001)
+            r->expectFloat("std: ddof=1 (not the population 2.0)", sdC->std(), 2.138089935299395, 0.0000001)
+        }
+        ELSE {
+            r->fail("std read", "CsvSource->read() returned FAILURE")
+        }
+
+        // NULLS ARE SKIPPED, and the divisor is PRESENT cells, not length. Same
+        // eight values with two blanks interleaved must give the same answer —
+        // if the nulls counted, the divisor would be 9 and the mean would move.
+        String sdNPath := "/tmp/envzn_datatest_std_null.csv"
+        IF NOT writeFile(sdNPath, "v\n2\n4\n\n4\n4\n5\n5\n\n7\n9\n") THEN {
+            RETURN (FAILURE("std: write nulls"))
+        }
+        Data::CsvSource sdNSrc := CREATE Data::CsvSource(sdNPath)
+        IF sdNSrc->read() THEN {
+            Data::DataFrame sdNF := $RETURNED
+            REFERENCE Data::NumberColumn sdNC =@ sdNF->numberColumn("v")
+            r->expectInt("std nulls: length counts them", sdNC->length(), 10)
+            r->expectInt("std nulls: count does not", sdNC->count(), 8)
+            r->expectFloat("std nulls: same value as without them", sdNC->std(), 2.138089935299395, 0.0000001)
+        }
+        ELSE {
+            r->fail("std nulls read", "CsvSource->read() returned FAILURE")
+        }
+
+        // FEWER THAN TWO PRESENT CELLS has no sample deviation: the ddof=1
+        // divisor would be zero. 0.0 rather than a panic, matching how the
+        // other four reductions answer an empty column.
+        String sdOnePath := "/tmp/envzn_datatest_std_one.csv"
+        IF NOT writeFile(sdOnePath, "v\n5\n\n\n") THEN {
+            RETURN (FAILURE("std: write one"))
+        }
+        Data::CsvSource sdOneSrc := CREATE Data::CsvSource(sdOnePath)
+        IF sdOneSrc->read() THEN {
+            Data::DataFrame sdOneF := $RETURNED
+            REFERENCE Data::NumberColumn sdOneC =@ sdOneF->numberColumn("v")
+            r->expectInt("std one: only one present", sdOneC->count(), 1)
+            r->expectFloat("std one: 0.0, not a divide by zero", sdOneC->std(), 0.0, 0.0000001)
+        }
+        ELSE {
+            r->fail("std one read", "CsvSource->read() returned FAILURE")
+        }
+
+        // A FLOAT-BACKED column, since the int and float backings are separate
+        // storage behind `f64At`. 1.5,2.5,3.5,4.5 -> mean 3.0, Σ 5.0, /3 ->
+        // std = 1.2909944487358056.
+        String sdFPath := "/tmp/envzn_datatest_std_float.csv"
+        IF NOT writeFile(sdFPath, "v\n1.5\n2.5\n3.5\n4.5\n") THEN {
+            RETURN (FAILURE("std: write float"))
+        }
+        Data::CsvSource sdFSrc := CREATE Data::CsvSource(sdFPath)
+        IF sdFSrc->read() THEN {
+            Data::DataFrame sdFF := $RETURNED
+            REFERENCE Data::NumberColumn sdFC =@ sdFF->numberColumn("v")
+            r->expectFloat("std float backing", sdFC->std(), 1.2909944487358056, 0.0000001)
+        }
+        ELSE {
+            r->fail("std float read", "CsvSource->read() returned FAILURE")
+        }
+
+        // ── Phase 9: Step-1 dogfood — the contacts clean, byte-exact ──────
+        // Ports DataPipeline/Step1-CleanupData/cleanup-alternate.ev over the
+        // shipped Data API; asserts the output byte-matches the expected fixture
+        // (fixtures/ copied into tests/fixtures/). 8 cols -> 6, 6 rows -> 4.
+        r->beginSection("Phase 9 — Step-1 dogfood byte-match")
+        String p9Raw := "First Name,Last Name,Full Name,Work Email ,LinkedIn Profile,Location,Notes,work_email\nLAURA,WILLIAMS,Laura WILLIAMS,laura@acme.com,linkedin.com/in/laura,\"Boston, MA\",,laura@acme.com\nBob (Bobby),MARTIN-JONES,,bob@beta.io,linkedin.com/in/bob,\"Austin, TX\",,bob@beta.io\n,,Maria DOE,maria@gamma.org,linkedin.com/in/maria,\"Denver, CO\",,maria@gamma.org\nJ.,SMITH,J. SMITH,jsmith@delta.com,linkedin.com/in/jsmith,\"Seattle, WA\",,jsmith@delta.com\nNoEmail,Person,NoEmail Person,\"   \",linkedin.com/in/none,\"Reno, NV\",,\nNoLinked,Guy,NoLinked Guy,guy@eps.com,,\"Mesa, AZ\",,guy@eps.com\n"
+        String p9Expected := "first_name,last_name,full_name,work_email,linkedin_profile,location\nLaura,Williams,Laura Williams,laura@acme.com,linkedin.com/in/laura,\"Boston, MA\"\nBob,Martin-Jones,Bob Martin-Jones,bob@beta.io,linkedin.com/in/bob,\"Austin, TX\"\nMaria,,Maria Doe,maria@gamma.org,linkedin.com/in/maria,\"Denver, CO\"\nJ.,Smith,J. Smith,jsmith@delta.com,linkedin.com/in/jsmith,\"Seattle, WA\"\n"
+        String p9In := "/tmp/envzn_datatest_contacts_raw.csv"
+        String p9Out := "/tmp/envzn_datatest_contacts_cleaned.csv"
+        IF NOT writeFile(p9In, p9Raw) THEN {
+            RETURN (FAILURE("p9: write input"))
+        }
+        CleanupPipeline pipe := CREATE CleanupPipeline()
+        STATUS p9s = pipe->run(p9In, p9Out)
+        IF p9s IS FAILURE THEN {
+            r->fail("p9 pipeline", "CleanupPipeline->run() returned FAILURE")
+        }
+        ELSE {
+            File p9f := CREATE File(p9Out)
+            STATUS p9o = p9f->openRead()
+            IF p9o IS FAILURE THEN {
+                RETURN (FAILURE("p9: reopen output"))
+            }
+            IF p9f->readText() THEN {
+                String p9Produced := $RETURNED
+                r->expectString("contacts_raw cleaned byte-exact", p9Produced, p9Expected)
+            }
+            ELSE {
+                r->fail("p9 readback", "could not read the produced output")
+            }
+        }
+
+        // ── #99: the LGD cleaning ops — LAST, fills, clips, quantiles, … ────
+        r->beginSection("#99 LGD ops: read")
+        String lgText := "loan,period,code,loss,score,state,num\nL1,1,,,700,CA,12\nL1,2,03,-40,650,,x7\nL2,1,02,-10,,TX,3.5\nL3,1,,,720,NY,\nL3,2,09,-25,680,NY,8\nL4,1,15,0,600,WA,9\n"
+        String lgPath := "/tmp/envzn_datatest_lgd.csv"
+        IF NOT writeFile(lgPath, lgText) THEN {
+            RETURN (FAILURE("lgd: write"))
+        }
+        Data::CsvSource lgSrc := CREATE Data::CsvSource(lgPath)
+        IF lgSrc->read() THEN {
+            Data::DataFrame lg := $RETURNED
+            r->expectInt("six rows", lg->rowCount(), 6)
+
+            r->beginSection("#99 groupBy last / Agg.LAST")
+            String[] byLoan
+            byLoan[0] := "loan"
+            Data::GroupBy gbLoan := lg->groupBy(byLoan)
+            Data::DataFrame lastRows := gbLoan->last()
+            r->expectInt("last() has one row per group", lastRows->rowCount(), 4)
+            r->expectInt("last() keeps every column", lastRows->columnCount(), 7)
+            REFERENCE Data::NumberColumn lastPeriod =@ lastRows->numberColumn("period")
+            r->expectInt("L1's last row is period 2", lastPeriod->int64At(0), 2)
+            r->expectInt("L3's last row is period 2", lastPeriod->int64At(2), 2)
+            REFERENCE Data::TextColumn lastState =@ lastRows->textColumn("state")
+            r->expectBool("a null in the last row stays null (pandas would fill CA)", lastState->isNull(0), TRUE)
+            Data::AggSpec[] lastSpecs
+            Data::AggSpec lastSpec
+            lastSpec.column = "score"
+            lastSpec.fn = Data::Agg.LAST
+            lastSpec.as = "lastScore"
+            lastSpecs[lastSpecs.length] = lastSpec
+            Data::DataFrame lastAgg := gbLoan->agg(lastSpecs)
+            REFERENCE Data::NumberColumn lastScore =@ lastAgg->numberColumn("lastScore")
+            r->expectInt("Agg.LAST takes the last row's value", lastScore->int64At(0), 650)
+            r->expectBool("Agg.LAST keeps a null last cell null", lastScore->isNull(1), TRUE)
+
+            r->beginSection("#99 whereIn / renamed / dropDuplicates")
+            String[] lossCodes
+            lossCodes[0] := "02"
+            lossCodes[1] := "03"
+            lossCodes[2] := "09"
+            Data::DataFrame defaulted := lg->whereIn("code", lossCodes)
+            r->expectInt("whereIn keeps the three loss codes", defaulted->rowCount(), 3)
+            String[] noCodes
+            r->expectInt("whereIn with no values keeps nothing", lg->whereIn("code", noCodes)->rowCount(), 0)
+            Data::DataFrame renamedFrame := lg->renamed("state", "st")
+            r->expectBool("renamed: new name present", renamedFrame->hasColumn("st"), TRUE)
+            r->expectBool("renamed: old name gone", renamedFrame->hasColumn("state"), FALSE)
+            r->expectInt("renamed: same width", renamedFrame->columnCount(), 7)
+            Data::DataFrame deduped := lg->dropDuplicates(byLoan)
+            r->expectInt("dropDuplicates keeps one row per loan", deduped->rowCount(), 4)
+            REFERENCE Data::NumberColumn dedupPeriod =@ deduped->numberColumn("period")
+            r->expectInt("dropDuplicates keeps the FIRST row", dedupPeriod->int64At(0), 1)
+
+            r->beginSection("#99 NumberColumn fillNull / clip / quantile / distinctCount")
+            REFERENCE Data::NumberColumn score =@ lg->numberColumn("score")
+            Data::NumberColumn scoreZero := score->fillNull(0)
+            r->expectInt("fillNull(0) leaves no nulls", scoreZero->nullCount(), 0)
+            r->expectBool("fillNull(0) keeps INTEGER", scoreZero->kind() == NumberKind.INTEGER, TRUE)
+            r->expectInt("fillNull(0) fills the null", scoreZero->int64At(2), 0)
+            Data::NumberColumn scoreHalf := score->fillNull(0.5)
+            r->expectBool("a fractional fill promotes to FLOAT", scoreHalf->kind() == NumberKind.FLOAT, TRUE)
+            Data::NumberColumn clipped := score->clip(620, 700)
+            r->expectInt("clip lowers to high", clipped->int64At(3), 700)
+            r->expectInt("clip raises to low", clipped->int64At(5), 620)
+            r->expectBool("clip keeps a null null", clipped->isNull(2), TRUE)
+            r->expectBool("whole bounds keep INTEGER", clipped->kind() == NumberKind.INTEGER, TRUE)
+            r->expectInt("atLeast raises", score->atLeast(650)->int64At(5), 650)
+            r->expectInt("atMost lowers", score->atMost(690)->int64At(3), 690)
+            r->expectBool("fractional bounds give FLOAT", score->clip(0.5, 699.5)->kind() == NumberKind.FLOAT, TRUE)
+            IF score->median() THEN {
+                float64 got = $=
+                r->expectBool("median of 600,650,680,700,720 is 680", got == 680.0, TRUE)
+            }
+            ELSE {
+                r->fail("median", "expected a value")
+            }
+            IF score->quantile(0.25) THEN {
+                float64 got2 = $=
+                r->expectBool("quantile 0.25 lands on a rank", got2 == 650.0, TRUE)
+            }
+            ELSE {
+                r->fail("quantile 0.25", "expected a value")
+            }
+            IF score->quantile(0.1) THEN {
+                float64 got3 = $=
+                r->expectBool("quantile 0.1 interpolates (600 + 0.4 * 50)", got3 == 620.0, TRUE)
+            }
+            ELSE {
+                r->fail("quantile 0.1", "expected a value")
+            }
+            IF score->quantile(1.5) THEN {
+                r->fail("quantile 1.5", "expected FAILURE")
+            }
+            ELSE {
+                r->pass("quantile outside 0..1 is FAILURE")
+            }
+            r->expectInt("distinctCount skips the null", score->distinctCount(), 5)
+
+            r->beginSection("#99 TextColumn fillNull / toNumber / distinctCount")
+            REFERENCE Data::TextColumn loans =@ lg->textColumn("loan")
+            r->expectInt("distinctCount of loan ids", loans->distinctCount(), 4)
+            REFERENCE Data::TextColumn state =@ lg->textColumn("state")
+            Data::TextColumn stateFilled := state->fillNull("Unknown")
+            r->expectInt("text fillNull leaves no nulls", stateFilled->nullCount(), 0)
+            r->expectString("text fillNull fills the null", stateFilled->get(1), "Unknown")
+            REFERENCE Data::TextColumn numText =@ lg->textColumn("num")
+            Data::NumberColumn coerced := numText->toNumber()
+            r->expectBool("a fraction makes the column FLOAT", coerced->kind() == NumberKind.FLOAT, TRUE)
+            r->expectInt("x7 and the empty cell become null", coerced->nullCount(), 2)
+            r->expectBool("12 parses", coerced->float64At(0) == 12.0, TRUE)
+            r->expectBool("3.5 parses", coerced->float64At(2) == 3.5, TRUE)
+
+            r->beginSection("#99 withColumn(IColumn)")
+            Data::DataFrame withFilled := lg->withColumn(scoreZero)
+            r->expectInt("replacing keeps the width", withFilled->columnCount(), 7)
+            r->expectInt("the replaced column has no nulls", withFilled->numberColumn("score")->nullCount(), 0)
+            String[] filledNames := withFilled->columnNames()
+            r->expectString("it stays in place", filledNames[4], "score")
+            Data::DataFrame withNew := lg->withColumn(coerced->withName("numValue"))
+            r->expectInt("a new name appends", withNew->columnCount(), 8)
+            String[] newNames := withNew->columnNames()
+            r->expectString("appended last", newNames[7], "numValue")
+        }
+        ELSE {
+            r->fail("lgd read", "CsvSource could not read the fixture")
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("datatest had failures"))
+        }
+        printline("datatest ok")
+        RETURN (SUCCESS)
+    }
+}

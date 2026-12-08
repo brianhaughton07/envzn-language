@@ -1,0 +1,503 @@
+/*
+ StringView.ev — non-owning, bounded slice over a code-point array.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// A2 substring-search accelerator (Phase 4). `ev_str_find32` (in
+// EV_strfind_native.hpp) is a tight scalar Horspool+anchor scan over the
+// char32 backing array. `src` lowers to the array's base pointer; `start` /
+// `hlen` bound the view window; the return is a VIEW-RELATIVE index (or -1).
+// It is a perf accelerator only — `find` keeps the full pure-Envzn A1/A5
+// path and calls this only for long, case-sensitive haystacks (see THRESH2).
+FOREIGN BIND ev_str_find32(char32[] src, int64 start, int64 hlen, char32[] needle, int64 nlen) RETURNS int64
+
+
+/// Non-owning, bounded slice over a code-point array.
+///
+/// A StringView is a short-lived locals-only descriptor. It carries a
+/// `REFERENCE char32[] source` plus `start` + `length` (code-point offsets
+/// into the source array), and exposes a narrow read-only surface — find /
+/// contains / count, length / operator[] / iterator(), plus `view()` (narrow
+/// to a sub-window — composition) and `copy()` (materialise the window into a
+/// fresh `char32[]`; wrap with `CREATE String(view->copy())` for an owned
+/// String). It IMPLEMENTS View and Viewable.
+///
+/// STRING-FREE BY DESIGN. StringView references only `char32[]` and itself —
+/// never `String`. This breaks what would otherwise be a String↔StringView
+/// dependency cycle, so `String` can implement `Viewable` with a covariant
+/// `view()` returning a (complete, emitted-first) StringView. Consequences:
+/// the search needle is a `StringView` (wrap a needle String with
+/// `needleStr->view(0, needleStr->length())`), `copy()` yields `char32[]`,
+/// and bounds violations `PANIC IndexOutOfBoundsError(...)` directly (bodies
+/// emit out-of-line).
+///
+/// The REFERENCE field is safe by the same reference-checker rules the rest
+/// of the kernel relies on: the source's lifetime must enclose the view's;
+/// the source must not be re-bound underneath a live view; the view is
+/// non-storable into another class. An empty view (length == 0) is permitted
+/// — `find` reports not-found and `iterator()` is immediately exhausted — so
+/// String can route search / iteration uniformly through a full-span view.
+FINAL CLASS StringView IMPLEMENTS View, Viewable {
+
+    /// One slot per possible byte value — the Boyer-Moore-Horspool skip table
+    /// is indexed BY the byte, so its size is the byte's range, not a tuning
+    /// choice.
+    PRIVATE CONSTANT int64 SKIP_TABLE_SIZE = 256
+
+    PRIVATE REFERENCE char32[] source
+    PRIVATE int64 start
+    PRIVATE int64 length
+
+
+    /// Construct a bounded view over `[start, start+length)` in `source`.
+    /// Throws (via the C-string helper) if `start < 0` or `length < 0` or
+    /// `start + length > source.length()`. A zero length is allowed.
+    INIT(REFERENCE char32[] source, int64 start, int64 length) {
+        boolean bad = FALSE
+        IF start < 0 THEN { bad = TRUE }
+        IF length < 0 THEN { bad = TRUE }
+        IF (start + length) > source->length() THEN { bad = TRUE }
+        IF bad THEN {
+            PANIC IndexOutOfBoundsError("StringView: range out of bounds")
+        }
+        .source =@ source
+        .start = start
+        .length = length
+    }
+
+    CLEANUP { }
+
+
+    /// Code-point count of this view.
+    METHOD length() RETURNS int64 {
+        RETURN (.length)
+    }
+    /// Countable — `View EXTENDS Countable`, so the view owes `size()` and
+    /// `isEmpty()` as well as its own `length()`. All three are the same
+    /// number here: the count of code points the window spans.
+    METHOD size() RETURNS int64 {
+        RETURN (length())
+    }
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (length() == 0)
+    }
+
+    /// Code point at index `i` within this view. `sv[i]` is the only read
+    /// syntax. Throws (C-string helper) if `i` is out of `[0, view.length)`.
+    OPERATOR [](int64 i) RETURNS char32 {
+        IF (i < 0) OR (i >= .length) THEN {
+            PANIC IndexOutOfBoundsError("StringView: index out of bounds")
+        }
+        char32 c = .source[.start + i]
+        RETURN (c)
+    }
+
+
+    /// First occurrence of `needle` (itself a view) within this view's whole
+    /// code-point range. Pipe-XOR: SUCCESS yields the view-relative index of
+    /// the match; FAILURE means no match. Case-sensitive — to search a
+    /// sub-range, narrow with `view(start, length)` first.
+    METHOD find(REFERENCE char32[] needle) RETURNS (int64 index | STATUS s) {
+        IF find(needle, TRUE) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("StringView.find: needle not found")
+        RETURN (s)
+    }
+
+    /// As `find`, with ASCII case-fold when `caseMatch == FALSE`.
+    METHOD find(REFERENCE char32[] needle, boolean caseMatch) RETURNS (int64 index | STATUS s) {
+        int64 nN = needle.length
+        IF nN == 0 THEN {
+            index = 0
+            RETURN (index)
+        }
+        IF nN > .length THEN {
+            s = FAILURE("StringView.find: needle longer than view")
+            RETURN (s)
+        }
+        // A2 native fast path: hand off case-sensitive haystacks to the scalar
+        // C++ shim (Horspool+anchor over the raw char32 base pointer, memcmp-
+        // verified). It is self-contained and correct for any needle, so this
+        // gate is purely a perf decision; case-fold and shorter views fall
+        // through to the pure-Envzn A5/A1 paths below. THRESH2 == 64 (the same
+        // point the pure A5 Horspool gate turns on): strFindShimProbe (Phase 4
+        // step 3) measured the shim 3.4×–14.7× faster than pure-Envzn at every
+        // size ≥64, with no crossover, so there is no regime ≥64 where pure A5
+        // wins. The pure A5 block below is therefore unreachable while the shim
+        // exists, but is kept verbatim as the answer-identical pure fallback —
+        // delete the shim + this gate and A5 is live again (the LLVM-era exit).
+        // gh #197 — THE FOREIGN BOUNDARY IS WHERE THE BOUNDS CHECK STOPS.
+        // `ev_str_find32` receives a `const char32_t*` and an `int32_t`; it
+        // cannot validate either, so the length handed across must be DERIVED
+        // FROM THE ARRAY, never read from a field. `.length` is a stored
+        // `int32` that can disagree with `.source` — unlike a `T[]`'s own
+        // `.length`, which is derived from the allocation and cannot lie.
+        // Forged large, it walked the Horspool scan off the end: SIGBUS, with
+        // no unsafe construct and no FOREIGN in the attacking module.
+        //
+        // `hlen` re-derives the window from the array and is used for BOTH the
+        // bound and the >= 64 gate. The gate matters as much as the bound: the
+        // field selected the native path as well as sizing it, so a forged
+        // value could route a tiny view into the shim in the first place.
+        int64 avail = .source.length - .start
+        IF avail < 0 THEN { avail = 0 }
+        int64 hlen = .length
+        IF hlen > avail THEN { hlen = avail }
+        IF caseMatch AND (hlen >= 64) THEN {
+            int64 hit = FOREIGN::ev_str_find32(.source, .start, hlen, needle, nN)
+            IF hit >= 0 THEN {
+                index = hit
+                RETURN (index)
+            }
+            s = FAILURE("StringView.find: needle not found")
+            RETURN (s)
+        }
+        // A5 Boyer-Moore-Horspool fast path: a 256-entry bad-character skip
+        // table lets a mismatch jump up to nN positions (~O(n/m) typical).
+        // Gated to case-sensitive, all-ASCII needle, nN>=4, view >=64 — the
+        // regime where the table build pays off; case-fold / non-ASCII / short
+        // inputs fall to the A1 path below. (nN>=4 / >=64 are conservative perf
+        // gates, timer-tunable; correctness holds at any threshold.)
+        IF caseMatch AND (nN >= 4) AND (.length >= 64) AND isAsciiNeedle(needle) THEN {
+            int64[] skip
+            FOR c = 0 UNTIL SKIP_TABLE_SIZE { skip[c] = nN }
+            FOR k = 0 UNTIL (nN - 1) {
+                skip[(needle[k] INTO int32)] = (nN - 1) - k
+            }
+            int64 lastIdxH = nN - 1
+            int64 midIdxH = nN / 2
+            char32 firstCH = needle[0]
+            char32 lastCH = needle[lastIdxH]
+            char32 midCH = needle[midIdxH]
+            int64 i = 0
+            int64 limitH = .length - nN
+            WHILE i <= limitH DO {
+                boolean cand = .source[.start + i] == firstCH
+                IF cand THEN { cand = .source[.start + i + lastIdxH] == lastCH }
+                IF cand THEN { cand = .source[.start + i + midIdxH] == midCH }
+                IF cand THEN {
+                    IF matchesAt(i, needle, TRUE) THEN {
+                        index = i
+                        RETURN (index)
+                    }
+                }
+                char32 bc = .source[.start + i + lastIdxH]
+                int64 sk = nN
+                IF bc < SKIP_TABLE_SIZE THEN { sk = skip[(bc INTO int32)] }
+                i = i + sk
+            }
+            s = FAILURE("StringView.find: needle not found")
+            RETURN (s)
+        }
+        // A1 anchor pre-filter: reject a candidate window on its first, last,
+        // and (for nN>=3) middle code point before the full compare. The
+        // last/middle anchors collapse the repetitive-prefix O(n*m) pathology
+        // (e.g. "aaaa…aab" in "aaaa…a") that the first-char check alone leaves.
+        int64 lastIdx = nN - 1
+        int64 midIdx = nN / 2
+        char32 firstC = needle[0]
+        char32 lastC = needle[lastIdx]
+        char32 midC = needle[midIdx]
+        int64 last = .length - nN
+        FOR i = 0 TO last {
+            boolean cand = charEq(.source[.start + i], firstC, caseMatch)
+            IF cand THEN {
+                cand = charEq(.source[.start + i + lastIdx], lastC, caseMatch)
+            }
+            IF cand AND (nN >= 3) THEN {
+                cand = charEq(.source[.start + i + midIdx], midC, caseMatch)
+            }
+            IF cand THEN {
+                IF matchesAt(i, needle, caseMatch) THEN {
+                    index = i
+                    RETURN (index)
+                }
+            }
+        }
+        s = FAILURE("StringView.find: needle not found")
+        RETURN (s)
+    }
+
+    /// True iff this view begins with `needle` (case-sensitive). An empty
+    /// needle returns TRUE; a needle longer than the view returns FALSE.
+    METHOD startsWith(REFERENCE char32[] needle) RETURNS boolean {
+        int64 nN = needle.length
+        IF nN == 0 THEN { RETURN (TRUE) }
+        IF nN > .length THEN { RETURN (FALSE) }
+        RETURN (matchesAt(0, needle, TRUE))
+    }
+
+    /// True iff this view ends with `needle` (case-sensitive). An empty
+    /// needle returns TRUE; a needle longer than the view returns FALSE.
+    METHOD endsWith(REFERENCE char32[] needle) RETURNS boolean {
+        int64 nN = needle.length
+        IF nN == 0 THEN { RETURN (TRUE) }
+        IF nN > .length THEN { RETURN (FALSE) }
+        RETURN (matchesAt(.length - nN, needle, TRUE))
+    }
+
+    /// Last occurrence of `needle` within this view (case-sensitive). Pipe-XOR:
+    /// SUCCESS yields the view-relative index of the final match; FAILURE means
+    /// no match. An empty needle yields the view length. Scans backward from the
+    /// last candidate window, so the first hit found is the last occurrence.
+    METHOD lastIndexOf(REFERENCE char32[] needle) RETURNS (int64 index | STATUS s) {
+        int64 nN = needle.length
+        IF nN == 0 THEN {
+            index = .length
+            RETURN (index)
+        }
+        IF nN > .length THEN {
+            s = FAILURE("StringView.lastIndexOf: needle longer than view")
+            RETURN (s)
+        }
+        int64 i = .length - nN
+        WHILE i >= 0 DO {
+            IF matchesAt(i, needle, TRUE) THEN {
+                index = i
+                RETURN (index)
+            }
+            i = i - 1
+        }
+        s = FAILURE("StringView.lastIndexOf: needle not found")
+        RETURN (s)
+    }
+
+
+    /// True iff `needle` occurs at least once in this view (case-sensitive).
+    METHOD contains(REFERENCE char32[] needle) RETURNS boolean {
+        RETURN (contains(needle, TRUE))
+    }
+
+    METHOD contains(REFERENCE char32[] needle, boolean caseMatch) RETURNS boolean {
+        IF find(needle, caseMatch) THEN {
+            RETURN (TRUE)
+        }
+        RETURN (FALSE)
+    }
+
+    /// Non-overlapping occurrence count of `needle` in this view
+    /// (case-sensitive). Empty needle returns 0.
+    METHOD count(REFERENCE char32[] needle) RETURNS int64 {
+        RETURN (count(needle, TRUE))
+    }
+
+    METHOD count(REFERENCE char32[] needle, boolean caseMatch) RETURNS int64 {
+        int64 nN = needle.length
+        IF nN == 0 THEN { RETURN (0) }
+        int64 result = 0
+        int64 i = 0
+        int64 limit = .length
+        WHILE (i + nN) <= limit DO {
+            IF matchesAt(i, needle, caseMatch) THEN {
+                result = result + 1
+                i = i + nN
+            }
+            ELSE {
+                i = i + 1
+            }
+        }
+        RETURN (result)
+    }
+
+
+    /// B1: index of the first code point that IS a member of `set`. Pipe-XOR:
+    /// SUCCESS = the index; FAILURE = no code point in this view is in `set`.
+    METHOD find_first_of(REFERENCE char32[] set) RETURNS (int64 index | STATUS s) {
+        IF firstMatch(set, TRUE) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("StringView.find_first_of: no set member found")
+        RETURN (s)
+    }
+
+    /// B1: index of the first code point that is NOT a member of `set`.
+    METHOD find_first_not_of(REFERENCE char32[] set) RETURNS (int64 index | STATUS s) {
+        IF firstMatch(set, FALSE) THEN {
+            index = $RETURNED
+            RETURN (index)
+        }
+        s = FAILURE("StringView.find_first_not_of: every code point is in the set")
+        RETURN (s)
+    }
+
+
+    /// Narrow to a sub-window `[start, start+length)` relative to THIS view
+    /// (composition — a sub-window of a window is a window). Bounds are
+    /// checked against this view's length, so a sub-view can never escape
+    /// its parent. Satisfies Viewable.
+    METHOD view(int64 start, int64 length) RETURNS StringView {
+        boolean bad = FALSE
+        IF start < 0 THEN { bad = TRUE }
+        IF length < 0 THEN { bad = TRUE }
+        IF (start + length) > .length THEN { bad = TRUE }
+        IF bad THEN {
+            PANIC IndexOutOfBoundsError("StringView.view: sub-range out of bounds")
+        }
+        REFERENCE char32[] src =@ .source
+        StringView v := CREATE StringView(src, .start + start, length)
+        RETURN (v)
+    }
+
+    /// Materialise this window's code points into a fresh `char32[]` (the
+    /// "keep this slice" escape hatch — the view itself never escapes).
+    /// Wrap with `CREATE String(view->copy())` for an owned String.
+    /// DEFECT FIXED 2026-08-27. This used `.source->copyTo(piece, length)`,
+    /// which copies from the SOURCE'S index 0 and ignores `.start` — so any
+    /// view whose window did not begin at 0 returned the wrong code points.
+    /// `_ValueArray::copyTo(other, n)` takes no source offset, so it cannot
+    /// express a windowed copy at all; the element loop below (which was here,
+    /// commented out) is the only correct form. ByteBufferView.copy() never had
+    /// the bug — it always used this shape.
+    ///
+    /// It stayed latent because every caller passed a FULL-SPAN view
+    /// (`view(0, length())`), where `.start` is 0 and the two agree. The first
+    /// caller with a non-zero start was DynamicString.substring, added in
+    /// Phase 2, which is what surfaced it.
+    METHOD copy() RETURNS char32[] {
+        char32[] piece := CREATE(.length)
+        FOR i = 0 UNTIL .length {
+            char32 c = .source[.start + i]
+            piece[i] = c
+        }
+        RETURN (piece)
+    }
+
+
+    /// Walk the view's code points in order. The iterator snapshots the
+    /// bounded slice into its own storage at construction, so it is
+    /// independent of this view and its source `char32[]` for its entire
+    /// lifetime (matching ByteBufferIterator's design). The snapshot is
+    /// materialised inline because the emit does not currently auto-deref a
+    /// REFERENCE self-field when passed to a value-typed ctor param.
+    METHOD iterator() RETURNS ValueIterator OF char32 {
+        // Materialise the window and GIVE it to the iterator. This built the
+        // same snapshot but passed it by REFERENCE — the local died at method
+        // exit and the returned iterator pointed at freed storage, undiagnosed
+        // (gh #248). The owning INIT takes the array, so the referent lives
+        // exactly as long as the iterator. (A direct borrow of `.source` is not
+        // available: it is a REFERENCE FIELD, i.e. a pointer, and does not bind
+        // to a `REFERENCE char32[]` parameter.)
+        char32[] snapshot := CREATE(.length)
+        FOR i = 0 UNTIL .length {
+            char32 c = .source[.start + i]
+            snapshot[i] = c
+        }
+        StringIterator iter := CREATE StringIterator(snapshot)
+        RETURN (iter)
+    }
+
+
+    /// PRIVATE -------------------------------------------------------
+
+    /// Match `needle` (a code-point snapshot from the caller) against this
+    /// view's slice starting at view-relative index `at`. Caller has
+    /// verified `at + needle.length <= .length`. Taking the needle as a
+    /// plain `char32[]` (snapshotted by find/count via `copy()`) avoids
+    /// cross-instance StringView field access, which the emitter lowers as
+    /// pointer-arithmetic on the REFERENCE source.
+    /// B1 core: first index whose set-membership equals `wantMember`. Builds
+    /// an int32[256] ASCII membership flag (0/1, indexed by code point) + a
+    /// small overflow list for set code points >= 256. Convert-free to keep
+    /// StringView char32-only (no String/Convert dependency).
+    PRIVATE METHOD firstMatch(REFERENCE char32[] set, boolean wantMember) RETURNS (int64 index | STATUS s) {
+        int32[] inAscii
+        FOR c = 0 UNTIL SKIP_TABLE_SIZE {
+            inAscii[c] = 0
+        }
+        char32[] overflow
+        int32 ofn = 0
+        int64 sn = set.length
+        FOR k = 0 UNTIL sn {
+            char32 sc = set[k]
+            IF sc < SKIP_TABLE_SIZE THEN {
+                inAscii[(sc INTO int32)] = 1
+            }
+            ELSE {
+                overflow[ofn] = sc
+                ofn = ofn + 1
+            }
+        }
+        int64 n = .length
+        FOR i = 0 UNTIL n {
+            char32 c = .source[.start + i]
+            boolean member = FALSE
+            IF c < SKIP_TABLE_SIZE THEN {
+                IF inAscii[(c INTO int32)] == 1 THEN {
+                    member = TRUE
+                }
+            }
+            ELSE {
+                FOR o = 0 UNTIL ofn {
+                    IF c == overflow[o] THEN {
+                        member = TRUE
+                        BREAK
+                    }
+                }
+            }
+            IF member == wantMember THEN {
+                index = i
+                RETURN (index)
+            }
+        }
+        s = FAILURE("StringView.firstMatch: no match")
+        RETURN (s)
+    }
+
+    /// TRUE iff every needle code point is < 256 (fits the A5 Horspool skip
+    /// table). A non-ASCII needle char can't be recorded in a 256-entry table,
+    /// so such needles fall back to the A1 path.
+    PRIVATE METHOD isAsciiNeedle(REFERENCE char32[] needle) RETURNS boolean {
+        int64 m = needle.length
+        FOR k = 0 UNTIL m {
+            IF needle[k] >= SKIP_TABLE_SIZE THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// Code-point equality honoring the case-fold flag — used by the A1
+    /// anchor pre-filter in `find`.
+    PRIVATE METHOD charEq(char32 a, char32 b, boolean caseMatch) RETURNS boolean {
+        IF caseMatch THEN {
+            RETURN (a == b)
+        }
+        RETURN (asciiFold(a) == asciiFold(b))
+    }
+
+    PRIVATE METHOD matchesAt(int64 at, REFERENCE char32[] needle, boolean caseMatch) RETURNS boolean {
+        int64 nN = needle.length
+        FOR j = 0 UNTIL nN {
+            char32 a = .source[.start + at + j]
+            char32 b = needle[j]
+            IF NOT caseMatch THEN {
+                a = asciiFold(a)
+                b = asciiFold(b)
+            }
+            IF a != b THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    PRIVATE METHOD asciiFold(char32 c) RETURNS char32 {
+        IF (c >= 'A') AND (c <= 'Z') THEN {
+            RETURN (c + 0x20)
+        }
+        RETURN (c)
+    }
+}
+
+
+// The char32 value-iterator is the shared StringIterator (one class for
+// both String and StringView; StringViewIterator was folded into it).

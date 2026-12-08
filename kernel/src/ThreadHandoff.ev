@@ -1,0 +1,77 @@
+/*
+ ThreadHandoff.ev — where a starting thread's work waits, owned, for the thread.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The kernel's registry of work handed to threads that have not started yet
+/// (native-array-primitive-design §12.3, as built 2026-11-06).
+///
+/// A raw thread owns the `TaskStarter` it runs, and no Envzn object ever
+/// crosses into C. So `RawThread.spawn` moves the work in here with `put`, and
+/// hands C only the `int64` id. The new thread's root, `ThreadEntry.run`, moves
+/// the work back out with `take`. Ownership is always Envzn's: the caller's,
+/// then this registry's, then the thread's. An entry lives only for the moment
+/// between `pthread_create` and the thread's first Envzn line, so the chain is
+/// almost always empty.
+///
+/// Ids start at 1 and are never reused; one per started thread, so an `int64`
+/// never runs out.
+INTERNAL SINGLETON CLASS ThreadHandoff {
+
+    // Serialises every change to the chain: `put` runs on the starting
+    // thread, `take` on the started one.
+    PRIVATE Lock guard
+
+    // An owning head sentinel; the waiting work follows it.
+    PRIVATE ThreadHandoffNode head
+
+    // The id the next `put` hands out.
+    PRIVATE int64 nextId
+
+
+    INIT() {
+        .guard := CREATE Lock()
+        .head := CREATE ThreadHandoffNode(0)
+        .nextId = 1
+    }
+
+
+    /// Take ownership of `work` and return the id that names it.
+    MODIFY METHOD put(TaskStarter work) RETURNS int64 {
+        int64 id = 0
+        SYNCHRONIZED .guard {
+            id = .nextId
+            .nextId = .nextId + 1
+            ThreadHandoffNode node := CREATE ThreadHandoffNode(id, work)
+            node.next := .head.next
+            .head.next := node
+        }
+        RETURN (id)
+    }
+
+
+    /// Move out the work `put` named `id`. Each id is taken exactly once, by
+    /// the thread it was started for, or by `spawn` when the OS refused to
+    /// start one; any other id is a defect in the kernel.
+    MODIFY METHOD take(int64 id) RETURNS TaskStarter {
+        SYNCHRONIZED .guard {
+            MUTABLE REFERENCE ThreadHandoffNode cursor =@ .head
+            WHILE cursor.next IS VALID DO {
+                IF cursor.next.id == id THEN {
+                    ThreadHandoffNode taken := cursor.next
+                    cursor.next := taken.next
+                    TaskStarter work := taken.work
+                    RETURN (work)
+                }
+                cursor =@ cursor.next
+            }
+        }
+        UNREACHABLE! => "ThreadHandoff.take: no work waits under this id"
+    }
+}

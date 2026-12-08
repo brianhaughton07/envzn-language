@@ -1,0 +1,61 @@
+// MultiplexSink.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Fan-out sink: delivers each record to two owned sinks (head, then rest). Fan
+// out to N by nesting — MultiplexSink(a, MultiplexSink(b, CREATE NullSink())).
+//
+// It is a recursive cons-cell over interface *fields*, NOT an Array[LogSink]: a
+// sink owns non-cloneable resources (open fds, mutexes), so LogSink is not
+// Cloneable, and Array[T] requires T IS Cloneable (verified — Array[LogSink] is
+// rejected E2114). Interface fields carry no such requirement, and dynamic
+// dispatch + MODIFY-through-owned-field is exactly what the logIfaceProbe proved.
+//
+// emit/flush/close fan head then rest and aggregate STATUS so one broken
+// destination never silences the others: both fully SUCCESS → SUCCESS, neither
+// SUCCESS → FAILURE, exactly one → PARTIAL_SUCCESS.
+CLASS MultiplexSink IMPLEMENTS LogSink {
+    LogSink head
+    LogSink rest
+
+    INIT(LogSink h, LogSink r) {
+        .head := h
+        .rest := r
+    }
+
+    METHOD isEnabled(LogLevel level) RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
+        STATUS sh = .head->emit(record)
+        STATUS sr = .rest->emit(record)
+        RETURN (combine(sh, sr))
+    }
+
+    MODIFY METHOD flush() RETURNS STATUS {
+        STATUS sh = .head->flush()
+        STATUS sr = .rest->flush()
+        RETURN (combine(sh, sr))
+    }
+
+    MODIFY METHOD close() RETURNS STATUS {
+        STATUS sh = .head->close()
+        STATUS sr = .rest->close()
+        RETURN (combine(sh, sr))
+    }
+
+    // Roll two child statuses into one: count those that fully succeeded.
+    PRIVATE METHOD combine(STATUS a, STATUS b) RETURNS STATUS {
+        int32 ok = 0
+        IF a IS SUCCESS THEN { ok = ok + 1 }
+        IF b IS SUCCESS THEN { ok = ok + 1 }
+        IF ok == 2 THEN { RETURN (SUCCESS) }
+        IF ok == 0 THEN { RETURN (FAILURE("MultiplexSink: all sinks failed")) }
+        RETURN (PARTIAL_SUCCESS("MultiplexSink: a sink failed"))
+    }
+}

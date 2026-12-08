@@ -1,0 +1,47 @@
+# epm CLI transcript — one invocation per line, run from the repo root.
+--help
+bogus-command
+build --help
+build --bogus smokes/a1_I_C_b_comments
+build --jobs abc smokes/a1_I_C_b_comments
+build --jobs 2 smokes/a1_I_C_b_comments
+build --prod --dev smokes/a1_I_C_b_comments
+build --optimize smokes/a1_I_C_b_comments
+build dev smokes/a1_I_C_b_comments
+build dist smokes/a1_I_C_b_comments
+build --dist smokes/a1_I_C_b_comments
+build --explain smokes/a1_I_C_b_comments
+build --debug smokes/a1_I_C_b_comments
+build --profiler smokes/a1_I_C_b_comments
+build --optimized smokes/a1_I_C_b_comments
+build --force --quiet smokes/a1_I_C_b_comments
+build --emit=cxx smokes/a1_I_C_b_comments
+build --emit=llvm smokes/a1_I_C_b_comments
+build --emit=nope smokes/a1_I_C_b_comments
+build smokes/a1_I_C_b_comments ''
+build --all smokes/a1_I_C_b_comments
+build --workspace finance
+build envzn
+clean finance
+build finance
+build nosuchfolder
+clean
+clean --workspace
+clean --help
+plan
+plan --help
+plan smokes/a1_I_C_b_comments --emit=llvm
+externals --help
+externals epm
+list epm
+tree epm
+remove
+add
+install --help
+init --help
+package --help
+package --format nope epm/test_data/package/hello
+package --format oci epm/test_data/package/hello
+package --format source epm/test_data/package/hello
+package Regex
+package no/such/folder

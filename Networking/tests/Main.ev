@@ -1,0 +1,149 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Signals
+
+// The Networking module's own test suite, on the shared evTest framework
+// (working-rule 6). Three kinds of test live here:
+//
+//   - unit tests over the pure parts of the client (retry schedule, encoding)
+//     — deterministic, no clock, no network;
+//   - loopback tests of the Posix and OpenSsl bindings — real sockets on
+//     127.0.0.1 and OpenSSL itself, but never the network;
+//   - live integration round-trips (GitHub GET, the EPM tarball redirect,
+//     Claude POST) — real sockets, real TLS, no mocks. A failure there can
+//     mean the internet or the remote API is having a bad day as easily as a
+//     code regression: read the status code in the failure detail first.
+//
+// The Claude round-trip is skipped (announced, not counted) unless
+// ANTHROPIC_API_KEY is set. Prints `networktest ok` only when every
+// assertion passed.
+//
+// NETWORKTEST_SUITES (comma-separated: retry, http, httplocal, url, reader, posix,
+// openssl, listen, tlscontext, transport, control, server, reqreader,
+// reswriter, router, httpserver, client, wsframe, wshandshake, wsserver,
+// signals, live) runs only the suites it names;
+// unset or empty runs them all.
+CLASS Main IMPLEMENTS TaskStarter {
+
+    // Runs every suite NETWORKTEST_SUITES names (all when unset) and fails
+    // when any claim failed.
+    METHOD start() RETURNS STATUS {
+        // First, before any thread exists, so every thread inherits the mask (X9; the signals suite).
+        Signals.blockTermination()
+        evTest::TestRunner r := CREATE()
+        String suites = ""
+        IF System->getenv("NETWORKTEST_SUITES") THEN { suites := $RETURNED }
+
+        IF wants(suites, "retry") THEN {
+            RetryPolicyTest retry := CREATE RetryPolicyTest()
+            retry->runAll(r)
+        }
+        IF wants(suites, "http") THEN {
+            HttpClientTest http := CREATE HttpClientTest()
+            http->runAll(r)
+        }
+        IF wants(suites, "httplocal") THEN {
+            HttpClientLocalTest httplocal := CREATE HttpClientLocalTest()
+            httplocal->runAll(r)
+        }
+        IF wants(suites, "url") THEN {
+            UrlCodecTest url := CREATE UrlCodecTest()
+            url->runAll(r)
+        }
+        IF wants(suites, "reader") THEN {
+            ResponseReaderTest reader := CREATE ResponseReaderTest()
+            reader->runAll(r)
+        }
+        IF wants(suites, "posix") THEN {
+            PosixTest posix := CREATE PosixTest()
+            posix->runAll(r)
+        }
+        IF wants(suites, "openssl") THEN {
+            OpenSslTest openssl := CREATE OpenSslTest()
+            openssl->runAll(r)
+        }
+        IF wants(suites, "listen") THEN {
+            ListenSocketTest listen := CREATE ListenSocketTest()
+            listen->runAll(r)
+        }
+        IF wants(suites, "tlscontext") THEN {
+            TlsContextTest tlscontext := CREATE TlsContextTest()
+            tlscontext->runAll(r)
+        }
+        IF wants(suites, "transport") THEN {
+            TransportTest transport := CREATE TransportTest()
+            transport->runAll(r)
+        }
+        IF wants(suites, "control") THEN {
+            ServerControlTest control := CREATE ServerControlTest()
+            control->runAll(r)
+        }
+        IF wants(suites, "server") THEN {
+            ServerTest server := CREATE ServerTest()
+            server->runAll(r)
+        }
+        IF wants(suites, "reqreader") THEN {
+            RequestReaderTest reqreader := CREATE RequestReaderTest()
+            reqreader->runAll(r)
+        }
+        IF wants(suites, "reswriter") THEN {
+            ResponseWriterTest reswriter := CREATE ResponseWriterTest()
+            reswriter->runAll(r)
+        }
+        IF wants(suites, "router") THEN {
+            RouterTest router := CREATE RouterTest()
+            router->runAll(r)
+        }
+        IF wants(suites, "httpserver") THEN {
+            HttpServerTest httpserver := CREATE HttpServerTest()
+            httpserver->runAll(r)
+        }
+        IF wants(suites, "client") THEN {
+            ClientTest client := CREATE ClientTest()
+            client->runAll(r)
+        }
+        IF wants(suites, "wsframe") THEN {
+            WebSocketFrameTest wsframe := CREATE WebSocketFrameTest()
+            wsframe->runAll(r)
+        }
+        IF wants(suites, "wshandshake") THEN {
+            WebSocketHandshakeTest wshandshake := CREATE WebSocketHandshakeTest()
+            wshandshake->runAll(r)
+        }
+        IF wants(suites, "wsserver") THEN {
+            WebSocketServerTest wsserver := CREATE WebSocketServerTest()
+            wsserver->runAll(r)
+        }
+        IF wants(suites, "signals") THEN {
+            SignalWatcherTest signals := CREATE SignalWatcherTest()
+            signals->runAll(r)
+        }
+        IF wants(suites, "live") THEN {
+            LiveTest live := CREATE LiveTest()
+            live->runAll(r)
+        }
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("networktest had failures"))
+        }
+        printline("networktest ok")
+        RETURN (SUCCESS)
+    }
+
+    // TRUE when suites is empty (run everything) or names this suite in its
+    // comma-separated list. Wrapping both in commas makes the match exact,
+    // so "url" does not also select a suite named "urlx".
+    METHOD wants(REFERENCE String suites, REFERENCE String name) RETURNS boolean {
+        IF suites->isEmpty() THEN { RETURN (TRUE) }
+        String list := (",$1,")->format(suites)
+        String item := (",$1,")->format(name)
+        RETURN (list->contains(item))
+    }
+}

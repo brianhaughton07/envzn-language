@@ -1,0 +1,170 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// JsonTest — the Json module's behavioral test suite, on the shared evTest
+// framework (working-rule 6). Lives in Json/tests/ per the module layout.
+// Exercises parse + serialize across all six JSON kinds, nesting, object
+// field navigation, and malformed-input rejection. Prints `JsonTest ok`
+// only when every assertion passes.
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        r->beginSection("scalars round-trip")
+        checkSerialize(r, "null", "null", "null")
+        checkSerialize(r, "true", "true", "true")
+        checkSerialize(r, "false", "false", "false")
+        checkSerialize(r, "integer", "42", "42")
+        checkSerialize(r, "negative integer", "-7", "-7")
+        checkSerialize(r, "float", "3.5", "3.5")
+        checkSerialize(r, "string", "\"hello\"", "\"hello\"")
+
+        r->beginSection("arrays + nesting round-trip")
+        checkSerialize(r, "flat array", "[1,2,3]", "[1,2,3]")
+        checkSerialize(r, "mixed array", "[true,false,null]", "[true,false,null]")
+        checkSerialize(r, "nested array", "[[1,2],[3]]", "[[1,2],[3]]")
+        checkSerialize(r, "whitespace tolerated", "[ 1 , 2 ]", "[1,2]")
+
+        r->beginSection("object navigation")
+        checkObject(r)
+
+        r->beginSection("malformed input rejected")
+        checkMalformed(r, "unterminated object", "{bad")
+        checkMalformed(r, "dangling comma", "[1,2,")
+        checkMalformed(r, "bare word", "xyz")
+        checkMalformed(r, "trailing garbage", "1 2")
+
+        // The serde smokes, moved here from smokes/serde*Smoke (smoke-migration.tsv).
+        SerdeByteBufferTest serdeByteBufferTest := CREATE SerdeByteBufferTest()
+        serdeByteBufferTest->runAll(r)
+        SerdeChar32Test serdeChar32Test := CREATE SerdeChar32Test()
+        serdeChar32Test->runAll(r)
+        SerdeComplexTest serdeComplexTest := CREATE SerdeComplexTest()
+        serdeComplexTest->runAll(r)
+        SerdeDateTimeTest serdeDateTimeTest := CREATE SerdeDateTimeTest()
+        serdeDateTimeTest->runAll(r)
+        SerdeDecimalTest serdeDecimalTest := CREATE SerdeDecimalTest()
+        serdeDecimalTest->runAll(r)
+        SerdeDeriveTest serdeDeriveTest := CREATE SerdeDeriveTest()
+        serdeDeriveTest->runAll(r)
+        SerdeEnumTest serdeEnumTest := CREATE SerdeEnumTest()
+        serdeEnumTest->runAll(r)
+        SerdeGroupTest serdeGroupTest := CREATE SerdeGroupTest()
+        serdeGroupTest->runAll(r)
+        SerdeNestedTest serdeNestedTest := CREATE SerdeNestedTest()
+        serdeNestedTest->runAll(r)
+        SerdeNumericTest serdeNumericTest := CREATE SerdeNumericTest()
+        serdeNumericTest->runAll(r)
+        SerdeSerializeTest serdeSerializeTest := CREATE SerdeSerializeTest()
+        serdeSerializeTest->runAll(r)
+        SerdeStrictTest serdeStrictTest := CREATE SerdeStrictTest()
+        serdeStrictTest->runAll(r)
+        SerdeTimeDurationTest serdeTimeDurationTest := CREATE SerdeTimeDurationTest()
+        serdeTimeDurationTest->runAll(r)
+
+        JsonPullTest jsonPullTest := CREATE JsonPullTest()
+        jsonPullTest->runAll(r)
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("JsonTest had failures"))
+        }
+        printline("JsonTest ok")
+        RETURN (SUCCESS)
+    }
+
+    // Parse `input`, serialize the result, assert it equals `expected`.
+    METHOD checkSerialize(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label, REFERENCE String input, REFERENCE String expected) {
+        IF Json::Codec.parseValue(input) THEN {
+            DataValue v := $=
+            IF Json::Codec.serialize(v) THEN {
+                String out := $=
+                r->expectString(label, out, expected)
+            }
+            ELSE {
+                r->fail(label, $!)
+            }
+        }
+        ELSE {
+            r->fail(label, $!)
+        }
+    }
+
+    // Parse a representative object and navigate its fields by key.
+    METHOD checkObject(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF Json::Codec.parseValue("{\"name\":\"Alice\",\"age\":30,\"member\":true}") THEN {
+            DataValue doc := $=
+
+            int64 top = doc->root()
+
+            IF doc->lookupReference(top, "name") THEN {
+                int64 nameV = $=
+                IF doc->asString(nameV) THEN {
+                    String nm := $=
+                    r->expectString("obj.name", nm, "Alice")
+                }
+                ELSE {
+                    r->fail("obj.name", "not a string")
+                }
+            }
+            ELSE {
+                r->fail("obj.name", "key missing")
+            }
+
+            IF doc->lookupReference(top, "age") THEN {
+                int64 ageV = $=
+                IF doc->asNumber(ageV) THEN {
+                    number ag := $=
+                    r->expectFloat("obj.age", ag INTO float64, 30.0, 0.0001)
+                }
+                ELSE {
+                    r->fail("obj.age", "not a number")
+                }
+            }
+            ELSE {
+                r->fail("obj.age", "key missing")
+            }
+
+            IF doc->lookupReference(top, "member") THEN {
+                int64 memV = $=
+                IF doc->asBool(memV) THEN {
+                    boolean mb = $=
+                    r->expectBool("obj.member", mb, TRUE)
+                }
+                ELSE {
+                    r->fail("obj.member", "not a bool")
+                }
+            }
+            ELSE {
+                r->fail("obj.member", "key missing")
+            }
+
+            IF doc->lookupReference(top, "absent") THEN {
+                r->fail("obj.absent", "missing key reported present")
+            }
+            ELSE {
+                r->expectBool("obj.absent rejected", TRUE, TRUE)
+            }
+        }
+        ELSE {
+            r->fail("parse object", $!)
+        }
+    }
+
+    // Assert that malformed input takes the failure branch (no crash).
+    METHOD checkMalformed(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String label, REFERENCE String input) {
+        IF Json::Codec.parseValue(input) THEN {
+            DataValue bad := $=
+            r->fail(label, "parser accepted invalid JSON")
+        }
+        ELSE {
+            r->expectBool(label, TRUE, TRUE)
+        }
+    }
+}

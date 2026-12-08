@@ -1,0 +1,24 @@
+/*
+ ResourceExhaustedError.ev — kernel error class. The parent of every error
+ that means the program ran out of a finite resource rather than did something
+ wrong: memory (`OutOfMemoryError`) today, the stack (`StackOverflowError`)
+ once M5.B lands. A `RECOVER (ResourceExhaustedError e)` handles all of them.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Kernel error class. The parent of every error that means the program ran 
+/// out of a finite resource (memory, the stack) rather than did something wrong. 
+/// `RECOVER (ResourceExhaustedError e)` handles all of them.
+///
+/// Subclass of Error; adds no new fields.
+CLASS ResourceExhaustedError EXTENDS Error {
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

@@ -1,0 +1,76 @@
+// SerdeComplexTest.ev — the serdeComplexSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeComplexSmoke — serde 3E: a `complex` travels as a {"re","im"} pair object,
+// reconstructed via the same construction the `real + coeff im` literal lowers to.
+//
+// Merged into Json/tests from smokes_archived/serdeComplexSmoke as SerdeComplexTest.
+
+MODULE JsonTest
+
+CLASS SerdeComplexTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — complex serialize ({re,im} pair)")
+
+        complex c = (3 + 4im)
+        Point p := CREATE Point("p", c)
+
+        String expected = "{\"label\":\"p\",\"value\":{\"re\":3,\"imag\":4}}"
+        IF Json::Codec.serialize(p) THEN {
+            String got := $=
+            r->expectString("a complex serializes as a {re,im} pair", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — complex reconstruct (round-trip)")
+
+        IF Json::Codec.parse[Point](expected) THEN {
+            Point q := $=
+            r->expectString("label round-tripped", q->getLabel(), "p")
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Point]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — float components + a negative imaginary")
+
+        complex cf = (2.5 - 1.5im)
+        Point pf := CREATE Point("f", cf)
+        String expectedF = "{\"label\":\"f\",\"value\":{\"re\":2.5,\"imag\":-1.5}}"
+        IF Json::Codec.serialize(pf) THEN {
+            String got3 := $=
+            r->expectString("float components serialize", got3, expectedF)
+        }
+        ELSE {
+            r->fail("toJson float", "the synthesized codec returned FAILURE")
+        }
+        IF Json::Codec.parse[Point](expectedF) THEN {
+            Point qf := $=
+            IF Json::Codec.serialize(qf) THEN {
+                String got4 := $=
+                r->expectString("float components round-trip", got4, expectedF)
+            }
+            ELSE {
+                r->fail("round-trip float", "toJson failed")
+            }
+        }
+        ELSE {
+            r->fail("parse float", "the synthesized codec returned FAILURE")
+        }
+    }
+}

@@ -1,0 +1,62 @@
+// FileSink.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// File backend (the default for durable logging). Appends each encoded record
+// plus a newline to a file via the kernel `File` class (openAppend / appendText
+// / flush=fsync). Owns its `File` and its `LogEncoder`, both moved in. The
+// append handle is opened LAZILY on the first emit — INIT cannot return STATUS —
+// behind the `opened` guard. fsync runs on ERROR/FATAL so the entries that
+// matter most survive a crash. Like ConsoleSink it has no threshold of its own:
+// the Logger gates; a sink writes what it is handed. emit/flush/close are MODIFY
+// to satisfy LogSink and to drive File's MODIFY methods through the owned field.
+CLASS FileSink IMPLEMENTS LogSink {
+    File       file
+    LogEncoder encoder
+    boolean    opened
+
+    INIT(REFERENCE String path, LogEncoder enc) {
+        .file := CREATE File(path)
+        .encoder := enc
+        .opened = FALSE
+    }
+
+    METHOD isEnabled(LogLevel level) RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
+        IF NOT .opened THEN {
+            STATUS openStatus = .file->openAppend()
+            IF openStatus IS FAILURE THEN { RETURN (openStatus) }
+            .opened = TRUE
+        }
+        String line := .encoder->encode(record)
+        DynamicString lineText := CREATE DynamicString(line)
+        lineText->append("\n")
+        String withNewline := lineText->toString()
+        STATUS wrote = .file->appendText(withNewline)
+        IF wrote IS FAILURE THEN { RETURN (wrote) }
+        LogLevel lvl = record->getLevel()
+        IF (lvl == LogLevel.ERROR) OR (lvl == LogLevel.FATAL) THEN {
+            RETURN (.file->flush())
+        }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD flush() RETURNS STATUS {
+        IF NOT .opened THEN { RETURN (SUCCESS) }
+        RETURN (.file->flush())
+    }
+
+    MODIFY METHOD close() RETURNS STATUS {
+        IF NOT .opened THEN { RETURN (SUCCESS) }
+        STATUS closed = .file->close()
+        .opened = FALSE
+        RETURN (closed)
+    }
+}

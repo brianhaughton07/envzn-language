@@ -1,0 +1,211 @@
+// RetryPolicy.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A retry schedule for HttpClient: how many attempts to make, how long to wait
+// between them, and which outcomes are worth another try.
+//
+// The class is pure and deterministic on purpose. It never sleeps and never
+// draws a random number — the caller passes the jitter draw in and does the
+// waiting — so every method here can be unit-tested with no clock, no
+// randomness, and no network. HttpClient owns one and configures it; a
+// service module (a cloud client, a package fetcher) builds its own and hands
+// it over.
+//
+// Schedule: the wait after the n-th failed attempt is baseDelayMillis doubled
+// n-1 times, capped at maxDelayMillis, then spread by ±jitterPercent so a
+// fleet of clients does not retry in lockstep. A `Retry-After` header
+// (RFC 7231 §7.1.3) lengthens the wait when the server asks for more, in
+// either of its forms — delta-seconds, or an HTTP-date in any of the three
+// shapes §7.1.1.1 obliges a recipient to accept (IMF-fixdate, RFC 850,
+// asctime), measured against the `nowEpochSeconds` the caller supplies so
+// the class stays clock-free. maxDelayMillis is the ceiling on every wait,
+// the server's included.
+CLASS RetryPolicy {
+    int32 maxAttempts      // total attempts including the first; 1 means never retry
+    int32 baseDelayMillis  // the wait before the second attempt
+    int32 maxDelayMillis   // ceiling on any single wait
+    int32 jitterPercent    // spread around the computed wait, 0..100
+
+    INIT(int32 attempts, int32 baseMillis, int32 capMillis, int32 jitter) {
+        .maxAttempts = attempts
+        .baseDelayMillis = baseMillis
+        .maxDelayMillis = capMillis
+        .jitterPercent = jitter
+    }
+
+    // The status codes a second attempt can change: a request timeout, a
+    // throttle, and the server-side transients. Every other 4xx is the
+    // caller's fault and stays final.
+    METHOD isRetryableStatus(int32 code) RETURNS (boolean result) {
+        result = (((((code == 408) OR (code == 429)) OR (code == 500)) OR (code == 502)) OR (code == 503)) OR (code == 504)
+        RETURN (result)
+    }
+
+    // A status code of 0 is HttpClient's marker for a transport failure —
+    // connect, send, or receive — meaning no server ever answered.
+    METHOD isTransportFailure(int32 code) RETURNS (boolean result) {
+        result = code == 0
+        RETURN (result)
+    }
+
+    // `attempt` is 1-based: the attempt that just produced `code`.
+    METHOD shouldRetry(int32 attempt, int32 code) RETURNS (boolean result) {
+        IF attempt >= .maxAttempts THEN {
+            result = FALSE
+            RETURN (result)
+        }
+        result = isTransportFailure(code) OR isRetryableStatus(code)
+        RETURN (result)
+    }
+
+    // The wait, in milliseconds, after `attempt` (1-based) has failed.
+    // `draw` is a number in [0, 1000) from the caller's own random source;
+    // it maps to a jitter offset in [-spread, +spread). `retryAfter` is the
+    // raw header value, or "" when the response carried none;
+    // `nowEpochSeconds` is what an HTTP-date is measured against.
+    METHOD delayMillis(int32 attempt, int64 draw, REFERENCE String retryAfter, int64 nowEpochSeconds) RETURNS (int64 result) {
+        int64 cap = .maxDelayMillis INTO int64
+        int64 wait = .baseDelayMillis INTO int64
+        int32 doublings = attempt - 1
+        WHILE (doublings > 0) AND (wait < cap) DO {
+            wait = wait * 2
+            doublings = doublings - 1
+        }
+        IF wait > cap THEN {
+            wait = cap
+        }
+
+        int64 spread = (wait * (.jitterPercent INTO int64)) / 100
+        int64 offset = ((spread * 2 * draw) / 1000) - spread
+        wait = wait + offset
+        IF wait < 0 THEN {
+            wait = 0
+        }
+
+        int64 seconds = 0
+        IF retryAfter INTO int64 THEN {
+            seconds = $RETURNED
+        }
+        ELSE {
+            IF parseHttpDate(retryAfter) THEN {
+                int64 got = $RETURNED
+                seconds = got - nowEpochSeconds
+            }
+        }
+        // A day is already far past any sane cap; the bound keeps the
+        // multiply below from overflowing on a hostile header.
+        IF (seconds > 0) AND (seconds <= 86400) THEN {
+            int64 serverWait = seconds * 1000
+            IF serverWait > wait THEN {
+                wait = serverWait
+            }
+        }
+
+        IF wait > cap THEN {
+            wait = cap
+        }
+        result = wait
+        RETURN (result)
+    }
+
+    // An HTTP-date as seconds since the Unix epoch. Tokenised on space,
+    // comma, dash and colon, the three forms are told apart by shape:
+    //   IMF-fixdate  Sun, 06 Nov 1994 08:49:37 GMT   → 8 tokens, year in [3]
+    //   RFC 850      Sunday, 06-Nov-94 08:49:37 GMT  → 8 tokens, 2-digit year
+    //   asctime      Sun Nov  6 08:49:37 1994        → 7 tokens, year in [6]
+    METHOD parseHttpDate(REFERENCE String text) RETURNS (int64 epochSeconds | STATUS st) {
+        String[] toks
+        DynamicString cur := CREATE()
+        int64 n = text->length()
+        FOR (int64 i = 0; i < n; i++) {
+            int32 c := text[i] INTO int32
+            boolean sep = (((c == 32) OR (c == 44)) OR (c == 45)) OR (c == 58)
+            IF sep THEN {
+                IF cur->length() > 0 THEN {
+                    toks[toks.length] := cur->toString()
+                    cur := CREATE()
+                }
+            }
+            ELSE {
+                cur->append(c INTO char32)
+            }
+        }
+        IF cur->length() > 0 THEN {
+            toks[toks.length] := cur->toString()
+        }
+
+        String dayText := ""
+        String monthText := ""
+        String yearText := ""
+        String hourText := ""
+        String minuteText := ""
+        String secondText := ""
+        IF toks.length == 8 THEN {
+            dayText := toks[1]->clone()
+            monthText := toks[2]->clone()
+            yearText := toks[3]->clone()
+            hourText := toks[4]->clone()
+            minuteText := toks[5]->clone()
+            secondText := toks[6]->clone()
+        }
+        ELSE IF toks.length == 7 THEN {
+            monthText := toks[1]->clone()
+            dayText := toks[2]->clone()
+            hourText := toks[3]->clone()
+            minuteText := toks[4]->clone()
+            secondText := toks[5]->clone()
+            yearText := toks[6]->clone()
+        }
+        ELSE {
+            st = FAILURE("not an HTTP-date")
+            RETURN (st)
+        }
+
+        int64 month = 0
+        String months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+        IF monthText->length() == 3 THEN {
+            IF months->find(monthText) THEN {
+                int64 at = $RETURNED
+                IF (at % 3) == 0 THEN { month = (at / 3) + 1 }
+            }
+        }
+        int64 day = 0
+        int64 year = 0
+        int64 hour = 0
+        int64 minute = 0
+        int64 second = 0
+        IF dayText INTO int64 THEN { day = $RETURNED }
+        IF yearText INTO int64 THEN { year = $RETURNED }
+        IF hourText INTO int64 THEN { hour = $RETURNED }
+        IF minuteText INTO int64 THEN { minute = $RETURNED }
+        IF secondText INTO int64 THEN { second = $RETURNED }
+        IF yearText->length() == 2 THEN {
+            // RFC 850's two-digit year: 70-99 are the 1900s, 00-69 the 2000s.
+            IF year >= 70 THEN { year = year + 1900 }
+            ELSE { year = year + 2000 }
+        }
+        boolean sane = (((((month >= 1) AND (day >= 1)) AND (day <= 31)) AND (year >= 1970)) AND ((hour < 24) AND (minute < 60))) AND (second < 61)
+        IF NOT sane THEN {
+            st = FAILURE("not an HTTP-date")
+            RETURN (st)
+        }
+
+        // Days from civil (proleptic Gregorian), Howard Hinnant's algorithm.
+        int64 y = year
+        IF month <= 2 THEN { y = y - 1 }
+        int64 era = y / 400
+        int64 yoe = y - (era * 400)
+        int64 mp = month + 9
+        IF month > 2 THEN { mp = month - 3 }
+        int64 doy = (((153 * mp) + 2) / 5) + (day - 1)
+        int64 doe = (((yoe * 365) + (yoe / 4)) - (yoe / 100)) + doy
+        int64 days = ((era * 146097) + doe) - 719468
+        epochSeconds = (((days * 86400) + (hour * 3600)) + (minute * 60)) + second
+        RETURN (epochSeconds)
+    }
+}

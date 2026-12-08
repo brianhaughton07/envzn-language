@@ -1,0 +1,55 @@
+name: Defect
+description: Something in Envzn does not do what it should — a crash, a wrong result, a build that fails, a diagnostic that misleads.
+title: "<area>: <what is wrong>"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. This is the one tracker for every Envzn repository. Each report gets a linked
+        issue in the private tree where Envzn is built; yours stays open until the fix reaches this
+        repository, and is then closed naming the sync that carries it. See CONTRIBUTING.md.
+  - type: textarea
+    id: ran
+    attributes:
+      label: What you ran
+      description: The exact commands, and the smallest program that shows the problem if there is one.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Operating system and version, architecture, and compiler (`clang++ --version`).
+      placeholder: "macOS 26.1, arm64, Apple clang 21  —  or  Ubuntu 24.04, x86_64, clang 19"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Envzn version
+      description: The `version` field of your build's `buildinfo.json`.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Exact output
+      description: Pasted as it appeared, not summarised.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: A fix, if you have one
+      description: A description or a patch. It is re-made in the private tree and you are credited as a co-author.
+    validations:
+      required: false

@@ -1,0 +1,90 @@
+// SerdeEnumTest.ev — the serdeEnumSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeEnumSmoke — serde 3E: a plain ENUM travels as a {"name","value"} PAIR.
+// The pair is rename- AND reorder-resilient: reconstruct tries the NAME first
+// (survives a re-order, where the ordinal moved) then falls back to the VALUE
+// (survives a rename, where the case name changed). The per-enum case table is
+// compiler-emitted (IDENTITY(Enum).cases); the generic lookup lives in the
+// kernel EnumReflection namespace.
+//
+// Merged into Json/tests from smokes_archived/serdeEnumSmoke as SerdeEnumTest.
+
+MODULE JsonTest
+
+CLASS SerdeEnumTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — enum serialize (name+value pair)")
+
+        Ticket t := CREATE Ticket("outage", Priority.HIGH)
+
+        // Priority carries EXPLICIT, non-sequential ordinals (LOW=5, MEDIUM=15,
+        // HIGH=40, CRITICAL=100) — the pair must serialize HIGH's real value 40,
+        // never a synthesized declaration index.
+        String expected = "{\"title\":\"outage\",\"level\":{\"name\":\"HIGH\",\"value\":40}}"
+        IF Json::Codec.serialize(t) THEN {
+            String got := $=
+            r->expectString("an enum serializes as a name+value pair", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — enum reconstruct (round-trip)")
+
+        IF Json::Codec.parse[Ticket](expected) THEN {
+            Ticket q := $=
+            r->expectString("title round-tripped", q->getTitle(), "outage")
+            r->expectBool("the enum parsed to the right case", q->levelEquals(Priority.HIGH), TRUE)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Ticket]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — survives a case RENAME (recovers by value)")
+
+        // The name no longer exists, but value 40 still points at HIGH.
+        String renamed = "{\"title\":\"x\",\"level\":{\"name\":\"WAS_HIGH\",\"value\":40}}"
+        IF Json::Codec.parse[Ticket](renamed) THEN {
+            Ticket q := $=
+            r->expectBool("a stale name recovers by value", q->levelEquals(Priority.HIGH), TRUE)
+        }
+        ELSE {
+            r->fail("rename", "expected recovery by value, got FAILURE")
+        }
+
+        r->beginSection("3E — survives a REORDER (recovers by name)")
+
+        // The ordinal moved (99 is no live case), but the name still resolves.
+        String reordered = "{\"title\":\"x\",\"level\":{\"name\":\"HIGH\",\"value\":99}}"
+        IF Json::Codec.parse[Ticket](reordered) THEN {
+            Ticket q := $=
+            r->expectBool("a stale value recovers by name", q->levelEquals(Priority.HIGH), TRUE)
+        }
+        ELSE {
+            r->fail("reorder", "expected recovery by name, got FAILURE")
+        }
+
+        r->beginSection("3E — neither name nor value matches is a decode FAILURE")
+
+        IF Json::Codec.parse[Ticket]("{\"title\":\"x\",\"level\":{\"name\":\"NOPE\",\"value\":99}}") THEN {
+            r->fail("bad pair", "expected a decode FAILURE, got a value")
+        }
+        ELSE {
+            r->pass("an unresolvable pair fails the parse")
+        }
+    }
+}

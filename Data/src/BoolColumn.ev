@@ -1,0 +1,391 @@
+// BoolColumn.ev — one boolean column, `boolean`-valued to the user.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Storage is `mda::Column[uint8]` holding 0/1 with the Arrow-style validity mask
+// carrying the nulls (Step-1.5 decision S1: one byte per cell, not a bit — the
+// `mda::Column` template already owns the null model, and a bool column is never
+// the memory bottleneck of a frame). A cell reads as `boolean`; a null cell has
+// no value and `get` on it is a contract violation, exactly as NumberColumn.
+//
+// ROUND-TRIP FIDELITY (§7.5): a column read from CSV keeps its `sourceText`
+// (`True`, `FALSE`, `true` stay as written); a column DERIVED by any transform
+// (`fillNull`, `filterRows`, `withName`) has no source text and serializes
+// canonically as `true` / `false`.
+MODULE Data
+
+CLASS BoolColumn IMPLEMENTS IColumn {
+    PRIVATE String colName
+    PRIVATE mda::Column[uint8] bits         // 0 = FALSE, 1 = TRUE; mask carries the nulls
+    PRIVATE mda::TextColumn sourceText      // EMPTY unless CSV-loaded (§7.5 fidelity)
+
+    /// Adopt a 0/1 backing. `src` is the original CSV text for byte-exact
+    /// round-trip, or EMPTY for a derived column.
+    INIT(REFERENCE String columnName, mda::Column[uint8] backing, mda::TextColumn src) {
+        .colName := DUPLICATE columnName
+        .bits := backing
+        .sourceText := src
+    }
+
+    // ── IColumn ──────────────────────────────────────────────────────────
+    METHOD length() RETURNS int64 {
+        RETURN (.bits->length())
+    }
+
+    METHOD name() RETURNS String {
+        RETURN (DUPLICATE .colName)
+    }
+
+    METHOD isNull(int64 i) RETURNS boolean {
+        RETURN (.bits->isNull(i))
+    }
+
+    METHOD nullCount() RETURNS int64 {
+        RETURN (.bits->nullCount())
+    }
+
+    /// A boolean is never blank: null is the only absence.
+    METHOD isNullOrBlank(int64 i) RETURNS boolean {
+        RETURN (.bits->isNull(i))
+    }
+
+    METHOD withName(REFERENCE String newName) RETURNS IColumn {
+        RETURN (rebuildAs(newName, allRows()))
+    }
+
+    METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rowsFromKeep(keep)))
+    }
+
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; a `-1` row is a
+    /// null cell. Repeats and reorders are allowed — the gather seam every join,
+    /// sort and group-first rides.
+    METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn {
+        String nm := DUPLICATE .colName
+        RETURN (rebuildAs(nm, rows))
+    }
+
+    /// The row list a `keep` mask denotes — every index whose flag is TRUE, in order.
+    PRIVATE METHOD rowsFromKeep(REFERENCE boolean[] keep) RETURNS int64[] {
+        int64[] rows := CREATE(keep.length)
+        int64 n = keep.length
+        int64 i = 0
+        WHILE i < n DO {
+            boolean take = keep[i]
+            IF take THEN {
+                rows[rows.length] = i
+            }
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    /// Every row, in order.
+    PRIVATE METHOD allRows() RETURNS int64[] {
+        int64[] rows := CREATE(length())
+        int64 n = length()
+        int64 i = 0
+        WHILE i < n DO {
+            rows[rows.length] = i
+            i = i + 1
+        }
+        RETURN (rows)
+    }
+
+    // ── value access ─────────────────────────────────────────────────────
+
+    /// The cell as a boolean. Null cells have no value — check `isNull` first.
+    METHOD get(int64 i) RETURNS boolean {
+        REFERENCE uint8 v =@ .bits[i]
+        uint8 raw = DUPLICATE v
+        RETURN (raw != 0)
+    }
+
+    METHOD hasSourceText() RETURNS boolean {
+        RETURN (.sourceText IS VALID)
+    }
+
+    /// The cell's original CSV text (`True`, `FALSE`, …). Contract: `hasSourceText()`.
+    METHOD sourceTextAt(int64 i) RETURNS String {
+        ASSERT!(.sourceText IS VALID) => "BoolColumn.sourceTextAt: column has no source text (derived)"
+        RETURN (.sourceText->get(i))
+    }
+
+    // ── reductions ───────────────────────────────────────────────────────
+
+    /// How many present cells are TRUE.
+    METHOD trueCount() RETURNS int64 {
+        int64 n = length()
+        int64 c = 0
+        int64 i = 0
+        WHILE i < n DO {
+            IF NOT .bits->isNull(i) THEN {
+                IF get(i) THEN {
+                    c = c + 1
+                }
+            }
+            i = i + 1
+        }
+        RETURN (c)
+    }
+
+    /// How many present cells are FALSE.
+    METHOD falseCount() RETURNS int64 {
+        RETURN ((length() - nullCount()) - trueCount())
+    }
+
+    // ── transforms ───────────────────────────────────────────────────────
+
+    /// A copy with every null replaced by `v`. Derived: no source text, so the
+    /// filled cells (and the rest) write canonically.
+    METHOD fillNull(boolean v) RETURNS BoolColumn {
+        uint8 fill = 0
+        IF v THEN {
+            fill = 1
+        }
+        mda::Column[uint8] backing := .bits->fillNull(fill)
+        String nm := DUPLICATE .colName
+        mda::TextColumn none = EMPTY
+        BoolColumn col := CREATE BoolColumn(nm, backing, none)
+        RETURN (col)
+    }
+
+    // ── rebuild helpers (the §7.6 structural-transform contract) ────────
+
+    PRIVATE METHOD rebuildBits(REFERENCE int64[] rows) RETURNS mda::Column[uint8] {
+        uint8[] vals := CREATE(rows.length)
+        boolean[] present := CREATE(rows.length)
+        int64 m = rows.length
+        int64 j = 0
+        WHILE j < m DO {
+            int64 i = rows[j]
+            IF (i < 0) OR .bits->isNull(i) THEN {
+                vals[vals.length] = 0
+                present[present.length] = FALSE
+            }
+            ELSE {
+                REFERENCE uint8 v =@ .bits[i]
+                uint8 raw = DUPLICATE v
+                vals[vals.length] = raw
+                present[present.length] = TRUE
+            }
+            j = j + 1
+        }
+        mda::Column[uint8] out := CREATE mda::Column[uint8](vals, packMask(present))
+        RETURN (out)
+    }
+
+    PRIVATE METHOD rebuildSource(REFERENCE int64[] rows) RETURNS mda::TextColumn {
+        IF .sourceText IS VALID THEN {
+            REFERENCE int64[] offs =@ .sourceText->offsets()
+            REFERENCE binary[] bs =@ .sourceText->bytes()
+            int64[] outOffs := CREATE(rows.length)
+            outOffs[0] = 0
+            binary[] outBytes
+            boolean[] present := CREATE(rows.length)
+            int64 m = rows.length
+            int64 j = 0
+            WHILE j < m DO {
+                int64 i = rows[j]
+                IF (i < 0) OR .sourceText->isNull(i) THEN {
+                    outOffs[outOffs.length] = outBytes.length
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    int64 start = offs[i]
+                    int64 stop = offs[i + 1]
+                    int64 k = start
+                    WHILE k < stop DO {
+                        outBytes[outBytes.length] = bs[k]
+                        k = k + 1
+                    }
+                    outOffs[outOffs.length] = outBytes.length
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::TextColumn out := CREATE mda::TextColumn(outOffs, outBytes, packMask(present))
+            RETURN (out)
+        }
+        UNREACHABLE! => "BoolColumn.rebuildSource: no source text present"
+    }
+
+    /// Bit-pack a per-row presence list into an Arrow validity mask (LSB first).
+    PRIVATE METHOD packMask(REFERENCE boolean[] present) RETURNS uint8[] {
+        int64 kept = present.length
+        uint8[] mask
+        int64 nb = (kept + 7) RSHIFT 3
+        int64 b = 0
+        WHILE b < nb DO {
+            mask[mask.length] = 0
+            b = b + 1
+        }
+        uint8 one = 1
+        int64 j = 0
+        WHILE j < kept DO {
+            boolean bitOn = present[j]
+            IF bitOn THEN {
+                int64 bi = j RSHIFT 3
+                uint8 bit = one LSHIFT (j BAND 7)
+                mask[bi] = mask[bi] BOR bit
+            }
+            j = j + 1
+        }
+        RETURN (mask)
+    }
+
+    PRIVATE METHOD rebuildAs(REFERENCE String newName, REFERENCE int64[] rows) RETURNS BoolColumn {
+        mda::Column[uint8] backing := rebuildBits(rows)
+        IF .sourceText IS VALID THEN {
+            mda::TextColumn src := rebuildSource(rows)
+            BoolColumn col := CREATE BoolColumn(newName, backing, src)
+            RETURN (col)
+        }
+        mda::TextColumn none = EMPTY
+        BoolColumn col := CREATE BoolColumn(newName, backing, none)
+        RETURN (col)
+    }
+    // ── concat seam ──────────────────────────────────────────────────────
+
+    /// This column's rows followed by `other`'s — the `DataFrame.concat` seam.
+    METHOD appendColumn(REFERENCE IColumn otherCol) RETURNS BoolColumn {
+        WHEN otherCol IS BoolColumn {
+            int64 n = length()
+            int64 m = otherCol->length()
+            uint8[] vals := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                uint8 v = 0
+                IF NOT isNull(i) THEN {
+                    IF get(i) THEN {
+                        v = 1
+                    }
+                }
+                vals[vals.length] = v
+                present[present.length] = NOT isNull(i)
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                uint8 w = 0
+                IF NOT otherCol->isNull(j) THEN {
+                    IF otherCol->get(j) THEN {
+                        w = 1
+                    }
+                }
+                vals[vals.length] = w
+                present[present.length] = NOT otherCol->isNull(j)
+                j = j + 1
+            }
+            mda::Column[uint8] backing := CREATE mda::Column[uint8](vals, packMask(present))
+            mda::TextColumn src := mergeSource(otherCol)
+            String nm := DUPLICATE .colName
+            BoolColumn col := CREATE BoolColumn(nm, backing, src)
+            RETURN (col)
+        }
+        ELSE {
+            PANIC DataError("BoolColumn.appendColumn: the other column is not a BoolColumn")
+        }
+    }
+
+    /// Both sides' source text concatenated when BOTH carry it (§7.5 fidelity
+    /// survives a concat of two loaded columns); EMPTY otherwise.
+    PRIVATE METHOD mergeSource(REFERENCE IColumn otherCol) RETURNS mda::TextColumn {
+        WHEN otherCol IS BoolColumn {
+            mda::TextColumn none = EMPTY
+            IF NOT (.sourceText IS VALID) THEN {
+                RETURN (none)
+            }
+            IF NOT otherCol->hasSourceText() THEN {
+                RETURN (none)
+            }
+            int64 n = length()
+            int64 m = otherCol->length()
+            String[] vals := CREATE(n)
+            boolean[] present := CREATE(n)
+            int64 i = 0
+            WHILE i < n DO {
+                IF isNull(i) THEN {
+                    vals[vals.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    vals[vals.length] := sourceTextAt(i)
+                    present[present.length] = TRUE
+                }
+                i = i + 1
+            }
+            int64 j = 0
+            WHILE j < m DO {
+                IF otherCol->isNull(j) THEN {
+                    vals[vals.length] := ""
+                    present[present.length] = FALSE
+                }
+                ELSE {
+                    vals[vals.length] := otherCol->sourceTextAt(j)
+                    present[present.length] = TRUE
+                }
+                j = j + 1
+            }
+            mda::TextColumn merged := storeFromStrings(vals, present)
+            RETURN (merged)
+        }
+        ELSE {
+            PANIC DataError("BoolColumn.mergeSource: the other column is not a BoolColumn")
+        }
+    }
+
+    /// An mda text store from per-row strings + presence: a null row is a
+    /// zero-length slice with its validity bit clear.
+    PRIVATE METHOD storeFromStrings(REFERENCE String[] vals, REFERENCE boolean[] present) RETURNS mda::TextColumn {
+        int64 n = vals.length
+        int64[] offsets
+        offsets[0] = 0
+        binary[] bytes
+        int64 i = 0
+        WHILE i < n DO {
+            boolean here = present[i]
+            IF here THEN {
+                REFERENCE String cell =@ vals[i]
+                ByteBuffer bb := cell INTO ByteBuffer
+                int64 blen = bb->size()
+                REFERENCE binary[] bdata =@ bb->data()
+                int64 k = 0
+                WHILE k < blen DO {
+                    bytes[bytes.length] = bdata[k]
+                    k = k + 1
+                }
+            }
+            offsets[i + 1] = bytes.length
+            i = i + 1
+        }
+        mda::TextColumn store := CREATE mda::TextColumn(offsets, bytes, packMask(present))
+        RETURN (store)
+    }
+
+    // ── ordering seam (Step-2 B-4) ───────────────────────────────────────
+
+    /// Order cell `a` against cell `b`, FALSE before TRUE. Contract: both present.
+    METHOD compareRows(int64 a, int64 b) RETURNS int32 {
+        int32 x = 0
+        IF get(a) THEN {
+            x = 1
+        }
+        int32 y = 0
+        IF get(b) THEN {
+            y = 1
+        }
+        IF x < y THEN {
+            RETURN (-1)
+        }
+        IF x > y THEN {
+            RETURN (1)
+        }
+        RETURN (0)
+    }
+
+}

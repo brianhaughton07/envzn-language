@@ -1,0 +1,84 @@
+// SerdeNumericTest.ev — the serdeNumericSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeNumericSmoke — serde 3E: the numeric family (int/uint/float32/char8/byte
+// via fallible `number AS T`; float64 via the TOTAL `number INTO float64`).
+//
+// Merged into Json/tests from smokes_archived/serdeNumericSmoke as SerdeNumericTest.
+
+MODULE JsonTest
+
+CLASS SerdeNumericTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — narrow numerics serialize (widen into number)")
+
+        int32 c = 42
+        uint8 lv = 7
+        float32 rt = 1.5
+        uint8 tagU = 65
+        char8 tg := tagU INTO char8            // 'A' — carried as the number 65
+        uint8 fl = 200
+        float64 pr = 2.5
+        Reading x := CREATE Reading("sensor", c, lv, rt, tg, fl, pr)
+        int32 s1 = -3
+        int32 s2 = 1000000
+        x->addSample(s1)
+        x->addSample(s2)
+        float64 e1 = 1.5
+        float64 e2 = 2.5
+        x->addSeries(e1)                       // Array[float64] — total-decode elements
+        x->addSeries(e2)
+
+        String expected = "{\"label\":\"sensor\",\"count\":42,\"level\":7,\"ratio\":1.5,\"tag\":65,\"flags\":200,\"precise\":2.5,\"samples\":[-3,1000000],\"series\":[1.5,2.5]}"
+        IF Json::Codec.serialize(x) THEN {
+            String got := $=
+            r->expectString("int/uint/float32 serialize as JSON numbers, arrays too", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — narrow numerics reconstruct (number AS T)")
+
+        IF Json::Codec.parse[Reading](expected) THEN {
+            Reading q := $=
+            r->expectString("label round-tripped", q->getLabel(), "sensor")
+            r->expectInt("int32 reconstructed", q->getCount(), 42)
+            r->expectInt("both array samples decoded", q->sampleCount(), 2)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Reading]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — an out-of-range value is a decode FAILURE")
+
+        // 99999 does not fit uint8 (0..255) — number AS uint8 fails.
+        IF Json::Codec.parse[Reading]("{\"label\":\"x\",\"count\":1,\"level\":99999,\"ratio\":1.0,\"tag\":65,\"flags\":200,\"samples\":[]}") THEN {
+            r->fail("range", "expected a decode FAILURE for an out-of-range uint8")
+        }
+        ELSE {
+            r->pass("an out-of-range uint8 fails the parse")
+        }
+
+        // 300 does not fit char8 (0..255) — number AS char8 fails.
+        IF Json::Codec.parse[Reading]("{\"label\":\"x\",\"count\":1,\"level\":7,\"ratio\":1.0,\"tag\":300,\"flags\":200,\"samples\":[]}") THEN {
+            r->fail("char8 range", "expected a decode FAILURE for an out-of-range char8")
+        }
+        ELSE {
+            r->pass("an out-of-range char8 fails the parse")
+        }
+    }
+}

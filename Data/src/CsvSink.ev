@@ -1,0 +1,226 @@
+// CsvSink.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// CsvSink.ev — the CSV write strategy (DESIGN §7.2/§7.5), the mirror of CsvSource.
+// `write(frame)` serialises an immutable DataFrame back to CSV with byte-exact
+// round-trip for untransformed columns: a NumberColumn that still carries its
+// `sourceText` emits that verbatim (a `42` in a float column stays `42`, `42.50`
+// stays `42.50`), while a derived column serialises canonically (`number INTO
+// String`). Nulls write as empty fields; text is RFC-4180 re-quoted as needed.
+//
+// The output is assembled as one contiguous `binary[]` (each field's UTF-8 bytes
+// appended by high-water write) and handed to `File.write` in a single call.
+MODULE Data
+
+CLASS CsvSink IMPLEMENTS DataSink {
+    PRIVATE String path
+    PRIVATE CsvOptions opts
+
+    /// Write to `path` with the default CSV dialect.
+    INIT(REFERENCE String filePath) {
+        .path := DUPLICATE filePath
+        .opts = defaultOptions()
+    }
+
+    /// Write to `path` with an explicit dialect (must match a reader's for a
+    /// faithful round-trip).
+    INIT(REFERENCE String filePath, REFERENCE CsvOptions options) {
+        .path := DUPLICATE filePath
+        .opts = options
+    }
+
+    /// The default dialect — comma-delimited, double-quoted, header row.
+    PRIVATE METHOD defaultOptions() RETURNS CsvOptions {
+        CsvOptions o
+        o.delimiter = 0x2C
+        o.quote = 0x22
+        o.hasHeader = TRUE
+        o.trimHeaderNames = FALSE
+        o.autoSuffixDuplicateNames = TRUE
+        String[] sentinels
+        sentinels[0] := "NA"
+        sentinels[1] := "N/A"
+        sentinels[2] := "NULL"
+        o.nullSentinels = sentinels
+        RETURN (o)
+    }
+
+    // ── DataSink ─────────────────────────────────────────────────────────
+
+    /// Serialise `frame` to the file. Returns FAILURE if the file cannot be
+    /// opened or written.
+    METHOD write(REFERENCE DataFrame frame) RETURNS STATUS {
+        binary[] out
+        binary delim = .opts.delimiter
+        binary nl = 0x0A
+        String[] names := frame->columnNames()
+        int64 ncols = names.length
+        int64 nrows = frame->rowCount()
+
+        // header row (when the dialect carries one)
+        IF .opts.hasHeader THEN {
+            int64 hc = 0
+            WHILE hc < ncols DO {
+                IF hc > 0 THEN {
+                    out[out.length] = delim
+                }
+                String hnm := names[hc]->clone()
+                appendField(out, hnm)
+                hc = hc + 1
+            }
+            out[out.length] = nl
+        }
+
+        // data rows
+        int64 r = 0
+        WHILE r < nrows DO {
+            int64 c = 0
+            WHILE c < ncols DO {
+                IF c > 0 THEN {
+                    out[out.length] = delim
+                }
+                String cell := cellText(frame, names, c, r)
+                appendField(out, cell)
+                c = c + 1
+            }
+            out[out.length] = nl
+            r = r + 1
+        }
+
+        File file := CREATE File(.path)
+        STATUS os = file->openWrite()
+        IF os IS FAILURE THEN {
+            RETURN (os)
+        }
+        IF file->write(out) THEN {
+            int64 wrote = $RETURNED
+        }
+        ELSE {
+            RETURN (FAILURE("CsvSink: write failed"))
+        }
+        RETURN (file->close())
+    }
+
+    // ── field serialisation ──────────────────────────────────────────────
+
+    /// The output text of cell (`c`, `r`): a null cell → empty; a TextColumn cell
+    /// → its text; a NumberColumn cell → its original source text when it carries
+    /// one (byte-exact), else the canonical `number INTO String`; a BoolColumn
+    /// cell → its source text when it carries one, else canonical `true`/`false`;
+    /// a DecimalColumn cell → its source text, else canonical text at its scale;
+    /// a TemporalColumn cell → its source text, else ISO-8601.
+    PRIVATE METHOD cellText(REFERENCE DataFrame frame, REFERENCE String[] names, int64 c, int64 r) RETURNS String {
+        String colName := names[c]->clone()
+        REFERENCE IColumn col =@ frame->column(colName)
+        WHEN col IS TextColumn {
+            IF col->isNull(r) THEN {
+                String empty := ""
+                RETURN (empty)
+            }
+            RETURN (col->get(r))
+        }
+        ELSE {
+            WHEN col IS NumberColumn {
+                IF col->isNull(r) THEN {
+                    String empty := ""
+                    RETURN (empty)
+                }
+                IF col->hasSourceText() THEN {
+                    RETURN (col->sourceTextAt(r))
+                }
+                number v := col->get(r)
+                RETURN (v INTO String)
+            }
+            ELSE {
+                WHEN col IS BoolColumn {
+                    IF col->isNull(r) THEN {
+                        String empty := ""
+                        RETURN (empty)
+                    }
+                    IF col->hasSourceText() THEN {
+                        RETURN (col->sourceTextAt(r))
+                    }
+                    IF col->get(r) THEN {
+                        String yes := "true"
+                        RETURN (yes)
+                    }
+                    String no := "false"
+                    RETURN (no)
+                }
+                ELSE {
+                    WHEN col IS DecimalColumn {
+                        IF col->isNull(r) THEN {
+                            String empty := ""
+                            RETURN (empty)
+                        }
+                        IF col->hasSourceText() THEN {
+                            RETURN (col->sourceTextAt(r))
+                        }
+                        RETURN (col->canonicalTextAt(r))
+                    }
+                    ELSE {
+                        WHEN col IS TemporalColumn {
+                            IF col->isNull(r) THEN {
+                                String empty := ""
+                                RETURN (empty)
+                            }
+                            IF col->hasSourceText() THEN {
+                                RETURN (col->sourceTextAt(r))
+                            }
+                            RETURN (col->canonicalTextAt(r))
+                        }
+                        ELSE {
+                            String empty := ""
+                            RETURN (empty)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Append `field`'s UTF-8 bytes to `out`, RFC-4180 quoting when the field
+    /// contains the delimiter, a quote, or a line break (an embedded quote is
+    /// doubled).
+    PRIVATE METHOD appendField(MUTABLE REFERENCE binary[] out, REFERENCE String field) {
+        ByteBuffer bb := field INTO ByteBuffer
+        int64 len = bb->size()
+        REFERENCE binary[] raw =@ bb->data()
+        binary q = .opts.quote
+        binary d = .opts.delimiter
+        binary lf = 0x0A
+        binary cr = 0x0D
+        boolean needQuote = FALSE
+        int64 i = 0
+        WHILE i < len DO {
+            binary ch = raw[i]
+            IF (ch == d) OR (ch == q) OR (ch == lf) OR (ch == cr) THEN {
+                needQuote = TRUE
+            }
+            i = i + 1
+        }
+        IF needQuote THEN {
+            out[out.length] = q
+            int64 j = 0
+            WHILE j < len DO {
+                binary ch = raw[j]
+                IF ch == q THEN {
+                    out[out.length] = q
+                }
+                out[out.length] = ch
+                j = j + 1
+            }
+            out[out.length] = q
+        }
+        ELSE {
+            int64 j = 0
+            WHILE j < len DO {
+                out[out.length] = raw[j]
+                j = j + 1
+            }
+        }
+    }
+}

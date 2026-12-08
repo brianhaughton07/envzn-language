@@ -1,0 +1,446 @@
+/*
+ IntKeyedDictionary.ev — HIDDEN concrete Dictionary impl specialised for INTEGER
+ keys: linear-probe open-addressing over a STRUCT-OF-ARRAYS (`K[] keys` + `V[] vals`),
+ with a `hash & mask` home index. The TRUSTED-KEY FAST TIER. Pure Envzn, zero-dep.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// HIDDEN concrete Dictionary impl specialised for INTEGER keys: linear-probe open-addressing over a STRUCT-OF-ARRAYS (`K[] keys` + `V[] vals`), with a `hash & mask` home index. The TRUSTED-KEY FAST TIER. Pure Envzn, zero-dep.
+///
+/// WHY it is fast (the s04 `envzn_oa` prototype — ~1.1x C for int32->int64, the fastest
+/// s04 result; verified by benchmarks/s04_dict/envzn_intkeyed):
+///   - STRUCT-OF-ARRAYS, not chained buckets: one flat array level, so the hot probe
+///     is a direct `keys[s]` read (C's own layout) — no bucket->node indirection, no
+///     per-node binary search, no redundant hash+key re-compare.
+///   - `hash & mask` index (the LOW bits): with an identity hasher on dense/sequential
+///     integer keys this maps sequential keys to SEQUENTIAL slots — cache-line locality
+///     + prefetch, the effect that made `envzn_oa` (1.04x C) beat multiply-shift's
+///     scatter (`envzn_lpint`, 1.38x). Distribution is the pluggable HASHER's job:
+///     identity for trusted/dense keys (fastest), a mixing hasher (DefaultHasher/
+///     SipHasher) for adversarial keys. The key-set-aware multiply-shift + prime
+///     fallback for the robust general case lives in ShallowDictionary, NOT here.
+///   - A non-pipe-XOR fast read: `operator[]` (`d[key]`) and `lookupFast` return by
+///     value / (found,value), skipping the `(V | STATUS)` tuple the interface `lookup`
+///     builds per call — the s04 IntDict lever ("no pipe-XOR on the hot path"). Held
+///     CONCRETELY (not behind the Dictionary interface) the whole lookup inlines to
+///     C-class code (~1.1x C vs ~3x through the interface + pipe-XOR).
+///   - ONE compare per probe: `keys[s] == key` (a primitive `==`), then a field read of
+///     `vals[s]`. No cached-hash pre-check (integer keys are their own cheap hash).
+///
+/// STORAGE — three parallel value-arrays: `keys[]`, `vals[]`, and `states[]`, whose
+/// `SlotState` marks each slot VACANT (probe stops), LIVE, or TOMBSTONE (probe
+/// continues; slot reusable). `keys[]`/`vals[]` in a non-LIVE slot hold 0 and are never
+/// read. No key value is reserved: every value of every admitted `K`, signed or
+/// unsigned, can be stored (gh #329 — the former -1/-2 sentinel keys did not exist for
+/// an unsigned `K`, and silently forbade those two keys for a signed one).
+///
+/// KEY DOMAIN: any integer key. IntKeyedDictionary is the fast opt-in tier for TRUSTED
+/// keys (as FastIntHasher is the fast opt-in hasher) because its identity-style hashing
+/// is not DoS-resistant; untrusted keys → ProHashDictionary or ChainedHashDictionary.
+///
+/// HASHER — stored CONCRETELY as the type parameter `H hasher` (a VALUE-CLASS hasher such
+/// as InlineIntHasher lives inline, no `_ev_unique` handle), so `.hasher->hash(key)` can
+/// inline. (Measured: the hasher is a minor factor — the dominant lever is the shape, i.e.
+/// concrete-hold + non-pipe-XOR read, not the hash call.) Because a type parameter cannot
+/// be default-constructed generically (`CREATE H()` mis-codegens — envzn-internals defect),
+/// the hasher is REQUIRED at construction: `CREATE IntKeyedDictionary[K,V,H](CREATE
+/// InlineIntHasher[K]())` — the caller-passes-the-hasher pattern ChainedHashDictionary uses.
+///
+/// IMPLEMENTS Dictionary[K, V, H] — Cloneable comes transitively (Dictionary EXTENDS
+/// Cloneable). Full interface surface (rehash / tombstones / iterator / clone) PLUS the
+/// concrete fast path (`operator[]` / `lookupFast`) for callers holding the concrete type.
+TEMPLATE: GIVEN TYPES K, V, H;
+    K IS int32, int64, int128, uint32, uint64, uint128; 
+    V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT opaque, boolean);
+    H IS Hasher[K]:
+HIDDEN CLASS IntKeyedDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
+
+    INTERNAL K[] keys
+    INTERNAL V[] vals
+    INTERNAL H hasher
+    int64 count
+    int64 tombstones
+    int64 cap
+    uint64 mask
+    PRIVATE SlotState[] states
+
+    PRIVATE ENUM SlotState { VACANT LIVE TOMBSTONE }
+
+    // ── INIT ──────────────────────────────────────────────────────
+    // The hasher is REQUIRED (concrete `H` can't be default-constructed generically —
+    // see the header). Construct with `CREATE IntKeyedDictionary[K,V,H](CREATE
+    // FastIntHasher[K]())`, mirroring ChainedHashDictionary's caller-supplied-hasher form.
+
+    INIT(H h) {
+        .hasher := h
+        initState()
+    }
+
+    // ── private helpers ───────────────────────────────────────────
+
+    /// Reset to an empty 16-slot pow2 table.
+    PRIVATE MODIFY METHOD initState() {
+        .count = 0
+        .tombstones = 0
+        .cap = 16
+        .mask = 15
+        allocEmpty(16)
+    }
+
+    /// Fresh `.keys`/`.vals`/`.states` of `n` VACANT slots.
+    PRIVATE MODIFY METHOD allocEmpty(int64 n) {
+        K[] fk := CREATE(n)
+        V[] fv := CREATE(n)
+        SlotState[] fs = CREATE(n)
+
+        // gh #242: pre-size to the EXACT slot count. Appending n times into an
+        // empty array grows on the 79% schedule and overshoots to ~1.5n. The
+        // result is DISCARDED deliberately — the reservation is an optimization,
+        // the loop below is correct either way, and checking it would turn a
+        // recoverable OOM into an abort.
+        // NOTE: the type-parameter arrays are NOT pre-sized. `K[]`/`V[]` become
+        // `_ObjectArray` when instantiated with a heap class, and that backing has
+        // no `reserveExact` (gh #251). The kernel alone cannot see this — it
+        // DECLARES the generic without instantiating it with a heap type, so the
+        // break only appears in a smoke that does. Unblocked by #251's kernel half.
+        int64 i = 0
+        WHILE i < n DO {
+            fk[fk.length] := EMPTY          // gh #423: each slot's type default,
+            fv[fv.length] := EMPTY          // not `0` (a class or decimal V)
+            fs[fs.length] = SlotState.VACANT
+            i = i + 1
+        }
+        .keys := fk
+        .vals := fv
+        .states := fs
+    }
+
+    /// Home slot: the low log2(cap) bits of the hash (`hash & mask`). For identity-
+    /// hashed integer keys this maps sequential keys to SEQUENTIAL slots — the
+    /// cache-friendly prefetch pattern that made envzn_oa the fastest s04 prototype
+    /// (1.04x C, vs multiply-shift's 1.38x — multiply-shift SCATTERS sequential keys).
+    PRIVATE METHOD slotFor(uint64 h) RETURNS int64 {
+        int64 result = NumericUtilities.toInt64(h BAND .mask)
+        RETURN (result)
+    }
+
+    /// Grow-and-rehash: double capacity for ~0.75 load, build fresh tables, and
+    /// re-insert live entries under the new mask. Fires on the load-factor trigger;
+    /// drops tombstones. No multiplier search — the index is `hash & mask`, so
+    /// distribution is the pluggable hasher's job (identity for trusted keys, a
+    /// mixing hasher for adversarial ones); ShallowDictionary owns the key-set-aware
+    /// multiply-shift for the robust general case.
+    PRIVATE MODIFY METHOD rehash() {
+        K[] lk
+        V[] lv
+        int64 s0 = 0
+        WHILE s0 < .cap DO {
+            IF .states[s0] == SlotState.LIVE THEN {
+                lk[lk.length] := DUPLICATE .keys[s0]
+                lv[lv.length] := DUPLICATE .vals[s0]
+            }
+            s0 = s0 + 1
+        }
+        int64 live = lk.length
+
+        int64 need = live + (live / 3)
+        int64 newCap = 16
+        WHILE newCap < need DO {
+            newCap = newCap LSHIFT 1
+        }
+
+        allocEmpty(newCap)
+        /* this was a repeat of the allocEmpty() method so it was commented out
+        K[] fk
+        V[] fv
+        // gh #242: pre-size to the EXACT slot count. Appending newCap times into an
+        // empty array grows on the 79% schedule and overshoots to ~1.5n. The
+        // result is DISCARDED deliberately — the reservation is an optimization,
+        // the loop below is correct either way, and checking it would turn a
+        // recoverable OOM into an abort.
+        int64 g = 0
+        WHILE g < newCap DO {
+            fk[fk.length] := EMPTY          // gh #423: each slot's type default,
+            fv[fv.length] := EMPTY          // not `0` (a class or decimal V)
+            g = g + 1
+        }
+        .keys := fk
+        .vals := fv
+        */
+        .cap = newCap
+        .mask = NumericUtilities.toUint64(newCap - 1)
+
+        // Walk the scratch arrays from the TAIL and take each entry with
+        // `remove(t)`: removing the last element shifts nothing, so every move
+        // is O(1) and nothing is cloned (`:= lk[t]` is E6040 — a subscript is a
+        // reference to a slot the scratch array keeps owning).
+        int64 t = live - 1
+        WHILE t >= 0 DO {
+            uint64 hh = .hasher->hash(lk[t])
+            int64 slot = slotFor(hh)
+            WHILE .states[slot] != SlotState.VACANT DO {
+                slot = (slot + 1) BAND NumericUtilities.toInt64(.mask)
+            }
+            .keys[slot] := lk->remove(t)
+            .vals[slot] := lv->remove(t)
+            .states[slot] = SlotState.LIVE
+            t = t - 1
+        }
+        .count = live
+        .tombstones = 0
+    }
+
+    /// Probe for `key`; returns the slot index (>=0) or -1 if absent.
+    /// REFERENCE, not bare `K`: a bare type-parameter param makes every caller
+    /// materialise an owned K (`_ev_duplicate`), and this is the hot path for
+    /// lookup / contains / remove / operator[] / lookupFast alike.
+    PRIVATE METHOD findSlot(REFERENCE K key) RETURNS int64 {
+        uint64 h = .hasher->hash(key)
+        int64 s = slotFor(h)
+        WHILE .states[s] != SlotState.VACANT DO {
+            IF (.states[s] == SlotState.LIVE) AND (.keys[s] == key) THEN {
+                RETURN (s)
+            }
+            s = (s + 1) BAND NumericUtilities.toInt64(.mask)
+        }
+        RETURN (-1)
+    }
+
+    // ── Dictionary interface surface ──────────────────────────────
+
+    MODIFY METHOD insert(K key, V value) RETURNS STATUS {
+        uint64 h = .hasher->hash(key)
+        int64 s = slotFor(h)
+        int64 firstTomb = -1
+        boolean searching = TRUE
+        WHILE searching DO {
+            SlotState st = .states[s]
+            IF st == SlotState.VACANT THEN {
+                searching = FALSE
+            }
+            ELSE IF st == SlotState.TOMBSTONE THEN {
+                IF firstTomb == -1 THEN {
+                    firstTomb = s
+                }
+                s = (s + 1) BAND NumericUtilities.toInt64(.mask)
+            }
+            ELSE IF .keys[s] == key THEN {
+                .vals[s] := value
+                RETURN (SUCCESS)
+            }
+            ELSE {
+                s = (s + 1) BAND NumericUtilities.toInt64(.mask)
+            }
+        }
+        int64 target = s
+        IF firstTomb != -1 THEN {
+            target = firstTomb
+            .tombstones = .tombstones - 1
+        }
+        .keys[target] := key
+        .vals[target] := value
+        .states[target] = SlotState.LIVE
+        .count = .count + 1
+        IF (((.count + .tombstones) * 4) > (.cap * 3)) THEN {
+            rehash()
+        }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD insertCopy(REFERENCE K key, REFERENCE V value) RETURNS STATUS {
+        K keyCopy := DUPLICATE key
+        V copied := DUPLICATE value
+        RETURN (insert(keyCopy, copied))
+    }
+
+    METHOD lookup(REFERENCE K key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
+        int64 idx = findSlot(key)
+        IF idx >= 0 THEN {
+            value =@ .vals[idx]
+            RETURN (value)
+        }
+        status = FAILURE("IntKeyedDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    /// Direct value read — `d[key]`. Returns the stored value on a hit, or the V
+    /// default (0) on a miss. NO pipe-XOR (V | STATUS) tuple on the hot path: the
+    /// s04 experiments (IntDict) showed the pipe-XOR construction is a real per-lookup
+    /// cost, and `operator[]` returns V by value like ByteBuffer/String subscript.
+    /// Use `contains`/`lookup` when a miss must be distinguished from a stored 0.
+    OPERATOR [](REFERENCE K key) RETURNS V {
+        int64 s = findSlot(key)
+        IF s >= 0 THEN {
+            V v := DUPLICATE .vals[s]
+            RETURN (v)
+        }
+        V zero
+        RETURN (zero)
+    }
+
+    /// Comma-return lookup — `boolean f, V v := d->lookupFast(key)`. No pipe-XOR
+    /// (V | STATUS) tuple; the trivial (found, value) return the s04 prototypes
+    /// (IntDict/OADict) used to stay C-class. `found` distinguishes a miss from a
+    /// stored default.
+    METHOD lookupFast(REFERENCE K key) RETURNS (boolean found, V value) {
+        int64 s = findSlot(key)
+        IF s >= 0 THEN {
+            found = TRUE
+            value := DUPLICATE .vals[s]
+            RETURN (found, value)
+        }
+        // gh #423: the type's default, not the literal `0` — an octet, a class and a
+        // decimal V take no integer (`V zero` is `operator []`'s miss value too).
+        found = FALSE
+        V zero
+        RETURN (found, zero)
+    }
+
+    METHOD contains(REFERENCE K key) RETURNS boolean {
+        RETURN (findSlot(key) >= 0)
+    }
+
+    /// Remove — hands back the stored key and value.
+    ///
+    /// NOTE: unlike ChainedHashDictionary, this cannot move the halves out. The
+    /// storage is a struct-of-arrays open-addressed table, and reading a slot
+    /// (`.vals[s]`) is a subscript READ, which by rule clones rather than moves
+    /// (cxx_emit stmt_assign.py:149 — "the subscript is a read accessor, never
+    /// a move-out"). HashBucket escapes this because it can evict a whole
+    /// CollisionNode and take its fields; an SoA table has no move-out-at-index
+    /// primitive to call. So this pays one DUPLICATE per half, and the census
+    /// pins it at that rather than at 0. K is an integer here, so the key half
+    /// is a bit copy; only a class-typed V costs a real clone.
+    MODIFY METHOD remove(REFERENCE K key) RETURNS (K removedKey, V removedValue | STATUS status) {
+        int64 s = findSlot(key)
+        IF s >= 0 THEN {
+            removedKey := DUPLICATE .keys[s]
+            removedValue := DUPLICATE .vals[s]
+            // The caller has its copy; the slot's own value is dropped now, not at the
+            // next rehash (I.I.v(e): a removed value that borrows must not stay behind).
+            .vals[s] := EMPTY
+            .states[s] = SlotState.TOMBSTONE
+            .count = .count - 1
+            .tombstones = .tombstones + 1
+            RETURN (removedKey, removedValue)
+        }
+        status = FAILURE("IntKeyedDictionary.remove: key not found")
+        RETURN (status)
+    }
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.count == 0)
+    }
+
+    METHOD size() RETURNS int64 {
+        RETURN (.count)
+    }
+
+    MODIFY METHOD clear() {
+        .vals->clear()
+        initState()
+    }
+
+    METHOD iterator() RETURNS ReferenceIterator OF K {
+        // The iterator walks the LIVE slots' indices, so it needs no knowledge of
+        // SlotState (a PRIVATE type it cannot name).
+        int64[] liveSlots = CREATE(.count)
+        int64 s = 0
+        WHILE s < .cap DO {
+            IF .states[s] == SlotState.LIVE THEN {
+                liveSlots[liveSlots.length] = s
+            }
+            s = s + 1
+        }
+        IntKeyedDictionaryIterator[K, V] result := CREATE IntKeyedDictionaryIterator[K, V](.keys, liveSlots)
+        RETURN (result)
+    }
+
+    METHOD keys() RETURNS LinkedList[K] {
+        LinkedList[K] result := CREATE LinkedList[K]()
+        int64 s = 0
+        WHILE s < .cap DO {
+            IF .states[s] == SlotState.LIVE THEN {
+                K ck := DUPLICATE .keys[s]
+                $? := result->append(ck)
+            }
+            s = s + 1
+        }
+        RETURN (result)
+    }
+
+    METHOD clone() RETURNS Dictionary[K, V, H] {
+        H hcopy := DUPLICATE .hasher
+        Dictionary[K, V, H] result := CREATE IntKeyedDictionary[K, V, H](hcopy)
+        int64 s = 0
+        WHILE s < .cap DO {
+            IF .states[s] == SlotState.LIVE THEN {
+                K ck := DUPLICATE .keys[s]
+                V cv := DUPLICATE .vals[s]
+                $? := result->insert(ck, cv)
+            }
+            s = s + 1
+        }
+        RETURN (result)
+    }
+
+    /// for Equatable Interface
+    /// Dictionary is equal if all keys between the two dictionaries are equal
+    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
+    /// keys, each mapping to an EQUAL VALUE.
+    ///
+    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
+    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
+    /// could stand in for the other — which is the whole point of an equivalence.
+    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
+    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
+    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
+    /// and it deserves its own name (`hasSameKeys`) rather than this one.
+    ///
+    /// Equal sizes plus a one-way walk is sufficient: with the counts already
+    /// equal, `other` cannot carry a key this one lacks unless this one also
+    /// carries a key `other` lacks — and the walk would have found that.
+    METHOD equals(REFERENCE Dictionary[K, V, H] other) RETURNS boolean {
+        IF .size() != other->size() THEN {
+            RETURN (FALSE)
+        }
+        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
+        // previous form seeded `result = FALSE` and only ever set it TRUE from
+        // inside the loop, so an empty pair passed the size test, never entered
+        // the loop, and was reported UNEQUAL.
+        boolean result = TRUE
+        ReferenceIterator[K] iter := other->iterator()
+        WHILE (iter->next()) DO {
+            REFERENCE K b_key =@ $RETURNED
+            boolean mineFound, V mine := lookupFast(b_key)
+            IF NOT mineFound THEN {
+                result = FALSE
+                BREAK
+            }
+            boolean theirsFound, V theirs := other->lookupFast(b_key)
+            IF NOT theirsFound THEN {
+                result = FALSE
+                BREAK
+            }
+            WHEN V IMPLEMENTS Equatable[V] {
+                IF NOT mine->equals(theirs) THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+            ELSE {
+                IF mine != theirs THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+        }
+        RETURN (result)
+    }
+}

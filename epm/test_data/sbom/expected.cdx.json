@@ -1,0 +1,19 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "tools": { "components": [ { "type": "application", "name": "epm", "version": "3.8.1+8b" } ] },
+    "component": { "type": "application", "bom-ref": "hello@1.4.0", "name": "hello", "version": "1.4.0" }
+  },
+  "components": [
+    { "type": "library", "bom-ref": "stats@1.0.0", "name": "stats", "version": "1.0.0", "properties": [ { "name": "envzn:source", "value": "path ../stats" } ] },
+    { "type": "library", "bom-ref": "slugify@2.2.1", "name": "slugify", "version": "2.2.1", "externalReferences": [ { "type": "vcs", "url": "https://github.com/sindresorhus/slugify" } ], "properties": [ { "name": "envzn:source", "value": "git d572cba97a8f661d201f4e8bdc0842bc532c9773" } ] },
+    { "type": "library", "bom-ref": "ENVZN@3.0.0", "name": "ENVZN", "version": "3.0.0", "description": "the Envzn kernel, libENVZN" },
+    { "type": "library", "bom-ref": "runtime:openssl", "name": "openssl", "version": "3.4.0", "properties": [ { "name": "envzn:brew", "value": "openssl@3" } ] },
+    { "type": "library", "bom-ref": "runtime:pcre2", "name": "pcre2", "properties": [ { "name": "envzn:brew", "value": "pcre2" } ] }
+  ],
+  "dependencies": [
+    { "ref": "hello@1.4.0", "dependsOn": [ "stats@1.0.0", "slugify@2.2.1", "ENVZN@3.0.0", "runtime:openssl", "runtime:pcre2" ] }
+  ]
+}

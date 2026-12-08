@@ -1,0 +1,296 @@
+/*
+ Channel.ev — typed, bounded, point-to-point message channel.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Typed, bounded, point-to-point message channel.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// USER-FACING API
+/// ──────────────────────────────────────────────────────────────────
+///
+/// `Channel[T]` is the blessed primitive for point-to-point handoff of
+/// typed values between CONCURRENT-spawned tasks. It is bounded by
+/// default — the constructor demands an explicit capacity and a
+/// BackpressurePolicy, so "what happens when the consumer falls behind"
+/// is a decision the author makes, never a silent unbounded-growth
+/// default.
+///
+///     Channel[int32] work := CREATE Channel[int32](4, BackpressurePolicy.BLOCK)
+///
+///     CONCURRENT {
+///         PARALLEL {                                  // producer
+///             work->send(1)
+///             work->send(2)
+///             work->close()
+///         }
+///         PARALLEL {                                  // consumer
+///             WHILE work->receive() DO {
+///                 int32 job = $RETURNED
+///                 printline((job INTO String))
+///             }
+///         }
+///     }
+///
+///   - send(value)    — enqueue; pipe-XOR STATUS. Behaviour at capacity
+///                      is governed by the BackpressurePolicy (see below).
+///   - receive()      — pipe-XOR: blocks until a value is available, then
+///                      returns it (SUCCESS); returns FAILURE once the
+///                      channel is closed AND drained.
+///   - close()        — sticky shutdown. Wakes every blocked sender and
+///                      receiver; subsequent send() fails.
+///   - isClosed()     — non-blocking state read.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// BACKPRESSURE
+/// ──────────────────────────────────────────────────────────────────
+///
+/// When the buffer is at capacity, send() consults the policy fixed at
+/// construction:
+///
+///   - BLOCK        — sender blocks until a receiver frees a slot (or the
+///                    channel closes). The safe default.
+///   - DROP_NEWEST  — the incoming value is discarded; send() returns
+///                    SUCCESS. The backlog is preserved.
+///   - DROP_OLDEST  — the oldest buffered value is dropped to make room
+///                    for the new one.
+///   - CONFLATE     — the buffer collapses to hold only the newest value.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// CROSS-THREAD SAFETY
+/// ──────────────────────────────────────────────────────────────────
+///
+/// `Channel[T]` is one of the kernel-managed exceptions to Envzn's
+/// "user code cannot share instances across threads" rule (sibling to
+/// Mutex / MessageBroker / Future). Sharing IS the point — a producer task and
+/// a consumer task hold the same Channel and coordinate through it. The
+/// internal Lock serialises every queue mutation and provides the
+/// happens-before ordering; the two partner-locked ThreadConditions
+/// (notEmpty / notFull) handle the blocking waits without busy-polling.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// CLOSE SEMANTICS
+/// ──────────────────────────────────────────────────────────────────
+///
+/// close() is sticky. After close:
+///   - receive() drains any buffered values (still SUCCESS), then returns
+///     FAILURE once empty — so a `WHILE ch->receive() DO { … }` consumer
+///     loop exits cleanly.
+///   - send() returns FAILURE immediately.
+/// A Channel also closes implicitly when its owning variable goes out of
+/// scope (CLEANUP closes before tearing down the buffer).
+///
+/// ──────────────────────────────────────────────────────────────────
+/// STATUS
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Composes Queue[T] storage + Lock + ThreadCondition substrate.
+/// capacity is a count;
+/// callers pass a positive value.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT boolean):
+SHARED CLASS Channel[T] IMPLEMENTS Shareable {
+
+    // FIFO storage. Queue[T] owns per-element teardown for class T via
+    // its own backing Array[T]; Channel only adds the concurrency and
+    // bound/backpressure discipline on top.
+    PRIVATE Queue[T] buffer
+
+    // Serialises every operation that touches `buffer` / `closed`. The
+    // two ThreadConditions below are partner-locked on it.
+    PRIVATE Lock bufferLock
+
+    // Signalled when a value is enqueued or on close — wakes receivers.
+    PRIVATE ThreadCondition notEmpty
+
+    // Signalled when a value is dequeued or on close — wakes BLOCK-policy
+    // senders waiting for a free slot.
+    PRIVATE ThreadCondition notFull
+
+    // Maximum buffered values before backpressure applies. Positive.
+    //
+    // int64, like every other length and count on the surface: a capacity is a
+    // COUNT, and the int64 migration made that the width counts are stated in.
+    // It was the last int32 left on this class, which is how a caller holding an
+    // int64 count ended up narrowing at the construction site just to name it.
+    PRIVATE int64 capacity
+
+    // Fixed at construction; governs send() behaviour at capacity.
+    PRIVATE BackpressurePolicy policy
+
+    // Sticky shutdown flag. Guarded by bufferLock — read/written only
+    // inside SYNCHRONIZED .bufferLock blocks, so a plain boolean is
+    // sufficient (the lock provides the happens-before ordering).
+    PRIVATE boolean closed
+
+
+    INIT(int64 capacity, BackpressurePolicy policy) {
+        .capacity = capacity
+        .policy = policy
+        .closed = FALSE
+        .buffer := CREATE Queue[T]()
+        .bufferLock := CREATE Lock()
+        .notEmpty := CREATE ThreadCondition(.bufferLock)
+        .notFull := CREATE ThreadCondition(.bufferLock)
+    }
+
+
+    CLEANUP {
+        // Close on scope exit so any straggling blocked task wakes and
+        // observes the shutdown. The buffer / lock / conditions cascade-
+        // destruct via their own CLEANUP.
+        SYNCHRONIZED .bufferLock {
+            .closed = TRUE
+            .notEmpty->notifyAll()
+            .notFull->notifyAll()
+        }
+    }
+
+
+    /// PUBLIC API
+
+    /// Enqueue `value`. Pipe-XOR STATUS. The bare-named (owning) form
+    /// consumes the source — the value is moved into the buffer. At
+    /// capacity, behaviour follows the BackpressurePolicy. Returns
+    /// FAILURE if the channel is closed.
+    MODIFY METHOD send(T value) RETURNS STATUS {
+        SYNCHRONIZED .bufferLock {
+            IF .closed THEN {
+                RETURN (FAILURE("send on closed channel"))
+            }
+            IF .policy == BackpressurePolicy.CONFLATE THEN {
+                // Collapse to the most-recent value, regardless of
+                // capacity — a CONFLATE channel retains only the latest.
+                .buffer := CREATE Queue[T]()
+                .buffer->enqueue(value)
+            }
+            ELSE {
+                IF .policy == BackpressurePolicy.BLOCK THEN {
+                    WHILE (.buffer->size() >= .capacity) AND (NOT .closed) DO {
+                        .notFull->wait()
+                    }
+                    IF .closed THEN {
+                        RETURN (FAILURE("send on closed channel"))
+                    }
+                    .buffer->enqueue(value)
+                }
+                ELSE {
+                    IF .buffer->size() >= .capacity THEN {
+                        IF .policy == BackpressurePolicy.DROP_NEWEST THEN {
+                            RETURN (SUCCESS)
+                        }
+                        ELSE {
+                            // DROP_OLDEST — discard the front element,
+                            // then append the new one.
+                            IF .buffer->dequeue() THEN {
+                                // TO-DO FIX THIS
+                            }
+                            ELSE { 
+                                // TO-DO FIX THIS
+                            }
+                            .buffer->enqueue(value)
+                        }
+                    }
+                    ELSE {
+                        .buffer->enqueue(value)
+                    }
+                }
+            }
+            .notEmpty->notifyOne()
+            RETURN (SUCCESS)
+        }
+    }
+
+
+    /// Remove and return the front value. Pipe-XOR: SUCCESS populates
+    /// `value`; blocks while the buffer is empty and the channel is
+    /// open. Returns FAILURE once the channel is closed AND drained, so
+    /// a `WHILE ch->receive() DO { … }` loop terminates on close.
+    MODIFY METHOD receive() RETURNS (T value | STATUS status) {
+        SYNCHRONIZED .bufferLock {
+            WHILE (.buffer->size() == 0) AND (NOT .closed) DO {
+                .notEmpty->wait()
+            }
+            IF .buffer->size() == 0 THEN {
+                status = FAILURE("receive on closed empty channel")
+                RETURN (status)
+            }
+            IF .buffer->dequeue() THEN {
+                value := $RETURNED
+                .notFull->notifyOne()
+                RETURN (value)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+    }
+
+
+    /// Non-blocking receive. Pipe-XOR: SUCCESS returns the front value if
+    /// one is buffered; FAILURE immediately if the buffer is empty (never
+    /// blocks). A `WHILE ch->tryReceive() DO { … }` loop drains whatever
+    /// is currently buffered and then exits.
+    MODIFY METHOD tryReceive() RETURNS (T value | STATUS status) {
+        SYNCHRONIZED .bufferLock {
+            IF .buffer->size() == 0 THEN {
+                status = FAILURE("channel empty")
+                RETURN (status)
+            }
+            IF .buffer->dequeue() THEN {
+                value := $RETURNED
+                .notFull->notifyOne()
+                RETURN (value)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+    }
+
+
+    /// Sticky shutdown. Wakes every blocked sender and receiver so they
+    /// re-test their predicate and exit. Idempotent.
+    MODIFY METHOD close() {
+        SYNCHRONIZED .bufferLock {
+            .closed = TRUE
+            .notEmpty->notifyAll()
+            .notFull->notifyAll()
+        }
+    }
+
+
+    /// Shareable marker — short type tag for debug printers / logs.
+    METHOD shareableKind() RETURNS String {
+        RETURN ("Channel")
+    }
+
+
+    /// Non-blocking state read. TRUE once close() (or scope-exit
+    /// CLEANUP) has run.
+    METHOD isClosed() RETURNS boolean {
+        boolean c = FALSE
+        SYNCHRONIZED .bufferLock {
+            c = .closed
+        }
+        RETURN (c)
+    }
+
+
+    /// Current buffered count. Snapshot under the lock — advisory only
+    /// (the value may change the instant the lock is released).
+    METHOD size() RETURNS int64 {
+        int64 n = 0
+        SYNCHRONIZED .bufferLock {
+            n = .buffer->size()
+        }
+        RETURN (n)
+    }
+}

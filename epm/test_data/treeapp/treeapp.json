@@ -1,0 +1,1 @@
+{ "name": "treeapp", "version": "0.1.0", "target": "executable", "dependencies": [ { "name": "util", "version": "^1.0.0" }, { "name": "db", "version": "^1.0.0" } ] }

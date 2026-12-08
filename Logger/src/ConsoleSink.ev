@@ -1,0 +1,42 @@
+// ConsoleSink.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Default backend: writes each encoded record to stdout (stderr for ERROR/FATAL).
+// Owns its encoder (moved in). No level threshold of its own — the Logger gates;
+// a sink writes what it is handed. emit/flush/close are MODIFY to satisfy LogSink.
+CLASS ConsoleSink IMPLEMENTS LogSink {
+    LogEncoder encoder
+
+    INIT(LogEncoder enc) {
+        .encoder := enc
+    }
+
+    METHOD isEnabled(LogLevel level) RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    MODIFY METHOD emit(REFERENCE LogRecord record) RETURNS STATUS {
+        String line := .encoder->encode(record)
+        LogLevel lvl = record->getLevel()
+        IF (lvl == LogLevel.ERROR) OR (lvl == LogLevel.FATAL) {
+            Stdio->printlineErr(line)
+        }
+        ELSE {
+            Stdio->printline(line)
+        }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD flush() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD close() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+}

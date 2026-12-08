@@ -1,0 +1,53 @@
+// RequestWriter.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Serialises a request for the wire (design §8) — the client-side twin of
+// ResponseWriter, written to the same rules as HttpClient.buildRequestHead
+// (which is unchanged, R6): `<METHOD> <path> HTTP/1.1`, `Host`,
+// `Connection: keep-alive`, `User-Agent`, the caller's headers appended in
+// pieces (never through "$1: $2", gh #289), `Content-Length` when there is a
+// body, a blank line, the body.
+NAMESPACE RequestWriter {
+    // The whole request — head and body — as the bytes to send. host is the
+    // Host header's value as the caller wants it (with a port when needed).
+    METHOD encode(HttpMethod method, REFERENCE String path, REFERENCE String host, REFERENCE Array[HttpHeader] headers, REFERENCE ByteBuffer body) RETURNS ByteBuffer {
+        DynamicString head := CREATE()
+        head->append(("$1 $2 HTTP/1.1\r\nHost: $3\r\nConnection: keep-alive\r\nUser-Agent: Envzn-Networking/1.0\r\n")->format(methodName(method), path, host))
+        // Appended in pieces, not through format: "$1: $2" reads the colon
+        // as a format spec (gh #289).
+        FOR h IN headers {
+            head->append(h.key)
+            head->append(": ")
+            head->append(h.value)
+            head->append("\r\n")
+        }
+        IF body->size() > 0 THEN {
+            head->append(("Content-Length: $1\r\n")->format(body->size()))
+        }
+        head->append("\r\n")
+        ByteBuffer headBytes := head->toString() INTO ByteBuffer
+        DynamicByteBuffer wire := CREATE()
+        $? := wire->append(headBytes)
+        $? := wire->append(body)
+        RETURN (wire->toByteBuffer())
+    }
+
+    // The method's spelling on the request line ("GET").
+    METHOD methodName(HttpMethod method) RETURNS String {
+        MATCH method {
+            WHEN GET:     { RETURN ("GET") }
+            WHEN HEAD:    { RETURN ("HEAD") }
+            WHEN POST:    { RETURN ("POST") }
+            WHEN PUT:     { RETURN ("PUT") }
+            WHEN PATCH:   { RETURN ("PATCH") }
+            WHEN DELETE:  { RETURN ("DELETE") }
+            WHEN OPTIONS: { RETURN ("OPTIONS") }
+        }
+        RETURN ("")
+    }
+}

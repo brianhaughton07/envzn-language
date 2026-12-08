@@ -1,0 +1,118 @@
+// LogValue.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// Tagged value union for a structured field's value. Constructed by INIT
+// overload (no STATIC METHOD in Envzn). Payload is primitives + String only
+// (a non-String class field would have to be set on every INIT path). Cloneable
+// so Field/LogRecord that contain it can be cloned and cross a Channel.
+FINAL CLASS LogValue IMPLEMENTS Cloneable {
+    INTERNAL LogValueKind kind
+    INTERNAL int64   i
+    INTERNAL uint64  u
+    INTERNAL float64 f
+    INTERNAL boolean b
+    INTERNAL String  s
+
+    INIT() {
+        .kind = LogValueKind.K_EMPTY
+    }
+
+    INIT(String value) {
+        .kind = LogValueKind.K_STR
+        .s := value
+    }
+
+    INIT(int64 value) {
+        .kind = LogValueKind.K_INT
+        .i = value
+    }
+
+    INIT(uint64 value) {
+        .kind = LogValueKind.K_UINT
+        .u = value
+    }
+
+    INIT(float64 value) {
+        .kind = LogValueKind.K_FLOAT
+        .f = value
+    }
+
+    INIT(boolean value) {
+        .kind = LogValueKind.K_BOOL
+        .b = value
+    }
+
+    METHOD renderText() RETURNS String {
+        IF .kind == LogValueKind.K_STR   THEN { RETURN (.s->clone()) }
+        IF .kind == LogValueKind.K_INT   THEN { RETURN (.i INTO String) }
+        IF .kind == LogValueKind.K_UINT  THEN { RETURN (.u INTO String) }
+        IF .kind == LogValueKind.K_FLOAT THEN { RETURN (.f INTO String) }
+        IF .kind == LogValueKind.K_BOOL  THEN { RETURN (.b INTO String) }
+        RETURN ("")
+    }
+
+    // Render as a JSON value (RFC 8259): a string is quoted + escaped, numbers
+    // are bare, boolean is true/false (`boolean INTO String` is already
+    // lowercase), an empty value is null. Used by JsonEncoder.
+    METHOD renderJson() RETURNS String {
+        IF .kind == LogValueKind.K_STR   THEN { RETURN (jsonString(.s)) }
+        IF .kind == LogValueKind.K_INT   THEN { RETURN (.i INTO String) }
+        IF .kind == LogValueKind.K_UINT  THEN { RETURN (.u INTO String) }
+        IF .kind == LogValueKind.K_FLOAT THEN { RETURN (.f INTO String) }
+        IF .kind == LogValueKind.K_BOOL  THEN { RETURN (.b INTO String) }
+        RETURN ("null")
+    }
+
+    // Quote + escape a String as a JSON string token: wrap in double-quotes and
+    // escape " \ and the C0 controls \n \r \t (the set RFC 8259 requires). Other
+    // code points pass through — UTF-8 is valid inside a JSON string.
+    PRIVATE METHOD jsonString(REFERENCE String raw) RETURNS String {
+        DynamicString out := CREATE DynamicString()
+        out->append("\"")
+        int64 n = raw->length()
+        FOR i = 0 UNTIL n {
+            char32 c = raw[i]
+            IF c == 34 THEN { out->append("\\\"") }
+            ELSE IF c == 92 THEN { out->append("\\\\") }
+            ELSE IF c == 10 THEN { out->append("\\n") }
+            ELSE IF c == 13 THEN { out->append("\\r") }
+            ELSE IF c == 9  THEN { out->append("\\t") }
+            ELSE { out->append(c) }
+        }
+        out->append("\"")
+        RETURN (out->toString())
+    }
+
+    // Hand-written (AUTO clone synthesis is rejected here — E6054). Reconstruct
+    // through the typed INITs; value-kind payloads copy by value, String clones.
+    METHOD clone() RETURNS LogValue {
+        IF .kind == LogValueKind.K_STR THEN {
+            String sc := .s->clone()
+            LogValue cs := CREATE LogValue(sc)
+            RETURN (cs)
+        }
+        IF .kind == LogValueKind.K_INT THEN {
+            LogValue ci := CREATE LogValue(.i)
+            RETURN (ci)
+        }
+        IF .kind == LogValueKind.K_UINT THEN {
+            LogValue cu := CREATE LogValue(.u)
+            RETURN (cu)
+        }
+        IF .kind == LogValueKind.K_FLOAT THEN {
+            LogValue cf := CREATE LogValue(.f)
+            RETURN (cf)
+        }
+        IF .kind == LogValueKind.K_BOOL THEN {
+            LogValue cb := CREATE LogValue(.b)
+            RETURN (cb)
+        }
+        LogValue ce := CREATE LogValue()
+        RETURN (ce)
+    }
+}

@@ -1,0 +1,303 @@
+// Iso8601.ev — the ISO-8601 text shapes a temporal column reads and writes.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// One place for the wire text of dates and timestamps, shared by CSV inference
+// (`CsvSource`), canonical writing (`TemporalColumn`) and, later, cloud result
+// sets. Parsing rides the kernel's `DateTimeFactory->parseDateTime` for the
+// calendar arithmetic and range checks; this file only recognises the shapes
+// and handles the zone suffix the kernel pattern language has no token for.
+//
+// Shapes recognised:
+//   date       YYYY-MM-DD
+//   timestamp  YYYY-MM-DDTHH:MM:SS[.fff]          → zone class NTZ (no zone)
+//              YYYY-MM-DDTHH:MM:SS[.fff]Z         → LTZ (a true instant)
+//              YYYY-MM-DDTHH:MM:SS[.fff]±HH:MM    → TZ  (instant + offset)
+// Fractions are exactly three digits (the kernel's `SSS`); any other width is
+// not a recognised shape and stays text.
+MODULE Data
+
+NAMESPACE Iso8601 {
+    /// Zone class of a timestamp cell: 0 = not a timestamp shape, 2 = no zone
+    /// (NTZ), 3 = `Z` (LTZ), 4 = `±HH:MM` offset (TZ). The codes match
+    /// `TemporalKind`'s order so callers can `MATCH` on the kind they build.
+    METHOD zoneClassOf(REFERENCE String text) RETURNS int64 {
+        int64 len = text->length()
+        IF len < 19 THEN {
+            RETURN (0)
+        }
+        IF NOT wallShapeAt(text) THEN {
+            RETURN (0)
+        }
+        int64 at = 19
+        IF at < len THEN {
+            IF text[at] == 0x2E THEN {
+                IF (at + 4) > len THEN {
+                    RETURN (0)
+                }
+                IF NOT digitsAt(text, at + 1, 3) THEN {
+                    RETURN (0)
+                }
+                at = at + 4
+            }
+        }
+        IF at == len THEN {
+            RETURN (2)
+        }
+        char32 z = text[at]
+        IF z == 0x5A THEN {
+            IF (at + 1) == len THEN {
+                RETURN (3)
+            }
+            RETURN (0)
+        }
+        IF (z == 0x2B) OR (z == 0x2D) THEN {
+            IF (at + 6) != len THEN {
+                RETURN (0)
+            }
+            IF NOT digitsAt(text, at + 1, 2) THEN {
+                RETURN (0)
+            }
+            IF text[at + 3] != 0x3A THEN {
+                RETURN (0)
+            }
+            IF NOT digitsAt(text, at + 4, 2) THEN {
+                RETURN (0)
+            }
+            RETURN (4)
+        }
+        RETURN (0)
+    }
+
+    /// Whether the first 19 code points are `dddd-dd-dd` `T` `dd:dd:dd`.
+    PRIVATE METHOD wallShapeAt(REFERENCE String text) RETURNS boolean {
+        IF NOT digitsAt(text, 0, 4) THEN {
+            RETURN (FALSE)
+        }
+        IF text[4] != 0x2D THEN {
+            RETURN (FALSE)
+        }
+        IF NOT digitsAt(text, 5, 2) THEN {
+            RETURN (FALSE)
+        }
+        IF text[7] != 0x2D THEN {
+            RETURN (FALSE)
+        }
+        IF NOT digitsAt(text, 8, 2) THEN {
+            RETURN (FALSE)
+        }
+        IF text[10] != 0x54 THEN {
+            RETURN (FALSE)
+        }
+        IF NOT digitsAt(text, 11, 2) THEN {
+            RETURN (FALSE)
+        }
+        IF text[13] != 0x3A THEN {
+            RETURN (FALSE)
+        }
+        IF NOT digitsAt(text, 14, 2) THEN {
+            RETURN (FALSE)
+        }
+        IF text[16] != 0x3A THEN {
+            RETURN (FALSE)
+        }
+        RETURN (digitsAt(text, 17, 2))
+    }
+
+    PRIVATE METHOD digitsAt(REFERENCE String text, int64 start, int64 count) RETURNS boolean {
+        int64 k = start
+        int64 stop = start + count
+        WHILE k < stop DO {
+            char32 c = text[k]
+            IF (c < 0x30) OR (c > 0x39) THEN {
+                RETURN (FALSE)
+            }
+            k = k + 1
+        }
+        RETURN (TRUE)
+    }
+
+    /// Whether the cell is exactly `YYYY-MM-DD`.
+    METHOD isDateShape(REFERENCE String text) RETURNS boolean {
+        IF text->length() != 10 THEN {
+            RETURN (FALSE)
+        }
+        IF NOT digitsAt(text, 0, 4) THEN {
+            RETURN (FALSE)
+        }
+        IF text[4] != 0x2D THEN {
+            RETURN (FALSE)
+        }
+        IF NOT digitsAt(text, 5, 2) THEN {
+            RETURN (FALSE)
+        }
+        IF text[7] != 0x2D THEN {
+            RETURN (FALSE)
+        }
+        RETURN (digitsAt(text, 8, 2))
+    }
+
+    /// `YYYY-MM-DD` → days since 1970-01-01 (FAILURE on a bad calendar date).
+    METHOD parseDate(REFERENCE String text) RETURNS (int64 days | STATUS s) {
+        String pattern := "YYYY-MM-DD"
+        String copy := text->clone()
+        IF DateTimeFactory->parseDateTime(copy, pattern) THEN {
+            DateTime dt := $RETURNED
+            days = floorDiv(dt->getEpochMs(), 86400000)
+            RETURN (days)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    /// The wall clock of a timestamp cell (any zone class), read as if UTC, in
+    /// epoch millis. The zone suffix is ignored here — see `offsetMinutesOf`.
+    METHOD parseWallMs(REFERENCE String text) RETURNS (int64 ms | STATUS s) {
+        int64 len = text->length()
+        boolean hasFraction = FALSE
+        IF len > 19 THEN {
+            IF text[19] == 0x2E THEN {
+                hasFraction = TRUE
+            }
+        }
+        String pattern := "YYYY-MM-DDTHH:mm:ss"
+        int64 take = 19
+        IF hasFraction THEN {
+            pattern := "YYYY-MM-DDTHH:mm:ss.SSS"
+            take = 23
+        }
+        String head := text->substring(0, take)
+        IF DateTimeFactory->parseDateTime(head, pattern) THEN {
+            DateTime dt := $RETURNED
+            ms = dt->getEpochMs()
+            RETURN (ms)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    /// The `±HH:MM` suffix of a zone-class-4 cell in minutes (0 for any other).
+    METHOD offsetMinutesOf(REFERENCE String text) RETURNS int32 {
+        int64 len = text->length()
+        IF len < 6 THEN {
+            RETURN (0)
+        }
+        int64 at = len - 6
+        char32 sign = text[at]
+        IF (sign != 0x2B) AND (sign != 0x2D) THEN {
+            RETURN (0)
+        }
+        int32 hh = twoDigitsAt(text, at + 1)
+        int32 mm = twoDigitsAt(text, at + 4)
+        int32 total = (hh * 60) + mm
+        IF sign == 0x2D THEN {
+            total = 0 - total
+        }
+        RETURN (total)
+    }
+
+    PRIVATE METHOD twoDigitsAt(REFERENCE String text, int64 at) RETURNS int32 {
+        char32 a = text[at]
+        char32 b = text[at + 1]
+        int32 hi = (a INTO int32) - 0x30
+        int32 lo = (b INTO int32) - 0x30
+        RETURN ((hi * 10) + lo)
+    }
+
+    // ── writing ──────────────────────────────────────────────────────────
+
+    /// Days since epoch → `YYYY-MM-DD`.
+    METHOD formatDate(int64 days) RETURNS String {
+        DateTime dt := CREATE DateTime(days * 86400000)
+        String pattern := "YYYY-MM-DD"
+        RETURN (dt->format(pattern))
+    }
+
+    /// Millis of day → `HH:MM:SS`, with `.fff` only when the millis are non-zero.
+    METHOD formatTime(int64 millisOfDay) RETURNS String {
+        int64 ms = floorMod(millisOfDay, 1000)
+        int64 totalSeconds = floorDiv(millisOfDay, 1000)
+        int64 ss = floorMod(totalSeconds, 60)
+        int64 totalMinutes = floorDiv(totalSeconds, 60)
+        int64 mm = floorMod(totalMinutes, 60)
+        int64 hh = floorDiv(totalMinutes, 60)
+        DynamicString out := CREATE DynamicString()
+        out->append(pad2(hh))
+        out->append(":")
+        out->append(pad2(mm))
+        out->append(":")
+        out->append(pad2(ss))
+        IF ms != 0 THEN {
+            out->append(".")
+            out->append(pad3(ms))
+        }
+        RETURN (out->toString())
+    }
+
+    /// A wall clock (epoch millis read as UTC) → `YYYY-MM-DDTHH:MM:SS[.fff]`.
+    METHOD formatWall(int64 ms) RETURNS String {
+        DateTime dt := CREATE DateTime(ms)
+        String pattern := "YYYY-MM-DDTHH:mm:ss"
+        IF floorMod(ms, 1000) != 0 THEN {
+            pattern := "YYYY-MM-DDTHH:mm:ss.SSS"
+        }
+        RETURN (dt->format(pattern))
+    }
+
+    /// Offset minutes → `±HH:MM`.
+    METHOD formatOffset(int32 minutes) RETURNS String {
+        int32 mag = minutes
+        DynamicString out := CREATE DynamicString()
+        IF minutes < 0 THEN {
+            out->append("-")
+            mag = 0 - minutes
+        }
+        ELSE {
+            out->append("+")
+        }
+        int64 hh = (mag / 60) INTO int64
+        int64 mm = (mag % 60) INTO int64
+        out->append(pad2(hh))
+        out->append(":")
+        out->append(pad2(mm))
+        RETURN (out->toString())
+    }
+
+    PRIVATE METHOD pad2(int64 v) RETURNS String {
+        IF v < 10 THEN {
+            RETURN (("0$1")->format(v))
+        }
+        RETURN (v INTO String)
+    }
+
+    PRIVATE METHOD pad3(int64 v) RETURNS String {
+        IF v < 10 THEN {
+            RETURN (("00$1")->format(v))
+        }
+        IF v < 100 THEN {
+            RETURN (("0$1")->format(v))
+        }
+        RETURN (v INTO String)
+    }
+
+    /// Division rounding toward negative infinity (a pre-1970 instant divides
+    /// into a negative day count without drifting by one).
+    METHOD floorDiv(int64 a, int64 b) RETURNS int64 {
+        int64 q = a / b
+        IF ((a % b) != 0) AND ((a < 0) != (b < 0)) THEN {
+            q = q - 1
+        }
+        RETURN (q)
+    }
+
+    /// The non-negative remainder that pairs with `floorDiv`.
+    METHOD floorMod(int64 a, int64 b) RETURNS int64 {
+        RETURN (a - (floorDiv(a, b) * b))
+    }
+}

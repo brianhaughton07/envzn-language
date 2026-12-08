@@ -1,0 +1,60 @@
+// Team.ev — a type the serde tests use, from smokes_archived/serdeNestedSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3D.3b — collections. Two Array shapes, and they exercise different machinery:
+//   `Array[String]`  the elements are EVENTS — accumulate between begin/endArray.
+//   `Array[SerdeNestedPerson]`  each element is a whole sub-document — every one opens a
+//                    child sink, and the sealed element is APPENDED rather than
+//                    assigned. (SerdeNestedPerson itself owns an Address, so the array walks
+//                    two levels deep.)
+CLASS Team IMPLEMENTS Serializable, Reconstructable {
+
+    INTERNAL String label
+    INTERNAL Array[String] tags
+    INTERNAL Array[SerdeNestedPerson] members
+
+    // The empty Team `Codec.parse[Team]` creates and then fills (design §4.5).
+    INIT() {
+        .label = ""
+        .tags := CREATE Array[String]()
+        .members := CREATE Array[SerdeNestedPerson]()
+    }
+
+    INIT(REFERENCE String l) {
+        .label := DUPLICATE l
+        .tags := CREATE Array[String]()
+        .members := CREATE Array[SerdeNestedPerson]()
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD addTag(REFERENCE String t) RETURNS STATUS {
+        RETURN (.tags->appendCopy(t))
+    }
+
+    MODIFY METHOD addMember(SerdeNestedPerson p) RETURNS STATUS {
+        RETURN (.members->append(p))
+    }
+
+    METHOD memberCount() RETURNS int64 {
+        RETURN (.members->size())
+    }
+
+    METHOD tagCount() RETURNS int64 {
+        RETURN (.tags->size())
+    }
+
+    METHOD memberDisplay(int32 i) RETURNS String {
+        RETURN (.members[i]->getDisplay())
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

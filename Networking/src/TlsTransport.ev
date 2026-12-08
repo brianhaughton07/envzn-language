@@ -1,0 +1,29 @@
+// TlsTransport.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// The TLS transport: a Socket becomes its context's TlsConnection (SSL_new,
+// no I/O). The SSL holds its own reference on the SSL_CTX, so a connection
+// may outlive the transport (X3).
+CLASS TlsTransport IMPLEMENTS Transport {
+    PRIVATE TlsContext context
+
+    INIT(TlsContext context) {
+        .context := context
+    }
+
+    // Any thread, no I/O: the context's TlsConnection (SSL_new, no handshake yet).
+    METHOD prepare(Socket s) RETURNS Connection {
+        Connection c := .context->prepare(s)
+        RETURN (c)
+    }
+
+    // TRUE for TLS.
+    METHOD isSecure() RETURNS boolean {
+        RETURN (TRUE)
+    }
+}

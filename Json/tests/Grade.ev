@@ -1,0 +1,55 @@
+// Grade.ev — a type the serde tests use, from smokes_archived/serdeChar32Smoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// 3E — the char32 cell. A char32 is one Unicode code point, so it travels as a
+// one-character String. Encode is the registered `char32 INTO String` (total);
+// decode is synthesised inline — there is no `String INTO char32` conversion, so
+// the codec requires exactly one code point and reads it with `String[0]`. A multi-
+// or zero-character string is a decode FAILURE out of parse. A scalar field and an
+// Array[char32] both go through the encoded-scalar seam.
+CLASS Grade IMPLEMENTS Cloneable, Serializable, Reconstructable {
+
+    INTERNAL String name
+    INTERNAL char32 letter
+    INTERNAL Array[char32] flags
+
+    INIT() {
+        .flags := CREATE Array[char32]()
+    }
+
+    INIT(REFERENCE String n, char32 c) {
+        .name := DUPLICATE n
+        .letter = c
+        .flags := CREATE Array[char32]()
+    }
+
+    AUTO METHOD clone() { }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD addFlag(char32 c) RETURNS STATUS {
+        RETURN (.flags->appendCopy(c))
+    }
+
+    METHOD getName() RETURNS String {
+        RETURN (.name)
+    }
+
+    METHOD letterEquals(char32 c) RETURNS boolean {
+        RETURN (.letter == c)
+    }
+
+    METHOD flagCount() RETURNS int64 {
+        RETURN (.flags->size())
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

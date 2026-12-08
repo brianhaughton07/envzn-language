@@ -1,0 +1,148 @@
+// SerdeNestedTest.ev — the serdeNestedSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeNestedSmoke — serde 3D.3: NESTED objects, both directions.
+//
+// `SerdeNestedPerson` owns an `Address`. Neither type declares a codec; the compiler derives
+// both from the use sites and follows the FIELD GRAPH to reach the child:
+//
+//   serialize   — the parent's synthesized codec RECURSES into the child's, which
+//                 writes its own beginObject/…/endObject into the same sink.
+//   reconstruct — the parent's synthesized sink DELEGATES: between the nested
+//                 beginObject and its matching endObject every event goes to a
+//                 child Address sink; on the close the child is RESTOREd (post-
+//                 order — valid before the parent ever sees it) and MOVED in.
+//
+// The fourth check is the one that is easy to get silently wrong: an object under
+// an UNKNOWN key is a whole subtree, and it must be discarded rather than have its
+// keys fall through into the parent's own dispatch.
+//
+// Merged into Json/tests from smokes_archived/serdeNestedSmoke as SerdeNestedTest.
+
+MODULE JsonTest
+
+CLASS SerdeNestedTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3D.3 — nested serialize")
+
+        number age = 36
+        SerdeNestedPerson p := CREATE SerdeNestedPerson("Ada", age)
+
+        IF Json::Codec.serialize(p) THEN {
+            String got := $=
+            r->expectString("the child is a nested sub-document", got,
+                            "{\"name\":\"Ada\",\"age\":36,\"home\":{\"city\":\"\",\"zip\":0}}")
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3D.3 — nested reconstruct (child-sink delegation)")
+
+        String doc = "{\"name\":\"Grace\",\"age\":45,\"home\":{\"city\":\"Paris\",\"zip\":75001}}"
+        IF Json::Codec.parse[SerdeNestedPerson](doc) THEN {
+            SerdeNestedPerson q := $=
+            r->expectString("the child was reconstructed and moved in",
+                            q->getCity(), "Paris")
+            // The child RESTOREd before the parent's RESTORE ran — which is the
+            // only reason the parent's DERIVED field can name the child's city.
+            r->expectString("post-order: the parent's RESTORE saw a valid child",
+                            q->getDisplay(), "Grace of Paris")
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, doc)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[SerdeNestedPerson]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3D.3 — the child's invariant, and unknown subtrees")
+
+        // The CHILD's RESTORE rejects the document (no city). The failure must
+        // propagate out of the parent's parse, and both partial instances are
+        // freed with their sinks (0 leaks).
+        IF Json::Codec.parse[SerdeNestedPerson]("{\"name\":\"X\",\"age\":1,\"home\":{\"zip\":7}}") THEN {
+            r->fail("child RESTORE", "expected FAILURE — the child has no city")
+        }
+        ELSE {
+            r->pass("the child's RESTORE failure propagates out of the parent")
+        }
+
+        // An object under a key the type does not have. Its keys must NOT reach
+        // the parent's dispatch — `name` inside the junk subtree must not
+        // overwrite the real one, and the real `home` must still arrive.
+        String drift = "{\"name\":\"Ada\",\"junk\":{\"name\":\"WRONG\",\"deep\":{\"x\":1}},\"age\":36,\"home\":{\"city\":\"Rome\",\"zip\":9}}"
+        IF Json::Codec.parse[SerdeNestedPerson](drift) THEN {
+            SerdeNestedPerson d := $=
+            r->expectString("an unknown object key is skipped whole",
+                            d->getDisplay(), "Ada of Rome")
+        }
+        ELSE {
+            r->fail("drift", "an unknown object key should be skipped, not fatal")
+        }
+
+        // ── 3D.3b — COLLECTIONS ───────────────────────────────────────────────
+        // `Array[String]` accumulates events; `Array[SerdeNestedPerson]` opens a child sink
+        // per element and APPENDS the sealed result. SerdeNestedPerson owns an Address, so
+        // the member array reconstructs two levels down.
+        r->beginSection("3D.3b — Array fields")
+
+        Team t := CREATE Team("core")
+        t->addTag("alpha")
+        t->addTag("beta")
+        number a1 = 36
+        SerdeNestedPerson m1 := CREATE SerdeNestedPerson("Ada", a1)
+        t->addMember(m1)
+
+        String expected = "{\"label\":\"core\",\"tags\":[\"alpha\",\"beta\"],\"members\":[{\"name\":\"Ada\",\"age\":36,\"home\":{\"city\":\"\",\"zip\":0}}]}"
+        IF Json::Codec.serialize(t) THEN {
+            String got3 := $=
+            r->expectString("arrays serialize as JSON arrays", got3, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        String teamDoc = "{\"label\":\"core\",\"tags\":[\"x\",\"y\",\"z\"],\"members\":[{\"name\":\"Grace\",\"age\":45,\"home\":{\"city\":\"Paris\",\"zip\":1}},{\"name\":\"Alan\",\"age\":41,\"home\":{\"city\":\"Rome\",\"zip\":2}}]}"
+        IF Json::Codec.parse[Team](teamDoc) THEN {
+            Team u := $=
+            r->expectInt("every scalar element was accumulated", u->tagCount(), 3)
+            r->expectInt("every object element opened its own child sink",
+                         u->memberCount(), 2)
+            // Each element ran its own RESTORE, and so did the Address below it.
+            r->expectString("an element two levels deep reconstructed",
+                            u->memberDisplay(1), "Alan of Rome")
+            IF Json::Codec.serialize(u) THEN {
+                String got4 := $=
+                r->expectString("array round-trip", got4, teamDoc)
+            }
+            ELSE {
+                r->fail("array round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Team]", "the synthesized codec returned FAILURE")
+        }
+
+        // A missing array key must leave an EMPTY array, not a null handle.
+        IF Json::Codec.parse[Team]("{\"label\":\"empty\"}") THEN {
+            Team e := $=
+            r->expectInt("a missing array key defaults to []", e->tagCount(), 0)
+            r->expectInt("a missing object array defaults to []",
+                         e->memberCount(), 0)
+        }
+        ELSE {
+            r->fail("missing array", "a missing array key should not be fatal")
+        }
+    }
+}

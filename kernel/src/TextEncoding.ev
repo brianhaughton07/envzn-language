@@ -1,0 +1,100 @@
+/*
+ TextEncoding.ev — a String's code points as UTF-8, through the kernel's one encoder.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+// C text to a String's code points, at the C boundary (EV_cstr.h): how long a C
+// string is, and one decode for each way C text arrives — a C string, or counted
+// bytes — through the kernel's C UTF-8 engine, the same calls the LLVM build makes
+// (Brian, 2026-11-19).
+FOREIGN BIND ev_cstr_len(UNSAFE.HANDLE s) RETURNS int64
+FOREIGN BIND ev_cstr_to_utf32(UNSAFE.HANDLE s, LOAD char32[] dst, C.size_t dstcap) RETURNS (C.ssize_t count)
+FOREIGN BIND ev_bytes_to_utf32(UNSAFE.HANDLE p, int64 n, LOAD char32[] dst, C.size_t dstcap) RETURNS (C.ssize_t count)
+
+/// TextEncoding — the String side of UTF-8 encoding (Brian, 2026-10-22).
+///
+/// `UTFCodec` holds the one UTF-8 encoder, over `char32[]`. It orders before
+/// `String` in the kernel's C++ and cannot name it, and a String's code points
+/// are kernel-internal, so code outside the kernel (a JSON writer, a builder)
+/// reaches the encoder here. Nothing is allocated: the String's storage is
+/// handed to the encoder as it is. An empty `dst` is filled by the C engine
+/// (`UTFCodec.fillUTF8`); a non-empty one is appended to by the kernel encoder.
+NAMESPACE TextEncoding {
+
+    /// Append the UTF-8 of `s`'s code points `[off, off + n)` to `dst`.
+    /// The window is bounds-checked; a String's code points are always
+    /// Unicode scalars, so this cannot fail.
+    METHOD appendUTF8(MUTABLE REFERENCE binary[] dst, REFERENCE String s, int64 off, int64 n) {
+        // A whole String into an empty buffer: if no code point is above 127 (one OR
+        // over them, which vectorizes), the bytes ARE the code points, and one bulk
+        // narrowing copy writes them. Not an encoding of its own: ASCII is the case
+        // where UTF-8 is the identity.
+        IF (off == 0) AND (n == s->length()) AND (dst.length == 0) THEN {
+            uint32 seen = 0
+            FOR i = 0 UNTIL n {
+                seen = seen BOR (s.data[i] INTO uint32)
+            }
+            IF seen < 128 THEN {
+                // A narrowing has no total conversion (convertFrom is the widening
+                // one), so the copy is written here: every unit is below 128.
+                $? = dst->reserveExact(n)
+                FOR i = 0 UNTIL n {
+                    uint32 unit = s.data[i] INTO uint32
+                    IF unit AS binary THEN {
+                        binary octet = $RETURNED
+                        dst[dst.length] = octet
+                    }
+                }
+                RETURN
+            }
+        }
+        // Anything else into an empty buffer: the C engine fills it. A String's code points
+        // are scalars and the window is checked, so this cannot fail.
+        IF dst.length == 0 THEN {
+            $? = UTFCodec.fillUTF8(dst, s.data, off, n)
+            RETURN
+        }
+        UTFCodec.appendUTF8(dst, s.data, off, n)
+    }
+
+    /// The String a C string's UTF-8 spells: a FOREIGN result, a `main` argument.
+    /// A null pointer is the empty String. Bytes that are not UTF-8 give the empty
+    /// String too, as the decoder reports them.
+    METHOD stringFromCString(UNSAFE.HANDLE s) RETURNS String {
+        int64 n = 0
+        UNSAFE {
+            n = FOREIGN::ev_cstr_len(s)
+        }
+        // never more code points than bytes; a -1 (not UTF-8) leaves `cps` empty (I.N (h.iii))
+        char32[] cps := CREATE(n)
+        UNSAFE {
+            $? = FOREIGN::ev_cstr_to_utf32(s, cps, n)
+        }
+        String out := CREATE String(cps)
+        RETURN (out)
+    }
+
+    /// The String of the `n` UTF-8 bytes at `p`, which is C memory the caller keeps.
+    METHOD stringFromBytes(UNSAFE.HANDLE p, int64 n) RETURNS String {
+        char32[] cps := CREATE(n)
+        UNSAFE {
+            $? = FOREIGN::ev_bytes_to_utf32(p, n, cps, n)
+        }
+        String out := CREATE String(cps)
+        RETURN (out)
+    }
+
+    /// The UTF-8 of `s`. A String's code points are scalars, so this cannot fail.
+    METHOD utf8Of(REFERENCE String s) RETURNS char8[] {
+        char8[] bytes := CREATE()
+        IF UTFCodec.encodeToUTF8(s.data) THEN {
+            bytes := $RETURNED
+        }
+        RETURN (bytes)
+    }
+}

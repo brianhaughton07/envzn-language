@@ -1,0 +1,642 @@
+/*
+ RedBlackTreeDictionary.ev — an ORDERED Dictionary[K, V, H] backed by a
+ left-leaning red-black tree (Sedgewick LLRB), ARENA form. Guaranteed O(log n)
+ lookup / insert / remove; iteration yields keys in `Comparable` order.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// An ORDERED Dictionary[K, V, H] backed by a left-leaning red-black tree (Sedgewick LLRB), ARENA form. Guaranteed O(log n) lookup / insert / remove; iteration yields keys in `Comparable` order.
+///
+/// ── Phase-4 arena rewrite (2026-06-24) ────────────────────────────────────────
+/// Nodes live inline in ONE `RBNode[K, V][] arena` value-array; child links are
+/// int64 arena indices (-1 = null), not owning handles. The owning-handle design's
+/// per-node heap allocation (one `_ev_unique<RBNode>` per key) collapses to a
+/// single growable array. `rootIdx` is a plain int64 (no RBRoot holder — index
+/// assignment can't trip the move-out/EMPTY-consume rules that forced the holder).
+/// A free-list (`freeHead`, threaded through a dead slot's `left`) reclaims slots
+/// on delete. The iterator walks an explicit index stack (O(n) total), retiring
+/// the subSize/nthKeyRef rank machinery.
+///
+/// THE ARENA DISCIPLINE (load-bearing — proved by kernel_probe/rbArenaProbe):
+/// appending a node (alloc) can REALLOCATE the arena and dangle any live
+/// reference into it. So: indices are stable, references are NOT. Every node
+/// access is wrapped in a tiny index-helper (`leftOf`, `setLeftAt`, …) that binds
+/// a fresh `=@ .arena[i]`, touches the node, and drops the ref before returning —
+/// so no reference is ever held across an alloc()/insertNode() that might grow the
+/// arena. Insert allocs exactly one leaf at the bottom of the recursion; delete
+/// never allocs (only frees), so the delete path is realloc-free.
+///
+/// (The helpers also sidestep a parser limitation: a bare `{ … }` block whose
+/// first statement declares a comma-bearing type — `REFERENCE RBNode[K, V] n` — is
+/// misparsed as a set literal. Encapsulating each bind in a method avoids the bare
+/// block entirely and reads better.)
+///
+/// K must additionally be Comparable (the tree orders by key). The hasher type H
+/// is part of the Dictionary interface but UNUSED here — an ordered tree compares
+/// keys, it does not hash — so no hasher is ever constructed (H bound satisfied
+/// vacuously). Comparison goes through the `WHEN K IMPLEMENTS Comparable[K]` split
+/// (the SortedList idiom): the compiler lowers built-in Comparable (primitives,
+/// String) under that guard; a bare `a->isLessThan(b)` emits a literal method
+/// clang rejects for primitives.
+TEMPLATE: GIVEN TYPES K, V, H;
+            K IS (Cloneable AND Hashable AND Equatable[K] AND Comparable[K]), 
+                  PRIMITIVE(EXCEPT opaque,boolean,complex);
+            V IS (Cloneable AND Equatable[V]), PRIMITIVE (EXCEPT opaque, boolean);
+            H IS Hasher OF K:
+HIDDEN CLASS RedBlackTreeDictionary[K, V, H] IMPLEMENTS Dictionary[K, V, H] {
+
+    // All nodes, inline and contiguous. Children link by index into this array.
+    INTERNAL RBNode[K, V][] arena
+    // Tree root (-1 = empty). A plain int64 — freely assignable, no holder.
+    int64 rootIdx
+    int64 count
+    // Head of the free-list of reclaimed slots (-1 = none); a dead slot's
+    // `left` field holds the next free index.
+    int64 freeHead
+
+    INIT() {
+        .rootIdx = -1
+        .count = 0
+        .freeHead = -1
+    }
+    INIT(Hasher OF K h) {
+        .rootIdx = -1
+        .count = 0
+        .freeHead = -1
+    }
+    INIT(GrowthHint hint, int64 initialCapacity) {
+        .rootIdx = -1
+        .count = 0
+        .freeHead = -1
+    }
+    INIT(Hasher OF K h, GrowthHint hint, int64 initialCapacity) {
+        .rootIdx = -1
+        .count = 0
+        .freeHead = -1
+    }
+
+    CLEANUP { }
+
+    // ── clone helpers ──
+    PRIVATE METHOD cloneKey(REFERENCE K key) RETURNS K {
+        RETURN (DUPLICATE key)
+    }
+    PRIVATE METHOD cloneValue(REFERENCE V value) RETURNS V {
+        RETURN (DUPLICATE value)
+    }
+    PRIVATE METHOD cloneKeyAt(int64 idx) RETURNS K {
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (DUPLICATE n.key)
+    }
+    PRIVATE METHOD cloneValueAt(int64 idx) RETURNS V {
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (DUPLICATE n.value)
+    }
+
+    // ── index-helper accessors (each binds a fresh ref, touches the node, and
+    // drops the ref — never held across an alloc). An empty / -1 child is black. ──
+    PRIVATE METHOD leftOf(int64 idx) RETURNS int64 {
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (n->getLeft())
+    }
+    PRIVATE METHOD rightOf(int64 idx) RETURNS int64 {
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (n->getRight())
+    }
+    PRIVATE METHOD nodeRed(int64 idx) RETURNS boolean {
+        IF idx == -1 THEN { RETURN (FALSE) }
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (n->isRedNode())
+    }
+    PRIVATE MODIFY METHOD setLeftAt(int64 idx, int64 child) {
+        MUTABLE REFERENCE RBNode[K, V] n =@ .arena[idx]
+        n->setLeft(child)
+    }
+    PRIVATE MODIFY METHOD setRightAt(int64 idx, int64 child) {
+        MUTABLE REFERENCE RBNode[K, V] n =@ .arena[idx]
+        n->setRight(child)
+    }
+    PRIVATE MODIFY METHOD setRedAt(int64 idx, boolean red) {
+        MUTABLE REFERENCE RBNode[K, V] n =@ .arena[idx]
+        n->setRed(red)
+    }
+    PRIVATE MODIFY METHOD setKeyAt(int64 idx, K key) {
+        MUTABLE REFERENCE RBNode[K, V] n =@ .arena[idx]
+        n->setKey(key)
+    }
+    PRIVATE MODIFY METHOD setValueAt(int64 idx, V value) {
+        MUTABLE REFERENCE RBNode[K, V] n =@ .arena[idx]
+        n->setValue(value)
+    }
+    // key(idx) < key  ?
+    PRIVATE METHOD nodeKeyLessThanKey(int64 idx, REFERENCE K key) RETURNS boolean {
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (lessThan(n.key, key))
+    }
+    // key < key(idx)  ?
+    PRIVATE METHOD keyLessThanNodeKey(REFERENCE K key, int64 idx) RETURNS boolean {
+        REFERENCE RBNode[K, V] n =@ .arena[idx]
+        RETURN (lessThan(key, n.key))
+    }
+
+    // child-redness shorthands (used by the LLRB fix-ups)
+    PRIVATE METHOD leftRed(int64 h) RETURNS boolean {
+        RETURN (nodeRed(leftOf(h)))
+    }
+    PRIVATE METHOD rightRed(int64 h) RETURNS boolean {
+        RETURN (nodeRed(rightOf(h)))
+    }
+    PRIVATE METHOD leftLeftRed(int64 h) RETURNS boolean {
+        int64 l = leftOf(h)
+        IF l == -1 THEN { RETURN (FALSE) }
+        RETURN (nodeRed(leftOf(l)))
+    }
+    PRIVATE METHOD rightLeftRed(int64 h) RETURNS boolean {
+        int64 r = rightOf(h)
+        IF r == -1 THEN { RETURN (FALSE) }
+        RETURN (nodeRed(leftOf(r)))
+    }
+
+    // ── arena allocation / reclamation ──
+    // Allocate a node, reusing a free-listed slot if any, else extending the
+    // arena at the HWM (which MAY relocate — callers hold no ref across this).
+    PRIVATE MODIFY METHOD alloc(K key, V value) RETURNS int64 {
+        RBNode[K, V] fresh := CREATE RBNode[K, V](key, value)
+        IF .freeHead != -1 THEN {
+            int64 idx = .freeHead
+            int64 nextFree = leftOf(idx)     // dead slot's `left` = next-free link
+            .freeHead = nextFree
+            .arena[idx] := fresh
+            RETURN (idx)
+        }
+        int64 at = .arena.length
+        .arena[at] := fresh
+        RETURN (at)
+    }
+
+    // Return a node's slot to the free-list (its `left` becomes the next-free
+    // link). Its key and value are dropped here, not when the slot is reused: a
+    // removed entry that borrows must not outlive its remove (I.I.v(e)).
+    PRIVATE MODIFY METHOD freeSlot(int64 idx) {
+        MUTABLE REFERENCE RBNode[K, V] n =@ .arena[idx]
+        n->vacate()
+        setLeftAt(idx, .freeHead)
+        .freeHead = idx
+    }
+
+    // ── key ordering (WHEN-Comparable split, centralised) ──
+    PRIVATE METHOD lessThan(REFERENCE K a, REFERENCE K b) RETURNS boolean {
+        WHEN K IMPLEMENTS Comparable[K] {
+            RETURN (a->isLessThan(b))
+        }
+        ELSE {
+            RETURN (a < b)
+        }
+    }
+
+    // ── LLRB rotations / colour flip (operate on arena indices; no alloc, so
+    // the arena does not move and indices stay valid throughout) ──
+    PRIVATE MODIFY METHOD rotateLeft(int64 hIdx) RETURNS int64 {
+        int64 xIdx = rightOf(hIdx)
+        boolean hRed = nodeRed(hIdx)
+        setRightAt(hIdx, leftOf(xIdx))
+        setRedAt(hIdx, TRUE)
+        setRedAt(xIdx, hRed)
+        setLeftAt(xIdx, hIdx)
+        RETURN (xIdx)
+    }
+    PRIVATE MODIFY METHOD rotateRight(int64 hIdx) RETURNS int64 {
+        int64 xIdx = leftOf(hIdx)
+        boolean hRed = nodeRed(hIdx)
+        setLeftAt(hIdx, rightOf(xIdx))
+        setRedAt(hIdx, TRUE)
+        setRedAt(xIdx, hRed)
+        setRightAt(xIdx, hIdx)
+        RETURN (xIdx)
+    }
+    // Flip h and both children's colours in place.
+    PRIVATE MODIFY METHOD flip(int64 hIdx) {
+        setRedAt(hIdx, NOT nodeRed(hIdx))
+        int64 l = leftOf(hIdx)
+        int64 r = rightOf(hIdx)
+        IF l != -1 THEN { setRedAt(l, NOT nodeRed(l)) }
+        IF r != -1 THEN { setRedAt(r, NOT nodeRed(r)) }
+    }
+
+    // ── LLRB fix-up: restore left-leaning + no-double-red on a subtree root,
+    // returning the (possibly new) root index. Shared by insert and delete. ──
+    PRIVATE MODIFY METHOD fixUp(int64 hIdx) RETURNS int64 {
+        int64 h = hIdx
+        IF rightRed(h) AND (NOT leftRed(h)) THEN {
+            h = rotateLeft(h)
+        }
+        IF leftRed(h) THEN {
+            IF leftLeftRed(h) THEN {
+                h = rotateRight(h)
+            }
+        }
+        IF leftRed(h) AND rightRed(h) THEN {
+            flip(h)
+        }
+        RETURN (h)
+    }
+
+    // ── recursive insert (key/value owned, moved in) ──
+    PRIVATE MODIFY METHOD insertNode(int64 hIdx, K key, V value) RETURNS int64 {
+        IF hIdx == -1 THEN {
+            int64 fresh = alloc(key, value)
+            RETURN (fresh)
+        }
+        boolean goLeft = keyLessThanNodeKey(key, hIdx)
+        boolean goRight = FALSE
+        IF NOT goLeft THEN {
+            goRight = nodeKeyLessThanKey(hIdx, key)
+        }
+        IF goLeft THEN {
+            int64 nl = insertNode(leftOf(hIdx), key, value)   // may relocate .arena
+            setLeftAt(hIdx, nl)                               // index stable; ref fresh
+        }
+        ELSE {
+            IF goRight THEN {
+                int64 nr = insertNode(rightOf(hIdx), key, value)
+                setRightAt(hIdx, nr)
+            }
+            ELSE {
+                setValueAt(hIdx, value)
+            }
+        }
+        RETURN (fixUp(hIdx))
+    }
+
+    MODIFY METHOD insert(K key, V value) RETURNS STATUS {
+        boolean existed = contains(key)
+        int64 newRoot = insertNode(.rootIdx, key, value)
+        .rootIdx = newRoot
+        IF .rootIdx != -1 THEN {
+            setRedAt(.rootIdx, FALSE)
+        }
+        IF NOT existed THEN {
+            .count = .count + 1
+        }
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD insertCopy(REFERENCE K key, REFERENCE V value) RETURNS STATUS {
+        K keyCopy := cloneKey(key)
+        V copied := cloneValue(value)
+        RETURN (insert(keyCopy, copied))
+    }
+
+    /// Walk to the node holding `key`; the arena index, or -1 if absent.
+    /// Factored out so remove() can reach the STORED key/value before the
+    /// delete rebalances the tree out from under the index.
+    PRIVATE METHOD findNodeIdx(REFERENCE K key) RETURNS int64 {
+        int64 cur = .rootIdx
+        boolean stop = FALSE
+        WHILE (cur != -1) AND (NOT stop) DO {
+            IF keyLessThanNodeKey(key, cur) THEN {
+                cur = leftOf(cur)
+            }
+            ELSE {
+                IF nodeKeyLessThanKey(cur, key) THEN {
+                    cur = rightOf(cur)
+                }
+                ELSE {
+                    stop = TRUE
+                }
+            }
+        }
+        RETURN (cur)
+    }
+
+    // A reference into the stored value (mirror): propagates the receiver's
+    // mutability through the owned arena node.
+    METHOD lookup(REFERENCE K key) RETURNS (MUTABLE REFERENCE V value | STATUS status) {
+        int64 cur = .rootIdx
+        boolean found = FALSE
+        boolean stop = FALSE
+        WHILE (cur != -1) AND (NOT stop) DO {
+            IF keyLessThanNodeKey(key, cur) THEN {
+                cur = leftOf(cur)
+            }
+            ELSE {
+                IF nodeKeyLessThanKey(cur, key) THEN {
+                    cur = rightOf(cur)
+                }
+                ELSE {
+                    found = TRUE
+                    stop = TRUE
+                }
+            }
+        }
+        IF found THEN {
+            MUTABLE REFERENCE RBNode[K, V] n =@ .arena[cur]
+            value =@ n.value
+            RETURN (value)
+        }
+        status = FAILURE("RedBlackTreeDictionary.lookup: key not found")
+        RETURN (status)
+    }
+
+    /// Dictionary.lookupFast — the same descent as `lookup`, without the
+    /// STATUS that `lookup` must allocate on a miss.
+    METHOD lookupFast(REFERENCE K key) RETURNS (boolean found, V value) {
+        int64 cur = .rootIdx
+        boolean hit = FALSE
+        boolean stop = FALSE
+        WHILE (cur != -1) AND (NOT stop) DO {
+            IF keyLessThanNodeKey(key, cur) THEN {
+                cur = leftOf(cur)
+            }
+            ELSE {
+                IF nodeKeyLessThanKey(cur, key) THEN {
+                    cur = rightOf(cur)
+                }
+                ELSE {
+                    hit = TRUE
+                    stop = TRUE
+                }
+            }
+        }
+        IF hit THEN {
+            // A plain REFERENCE, not MUTABLE: `lookupFast` returns V by value,
+            // so the receiver is const and a mutable borrow of the arena cell
+            // will not bind.
+            REFERENCE RBNode[K, V] n =@ .arena[cur]
+            found = TRUE
+            value := DUPLICATE n.value
+            RETURN (found, value)
+        }
+        found = FALSE
+        // A BARE DECLARATION, not `value = 0`. The slot is V — a type parameter
+        // — so a literal there has no type for the analyzer to stamp and lands
+        // on `literal.default_type`'s fallback census. `V zero` is the kernel's
+        // existing idiom for exactly this (ShallowDictionary.operator[]): it
+        // says "the type's default" without naming a value, and it works for a
+        // class V and a primitive V alike, so the WHEN split is unnecessary too.
+        // `found` is the only valid discriminator on a miss regardless.
+        V zero
+        RETURN (found, zero)
+    }
+
+    // ── LLRB delete (Sedgewick): push a red link down the search path so the
+    // node removed is always red (a 3-/4-node), keeping the tree balanced.
+    // Delete never allocs (only frees), so the arena does not move here. ──
+
+    // Borrow a red link from the right sibling so h.left becomes a 3-node.
+    PRIVATE MODIFY METHOD moveRedLeft(int64 hIdx) RETURNS int64 {
+        int64 h = hIdx
+        flip(h)
+        IF rightLeftRed(h) THEN {
+            int64 nr = rotateRight(rightOf(h))
+            setRightAt(h, nr)
+            h = rotateLeft(h)
+            flip(h)
+        }
+        RETURN (h)
+    }
+
+    // Borrow a red link from the left sibling so h.right becomes a 3-node.
+    PRIVATE MODIFY METHOD moveRedRight(int64 hIdx) RETURNS int64 {
+        int64 h = hIdx
+        flip(h)
+        IF leftLeftRed(h) THEN {
+            h = rotateRight(h)
+            flip(h)
+        }
+        RETURN (h)
+    }
+
+    // Delete the minimum node of a subtree; returns the new subtree root index.
+    PRIVATE MODIFY METHOD deleteMin(int64 hIdx) RETURNS int64 {
+        IF leftOf(hIdx) == -1 THEN {
+            freeSlot(hIdx)            // hIdx is the min — reclaim it
+            RETURN (-1)
+        }
+        int64 h = hIdx
+        IF (NOT leftRed(h)) AND (NOT leftLeftRed(h)) THEN {
+            h = moveRedLeft(h)
+        }
+        int64 nl = deleteMin(leftOf(h))
+        setLeftAt(h, nl)
+        RETURN (fixUp(h))
+    }
+
+    // Delete `key` from a subtree known to contain it; returns the new root index.
+    PRIVATE MODIFY METHOD deleteNode(int64 hIdx, REFERENCE K key) RETURNS int64 {
+        int64 h = hIdx
+        IF keyLessThanNodeKey(key, h) THEN {
+            IF (NOT leftRed(h)) AND (NOT leftLeftRed(h)) THEN {
+                h = moveRedLeft(h)
+            }
+            int64 nl = deleteNode(leftOf(h), key)
+            setLeftAt(h, nl)
+        }
+        ELSE {
+            IF leftRed(h) THEN {
+                h = rotateRight(h)
+            }
+            // key == h.key (no smaller) and no right child → reclaim this leaf.
+            IF (NOT nodeKeyLessThanKey(h, key)) AND (rightOf(h) == -1) THEN {
+                freeSlot(h)
+                RETURN (-1)
+            }
+            IF (NOT rightRed(h)) AND (NOT rightLeftRed(h)) THEN {
+                h = moveRedRight(h)
+            }
+            IF NOT nodeKeyLessThanKey(h, key) THEN {
+                // key == h.key with a right child: overwrite h with its in-order
+                // successor (min of right), then delete that min.
+                int64 m = rightOf(h)
+                WHILE leftOf(m) != -1 DO { m = leftOf(m) }
+                K mk := cloneKeyAt(m)
+                V mv := cloneValueAt(m)
+                setKeyAt(h, mk)
+                setValueAt(h, mv)
+                int64 nr = deleteMin(rightOf(h))
+                setRightAt(h, nr)
+            }
+            ELSE {
+                int64 nr = deleteNode(rightOf(h), key)
+                setRightAt(h, nr)
+            }
+        }
+        RETURN (fixUp(h))
+    }
+
+    /// Remove — hands back the STORED key and value (not the probe key, which
+    /// is what the old key-only remove returned).
+    ///
+    /// Like the SoA dictionaries and unlike ChainedHashDictionary, the halves
+    /// are cloned rather than moved: the arena node is reached by index and a
+    /// subscript read clones by rule (stmt_assign.py:149), and the LLRB delete
+    /// rebalances the tree, so the node cannot simply be evicted first. Census
+    /// pins this at one DUPLICATE per half.
+    MODIFY METHOD remove(REFERENCE K key) RETURNS (K removedKey, V removedValue | STATUS status) {
+        int64 idx = findNodeIdx(key)
+        IF idx == -1 THEN {
+            status = FAILURE("RedBlackTreeDictionary.remove: key not found")
+            RETURN (status)
+        }
+        removedKey := cloneKeyAt(idx)
+        removedValue := cloneValueAt(idx)
+        // LLRB root setup: if both root children are black, paint the root red so
+        // the first moveRed* has a red link to push down; restored to black after.
+        IF (NOT leftRed(.rootIdx)) AND (NOT rightRed(.rootIdx)) THEN {
+            setRedAt(.rootIdx, TRUE)
+        }
+        int64 newRoot = deleteNode(.rootIdx, key)
+        .rootIdx = newRoot
+        IF .rootIdx != -1 THEN {
+            setRedAt(.rootIdx, FALSE)
+        }
+        .count = .count - 1
+        RETURN (removedKey, removedValue)
+    }
+
+    METHOD contains(REFERENCE K key) RETURNS boolean {
+        int64 cur = .rootIdx
+        boolean found = FALSE
+        WHILE (cur != -1) AND (NOT found) DO {
+            IF keyLessThanNodeKey(key, cur) THEN {
+                cur = leftOf(cur)
+            }
+            ELSE {
+                IF nodeKeyLessThanKey(cur, key) THEN {
+                    cur = rightOf(cur)
+                }
+                ELSE {
+                    found = TRUE
+                }
+            }
+        }
+        RETURN (found)
+    }
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.count == 0)
+    }
+
+    /// Number of key-value pairs currently stored. Read-only, O(1).
+    METHOD size() RETURNS int64 {
+        RETURN (.count)
+    }
+
+    MODIFY METHOD clear() {
+        // Drop the whole arena (its destructor frees every slot's K/V), then
+        // reset to empty. Moving a fresh empty array into the field releases the old.
+        RBNode[K, V][] fresh
+        .arena := fresh
+        .rootIdx = -1
+        .count = 0
+        .freeHead = -1
+    }
+
+    // In-order key collection via an explicit index stack (O(n) total — the same
+    // walk the iterator performs). Each key is cloned into the caller's list.
+    METHOD keys() RETURNS LinkedList[K] {
+        LinkedList[K] result := CREATE LinkedList[K]()
+        int64[] stack
+        int64 sp = 0
+        int64 cur = .rootIdx
+        WHILE (sp > 0) OR (cur != -1) DO {
+            WHILE cur != -1 DO {
+                stack[sp] = cur
+                sp = sp + 1
+                cur = leftOf(cur)
+            }
+            sp = sp - 1
+            int64 top = stack[sp]
+            K kc := cloneKeyAt(top)
+            $? := result->append(kc)
+            cur = rightOf(top)
+        }
+        RETURN (result)
+    }
+
+    METHOD iterator() RETURNS ReferenceIterator OF K {
+        RedBlackTreeDictionaryIterator[K, V] it := CREATE RedBlackTreeDictionaryIterator[K, V](.arena, .rootIdx, .count)
+        RETURN (it)
+    }
+
+    METHOD clone() RETURNS Dictionary[K, V, H] {
+        Dictionary[K, V, H] result := CREATE RedBlackTreeDictionary[K, V, H]()
+        int64[] stack
+        int64 sp = 0
+        int64 cur = .rootIdx
+        WHILE (sp > 0) OR (cur != -1) DO {
+            WHILE cur != -1 DO {
+                stack[sp] = cur
+                sp = sp + 1
+                cur = leftOf(cur)
+            }
+            sp = sp - 1
+            int64 top = stack[sp]
+            K kc := cloneKeyAt(top)
+            V vc := cloneValueAt(top)
+            $? := result->insert(kc, vc)
+            cur = rightOf(top)
+        }
+        RETURN (result)
+    }
+
+    /// for Equatable Interface
+    /// Dictionary is equal if all keys between the two dictionaries are equal
+    /// Two dictionaries are equal when they hold the SAME ASSOCIATIONS: the same
+    /// keys, each mapping to an EQUAL VALUE.
+    ///
+    /// Not merely the same KEYSET. That would rank `{a:1}` equal to `{a:2}`, so
+    /// two "equal" dictionaries would answer `lookup(a)` differently and neither
+    /// could stand in for the other — which is the whole point of an equivalence.
+    /// Keys-AND-values is what C++ (`map` and `unordered_map`), Rust, Swift,
+    /// Julia, Python and Java all specify. Keyset equality is a perfectly good
+    /// relation, but it is equality of the DOMAIN rather than of the dictionary,
+    /// and it deserves its own name (`hasSameKeys`) rather than this one.
+    ///
+    /// Equal sizes plus a one-way walk is sufficient: with the counts already
+    /// equal, `other` cannot carry a key this one lacks unless this one also
+    /// carries a key `other` lacks — and the walk would have found that.
+    METHOD equals(REFERENCE Dictionary[K, V, H] other) RETURNS boolean {
+        IF .size() != other->size() THEN {
+            RETURN (FALSE)
+        }
+        // Equal sizes and no entries: two EMPTY dictionaries ARE equal. The
+        // previous form seeded `result = FALSE` and only ever set it TRUE from
+        // inside the loop, so an empty pair passed the size test, never entered
+        // the loop, and was reported UNEQUAL.
+        boolean result = TRUE
+        ReferenceIterator[K] iter := other->iterator()
+        WHILE (iter->next()) DO {
+            REFERENCE K b_key =@ $RETURNED
+            boolean mineFound, V mine := lookupFast(b_key)
+            IF NOT mineFound THEN {
+                result = FALSE
+                BREAK
+            }
+            boolean theirsFound, V theirs := other->lookupFast(b_key)
+            IF NOT theirsFound THEN {
+                result = FALSE
+                BREAK
+            }
+            WHEN V IMPLEMENTS Equatable[V] {
+                IF NOT mine->equals(theirs) THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+            ELSE {
+                IF mine != theirs THEN {
+                    result = FALSE
+                    BREAK
+                }
+            }
+        }
+        RETURN (result)
+    }
+}

@@ -1,0 +1,87 @@
+// ModuleWorker.ev — the body of one build task.
+//
+// Every worker in a wave runs THIS SAME code and differs only in which item it
+// pulls off the work channel. That is not a stylistic choice: a `PARALLEL` body
+// captures the enclosing scope BY REFERENCE, so a loop variable, a per-iteration
+// local and a call argument all read the loop's FINAL value — launching a task
+// per module directly gives every task the same module. Differentiation has to
+// come from a channel, and the channel is what makes the pattern correct rather
+// than a workaround.
+//
+// Two further shapes the language fixes rather than suggests:
+//   * a `PARALLEL` body cannot call an INSTANCE method (E4101, implicit SELF), so
+//     the worker is a separate class reached through an explicit receiver;
+//   * a bare void call is not a statement, so `claim` returns a count and is
+//     called in expression position.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS ModuleWorker {
+    // Set once before the wave launches and never written during it, so every
+    // field here is read-only to every worker. That is the whole concurrency
+    // argument: the only mutable state a task touches is the two channels, which
+    // are the kernel's to synchronise.
+    INTERNAL String[] folders
+    INTERNAL String[] names
+    INTERNAL boolean[] stages
+    INTERNAL String compilerSetting
+    INTERNAL String selfPath
+    INTERNAL boolean optimize
+    INTERNAL boolean release
+    INTERNAL boolean force
+    INTERNAL boolean noInline
+    INTERNAL boolean quiet
+    INTERNAL String emit
+
+    INIT(REFERENCE String compilerSetting, REFERENCE String selfPath, boolean optimize, boolean release, boolean force,
+         boolean noInline, REFERENCE String emit, boolean quiet) {
+        .compilerSetting := DUPLICATE compilerSetting
+        .selfPath := DUPLICATE selfPath
+        .optimize = optimize
+        .release = release
+        .force = force
+        .noInline = noInline
+        .emit := DUPLICATE emit
+        .quiet = quiet
+    }
+
+    MODIFY METHOD addItem(REFERENCE String folder, REFERENCE String name, boolean stage) {
+        .folders[.folders.length] := folder->clone()
+        .names[.names.length] := name->clone()
+        .stages[.stages.length] = stage
+    }
+
+    METHOD itemCount() RETURNS int64 { RETURN (.folders.length) }
+
+    /// Pull items until the work channel closes, building each one.
+    ///
+    /// Returns how many it took, which the caller discards — the value exists so
+    /// the call has a value to bind, because a bare void call is not a statement
+    /// and a `PARALLEL` body can hold nothing else.
+    METHOD claim(MUTABLE REFERENCE Channel[int64] work, MUTABLE REFERENCE Channel[BuildOutcome] out) RETURNS int64 {
+        int64 taken = 0
+        WHILE work->receive() DO {
+            int64 i := $=
+            // A Builder PER ITEM, not per worker: it carries the last build's
+            // captured output in fields, and reusing one across items would let a
+            // failed module's stderr be reported under the next module's name.
+            Builder b := CREATE(.compilerSetting, .selfPath)
+            b->setForce(.force)
+            b->setNoInline(.noInline)
+            b->setEmit(.emit)
+            b->setQuiet(.quiet)
+            int32 rc = 0
+            rc = b->buildDev(.folders[i], .stages[i], .optimize, .release)
+            String[] steps := b->stepLines()
+            BuildOutcome o := CREATE(i, .names[i], rc,
+                                     b.lastCompilerOut, b.lastCompilerErr, b.lastMessage, steps)
+            $? := out->send(o)
+            taken = taken + 1
+        }
+        RETURN (taken)
+    }
+}

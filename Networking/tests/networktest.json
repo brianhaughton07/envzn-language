@@ -1,0 +1,27 @@
+{
+  "name": "networktest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "networktest::Main::start",
+  "dependencies": [
+    {
+      "name": "Networking",
+      "path": "../"
+    },
+    {
+      "name": "evTest",
+      "path": "../../evTest"
+    }
+  ],
+  "_TEMP_REMOVE": "THROWAWAY — duplicates Networking's OpenSSL buildFlags so this consumer compiles/links until transitive propagation lands (compiler reads lib/Networking.json's buildFlags+foreign for deps). Tracked in the compiler_development queue. DELETE this field and the buildFlags below once that ships.",
+  "buildFlags": {
+    "compiler": [
+      "-I${OPENSSL_PREFIX}/include"
+    ],
+    "linker": [
+      "-L${OPENSSL_PREFIX}/lib",
+      "-lssl",
+      "-lcrypto"
+    ]
+  }
+}

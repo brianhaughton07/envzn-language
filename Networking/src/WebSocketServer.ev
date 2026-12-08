@@ -1,0 +1,28 @@
+// WebSocketServer.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A plain-TCP WebSocket server (design §5.1, §7.2): every connection is
+// served by a fresh WebSocketProtocol over its own clone of the handler
+// factory and the options.
+CLASS WebSocketServer EXTENDS Server {
+    PRIVATE WebSocketHandlerFactory factory
+    PRIVATE WebSocketOptions options
+
+    INIT(WebSocketHandlerFactory f, WebSocketOptions o) {
+        SUPER(CREATE PlainTransport())
+        .factory := f
+        .options := o
+    }
+
+    // Accept thread: a WebSocketProtocol over this connection's own clone of
+    // the factory and options; the factory's SHARED state is shared, not copied.
+    PROTECTED METHOD newProtocol() RETURNS Protocol {
+        Protocol p := CREATE WebSocketProtocol(.factory->clone(), .options->clone())
+        RETURN (p)
+    }
+}

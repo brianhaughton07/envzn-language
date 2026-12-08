@@ -1,0 +1,230 @@
+// Row.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Row.ev — a lightweight, read-only VIEW of one row of a frame (DESIGN §6). It
+// borrows the frame's column set and pins a row index; it owns nothing and is
+// valid only for the call it is handed to (a `withColumn` row lambda, or a
+// `FOR row IN frame` body). `text(name)` reads a cell as a String (any dtype),
+// `isBlank(name)` is the whitespace-aware null test, `emptyCount()` counts the
+// row's null-or-blank cells.
+//
+// The view holds a `REFERENCE IColumn[]` — the frame passes its own `.columns`
+// field (self-rooted, never `SELF`), so the borrow is ownership-reachable from
+// the live frame and lowers to a plain pointer at no cost.
+MODULE Data
+
+CLASS Row {
+    PRIVATE REFERENCE IColumn[] cols
+    PRIVATE int64 index
+
+    /// Pin row `i` of the column set `columns` (a frame's `.columns`). The
+    /// plain `IColumn[]` param lowers to a const reference (the `ArrayIterator`
+    /// convention); `.cols` is a non-owning bind, never an owning copy.
+    INIT(REFERENCE IColumn[] columns, int64 i) {
+        .cols =@ columns
+        .index = i
+    }
+
+    /// Reposition this view to row `i` — module-internal iterator plumbing so
+    /// `RowIterator` can reuse one Row across the walk (the view stays
+    /// read-only w.r.t. the frame's data). Not part of the public surface.
+    INTERNAL MODIFY METHOD atRow(int64 i) {
+        .index = i
+    }
+
+    /// The column index for `colName`, or -1.
+    PRIVATE METHOD find(REFERENCE String colName) RETURNS int64 {
+        int64 j = 0
+        WHILE j < .cols.length DO {
+            REFERENCE IColumn c =@ .cols[j]
+            String cn := c->name()
+            IF cn->equals(colName) THEN {
+                RETURN (j)
+            }
+            j = j + 1
+        }
+        RETURN (-1)
+    }
+
+    /// This row's cell in column `colName`, as a String (any dtype). A numeric
+    /// cell reads as its source text when present (byte-exact), else its
+    /// canonical form; a null cell reads as "". A missing column PANICs.
+    METHOD text(REFERENCE String colName) RETURNS String {
+        int64 idx = find(colName)
+        IF idx < 0 THEN {
+            PANIC DataError(("row: column not found: \"$1\"")->format(colName))
+        }
+        REFERENCE IColumn c =@ .cols[idx]
+        WHEN c IS TextColumn {
+            IF c->isNull(.index) THEN {
+                String empty := ""
+                RETURN (empty)
+            }
+            RETURN (c->get(.index))
+        }
+        ELSE {
+            WHEN c IS NumberColumn {
+                IF c->isNull(.index) THEN {
+                    String empty := ""
+                    RETURN (empty)
+                }
+                IF c->hasSourceText() THEN {
+                    RETURN (c->sourceTextAt(.index))
+                }
+                number v := c->get(.index)
+                RETURN (v INTO String)
+            }
+            ELSE {
+                WHEN c IS BoolColumn {
+                    IF c->isNull(.index) THEN {
+                        String empty := ""
+                        RETURN (empty)
+                    }
+                    IF c->hasSourceText() THEN {
+                        RETURN (c->sourceTextAt(.index))
+                    }
+                    IF c->get(.index) THEN {
+                        String yes := "true"
+                        RETURN (yes)
+                    }
+                    String no := "false"
+                    RETURN (no)
+                }
+                ELSE {
+                    WHEN c IS DecimalColumn {
+                        IF c->isNull(.index) THEN {
+                            String empty := ""
+                            RETURN (empty)
+                        }
+                        IF c->hasSourceText() THEN {
+                            RETURN (c->sourceTextAt(.index))
+                        }
+                        RETURN (c->canonicalTextAt(.index))
+                    }
+                    ELSE {
+                        WHEN c IS TemporalColumn {
+                            IF c->isNull(.index) THEN {
+                                String empty := ""
+                                RETURN (empty)
+                            }
+                            IF c->hasSourceText() THEN {
+                                RETURN (c->sourceTextAt(.index))
+                            }
+                            RETURN (c->canonicalTextAt(.index))
+                        }
+                        ELSE {
+                            String empty := ""
+                            RETURN (empty)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cell of a `BoolColumn` — FALSE when null (check `isBlank` first when
+    /// the distinction matters). PANICs if the column is missing or not boolean.
+    METHOD bool(REFERENCE String colName) RETURNS boolean {
+        int64 idx = find(colName)
+        IF idx < 0 THEN {
+            PANIC DataError(("row: column not found: \"$1\"")->format(colName))
+        }
+        REFERENCE IColumn c =@ .cols[idx]
+        WHEN c IS BoolColumn {
+            IF c->isNull(.index) THEN {
+                RETURN (FALSE)
+            }
+            RETURN (c->get(.index))
+        }
+        ELSE {
+            PANIC DataError(("row: column \"$1\" is not a boolean column")->format(colName))
+        }
+    }
+
+    /// The cell of a `DecimalColumn` — 0 when null. PANICs if missing / not decimal.
+    METHOD decimal(REFERENCE String colName) RETURNS decimal128 {
+        int64 idx = find(colName)
+        IF idx < 0 THEN {
+            PANIC DataError(("row: column not found: \"$1\"")->format(colName))
+        }
+        REFERENCE IColumn c =@ .cols[idx]
+        WHEN c IS DecimalColumn {
+            IF c->isNull(.index) THEN {
+                decimal128 zero = 0
+                RETURN (zero)
+            }
+            RETURN (c->get(.index))
+        }
+        ELSE {
+            PANIC DataError(("row: column \"$1\" is not a decimal column")->format(colName))
+        }
+    }
+
+    /// The cell of a `TemporalColumn` as a UTC-instant `DateTime` (DATE → midnight
+    /// UTC; not for TIME) — the epoch when null. PANICs if missing / not temporal.
+    METHOD dateTime(REFERENCE String colName) RETURNS DateTime {
+        int64 idx = find(colName)
+        IF idx < 0 THEN {
+            PANIC DataError(("row: column not found: \"$1\"")->format(colName))
+        }
+        REFERENCE IColumn c =@ .cols[idx]
+        WHEN c IS TemporalColumn {
+            IF c->isNull(.index) THEN {
+                DateTime epoch := CREATE DateTime(0)
+                RETURN (epoch)
+            }
+            RETURN (c->getDateTime(.index))
+        }
+        ELSE {
+            PANIC DataError(("row: column \"$1\" is not a temporal column")->format(colName))
+        }
+    }
+
+    /// The cell of a TIME `TemporalColumn` — zero when null. PANICs if missing /
+    /// not temporal (and, by the column's own contract, if the kind is not TIME).
+    METHOD timeOfDay(REFERENCE String colName) RETURNS TimeDuration {
+        int64 idx = find(colName)
+        IF idx < 0 THEN {
+            PANIC DataError(("row: column not found: \"$1\"")->format(colName))
+        }
+        REFERENCE IColumn c =@ .cols[idx]
+        WHEN c IS TemporalColumn {
+            IF c->isNull(.index) THEN {
+                TimeDuration zero := CREATE TimeDuration(0)
+                RETURN (zero)
+            }
+            RETURN (c->getTimeOfDay(.index))
+        }
+        ELSE {
+            PANIC DataError(("row: column \"$1\" is not a temporal column")->format(colName))
+        }
+    }
+
+    /// Whether this row's cell in `colName` is null or whitespace-only. A missing
+    /// column PANICs.
+    METHOD isBlank(REFERENCE String colName) RETURNS boolean {
+        int64 idx = find(colName)
+        IF idx < 0 THEN {
+            PANIC DataError(("row: column not found: \"$1\"")->format(colName))
+        }
+        REFERENCE IColumn c =@ .cols[idx]
+        RETURN (c->isNullOrBlank(.index))
+    }
+
+    /// The number of this row's cells that are null or blank across all columns.
+    METHOD emptyCount() RETURNS int64 {
+        int64 count = 0
+        int64 j = 0
+        WHILE j < .cols.length DO {
+            REFERENCE IColumn c =@ .cols[j]
+            IF c->isNullOrBlank(.index) THEN {
+                count = count + 1
+            }
+            j = j + 1
+        }
+        RETURN (count)
+    }
+}

@@ -1,0 +1,233 @@
+// WebSocketFrameReader.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// RFC 6455 framing as a state machine fed by receiveSome (design §7.2): FIN,
+// RSV (must be 0 — no extensions), opcode, mask bit, the 7/16/64-bit length,
+// the mask key, the payload. The role says which side it reads for: a SERVER
+// reader requires every frame masked, a CLIENT reader refuses any masked
+// frame. Fragments reassemble up to maxMessageBytes; control frames (≤ 125
+// bytes, never fragmented) may arrive between fragments and are delivered as
+// they come. Text must be valid UTF-8.
+//
+// A protocol failure stops the reader and names the close code to send:
+// 1002 (protocol error — wrong masking, RSV set, a bad opcode, a fragmented
+// or oversized control frame, a continuation with nothing to continue), 1007
+// (text that is not UTF-8), 1009 (a message over the limit).
+//
+// Bytes are framed from the front of `raw`: a frame is consumed only when the
+// whole of it has arrived, so a frame split across reads waits for its tail.
+// Events decoded before a failure stay ready to be taken. After a close frame
+// the stream is over and later bytes are ignored.
+CLASS WebSocketFrameReader {
+    PRIVATE WebSocketRole role
+    PRIVATE int64 maxMessageBytes
+    PRIVATE DynamicByteBuffer raw
+    PRIVATE Queue[WebSocketEvent] ready
+    PRIVATE int32 openOpcode            // 1 or 2 while a fragmented message is open; 0 otherwise
+    PRIVATE DynamicByteBuffer fragments // that message's payload so far
+    PRIVATE boolean closeSeen
+    PRIVATE int32 failure
+    PRIVATE String failureText
+
+    INIT(WebSocketRole role, int64 maxMessageBytes) {
+        .role = role
+        .maxMessageBytes = maxMessageBytes
+        .raw := CREATE DynamicByteBuffer()
+        .ready := CREATE Queue[WebSocketEvent]()
+        .openOpcode = 0
+        .fragments := CREATE DynamicByteBuffer()
+        .closeSeen = FALSE
+        .failure = 0
+        .failureText = ""
+    }
+
+    // Takes the next piece of the stream; any number of whole frames, or part of one.
+    MODIFY METHOD feed(REFERENCE ByteBuffer piece) {
+        IF (.failure != 0) OR .closeSeen THEN { RETURN }
+        $? := .raw->append(piece)
+        WHILE ((.failure == 0) AND (NOT .closeSeen)) AND takeFrame() DO { }
+    }
+
+    // TRUE when a message or control frame is ready for takeEvent.
+    METHOD hasEvent() RETURNS boolean {
+        RETURN (.ready->size() > 0)
+    }
+
+    // The oldest ready event; FAILURE when none is ready.
+    MODIFY METHOD takeEvent() RETURNS (WebSocketEvent e | STATUS s) {
+        IF .ready->dequeue() THEN {
+            e := $RETURNED
+            RETURN (e)
+        }
+        s = FAILURE("no event is ready")
+        RETURN (s)
+    }
+
+    // TRUE once the peer broke the protocol; the reader takes nothing more.
+    METHOD hasFailed() RETURNS boolean {
+        RETURN (.failure != 0)
+    }
+
+    // The close code to send once failed (1002 / 1007 / 1009); 0 before.
+    METHOD failureCode() RETURNS int32 {
+        RETURN (.failure)
+    }
+
+    // A one-line reason to send with failureCode() ("RSV bits set", …).
+    METHOD failureReason() RETURNS String {
+        RETURN (.failureText->clone())
+    }
+
+    // ---- the state machine ----------------------------------------------
+
+    // Stops the reader with a close code; FALSE, so a caller can RETURN it.
+    PRIVATE MODIFY METHOD fail(int32 code, REFERENCE String why) RETURNS boolean {
+        .failure = code
+        .failureText := DUPLICATE why
+        RETURN (FALSE)
+    }
+
+    // Consumes one whole frame from the front of raw: TRUE when it did. The
+    // header is judged as soon as it is in, so a frame that can never be
+    // accepted (an oversized message) fails before its payload arrives.
+    PRIVATE MODIFY METHOD takeFrame() RETURNS boolean {
+        int64 have = .raw->size()
+        IF have < 2 THEN { RETURN (FALSE) }
+        binary first = .raw[0]
+        binary second = .raw[1]
+        boolean fin = (first BAND 0x80) == 0x80
+        int32 opcode = (first BAND 0x0F) INTO int32
+        boolean masked = (second BAND 0x80) == 0x80
+        int64 shortLength = (second BAND 0x7F) INTO int64
+        IF NOT headerIsLegal(first, opcode, fin, masked, shortLength) THEN { RETURN (FALSE) }
+        // The extended length (2 or 8 bytes) and the mask key follow the first two bytes.
+        int64 lengthBytes = 0
+        IF shortLength == 126 THEN { lengthBytes = 2 }
+        ELSE IF shortLength == 127 THEN { lengthBytes = 8 }
+        int64 keyAt = 2 + lengthBytes
+        int64 payloadAt = keyAt
+        IF masked THEN { payloadAt = keyAt + 4 }
+        IF have < payloadAt THEN { RETURN (FALSE) }
+        int64 length = shortLength
+        IF lengthBytes > 0 THEN {
+            // A 64-bit length's top bit must be 0 (§5.2); with it clear the sum cannot overflow.
+            IF (lengthBytes == 8) AND ((.raw[2] BAND 0x80) == 0x80) THEN { RETURN (fail(1002, "the frame length's top bit is set")) }
+            length = 0
+            FOR i = 2 UNTIL keyAt { length = (length * 256) + (.raw[i] INTO int64) }
+        }
+        IF (opcode < 8) AND (length > (.maxMessageBytes - .fragments->size())) THEN {
+            RETURN (fail(1009, "the message is larger than the limit"))
+        }
+        IF (have - payloadAt) < length THEN { RETURN (FALSE) }
+        binary[] payload = unmasked(payloadAt, length, masked, keyAt)
+        $? := .raw->dropFirst(payloadAt + length)
+        RETURN (deliverFrame(opcode, fin, payload))
+    }
+
+    // The checks a frame's first two bytes decide: RSV, the opcode, masking
+    // for this role, control-frame shape, and fragment sequencing.
+    PRIVATE MODIFY METHOD headerIsLegal(binary first, int32 opcode, boolean fin, boolean masked, int64 shortLength) RETURNS boolean {
+        IF (first BAND 0x70) != 0x00 THEN { RETURN (fail(1002, "a reserved bit is set")) }
+        boolean control = opcode >= 8
+        boolean known = (opcode <= 2) OR ((opcode >= 8) AND (opcode <= 10))
+        IF NOT known THEN { RETURN (fail(1002, ("opcode $1 is not defined")->format(opcode))) }
+        IF masked AND (.role == WebSocketRole.CLIENT) THEN { RETURN (fail(1002, "a frame from the server is masked")) }
+        IF (NOT masked) AND (.role == WebSocketRole.SERVER) THEN { RETURN (fail(1002, "a frame from the client is not masked")) }
+        IF control AND ((NOT fin) OR (shortLength > 125)) THEN {
+            RETURN (fail(1002, "a control frame is fragmented or longer than 125 bytes"))
+        }
+        IF (opcode == 0) AND (.openOpcode == 0) THEN { RETURN (fail(1002, "a continuation with nothing to continue")) }
+        IF ((opcode == 1) OR (opcode == 2)) AND (.openOpcode != 0) THEN {
+            RETURN (fail(1002, "a new message began inside a fragmented one"))
+        }
+        RETURN (TRUE)
+    }
+
+    // The payload's bytes, the mask key (RFC 6455 §5.3) undone when there is one.
+    PRIVATE METHOD unmasked(int64 at, int64 length, boolean masked, int64 keyAt) RETURNS binary[] {
+        binary[] payload := CREATE(length)
+        IF masked THEN {
+            FOR k = 0 UNTIL length { payload[payload.length] = .raw[at + k] BXOR .raw[keyAt + (k % 4)] }
+        }
+        ELSE {
+            FOR k = 0 UNTIL length { payload[payload.length] = .raw[at + k] }
+        }
+        RETURN (payload)
+    }
+
+    // Turns one frame into an event: a control frame at once, a data frame
+    // when it completes its message. TRUE unless the frame failed the reader.
+    PRIVATE MODIFY METHOD deliverFrame(int32 opcode, boolean fin, REFERENCE binary[] payload) RETURNS boolean {
+        IF opcode == 8 THEN { RETURN (takeClose(payload)) }
+        IF opcode == 9 THEN {
+            $? := .ready->enqueue(CREATE WebSocketEvent(WebSocketEventKind.PING, CREATE ByteBuffer(payload)))
+            RETURN (TRUE)
+        }
+        IF opcode == 10 THEN {
+            $? := .ready->enqueue(CREATE WebSocketEvent(WebSocketEventKind.PONG, CREATE ByteBuffer(payload)))
+            RETURN (TRUE)
+        }
+        // A whole message in one frame skips the reassembly buffer.
+        IF (opcode != 0) AND fin THEN { RETURN (deliverMessage(opcode, CREATE ByteBuffer(payload))) }
+        IF opcode != 0 THEN { .openOpcode = opcode }
+        ByteBuffer part := CREATE ByteBuffer(payload)
+        $? := .fragments->append(part)
+        IF NOT fin THEN { RETURN (TRUE) }
+        int32 whole = .openOpcode
+        .openOpcode = 0
+        ByteBuffer assembled := .fragments->toByteBuffer()
+        $? := .fragments->clear()
+        RETURN (deliverMessage(whole, assembled))
+    }
+
+    // A complete text (1) or binary (2) message; text that is not UTF-8 is 1007.
+    PRIVATE MODIFY METHOD deliverMessage(int32 opcode, ByteBuffer bytes) RETURNS boolean {
+        IF opcode == 2 THEN {
+            $? := .ready->enqueue(CREATE WebSocketEvent(CREATE WebSocketMessage(bytes)))
+            RETURN (TRUE)
+        }
+        IF bytes INTO String THEN {
+            String text := $RETURNED
+            $? := .ready->enqueue(CREATE WebSocketEvent(CREATE WebSocketMessage(text)))
+            RETURN (TRUE)
+        }
+        RETURN (fail(1007, "a text message is not valid UTF-8"))
+    }
+
+    // A close frame: no body is 1005; otherwise a 2-byte code a peer may
+    // send (§7.4) and an optional UTF-8 reason.
+    PRIVATE MODIFY METHOD takeClose(REFERENCE binary[] body) RETURNS boolean {
+        .closeSeen = TRUE
+        IF body.length == 0 THEN {
+            $? := .ready->enqueue(CREATE WebSocketEvent(1005, ""))
+            RETURN (TRUE)
+        }
+        IF body.length == 1 THEN { RETURN (fail(1002, "a close body of one byte")) }
+        int32 code = ((body[0] INTO int32) * 256) + (body[1] INTO int32)
+        IF NOT sendable(code) THEN {
+            RETURN (fail(1002, ("close code $1 may not be sent")->format(code)))
+        }
+        ByteBuffer whole := CREATE ByteBuffer(body)
+        ByteBuffer tail := whole->subBuffer(2, whole->size() - 2)
+        IF tail INTO String THEN {
+            String reason := $RETURNED
+            $? := .ready->enqueue(CREATE WebSocketEvent(code, reason))
+            RETURN (TRUE)
+        }
+        RETURN (fail(1007, "a close reason is not valid UTF-8"))
+    }
+
+    // The codes a close frame may carry (RFC 6455 §7.4): 1000–1003 and
+    // 1007–1014 of the registered ones, and 3000–4999 for libraries and apps.
+    // 1004–1006 and 1015 are never sent; they only describe a missing code.
+    PRIVATE METHOD sendable(int32 code) RETURNS boolean {
+        IF (code >= 1000) AND (code <= 1003) THEN { RETURN (TRUE) }
+        IF (code >= 1007) AND (code <= 1014) THEN { RETURN (TRUE) }
+        RETURN ((code >= 3000) AND (code <= 4999))
+    }
+}

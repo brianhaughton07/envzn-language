@@ -1,0 +1,46 @@
+/*
+ InlineIntHasher.ev — a VALUE CLASS identity hasher for trusted integer keys.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// Identical hash to FastIntHasher (the key widened into uint64, no mixing), but a
+/// VALUE CLASS rather than a regular CLASS. That single difference is the s04 speed
+/// lever: a regular-class hasher field lowers to `_ev_unique<H>` (a HEAP handle), so
+/// `.hasher->hash(key)` compiles to a real, non-inlined call through the pointer — the
+/// exact overhead the dict-perf handoff measured. A VALUE CLASS stored as the concrete
+/// type parameter `H hasher` lives INLINE in the dictionary, so `-O3` inlines the
+/// identity hash and the whole lookup chain collapses to C-class code.
+///
+/// Because a value class cannot be boxed behind a `Hasher OF K` interface handle in V1
+/// (E1133), InlineIntHasher is used ONLY where the hasher is stored concretely (the H
+/// type parameter) — i.e. IntKeyedDictionary. The interface-handle dictionaries
+/// (ChainedHashDictionary / ProHashDictionary) keep using the regular-class FastIntHasher.
+///
+/// See: FastIntHasher.ev (the regular-class identity hasher), Hasher.ev (the interface),
+/// benchmarks/s04_dict/DICT_PERF_KERNEL_HANDOFF.md (recipe #1: store the hasher concretely).
+///
+
+/// InlineIntHasher OF K — VALUE-CLASS identity hasher (widened key). Stored inline as
+/// a concrete H, so the hash inlines. The monomorphised C-class path for trusted
+/// integer keys; opt in via IntKeyedDictionary's `H` slot. The `K IS BLITTABLE`
+/// qualifier forces every instantiation blittable, so the value class earns its
+/// `ev_is_blittable` partial-spec and lowers to inline (value-array) storage — the
+/// blittable-qualifier rule (ENVZN_CONSTITUTION I.J: a generic value class whose
+/// TEMPLATE qualifier forces every type param blittable earns the trait).
+TEMPLATE: GIVEN TYPE K IS (BLITTABLE AND WordKey):
+VALUE CLASS InlineIntHasher[K] IMPLEMENTS Hasher OF K {
+
+    INIT() { }
+
+    AUTO METHOD clone() { }
+
+    METHOD hash(REFERENCE K key) RETURNS uint64 {
+        uint64 v = #key                 // the key's hash word: its value mod 2^64
+        RETURN (v)
+    }
+}

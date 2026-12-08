@@ -1,0 +1,10 @@
+{
+  "name": "mdatest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "mdatest::Main::start",
+  "dependencies": [
+    { "name": "mda", "path": "../" },
+    { "name": "evTest", "path": "../../evTest" }
+  ]
+}

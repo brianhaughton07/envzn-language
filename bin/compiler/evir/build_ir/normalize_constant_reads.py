@@ -1,0 +1,294 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# compiler/evir/build_ir/normalize_constant_reads.py — a CONSTANT read that
+# lands in an OWNING position duplicates implicitly.
+#
+# The Data Science Group, LLC (c) 2026
+# Designed and Authored by Brian Haughton
+# SPDX-License-Identifier: MIT
+#
+# A post-lowering NORMALIZATION pass (sibling of normalize_reference_sources.py).
+#
+# WHY THIS IS THE COMPILER'S JOB, NOT THE DEVELOPER'S. An explicit ownership
+# annotation earns its keep by carrying information the compiler does not already
+# have. For an ordinary binding it does: `x` could legitimately be moved OR
+# copied, so `DUPLICATE` / `:=` records which the author meant. For a CONSTANT
+# there is exactly ONE legal answer — a copy — because a move would gut a shared,
+# immutable binding that every later reader still depends on. The annotation
+# conveys nothing, so demanding it is pure ceremony (Constitution I.A: relocate
+# the cost inward — the compiler knows, so the compiler acts).
+#
+# AND THE OLD FAILURE MODE WAS THE WORST KIND. Omitting `DUPLICATE` did not
+# produce a diagnostic. `RETURN (someConstant)` and `.slot := someConstant`
+# lowered to `std::move(<const lvalue>)`, which yields `const T&&`, binds to no
+# move-assignment operator, and dies in CLANG — a C++ error naming a C++ type,
+# from Envzn source that reads perfectly well. Data/CsvSource.ev hit it twice.
+#
+# THE THREE OWNING EDGES (deliberately the same three normalize_reference_sources
+# walks, for the same reason — they are where a value's ownership is decided):
+#   • IrLet(DEEP).init         — `T x := someConstant`
+#   • IrAssign(DEEP).value     — `x := someConstant` / `.field := someConstant`
+#   • IrIndexAssign(DEEP).value — `arr[i] := someConstant` (the CELL store; a
+#     FieldAccess-terminated target lowers to IrAssign above, not to this node)
+#   • IrReturn.value           — returning a CONSTANT by value
+#
+# An IDENTITY STATIC (serde design §4.2 A13) is the same case: `IDENTITY(…)` lowers
+# to an `IrStaticValue`, one read-only instance every use shares, so a read of it —
+# or of a field or element inside it — that lands on an owning edge is a copy:
+# `Identity id := IDENTITY(P)`, `String n := IDENTITY(P).name`. A move would gut the
+# instance for every later reader (and in C++ it is `std::move` of a `const&`).
+#
+# THE FOURTH EDGE — AN OWNING ARGUMENT (Phase 8c). A call or CREATE argument at a
+# parameter that OWNS (plain mode, I.K param modes) takes ownership exactly as the
+# statement edges do: `takeString(IDENTITY(P).name)`, `CREATE Holder(K)`,
+# `h->keep(Names.NAME)`. Before 8c nothing duplicated it, and the argument was the
+# shared instance's own handle — a copy of `_ev_unique<String>` from a `const&`,
+# which clang rejects (a CLASS constant is stopped earlier, by the analyzer's
+# field-move check). It needs the callee's resolved parameters, and so the
+# dependencies' lowered methods: `normalize_constant_args` runs after the deps are
+# lowered and before the shape passes, which then see its IrDuplicate as they see
+# one an explicit `DUPLICATE` produced.
+#
+# A BORROW position is untouched: passing a CONSTANT to a `REFERENCE T` / bare
+# type-param parameter hands over a pointer and copies nothing, which is already
+# correct and must stay free. Only the edges above take ownership.
+#
+# An EXPLICIT `DUPLICATE` stays valid and is not double-wrapped — the operand is
+# already an IrDuplicate, which is not an IrVarRef, so it never matches.
+# ─────────────────────────────────────────────────────────────────────────────
+from __future__ import annotations
+
+import dataclasses as dc
+from typing import TYPE_CHECKING
+
+from compiler.evir import nodes as ir
+from compiler.evir import shape_queries as sq
+from compiler.evir.ir_walker import map_exprs
+from compiler.evir.value_shape import classify_value_shape
+from compiler.common.resolved_type import TypeKind
+from .drop_insertion import _rebuild_nested
+
+if TYPE_CHECKING:
+    from ..module import IrModule
+    from compiler.common.type_universe import TypeUniverse
+
+# The kinds whose values are OWNED and therefore have something to move. A
+# primitive "move" is a copy already, so wrapping one would be noise; an ARRAY
+# constant is not expressible.
+_OWNING_KINDS = (
+    TypeKind.CLASS,
+    TypeKind.INTERFACE,
+    TypeKind.VALUE_CLASS,
+    TypeKind.TYPE_PARAM,
+    TypeKind.GROUP,
+)
+
+
+def _is_owned_constant(e) -> bool:
+    """A bare read of a CONSTANT binding whose type is owned."""
+    if not isinstance(e, ir.IrVarRef):
+        return False
+    if getattr(e, "binding", None) is not ir.Binding.CONSTANT:
+        return False
+    t = getattr(e, "type", None)
+    return t is not None and not getattr(t, "is_wrapper", False) and t.kind in _OWNING_KINDS
+
+
+# The kinds a read of an IDENTITY static can have that are a bare copy already:
+# taking a primitive or an enum out of the static needs nothing.
+_VALUE_COPY_KINDS = (TypeKind.PRIMITIVE, TypeKind.ENUM)
+
+
+def _is_static_read(e) -> bool:
+    """A read of an `IrStaticValue` (A13) — the static itself, or a field / element
+    path into it — whose value is owned, so taking it would MOVE. The static is a
+    read-only instance every later `IDENTITY(…)` shares: like a CONSTANT, the one
+    legal answer in an owning position is a copy."""
+    t = getattr(e, "type", None)
+    if t is None or t.kind in _VALUE_COPY_KINDS:
+        return False
+    cur = e
+    while isinstance(cur, (ir.IrFieldRead, ir.IrIndex, ir.IrProvenReadAt)):
+        cur = cur.obj
+    return isinstance(cur, ir.IrStaticValue)
+
+
+def _is_shared_read(e) -> bool:
+    return _is_owned_constant(e) or _is_static_read(e)
+
+
+def constant_borrow_bridge(e):
+    """The VALUE_REF->BORROW bridge for a value-stored CLASS constant, shared
+    with lower_expr's EXPLICIT `DUPLICATE` lowering so both spellings get the
+    same answer. Returns `e` unchanged when no bridge is needed."""
+    t = getattr(e, "type", None)
+    if (
+        isinstance(e, ir.IrVarRef)
+        and getattr(e, "binding", None) is ir.Binding.CONSTANT
+        and t is not None
+        and t.kind in (TypeKind.CLASS, TypeKind.INTERFACE)
+    ):
+        return ir.IrAddressOf(inner=e, type=t, span=getattr(e, "span", None))
+    return e
+
+
+def _dup(e):
+    """Wrap the CONSTANT read in the node the explicit operator already builds —
+    plus the VALUE_REF→BORROW bridge a value-stored CLASS constant needs.
+
+    A class-level `CONSTANT String` is emitted as a lazy accessor returning
+    `const String&` — a bare VALUE — while every other String binding is the owning handle
+    `_ev_unique<String>`. `_ev_duplicate(v)` deduces T from its argument, so at
+    T = String it takes the NON-handle branch and `return v`s: a shallow bit
+    copy of a heap class, handed to a destination that wants a handle. That is
+    two bugs at once — the shape mismatch clang catches ("no member named
+    'release' in 'ENVZN::String'"), and a silent shallow copy of heap storage
+    wherever the shapes happen to line up.
+
+    Taking the constant's ADDRESS routes it to the existing `_ev_duplicate_ref<
+    Storage>` branch instead, which is handed the storage type explicitly rather
+    than deducing it, and deep-clones through the pointee. No emitter change is
+    needed: IrAddressOf already carries `value_shape = BORROW`, which is the
+    branch's own trigger. Only a heap CLASS/INTERFACE needs it — a VALUE_CLASS,
+    type-param or GROUP constant IS a value, and copying it is already the deep
+    copy, so those keep the plain by-value form.
+    """
+    return ir.IrDuplicate(
+        value=constant_borrow_bridge(e),
+        type=getattr(e, "type", None),
+        span=getattr(e, "span", None),
+    )
+
+
+def _walk_body(body):
+    if not body:
+        return body
+    out = []
+    for s in body:
+        if isinstance(s, ir.IrLet) and s.kind is ir.AssignKind.DEEP and _is_shared_read(s.init):
+            s = dc.replace(s, init=_dup(s.init))
+        elif (
+            isinstance(s, ir.IrAssign) and s.kind is ir.AssignKind.DEEP and _is_shared_read(s.value)
+        ):
+            s = dc.replace(s, value=_dup(s.value))
+        elif (
+            isinstance(s, ir.IrIndexAssign)
+            and s.kind is ir.AssignKind.DEEP
+            and _is_shared_read(s.value)
+        ):
+            s = dc.replace(s, value=_dup(s.value))
+        elif isinstance(s, ir.IrReturn) and _is_shared_read(s.value):
+            s = dc.replace(s, value=_dup(s.value))
+        out.append(_rebuild_nested(s, lambda b, _r: _walk_body(b)))
+    return tuple(out)
+
+
+def _map_method(m):
+    body = getattr(m, "body", None)
+    return m if body is None else dc.replace(m, body=_walk_body(body))
+
+
+def normalize_constant_reads(root: "IrModule") -> "IrModule":
+    """Wrap every owning-position CONSTANT read in an IrDuplicate, across every
+    class + namespace method / INIT / cleanup body."""
+    new_classes = tuple(
+        dc.replace(
+            c,
+            init=(dc.replace(c.init, body=_walk_body(c.init.body)) if c.init is not None else None),
+            extra_inits=tuple(dc.replace(ii, body=_walk_body(ii.body)) for ii in c.extra_inits),
+            methods=tuple(_map_method(m) for m in c.methods),
+            cleanup=_walk_body(c.cleanup),
+        )
+        for c in root.classes
+    )
+    if getattr(root, "namespaces", None):
+        return dc.replace(
+            root,
+            classes=new_classes,
+            namespaces=tuple(
+                dc.replace(ns, methods=tuple(_map_method(m) for m in ns.methods))
+                for ns in root.namespaces
+            ),
+        )
+    return dc.replace(root, classes=new_classes)
+
+
+# ── the owning-ARGUMENT edge ─────────────────────────────────────────────────
+
+
+def _param_at(params, i: int):
+    if i < len(params):
+        return params[i]
+    if params and getattr(params[-1], "variadic", False):
+        return params[-1]
+    return None
+
+
+def _dup_args(node, params, u):
+    """`node` with each shared read at an OWNING parameter duplicated, and each CLASS
+    constant at a borrowing parameter passed by address."""
+    if not params or not node.args:
+        return node
+    new = []
+    for i, a in enumerate(node.args):
+        p = _param_at(params, i)
+        if p is not None and getattr(p, "owns", False) and _is_shared_read(a):
+            d = _dup(a)
+            a = dc.replace(d, value_shape=classify_value_shape(d, u))
+        elif p is not None and not getattr(p, "owns", False):
+            # A BORROWING parameter takes a pointer. A CLASS constant is stored by
+            # value (`static const String K`), not as an owning handle, so the borrow
+            # is its address: the same bridge an explicit DUPLICATE uses. Without it
+            # the emitter's handle fallthrough wrote `Names::K.get()`.
+            a = constant_borrow_bridge(a)
+        new.append(a)
+    new_t = tuple(new)
+    return node if all(x is y for x, y in zip(new_t, node.args)) else dc.replace(node, args=new_t)
+
+
+def normalize_constant_args(root: "IrModule", deps, u: "TypeUniverse") -> "IrModule":
+    """Duplicate every CONSTANT / IDENTITY-static read passed to an OWNING parameter
+    of a method call or a CREATE, across every class + namespace body. The callee's
+    parameters are resolved as `normalize_arg_ops` resolves them; an unresolved
+    callee is left as it is."""
+    idx = sq.index_methods((root, *(deps or ())))
+
+    def fn(node):
+        if isinstance(node, ir.IrCreate):
+            return _dup_args(node, sq.resolve_init_params(node, idx), u)
+        if isinstance(node, ir.IrCall):
+            return _dup_args(node, sq.resolve_params(node.callee, idx), u)
+        return node
+
+    def walk(body):
+        if not body:
+            return body
+        out = tuple(map_exprs(s, fn) for s in body)
+        return body if all(x is y for x, y in zip(out, body)) else out
+
+    def method(m):
+        body = getattr(m, "body", None)
+        if body is None:
+            return m
+        nb = walk(body)
+        return m if nb is body else dc.replace(m, body=nb)
+
+    new_classes = tuple(
+        dc.replace(
+            c,
+            init=(method(c.init) if c.init is not None else None),
+            extra_inits=tuple(method(ii) for ii in c.extra_inits),
+            methods=tuple(method(m) for m in c.methods),
+            cleanup=walk(c.cleanup),
+        )
+        for c in root.classes
+    )
+    root = dc.replace(root, classes=new_classes)
+    if getattr(root, "namespaces", None):
+        root = dc.replace(
+            root,
+            namespaces=tuple(
+                dc.replace(ns, methods=tuple(method(m) for m in ns.methods))
+                for ns in root.namespaces
+            ),
+        )
+    return root

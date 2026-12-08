@@ -1,0 +1,61 @@
+// Connection.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// A byte pipe over one connected socket, plain or TLS (design §4.3). A
+// Transport builds it with no I/O; open() runs the handshake (plain: nothing)
+// on whichever thread serves the connection.
+//
+// No method is MODIFY: a WorkerPool job's start() is non-MODIFY (F15), so
+// every state change lives in the kernel's or OpenSSL's state, never in an
+// Envzn field. A protocol keeps its per-connection state in locals (§2.1).
+//
+// Every method is called on the worker that serves the connection — the one
+// thread that ever touches it after the accept thread hands it over.
+INTERFACE Connection {
+    // Called once, first, on the worker: the handshake (TLS) or nothing
+    // (plain). A client passes the host it dialled, which TLS verifies the
+    // certificate against; a server passes "". A FAILURE ends the connection.
+    METHOD open(REFERENCE String peerHost) RETURNS STATUS
+
+    // Writes all of data or fails; "send timed out" when the I/O deadline passes.
+    METHOD send(REFERENCE binary[] data) RETURNS STATUS
+
+    // One read of at most 8 KB. An empty buffer is end of stream;
+    // FAILURE("receive timed out") is the I/O deadline passing.
+    METHOD receiveSome() RETURNS (ByteBuffer b | STATUS s)
+
+    // TRUE when a receiveSome would not block, waiting at most millis. A
+    // protocol polls with it so a stop request is seen between reads.
+    METHOD waitReadable(int32 millis) RETURNS boolean
+
+    // The far end's numeric address and port.
+    METHOD peer() RETURNS Endpoint
+
+    // TRUE for a TLS connection.
+    METHOD isSecure() RETURNS boolean
+
+    // Called once, last, by the job that served it: TLS sends close_notify,
+    // plain does nothing. The descriptor itself closes when the owner drops
+    // the connection.
+    METHOD shutdown()
+
+    // ── what a client adds (design §13, R6) ───────────────────────────────
+
+    // open() for a client whose handshake failed with SNI: TLS retries with
+    // no server name sent, still verifying peerHost; plain is open().
+    METHOD openWithoutSni(REFERENCE String peerHost) RETURNS STATUS
+
+    // Bounds the next reads at millis (0 = no limit), leaving the send limit alone —
+    // how a client cuts each read to what is left of a total deadline.
+    METHOD setReadTimeout(int32 millis)
+
+    // Closes the descriptor now and leaves any TLS state as it is: what a
+    // peer dropping an idle connection looks like from here. A send after it
+    // fails; dropping the connection afterwards is safe.
+    MODIFY METHOD close()
+}

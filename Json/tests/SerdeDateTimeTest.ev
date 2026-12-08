@@ -1,0 +1,87 @@
+// SerdeDateTimeTest.ev — the serdeDateTimeSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeDateTimeSmoke — serde 3E: the DateTime (RFC-3339) cell.
+//
+// DateTime travels as an RFC-3339 string. The compiler-synthesized codec formats
+// it on the way out and parses it on the way back, with a malformed date string
+// surfacing as a parse FAILURE. A scalar field and an Array[DateTime] both exercise
+// the encoded-scalar seam.
+//
+// Merged into Json/tests from smokes_archived/serdeDateTimeSmoke as SerdeDateTimeTest.
+
+MODULE JsonTest
+
+CLASS SerdeDateTimeTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — DateTime serialize (RFC-3339)")
+
+        DateTime a := CREATE DateTime()
+        IF DateTimeFactory->newDateTime(2026, 5, 23, 12, 0, 0, 500) THEN { a := $= }
+        ELSE {
+            r->fail("build a", "returned FAILURE")
+            RETURN
+        }
+        DateTime b1 := CREATE DateTime()
+        IF DateTimeFactory->newDateTime(2020, 1, 2, 3, 4, 5, 6) THEN { b1 := $= }
+        ELSE {
+            r->fail("build b1", "returned FAILURE")
+            RETURN
+        }
+        DateTime b2 := CREATE DateTime()
+        IF DateTimeFactory->newDateTime(1999, 12, 31, 23, 59, 59, 999) THEN { b2 := $= }
+        ELSE {
+            r->fail("build b2", "returned FAILURE")
+            RETURN
+        }
+
+        Event e := CREATE Event("launch", a)
+        e->addLog(b1)
+        e->addLog(b2)
+
+        String expected = "{\"label\":\"launch\",\"at\":\"2026-05-23T12:00:00.500\",\"log\":[\"2020-01-02T03:04:05.006\",\"1999-12-31T23:59:59.999\"]}"
+        IF Json::Codec.serialize(e) THEN {
+            String got := $=
+            r->expectString("a DateTime serializes as an RFC-3339 string", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — DateTime reconstruct (parse)")
+
+        IF Json::Codec.parse[Event](expected) THEN {
+            Event q := $=
+            r->expectString("label round-tripped", q->getLabel(), "launch")
+            r->expectBool("the scalar DateTime parsed", q->atEquals(a), TRUE)
+            r->expectInt("both array elements parsed", q->logCount(), 2)
+            r->expectBool("array element 0 parsed", q->logEquals(0, b1), TRUE)
+            r->expectBool("array element 1 parsed", q->logEquals(1, b2), TRUE)
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Event]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — a malformed date is a decode FAILURE")
+
+        IF Json::Codec.parse[Event]("{\"label\":\"x\",\"at\":\"not-a-date\",\"log\":[]}") THEN {
+            r->fail("bad date", "expected a decode FAILURE, got a value")
+        }
+        ELSE {
+            r->pass("a malformed date fails the parse")
+        }
+    }
+}

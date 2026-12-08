@@ -1,0 +1,32 @@
+{
+  "name": "ENVZN",
+  "version": "8.1.5+264",
+  "target": "shared_library",
+  "allows-foreign": true,
+  "foreign": {
+    "headers": [
+      "stdlib.h",
+      "math.h",
+      "unistd.h",
+      "fcntl.h",
+      "time.h",
+      "sys/random.h",
+      "sys/file.h",
+      "sys/stat.h",
+      "stdio.h"
+    ]
+  },
+  "dependencies": [],
+  "external-dependencies": [],
+  "groups": {
+    "concurrency": ["Channel*", "Mutex*", "Atomic*", "ThreadCondition*", "RawThread*", "Task*", "Future*", "Lock*", "Broker*", "Subscription*"],
+    "collections": ["Array*", "Dictionary*", "ChainedHash*", "RedBlack*", "RBNode*", "ProHash*", "Set*", "Queue*", "Stack*", "Deque*", "LinkedList*", "SortedList*", "Box*", "*Iterator*", "StringKeyed*", "ProHashDictionaryIterator*"],
+    "hashing": ["Hasher*", "*Hasher*", "SipState*", "HashConstants*", "HashPrimes*"],
+    "text": ["String*", "DynamicString*", "StringView*", "ByteBuffer*", "DynamicByteBuffer*", "ByteBufferView*", "BinaryWord*", "TextEncoding*"],
+    "conversions": ["PrimitiveConversions*", "NumberConverter*", "FloatConverter*", "CharConverter*", "CharWidthConverter*", "TextConverter*", "HexCodec*", "Base64Codec*", "ByteOrderCodec*", "UTFCodec*", "CharClassifier*", "NumericUtilities*"],
+    "datetime": ["DateTime*", "TimeDuration*", "TimeComparison*", "MeasuringTimer*", "TimeConstants*"],
+    "numeric": ["Math*", "NumericLimits*", "FloatFormat*", "Number*", "Complex*"],
+    "system": ["System*", "Stdio*", "Process*", "File*", "Path*", "Random*", "Xoshiro*", "CasualRandom*", "SeededRandom*", "SecureRandom*", "Shuffler*", "Shuffleable*"],
+    "errors": ["Error*", "*Error*"]
+  }
+}

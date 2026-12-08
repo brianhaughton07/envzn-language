@@ -1,0 +1,1225 @@
+// Externals.ev — external C/C++ dependency declarations
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// One class owns external dependencies end to end, per the ruling in
+// `docs/specifications-drafted/external-dependencies-design.md` §3: epm invokes
+// evc, so evc uses what epm provides and resolves nothing itself. The design's
+// §3.2 maps every use case to exactly one method here, so "where does X live"
+// is answered by reading that table rather than by reading this file.
+//
+// What a module DECLARES is the library it needs — package, version, link kind,
+// form, libraries, headers. What the MACHINE knows is where to find it, and that
+// lives in `epm/build-config.json`'s `nativeDeps` registry, because seven
+// manifests in this repo want OpenSSL and duplicating candidate prefixes seven
+// times is the disease this replaces.
+//
+// This class never prints. epm's convention is that only `Main` logs, so a
+// problem is stashed in `.notes` or `.lastError` and `Main` formats it. That is
+// why the design names methods `missingMessage` and `versionWarning` rather than
+// having them write to the terminal.
+//
+// Phase 8.1 implements the schema half: `parse`, the platform merge, and
+// validation. Resolution and flag synthesis follow in 8.2 and 8.3.
+
+MODULE epm
+
+CLASS Externals {
+    // Non-fatal problems, in encounter order. `Main` prints them.
+    INTERNAL String[] notes
+    // Every REFUSED entry, in encounter order. A refusal skips the entry and the
+    // walk continues, so a manifest with three bad declarations reports three
+    // rather than going dark after the first.
+    INTERNAL String[] refusals
+    // The FIRST refusal, for callers that want one string. First rather than
+    // last: with two bad entries the earlier one is the cause a developer should
+    // read first, and a single slot that keeps overwriting shows only the tail.
+    INTERNAL String lastError
+    // The `nativeDeps` registry from `epm/build-config.json`, loaded once.
+    INTERNAL NativeDep[] registry
+    // "darwin" | "linux", and the shared-library extension, as evbuild resolved
+    // them from build-config.json (`platformOverrides`). Read through the
+    // Toolchain, never inferred here: the base file describes a Mac on every
+    // machine, so inferring from it called a Linux host "darwin" (2026-10-08).
+    INTERNAL String platform
+    INTERNAL String libExt
+
+    INIT() {
+        .lastError = ""
+        .platform = ""
+        .libExt = ""
+    }
+
+    /// Flatten one entry's `platforms` block over its base fields.
+    ///
+    /// The merge is FIELD BY FIELD, not whole-object replacement, so a package
+    /// that differs between platforms only in its library name states only that.
+    /// The spelling is taken from Go's `#cgo darwin LDFLAGS:` directives, where
+    /// the conditional modifies the field rather than duplicating the
+    /// declaration.
+    ///
+    /// Implemented by building a new object rather than by reading the entry
+    /// twice: copy every base field the platform block does not override, then
+    /// append the platform's own. `readEntry` then has a single flat object and
+    /// one field-reading pass, instead of the same IF-chain written twice.
+    METHOD mergePlatform(REFERENCE JsonValue entry, REFERENCE String platform) RETURNS (JsonValue merged) {
+        merged := CREATE JsonValue("object")
+
+        // Locate the platform block for THIS host, if the entry has one.
+        boolean havePlatform = FALSE
+        int64 platformAt = 0
+        FOR i = 0 UNTIL entry.fieldNames.length {
+            IF entry.fieldNames[i]->equals("platforms") THEN {
+                REFERENCE JsonValue plats =@ entry.fieldValues[i]
+                FOR k = 0 UNTIL plats.fieldNames.length {
+                    IF plats.fieldNames[k]->equals(platform) THEN {
+                        havePlatform = TRUE
+                        platformAt = i
+                    }
+                }
+            }
+        }
+
+        // Pass 1 — every base field except `platforms` itself, skipping any
+        // name the platform block will override.
+        FOR i = 0 UNTIL entry.fieldNames.length {
+            REFERENCE String bname =@ entry.fieldNames[i]
+            IF NOT bname->equals("platforms") THEN {
+                boolean overridden = FALSE
+                IF havePlatform THEN {
+                    REFERENCE JsonValue plats =@ entry.fieldValues[platformAt]
+                    FOR k = 0 UNTIL plats.fieldNames.length {
+                        IF plats.fieldNames[k]->equals(platform) THEN {
+                            REFERENCE JsonValue blk =@ plats.fieldValues[k]
+                            IF blk->hasField(bname) THEN { overridden = TRUE }
+                        }
+                    }
+                }
+                IF NOT overridden THEN {
+                    REFERENCE JsonValue bv =@ entry.fieldValues[i]
+                    merged->addField(bname, bv)
+                }
+            }
+        }
+
+        // Pass 2 — the platform's own fields, which win.
+        IF havePlatform THEN {
+            REFERENCE JsonValue plats =@ entry.fieldValues[platformAt]
+            FOR k = 0 UNTIL plats.fieldNames.length {
+                IF plats.fieldNames[k]->equals(platform) THEN {
+                    REFERENCE JsonValue blk =@ plats.fieldValues[k]
+                    FOR f = 0 UNTIL blk.fieldNames.length {
+                        REFERENCE JsonValue pv =@ blk.fieldValues[f]
+                        merged->addField(blk.fieldNames[f], pv)
+                    }
+                }
+            }
+        }
+        RETURN (merged)
+    }
+
+    /// Read one already-flattened entry into a struct.
+    ///
+    /// `include` and `libdir` are stored as written. Whether one is absolute is
+    /// a question asked at the point of use, not a field carried around.
+    METHOD readEntry(REFERENCE JsonValue flat) RETURNS (ExternalDep d) {
+        String name = ""
+        String version = ""
+        String link = ""
+        String form = ""
+        String framework = ""
+        String includeRel = ""
+        String libdirRel = ""
+        String versionMacro = ""
+        String[] libraries
+        String[] headers
+        String[] defines
+
+        FOR f = 0 UNTIL flat.fieldNames.length {
+            REFERENCE String key =@ flat.fieldNames[f]
+            REFERENCE JsonValue v =@ flat.fieldValues[f]
+            IF key->equals("package") THEN { name := v.strVal->clone() }
+            ELSE IF key->equals("version") THEN { version := v.strVal->clone() }
+            ELSE IF key->equals("link") THEN { link := v.strVal->clone() }
+            ELSE IF key->equals("form") THEN { form := v.strVal->clone() }
+            ELSE IF key->equals("framework") THEN { framework := v.strVal->clone() }
+            ELSE IF key->equals("include") THEN { includeRel := v.strVal->clone() }
+            ELSE IF key->equals("libdir") THEN { libdirRel := v.strVal->clone() }
+            ELSE IF key->equals("versionMacro") THEN { versionMacro := v.strVal->clone() }
+            ELSE IF key->equals("libraries") THEN { readStrings(v, libraries) }
+            ELSE IF key->equals("headers") THEN { readStrings(v, headers) }
+            ELSE IF key->equals("defines") THEN { readStrings(v, defines) }
+        }
+
+        d = CREATE ExternalDep(name, version, link, form, framework,
+                               includeRel, libdirRel, versionMacro,
+                               libraries, headers, defines)
+        RETURN (d)
+    }
+
+    /// Read a manifest's whole `external-dependencies` array.
+    ///
+    /// `platform` is passed in rather than detected here: this class does no I/O
+    /// in Phase 8.1, which keeps it testable against a fixture without a
+    /// machine probe. 8.2 adds the detection alongside the registry read.
+    ///
+    /// A refused entry is SKIPPED and the walk continues, so a manifest with one
+    /// bad declaration reports that one rather than going dark on the rest.
+    MODIFY METHOD parse(REFERENCE JsonValue root, REFERENCE String platform,
+                        MUTABLE REFERENCE ExternalDep[] out) {
+        FOR i = 0 UNTIL root.fieldNames.length {
+            IF root.fieldNames[i]->equals("external-dependencies") THEN {
+                REFERENCE JsonValue arr =@ root.fieldValues[i]
+                int64 itemsLen = arr.items->size()
+                FOR k = 0 UNTIL itemsLen {
+                    REFERENCE JsonValue entry =@ arr.items[k]
+                    JsonValue flat := mergePlatform(entry, platform)
+                    ExternalDep d = readEntry(flat)
+                    IF validate(d, k) THEN {
+                        out[out.length] = d
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `d` is a usable declaration. Refusals set `.lastError`;
+    /// portability problems only add a note.
+    ///
+    /// The character class on a package name is not cosmetic. The name becomes
+    /// part of an environment-variable name at resolution time, so a separator
+    /// or an expansion in it is an injection route (design §12.4).
+    // A STRUCT is a value type: passing one as `REFERENCE` lowers to
+    // `const ExternalDep` and every field read then emits as `->`, which clang
+    // rejects. The epm precedent is `LockFile.addEntry(LockEntry e)` — plain by
+    // value, no qualifier.
+    MODIFY METHOD validate(REFERENCE ExternalDep d, int64 index) RETURNS (boolean ok) {
+        ok = FALSE
+        IF NOT validName(d.name) THEN {
+            refuse(("entry $1 - package name '$2' is not [a-z][a-z0-9-]*")->format(index, d.name))
+            RETURN (ok)
+        }
+        boolean isLib = d.link->equals("library")
+        boolean isFw = d.link->equals("framework")
+        boolean isSys = d.link->equals("system")
+        IF NOT ((isLib OR isFw) OR isSys) THEN {
+            refuse(("entry $1 - link must be library, framework or system, not '$2'")->format(index, d.link))
+            RETURN (ok)
+        }
+
+        boolean isSource = d.form->equals("source")
+        IF isLib THEN {
+            boolean formOk = (d.form->equals("shared")) OR (d.form->equals("static"))
+            formOk = formOk OR isSource
+            IF NOT formOk THEN {
+                refuse(("entry $1 - a library needs form shared, static or source, not '$2'")->format(index, d.form))
+                RETURN (ok)
+            }
+            // A vendored source package has no `-l`: the existing
+            // `nativeSources` key compiles it and the objects link directly.
+            IF (NOT isSource) AND (d.libraries.length == 0) THEN {
+                refuse(("entry $1 - '$2' declares no libraries")->format(index, d.name))
+                RETURN (ok)
+            }
+        }
+        IF isFw THEN {
+            IF d.framework->length() == 0 THEN {
+                refuse(("entry $1 - '$2' is a framework link with no framework name")->format(index, d.name))
+                RETURN (ok)
+            }
+            // The name reaches the linker verbatim (design §12.7).
+            IF d.framework->contains("/") THEN {
+                refuse(("entry $1 - framework name '$2' carries a path separator")->format(index, d.framework))
+                RETURN (ok)
+            }
+        }
+        IF isSys THEN {
+            IF d.libraries.length == 0 THEN {
+                refuse(("entry $1 - '$2' is a system link with no libraries")->format(index, d.name))
+                RETURN (ok)
+            }
+        }
+
+        // Headers drive derived visibility and the include flag, so their
+        // absence is a silent wrong rather than a shorthand.
+        IF (NOT isSys) AND (d.headers.length == 0) THEN {
+            refuse(("entry $1 - '$2' declares no headers")->format(index, d.name))
+            RETURN (ok)
+        }
+
+        // Accepted as given, per Brian's decision of 2026-09-12, but a manifest
+        // naming an absolute path is a manifest that builds on one machine. That
+        // is exactly how Regex came to hardcode a Homebrew prefix.
+        IF d.includeRel->startsWith("/") THEN {
+            note(("'$1' gives an absolute include - this manifest will not build on another machine")->format(d.name))
+        }
+        IF d.libdirRel->startsWith("/") THEN {
+            note(("'$1' gives an absolute libdir - this manifest will not build on another machine")->format(d.name))
+        }
+        ok = TRUE
+        RETURN (ok)
+    }
+
+    /// `^[a-z][a-z0-9-]{0,63}$`, checked without a character loop.
+    ///
+    /// `find_first_not_of` SUCCEEDS at the first character outside the set, so a
+    /// FAILURE means every character is allowed — the pipe-XOR reads backwards
+    /// from the name, which is worth the comment.
+    METHOD validName(REFERENCE String n) RETURNS (boolean ok) {
+        ok = FALSE
+        IF n->length() == 0 THEN { RETURN (ok) }
+        IF n->length() > 64 THEN { RETURN (ok) }
+        String lower = "abcdefghijklmnopqrstuvwxyz"
+        String allowed = "abcdefghijklmnopqrstuvwxyz0123456789-"
+        String first := n->substring(0, 1)
+        IF NOT lower->contains(first) THEN { RETURN (ok) }
+        // A SUCCESS here means a disallowed character was found, so the useful
+        // arm is the failure one — hence the inversion rather than consuming a
+        // position nobody reads.
+        IF NOT (n->find_first_not_of(allowed)) THEN {
+            ok = TRUE
+        }
+        RETURN (ok)
+    }
+
+    /// Append a non-fatal problem for `Main` to print.
+    MODIFY METHOD note(REFERENCE String msg) {
+        .notes[.notes.length] := msg->clone()
+    }
+
+    /// Record a refusal. Keeps the first one in `lastError`.
+    MODIFY METHOD refuse(REFERENCE String msg) {
+        .refusals[.refusals.length] := msg->clone()
+        IF .lastError->length() == 0 THEN { .lastError := msg->clone() }
+    }
+
+    /// Read a JSON array of strings.
+    ///
+    /// A third copy of a helper that `BuildPlan.ev` and `Toolchain.ev` each keep
+    /// privately. Promoting it is a separate cleanup; duplicating four lines is
+    /// cheaper than a refactor that touches two working classes.
+    METHOD readStrings(REFERENCE JsonValue arr, MUTABLE REFERENCE String[] out) {
+        int64 itemsLen = arr.items->size()
+        FOR k = 0 UNTIL itemsLen {
+            REFERENCE JsonValue item =@ arr.items[k]
+            IF item->isString() THEN {
+                out[out.length] := item.strVal->clone()
+            }
+        }
+    }
+
+    // ── Phase 8.2 — resolution ────────────────────────────────────────────────
+
+    /// Locate `epm/build-config.json` by walking up from the running binary.
+    ///
+    /// Mirrors `Toolchain.findEvbuild`, which finds `epm/tools/evbuild.py` the
+    /// same way, and for the same reason: epm may be invoked from anywhere and
+    /// the registry lives beside its own source, not beside the caller.
+    METHOD findBuildConfig(REFERENCE String selfPath) RETURNS (String configPath) {
+        configPath = ""
+        IF (System->getenv("EV_BUILD_CONFIG")) THEN {
+            String e := $=
+            Path ep := CREATE(e)
+            IF ep->exists() THEN {
+                configPath := e->clone()
+                RETURN (configPath)
+            }
+        }
+        Path walk := CREATE(selfPath)
+        walk := walk->parent()
+        // Bounded rather than "until the parent stops changing": a fixed ceiling
+        // cannot spin on a filesystem that reports an odd root.
+        FOR i = 0 UNTIL 24 {
+            Path cand := walk->join("epm")->join("build-config.json")
+            IF cand->exists() THEN {
+                configPath := cand->toString()
+                RETURN (configPath)
+            }
+            Path up := walk->parent()
+            IF up->toString()->equals(walk->toString()) THEN { BREAK }
+            walk := up
+        }
+        RETURN (configPath)
+    }
+
+    /// Read the registry and the host platform from `build-config.json`.
+    ///
+    /// A missing or unreadable file is NOT fatal: a package whose registry entry
+    /// is absent can still resolve through the environment, the machine config or
+    /// the standard directories, and a `framework` or `system` link needs no
+    /// registry at all. Silence here becomes a located message later, from
+    /// `missingMessage`, which is the right place for it.
+    MODIFY METHOD loadRegistry(REFERENCE String configPath, REFERENCE String selfPath) {
+        Toolchain tc := CREATE Toolchain()
+        String noLib = ""
+        IF tc->load(selfPath, "", noLib) THEN {
+            .platform := tc->platformName()
+            .libExt := tc->libraryExt()
+        }
+        ELSE { .lastError := tc->error() }
+
+        Path p := CREATE(configPath)
+        IF NOT p->exists() THEN { RETURN }
+        String src := p->readText()
+        JsonParser j := CREATE()
+        JsonValue root := j->parse(src)
+
+        FOR i = 0 UNTIL root.fieldNames.length {
+            IF root.fieldNames[i]->equals("nativeDeps") THEN {
+                REFERENCE JsonValue nd =@ root.fieldValues[i]
+                FOR k = 0 UNTIL nd.fieldNames.length {
+                    REFERENCE String pkgName =@ nd.fieldNames[k]
+                    REFERENCE JsonValue spec =@ nd.fieldValues[k]
+                    String varName = ""
+                    String pkgConfig = ""
+                    String brew = ""
+                    String[] candidates
+                    String installBrew = ""
+                    String installApt = ""
+                    FOR f = 0 UNTIL spec.fieldNames.length {
+                        REFERENCE String key =@ spec.fieldNames[f]
+                        REFERENCE JsonValue v =@ spec.fieldValues[f]
+                        IF key->equals("var") THEN { varName := v.strVal->clone() }
+                        ELSE IF key->equals("pkgConfig") THEN { pkgConfig := v.strVal->clone() }
+                        ELSE IF key->equals("brew") THEN { brew := v.strVal->clone() }
+                        ELSE IF key->equals("candidates") THEN { readStrings(v, candidates) }
+                        ELSE IF key->equals("install") THEN {
+                            FOR g = 0 UNTIL v.fieldNames.length {
+                                IF v.fieldNames[g]->equals("brew") THEN { installBrew := v.fieldValues[g].strVal->clone() }
+                                ELSE IF v.fieldNames[g]->equals("apt") THEN { installApt := v.fieldValues[g].strVal->clone() }
+                            }
+                        }
+                    }
+                    NativeDep e := CREATE NativeDep(pkgName->clone(), varName, pkgConfig,
+                                                    brew, candidates, installBrew, installApt)
+                    .registry[.registry.length] := e
+                }
+            }
+        }
+    }
+
+    /// The registry entry for `name`, or an empty one.
+    METHOD registryFor(REFERENCE String name) RETURNS (NativeDep e) {
+        FOR i = 0 UNTIL .registry.length {
+            IF .registry[i].name->equals(name) THEN {
+                e = .registry[i]
+                RETURN (e)
+            }
+        }
+        String[] none
+        e = CREATE NativeDep("", "", "", "", none, "", "")
+        RETURN (e)
+    }
+
+    /// Where `d` lives on this machine, and at what version.
+    ///
+    /// Five rungs, first hit wins, every candidate checked by `verifyPrefix`
+    /// before it is accepted. Discovery runs only for a `library` link whose form
+    /// is not `source`: a framework, a system library and a vendored source tree
+    /// have nothing to find.
+    ///
+    /// The INSTALLER rung comes BEFORE pkg-config, deliberately. pkg-config
+    /// answers with a version-exact path that a routine upgrade invalidates,
+    /// while the installer answers with a symlink that survives one. The version
+    /// is then read from pkg-config SEPARATELY, whichever rung supplied the
+    /// prefix, because it is the only rung that knows one.
+    ///
+    /// No rung carries a timeout: `Process.run` has none, so a wedged
+    /// `pkg-config` wedges the build exactly as a wedged `clang` already does.
+    METHOD resolvePrefix(REFERENCE ExternalDep d, REFERENCE Config cfg, REFERENCE String moduleFolder) RETURNS (Resolution r) {
+        String[] noCand
+        r = CREATE Resolution(d.name->clone(), "", "", "none", FALSE)
+
+        IF d.link->equals("framework") THEN {
+            r = CREATE Resolution(d.name->clone(), "", "", "framework", TRUE)
+            RETURN (r)
+        }
+        IF d.link->equals("system") THEN {
+            r = CREATE Resolution(d.name->clone(), "", "", "system", TRUE)
+            RETURN (r)
+        }
+        IF d.form->equals("source") THEN {
+            // In tree. There is nothing to discover, so the only thing this rung
+            // adds is the VERSION — and a vendored tree has no package manager to
+            // ask, so the header is the only witness. That version is the whole
+            // point of the report: it is what lets a developer see that the
+            // library compiled here is not the one their consumer's header
+            // described.
+            String inTree := dirFor(moduleFolder, d.includeRel, "include")
+            String ver = ""
+            IF d.versionMacro->length() > 0 THEN {
+                IF d.headers.length > 0 THEN {
+                    ver := versionFromHeader(("$1/$2")->format(inTree, d.headers[0]), d.versionMacro)
+                }
+            }
+            r = CREATE Resolution(d.name->clone(), inTree, ver, "in-tree", TRUE)
+            RETURN (r)
+        }
+
+        NativeDep reg = registryFor(d.name)
+        String version := versionFromPkgConfig(reg.pkgConfig)
+
+        // Rung 1 — the environment. The registry's own variable name first, then
+        // the generic form, so an existing `$OPENSSL_PREFIX` keeps working.
+        IF reg.varName->length() > 0 THEN {
+            IF (System->getenv(reg.varName)) THEN {
+                String cand := $=
+                IF verifyPrefix(d, cand) THEN {
+                    r = CREATE Resolution(d.name->clone(), cand, version, "env", TRUE)
+                    RETURN (r)
+                }
+            }
+        }
+        String generic := ("EV_EXTERNAL_$1_PREFIX")->format(envNameOf(d.name))
+        IF (System->getenv(generic)) THEN {
+            String cand := $=
+            IF verifyPrefix(d, cand) THEN {
+                r = CREATE Resolution(d.name->clone(), cand, version, "env", TRUE)
+                RETURN (r)
+            }
+        }
+
+        // Rung 2 — this machine's own `.epmrc`.
+        String rcKey := ("external.$1.prefix")->format(d.name)
+        String fromRc := cfg->get(rcKey)
+        IF fromRc->length() > 0 THEN {
+            IF verifyPrefix(d, fromRc) THEN {
+                r = CREATE Resolution(d.name->clone(), fromRc, version, "epmrc", TRUE)
+                RETURN (r)
+            }
+        }
+
+        // Rung 3 — the platform installer's prefix query.
+        IF reg.brew->length() > 0 THEN {
+            IF .platform->equals("darwin") THEN {
+                IF toolOnPath("brew") THEN {
+                    String[] args
+                    args[args.length] := "--prefix"
+                    args[args.length] := reg.brew->clone()
+                    ProcessResult pr = Process->run("brew", args)
+                    IF pr.exitCode == 0 THEN {
+                        String cand := pr.out->trim()
+                        IF verifyPrefix(d, cand) THEN {
+                            r = CREATE Resolution(d.name->clone(), cand, version, "installer", TRUE)
+                            RETURN (r)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Rung 4 — pkg-config's own prefix.
+        IF reg.pkgConfig->length() > 0 THEN {
+            IF toolOnPath("pkg-config") THEN {
+                String[] args
+                args[args.length] := "--variable=prefix"
+                args[args.length] := reg.pkgConfig->clone()
+                ProcessResult pr = Process->run("pkg-config", args)
+                IF pr.exitCode == 0 THEN {
+                    String cand := pr.out->trim()
+                    IF verifyPrefix(d, cand) THEN {
+                        r = CREATE Resolution(d.name->clone(), cand, version, "pkg-config", TRUE)
+                        RETURN (r)
+                    }
+                }
+            }
+        }
+
+        // Rung 5 — the registry's own candidate list.
+        FOR i = 0 UNTIL reg.candidates.length {
+            IF verifyPrefix(d, reg.candidates[i]) THEN {
+                r = CREATE Resolution(d.name->clone(), reg.candidates[i]->clone(), version, "candidates", TRUE)
+                RETURN (r)
+            }
+        }
+        RETURN (r)
+    }
+
+    /// Whether `prefix` actually holds what `d` asked for.
+    ///
+    /// The HEADER is checked first and that ordering is load-bearing: a machine
+    /// carrying a library's runtime package but not its development headers
+    /// otherwise passes here and then dies inside clang, which is the failure
+    /// this design exists to replace with a sentence.
+    ///
+    /// The library match is a PREFIX match on `lib<name>.` rather than an exact
+    /// filename, because a real install is versioned — `libssl.3.dylib`,
+    /// `libpcre2-8.0.dylib`. It looks in `<libdir>` and one directory below it,
+    /// which is what accepts Debian's multiarch layout. There is no glob engine
+    /// in the kernel or in epm, so this is `listFiles` plus prefix and suffix
+    /// compares, the idiom `Manifest` already uses.
+    ///
+    /// `/usr` and `/usr/local` are the documented escape: a header present there
+    /// means the development package is installed, and therefore so is the
+    /// library, wherever the distribution chose to put it.
+    METHOD verifyPrefix(REFERENCE ExternalDep d, REFERENCE String prefix) RETURNS (boolean ok) {
+        ok = FALSE
+        IF prefix->length() == 0 THEN { RETURN (ok) }
+        Path base := CREATE(prefix)
+        IF NOT base->isDirectory() THEN { RETURN (ok) }
+
+        String incDir := dirFor(prefix, d.includeRel, "include")
+        IF d.headers.length > 0 THEN {
+            Path h := CREATE(("$1/$2")->format(incDir, d.headers[0]))
+            IF NOT h->exists() THEN { RETURN (ok) }
+        }
+
+        IF (prefix->equals("/usr")) OR (prefix->equals("/usr/local")) THEN {
+            ok = TRUE
+            RETURN (ok)
+        }
+
+        String libDir := dirFor(prefix, d.libdirRel, "lib")
+        FOR i = 0 UNTIL d.libraries.length {
+            IF NOT libraryUnder(libDir, d.libraries[i], d.form) THEN {
+                RETURN (ok)
+            }
+        }
+        ok = TRUE
+        RETURN (ok)
+    }
+
+    /// The directory to search: `rel` when a manifest gave an ABSOLUTE one, else
+    /// `prefix/rel`, else `prefix/fallback`.
+    ///
+    /// An absolute value is used AS GIVEN and never appended to a prefix. Brian's
+    /// decision of 2026-09-12 is that whatever a manifest hands us is what we
+    /// use; joining it to a discovered prefix produced paths like
+    /// `/opt/homebrew/opt/pcre2//opt/homebrew/include`, which verified against
+    /// nothing and made an honest declaration unbuildable. `validate` still warns
+    /// that such a manifest will not build on another machine.
+    METHOD dirFor(REFERENCE String prefix, REFERENCE String rel, REFERENCE String fallback) RETURNS (String dir) {
+        IF rel->startsWith("/") THEN {
+            dir := rel->clone()
+            RETURN (dir)
+        }
+        String use = ""
+        IF rel->length() > 0 THEN { use := rel->clone() }
+        ELSE { use := fallback->clone() }
+        // A dependency resolved by a manifest `path` of `"../"` arrives with a
+        // trailing slash, and doubling it puts `..//native` on every compile line
+        // and in the report. Harmless to clang, ugly to read.
+        IF prefix->endsWith("/") THEN {
+            dir := ("$1$2")->format(prefix, use)
+            RETURN (dir)
+        }
+        dir := ("$1/$2")->format(prefix, use)
+        RETURN (dir)
+    }
+
+    /// Whether `dir`, or any directory one level below it, holds `lib<name>.*`
+    /// with the extension `form` implies.
+    METHOD libraryUnder(REFERENCE String dir, REFERENCE String libName, REFERENCE String form) RETURNS (boolean found) {
+        found = FALSE
+        String want := ("lib$1.")->format(libName)
+        Path dp := CREATE(dir)
+        IF NOT dp->isDirectory() THEN { RETURN (found) }
+        IF dp->listFiles() THEN {
+            Array[Path] files := $RETURNED
+            int64 filesLen = files->size()
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path f =@ files[i]
+                String bn := f->basename()
+                IF bn->startsWith(want) AND extensionFits(bn, form) THEN {
+                    found = TRUE
+                    RETURN (found)
+                }
+            }
+            // One level down — Debian's `<libdir>/<triplet>/`.
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path sub =@ files[i]
+                IF sub->isDirectory() THEN {
+                    IF sub->listFiles() THEN {
+                        Array[Path] inner := $=
+                        FOR k = 0 UNTIL inner->size() {
+                            REFERENCE Path g =@ inner[k]
+                            String gb := g->basename()
+                            IF gb->startsWith(want) AND extensionFits(gb, form) THEN {
+                                found = TRUE
+                                RETURN (found)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RETURN (found)
+    }
+
+    /// Whether a filename's extension matches the declared form.
+    ///
+    /// `form` is the whole reason this is a field: `-lfoo` finds either a shared
+    /// object or an archive depending on search order, so intent has to be
+    /// stated rather than inferred.
+    METHOD extensionFits(REFERENCE String fileName, REFERENCE String form) RETURNS (boolean fits) {
+        fits = FALSE
+        IF form->equals("static") THEN {
+            fits = fileName->endsWith(".a")
+            RETURN (fits)
+        }
+        // The platform's own shared-library extension, from build-config.json.
+        IF .libExt->length() == 0 THEN { RETURN (fits) }
+        IF fileName->endsWith((".$1")->format(.libExt)) THEN {
+            fits = TRUE
+            RETURN (fits)
+        }
+        // A versioned soname, `libfoo.<ext>.3`: the extension, then a version.
+        fits = fileName->contains((".$1.")->format(.libExt))
+        RETURN (fits)
+    }
+
+    /// A package's version according to pkg-config, or "".
+    ///
+    /// The ONLY rung that knows a version, which is why a version constraint is
+    /// advisory: four of the five external dependencies in this repo yield
+    /// nothing here.
+    METHOD versionFromPkgConfig(REFERENCE String pkgConfigName) RETURNS (String version) {
+        version = ""
+        IF pkgConfigName->length() == 0 THEN { RETURN (version) }
+        IF NOT toolOnPath("pkg-config") THEN { RETURN (version) }
+        String[] args
+        args[args.length] := "--modversion"
+        args[args.length] := pkgConfigName->clone()
+        ProcessResult pr = Process->run("pkg-config", args)
+        IF pr.exitCode == 0 THEN { version := pr.out->trim() }
+        RETURN (version)
+    }
+
+    /// The version macro out of a vendored header, for `form: source`.
+    ///
+    /// A vendored tree has no package manager to ask, so the header is the only
+    /// witness. Reads `#define <macro> "x.y.z"` and returns what is between the
+    /// quotes.
+    METHOD versionFromHeader(REFERENCE String headerPath, REFERENCE String macro) RETURNS (String version) {
+        version = ""
+        Path hp := CREATE(headerPath)
+        IF NOT hp->exists() THEN { RETURN (version) }
+        String text := hp->readText()
+        String needle := ("define $1")->format(macro)
+        String quote = "\""
+        // Nested rather than early-returned: `$=` is only readable inside the
+        // IF-pipe that produced it (E6053), so each find has to open a block.
+        IF (text->find(needle)) THEN {
+            int64 at := $=
+            String rest := text->substring(at, text->length() - at)
+            IF (rest->find(quote)) THEN {
+                int64 q1 := $=
+                String after := rest->substring(q1 + 1, rest->length() - (q1 + 1))
+                IF (after->find(quote)) THEN {
+                    int64 q2 := $=
+                    version := after->substring(0, q2)
+                }
+            }
+        }
+        RETURN (version)
+    }
+
+    /// The package name as an environment-variable fragment: uppercased, with
+    /// `-` mapped to `_`.
+    ///
+    /// Safe because `validate` already refused anything outside
+    /// `[a-z][a-z0-9-]*`, so no separator or expansion can reach here.
+    /// There is no `String.replace` in the kernel, so the dash mapping is a
+    /// split and a rejoin.
+    METHOD envNameOf(REFERENCE String name) RETURNS (String out) {
+        String upper := name->toUpper()
+        String[] parts := upper->split("-")
+        DynamicString d := CREATE()
+        FOR i = 0 UNTIL parts.length {
+            IF i > 0 THEN { $? := d->append("_") }
+            $? := d->append(parts[i])
+        }
+        out := d->toString()
+        RETURN (out)
+    }
+
+    /// Whether `tool` is executable somewhere on PATH.
+    METHOD toolOnPath(REFERENCE String tool) RETURNS (boolean found) {
+        found = FALSE
+        IF (System->getenv("PATH")) THEN {
+            String pathVar := $=
+            String[] dirs := pathVar->split(":")
+            FOR i = 0 UNTIL dirs.length {
+                Path cp := CREATE(("$1/$2")->format(dirs[i], tool))
+                IF cp->exists() THEN {
+                    found = TRUE
+                    RETURN (found)
+                }
+            }
+        }
+        RETURN (found)
+    }
+
+    // ── Phase 8.2 — what epm says ─────────────────────────────────────────────
+
+    /// A warning when the resolved version does not satisfy the constraint, or
+    /// "" when it does, when there is no constraint, or when either side cannot
+    /// be parsed.
+    ///
+    /// WARNS, permanently, and never fails — Brian's decision of 2026-09-12. A
+    /// constraint is documentation plus a diagnostic. Four of the five external
+    /// dependencies in this repo yield no version at all, so a constraint that
+    /// cannot be checked is the normal case rather than the exception, and an
+    /// unparseable version is treated as absent rather than as a problem.
+    ///
+    /// Reuses `Semver`, which already owns range parsing and comparison for
+    /// package versions. A second comparator would be a second place for the
+    /// same bug.
+    METHOD versionWarning(REFERENCE ExternalDep d, REFERENCE Resolution r) RETURNS (String msg) {
+        msg = ""
+        IF d.version->length() == 0 THEN { RETURN (msg) }
+        IF r.version->length() == 0 THEN { RETURN (msg) }
+        Semver sv := CREATE()
+        IF (sv->satisfies(r.version, d.version)) THEN {
+            boolean ok := $=
+            IF NOT ok THEN {
+                msg := ("'$1' wants $2 but $3 was found at $4")->format(d.name, d.version, r.version, r.prefix)
+            }
+        }
+        RETURN (msg)
+    }
+
+    /// What to say when a declared package could not be found.
+    ///
+    /// Names the package, the constraint, every rung that was tried, and the
+    /// install command for THIS platform. This is the message that replaces a
+    /// clang header-not-found, so it has to carry everything a developer needs to
+    /// act without reading the design document.
+    ///
+    /// Installer names are PRINTED and never executed (design §12.3): epm does
+    /// not install system libraries, on the evidence that Conan and vcpkg both
+    /// do and neither displaced the platform package manager.
+    METHOD missingMessage(REFERENCE ExternalDep d) RETURNS (String msg) {
+        NativeDep reg = registryFor(d.name)
+        DynamicString m := CREATE()
+        IF d.version->length() > 0 THEN {
+            $? := m->append(("external dependency '$1' $2 not found\n")->format(d.name, d.version))
+        }
+        ELSE {
+            $? := m->append(("external dependency '$1' not found\n")->format(d.name))
+        }
+        $? := m->append(("  needed for $1\n")->format(joinHeaders(d.headers)))
+        $? := m->append("  tried, in order:\n")
+        IF reg.varName->length() > 0 THEN {
+            $? := m->append(("    $1 in the environment\n")->format(reg.varName))
+        }
+        $? := m->append(("    $1 in the environment\n")->format(("EV_EXTERNAL_$1_PREFIX")->format(envNameOf(d.name))))
+        $? := m->append(("    external.$1.prefix in .epmrc\n")->format(d.name))
+        IF reg.brew->length() > 0 THEN {
+            $? := m->append(("    brew --prefix $1\n")->format(reg.brew))
+        }
+        IF reg.pkgConfig->length() > 0 THEN {
+            $? := m->append(("    pkg-config --variable=prefix $1\n")->format(reg.pkgConfig))
+        }
+        FOR i = 0 UNTIL reg.candidates.length {
+            $? := m->append(("    $1\n")->format(reg.candidates[i]))
+        }
+        IF reg.name->length() == 0 THEN {
+            $? := m->append(("  NOTE - '$1' has no entry in epm/build-config.json nativeDeps,\n")->format(d.name))
+            $? := m->append("         so only the environment, .epmrc and its own paths were available.\n")
+        }
+        IF .platform->equals("darwin") THEN {
+            IF reg.installBrew->length() > 0 THEN {
+                $? := m->append(("  install it with - $1")->format(reg.installBrew))
+            }
+        }
+        ELSE {
+            IF reg.installApt->length() > 0 THEN {
+                $? := m->append(("  install it with - $1")->format(reg.installApt))
+            }
+        }
+        msg := m->toString()
+        RETURN (msg)
+    }
+
+    /// `a, b` for a header list, or the package's own name when it has none.
+    METHOD joinHeaders(REFERENCE String[] headers) RETURNS (String out) {
+        out = "its headers"
+        IF headers.length == 0 THEN { RETURN (out) }
+        DynamicString d := CREATE()
+        FOR i = 0 UNTIL headers.length {
+            IF i > 0 THEN { $? := d->append(", ") }
+            $? := d->append(headers[i])
+        }
+        out := d->toString()
+        RETURN (out)
+    }
+
+    /// One line for the resolution report, printed before evc is invoked.
+    ///
+    /// Four columns: package, version, location, how it was found. A dash where a
+    /// version is genuinely unknowable, which is most of them. This is the whole
+    /// of the design's disclosure position — the developer is the detector for a
+    /// header-version mismatch, so the facts have to be in front of them on every
+    /// build.
+    METHOD reportLine(REFERENCE Resolution r) RETURNS (String line) {
+        String ver = "-"
+        IF r.version->length() > 0 THEN { ver := r.version->clone() }
+        String where = "-"
+        IF r.prefix->length() > 0 THEN { where := r.prefix->clone() }
+        line := ("  $1  $2  $3  ($4)")->format(r.name, ver, where, r.rung)
+        RETURN (line)
+    }
+
+    // ── Phase 8.3 — semantics ─────────────────────────────────────────────────
+
+    /// The compiler flags one resolved external contributes.
+    ///
+    /// An include flag only when the package declares headers, because a `system`
+    /// link has nothing to include. Defines travel WITH the external rather than
+    /// sitting in the module's own `buildFlags`, which is what lets a second
+    /// module linking the same package inherit them instead of copying them.
+    METHOD compilerFlags(REFERENCE ExternalDep d, REFERENCE Resolution r, MUTABLE REFERENCE String[] out) {
+        IF d.headers.length > 0 THEN {
+            IF d.link->equals("library") THEN {
+                // For `form: source` the resolved prefix IS the include
+                // directory — `resolvePrefix` already joined the module root to
+                // the declared relative path. Joining again produced
+                // `.../native/sqlite3/../../../SQLite/native/sqlite3`, which
+                // happened to still resolve and so would have gone unnoticed.
+                String incDir = ""
+                IF d.form->equals("source") THEN { incDir := r.prefix->clone() }
+                ELSE { incDir := dirFor(r.prefix, d.includeRel, "include") }
+                out[out.length] := ("-I$1")->format(incDir)
+            }
+        }
+        FOR i = 0 UNTIL d.defines.length {
+            out[out.length] := ("-D$1")->format(d.defines[i])
+        }
+    }
+
+    /// The linker flags one resolved external contributes.
+    ///
+    /// A `framework` is a TWO-TOKEN pair and must stay one, which the existing
+    /// flag de-dup already understands. A `system` library is a bare `-l`. A
+    /// `source` package contributes nothing: its objects come from the existing
+    /// `nativeSources` path and link like any other unit.
+    ///
+    /// A `static` archive is passed as its resolved ABSOLUTE PATH, not as `-L`
+    /// plus `-l`, because the darwin linker prefers a sibling `.dylib` on the
+    /// same search path and would silently link the shared copy instead. This is
+    /// the conclusion Cargo reached when it grew an explicit static link kind.
+    ///
+    /// NO runtime search path is emitted. `-Wl,` is a denied flag pattern whose
+    /// own rationale says rpath is driver-owned, and pkg-config hands back a
+    /// version-exact prefix that a routine upgrade turns into a dangling entry.
+    /// A prebuilt library already records its own install name, so the emission
+    /// bought nothing.
+    METHOD linkerFlags(REFERENCE ExternalDep d, REFERENCE Resolution r, MUTABLE REFERENCE String[] out) {
+        IF d.link->equals("framework") THEN {
+            out[out.length] := "-framework"
+            out[out.length] := d.framework->clone()
+            RETURN
+        }
+        IF d.link->equals("system") THEN {
+            FOR i = 0 UNTIL d.libraries.length {
+                out[out.length] := ("-l$1")->format(d.libraries[i])
+            }
+            RETURN
+        }
+        IF d.form->equals("source") THEN { RETURN }
+
+        String libDir := dirFor(r.prefix, d.libdirRel, "lib")
+        IF d.form->equals("static") THEN {
+            FOR i = 0 UNTIL d.libraries.length {
+                String archive := archivePathFor(libDir, d.libraries[i])
+                IF archive->length() > 0 THEN { out[out.length] := archive }
+            }
+            RETURN
+        }
+        out[out.length] := ("-L$1")->format(libDir)
+        FOR i = 0 UNTIL d.libraries.length {
+            out[out.length] := ("-l$1")->format(d.libraries[i])
+        }
+    }
+
+    /// The full path of `lib<name>.a` under `dir` or one level below, or "".
+    METHOD archivePathFor(REFERENCE String dir, REFERENCE String libName) RETURNS (String path) {
+        path = ""
+        String want := ("lib$1.a")->format(libName)
+        Path dp := CREATE(dir)
+        IF NOT dp->isDirectory() THEN { RETURN (path) }
+        IF dp->listFiles() THEN {
+            Array[Path] files := $RETURNED
+            int64 filesLen = files->size()
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path f =@ files[i]
+                IF f->basename()->equals(want) THEN {
+                    path := f->toString()
+                    RETURN (path)
+                }
+            }
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path sub =@ files[i]
+                IF sub->isDirectory() THEN {
+                    IF sub->listFiles() THEN {
+                        Array[Path] inner := $RETURNED
+                        int64 innerLen = inner->size()
+                        FOR k = 0 UNTIL innerLen {
+                            REFERENCE Path g =@ inner[k]
+                            IF g->basename()->equals(want) THEN {
+                                path := g->toString()
+                                RETURN (path)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        RETURN (path)
+    }
+
+    /// Whether this external's headers reach a CONSUMER of the declaring module.
+    ///
+    /// DERIVED, never declared. A module's emitted `.hpp` carries whatever its
+    /// manifest lists under `foreign.headers`, spliced in unconditionally with no
+    /// inlining or profile guard. So an external is public exactly when its own
+    /// declared headers intersect that list, and no author can get it wrong by
+    /// writing the answer down twice and disagreeing with themselves.
+    ///
+    /// On this repo's corpus that makes OpenSSL public to Networking's consumers
+    /// and Accelerate public to AdvancedMath's, while Regex's PCRE2 is private —
+    /// Regex reaches it through a C++ shim rather than through a bound header, so
+    /// nothing leaks.
+    METHOD isPublic(REFERENCE ExternalDep d, REFERENCE String[] foreignHeaders) RETURNS (boolean pub) {
+        pub = FALSE
+        FOR i = 0 UNTIL d.headers.length {
+            FOR k = 0 UNTIL foreignHeaders.length {
+                IF d.headers[i]->equals(foreignHeaders[k]) THEN {
+                    pub = TRUE
+                    RETURN (pub)
+                }
+            }
+        }
+        RETURN (pub)
+    }
+
+    /// A manifest's `foreign.headers` list.
+    METHOD readForeignHeaders(REFERENCE JsonValue root, MUTABLE REFERENCE String[] out) {
+        FOR i = 0 UNTIL root.fieldNames.length {
+            IF root.fieldNames[i]->equals("foreign") THEN {
+                REFERENCE JsonValue fo =@ root.fieldValues[i]
+                FOR k = 0 UNTIL fo.fieldNames.length {
+                    IF fo.fieldNames[k]->equals("headers") THEN {
+                        REFERENCE JsonValue arr =@ fo.fieldValues[k]
+                        readStrings(arr, out)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether every module declaring the same package agrees about it.
+    ///
+    /// `owners[i]` is the module that declared `all[i]`. Several modules MAY
+    /// declare one package — Cargo makes native-library ownership exclusive and
+    /// that rule would reject the Networking-plus-Crypto graph this repo is
+    /// heading for. What they may not do is disagree.
+    ///
+    /// `link` and `form` must match, because the two produce incompatible command
+    /// lines. And a package absorbed as `static` or `source` by more than one
+    /// module in one graph is refused outright: both forms copy the library into
+    /// a separate artifact, so the process would end up holding two copies of its
+    /// global state, which is a correctness bug rather than wasted bytes. That is
+    /// the one place Cargo's exclusivity instinct is right, and it is right
+    /// precisely because the form is absorbing.
+    MODIFY METHOD agree(REFERENCE ExternalDep[] all, REFERENCE String[] owners) RETURNS (boolean ok) {
+        ok = TRUE
+        FOR i = 0 UNTIL all.length {
+            // Bound to a local first: indexing a `REFERENCE` struct array and
+            // reading a field in one expression emits an indirection through a
+            // value array, which clang rejects. `Main.runList` binds
+            // `ResolvedDep d = rs.graphNodes[i]` for the same reason.
+            ExternalDep di = all[i]
+            FOR k = 0 UNTIL i {
+                ExternalDep dk = all[k]
+                IF di.name->equals(dk.name) THEN {
+                    IF NOT di.link->equals(dk.link) THEN {
+                        refuse(("'$1' is declared link=$2 by $3 and link=$4 by $5")->format(
+                               di.name, dk.link, owners[k], di.link, owners[i]))
+                        ok = FALSE
+                    }
+                    ELSE IF NOT di.form->equals(dk.form) THEN {
+                        refuse(("'$1' is declared form=$2 by $3 and form=$4 by $5")->format(
+                               di.name, dk.form, owners[k], di.form, owners[i]))
+                        ok = FALSE
+                    }
+                    ELSE IF absorbing(di.form) THEN {
+                        refuse(("'$1' is absorbed as $2 by both $3 and $4 - one process would hold two copies of its state")->format(
+                               di.name, di.form, owners[k], owners[i]))
+                        ok = FALSE
+                    }
+                }
+            }
+        }
+        RETURN (ok)
+    }
+
+    /// Whether a form copies the library into the consuming artifact.
+    METHOD absorbing(REFERENCE String form) RETURNS (boolean yes) {
+        yes = (form->equals("static")) OR (form->equals("source"))
+        RETURN (yes)
+    }
+
+    /// The union of two declarers' library lists, ordered by the LONGER list.
+    ///
+    /// Order is a link-time input, not a set: `ssl` depends on `crypto`, so a
+    /// naive first-seen union that met a crypto-only declarer first would invert
+    /// them and break a static link. Taking the order from the longer list keeps
+    /// the declarer that knows the whole package authoritative about its
+    /// sequence.
+    METHOD unionLibraries(REFERENCE String[] a, REFERENCE String[] b,
+                          MUTABLE REFERENCE String[] out) {
+        IF a.length >= b.length THEN {
+            FOR i = 0 UNTIL a.length { out[out.length] := a[i]->clone() }
+            FOR i = 0 UNTIL b.length {
+                IF NOT listHas(out, b[i]) THEN { out[out.length] := b[i]->clone() }
+            }
+            RETURN
+        }
+        FOR i = 0 UNTIL b.length { out[out.length] := b[i]->clone() }
+        FOR i = 0 UNTIL a.length {
+            IF NOT listHas(out, a[i]) THEN { out[out.length] := a[i]->clone() }
+        }
+    }
+
+    METHOD listHas(REFERENCE String[] items, REFERENCE String want) RETURNS (boolean found) {
+        found = FALSE
+        FOR i = 0 UNTIL items.length {
+            IF items[i]->equals(want) THEN {
+                found = TRUE
+                RETURN (found)
+            }
+        }
+        RETURN (found)
+    }
+
+    // ── Phase 8.4 — the whole graph ───────────────────────────────────────────
+
+    /// Every external declared anywhere in one resolved graph, with the module
+    /// that declared each.
+    ///
+    /// The root module is collected SEPARATELY because `Resolver.graphNodes`
+    /// holds only its transitive dependencies and not the module being built.
+    /// Missing that is how a module's own declaration would have gone unread.
+    ///
+    /// The design assigned this to `Resolver`. It lives here instead, because the
+    /// ruling is that ONE class owns external dependencies and `Resolver`'s job
+    /// is resolving Envzn packages; a graph walk it already performs is cheaper
+    /// to read from than to re-enter.
+    MODIFY METHOD collectFromGraph(REFERENCE String rootFolder, REFERENCE ResolvedDep[] nodes,
+                                   MUTABLE REFERENCE ExternalDep[] out,
+                                   MUTABLE REFERENCE String[] owners) {
+        collectFrom(rootFolder, out, owners)
+        FOR i = 0 UNTIL nodes.length {
+            ResolvedDep n = nodes[i]
+            IF n.found THEN {
+                collectFrom(n.path, out, owners)
+            }
+        }
+    }
+
+    /// Append one module folder's declarations, tagged with its own name.
+    MODIFY METHOD collectFrom(REFERENCE String moduleFolder,
+                              MUTABLE REFERENCE ExternalDep[] out,
+                              MUTABLE REFERENCE String[] owners) {
+        Manifest m := CREATE()
+        String mp := m->findManifestPath(moduleFolder)
+        IF mp->length() == 0 THEN { RETURN }
+        m->read(mp)
+        ExternalDep[] mine
+        parse(m.root, .platform, mine)
+        FOR k = 0 UNTIL mine.length {
+            out[out.length] = mine[k]
+            owners[owners.length] := moduleFolder->clone()
+        }
+    }
+
+    /// Whether any module in the graph declared an external at all.
+    ///
+    /// Lets a build stay exactly as quiet as it is today until something is
+    /// actually declared — the report is disclosure, not decoration.
+    METHOD anyDeclared(REFERENCE ExternalDep[] all) RETURNS (boolean any) {
+        any = (all.length > 0)
+        RETURN (any)
+    }
+
+    // ── Phase 8.7 — what actually got linked ──────────────────────────────────
+
+    /// The absolute library paths a built artifact records, read out of the
+    /// artifact itself.
+    ///
+    /// The ARTIFACT is the source of truth here, not a record epm keeps. There is
+    /// no lock file in this design, so there is nothing to go stale and nothing
+    /// that can disagree with reality — the binary says what it will load, and
+    /// this reads it with the platform's own tool.
+    ///
+    /// `@rpath` and `@loader_path` entries are skipped: those are Envzn's own
+    /// modules, resolved relative to the binary, and they are not external
+    /// dependencies. What remains is the absolute install names a prebuilt
+    /// library dictated, which is the thing that can be missing on another
+    /// machine and the thing this design accepts as given rather than rewrites.
+    METHOD linkedLibraries(REFERENCE String artifactPath, MUTABLE REFERENCE String[] out) {
+        Path ap := CREATE(artifactPath)
+        IF NOT ap->exists() THEN { RETURN }
+        String tool = "otool"
+        String flag = "-L"
+        IF NOT .platform->equals("darwin") THEN {
+            tool = "objdump"
+            flag = "-p"
+        }
+        IF NOT toolOnPath(tool) THEN { RETURN }
+        String[] args
+        args[args.length] := flag->clone()
+        args[args.length] := artifactPath->clone()
+        ProcessResult pr = Process->run(tool, args)
+        IF pr.exitCode != 0 THEN { RETURN }
+        String[] lines := pr.out->split("\n")
+        FOR i = 0 UNTIL lines.length {
+            String line := lines[i]->trim()
+            // `otool -L` opens with the artifact's OWN path followed by a colon.
+            // That is a heading, not a dependency, and taking it produced a
+            // "MISSING" report for the very file being inspected.
+            IF line->startsWith("/") AND (NOT line->endsWith(":")) THEN {
+                String[] parts := line->split(" ")
+                IF parts.length > 0 THEN {
+                    out[out.length] := parts[0]->clone()
+                }
+            }
+        }
+    }
+
+    /// Which of `paths` no longer exist on disk.
+    ///
+    /// OS-OWNED PREFIXES ARE SKIPPED, and that is not a shortcut. Since macOS 11
+    /// the system libraries live in the dyld shared cache and have NO file on
+    /// disk at all, so `/usr/lib/libSystem.B.dylib` is both perfectly loadable
+    /// and perfectly absent. Testing it reported three false failures on the
+    /// first run of this check. What matters here is the libraries a package
+    /// manager installed, which are real files and really can move.
+    METHOD missingPaths(REFERENCE String[] paths, MUTABLE REFERENCE String[] gone) {
+        FOR i = 0 UNTIL paths.length {
+            IF NOT osOwned(paths[i]) THEN {
+                Path p := CREATE(paths[i])
+                IF NOT p->exists() THEN { gone[gone.length] := paths[i]->clone() }
+            }
+        }
+    }
+
+    /// Whether a path belongs to the operating system rather than to a package
+    /// manager, and therefore need not exist as a file.
+    METHOD osOwned(REFERENCE String path) RETURNS (boolean owned) {
+        owned = FALSE
+        IF path->startsWith("/usr/lib/") THEN {
+            owned = TRUE
+            RETURN (owned)
+        }
+        IF path->startsWith("/System/") THEN {
+            owned = TRUE
+            RETURN (owned)
+        }
+        RETURN (owned)
+    }
+}

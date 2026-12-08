@@ -1,0 +1,183 @@
+// ClientTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::PlainHttpClient
+ALIAS Networking::HttpResponse
+ALIAS Networking::ListenSocket
+ALIAS Networking::SecureHttpClient
+ALIAS Networking::ServerControl
+ALIAS Networking::TlsContext
+ALIAS Networking::Posix
+
+// The HTTP clients with no server behind them: a transport failure is a
+// response with status 0 naming why, as HttpClient reports it, and a new
+// client has opened nothing.
+CLASS ClientTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("Client")
+        testATransportFailureIsStatusZeroNamingTheRefusal(r)
+        testANewClientHasOpenedNothing(r)
+        r->beginSection("Client: what HttpClient needs (design §13, phase 2)")
+        testARefusedConnectReadsConnectionFailed(r)
+        testANamedHostsFailedHandshakeIsRetriedWithoutSni(r)
+        testAnIpLiteralsFailedHandshakeIsNotRetried(r)
+        testTheTotalDeadlineCutsASlowResponse(r)
+        testARoomyTotalDeadlineLetsItFinish(r)
+        testTheIdleConnectionSeams(r)
+    }
+
+    // A loopback port nothing listens on: bound, read back, closed again.
+    METHOD closedPort() RETURNS int32 {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 1)
+        IF listener->open() THEN { }
+        ELSE { RETURN (0) }
+        int32 port = listener->port()
+        listener->close()
+        RETURN (port)
+    }
+
+    METHOD testATransportFailureIsStatusZeroNamingTheRefusal(MUTABLE REFERENCE evTest::TestRunner r) {
+        PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", closedPort())
+        client->setTimeouts(1000, 1000)
+        HttpResponse resp := client->get("/")
+        r->expectInt("a refused connection is status 0", resp->getStatusCode() INTO int64, 0)
+        String text := resp->getStatusText()
+        r->expectBool(("and its text names the refusal ($1)")->format(text), text->contains("efused"), TRUE)
+    }
+
+    METHOD testANewClientHasOpenedNothing(MUTABLE REFERENCE evTest::TestRunner r) {
+        PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", 80)
+        r->expectInt("connectionsOpened starts at 0", client->connectionsOpened() INTO int64, 0)
+    }
+
+    // ── phase 2: a local server for each test, as HttpServerTest does ────
+
+    // A plain HttpServerJob (see its routes) on a one-worker pool; the
+    // helpers that wait for its port and stop it are HttpServerTest's.
+    METHOD testARefusedConnectReadsConnectionFailed(MUTABLE REFERENCE evTest::TestRunner r) {
+        PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", closedPort())
+        client->setTimeouts(1000, 1000)
+        HttpResponse resp := client->get("/")
+        String text := resp->getStatusText()
+        r->expectBool(("a refused connect reads 'Connection Failed: …' ($1)")->format(text), text->startsWith("Connection Failed: "), TRUE)
+    }
+
+    // TLS to a plain echo server, which sends the ClientHello straight back,
+    // so the handshake fails at once; for a name the client retries once
+    // without SNI on a new connection — the server serves two.
+    METHOD testANamedHostsFailedHandshakeIsRetriedWithoutSni(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("a named host's failed handshake is tried twice", tlsToPlainServes(r, "localhost"), 2)
+    }
+
+    METHOD testAnIpLiteralsFailedHandshakeIsNotRetried(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->expectInt("an IP literal's failed handshake is tried once", tlsToPlainServes(r, "127.0.0.1"), 1)
+    }
+
+    // How many connections the plain echo server served after one TLS GET to
+    // host; the response must be status 0 reading "Connection Failed: TLS
+    // handshake failed …". The server and its helpers are ServerTest's.
+    METHOD tlsToPlainServes(MUTABLE REFERENCE evTest::TestRunner r, REFERENCE String host) RETURNS int64 {
+        ServerTest h := CREATE ServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE RunServerJob(FALSE, 8, 256, 100, control, log))
+        int32 port = h->boundPort(control)
+        int64 served = -1
+        IF h->bound(r, ("TLS to a plain server as $1")->format(host), port) THEN {
+            TlsContext tls := CREATE TlsContext()
+            $? := tls->loadClientTrusting(TestCerts.caPem())
+            SecureHttpClient client := CREATE SecureHttpClient(host, port, tls)
+            client->setTimeouts(1000, 2000)
+            HttpResponse resp := client->get("/hello")
+            String text := resp->getStatusText()
+            r->expectBool(("$1$: the failure reads 'Connection Failed: TLS handshake failed' ($2)")->format(host, text), text->startsWith("Connection Failed: TLS handshake failed"), TRUE)
+            r->expectInt(("$1$: no connection counts as opened")->format(host), client->connectionsOpened() INTO int64, 0)
+            // Served is counted as each connection ends; give the second one
+            // time to arrive, so a missing retry reads as 1, not as a race.
+            MeasuringTimer clock := CREATE()
+            clock->silence()
+            WHILE clock->elapsedNanos() < 300000000 DO { Posix.sleepMillis(10) }
+            served = control->servedCount()
+        }
+        h->finish(r, pool, control, log)
+        RETURN (served)
+    }
+
+    // GET /slow (300 ms) under a 100 ms total deadline: status 0, named, and
+    // given up near the deadline rather than at the 2 s read limit.
+    METHOD testTheTotalDeadlineCutsASlowResponse(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "a total deadline cuts /slow", port) THEN {
+            PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", port)
+            client->setTimeouts(1000, 2000)
+            client->setTotalTimeout(100)
+            MeasuringTimer clock := CREATE()
+            clock->silence()
+            HttpResponse resp := client->get("/slow")
+            int64 waited = clock->elapsedNanos() / 1000000
+            r->expectInt("a cut /slow is status 0", resp->getStatusCode() INTO int64, 0)
+            r->expectString("and names the deadline", resp->getStatusText(), "Receive Failed: total deadline exceeded")
+            r->expectBool(("near 100 ms, not 300 or 2000 ($1 ms)")->format(waited), (waited >= 80) AND (waited < 290), TRUE)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    METHOD testARoomyTotalDeadlineLetsItFinish(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "a roomy total deadline", port) THEN {
+            PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", port)
+            client->setTimeouts(1000, 2000)
+            client->setTotalTimeout(2000)
+            HttpResponse resp := client->get("/slow")
+            r->expectInt("under a 2 s total deadline /slow is 200", resp->getStatusCode() INTO int64, 200)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    // hasIdle after a reusable response; dropIdleTransport makes the kept
+    // connection stale, and the next GET recovers on a new one; closeIdle
+    // empties it.
+    METHOD testTheIdleConnectionSeams(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(FALSE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "the idle connection seams", port) THEN {
+            PlainHttpClient client := CREATE PlainHttpClient("127.0.0.1", port)
+            client->setTimeouts(1000, 2000)
+            r->expectBool("a new client holds no idle connection", client->hasIdle(), FALSE)
+            $? := client->get("/hello")
+            r->expectBool("a reusable response leaves one idle", client->hasIdle(), TRUE)
+            client->dropIdleTransport()
+            HttpResponse again := client->get("/hello")
+            r->expectInt("after a dropped idle connection the GET still succeeds", again->getStatusCode() INTO int64, 200)
+            r->expectInt("on a second connection", client->connectionsOpened() INTO int64, 2)
+            client->closeIdle()
+            r->expectBool("closeIdle leaves none", client->hasIdle(), FALSE)
+        }
+        h->finish(r, pool, control, log)
+    }
+}

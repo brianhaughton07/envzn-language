@@ -1,0 +1,310 @@
+/*
+ SortedList.ev — defines the SortedList[T] class per
+ ENVZN_CONSTITUTION §SortedList (L703–716).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Defines the SortedList[T] class per ENVZN_CONSTITUTION §SortedList (L703–716).
+///
+/// SortedList[T] is a collection that maintains its elements in
+/// ascending order (per `T->isLessThan`) at all times. Insertion
+/// walks to the sort position and splices; the order is invariant
+/// across the public API — there is no operation that produces an
+/// out-of-order sequence.
+///
+/// Composes on `LinkedList[T]`, as do Stack and Queue — one backing
+/// store shared across the composed collections. LinkedList provides
+/// mid-chain insert/remove via its `insertAt` / `removeAt` methods;
+/// SortedList drives them with a Comparable-aware position search.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// ORDER INVARIANT
+/// ──────────────────────────────────────────────────────────────────
+///
+/// At every public-API boundary, for any two indices i < j in the
+/// list, the element at i is `isLessThan` the element at j OR
+/// `isEqualTo` the element at j. Duplicates (per Equatable.isEqualTo,
+/// inherited via Comparable[T] EXTENDS Equatable[T]) are allowed and
+/// stored adjacently.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// SHORT-CIRCUIT SEARCH
+/// ──────────────────────────────────────────────────────────────────
+///
+/// Because the list is always sorted, `contains` and `remove` walk
+/// from the front and stop early when they cross the value's
+/// expected position:
+///
+///   - For `contains(v)`: scan from the head; if `v->isLessThan(elem)`
+///     becomes TRUE, the value is not present (any further elements
+///     are >= elem > v).
+///   - For `remove(v)`: same short-circuit; the first match is the
+///     one removed (matches duplicates' adjacent-storage rule).
+///
+/// Mean-case work is O(n/2) for both; worst-case is O(n). A real
+/// production version could replace LinkedList with a balanced tree
+/// (red-black, AVL) for O(log n), but that's a much larger
+/// implementation. This V1 form trades sorted-search complexity for
+/// implementation simplicity.
+// `Cloneable` joins the bound (2026-09-16, forced by E2146): SortedList stores
+// its elements in `LinkedList[T]`, whose own qualifier requires `T IS Cloneable`.
+// Asking only for `Comparable[T]` here admitted a Comparable-but-not-Cloneable
+// class that the backing list then could not hold — a gap the compiler could not
+// see until the forwarded-constraint rule existed.
+TEMPLATE: GIVEN TYPE T IS (Comparable[T] AND Cloneable), 
+                    PRIMITIVE (EXCEPT opaque, boolean, complex):
+FINAL CLASS SortedList[T] IMPLEMENTS Cloneable, Collection OF T {
+
+    // Backing storage. Maintains the sorted invariant via
+    // SortedList's discipline; LinkedList itself doesn't enforce
+    // order. T must implement Comparable[T] (which transitively
+    // requires Equatable[T]) — the cascade-failure rule fires at
+    // SortedList[T] instantiation if T doesn't.
+    PRIVATE LinkedList[T] data
+
+    // Mirrors `_data.length`. Updated on every mutation.
+    int32 length
+
+
+    /// Hand-written clone() — AUTO refused for the same cascade
+    /// reason as Queue / Stack / Deque / LinkedList: the synthesis
+    /// walker can't see T's Cloneable status from this instantiation
+    /// site through the LinkedList[T] composition. Walk the
+    /// underlying LinkedList's iterator and append a deep clone of
+    /// each element. Sort order is preserved because the source list
+    /// is already sorted and we visit front-to-back; we use
+    /// `data->append` (which adds to tail) rather than going through
+    /// SortedList.add's per-insert binary scan.
+    METHOD clone() RETURNS SortedList[T] {
+        SortedList[T] result := CREATE SortedList[T]()
+        // 2.0: LinkedListIterator is forward-only now. Use
+        // ReferenceIterator OF T and the WHILE-pipe-call shape.
+        ReferenceIterator OF T iter := .data->iterator()
+        WHILE iter->next() DO {
+            REFERENCE T value =@ $RETURNED
+            result.data->append(DUPLICATE value)     // owning-handle T → clone; value-class T → copy
+            result.length = result.length + 1
+        }
+        RETURN (result)
+    }
+
+
+    INIT() {
+        .data := CREATE LinkedList[T]()
+        .length = 0
+    }
+
+
+    CLEANUP {
+        // No-op. _data owns its LinkedList; cascade-frees through
+        // LinkedList's CLEANUP chain when SortedList drops.
+    }
+
+
+    /// ITERATOR — delegate to LinkedList's BidirectionalIterator
+    ///
+    /// The element order is insertion order, which by the order
+    /// invariant is also ascending. Callers iterate front-to-back
+    /// for ascending traversal; back-to-front via `previous()` for
+    /// descending.
+
+    METHOD iterator() RETURNS LinkedListIterator[T] {
+        LinkedListIterator[T] result := .data->iterator()
+        RETURN (result)
+    }
+
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.length == 0)
+    }
+
+    /// Number of elements currently stored. Read-only, O(1).
+    METHOD size() RETURNS int64 {
+        RETURN (.length)
+    }
+
+
+    MODIFY METHOD clear() {
+        .data := CREATE LinkedList[T]()
+        .length = 0
+    }
+
+
+    /// INSERT
+    ///
+    /// Walks the iterator to find the first position where
+    /// `value->isLessThan(elem)` becomes TRUE — that's where `value`
+    /// belongs in the sorted order. The iterator is held in a
+    /// nested block so it drops (releasing the mutation lock on
+    /// `_data`) before the call to `_data->insertAt`.
+
+    /// Insert `value` at the position that keeps the list sorted.
+    /// Per §10.2 the bare-named form **consumes** the source —
+    /// `value` is moved into the list. The walk reads `value` for
+    /// comparison (read-only, doesn't consume) before the final
+    /// `.data->insertAt` call which performs the move.
+    MODIFY METHOD insert(T value) RETURNS STATUS {
+        WHEN T IMPLEMENTS Cloneable {
+            IF value IS NOT VALID THEN {
+                RETURN (FAILURE("SortedList.insert: cannot store EMPTY value"))
+            }
+        }
+        ELSE { }
+        int32 insertIndex
+        LABEL lockedLoop {
+            insertIndex = .length
+            ReferenceIterator OF T iter := .data->iterator()
+            int32 i = 0
+            WHILE iter->next() DO {
+                REFERENCE T elem =@ $RETURNED
+                WHEN T IMPLEMENTS Comparable[T] {
+                    IF value->isLessThan(elem) THEN {
+                        insertIndex = i
+                        BREAK
+                    }
+                }
+                ELSE {
+                    IF value < elem THEN {
+                        insertIndex = i
+                        BREAK
+                    }
+                }
+                i = i + 1
+            }
+            // iter goes out of scope here; lock on _data lifts.
+        }
+        .data->insertAt(insertIndex, value)
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+
+    /// Deep-copy form of `insert`. `value` stays valid for the caller;
+    /// the clone is the one moved into the list.
+    MODIFY METHOD insertCopy(REFERENCE T value) RETURNS STATUS {
+        T copied := DUPLICATE value     // owning-handle T → clone; value-class T → copy
+        RETURN (insert(copied))
+    }
+
+
+    /// CONTAINS / REMOVE — short-circuit on Comparable order
+
+    METHOD contains(REFERENCE T value) RETURNS boolean {
+        ReferenceIterator OF T iter := .data->iterator()
+        WHILE iter->next() DO {
+            REFERENCE T elem =@ $RETURNED
+            WHEN T IMPLEMENTS Comparable[T] {
+                IF value->isLessThan(elem) THEN {
+                    RETURN (FALSE)              // walked past where value would be
+                }
+                IF NOT elem->isLessThan(value) THEN {   // not(elem<value) and not(value<elem, above) → equal
+                    RETURN (TRUE)
+                }
+            }
+            ELSE { // primitives
+                IF value < elem THEN {
+                    RETURN (FALSE)
+                }
+                ELSE IF value == elem THEN {
+                    RETURN (TRUE)
+                }
+            }
+        }
+        RETURN (FALSE)
+    }
+
+
+    /// Remove the first element equal to `value`. Returns TRUE if
+    /// a match was found and removed, FALSE otherwise.
+    MODIFY METHOD remove(REFERENCE T value) RETURNS boolean {
+        int32 removeIndex = -1
+        {
+            ReferenceIterator OF T iter := .data->iterator()
+            int32 i = 0
+            WHILE iter->next() DO {
+                REFERENCE T elem =@ $RETURNED
+                WHEN T IMPLEMENTS Comparable[T] {
+                    IF value->isLessThan(elem) THEN {
+                        BREAK                   // walked past — not present
+                    }
+                    IF NOT elem->isLessThan(value) THEN {   // not(elem<value) and not(value<elem, above) → equal
+                        removeIndex = i
+                        BREAK
+                    }
+                }
+                ELSE { // primitives
+                    IF value < elem THEN {
+                        BREAK
+                    }
+                    ELSE IF value == elem THEN {
+                        removeIndex = i
+                        BREAK
+                    }
+                }
+                i = i + 1
+            }
+            // iter drops; lock lifts.
+        }
+        IF removeIndex < 0 THEN {
+            RETURN (FALSE)
+        }
+        .data->removeAt(removeIndex)
+        .length = .length - 1
+        RETURN (TRUE)
+    }
+
+
+    /// FRONT / BACK ACCESS — convenience wrappers over LinkedList
+    ///
+    /// peekFirst returns the smallest element; peekLast the largest.
+    /// popFirst / popLast remove and return them. All four are O(1)
+    /// by virtue of LinkedList's existing front/back operations.
+
+    METHOD peekFirst() RETURNS (REFERENCE T value | STATUS s) {
+        IF .data->peekFirst() THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        s = FAILURE("sorted list is empty")
+        RETURN (s)
+    }
+
+    METHOD peekLast() RETURNS (REFERENCE T value | STATUS s) {
+        IF .data->peekLast() THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        s = FAILURE("sorted list is empty")
+        RETURN (s)
+    }
+
+    MODIFY METHOD popFirst() RETURNS (T value | STATUS s) {
+        IF .data->popFirst() THEN {
+            value := $RETURNED
+            .length = .length - 1
+            RETURN (value)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    MODIFY METHOD popLast() RETURNS (T value | STATUS s) {
+        IF .data->popLast() THEN {
+            value := $RETURNED
+            .length = .length - 1
+            RETURN (value)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+}

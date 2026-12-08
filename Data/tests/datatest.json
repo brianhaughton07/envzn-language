@@ -1,0 +1,12 @@
+{
+  "name": "datatest",
+  "version": "1.0.0",
+  "target": "executable",
+  "entrypoint": "datatest::Main::start",
+  "dependencies": [
+    { "name": "Data", "path": "../" },
+    { "name": "mda", "path": "../../mda" },
+    { "name": "Regex", "path": "../../Regex" },
+    { "name": "evTest", "path": "../../evTest" }
+  ]
+}

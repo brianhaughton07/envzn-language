@@ -1,0 +1,32 @@
+{
+  "name": "fxSource",
+  "version": "1.0.0",
+  "target": "shared_library",
+  "language_version": "2.0",
+  "dependencies": [],
+  "foreign": {
+    "headers": [
+      "sqlite3.h"
+    ]
+  },
+  "nativeSources": [
+    "native/sqlite3/sqlite3.c"
+  ],
+  "external-dependencies": [
+    {
+      "package": "sqlite3",
+      "version": ">=3.40",
+      "link": "library",
+      "form": "source",
+      "headers": [
+        "sqlite3.h"
+      ],
+      "include": "../../../SQLite/native/sqlite3",
+      "defines": [
+        "SQLITE_OMIT_LOAD_EXTENSION",
+        "SQLITE_DQS=0"
+      ],
+      "versionMacro": "SQLITE_VERSION"
+    }
+  ]
+}

@@ -1,0 +1,125 @@
+/*
+ Calendar.ev — the proleptic Gregorian calendar in UTC: epoch milliseconds
+ split into year-through-millisecond fields, and joined back.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Kernel-internal. DateTime splits with it and DateTimeFactory joins with it.
+///
+/// The day arithmetic is Howard Hinnant's days_from_civil / civil_from_days,
+/// which needs no libc and has no failure value: a 400-year era is 146,097
+/// days, and counting years from 1 March puts the leap day last.
+///
+/// No operation here can overflow. A day number is at most |int64| / 86,400,000
+/// ≈ 1.07e11, and every product below is at most that times 146,097's
+/// complement or 153 — far inside int64 — so the split never PANICs, even for
+/// an epoch value outside [year 1, year 9999]: it answers in the proleptic
+/// calendar instead. The year of such a value is at most ≈ 2.9e8, inside int32.
+INTERNAL NAMESPACE Calendar {
+
+    PRIVATE CONSTANT int64 MS_PER_DAY = 86400000
+    /// Days from 0000-03-01 to 1970-01-01.
+    PRIVATE CONSTANT int64 EPOCH_SHIFT = 719468
+    PRIVATE CONSTANT int64 DAYS_PER_ERA = 146097
+
+
+    /// TRUE when `year` has a 29 February.
+    METHOD isLeapYear(int32 year) RETURNS boolean {
+        IF year % 400 == 0 THEN {
+            RETURN (TRUE)
+        }
+        IF year % 100 == 0 THEN {
+            RETURN (FALSE)
+        }
+        RETURN (year % 4 == 0)
+    }
+
+
+    /// The number of days in `month` (1..12) of `year`.
+    METHOD daysInMonth(int32 year, int32 month) RETURNS int32 {
+        IF month == 2 THEN {
+            IF isLeapYear(year) THEN {
+                RETURN (29)
+            }
+            RETURN (28)
+        }
+        IF (month == 4) OR (month == 6) OR (month == 9) OR (month == 11) THEN {
+            RETURN (30)
+        }
+        RETURN (31)
+    }
+
+
+    /// Days from 1970-01-01 to year-month-day (days_from_civil). `year` ≥ 0.
+    METHOD daysFromCivil(int64 year, int64 month, int64 day) RETURNS int64 {
+        int64 y = year
+        IF month <= 2 THEN {
+            y = y - 1
+        }
+        int64 era = y ~/ 400
+        int64 yearOfEra = y - era * 400                               // [0, 399]
+        int64 shiftedMonth = (month + 9) % 12                         // March = 0 .. February = 11
+        int64 dayOfYear = (153 * shiftedMonth + 2) / 5 + day - 1      // [0, 365]
+        int64 dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear   // [0, 146096]
+        RETURN (era * DAYS_PER_ERA + dayOfEra - EPOCH_SHIFT)
+    }
+
+
+    /// Split `epochMs` (UTC) into `out`'s seven fields. Every int64 value
+    /// splits: a negative one rounds toward the past, so -1 is 1969-12-31
+    /// 23:59:59.999.
+    METHOD epochMsToFields(int64 epochMs, MUTABLE REFERENCE DateTimeFields out) {
+        int64 days = epochMs / MS_PER_DAY
+        int64 msOfDay = epochMs % MS_PER_DAY
+        IF msOfDay < 0 THEN {
+            msOfDay = msOfDay + MS_PER_DAY
+            days = days - 1
+        }
+        // civil_from_days
+        int64 shifted = days + EPOCH_SHIFT
+        int64 era = shifted ~/ DAYS_PER_ERA
+        int64 dayOfEra = shifted - era * DAYS_PER_ERA                 // [0, 146096]
+        int64 yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365   // [0, 399]
+        int64 dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)              // [0, 365]
+        int64 shiftedMonth = (5 * dayOfYear + 2) / 153                // [0, 11], March = 0
+        int64 year = yearOfEra + era * 400
+        int64 month = shiftedMonth + 3
+        IF shiftedMonth >= 10 THEN {
+            month = shiftedMonth - 9
+            year = year + 1
+        }
+        out.year = NumericUtilities.truncateToInt32(year)
+        out.month = NumericUtilities.truncateToInt32(month)
+        out.day = NumericUtilities.truncateToInt32(dayOfYear - (153 * shiftedMonth + 2) / 5 + 1)
+        int32 rest = NumericUtilities.truncateToInt32(msOfDay)        // [0, 86399999]
+        out.hour = rest / 3600000
+        out.minute = (rest / 60000) % 60
+        out.second = (rest / 1000) % 60
+        out.millisecond = rest % 1000
+    }
+
+
+    /// Join the fields back into epoch ms, or NumericLimits.INT64_MIN when any
+    /// is out of range: year [1, 9999] (LOCKED), a day that exists in its month
+    /// (no 30 February), hour, minute, second (60 allowed — a leap second,
+    /// counted as the first second of the next minute) and millisecond.
+    METHOD fieldsToEpochMs(int32 year, int32 month, int32 day, int32 hour, int32 minute,
+                           int32 second, int32 millisecond) RETURNS int64 {
+        int64 refused = NumericLimits.INT64_MIN
+        IF (year < 1) OR (year > 9999) THEN { RETURN (refused) }
+        IF (month < 1) OR (month > 12) THEN { RETURN (refused) }
+        IF (day < 1) OR (day > daysInMonth(year, month)) THEN { RETURN (refused) }
+        IF (hour < 0) OR (hour > 23) THEN { RETURN (refused) }
+        IF (minute < 0) OR (minute > 59) THEN { RETURN (refused) }
+        IF (second < 0) OR (second > 60) THEN { RETURN (refused) }
+        IF (millisecond < 0) OR (millisecond > 999) THEN { RETURN (refused) }
+        int64 seconds = daysFromCivil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second
+        RETURN (seconds * 1000 + millisecond)
+    }
+}

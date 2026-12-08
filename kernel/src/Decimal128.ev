@@ -1,0 +1,704 @@
+/*
+ Decimal128.ev — the `decimal128` primitive's backing value-class (V1, DESIGN_QUEUE #40).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// The `decimal128` primitive's backing value-class (V1, DESIGN_QUEUE #40).
+///
+/// `decimal128` is an IEEE 754-2008 exact base-10 numeric, backed by this
+/// compiler-known value-class. NEVER dev-instantiated (no `CREATE Decimal128` in
+/// user code); driven by the `decimal128` surface, literals, and AS/INTO. Copy-by-
+/// value, blittable. Exact + cohort-normalized ⇒ Comparable AND Hashable.
+///
+/// Storage is { int128 coefficient; int32 exponent }: value = coefficient × 10^exponent.
+/// int128 holds ~38 decimal digits, ≥ the IEEE decimal128 34-significant-digit
+/// requirement. The hard decimal machinery lives here (north-star "relocate the
+/// cost inward"); the dev surface is a plain primitive.
+///
+/// ROUNDING CONTEXT: a `RoundingMode` enum + the single `decideUp` decision
+/// funnel parametrize the reducers (reduced/mulReduce/divReduce) by (precision,
+/// mode); the bare operators forward (34, HALF_EVEN) so their behavior is
+/// unchanged. Public surface: `roundTo(places[, mode])` (decimal-place rounding)
+/// and `add/subtract/multiply/divide(other, precision, mode)` (explicit
+/// significant-digit context). See decimal128-design.md.
+PRIMITIVE Decimal128 {
+    int128 coefficient
+    int32 exponent
+
+    /// Default-initialize to zero (constitution I.D.i(b)).
+    INIT() {
+        .coefficient = 0
+        .exponent = 0
+    }
+
+    /// Construct from a (coefficient, exponent) pair: value = coefficient × 10^exponent.
+    /// The form the literal/conversion/arithmetic lowering targets.
+    INIT(int128 coeff, int32 exp) {
+        .coefficient = coeff
+        .exponent = exp
+    }
+
+    // ── private numeric helpers (called implicit-self) ───────────────────────
+
+    /// 10^n as int128, for 0 ≤ n ≤ 38 (callers keep n in range). n < 0 → 1.
+    METHOD powTen(int32 n) RETURNS int128 {
+        int128 p = 1
+        int32 i = 0
+        WHILE i < n DO {
+            p = p * 10
+            i = i + 1
+        }
+        RETURN (p)
+    }
+
+    /// Decimal digit count of |v| (zero counts as 1 digit). Overflow-safe (uses ~/).
+    METHOD digitCount(int128 v) RETURNS int32 {
+        int128 m = v
+        IF m < 0 THEN {
+            m = 0 - m
+        }
+        int32 d = 0
+        WHILE m > 0 DO {
+            m = m ~/ 10
+            d = d + 1
+        }
+        IF d == 0 THEN {
+            RETURN (1)
+        }
+        RETURN (d)
+    }
+
+    /// Single source of truth for "round the retained magnitude UP by one?"
+    /// across all seven RoundingMode values, given a cohort-free description
+    /// of what was dropped below the retained coefficient:
+    ///   - cmpHalf       — the dropped fraction vs ½ ULP of the last retained
+    ///                     digit: +1 above ½, 0 exactly ½ (a tie), −1 below ½.
+    ///   - nonzeroDropped — TRUE iff ANY nonzero digit was dropped (the directed
+    ///                     modes UP/CEILING/FLOOR round on any remainder, not
+    ///                     just at the half).
+    ///   - coeffOdd      — parity of the retained coefficient (HALF_EVEN tie-break).
+    ///   - neg           — sign of the value (CEILING/FLOOR are sign-directed).
+    /// Every reducing path (reduced / mulReduce / divReduce / roundedDrop)
+    /// funnels its rounding decision through here, so the bare operators'
+    /// fixed (34, HALF_EVEN) behavior and the explicit-mode surface share one
+    /// rule and cannot drift.
+    METHOD decideUp(int32 cmpHalf, boolean nonzeroDropped, boolean coeffOdd, boolean neg, RoundingMode mode) RETURNS boolean {
+        IF mode == RoundingMode.DOWN THEN {
+            RETURN (FALSE)
+        }
+        IF mode == RoundingMode.UP THEN {
+            RETURN (nonzeroDropped)
+        }
+        IF mode == RoundingMode.CEILING THEN {
+            RETURN ((NOT neg) AND nonzeroDropped)
+        }
+        IF mode == RoundingMode.FLOOR THEN {
+            RETURN (neg AND nonzeroDropped)
+        }
+        // half-family (HALF_EVEN / HALF_UP / HALF_DOWN): decide by the dropped
+        // fraction relative to ½; only an exact tie consults the mode.
+        IF cmpHalf > 0 THEN {
+            RETURN (TRUE)
+        }
+        IF cmpHalf < 0 THEN {
+            RETURN (FALSE)
+        }
+        IF mode == RoundingMode.HALF_UP THEN {
+            RETURN (TRUE)
+        }
+        IF mode == RoundingMode.HALF_DOWN THEN {
+            RETURN (FALSE)
+        }
+        // HALF_EVEN (default): a true tie rounds to the even neighbour.
+        RETURN (coeffOdd)
+    }
+
+    /// Drop the `drop` lowest decimal digits (drop ≥ 1) from an EXACT magnitude
+    /// `mag`, rounding per `mode` via decideUp, and return the rounded
+    /// magnitude. The dropped part has no sticky tail (mag is exact), so the
+    /// tie test is just remainder-vs-half. Used by roundTo (decimal-place
+    /// rounding); the sig-digit reducers compute cmpHalf inline because they
+    /// also carry a sticky direction.
+    METHOD roundedDrop(boolean neg, int128 mag, int32 drop, RoundingMode mode) RETURNS int128 {
+        int128 div = powTen(drop)
+        int128 q = mag ~/ div
+        int128 r = mag - q * div
+        int128 half = div ~/ 2
+        int32 cmpHalf = 0
+        IF r > half THEN {
+            cmpHalf = 1
+        }
+        ELSE IF r < half THEN {
+            cmpHalf = 0 - 1
+        }
+        boolean qOdd = (q % 2) != 0
+        IF decideUp(cmpHalf, r != 0, qOdd, neg, mode) THEN {
+            q = q + 1
+        }
+        RETURN (q)
+    }
+
+    /// Build a decimal128 from a sign + magnitude + exponent, rounding the
+    /// magnitude to ≤ `precision` significant digits with the given `mode`.
+    /// `stickyDir` carries information about digits below `mag` already dropped:
+    /// +1 = the true value is slightly ABOVE mag (round up at a tie), −1 =
+    /// slightly BELOW (round down at a tie), 0 = mag is exact (tie → per mode).
+    /// Bare `+`/`−` pass (34, HALF_EVEN) so their behavior is unchanged.
+    METHOD reduced(boolean neg, int128 mag, int32 exp, int32 stickyDir, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int128 m = mag
+        int32 e = exp
+        int32 d = digitCount(m)
+        IF d > precision THEN {
+            int32 drop = d - precision
+            int128 div = powTen(drop)
+            int128 q = m ~/ div
+            int128 r = m - q * div
+            int128 half = div ~/ 2
+            // fold the remainder-vs-half test and the carried sticky direction
+            // into one tri-state cmpHalf (an exact tie at r == half is nudged
+            // off the tie when the dropped low operand was nonzero).
+            int32 cmpHalf = 0
+            IF r > half THEN {
+                cmpHalf = 1
+            }
+            ELSE IF r < half THEN {
+                cmpHalf = 0 - 1
+            }
+            ELSE IF stickyDir > 0 THEN {
+                cmpHalf = 1
+            }
+            ELSE IF stickyDir < 0 THEN {
+                cmpHalf = 0 - 1
+            }
+            boolean nonzero = (r != 0) OR (stickyDir != 0)
+            boolean qOdd = (q % 2) != 0
+            IF decideUp(cmpHalf, nonzero, qOdd, neg, mode) THEN {
+                q = q + 1
+            }
+            m = q
+            e = e + drop
+            // a carry (…999 → 1…0) can push back over precision — drop one more.
+            IF digitCount(m) > precision THEN {
+                m = m ~/ 10
+                e = e + 1
+            }
+        }
+        int128 finalC = m
+        IF neg THEN {
+            finalC = 0 - finalC
+        }
+        decimal128 result := CREATE(finalC, e)
+        RETURN (result)
+    }
+
+    /// Sum of two decimals by sign+magnitude. Aligns the larger-exponent operand
+    /// UP exactly (bounded so it fits int128), rounds the smaller operand DOWN to
+    /// the working exponent capturing a tri-state sticky, combines by sign, then
+    /// reduces to 34 digits. Subtraction's guard-borrow is handled by the sticky
+    /// sign (a rounded-off subtrahend makes the true result slightly smaller).
+    METHOD addMagnitudes(int128 ca, int32 ea, int128 cb, int32 eb, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        boolean negA = FALSE
+        int128 ma = ca
+        IF ca < 0 THEN {
+            negA = TRUE
+            ma = 0 - ca
+        }
+        boolean negB = FALSE
+        int128 mb = cb
+        IF cb < 0 THEN {
+            negB = TRUE
+            mb = 0 - cb
+        }
+
+        // order so HI = the larger-exponent operand
+        int128 hiM = ma
+        int32 hiE = ea
+        boolean hiNeg = negA
+        int128 loM = mb
+        int32 loE = eb
+        boolean loNeg = negB
+        IF ea < eb THEN {
+            hiM = mb
+            hiE = eb
+            hiNeg = negB
+            loM = ma
+            loE = ea
+            loNeg = negA
+        }
+
+        // working exponent: align HI up by at most (37 − its digit count) so the
+        // scaled HI stays within int128; below that the LO operand is rounded off.
+        int32 cap = 37 - digitCount(hiM)
+        IF cap < 0 THEN {
+            cap = 0
+        }
+        int32 ew = loE
+        IF (hiE - loE) > cap THEN {
+            ew = hiE - cap
+        }
+
+        int128 hiAl = hiM * powTen(hiE - ew)
+        int128 loAl = loM
+        int32 stickyMag = 0
+        IF loE < ew THEN {
+            int128 div = powTen(ew - loE)
+            loAl = loM ~/ div
+            int128 rem = loM - loAl * div
+            IF rem != 0 THEN {
+                stickyMag = 1
+            }
+        }
+
+        int128 mag = 0
+        boolean rneg = FALSE
+        int32 stickyDir = 0
+        IF hiNeg == loNeg THEN {
+            mag = hiAl + loAl
+            rneg = hiNeg
+            stickyDir = stickyMag
+        }
+        ELSE IF hiAl >= loAl THEN {
+            mag = hiAl - loAl
+            rneg = hiNeg
+            stickyDir = 0 - stickyMag
+        }
+        ELSE {
+            mag = loAl - hiAl
+            rneg = loNeg
+            stickyDir = stickyMag
+        }
+        RETURN (reduced(rneg, mag, ew, stickyDir, precision, mode))
+    }
+
+    /// Product of two magnitudes (each < 10^34) at the given exponent, reduced to
+    /// ≤ 34 digits with round-half-even. Avoids a 256-bit binary intermediate by
+    /// splitting each coefficient at 10^17 into halves whose pairwise products all
+    /// fit int128 (< 10^34 < 2^113); the exact 68-digit product is carried as a
+    /// (high, low) decimal pair and reduced digit-by-digit with a sticky tail.
+    /// Significant-digit count of a value carried as a (high, low) decimal pair
+    /// hPart·10^34 + lPart, with lPart < 10^34. When the high part is nonzero its
+    /// lowest digit sits at decimal position 34, so the pair spans
+    /// digitCount(hPart) + 34 digits; otherwise the count is just lPart's. The
+    /// 34 here is the structural split exponent (10^34), independent of the
+    /// target precision.
+    METHOD pairDigits(int128 hPart, int128 lPart) RETURNS int32 {
+        IF hPart > 0 THEN {
+            RETURN (digitCount(hPart) + 34)
+        }
+        RETURN (digitCount(lPart))
+    }
+
+    METHOD mulReduce(boolean neg, int128 ma, int128 mb, int32 exp, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int128 p17 = powTen(17)
+        int128 p33 = powTen(33)
+        int128 p34 = powTen(34)
+        int128 caHi = ma ~/ p17
+        int128 caLo = ma % p17
+        int128 cbHi = mb ~/ p17
+        int128 cbLo = mb % p17
+        int128 pHH = caHi * cbHi
+        int128 pMid = caHi * cbLo + caLo * cbHi
+        int128 pLL = caLo * cbLo
+        // value = pHH·10^34 + pMid·10^17 + pLL, carried as H·10^34 + L (L < 10^34)
+        int128 hPart = pHH + pMid ~/ p17
+        int128 lowChunk = (pMid % p17) * p17 + pLL
+        IF lowChunk >= p34 THEN {
+            hPart = hPart + lowChunk ~/ p34
+            lowChunk = lowChunk % p34
+        }
+        int128 lPart = lowChunk
+        int32 e = exp
+        int128 roundDigit = 0
+        boolean sticky = FALSE
+        // drop the low digits one at a time until the value fits `precision`
+        // significant digits, shifting H's low digit into the top of L each step
+        // (the shift adds 0 once H is exhausted, so the same body keeps dropping
+        // from L for a sub-34 precision).
+        WHILE pairDigits(hPart, lPart) > precision DO {
+            int128 h0 = hPart % 10
+            int128 dropped = lPart % 10
+            lPart = lPart ~/ 10 + h0 * p33
+            hPart = hPart ~/ 10
+            IF roundDigit != 0 THEN {
+                sticky = TRUE
+            }
+            roundDigit = dropped
+            e = e + 1
+        }
+        int128 coeff = lPart
+        int32 cmpHalf = 0
+        IF roundDigit > 5 THEN {
+            cmpHalf = 1
+        }
+        ELSE IF roundDigit < 5 THEN {
+            cmpHalf = 0 - 1
+        }
+        ELSE IF sticky THEN {
+            cmpHalf = 1
+        }
+        boolean nonzero = (roundDigit != 0) OR sticky
+        boolean cOdd = (coeff % 2) != 0
+        IF decideUp(cmpHalf, nonzero, cOdd, neg, mode) THEN {
+            coeff = coeff + 1
+        }
+        IF digitCount(coeff) > precision THEN {
+            coeff = coeff ~/ 10
+            e = e + 1
+        }
+        IF neg THEN {
+            coeff = 0 - coeff
+        }
+        decimal128 result := CREATE(coeff, e)
+        RETURN (result)
+    }
+
+    /// Quotient of two magnitudes (mb ≠ 0) at the given exponent, to 34
+    /// significant digits with round-half-even. Schoolbook long division: take the
+    /// integer quotient, then emit fractional digits one at a time (each step
+    /// `rem*10 < 10^35` stays in int128) until 34 significant digits or an exact
+    /// remainder, then one guard digit + sticky for the final rounding.
+    METHOD divReduce(boolean neg, int128 ma, int128 mb, int32 exp, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int128 coeff = ma ~/ mb
+        int128 rem = ma % mb
+        int32 e = exp
+        int32 want = precision
+        WHILE rem != 0 DO {
+            int32 sig = 0
+            IF coeff > 0 THEN {
+                sig = digitCount(coeff)
+            }
+            IF sig >= want THEN {
+                BREAK
+            }
+            rem = rem * 10
+            int128 digit = rem ~/ mb
+            rem = rem % mb
+            coeff = coeff * 10 + digit
+            e = e - 1
+        }
+        int128 roundDigit = 0
+        boolean sticky = FALSE
+        IF rem != 0 THEN {
+            rem = rem * 10
+            roundDigit = rem ~/ mb
+            rem = rem % mb
+            IF rem != 0 THEN {
+                sticky = TRUE
+            }
+        }
+        int32 cmpHalf = 0
+        IF roundDigit > 5 THEN {
+            cmpHalf = 1
+        }
+        ELSE IF roundDigit < 5 THEN {
+            cmpHalf = 0 - 1
+        }
+        ELSE IF sticky THEN {
+            cmpHalf = 1
+        }
+        boolean nonzero = (roundDigit != 0) OR sticky
+        boolean cOdd = (coeff % 2) != 0
+        IF decideUp(cmpHalf, nonzero, cOdd, neg, mode) THEN {
+            coeff = coeff + 1
+        }
+        IF digitCount(coeff) > precision THEN {
+            coeff = coeff ~/ 10
+            e = e + 1
+        }
+        IF neg THEN {
+            coeff = 0 - coeff
+        }
+        decimal128 result := CREATE(coeff, e)
+        RETURN (result)
+    }
+
+    // ── operators ────────────────────────────────────────────────────────────
+
+    /// Cohort-normalized VALUE equality (the Equatable surface `a == b`): two
+    /// decimals are equal iff their numeric values match, regardless of cohort —
+    /// `1.0 == 1.00 == 1`. Computed as (a − b) having a zero coefficient (the
+    /// subtraction aligns + reduces exactly), so different representations of the
+    /// same value compare equal.
+    METHOD equals(decimal128 other) RETURNS boolean {
+        decimal128 diff := addMagnitudes(.coefficient, .exponent, 0 - other.coefficient, other.exponent, 34, RoundingMode.HALF_EVEN)
+        RETURN (diff.coefficient == 0)
+    }
+
+    /// Strict less-than (the Comparable surface): the sign of (a − b).
+    METHOD isLessThan(decimal128 other) RETURNS boolean {
+        decimal128 diff := addMagnitudes(.coefficient, .exponent, 0 - other.coefficient, other.exponent, 34, RoundingMode.HALF_EVEN)
+        RETURN (diff.coefficient < 0)
+    }
+
+    /// Cohort-invariant hash (the Hashable surface): hashes the CANONICAL form
+    /// (coefficient with trailing zeros stripped + adjusted exponent), so equal
+    /// values hash equal — the invariant that makes decimal128 a sound Dictionary/
+    /// Set key. FNV-1a over the canonical (coefficient, exponent). The int128 →
+    /// uint64 folds are inline unchecked narrowings (Decimal128 is a floor
+    /// primitive, emitted before NumericUtilities, so it can't call it).
+    METHOD hash() RETURNS uint64 {
+        int128 c = .coefficient
+        int32 e = .exponent
+        IF c == 0 THEN {
+            e = 0
+        }
+        ELSE {
+            WHILE (c % 10) == 0 DO {
+                c = c ~/ 10
+                e = e + 1
+            }
+        }
+        uint64 acc = HashConstants.FNV_OFFSET_BASIS_64
+        uint64 prime = HashConstants.FNV_PRIME_64
+        uint64 lo = NumericUtilities.truncateToUint64(c)
+        uint64 hi = NumericUtilities.truncateToUint64(c RSHIFT 64)
+        uint64 eb = NumericUtilities.toUint64(e)
+        acc = (acc BXOR lo) &* prime
+        acc = (acc BXOR hi) &* prime
+        acc = (acc BXOR eb) &* prime
+        RETURN (acc)
+    }
+
+    OPERATOR +(decimal128 other) RETURNS decimal128 {
+        RETURN (addMagnitudes(.coefficient, .exponent, other.coefficient, other.exponent, 34, RoundingMode.HALF_EVEN))
+    }
+
+    OPERATOR -(decimal128 other) RETURNS decimal128 {
+        RETURN (addMagnitudes(.coefficient, .exponent, 0 - other.coefficient, other.exponent, 34, RoundingMode.HALF_EVEN))
+    }
+
+    /// Negation — `-d` lowers to this (decimal128 has no C++ unary `operator-`).
+    /// Flip the coefficient's sign and keep the exponent: exact, never rounded,
+    /// and the cohort survives — `-(1.50)` is `-1.50`, which `0 - d` through
+    /// addMagnitudes would not promise.
+    METHOD negate() RETURNS decimal128 {
+        decimal128 r := CREATE(0 - .coefficient, .exponent)
+        RETURN (r)
+    }
+
+    /// Narrow a working exponent (computed in int64 to dodge int32 overflow UB)
+    /// back to the int32 exponent field, raising a recoverable MathError when the
+    /// scale overflows int32 — decision 2's "PANIC MathError on overflow".
+    /// Reachable: `d = d * d` doubles the exponent each step, so ~32 squarings
+    /// overflow. Decimal128 is emitted before the MathError class, so it cannot
+    /// `PANIC MathError` directly — it routes through the int128 floor-division
+    /// domain trap (INT64_MIN ~/ −1 → "floor division result out of range"), the
+    /// only MathError raiser reachable from a floor primitive. (The message is
+    /// the generic floor-div one; an exponent-specific message would need the
+    /// MathError class reordered ahead of Decimal128 — see decimal128-design.md.)
+    METHOD checkedExp(int64 e) RETURNS int32 {
+        IF (e > NumericLimits.INT32_MAX) OR (e < NumericLimits.INT32_MIN) THEN {
+            int64 mn = NumericLimits.INT64_MIN
+            int64 neg1 = 0 - 1
+            RETURN (NumericUtilities.truncateToInt32(mn ~/ neg1))
+        }
+        RETURN (NumericUtilities.truncateToInt32(e))
+    }
+
+    OPERATOR *(decimal128 other) RETURNS decimal128 {
+        int128 ca = .coefficient
+        int128 cb = other.coefficient
+        boolean neg = FALSE
+        int128 ma = ca
+        IF ca < 0 THEN {
+            neg = NOT neg
+            ma = 0 - ca
+        }
+        int128 mb = cb
+        IF cb < 0 THEN {
+            neg = NOT neg
+            mb = 0 - cb
+        }
+        int32 e = checkedExp((.exponent INTO int64) + (other.exponent INTO int64))
+        RETURN (mulReduce(neg, ma, mb, e, 34, RoundingMode.HALF_EVEN))
+    }
+
+    OPERATOR /(decimal128 other) RETURNS decimal128 {
+        // Divide-by-zero raises MathError through divReduce's `ma ~/ mb` (the
+        // int128 floor-division domain rule, I.F.ii) — the correct PANIC tier,
+        // and it avoids Decimal128 (a floor primitive, emitted before the
+        // MathError class) having to name the later error type directly.
+        int128 cb = other.coefficient
+        int128 ca = .coefficient
+        boolean neg = FALSE
+        int128 ma = ca
+        IF ca < 0 THEN {
+            neg = NOT neg
+            ma = 0 - ca
+        }
+        int128 mb = cb
+        IF cb < 0 THEN {
+            neg = NOT neg
+            mb = 0 - cb
+        }
+        int32 e = checkedExp((.exponent INTO int64) - (other.exponent INTO int64))
+        RETURN (divReduce(neg, ma, mb, e, 34, RoundingMode.HALF_EVEN))
+    }
+
+    // ── explicit rounding-context surface (precision + mode) ──────────────────
+    //
+    // The bare operators above always round to 34 significant digits with
+    // HALF_EVEN. These methods take the rounding choice explicitly — there is no
+    // ambient/global context (hidden state would violate the readable north-star;
+    // a DecimalContext value type is deferred). `roundTo` rounds to a decimal
+    // PLACE; the arithmetic methods round to a significant-digit PRECISION.
+
+    /// Clamp a caller-supplied precision to the type's valid range [1, 34]:
+    /// decimal128 carries at most 34 significant digits, and a precision below 1
+    /// is meaningless. Out-of-range requests are pinned to the nearest bound
+    /// rather than rejected — the result is always a well-formed decimal128.
+    METHOD clampPrecision(int32 p) RETURNS int32 {
+        IF p < 1 THEN {
+            RETURN (1)
+        }
+        IF p > 34 THEN {
+            RETURN (34)
+        }
+        RETURN (p)
+    }
+
+    /// Round to `places` digits after the decimal point, ties broken per `mode`.
+    /// Negative `places` rounds to tens / hundreds / … (place −2 → nearest 100).
+    /// A value already at this granularity or coarser is returned unchanged.
+    /// This is decimal-PLACE rounding (the everyday money/measurement operation);
+    /// significant-digit control is the `precision` arg on the arithmetic methods.
+    METHOD roundTo(int32 places, RoundingMode mode) RETURNS decimal128 {
+        int32 targetExp = 0 - places
+        IF .exponent >= targetExp THEN {
+            decimal128 same := CREATE(.coefficient, .exponent)
+            RETURN (same)
+        }
+        boolean neg = FALSE
+        int128 mag = .coefficient
+        IF mag < 0 THEN {
+            neg = TRUE
+            mag = 0 &- mag
+        }
+        int32 drop = targetExp - .exponent
+        int128 q = roundedDrop(neg, mag, drop, mode)
+        int128 c = q
+        IF neg THEN {
+            c = 0 - c
+        }
+        decimal128 result := CREATE(c, targetExp)
+        RETURN (result)
+    }
+
+    /// roundTo with the default HALF_EVEN (banker's) tie-break.
+    METHOD roundTo(int32 places) RETURNS decimal128 {
+        RETURN (roundTo(places, RoundingMode.HALF_EVEN))
+    }
+
+    /// Sum reduced to `precision` significant digits, ties per `mode` — the
+    /// explicit-context form of `+`.
+    METHOD add(decimal128 other, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int32 p = clampPrecision(precision)
+        RETURN (addMagnitudes(.coefficient, .exponent, other.coefficient, other.exponent, p, mode))
+    }
+
+    /// Difference reduced to `precision` significant digits, ties per `mode` —
+    /// the explicit-context form of `−`.
+    METHOD subtract(decimal128 other, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int32 p = clampPrecision(precision)
+        RETURN (addMagnitudes(.coefficient, .exponent, 0 - other.coefficient, other.exponent, p, mode))
+    }
+
+    /// Product reduced to `precision` significant digits, ties per `mode` — the
+    /// explicit-context form of `*`.
+    METHOD multiply(decimal128 other, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int32 p = clampPrecision(precision)
+        int128 ca = .coefficient
+        int128 cb = other.coefficient
+        boolean neg = FALSE
+        int128 ma = ca
+        IF ca < 0 THEN {
+            neg = NOT neg
+            ma = 0 - ca
+        }
+        int128 mb = cb
+        IF cb < 0 THEN {
+            neg = NOT neg
+            mb = 0 - cb
+        }
+        int32 e = checkedExp((.exponent INTO int64) + (other.exponent INTO int64))
+        RETURN (mulReduce(neg, ma, mb, e, p, mode))
+    }
+
+    /// Quotient to `precision` significant digits, ties per `mode` — the
+    /// explicit-context form of `/`. Divide-by-zero raises MathError through
+    /// divReduce's floor-division, exactly as `/` does.
+    METHOD divide(decimal128 other, int32 precision, RoundingMode mode) RETURNS decimal128 {
+        int32 p = clampPrecision(precision)
+        int128 cb = other.coefficient
+        int128 ca = .coefficient
+        boolean neg = FALSE
+        int128 ma = ca
+        IF ca < 0 THEN {
+            neg = NOT neg
+            ma = 0 - ca
+        }
+        int128 mb = cb
+        IF cb < 0 THEN {
+            neg = NOT neg
+            mb = 0 - cb
+        }
+        int32 e = checkedExp((.exponent INTO int64) - (other.exponent INTO int64))
+        RETURN (divReduce(neg, ma, mb, e, p, mode))
+    }
+
+    // ── approximate equality (≈ / ≉) ─────────────────────────────────────────
+
+    /// |v| — magnitude as a decimal128 (negate the coefficient, keep the
+    /// exponent). The cohort is irrelevant to closeTo (it compares values), so
+    /// no normalization is needed.
+    METHOD absOf(decimal128 v) RETURNS decimal128 {
+        int128 c = v.coefficient
+        IF c < 0 THEN {
+            c = 0 - c
+        }
+        decimal128 r := CREATE(c, v.exponent)
+        RETURN (r)
+    }
+
+    /// Approximate equality — the `≈` (U+2248) / `≉` (U+2249) surface. decimal128
+    /// is EXACT and 34 significant digits wide, so the `number` type's √machine-eps
+    /// epsilon (1.5e-8, sized for float64) is far too coarse here. closeTo is
+    /// RELATIVE (a fraction of the larger magnitude): the default tolerance agrees
+    /// to ~30 of 34 significant digits — it absorbs a few ULP of rounding noise
+    /// from `/`, `AS`, … without calling genuinely different values close. Use
+    /// `->isClose(other, rtol, atol)` for a caller-chosen tolerance.
+    METHOD closeTo(decimal128 other) RETURNS boolean {
+        decimal128 rtol := 1e-30   // ~30 sig-digit relative agreement
+        decimal128 atol := 1e-30   // tiny absolute floor so `x ≈ 0` works
+        RETURN (isClose(other, rtol, atol))
+    }
+
+    /// closeTo with caller-chosen relative + absolute tolerances (the principled-
+    /// tolerance companion, parallel to `number->isClose`): TRUE iff
+    /// |a − b| ≤ max(rtol·max(|a|,|b|), atol). `rtol` scales with the larger
+    /// operand magnitude (the relative term); `atol` is the absolute floor near
+    /// zero (where a relative test alone never matches a non-zero value).
+    METHOD isClose(decimal128 other, decimal128 rtol, decimal128 atol) RETURNS boolean {
+        decimal128 diff := addMagnitudes(.coefficient, .exponent, 0 - other.coefficient, other.exponent, 34, RoundingMode.HALF_EVEN)
+        decimal128 adiff := absOf(diff)
+        decimal128 selfV := CREATE(.coefficient, .exponent)
+        decimal128 aSelf := absOf(selfV)
+        decimal128 aOther := absOf(other)
+        decimal128 scale := aSelf
+        IF aSelf < aOther THEN {
+            scale := aOther
+        }
+        decimal128 bound := scale * rtol
+        IF bound < atol THEN {
+            bound := atol
+        }
+        // |a − b| ≤ bound  ⇔  NOT (bound < |a − b|)
+        RETURN (NOT (bound < adiff))
+    }
+}

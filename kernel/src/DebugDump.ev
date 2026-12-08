@@ -1,0 +1,110 @@
+/*
+ DebugDump.ev — the SNAPSHOT / STACKTRACE writer the compiler calls. Not for developers.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+// The line formatters (EV_snap.c) and the shadow stack's print (EV_shadow.c). Every one writes to
+// fd 2. Design: docs/specifications-drafted/snapshot-stacktrace-c-design.md §4.
+FOREIGN BIND ev_snap_header(String at)
+FOREIGN BIND ev_snap_line(String line)
+FOREIGN BIND ev_snap_count(String header, int64 n, String unit)
+FOREIGN BIND ev_snap_i64(String pad, String type, String name, int64 v)
+FOREIGN BIND ev_snap_u64(String pad, String type, String name, uint64 v)
+FOREIGN BIND ev_snap_i128(String pad, String type, String name, int128 v)
+FOREIGN BIND ev_snap_u128(String pad, String type, String name, uint128 v)
+FOREIGN BIND ev_snap_f64(String pad, String type, String name, float64 v)
+FOREIGN BIND ev_snap_bool(String pad, String type, String name, boolean v)
+FOREIGN BIND ev_snap_cp(String pad, String type, String name, uint32 cp)
+FOREIGN BIND ev_snap_text(String pad, String type, String name, String utf8, boolean quoted)
+FOREIGN BIND ev_snap_number(String pad, String type, String name, NumberKind tag, REFERENCE NumStore store)
+FOREIGN BIND ev_snap_complex(String pad, String type, String name, NumberKind reTag, REFERENCE NumStore re, NumberKind imagTag, REFERENCE NumStore imag)
+FOREIGN BIND ev_shadow_print()
+
+
+/// The compiler's SNAPSHOT / STACKTRACE writer. build_ir lowers a SNAPSHOT — and the dump an ASSERT
+/// or UNREACHABLE! prints before it aborts — into calls to these methods, one per line, and the C++
+/// emitter emits those calls only under `-debug`.
+///
+/// Public because a module's generated code must reach it (an INTERNAL namespace is callable from
+/// nowhere else, E6034); left out of the developer docs on purpose (Brian, 2026-11-12) — it is not
+/// a developer API, and its lines are the debug output's format, not a contract.
+/// @HIDDEN
+NAMESPACE DebugDump {
+
+    /// `SNAPSHOT at <at>` — `at` is `<src>:<line>`, with ` in LABEL a > b` when inside labels.
+    METHOD header(REFERENCE String at) {
+        FOREIGN::ev_snap_header(at)
+    }
+
+    /// One structural line: `@T[]`, `@Class`, `{`, `}`, `(empty)`.
+    METHOD line(REFERENCE String text) {
+        FOREIGN::ev_snap_line(text)
+    }
+
+    /// A collection's summary: `<header> (<n> <unit>)`.
+    METHOD count(REFERENCE String header, int64 n, REFERENCE String unit) {
+        FOREIGN::ev_snap_count(header, n, unit)
+    }
+
+    METHOD integer(REFERENCE String pad, REFERENCE String type, REFERENCE String name, int64 v) {
+        FOREIGN::ev_snap_i64(pad, type, name, v)
+    }
+
+    METHOD unsignedInteger(REFERENCE String pad, REFERENCE String type, REFERENCE String name, uint64 v) {
+        FOREIGN::ev_snap_u64(pad, type, name, v)
+    }
+
+    METHOD wideInteger(REFERENCE String pad, REFERENCE String type, REFERENCE String name, int128 v) {
+        FOREIGN::ev_snap_i128(pad, type, name, v)
+    }
+
+    METHOD wideUnsigned(REFERENCE String pad, REFERENCE String type, REFERENCE String name, uint128 v) {
+        FOREIGN::ev_snap_u128(pad, type, name, v)
+    }
+
+    METHOD real(REFERENCE String pad, REFERENCE String type, REFERENCE String name, float64 v) {
+        FOREIGN::ev_snap_f64(pad, type, name, v)
+    }
+
+    METHOD flag(REFERENCE String pad, REFERENCE String type, REFERENCE String name, boolean v) {
+        FOREIGN::ev_snap_bool(pad, type, name, v)
+    }
+
+    /// A character as `U+XXXX`; build_ir widens char8 / char16 to the code point.
+    METHOD codePoint(REFERENCE String pad, REFERENCE String type, REFERENCE String name, uint32 cp) {
+        FOREIGN::ev_snap_cp(pad, type, name, cp)
+    }
+
+    /// A String, in double quotes.
+    METHOD text(REFERENCE String pad, REFERENCE String type, REFERENCE String name, REFERENCE String v) {
+        FOREIGN::ev_snap_text(pad, type, name, v, TRUE)
+    }
+
+    /// A value shown by its own text, bare (a decimal128's digits).
+    METHOD bare(REFERENCE String pad, REFERENCE String type, REFERENCE String name, REFERENCE String v) {
+        FOREIGN::ev_snap_text(pad, type, name, v, FALSE)
+    }
+
+    /// A `number`: its own tag and store, which C switches on. By value (Brian, 2026-11-12):
+    /// a `number` is a 16-byte value, and passing one to a `REFERENCE Number` does not lower.
+    METHOD number(REFERENCE String pad, REFERENCE String type, REFERENCE String name, number n) {
+        FOREIGN::ev_snap_number(pad, type, name, n.tag, n.store)
+    }
+
+    /// A `complex`: its two `number`s' tags and stores, each by value as for `number`.
+    METHOD complex(REFERENCE String pad, REFERENCE String type, REFERENCE String name,
+                   number re, number imag) {
+        FOREIGN::ev_snap_complex(pad, type, name, re.tag, re.store, imag.tag, imag.store)
+    }
+
+    /// The STACKTRACE: this thread's frames, innermost first.
+    METHOD stack() {
+        FOREIGN::ev_shadow_print()
+    }
+}

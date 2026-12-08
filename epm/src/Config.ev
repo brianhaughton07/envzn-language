@@ -1,0 +1,97 @@
+// Config.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Config {
+    String installLocation       // "local" or "global"
+    String cacheDir
+    String compiler              // "auto" or explicit path
+    // Every key this class does not name, in file order, parallel arrays.
+    //
+    // Two reasons to keep them. `write` previously emitted only the three known
+    // keys, so a round trip SILENTLY DELETED anything else a developer had put
+    // in their `.epmrc` — the same class of loss `Manifest.writeFiltered` exists
+    // to prevent. And external-dependency prefix overrides live here, as
+    // `external.<package>.prefix`, because this file's grammar is flat
+    // `key = value` with no section support.
+    INTERNAL String[] extraKeys
+    INTERNAL String[] extraValues
+
+    INIT() {
+        .installLocation = "local"
+        .cacheDir = "./.epm/packages"
+        .compiler = "auto"
+    }
+
+    // Read .epmrc. Missing file leaves defaults in place.
+    // Format: `key = value` per line. '#' starts a comment. Whitespace around '=' is trimmed.
+    MODIFY METHOD read(REFERENCE String filePath) {
+        Path p := CREATE(filePath)
+        IF NOT p->exists() THEN {
+            RETURN
+        }
+        String src := p->readText()
+        String[] lines = src->split("\n")
+        // Search needles materialised as char32[] (StringView's element type).
+        String hashLit := "#"
+        char32[] hashN  := hashLit->view(0, hashLit->length())->copy()
+        String eqLit   := "="
+        char32[] eqN    := eqLit->view(0, eqLit->length())->copy()
+        FOR i = 0 UNTIL lines.length {
+            String line := lines[i]->trim()
+            IF line->length() == 0 THEN { CONTINUE }
+            IF line->view(0, line->length())->startsWith(hashN) THEN { CONTINUE }
+            int64 eq
+            IF line->view(0, line->length())->find(eqN) THEN { eq = $= } ELSE { CONTINUE }
+            String key := line->substring(0, eq)->trim()
+            String rawVal := line->substring(eq + 1, line->length() - (eq + 1))
+            // Strip inline comment: everything from '#' onward.
+            IF rawVal->view(0, rawVal->length())->find(hashN) THEN {
+                int64 hashAt := $=
+                rawVal := rawVal->substring(0, hashAt)
+            }
+            String value := rawVal->trim()
+            IF key->equals("install_location") THEN { .installLocation := value }
+            ELSE IF key->equals("cache_dir") THEN { .cacheDir := value }
+            ELSE IF key->equals("compiler") THEN { .compiler := value }
+            ELSE {
+                .extraKeys[.extraKeys.length] := key->clone()
+                .extraValues[.extraValues.length] := value->clone()
+            }
+        }
+    }
+
+    /// The value for `key`, or "" when the file did not carry it.
+    ///
+    /// Used for `external.<package>.prefix` and its `.include` / `.libdir`
+    /// siblings — rung 2 of the resolution ladder, and the place a PATH belongs,
+    /// since a module author cannot know the layout of a machine they have never
+    /// seen.
+    METHOD get(REFERENCE String key) RETURNS (String value) {
+        value = ""
+        FOR i = 0 UNTIL .extraKeys.length {
+            IF .extraKeys[i]->equals(key) THEN {
+                value := .extraValues[i]->clone()
+                RETURN (value)
+            }
+        }
+        RETURN (value)
+    }
+
+    METHOD write(REFERENCE String filePath) {
+        DynamicString out := CREATE()
+        $? := out->append(("install_location = $1\n")->format(.installLocation))
+        $? := out->append(("cache_dir = $1\n")->format(.cacheDir))
+        $? := out->append(("compiler = $1\n")->format(.compiler))
+        // Unknown keys are PRESERVED, not dropped. See the field comment.
+        FOR i = 0 UNTIL .extraKeys.length {
+            $? := out->append(("$1 = $2\n")->format(.extraKeys[i], .extraValues[i]))
+        }
+        Path p := CREATE(filePath)
+        p->writeText(out->toString())
+    }
+}

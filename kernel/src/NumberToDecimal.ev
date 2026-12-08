@@ -1,0 +1,109 @@
+// NumberToDecimal.ev — number/complex → decimal (coefficient, exponent) parts for
+// `number AS decimal128` and `complex AS decimal128`. Orders after Number,
+// Complex, and FloatToDecimal (the float arm reuses its Ryu parts).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Like the String / float producers, these return only the PARTS — the kernel
+// can't construct a value-class primitive, so the compiler's `… AS decimal128`
+// lowering assembles Decimal128(coeff, exp) from them.
+
+MODULE ENVZN
+
+NAMESPACE NumberToDecimal {
+
+    /// number → decimal parts. An INTEGER subtype is exact (coefficient = store.i,
+    /// exponent 0); a FLOAT subtype takes the Ryu shortest-decimal route (and so
+    /// inherits its only failure mode — a non-finite float).
+    METHOD numberParts(number v) RETURNS (DecimalParts parts | STATUS status) {
+        IF v.tag == NumberKind.INTEGER THEN {
+            DecimalParts result
+            result.coefficient = v.store.i INTO int128
+            result.exponent = 0
+            parts = result
+            RETURN (parts)
+        }
+        IF (FloatToDecimal.float64Parts(v.store.f)) THEN {
+            parts = $RETURNED
+            RETURN (parts)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// int128 → decimal parts (Bug #269). Exact when the value fits decimal128's
+    /// 34 significant digits (|v| < 10^34); a wider value FAILS rather than
+    /// silently rounding — the exact-or-fail `INTO` contract that keeps decimal128
+    /// from ever losing precision. coefficient = v directly (int128 → int128).
+    METHOD int128Parts(int128 v) RETURNS (DecimalParts parts | STATUS status) {
+        int128 limit = 1
+        int32 i = 0
+        WHILE i < 34 DO {
+            limit = limit * 10
+            i = i + 1
+        }
+        IF (v >= limit) OR (v <= (0 - limit)) THEN {
+            status = FAILURE("int128 INTO decimal128: value exceeds 34 significant digits")
+            RETURN (status)
+        }
+        DecimalParts result
+        result.coefficient = v
+        result.exponent = 0
+        parts = result
+        RETURN (parts)
+    }
+
+    /// uint128 → decimal parts (Bug #269). Exact when < 10^34; wider FAILS. The
+    /// magnitude (< 2^113, so it fits a positive int128) is reassembled into the
+    /// signed coefficient from its 64-bit halves — there is no uint128→int128
+    /// operator, and the low half is halved-then-doubled so the int64 reinterpret
+    /// never goes negative (the DecimalCodec.bidToParts shape).
+    METHOD uint128Parts(uint128 v) RETURNS (DecimalParts parts | STATUS status) {
+        uint128 limit = 1
+        int32 i = 0
+        WHILE i < 34 DO {
+            limit = limit * 10
+            i = i + 1
+        }
+        IF v >= limit THEN {
+            status = FAILURE("uint128 INTO decimal128: value exceeds 34 significant digits")
+            RETURN (status)
+        }
+        uint64 lo = NumericUtilities.truncateToUint64(v)
+        uint64 hi = NumericUtilities.truncateToUint64(v RSHIFT 64)
+        int128 twoTo64 = 1
+        twoTo64 = twoTo64 LSHIFT 64
+        int128 hi128 = NumericUtilities.toInt64(hi) INTO int128
+        int128 loHalf = NumericUtilities.toInt64(lo RSHIFT 1) INTO int128
+        int128 lo128 = (loHalf LSHIFT 1) BOR (NumericUtilities.toInt64(lo BAND 1) INTO int128)
+        DecimalParts result
+        result.coefficient = hi128 * twoTo64 + lo128
+        result.exponent = 0
+        parts = result
+        RETURN (parts)
+    }
+
+    /// complex → decimal parts. A complex projects onto a real decimal128 only
+    /// when its imaginary part is zero (there is no ordering or real embedding of
+    /// a genuinely-complex value); otherwise FAILURE. The real part is a `number`,
+    /// so it routes through numberParts.
+    METHOD complexParts(complex v) RETURNS (DecimalParts parts | STATUS status) {
+        number zero = 0
+        IF NOT (v.imag == zero) THEN {
+            status = FAILURE("AS decimal128 from complex: imaginary part is non-zero")
+            RETURN (status)
+        }
+        IF (NumberToDecimal.numberParts(v.re)) THEN {
+            parts = $RETURNED
+            RETURN (parts)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+}

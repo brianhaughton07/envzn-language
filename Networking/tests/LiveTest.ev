@@ -1,0 +1,325 @@
+// LiveTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// The three live round-trips that define what Networking is for:
+//
+//   testGitHubApi  — GET https://api.github.com/... (keyless JSON API)
+//   testRedirect   — GET GitHub's archive tarball: github.com 302-redirects to
+//                    codeload (cross-host), which serves it chunked. This is
+//                    EPM's downloadTarball path; success is the FINAL 200 and
+//                    a body that starts with the gzip magic 1f 8b.
+//   testClaudeApi  — POST https://api.anthropic.com/v1/messages with headers
+//                    and a JSON body; skipped unless ANTHROPIC_API_KEY is set.
+//   testRetry      — GET https://httpbin.org/status/503 under a two-attempt,
+//                    300 ms policy: the final answer is still 503, and the
+//                    round-trip took at least the one wait, which is the only
+//                    observable proof that the retry loop and the sleep ran.
+//
+// HttpResponse is read via getters; the body is a ByteBuffer, so substring
+// checks build a ByteBuffer needle (`"…" INTO ByteBuffer`) and use contains.
+CLASS LiveTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("live: GitHub API GET")
+        testGitHubApi(r)
+        r->beginSection("live: redirect + chunked tarball")
+        testRedirect(r)
+        r->beginSection("live: Claude API POST")
+        testClaudeApi(r)
+        r->beginSection("live: retry on 503")
+        testRetry(r)
+        r->beginSection("live: POST bytes")
+        testPostBytes(r)
+        r->beginSection("live: IP-literal host (no SNI)")
+        testIpLiteralHost(r)
+        r->beginSection("live: connection reuse")
+        testConnectionReuse(r)
+        testStaleConnectionRecovers(r)
+        testDroppedIdleConnectionRecovers(r)
+        testPoolHoldsSeveralHosts(r)
+        testPoolCapacity(r)
+        r->beginSection("live: IPv6-literal host")
+        testIpv6LiteralHost(r)
+        r->beginSection("live: total deadline")
+        testTotalDeadline(r)
+        r->beginSection("live: timeouts")
+        testConnectTimeout(r)
+        testConnectRefused(r)
+        testReadTimeout(r)
+    }
+
+    METHOD testGitHubApi(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->get("https://api.github.com/repos/anthropics/anthropic-sdk-python")
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("status is 200", code, 200)
+
+        ByteBuffer body := resp->getBody()
+        ByteBuffer needle := "anthropics" INTO ByteBuffer
+        r->expectBool("body names the org", body->contains(needle), TRUE)
+    }
+
+    METHOD testRedirect(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->get("https://github.com/anthropics/anthropic-sdk-python/archive/refs/heads/main.tar.gz")
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("final status after the hop is 200", code, 200)
+
+        ByteBuffer body := resp->getBody()
+        r->expectBool("body is not empty", body->size() >= 2, TRUE)
+        IF body->size() >= 2 THEN {
+            // An octet is not a number (I.D.i): say which number its bits
+            // are read as before comparing.
+            binary m0 = body[0]
+            binary m1 = body[1]
+            uint32 b0 = m0 INTO uint32
+            uint32 b1 = m1 INTO uint32
+            r->expectInt("gzip magic byte 0", b0 INTO int64, 31)
+            r->expectInt("gzip magic byte 1", b1 INTO int64, 139)
+        }
+    }
+
+    METHOD testClaudeApi(MUTABLE REFERENCE evTest::TestRunner r) {
+        String apiKey := ""
+        IF System->getenv("ANTHROPIC_API_KEY") THEN { apiKey := $= }
+        IF apiKey->length() == 0 THEN {
+            printline("  SKIP testClaudeApi — ANTHROPIC_API_KEY not set")
+            RETURN
+        }
+
+        Array[Networking::HttpHeader] headers := CREATE Array[Networking::HttpHeader]()
+        Networking::HttpHeader h1 := CREATE("x-api-key", apiKey)
+        Networking::HttpHeader h2 := CREATE("anthropic-version", "2023-06-01")
+        Networking::HttpHeader h3 := CREATE("content-type", "application/json")
+        headers->appendCopy(h1)
+        headers->appendCopy(h2)
+        headers->appendCopy(h3)
+
+        String body := /"{\"model\":\"claude-opus-4-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"/
+
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->request(Networking::HttpMethod.POST, "https://api.anthropic.com/v1/messages", body, headers)
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("status is 200", code, 200)
+
+        ByteBuffer rbody := resp->getBody()
+        ByteBuffer cneedle := "content" INTO ByteBuffer
+        r->expectBool("body carries a content field", rbody->contains(cneedle), TRUE)
+    }
+
+    METHOD testRetry(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::RetryPolicy twice := CREATE(2, 300, 300, 0)
+        client->setRetryPolicy(twice)
+
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Networking::HttpResponse resp := client->get("https://httpbin.org/status/503")
+        int64 elapsedMillis = clock->elapsedNanos() / 1000000
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("final status after the retry is 503", code, 503)
+        r->expectBool("the one wait was taken (>= 300 ms elapsed)", elapsedMillis >= 300, TRUE)
+    }
+
+    // httpbin echoes the request body back inside a JSON envelope, so a byte
+    // body that arrives intact shows up verbatim in the response.
+    METHOD testPostBytes(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        ByteBuffer payload := "envzn-bytes-7f3a" INTO ByteBuffer
+        Networking::HttpResponse resp := client->postBytes("https://httpbin.org/post", payload)
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("status is 200", code, 200)
+        ByteBuffer body := resp->getBody()
+        r->expectBool("echoed body carries the payload", body->contains(payload), TRUE)
+    }
+
+    // 10.255.255.1 is a non-routable address: SYNs vanish, so a blocking
+    // connect would sit for the kernel's own minutes-long limit. The deadline
+    // has to be ours.
+    METHOD testConnectTimeout(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::RetryPolicy once := CREATE(1, 0, 0, 0)
+        client->setRetryPolicy(once)
+        client->setTimeouts(1500, 5000)
+
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Networking::HttpResponse resp := client->get("https://10.255.255.1/")
+        int64 elapsedMillis = clock->elapsedNanos() / 1000000
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("no response: status 0", code, 0)
+        r->expectBool("reason says timed out", resp->getStatusText()->contains("timed out"), TRUE)
+        r->expectBool("waited at least the deadline", elapsedMillis >= 1400, TRUE)
+        r->expectBool("and not much longer", elapsedMillis < 6000, TRUE)
+    }
+
+    // A refused connection must fail at once, not sit out the deadline —
+    // this is what proves the deadline path tells success from failure.
+    METHOD testConnectRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::RetryPolicy once := CREATE(1, 0, 0, 0)
+        client->setRetryPolicy(once)
+        client->setTimeouts(5000, 5000)
+
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Networking::HttpResponse resp := client->get("https://127.0.0.1:9/")
+        int64 elapsedMillis = clock->elapsedNanos() / 1000000
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("no response: status 0", code, 0)
+        r->expectBool("reason is not a timeout", resp->getStatusText()->contains("timed out"), FALSE)
+        r->expectBool("failed well inside the deadline", elapsedMillis < 2000, TRUE)
+    }
+
+    // httpbin answers /delay/10 after ten seconds; a two-second read timeout
+    // must give up first and say why.
+    METHOD testReadTimeout(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::RetryPolicy once := CREATE(1, 0, 0, 0)
+        client->setRetryPolicy(once)
+        client->setTimeouts(5000, 2000)
+
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Networking::HttpResponse resp := client->get("https://httpbin.org/delay/10")
+        int64 elapsedMillis = clock->elapsedNanos() / 1000000
+
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("no response: status 0", code, 0)
+        r->expectBool("reason says timed out", resp->getStatusText()->contains("timed out"), TRUE)
+        r->expectBool("gave up before the server answered", elapsedMillis < 9000, TRUE)
+    }
+
+    // Two requests to one host, back to back, must share a connection; a
+    // third to another host must open its own and give up the first.
+    METHOD testConnectionReuse(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse a := client->get("https://httpbin.org/get")
+        Networking::HttpResponse b := client->get("https://httpbin.org/get")
+        r->expectInt("first is 200", a->getStatusCode() INTO int64, 200)
+        r->expectInt("second is 200", b->getStatusCode() INTO int64, 200)
+        r->expectInt("one connection served both", client->getConnectionsOpened(), 1)
+
+        Networking::HttpResponse c := client->get("https://api.github.com/repos/anthropics/anthropic-sdk-python")
+        r->expectInt("other host is 200", c->getStatusCode() INTO int64, 200)
+        r->expectInt("a second host opens a second connection", client->getConnectionsOpened(), 2)
+        r->expectInt("both stay idle in the pool", client->getIdleCount(), 2)
+    }
+
+    // The stale path, deterministically: dropping the idle connection's
+    // transport from our side produces exactly what a server-side idle drop
+    // does — the next request on it fails before any byte of a response.
+    METHOD testDroppedIdleConnectionRecovers(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse a := client->get("https://httpbin.org/get")
+        r->expectInt("first is 200", a->getStatusCode() INTO int64, 200)
+        client->simulateIdleDrop()
+        Networking::HttpResponse b := client->get("https://httpbin.org/get")
+        r->expectInt("after the drop, still 200", b->getStatusCode() INTO int64, 200)
+        r->expectInt("recovered on a fresh connection", client->getConnectionsOpened(), 2)
+    }
+
+    // Alternating hosts must not thrash: each keeps its own idle connection.
+    METHOD testPoolHoldsSeveralHosts(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse a := client->get("https://httpbin.org/get")
+        Networking::HttpResponse b := client->get("https://api.github.com/repos/anthropics/anthropic-sdk-python")
+        Networking::HttpResponse c := client->get("https://httpbin.org/get")
+        Networking::HttpResponse d := client->get("https://api.github.com/repos/anthropics/anthropic-sdk-python")
+        r->expectInt("all four answered", ((a->getStatusCode() + b->getStatusCode()) + (c->getStatusCode() + d->getStatusCode())) INTO int64, 800)
+        r->expectInt("two hosts, two connections, no thrash", client->getConnectionsOpened(), 2)
+        client->closeIdle()
+        r->expectInt("closeIdle empties the pool", client->getIdleCount(), 0)
+    }
+
+    // Four idle connections is the ceiling; a fifth host evicts the oldest.
+    METHOD testPoolCapacity(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse a := client->get("https://httpbin.org/get")
+        Networking::HttpResponse b := client->get("https://api.github.com/")
+        Networking::HttpResponse c := client->get("https://www.example.com/")
+        Networking::HttpResponse d := client->get("https://one.one.one.one/")
+        Networking::HttpResponse e := client->get("https://www.cloudflare.com/")
+        r->expectInt("five hosts opened five connections", client->getConnectionsOpened(), 5)
+        r->expectBool("at most four stay idle", client->getIdleCount() <= 4, TRUE)
+    }
+
+    // Needs an IPv6 route; without one the connect fails and the test says
+    // so rather than failing on the network's account.
+    METHOD testIpv6LiteralHost(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::RetryPolicy once := CREATE(1, 0, 0, 0)
+        client->setRetryPolicy(once)
+        Networking::HttpResponse resp := client->get("https://[2606:4700:4700::1111]/")
+        int64 code = resp->getStatusCode() INTO int64
+        IF (code == 0) AND resp->getStatusText()->contains("Connection Failed") THEN {
+            printline("  SKIP testIpv6LiteralHost — no IPv6 route from this machine")
+            RETURN
+        }
+        r->expectInt("final status is 200", code, 200)
+    }
+
+    // httpbin drips one byte a second for six seconds. A five-second read
+    // timeout never fires (a byte always arrives in time), so only a total
+    // deadline can end this request early.
+    METHOD testTotalDeadline(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::RetryPolicy once := CREATE(1, 0, 0, 0)
+        client->setRetryPolicy(once)
+        client->setTimeouts(5000, 5000)
+        client->setTotalTimeout(2500)
+
+        MeasuringTimer clock := CREATE()
+        clock->silence()
+        Networking::HttpResponse resp := client->get("https://httpbin.org/drip?duration=6&numbytes=6&delay=0")
+        int64 elapsedMillis = clock->elapsedNanos() / 1000000
+
+        r->expectInt("no response: status 0", resp->getStatusCode() INTO int64, 0)
+        r->expectBool("reason names the deadline", resp->getStatusText()->contains("deadline"), TRUE)
+        r->expectBool("gave up near the deadline", elapsedMillis < 4500, TRUE)
+    }
+
+    // An idle pause must never reach the caller: either the server kept the
+    // connection and it is reused, or it dropped it and the client notices
+    // before any byte of a response and goes again on a fresh one. No public
+    // host drops idle connections on a schedule we can rely on (httpbin held
+    // one across 3.5 s on 2026-09-10), so this asserts the outcome and prints
+    // which path ran; the stale branch itself is covered by reading, not by
+    // a live probe.
+    METHOD testStaleConnectionRecovers(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse a := client->get("https://httpbin.org/get")
+        r->expectInt("first is 200", a->getStatusCode() INTO int64, 200)
+        client->pause(3500)
+        Networking::HttpResponse b := client->get("https://httpbin.org/get")
+        r->expectInt("after the pause, still 200", b->getStatusCode() INTO int64, 200)
+        int64 opened = client->getConnectionsOpened()
+        IF opened == 1 THEN { printline("  (server kept the idle connection: reused)") }
+        ELSE { printline("  (server dropped the idle connection: recovered on a fresh one)") }
+        r->expectBool("one or two connections, never more", opened <= 2, TRUE)
+    }
+
+    // SNI carries a host NAME (RFC 6066 forbids an IP there), and hostname
+    // verification cannot match an IP SAN, so an IP-literal host must skip
+    // SNI and verify the certificate against the IP instead. 1.1.1.1 serves
+    // a certificate with IP SANs and redirects to one.one.one.one.
+    METHOD testIpLiteralHost(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::HttpClient client := CREATE()
+        Networking::HttpResponse resp := client->get("https://1.1.1.1/")
+        int64 code = resp->getStatusCode() INTO int64
+        r->expectInt("final status is 200", code, 200)
+    }
+}

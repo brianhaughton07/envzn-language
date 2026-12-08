@@ -1,0 +1,69 @@
+/*
+ OwnedListNode.ev — internal node type for OwnedList[T].
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Internal node type for OwnedList[T].
+///
+/// The storage cell of OwnedList's singly-linked, owning-forward chain.
+/// INTERNAL — only OwnedList[T] and OwnedListIterator[T] name it.
+///
+/// Mirrors LinkedListNode, with two differences:
+///   - Bound is `T IS Shareable` (not `Cloneable, PRIMITIVE`), so the
+///     chain can hold non-Cloneable kernel concurrency primitives
+///     (Channel, Mutex, Future, …) that the standard collections reject.
+///   - The value is only ever MOVED in (`add(move T)`) — never cloned —
+///     so this node imposes no copy/clone requirement on T.
+///
+/// Two node flavours (same as LinkedListNode):
+///   - Sentinels — head (id 0) and ender (id 1); their `value` is EMPTY,
+///     the id is the authoritative sentinel marker.
+///   - User nodes — id ≥ 2, hold a moved-in value.
+///
+/// The forward `next` link is owning + EMPTY-terminated: dropping the
+/// head cascade-frees the whole chain. Singly-linked (no back-pointer),
+/// matching LinkedList's 2.0 shape.
+TEMPLATE: GIVEN TYPE T IS Shareable:
+INTERNAL CLASS OwnedListNode[T] {
+
+    // The owned element. Sentinels leave this EMPTY (the id field is
+    // the sentinel marker); user nodes hold a moved-in value.
+    T value
+
+    // Owning forward link. EMPTY only on the ender sentinel. Dropping
+    // a node cascade-frees the rest of the chain through this field.
+    OwnedListNode[T] next
+
+    // Stable per-node id. Set once at INIT, never mutated.
+    // Reserved: 0 = head sentinel, 1 = ender sentinel, 2+ = user nodes.
+    uint64 id
+
+
+    // ── INIT — sentinel ───────────────────────────────────────────
+    INIT(uint64 id) {
+        .id = id
+        .value = EMPTY     // a sentinel holds no element (gh #433, as gh #330)
+        .next = EMPTY
+    }
+
+
+    // ── INIT — user node ──────────────────────────────────────────
+    // A plain `T value` transfers ownership in; `.value := value` lowers
+    // to a C++ move (never a copy/clone), so non-Cloneable T is fine.
+    INIT(uint64 id, T value) {
+        .id = id
+        .next = EMPTY
+        .value := value
+    }
+
+
+    CLEANUP {
+        // No-op. The owning `next` field auto-frees the forward chain.
+    }
+}

@@ -1,0 +1,60 @@
+// TlsContextTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::TlsContext
+
+// Unit tests for TlsContext's server role and its version cap. No sockets:
+// a context only loads or refuses, which needs OpenSSL and the committed test
+// certificates (TestCerts) but never a peer. Refusals are checked for
+// OpenSSL's own words, so a developer sees what OpenSSL saw.
+CLASS TlsContextTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("TlsContext: server role")
+        testServerContextLoads(r)
+        testMismatchedKeyIsRefusedWithOpenSslsText(r)
+        testMissingChainIsRefused(r)
+        r->beginSection("TlsContext: version cap")
+        testUnknownMaxVersionIsRefused(r)
+    }
+
+    METHOD testServerContextLoads(MUTABLE REFERENCE evTest::TestRunner r) {
+        TlsContext tls := CREATE TlsContext()
+        r->expectStatusSuccess("the test chain and key load", tls->loadServer(TestCerts.chainPem(), TestCerts.keyPem()))
+        r->expectBool("the context is in the server role", tls->isServer(), TRUE)
+        r->expectBool("the context is loaded", tls->isLoaded(), TRUE)
+    }
+
+    // other.key is a valid key for some other certificate; OpenSSL's check
+    // says "key values mismatch".
+    METHOD testMismatchedKeyIsRefusedWithOpenSslsText(MUTABLE REFERENCE evTest::TestRunner r) {
+        TlsContext tls := CREATE TlsContext()
+        String why = ""
+        IF tls->loadServer(TestCerts.chainPem(), TestCerts.otherKey()) THEN { why = "loaded" }
+        ELSE { why := $ERR_MESSAGE }
+        r->expectBool("a key for another certificate is refused in OpenSSL's words", why->contains("key values mismatch"), TRUE)
+    }
+
+    METHOD testMissingChainIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        TlsContext tls := CREATE TlsContext()
+        String why = ""
+        IF tls->loadServer("/nonexistent/chain.pem", TestCerts.keyPem()) THEN { why = "loaded" }
+        ELSE { why := $ERR_MESSAGE }
+        r->expectBool("a missing chain file is refused, naming it", why->contains("/nonexistent/chain.pem"), TRUE)
+    }
+
+    METHOD testUnknownMaxVersionIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        TlsContext tls := CREATE TlsContext()
+        $? := tls->loadClientTrusting(TestCerts.caPem())
+        String why = ""
+        IF tls->limitMaxVersion("TLSv9") THEN { why = "accepted" }
+        ELSE { why := $ERR_MESSAGE }
+        r->expectBool("an unknown version name is refused, naming it", why->contains("TLSv9"), TRUE)
+    }
+}

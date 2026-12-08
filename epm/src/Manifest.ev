@@ -1,0 +1,295 @@
+// Manifest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS Manifest {
+    INTERNAL JsonValue root           // the full parsed manifest (preserved for write)
+    INTERNAL PackageRef[] dependencies
+    // The `package` block (design §5, step 1b.10): data, never CLI. `container`
+    // is P5's and is not read yet.
+    INTERNAL String packageDescription
+    INTERNAL String packageLicense
+    INTERNAL String[] packageInclude
+    INTERNAL String macosIdentityEnv     // names an environment variable; never a secret (§5)
+    INTERNAL String macosNotaryEnv
+
+    INIT() {
+        .root := CREATE JsonValue("object")
+    }
+
+    // Locate a module's manifest inside `folder`: the lone *.json carrying a
+    // "name" field. Returns "" if none found. (Realign: modules declare deps
+    // inline in <name>.json — there is no separate dependencies.json.)
+    METHOD findManifestPath(REFERENCE String folder) RETURNS (String result) {
+        result = ""
+        Path d := CREATE(folder)
+        IF NOT d->isDirectory() THEN { RETURN (result) }
+        JsonParser j := CREATE()
+        IF d->listFiles() THEN {
+            Array[Path] files := $RETURNED
+            int64 filesLen = files->size()
+            FOR i = 0 UNTIL filesLen {
+                REFERENCE Path f =@ files[i]
+                // Path.extension() returns the extension *with* a leading dot
+                // (".json"); normalise so a stripped form ("json") also matches.
+                String ext := f->extension()
+                IF ext->length() > 0 THEN {
+                    char32 c0 = ext[0]
+                    IF c0 == '.' THEN { ext := ext->substring(1, ext->length() - 1) }
+                }
+                IF ext->equals("json") THEN {
+                    String src := f->readText()
+                    JsonValue probe := j->parse(src)
+                    IF probe.kind->equals("object") AND probe->hasField("name") THEN {
+                        result := f->toString()
+                        RETURN (result)
+                    }
+                }
+            }
+        }
+        RETURN (result)
+    }
+
+    // Read the module manifest at `filePath` into .dependencies, preserving the
+    // whole object in .root. The inline <name>.json carries a "dependencies"
+    // array alongside name/version/target/buildFlags. Missing file → empty.
+    MODIFY METHOD read(REFERENCE String filePath) {
+        Path p := CREATE(filePath)
+        IF NOT p->exists() THEN {
+            RETURN
+        }
+        String src := p->readText()
+        JsonParser j := CREATE()
+        JsonValue parsed := j->parse(src)
+        FOR i = 0 UNTIL parsed.fieldNames.length {
+            IF parsed.fieldNames[i]->equals("dependencies") THEN {
+                REFERENCE JsonValue depsArr =@ parsed.fieldValues[i]
+                int64 itemsLen = depsArr.items->size()
+                FOR k = 0 UNTIL itemsLen {
+                    REFERENCE JsonValue entry =@ depsArr.items[k]
+                    String name = ""
+                    String version = ""
+                    String path = ""
+                    String gitUrl = ""
+                    FOR f = 0 UNTIL entry.fieldNames.length {
+                        REFERENCE String fname =@ entry.fieldNames[f]
+                        String fval  := entry.fieldValues[f].strVal->clone()
+                        IF fname->equals("name") THEN {
+                            name := fval
+                        }
+                        ELSE IF fname->equals("version") THEN {
+                            version := fval
+                        }
+                        ELSE IF fname->equals("path") THEN {
+                            path := fval
+                        }
+                        ELSE IF fname->equals("git") THEN {
+                            gitUrl := fval
+                        }
+                    }
+                    PackageRef ref = CREATE PackageRef(name, version, path, gitUrl)
+                    .dependencies[.dependencies.length] := ref
+                }
+            }
+        }
+        FOR i = 0 UNTIL parsed.fieldNames.length {
+            IF parsed.fieldNames[i]->equals("package") THEN { readPackageBlock(parsed.fieldValues[i]) }
+        }
+        .root := parsed
+    }
+
+    /// description, license, include and signing.macos from the `package` block.
+    PRIVATE MODIFY METHOD readPackageBlock(REFERENCE JsonValue block) {
+        FOR i = 0 UNTIL block.fieldNames.length {
+            REFERENCE String key =@ block.fieldNames[i]
+            REFERENCE JsonValue v =@ block.fieldValues[i]
+            IF key->equals("description") THEN { .packageDescription := v.strVal->clone() }
+            ELSE IF key->equals("license") THEN { .packageLicense := v.strVal->clone() }
+            ELSE IF key->equals("include") THEN {
+                FOR k = 0 UNTIL v.items->size() { .packageInclude[.packageInclude.length] := v.items[k].strVal->clone() }
+            }
+            ELSE IF key->equals("signing") THEN { readSigning(v) }
+        }
+    }
+
+    /// `signing.macos`: the NAMES of the environment variables that hold a
+    /// Developer ID and a notary profile (P7). Never the secrets themselves (§5).
+    PRIVATE MODIFY METHOD readSigning(REFERENCE JsonValue signing) {
+        FOR i = 0 UNTIL signing.fieldNames.length {
+            IF signing.fieldNames[i]->equals("macos") THEN {
+                REFERENCE JsonValue mac =@ signing.fieldValues[i]
+                FOR k = 0 UNTIL mac.fieldNames.length {
+                    IF mac.fieldNames[k]->equals("identityEnv") THEN { .macosIdentityEnv := mac.fieldValues[k].strVal->clone() }
+                    ELSE IF mac.fieldNames[k]->equals("notaryProfileEnv") THEN { .macosNotaryEnv := mac.fieldValues[k].strVal->clone() }
+                }
+            }
+        }
+    }
+
+    /// `package.description`: one line about the module, "" when absent.
+    METHOD description() RETURNS String { RETURN (DUPLICATE .packageDescription) }
+    /// `package.license`: an SPDX identifier ("MIT"), "" when absent.
+    METHOD license() RETURNS String { RETURN (DUPLICATE .packageLicense) }
+    /// The extra files a package ships (§5: an allowlist, relative to the module).
+    METHOD include() RETURNS String[] {
+        String[] out
+        FOR i = 0 UNTIL .packageInclude.length { out[out.length] := .packageInclude[i]->clone() }
+        RETURN (out)
+    }
+    /// The environment variable naming the Developer ID to sign with (P7).
+    METHOD macosIdentityEnvName() RETURNS String { RETURN (DUPLICATE .macosIdentityEnv) }
+    /// The environment variable naming the notarytool keychain profile (P7).
+    METHOD macosNotaryEnvName() RETURNS String { RETURN (DUPLICATE .macosNotaryEnv) }
+
+    /// Every `include` entry must be a regular file inside `moduleFolder`, and
+    /// not a symlink (ruling R2: TarWriter cannot see a link, so it would ship
+    /// the target under the link's name). A directory is refused too, because a
+    /// link could hide inside it. FAILURE names the first entry that fails.
+    METHOD checkInclude(REFERENCE String moduleFolder) RETURNS STATUS {
+        FOR entry IN .packageInclude {
+            boolean escapes = entry->startsWith("/") OR entry->equals("..") OR entry->startsWith("../") OR entry->contains("/../") OR entry->endsWith("/..")
+            IF escapes THEN { RETURN (FAILURE(("Manifest: package.include leaves the module: '$1'")->format(entry))) }
+            String full := ("$1/$2")->format(moduleFolder, entry)
+            // `test -L` sees the link itself; every Path query follows it (E18).
+            String[] args
+            args[args.length] := "-L"
+            args[args.length] := full->clone()
+            ProcessResult link = Process->run("test", args)
+            IF link.exitCode == 0 THEN { RETURN (FAILURE(("Manifest: package.include is a symlink: '$1'")->format(entry))) }
+            Path p := CREATE Path(full)
+            IF NOT p->exists() THEN { RETURN (FAILURE(("Manifest: package.include does not exist: '$1'")->format(entry))) }
+            IF NOT p->isFile() THEN { RETURN (FAILURE(("Manifest: package.include is not a regular file: '$1'")->format(entry))) }
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Re-emit the manifest at `filePath`, preserving every non-"dependencies"
+    // field from .root (name/version/target/buildFlags/…) and rewriting the
+    // dependencies array from the current PackageRef list. (Avoids clobbering
+    // the module identity now that deps live inline in <name>.json.)
+    METHOD write(REFERENCE String filePath) {
+        writeFiltered(filePath, "")
+    }
+
+    // Like write, but drops the dependency named `excludeName` (used by
+    // `epm remove`). Passing "" excludes nothing — no real dep has an empty name.
+    METHOD writeFiltered(REFERENCE String filePath, REFERENCE String excludeName) {
+        JsonParser j := CREATE()
+        JsonValue out := CREATE("object")
+        FOR i = 0 UNTIL .root.fieldNames.length {
+            IF NOT .root.fieldNames[i]->equals("dependencies") THEN {
+                out->addField(.root.fieldNames[i], .root.fieldValues[i])
+            }
+        }
+        JsonValue depsArr := CREATE("array")
+        FOR i = 0 UNTIL .dependencies.length {
+            PackageRef ref = .dependencies[i]
+            IF ref.name->equals(excludeName) THEN { CONTINUE }
+            JsonValue entry := CREATE("object")
+
+            JsonValue nameVal := CREATE("string")
+            nameVal->setString(ref.name)
+            entry->addField("name", nameVal)
+
+            // An in-tree dependency carries no version (Semver.parseRange): none is written.
+            IF ref.version->length() > 0 THEN {
+                JsonValue verVal := CREATE("string")
+                verVal->setString(ref.version)
+                entry->addField("version", verVal)
+            }
+
+            IF NOT ref.gitUrl->equals("") THEN {
+                JsonValue gitVal := CREATE("string")
+                gitVal->setString(ref.gitUrl)
+                entry->addField("git", gitVal)
+            }
+            ELSE {
+                JsonValue pathVal := CREATE("string")
+                pathVal->setString(ref.path)
+                entry->addField("path", pathVal)
+            }
+
+            depsArr->addItem(entry)
+        }
+        out->addField("dependencies", depsArr)
+        String s := j->emit(out)
+        Path p := CREATE(filePath)
+        p->writeText(s)
+    }
+
+    // Append a new dependency. Used by `epm add`.
+    MODIFY METHOD addDependency(REFERENCE PackageRef ref) {
+        .dependencies[.dependencies.length] := DUPLICATE ref
+    }
+
+    /// The module's declared build flags, as ONE list (#34 Layer B).
+    ///
+    /// `compiler` and `linker` are concatenated deliberately. The split is
+    /// meaningless for trust: the driver splices BOTH lists into the `clang++ -c`
+    /// command line, so a flag hidden under `"linker"` reaches the compile step
+    /// just the same. Consenting to them separately would invite exactly the
+    /// one-character evasion Layer A had to close.
+    ///
+    /// Order follows the DOCUMENT — whichever key appears first, and each flag as
+    /// written. That is stable for a given manifest, which is what the consent
+    /// record needs: the comparison is literal, so a reordering the developer did
+    /// not make must not read as a change. (Re-ordering the keys in the manifest
+    /// IS a change to what was approved, and correctly re-prompts.)
+    METHOD buildFlagList() RETURNS (String[] result) {
+        FOR i = 0 UNTIL .root.fieldNames.length {
+            IF .root.fieldNames[i]->equals("buildFlags") THEN {
+                REFERENCE JsonValue bf =@ .root.fieldValues[i]
+                FOR k = 0 UNTIL bf.fieldNames.length {
+                    boolean isCompiler = bf.fieldNames[k]->equals("compiler")
+                    boolean isLinker = bf.fieldNames[k]->equals("linker")
+                    IF isCompiler OR isLinker THEN {
+                        REFERENCE JsonValue arr =@ bf.fieldValues[k]
+                        int64 itemsLen = arr.items->size()
+                        FOR n = 0 UNTIL itemsLen {
+                            REFERENCE JsonValue item =@ arr.items[n]
+                            IF item->isString() THEN {
+                                result[result.length] := item.strVal->clone()
+                            }
+                        }
+                    }
+                }
+                RETURN (result)
+            }
+        }
+        RETURN (result)
+    }
+
+    // A top-level STRING field off `.root` ("name", "version", "target", …), or
+    // "" when absent or not a string. `read` keeps the whole parsed object, so
+    // this needs no re-parse; only `dependencies` is modelled as typed fields.
+    // Added for `epm add --path`, which reads the target module's own declared
+    // version rather than making the caller type one that could disagree.
+    METHOD topLevelString(REFERENCE String key) RETURNS (String result) {
+        result = ""
+        FOR i = 0 UNTIL .root.fieldNames.length {
+            IF .root.fieldNames[i]->equals(key) THEN {
+                REFERENCE JsonValue v =@ .root.fieldValues[i]
+                IF v->isString() THEN { result := v.strVal->clone() }
+                RETURN (result)
+            }
+        }
+        RETURN (result)
+    }
+
+    // Look up a dependency by name. Returns empty PackageRef if not found;
+    // callers should check result.name != "" before using.
+    METHOD findByName(REFERENCE String name) RETURNS (PackageRef result) {
+        FOR i = 0 UNTIL .dependencies.length {
+            IF .dependencies[i].name->equals(name) THEN {
+                result = .dependencies[i]
+                RETURN (result)
+            }
+        }
+        result = CREATE PackageRef("", "", "", "")
+        RETURN (result)
+    }
+}

@@ -1,0 +1,43 @@
+// TestCerts.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Where the committed test certificates live (Networking/tests/certs, see its
+// README): NETWORKTEST_CERTS when set, else "certs" — the suite runs from
+// Networking/tests. Throwaway, test-only credentials for a localhost /
+// 127.0.0.1 leaf signed by "Envzn Test CA".
+NAMESPACE TestCerts {
+
+    // The certificate directory: NETWORKTEST_CERTS, else "certs".
+    METHOD dir() RETURNS String {
+        IF System->getenv("NETWORKTEST_CERTS") THEN {
+            String fromEnv := $RETURNED
+            RETURN (fromEnv)
+        }
+        RETURN ("certs")
+    }
+
+    // The CA certificate a test client trusts.
+    METHOD caPem() RETURNS String {
+        RETURN (("$1/ca.pem")->format(dir()))
+    }
+
+    // The server leaf followed by the CA — what loadServer reads.
+    METHOD chainPem() RETURNS String {
+        RETURN (("$1/server-chain.pem")->format(dir()))
+    }
+
+    // The leaf's private key.
+    METHOD keyPem() RETURNS String {
+        RETURN (("$1/server.key")->format(dir()))
+    }
+
+    // A private key that does NOT match the leaf.
+    METHOD otherKey() RETURNS String {
+        RETURN (("$1/other.key")->format(dir()))
+    }
+}

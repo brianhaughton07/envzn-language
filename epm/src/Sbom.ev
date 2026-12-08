@@ -1,0 +1,92 @@
+// Sbom.ev — the package's software bill of materials, CycloneDX 1.5 JSON.
+//
+// Design §10.2, ruling O3, step 1b.9. Shipped as `share/doc/<name>/sbom.cdx.json`
+// and as a release asset, because enterprise intake asks for one. It names:
+//
+//   - the module (metadata.component), and epm as the tool that made it
+//   - every Envzn dependency in epm.lock: its concrete version, and where it came
+//     from (a path, or a git repository and SHA)
+//   - the kernel, libENVZN, which every package ships
+//   - every declared runtime library (RuntimeCheck's), with the version found
+//
+// Deterministic like the rest of a package: no timestamp and no serial number
+// (both optional in CycloneDX), components in a fixed order, one fixed layout.
+// Inputs in, text out: reading epm.lock and finding versions is the caller's.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+NAMESPACE Sbom {
+
+    /// The SBOM of `name` `version`: its lock entries in order, then the
+    /// kernel, then the runtime libraries.
+    METHOD write(REFERENCE String name, REFERENCE String version, REFERENCE String epmVersion,
+                 REFERENCE String kernelVersion, REFERENCE LockEntry[] deps, REFERENCE SbomLibrary[] libs) RETURNS String {
+        JsonParser j := CREATE()
+        String self := ("$1@$2")->format(name, version)
+        String kernelRef := ("ENVZN@$1")->format(kernelVersion)
+        String[] refs
+        DynamicString out := CREATE()
+        out->append("{\n  \"bomFormat\": \"CycloneDX\",\n  \"specVersion\": \"1.5\",\n  \"version\": 1,\n  \"metadata\": {\n")
+        out->append(("    \"tools\"$: { \"components\"$: [ { \"type\"$: \"application\", \"name\"$: \"epm\", \"version\"$: $1 } ] },\n")->format(j->emitString(epmVersion)))
+        out->append(("    \"component\"$: { \"type\"$: \"application\", \"bom-ref\"$: $1, \"name\"$: $2, \"version\"$: $3 }\n  },\n")->format(
+            j->emitString(self), j->emitString(name), j->emitString(version)))
+        out->append("  \"components\": [\n")
+        FOR i = 0 UNTIL deps.length {
+            REFERENCE LockEntry d =@ deps[i]
+            String ref := ("$1@$2")->format(d.name, d.version)
+            out->append(("    $1,\n")->format(dependency(d, ref)))
+            refs[refs.length] := ref
+        }
+        out->append(("    { \"type\"$: \"library\", \"bom-ref\"$: $1, \"name\"$: \"ENVZN\", \"version\"$: $2, \"description\"$: \"the Envzn kernel, libENVZN\" }")->format(
+            j->emitString(kernelRef), j->emitString(kernelVersion)))
+        refs[refs.length] := kernelRef->clone()
+        FOR i = 0 UNTIL libs.length {
+            REFERENCE SbomLibrary l =@ libs[i]
+            String ref := ("runtime:$1")->format(l.package)
+            out->append((",\n    $1")->format(runtimeLibrary(l, ref)))
+            refs[refs.length] := ref
+        }
+        out->append("\n  ],\n  \"dependencies\": [\n")
+        out->append(("    { \"ref\"$: $1, \"dependsOn\"$: [ $2 ] }\n  ]\n}\n")->format(j->emitString(self), quotedList(refs)))
+        RETURN (out->toString())
+    }
+
+    /// One Envzn dependency: its source as a property — "path <dir>" or
+    /// "git <sha>" — and a git one's repository as a vcs reference.
+    METHOD dependency(REFERENCE LockEntry d, REFERENCE String ref) RETURNS String {
+        JsonParser j := CREATE()
+        String head := ("{ \"type\"$: \"library\", \"bom-ref\"$: $1, \"name\"$: $2, \"version\"$: $3")->format(
+            j->emitString(ref), j->emitString(d.name), j->emitString(d.version))
+        IF d.gitUrl->isEmpty() THEN {
+            String where := ("path $1")->format(d.path)
+            RETURN (("$1, \"properties\"$: [ { \"name\"$: \"envzn:source\", \"value\"$: $2 } ] }")->format(head, j->emitString(where)))
+        }
+        String commit := ("git $1")->format(d.sha)
+        RETURN (("$1, \"externalReferences\"$: [ { \"type\"$: \"vcs\", \"url\"$: $2 } ], \"properties\"$: [ { \"name\"$: \"envzn:source\", \"value\"$: $3 } ] }")->format(
+            head, j->emitString(d.gitUrl), j->emitString(commit)))
+    }
+
+    /// One runtime library: its Homebrew formula as a property, and its version
+    /// when one was found (CycloneDX's `version` is optional).
+    METHOD runtimeLibrary(REFERENCE SbomLibrary l, REFERENCE String ref) RETURNS String {
+        JsonParser j := CREATE()
+        String head := ("{ \"type\"$: \"library\", \"bom-ref\"$: $1, \"name\"$: $2")->format(j->emitString(ref), j->emitString(l.package))
+        IF NOT l.version->isEmpty() THEN { head := ("$1, \"version\"$: $2")->format(head, j->emitString(l.version)) }
+        RETURN (("$1, \"properties\"$: [ { \"name\"$: \"envzn:brew\", \"value\"$: $2 } ] }")->format(head, j->emitString(l.brew)))
+    }
+
+    /// items as JSON strings, comma-separated: the inside of `dependsOn`.
+    METHOD quotedList(REFERENCE String[] items) RETURNS String {
+        JsonParser j := CREATE()
+        DynamicString out := CREATE()
+        FOR i = 0 UNTIL items.length {
+            IF i > 0 THEN { out->append(", ") }
+            out->append(j->emitString(items[i]))
+        }
+        RETURN (out->toString())
+    }
+}

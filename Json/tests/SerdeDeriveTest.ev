@@ -1,0 +1,51 @@
+// SerdeDeriveTest.ev — the serdeDeriveSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeDeriveSmoke — gates the 3C derive-by-use SURFACE (I.P):
+//   * `DERIVED` parses as a field modifier and is skipped by the codec,
+//   * `RESTORE` is an ordinary MODIFY METHOD (a reserved NAME, not a keyword),
+//     so INIT can call the very same hook,
+//   * `Json::Codec.parse[Person](text)` — a cross-module GENERIC NAMESPACE call
+//     carrying a call-site type argument — analyzes, lowers, and links.
+//
+// 3D.2 LANDED, so the flip this smoke was written to anticipate has happened:
+// `parse[Person]` no longer returns the honest stub FAILURE — it RECONSTRUCTS.
+// The assertion below is the flipped one.
+//
+// Merged into Json/tests from smokes_archived/serdeDeriveSmoke as SerdeDeriveTest.
+
+MODULE JsonTest
+
+CLASS SerdeDeriveTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3C — derive-by-use surface")
+
+        // RESTORE is callable directly: it computes the DERIVED field and
+        // validates the invariant. This is the same hook the codec will call.
+        Person p := CREATE Person()
+        IF p->RESTORE() IS FAILURE THEN {
+            r->fail("RESTORE", "expected SUCCESS on a default Person")
+        }
+        ELSE {
+            r->pass("RESTORE runs and computes the DERIVED field")
+        }
+
+        // The typed facade resolves, type-checks against `T IS Serializable`
+        // (satisfied from the derive-by-use CLOSURE, not an IMPLEMENTS list), and
+        // is now backed by the SYNTHESIZED codec (3D.2).
+        IF Json::Codec.parse[Person]("{\"name\":\"Ada\",\"age\":36}") THEN {
+            Person q := $=
+            r->expectString("parse[Person] reconstructs, RESTORE computes DERIVED",
+                            q->getDisplay(), "Ada (36)")
+        }
+        ELSE {
+            r->fail("parse[Person]", "the synthesized codec returned FAILURE")
+        }
+    }
+}

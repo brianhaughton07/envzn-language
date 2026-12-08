@@ -1,0 +1,42 @@
+// SignalWatcher.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// Turns SIGTERM or SIGINT into control->requestStop() (design §5, X9). The
+// watcher waits in sigwait on a worker of its own; one signal ends it.
+//
+// sigwait takes a signal only if every thread has it blocked — otherwise the
+// default action (terminate) can win on a thread that never asked for it.
+// A thread inherits its creator's mask, so the block must happen in the main
+// thread BEFORE any other thread exists. The usage, in this order:
+//
+//     Signals.blockTermination()                  // first statement of start()
+//     ServerControl control := CREATE ServerControl()
+//     WorkerPool watcher := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+//     $? := watcher->submit(CREATE SignalWatcher(control))
+//     … build the server …
+//     STATUS outcome = server->run(control)       // returns after SIGTERM / SIGINT, or any requestStop()
+//     Signals.wake()                              // a stop that was not a signal: return the waiting watcher
+//     watcher->awaitIdle()
+//     watcher->shutdown()
+//
+// wake() after a stop that WAS the signal is harmless: the watcher has
+// already returned, and the extra SIGTERM stays pending and blocked.
+CLASS SignalWatcher IMPLEMENTS TaskStarter {
+    PRIVATE SHARED MUTABLE REFERENCE ServerControl control
+
+    INIT(MUTABLE REFERENCE ServerControl control) {
+        .control =@ control
+    }
+
+    // Waits for one termination signal, then requests the stop.
+    METHOD start() RETURNS STATUS {
+        $? := Posix.waitTerminationSignal()
+        .control->requestStop()
+        RETURN (SUCCESS)
+    }
+}

@@ -1,0 +1,658 @@
+/*
+ NumberConverter.ev — CONVERSIONS host for number↔text conversions
+ The `AS`/`INTO` surface over the kernel's numeric
+ conversions, and their implementation — the digit/parse logic lives here in
+ the operators (and their shared helpers), not delegated elsewhere.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// CONVERSIONS host for number↔text conversions The `AS`/`INTO` surface over the kernel's numeric conversions, and their implementation — the digit/parse logic lives here in the operators (and their shared helpers), not delegated elsewhere.
+///
+///   integer/boolean INTO String — lossless, total   (every value has a text form)
+///   String INTO number          — lossless, fallible (parse; bad text → FAILURE)
+///
+/// Scoped to depend on only `String` + `DynamicString` (NOT FloatFormat), so this
+/// host orders EARLY — before foundational classes like Array — letting them use
+/// `x INTO String`. The float→String path is the one piece that needs the Ryu
+/// engine (FloatFormat); it lives in the separate FloatConverter host, which
+/// orders later. Float PARSING (String→float) stays here — it uses the strtod/
+/// strtof native shim, not FloatFormat (FOREIGN scope is per-file, §17, so the
+/// parse binds are redeclared below).
+CONVERSIONS NumberConverter {
+
+    // ── shared helpers ──────────────────────────────────────────────
+
+    /// Decimal digits of `m` (most-significant first) as a fresh String.
+    /// Callers handle zero and sign; `m` is the unsigned magnitude.
+    PRIVATE METHOD decimalDigits(uint64 m) RETURNS String {
+        DynamicString result := CREATE DynamicString()
+        WHILE m > 0 DO {
+            uint64 d = m % 10
+            char32 digit = '0' + d
+            result->prepend(digit)
+            m = m / 10
+        }
+        RETURN (result->toString())
+    }
+
+    /// Decimal digits of a 128-bit unsigned magnitude. `__int128` has no libc
+    /// print path, so the digit loop is hand-rolled.
+    PRIVATE METHOD decimalDigits128(uint128 m) RETURNS String {
+        DynamicString result := CREATE DynamicString()
+        WHILE m > 0 DO {
+            uint128 d = m % 10
+            char32 digit = '0' + d
+            result->prepend(digit)
+            m = m / 10
+        }
+        RETURN (result->toString())
+    }
+
+    // ── number → String (lossless, total) ───────────────────────────
+
+    OPERATOR INTO (FROM int32 v) RETURNS String {
+        IF v == 0 THEN { RETURN ("0") }
+        int64 w = v
+        IF w < 0 THEN {
+            // Negate in int64 — |INT32_MIN| is representable there. The
+            // full-width mask IS the crossing to unsigned: `BAND` takes the
+            // narrower operand's type, and at equal width the unsigned reading
+            // is the accurate one, so this states the bits kept AND lands
+            // `uint64` with no cast. Same idiom as `NumericUtilities.toUint64`
+            // and `Formatter.renderSignedInt`; it replaces a bare `= -1 * w`,
+            // which was a SILENT sign cross (2026-09-10).
+            uint64 mag = (-1 * w) BAND 0xFFFFFFFFFFFFFFFF
+            String body := decimalDigits(mag)
+            DynamicString result := CREATE DynamicString()
+            result->append(body)
+            result->prepend('-')
+            RETURN (result->toString())
+        }
+        uint64 mag = w BAND 0xFFFFFFFFFFFFFFFF
+        RETURN (decimalDigits(mag))
+    }
+
+    OPERATOR INTO (FROM int64 v) RETURNS String {
+        IF v == 0 THEN { RETURN ("0") }
+        IF v > 0 THEN {
+            uint64 mag = v BAND 0xFFFFFFFFFFFFFFFF
+            RETURN (decimalDigits(mag))
+        }
+        // Negative: magnitude in uint64 so INT64_MIN is covered. The mask is
+        // the sign cross (see the int32 operator above); `0 &- mag` then
+        // negates modularly, which is why the REINTERPRETATION — not a
+        // range-checked `AS` — is the conversion this branch wants.
+        uint64 mag = v BAND 0xFFFFFFFFFFFFFFFF
+        mag = 0 &- mag
+        String body := decimalDigits(mag)
+        DynamicString result := CREATE DynamicString()
+        result->append(body)
+        result->prepend('-')
+        RETURN (result->toString())
+    }
+
+    OPERATOR INTO (FROM int128 v) RETURNS String {
+        IF v == 0 THEN { RETURN ("0") }
+        IF v > 0 THEN {
+            uint128 mag = v BAND 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+            RETURN (decimalDigits128(mag))
+        }
+        uint128 mag = v BAND 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+        mag = 0 &- mag
+        String body := decimalDigits128(mag)
+        DynamicString result := CREATE DynamicString()
+        result->append(body)
+        result->prepend('-')
+        RETURN (result->toString())
+    }
+
+    OPERATOR INTO (FROM uint32 v) RETURNS String {
+        IF v == 0 THEN { RETURN ("0") }
+        uint64 mag = v
+        RETURN (decimalDigits(mag))
+    }
+
+    OPERATOR INTO (FROM uint64 v) RETURNS String {
+        IF v == 0 THEN { RETURN ("0") }
+        RETURN (decimalDigits(v))
+    }
+
+    OPERATOR INTO (FROM uint128 v) RETURNS String {
+        IF v == 0 THEN { RETURN ("0") }
+        RETURN (decimalDigits128(v))
+    }
+
+    OPERATOR INTO (FROM boolean v) RETURNS String {
+        IF v THEN { RETURN ("true") }
+        RETURN ("false")
+    }
+
+    // ── String → number (lossless, fallible: bad text → FAILURE) ─────
+    //
+    // ASCII-digit scan over the String's code points (String is UTF-32
+    // internally, so `s[i]` is the code point; digits are ASCII).
+    //
+    // RADIX (#7, 2026-08-21): a `0x`/`0X` or `0b`/`0B` prefix selects base 16
+    // or 2; anything else is decimal. The set of prefixes accepted here MUST
+    // equal the set the LEXER accepts — they are the same question ("how is a
+    // number written") on the two sides of the I/O boundary, so a divergence
+    // is a defect, not a feature. That is why there is no octal: the lexer has
+    // no `0o` and no bare-leading-`0` octal, so `"010"` parses as decimal 10.
+    // Underscores are permitted BETWEEN digits (`"0xFF_FF"`, `"1_000"`),
+    // matching the literal separator; leading and trailing ones are rejected.
+    // A sign precedes the prefix (`-0xFF`).
+    //
+    // The signed scans accumulate NEGATIVELY. Two's-complement gives the
+    // negative range one more magnitude than the positive, so scanning
+    // downward reaches INT*_MIN exactly — which retires the old V1 limitation
+    // recorded here ("the exact MIN values are rejected as overflow"), with no
+    // wider accumulator, no MIN literal (the lexer cannot write one — see
+    // DateTime.ev's FOREIGN INT64_MIN), and no sign-crossing conversion (there
+    // are none; an unregistered pair is E2086).
+
+    /// Base implied by a `0x`/`0X`/`0b`/`0B` prefix at `i`; 10 when absent.
+    /// Total — an unprefixed or malformed lead is simply decimal, and the
+    /// digit scan rejects whatever does not belong to the base it picked.
+    PRIVATE METHOD radixPrefix(REFERENCE String s, int32 i) RETURNS int32 {
+        int32 base = 10
+        IF (i + 1) < s->length() THEN {
+            IF s[i] == '0' THEN {
+                char32 c1 = s[i + 1]
+                IF (c1 == 'x') OR (c1 == 'X') THEN { base = 16 }
+                ELSE IF (c1 == 'b') OR (c1 == 'B') THEN { base = 2 }
+            }
+        }
+        RETURN (base)
+    }
+
+    /// Digit value of `c` in `base`, or -1 when `c` is not a digit there.
+    PRIVATE METHOD digitValue(char32 c, int32 base) RETURNS int32 {
+        int32 v = -1
+        IF (c >= '0') AND (c <= '9') THEN { v = c - '0' }
+        ELSE IF (c >= 'a') AND (c <= 'f') THEN { v = (c - 'a') + 10 }
+        ELSE IF (c >= 'A') AND (c <= 'F') THEN { v = (c - 'A') + 10 }
+        IF v >= base THEN { v = -1 }
+        RETURN (v)
+    }
+
+    OPERATOR INTO (FROM String s) RETURNS (int32 value | STATUS st) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            st = FAILURE("conversion String->int32: empty input")
+            RETURN (st)
+        }
+        int32 i = 0
+        boolean negative = FALSE
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            negative = TRUE
+            i = 1
+        }
+        ELSE IF lead == '+' THEN { i = 1 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->int32: no digits after sign")
+            RETURN (st)
+        }
+        int32 base = radixPrefix(s, i)
+        IF base != 10 THEN { i = i + 2 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->int32: no digits after prefix")
+            RETURN (st)
+        }
+        int32 acc = 0
+        int32 lim = -2147483647 - 1
+        int32 limDiv = lim / base
+        int32 limRem = -1 * (lim - (limDiv * base))
+        boolean sawDigit = FALSE
+        boolean lastUnderscore = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '_' THEN {
+                IF NOT sawDigit THEN {
+                    st = FAILURE("conversion String->int32: invalid digit")
+                    RETURN (st)
+                }
+                lastUnderscore = TRUE
+                i = i + 1
+            }
+            ELSE {
+                int32 d = digitValue(c, base)
+                IF d < 0 THEN {
+                    st = FAILURE("conversion String->int32: invalid digit")
+                    RETURN (st)
+                }
+                IF acc < limDiv THEN {
+                    st = FAILURE("conversion String->int32: numeric overflow")
+                    RETURN (st)
+                }
+                IF (acc == limDiv) AND (d > limRem) THEN {
+                    st = FAILURE("conversion String->int32: numeric overflow")
+                    RETURN (st)
+                }
+                acc = (acc * base) - d
+                sawDigit = TRUE
+                lastUnderscore = FALSE
+                i = i + 1
+            }
+        }
+        IF NOT sawDigit THEN {
+            st = FAILURE("conversion String->int32: no digits after prefix")
+            RETURN (st)
+        }
+        IF lastUnderscore THEN {
+            st = FAILURE("conversion String->int32: invalid digit")
+            RETURN (st)
+        }
+        IF negative THEN {
+            value = acc
+            RETURN (value)
+        }
+        IF acc == lim THEN {
+            st = FAILURE("conversion String->int32: numeric overflow")
+            RETURN (st)
+        }
+        value = -1 * acc
+        RETURN (value)
+    }
+
+    OPERATOR INTO (FROM String s) RETURNS (int64 value | STATUS st) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            st = FAILURE("conversion String->int64: empty input")
+            RETURN (st)
+        }
+        int32 i = 0
+        boolean negative = FALSE
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            negative = TRUE
+            i = 1
+        }
+        ELSE IF lead == '+' THEN { i = 1 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->int64: no digits after sign")
+            RETURN (st)
+        }
+        int32 base = radixPrefix(s, i)
+        IF base != 10 THEN { i = i + 2 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->int64: no digits after prefix")
+            RETURN (st)
+        }
+        int64 acc = 0
+        int64 lim = -9223372036854775807 - 1
+        int64 limDiv = lim / base
+        int64 limRem = -1 * (lim - (limDiv * base))
+        boolean sawDigit = FALSE
+        boolean lastUnderscore = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '_' THEN {
+                IF NOT sawDigit THEN {
+                    st = FAILURE("conversion String->int64: invalid digit")
+                    RETURN (st)
+                }
+                lastUnderscore = TRUE
+                i = i + 1
+            }
+            ELSE {
+                int32 d = digitValue(c, base)
+                IF d < 0 THEN {
+                    st = FAILURE("conversion String->int64: invalid digit")
+                    RETURN (st)
+                }
+                IF acc < limDiv THEN {
+                    st = FAILURE("conversion String->int64: numeric overflow")
+                    RETURN (st)
+                }
+                IF (acc == limDiv) AND (d > limRem) THEN {
+                    st = FAILURE("conversion String->int64: numeric overflow")
+                    RETURN (st)
+                }
+                acc = (acc * base) - d
+                sawDigit = TRUE
+                lastUnderscore = FALSE
+                i = i + 1
+            }
+        }
+        IF NOT sawDigit THEN {
+            st = FAILURE("conversion String->int64: no digits after prefix")
+            RETURN (st)
+        }
+        IF lastUnderscore THEN {
+            st = FAILURE("conversion String->int64: invalid digit")
+            RETURN (st)
+        }
+        IF negative THEN {
+            value = acc
+            RETURN (value)
+        }
+        IF acc == lim THEN {
+            st = FAILURE("conversion String->int64: numeric overflow")
+            RETURN (st)
+        }
+        value = -1 * acc
+        RETURN (value)
+    }
+
+    OPERATOR INTO (FROM String s) RETURNS (int128 value | STATUS st) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            st = FAILURE("conversion String->int128: empty input")
+            RETURN (st)
+        }
+        int32 i = 0
+        boolean negative = FALSE
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            negative = TRUE
+            i = 1
+        }
+        ELSE IF lead == '+' THEN { i = 1 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->int128: no digits after sign")
+            RETURN (st)
+        }
+        int32 base = radixPrefix(s, i)
+        IF base != 10 THEN { i = i + 2 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->int128: no digits after prefix")
+            RETURN (st)
+        }
+        int128 acc = 0
+        int128 lim = -170141183460469231731687303715884105727 - 1
+        int128 limDiv = lim / base
+        int128 limRem = -1 * (lim - (limDiv * base))
+        boolean sawDigit = FALSE
+        boolean lastUnderscore = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '_' THEN {
+                IF NOT sawDigit THEN {
+                    st = FAILURE("conversion String->int128: invalid digit")
+                    RETURN (st)
+                }
+                lastUnderscore = TRUE
+                i = i + 1
+            }
+            ELSE {
+                int32 d = digitValue(c, base)
+                IF d < 0 THEN {
+                    st = FAILURE("conversion String->int128: invalid digit")
+                    RETURN (st)
+                }
+                IF acc < limDiv THEN {
+                    st = FAILURE("conversion String->int128: numeric overflow")
+                    RETURN (st)
+                }
+                IF (acc == limDiv) AND (d > limRem) THEN {
+                    st = FAILURE("conversion String->int128: numeric overflow")
+                    RETURN (st)
+                }
+                acc = (acc * base) - d
+                sawDigit = TRUE
+                lastUnderscore = FALSE
+                i = i + 1
+            }
+        }
+        IF NOT sawDigit THEN {
+            st = FAILURE("conversion String->int128: no digits after prefix")
+            RETURN (st)
+        }
+        IF lastUnderscore THEN {
+            st = FAILURE("conversion String->int128: invalid digit")
+            RETURN (st)
+        }
+        IF negative THEN {
+            value = acc
+            RETURN (value)
+        }
+        IF acc == lim THEN {
+            st = FAILURE("conversion String->int128: numeric overflow")
+            RETURN (st)
+        }
+        value = -1 * acc
+        RETURN (value)
+    }
+
+    OPERATOR INTO (FROM String s) RETURNS (uint32 value | STATUS st) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            st = FAILURE("conversion String->uint32: empty input")
+            RETURN (st)
+        }
+        int32 i = 0
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            st = FAILURE("conversion String->uint32: negative sign on unsigned parse")
+            RETURN (st)
+        }
+        IF lead == '+' THEN { i = 1 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->uint32: no digits after sign")
+            RETURN (st)
+        }
+        int32 base = radixPrefix(s, i)
+        IF base != 10 THEN { i = i + 2 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->uint32: no digits after prefix")
+            RETURN (st)
+        }
+        uint32 acc = 0
+        uint32 lim = 4294967295
+        uint32 limDiv = lim / base
+        uint32 limRem = lim - (limDiv * base)
+        boolean sawDigit = FALSE
+        boolean lastUnderscore = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '_' THEN {
+                IF NOT sawDigit THEN {
+                    st = FAILURE("conversion String->uint32: invalid digit")
+                    RETURN (st)
+                }
+                lastUnderscore = TRUE
+                i = i + 1
+            }
+            ELSE {
+                int32 d = digitValue(c, base)
+                IF d < 0 THEN {
+                    st = FAILURE("conversion String->uint32: invalid digit")
+                    RETURN (st)
+                }
+                IF acc > limDiv THEN {
+                    st = FAILURE("conversion String->uint32: numeric overflow")
+                    RETURN (st)
+                }
+                IF (acc == limDiv) AND (d > limRem) THEN {
+                    st = FAILURE("conversion String->uint32: numeric overflow")
+                    RETURN (st)
+                }
+                acc = (acc * base) + d
+                sawDigit = TRUE
+                lastUnderscore = FALSE
+                i = i + 1
+            }
+        }
+        IF NOT sawDigit THEN {
+            st = FAILURE("conversion String->uint32: no digits after prefix")
+            RETURN (st)
+        }
+        IF lastUnderscore THEN {
+            st = FAILURE("conversion String->uint32: invalid digit")
+            RETURN (st)
+        }
+        value = acc
+        RETURN (value)
+    }
+
+    OPERATOR INTO (FROM String s) RETURNS (uint64 value | STATUS st) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            st = FAILURE("conversion String->uint64: empty input")
+            RETURN (st)
+        }
+        int32 i = 0
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            st = FAILURE("conversion String->uint64: negative sign on unsigned parse")
+            RETURN (st)
+        }
+        IF lead == '+' THEN { i = 1 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->uint64: no digits after sign")
+            RETURN (st)
+        }
+        int32 base = radixPrefix(s, i)
+        IF base != 10 THEN { i = i + 2 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->uint64: no digits after prefix")
+            RETURN (st)
+        }
+        uint64 acc = 0
+        uint64 lim = 18446744073709551615
+        uint64 limDiv = lim / base
+        uint64 limRem = lim - (limDiv * base)
+        boolean sawDigit = FALSE
+        boolean lastUnderscore = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '_' THEN {
+                IF NOT sawDigit THEN {
+                    st = FAILURE("conversion String->uint64: invalid digit")
+                    RETURN (st)
+                }
+                lastUnderscore = TRUE
+                i = i + 1
+            }
+            ELSE {
+                int32 d = digitValue(c, base)
+                IF d < 0 THEN {
+                    st = FAILURE("conversion String->uint64: invalid digit")
+                    RETURN (st)
+                }
+                IF acc > limDiv THEN {
+                    st = FAILURE("conversion String->uint64: numeric overflow")
+                    RETURN (st)
+                }
+                IF (acc == limDiv) AND (d > limRem) THEN {
+                    st = FAILURE("conversion String->uint64: numeric overflow")
+                    RETURN (st)
+                }
+                acc = (acc * base) + d
+                sawDigit = TRUE
+                lastUnderscore = FALSE
+                i = i + 1
+            }
+        }
+        IF NOT sawDigit THEN {
+            st = FAILURE("conversion String->uint64: no digits after prefix")
+            RETURN (st)
+        }
+        IF lastUnderscore THEN {
+            st = FAILURE("conversion String->uint64: invalid digit")
+            RETURN (st)
+        }
+        value = acc
+        RETURN (value)
+    }
+
+    OPERATOR INTO (FROM String s) RETURNS (uint128 value | STATUS st) {
+        int64 n = s->length()
+        IF n == 0 THEN {
+            st = FAILURE("conversion String->uint128: empty input")
+            RETURN (st)
+        }
+        int32 i = 0
+        char32 lead = s[0]
+        IF lead == '-' THEN {
+            st = FAILURE("conversion String->uint128: negative sign on unsigned parse")
+            RETURN (st)
+        }
+        IF lead == '+' THEN { i = 1 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->uint128: no digits after sign")
+            RETURN (st)
+        }
+        int32 base = radixPrefix(s, i)
+        IF base != 10 THEN { i = i + 2 }
+        IF i >= n THEN {
+            st = FAILURE("conversion String->uint128: no digits after prefix")
+            RETURN (st)
+        }
+        uint128 acc = 0
+        uint128 lim = 340282366920938463463374607431768211455
+        uint128 limDiv = lim / base
+        uint128 limRem = lim - (limDiv * base)
+        boolean sawDigit = FALSE
+        boolean lastUnderscore = FALSE
+        WHILE i < n DO {
+            char32 c = s[i]
+            IF c == '_' THEN {
+                IF NOT sawDigit THEN {
+                    st = FAILURE("conversion String->uint128: invalid digit")
+                    RETURN (st)
+                }
+                lastUnderscore = TRUE
+                i = i + 1
+            }
+            ELSE {
+                int32 d = digitValue(c, base)
+                IF d < 0 THEN {
+                    st = FAILURE("conversion String->uint128: invalid digit")
+                    RETURN (st)
+                }
+                IF acc > limDiv THEN {
+                    st = FAILURE("conversion String->uint128: numeric overflow")
+                    RETURN (st)
+                }
+                IF (acc == limDiv) AND (d > limRem) THEN {
+                    st = FAILURE("conversion String->uint128: numeric overflow")
+                    RETURN (st)
+                }
+                acc = (acc * base) + d
+                sawDigit = TRUE
+                lastUnderscore = FALSE
+                i = i + 1
+            }
+        }
+        IF NOT sawDigit THEN {
+            st = FAILURE("conversion String->uint128: no digits after prefix")
+            RETURN (st)
+        }
+        IF lastUnderscore THEN {
+            st = FAILURE("conversion String->uint128: invalid digit")
+            RETURN (st)
+        }
+        value = acc
+        RETURN (value)
+    }
+
+    // String → float32/float64 moved to FloatConverter (V1 Part F): the pure-Envzn
+    // FloatParse parser is HIGH in the stack (it uses DynamicString / a bignum), so
+    // hosting String→float here — where foundational Array depends on NumberConverter
+    // for int→String — would close an emit-order cycle. FloatConverter orders after
+    // FloatFormat and nothing depends on it, exactly as float→String already does.
+
+    OPERATOR INTO (FROM String s) RETURNS (boolean value | STATUS st) {
+        IF s->equals("true") THEN {
+            value = TRUE
+            RETURN (value)
+        }
+        ELSE IF s->equals("false") THEN {
+            value = FALSE
+            RETURN (value)
+        }
+        DynamicString m := CREATE DynamicString()
+        m->append("conversion String->boolean: input must be 'true' or 'false', got '")
+        m->append(s)
+        m->append("'")
+        st = FAILURE(m->toString())
+        RETURN (st)
+    }
+}

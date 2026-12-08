@@ -1,0 +1,12 @@
+{
+  "intPos": 42,
+  "intNeg": -7,
+  "zero": 0,
+  "t": true,
+  "f": false,
+  "nothing": null,
+  "escaped": "a\"b\\c\nd\te",
+  "emptyArr": [],
+  "emptyObj": {},
+  "nested": { "a": [1, 2, 3], "b": { "c": "d" } }
+}

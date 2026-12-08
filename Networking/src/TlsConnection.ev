@@ -1,0 +1,124 @@
+// TlsConnection.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Networking
+
+// One TLS session over one Socket (design §3.3). It owns both: the SSL is
+// freed by CLEANUP and the descriptor closed by the Socket's own CLEANUP when
+// the owner drops it. No Connection method changes an Envzn field — a pool
+// job's start() is non-MODIFY (F15), so all the state that moves lives in
+// OpenSSL and the kernel.
+//
+// openWithoutSni, setReadTimeout and close are what a client needs on top of
+// a server's set: the SNI fallback, the per-read deadline, and the idle-drop
+// test seam (design §13).
+CLASS TlsConnection IMPLEMENTS Connection {
+    PRIVATE Socket socket
+    PRIVATE opaque ssl
+    PRIVATE boolean server
+
+    // Built by TlsContext.prepare: the connected Socket, the SSL_new session, and the context's role.
+    INIT(Socket s, opaque session, boolean asServer) {
+        .socket := s
+        .ssl := session
+        .server = asServer
+    }
+
+    // The handshake, in the context's role; a client verifies peerHost.
+    METHOD open(REFERENCE String peerHost) RETURNS STATUS {
+        RETURN (OpenSsl.handshake(.ssl, .socket->getFd(), .server, peerHost))
+    }
+
+    // A client handshake that sends no SNI, still verifying peerHost.
+    METHOD openWithoutSni(REFERENCE String peerHost) RETURNS STATUS {
+        RETURN (OpenSsl.handshakeWith(.ssl, .socket->getFd(), .server, peerHost, FALSE))
+    }
+
+    // Writes all of data. SSL_write without partial-write mode writes all or fails.
+    METHOD send(REFERENCE binary[] data) RETURNS STATUS {
+        int32 n = 0
+        IF data.length AS int32 THEN { n = $RETURNED }
+        ELSE { RETURN (FAILURE("TLS write larger than SSL_write can address")) }
+        IF n == 0 THEN { RETURN (SUCCESS) }
+        int32 wrote = OpenSsl.write(.ssl, data, n)
+        IF wrote != n THEN {
+            IF OpenSsl.timedOut(.ssl, wrote) THEN { RETURN (FAILURE("send timed out")) }
+            RETURN (FAILURE(OpenSsl.lastError("TLS write failed")))
+        }
+        RETURN (SUCCESS)
+    }
+
+    // One read of at most 8 KB; an empty buffer at EOF. A timed-out read is
+    // FAILURE("receive timed out"); any other end — a clean close_notify or
+    // the peer dropping the connection — reads as end of stream, which is
+    // what an HTTP/1.1 `Connection: close` body needs.
+    METHOD receiveSome() RETURNS (ByteBuffer b | STATUS s) {
+        binary[] scratch := CREATE(8192)
+        int32 got = OpenSsl.read(.ssl, scratch)
+        binary[] data
+        IF got <= 0 THEN {
+            IF OpenSsl.timedOut(.ssl, got) THEN {
+                s = FAILURE("receive timed out")
+                RETURN (s)
+            }
+            $? := OpenSsl.lastError("")
+        }
+        ELSE {
+            FOR i = 0 UNTIL got { data[data.length] = scratch[i] }
+        }
+        b := CREATE ByteBuffer(data)
+        RETURN (b)
+    }
+
+    // TRUE when bytes are ready: SSL_pending first, then poll on the
+    // descriptor (X8). Bytes OpenSSL has already decrypted do not make the
+    // socket readable, so without the first check a record larger than one
+    // read stalls.
+    METHOD waitReadable(int32 millis) RETURNS boolean {
+        IF OpenSsl.pending(.ssl) > 0 THEN { RETURN (TRUE) }
+        RETURN (Posix.waitReadable(.socket->getFd(), millis))
+    }
+
+    // The far end's address; see Socket.peer.
+    METHOD peer() RETURNS Endpoint {
+        RETURN (.socket->peer())
+    }
+
+    // Always TRUE for a TLS connection.
+    METHOD isSecure() RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    // The negotiated protocol, e.g. "TLSv1.3".
+    METHOD version() RETURNS String {
+        RETURN (OpenSsl.version(.ssl))
+    }
+
+    // Sends close_notify; changes no field (F15). Skipped once the
+    // transport is gone: the SSL still names the old descriptor number,
+    // which may by now belong to another connection.
+    METHOD shutdown() {
+        IF .socket->getFd() >= 0 THEN {
+            OpenSsl.shutdown(.ssl)
+        }
+    }
+
+    // Bounds the next read; see Socket.setReadTimeout.
+    METHOD setReadTimeout(int32 millis) {
+        .socket->setReadTimeout(millis)
+    }
+
+    // Closes the TCP side and leaves the TLS state as it is — what the peer
+    // dropping an idle connection looks like from here. CLEANUP still frees
+    // the SSL, and shutdown() skips a closed descriptor.
+    MODIFY METHOD close() {
+        .socket->close()
+    }
+
+    CLEANUP {
+        OpenSsl.freeSession(.ssl)
+    }
+}

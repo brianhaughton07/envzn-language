@@ -1,0 +1,146 @@
+// TestRunner.ev — the evTest framework's pass/fail tracker and reporter.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// evTest is the standardized test harness. It counts passes/failures, sections
+// output, runs value-based `expect*` checks, and prints a summary — the
+// counting / sectioning / reporting layer that `ASSERT` (Constitution §27)
+// deliberately does NOT provide (ASSERT only writes stderr and continues). A
+// test class takes a `TestRunner runner`, calls `expect*` per probe, and the
+// entry point prints its `ok` line only when `anyFailures()` is FALSE.
+//
+// Pure Envzn, zero dependencies. Supersedes the per-smoke copied TestRunner
+// (the ~9 in-tree copies are migrated to import this module as a later step).
+
+MODULE evTest
+
+CLASS TestRunner {
+    INTERNAL int32 passed
+    INTERNAL int32 failed
+    INTERNAL String currentSection
+
+    INIT() {
+        .passed = 0
+        .failed = 0
+        .currentSection = ""
+    }
+
+    MODIFY METHOD beginSection(REFERENCE String name) {
+        .currentSection := name->clone()
+        printline(("\n--- $1 ---")->format(name))
+    }
+
+    MODIFY METHOD pass(REFERENCE String label) {
+        .passed = .passed + 1
+        printline(("  PASS $1")->format(label))
+    }
+
+    MODIFY METHOD fail(REFERENCE String label, REFERENCE String detail) {
+        .failed = .failed + 1
+        printline(("  FAIL $1$: $2")->format(label, detail))
+    }
+
+    /// Widened to int64 on 2026-08-24. `expectInt` and `expectInt64` had
+    /// BYTE-IDENTICAL bodies and existed only because the two widths could not
+    /// share a signature. With `.length` / `.size()` returning int64 the narrow
+    /// form could no longer take the values tests actually compare, and an int32
+    /// argument widens into this one implicitly — so one method serves both.
+    MODIFY METHOD expectInt(REFERENCE String label, int64 actual, int64 expected) {
+        IF actual == expected THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, ("expected $1, got $2")->format(
+                expected INTO String, actual INTO String))
+        }
+    }
+
+    MODIFY METHOD expectBool(REFERENCE String label, boolean actual, boolean expected) {
+        IF actual == expected THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, ("expected $1, got $2")->format(
+                expected INTO String, actual INTO String))
+        }
+    }
+
+    MODIFY METHOD expectString(REFERENCE String label, REFERENCE String actual, REFERENCE String expected) {
+        IF actual->equals(expected) THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, ("expected '$1', got '$2'")->format(expected, actual))
+        }
+    }
+
+    MODIFY METHOD expectStatusSuccess(REFERENCE String label, STATUS s) {
+        IF s IS SUCCESS THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, "expected SUCCESS")
+        }
+    }
+
+    MODIFY METHOD expectStatusFailure(REFERENCE String label, STATUS s) {
+        IF s IS FAILURE THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, "expected FAILURE")
+        }
+    }
+
+    MODIFY METHOD expectStatusPartial(REFERENCE String label, STATUS s) {
+        IF s IS PARTIAL_SUCCESS THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, "expected PARTIAL_SUCCESS")
+        }
+    }
+
+    MODIFY METHOD expectFloat(REFERENCE String label, float64 actual, float64 expected, float64 tolerance) {
+        float64 diff = actual - expected
+        IF diff < 0.0 THEN {
+            diff = 0.0 - diff
+        }
+        IF diff <= tolerance THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, ("expected $1 +/- $2, got $3")->format(
+                expected INTO String,
+                tolerance INTO String,
+                actual INTO String))
+        }
+    }
+
+    // Presence assertion for a possibly-EMPTY class-typed value. Envzn has no
+    // method-level generics and no universal class base, so this cannot accept
+    // an arbitrary handle directly; the caller passes the result of the
+    // `IS VALID` test — `r->expectValid("badge", badge IS VALID)`.
+    MODIFY METHOD expectValid(REFERENCE String label, boolean present) {
+        IF present THEN {
+            pass(label)
+        }
+        ELSE {
+            fail(label, "expected a present (non-EMPTY) value")
+        }
+    }
+
+    METHOD summary() {
+        int32 total = .passed + .failed
+        printline(("\n=== $1 passed, $2 failed (total $3) ===")->format(
+            .passed INTO String,
+            .failed INTO String,
+            total INTO String))
+    }
+
+    METHOD anyFailures() RETURNS boolean {
+        RETURN (.failed > 0)
+    }
+}

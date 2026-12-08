@@ -1,0 +1,77 @@
+// SerdeGroupTest.ev — the serdeGroupSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// serdeGroupSmoke — serde 3E: a GROUP-typed field (closed polymorphism) travels as
+// an externally-tagged one-key object {"MemberType": {...}}, reconstructed by a
+// static dispatch on the tag (no runtime registry).
+//
+// Merged into Json/tests from smokes_archived/serdeGroupSmoke as SerdeGroupTest.
+
+MODULE JsonTest
+
+CLASS SerdeGroupTest {
+
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("3E — GROUP serialize (externally tagged)")
+
+        Circle c := CREATE Circle(5)
+        Drawing d := CREATE Drawing("d", c)
+
+        String expected = "{\"label\":\"d\",\"shape\":{\"Circle\":{\"radius\":5}}}"
+        IF Json::Codec.serialize(d) THEN {
+            String got := $=
+            r->expectString("the active member serializes tagged by type", got, expected)
+        }
+        ELSE {
+            r->fail("toJson", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — GROUP reconstruct (round-trip)")
+
+        IF Json::Codec.parse[Drawing](expected) THEN {
+            Drawing q := $=
+            r->expectString("label round-tripped", q->getLabel(), "d")
+            IF Json::Codec.serialize(q) THEN {
+                String got2 := $=
+                r->expectString("round-trip", got2, expected)
+            }
+            ELSE {
+                r->fail("round-trip", "toJson failed on the reconstructed value")
+            }
+        }
+        ELSE {
+            r->fail("parse[Drawing]", "the synthesized codec returned FAILURE")
+        }
+
+        r->beginSection("3E — the other member (Square)")
+
+        Square sq := CREATE Square(9)
+        Drawing d2 := CREATE Drawing("sq", sq)
+        String expected2 = "{\"label\":\"sq\",\"shape\":{\"Square\":{\"side\":9}}}"
+        IF Json::Codec.serialize(d2) THEN {
+            String got3 := $=
+            r->expectString("Square variant serializes", got3, expected2)
+        }
+        ELSE {
+            r->fail("toJson square", "the synthesized codec returned FAILURE")
+        }
+        IF Json::Codec.parse[Drawing](expected2) THEN {
+            Drawing q2 := $=
+            IF Json::Codec.serialize(q2) THEN {
+                String got4 := $=
+                r->expectString("Square variant round-trip", got4, expected2)
+            }
+            ELSE {
+                r->fail("round-trip square", "toJson failed")
+            }
+        }
+        ELSE {
+            r->fail("parse square", "the synthesized codec returned FAILURE")
+        }
+    }
+}

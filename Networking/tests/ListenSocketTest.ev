@@ -1,0 +1,148 @@
+// ListenSocketTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::ListenSocket
+ALIAS Networking::Socket
+ALIAS Networking::Endpoint
+
+// Unit tests for ListenSocket, the server side of a TCP connection: bind and
+// listen (port 0 = any), accept with a deadline, and the accepted Socket's
+// first reads. Loopback only, on a port the kernel picks; every descriptor and
+// listener a test opens it closes again.
+CLASS ListenSocketTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ListenSocket: open")
+        testPortZeroReportsTheBoundPort(r)
+        testPortBeforeOpenIsZero(r)
+        testOpenOnAPortInUseFails(r)
+        r->beginSection("ListenSocket: accept")
+        testAcceptTimesOutWithTheDistinctStatus(r)
+        testAcceptReturnsAConnectedSocket(r)
+        testPeerOfAnIpv4ClientIsItsAddressAndPort(r)
+        testAcceptAfterCloseFails(r)
+    }
+
+    // A client connected to listener's port, and the Socket accept handed
+    // back for it. On failure the client descriptor (if any) is closed.
+    METHOD connectOne(REFERENCE ListenSocket listener) RETURNS (int32 clientFd, Socket accepted | STATUS s) {
+        int32 cfd = -1
+        IF Posix.connectTo("127.0.0.1", listener->port(), 1000) THEN { cfd := $RETURNED }
+        ELSE {
+            s = FAILURE(("connect failed ($1)")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        IF listener->accept(1000) THEN {
+            clientFd = cfd
+            accepted := $RETURNED
+            RETURN (clientFd, accepted)
+        }
+        ELSE {
+            s = FAILURE(("accept failed ($1)")->format($ERR_MESSAGE))
+            Posix.closeFd(cfd)
+            RETURN (s)
+        }
+    }
+
+    METHOD testPortZeroReportsTheBoundPort(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        r->expectStatusSuccess("a port-0 listener opens", listener->open())
+        r->expectBool("it reports the port the kernel chose", listener->port() > 0, TRUE)
+        listener->close()
+    }
+
+    METHOD testPortBeforeOpenIsZero(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        r->expectInt("a listener not yet open reports port 0", listener->port() INTO int64, 0)
+    }
+
+    // The second listener asks for the port the first holds, so its bind is
+    // refused with the kernel's own words: "Address already in use".
+    METHOD testOpenOnAPortInUseFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket first := CREATE ListenSocket("127.0.0.1", 0, 4)
+        IF first->open() THEN {
+            ListenSocket second := CREATE ListenSocket("127.0.0.1", first->port(), 4)
+            String why = ""
+            IF second->open() THEN { why = "opened" }
+            ELSE { why := $ERR_MESSAGE }
+            r->expectBool("a port in use is refused, saying so", why->contains("in use"), TRUE)
+            second->close()
+            first->close()
+        }
+        ELSE { r->fail("a port in use is refused, saying so", $ERR_MESSAGE) }
+    }
+
+    // Nobody connects, so accept returns only at its deadline, and with the
+    // one message a polling server tells apart from a real failure.
+    METHOD testAcceptTimesOutWithTheDistinctStatus(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        IF listener->open() THEN {
+            String why = ""
+            MeasuringTimer clock := CREATE()
+            clock->silence()
+            IF listener->accept(50) THEN { why = "accepted with no client" }
+            ELSE { why := $ERR_MESSAGE }
+            int64 elapsedMillis = clock->elapsedNanos() / 1000000
+            r->expectString("an accept timeout says exactly so", why, "accept timed out")
+            r->expectBool("it waited its deadline (>= 40 ms)", elapsedMillis >= 40, TRUE)
+            listener->close()
+        }
+        ELSE { r->fail("an accept timeout says exactly so", $ERR_MESSAGE) }
+    }
+
+    METHOD testAcceptReturnsAConnectedSocket(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        $? := listener->open()
+        IF connectOne(listener) THEN {
+            int32 cfd := $RETURNED[0]
+            Socket accepted := $RETURNED[1]
+            binary[] hello := TestBytes.bytesOf("hello")
+            $? := Posix.send(cfd, hello, 5)
+            String got = ""
+            IF accepted->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                got := TestBytes.textOf(piece)
+            }
+            ELSE { got := $ERR_MESSAGE }
+            r->expectString("the accepted socket reads what the client sent", got, "hello")
+            Posix.closeFd(cfd)
+        }
+        ELSE { r->fail("the accepted socket reads what the client sent", $ERR_MESSAGE) }
+        listener->close()
+    }
+
+    METHOD testPeerOfAnIpv4ClientIsItsAddressAndPort(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        $? := listener->open()
+        IF connectOne(listener) THEN {
+            int32 cfd := $RETURNED[0]
+            Socket accepted := $RETURNED[1]
+            int32 clientPort = 0
+            IF Posix.boundPort(cfd) THEN { clientPort := $RETURNED }
+            Endpoint who := accepted->peer()
+            r->expectString("the peer's host is the client's address", who.host, "127.0.0.1")
+            r->expectInt("the peer's port is the client's port", who.port INTO int64, clientPort INTO int64)
+            Posix.closeFd(cfd)
+        }
+        ELSE { r->fail("the peer of an IPv4 client is its address and port", $ERR_MESSAGE) }
+        listener->close()
+    }
+
+    METHOD testAcceptAfterCloseFails(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 4)
+        IF listener->open() THEN {
+            listener->close()
+            boolean accepted = FALSE
+            IF listener->accept(10) THEN { accepted = TRUE }
+            r->expectBool("a closed listener accepts nothing", accepted, FALSE)
+        }
+        ELSE { r->fail("a closed listener accepts nothing", $ERR_MESSAGE) }
+    }
+}

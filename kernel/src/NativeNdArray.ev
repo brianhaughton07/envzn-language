@@ -1,0 +1,406 @@
+// NativeNdArray.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+
+MODULE ENVZN
+
+// The C array floor's N-D half (native/EV_arr.h): allocating, freeing, re-extenting
+// and moving cells, and nothing that reads an element. Each binding is its C
+// prototype, parameter for parameter (native-array-primitive-design §2, §5).
+FOREIGN BIND ev_ndarr_alloc(MUTABLE REFERENCE EvNdArr a, int32 rank, int32[] dims, C.size_t esz, C.size_t ealign) RETURNS int32
+FOREIGN BIND ev_ndarr_reshape(MUTABLE REFERENCE EvNdArr a, int32 rank, int32[] dims) RETURNS int32
+FOREIGN BIND ev_ndarr_swap_bytes(MUTABLE REFERENCE EvNdArr a, int64 i, int64 j, C.size_t esz)
+FOREIGN BIND ev_ndarr_free(MUTABLE REFERENCE EvNdArr a)
+// 1 when cell c holds a value, 0 when it is EMPTY — asked BEFORE a cell is borrowed,
+// because a REFERENCE is never EMPTY.
+FOREIGN BIND ev_ndarr_present(REFERENCE EvNdArr a, int64 c, C.size_t esz) RETURNS int32
+
+// The cell at flat index c, borrowed: every element read. C returns the cell's
+// address; the borrow mirrors the array's mutability.
+TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
+FOREIGN BIND ev_ndarr_at[T](REFERENCE EvNdArr a, int64 c, C.size_t esz, C.size_t ealign) RETURNS MUTABLE REFERENCE T
+
+// Moves `value` into cell c, over its bytes (every cell exists from the alloc on).
+// The value crosses as the address of its bytes and is C's.
+TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
+FOREIGN BIND ev_ndarr_put[T](MUTABLE REFERENCE EvNdArr a, int64 c, T value, C.size_t esz, C.size_t ealign)
+
+// Moves cell c out, leaving it zero (EMPTY).
+TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
+FOREIGN BIND ev_ndarr_take[T](MUTABLE REFERENCE EvNdArr a, int64 c, C.size_t esz, C.size_t ealign) RETURNS T
+
+/// NativeNdArray — what `T[,]` (any rank, runtime extents) is.
+///
+/// A developer writes `T[,]`, never `NativeNdArray`: this is the primitive's
+/// backing class. Its store is the floor's `EvNdArr`, column-major: cell `c` of
+/// coordinates `p` is `c = p[0] * strides[0] + … + p[rank - 1] * strides[rank - 1]`.
+///
+/// Every cell is reached by that flat index through the floor, as NativeArray
+/// reaches its elements: `ev_ndarr_at` (a borrow of a cell), `ev_ndarr_put` (moves a
+/// value in) and `ev_ndarr_take` (moves a cell out). C moves bytes; a cell's drop,
+/// clone and equality are written here.
+///
+/// The array owns its block and its cells. INIT allocates, CLEANUP is the one
+/// place either is released, and the array is moved, never byte-copied: a copy
+/// is `clone()`. Its extents are fixed at INIT; `reshapeTo` re-extents without
+/// moving a cell, and nothing grows it.
+TEMPLATE: GIVEN TYPE T IS CLASS, PRIMITIVE, Cloneable, BLITTABLE:
+PRIMITIVE NativeNdArray[T] {
+    PRIVATE EvNdArr store
+
+    /// `T[m, n, …]`: one extent per axis (1 to 15), every cell EMPTY / zero, or a
+    /// value class's default (its INIT(), E1159). An
+    /// extent is int64 in the language and int32 in the store; a negative one, or one
+    /// past int32, is a MathError, never an empty axis (§11).
+    INIT(REFERENCE int64[] extents) {
+        int64 r = extents.length
+        IF (r < 1) OR (r > 15) THEN {
+            PANIC MathError(("a native N-D array has 1 to 15 axes, not $1")->format(r))
+        }
+        int32[] dims := CREATE(r)
+        FOR k = 0 UNTIL r {
+            IF extents[k] AS int32 THEN {
+                int32 e := $RETURNED
+                dims[dims.length] = e
+            }
+            ELSE {
+                PANIC MathError(("extent $1 of a native N-D array is outside int32")->format(extents[k]))
+            }
+        }
+        int32 rank = 0
+        IF r AS int32 THEN {
+            int32 narrowed := $RETURNED
+            rank = narrowed
+        }
+        int32 rc = 0
+        UNSAFE {
+            rc = FOREIGN::ev_ndarr_alloc(.store, rank, dims, SIZE OF T, ALIGNMENT OF T)
+        }
+        IF rc < 0 THEN {
+            PANIC MathError("a native N-D array with a negative extent, or past the size ceiling, cannot be allocated")
+        }
+        // A zeroed cell is EMPTY or zero for every element but a value class, whose
+        // default is its INIT() and carries its tag (I.J.vi): each cell gets one.
+        WHEN T IS VALUE CLASS {
+            FOR c = 0 UNTIL .store.count {
+                T blank
+                UNSAFE {
+                    FOREIGN::ev_ndarr_put[T](.store, c, blank, SIZE OF T, ALIGNMENT OF T)
+                }
+            }
+        } ELSE { }
+    }
+
+    /// The cells: the extents multiplied out.
+    METHOD count() RETURNS int64 {
+        RETURN (.store.count)
+    }
+
+    /// The axes.
+    METHOD rank() RETURNS int64 {
+        RETURN (.store.rank INTO int64)
+    }
+
+    /// The extent of axis `k`.
+    METHOD dim(int64 k) RETURNS int64 {
+        IF (k < 0) OR (k >= .store.rank) THEN {
+            PANIC IndexOutOfBoundsError(("dim($1) on a native N-D array of rank $2")->format(k, .store.rank))
+        }
+        RETURN (.store.dims[k] INTO int64)
+    }
+
+    /// The column-major stride of axis `k`: the product of every extent below it.
+    METHOD stride(int64 k) RETURNS int64 {
+        IF (k < 0) OR (k >= .store.rank) THEN {
+            PANIC IndexOutOfBoundsError(("stride($1) on a native N-D array of rank $2")->format(k, .store.rank))
+        }
+        RETURN (.store.strides[k])
+    }
+
+    /// A native N-D array is one dense column-major block.
+    METHOD isContiguous() RETURNS boolean {
+        RETURN (TRUE)
+    }
+
+    /// Every cell becomes a copy of `v`; the caller keeps `v`.
+    MODIFY METHOD fill(REFERENCE T v) {
+        UNSAFE {
+            FOR c = 0 UNTIL .store.count {
+                $? = FOREIGN::ev_ndarr_take[T](.store, c, SIZE OF T, ALIGNMENT OF T)
+                FOREIGN::ev_ndarr_put[T](.store, c, elementCopy(v), SIZE OF T, ALIGNMENT OF T)
+            }
+        }
+    }
+
+    /// Exchange two cells, given as the full coordinates of both: `rank` for the
+    /// first, then `rank` for the second (`grid->swap(i0, j0, i1, j1)`).
+    MODIFY METHOD swap(int64... coords) {
+        IF coords.length != 2 * .store.rank THEN {
+            PANIC IndexOutOfBoundsError(("swap takes $1 coordinates for a native N-D array of rank $2, not $3")->format(2 * .store.rank, .store.rank, coords.length))
+        }
+        int64 i = cellOf(coords, 0)
+        int64 j = cellOf(coords, .store.rank INTO int64)
+        UNSAFE {
+            FOREIGN::ev_ndarr_swap_bytes(.store, i, j, SIZE OF T)
+        }
+    }
+
+    /// Re-extent to `extents`, one per axis, when the cell count is unchanged; no
+    /// cell moves. FALSE, with the array unchanged, when the count differs (a
+    /// negative extent counts as zero).
+    MODIFY METHOD reshapeTo(int64... extents) RETURNS boolean {
+        IF extents.length != .store.rank THEN {
+            PANIC MathError(("reshapeTo: $1 extents for a native N-D array of rank $2")->format(extents.length, .store.rank))
+        }
+        int32[] dims := CREATE(extents.length)
+        int64 cells = 1
+        FOR k = 0 UNTIL extents.length {
+            int32 e = 0
+            IF extents[k] > 0 THEN {
+                IF extents[k] AS int32 THEN {
+                    int32 narrowed := $RETURNED
+                    e = narrowed
+                }
+                ELSE {
+                    RETURN (FALSE)
+                }
+            }
+            dims[dims.length] = e
+            cells = cells * (e INTO int64)
+        }
+        IF cells != .store.count THEN {
+            RETURN (FALSE)
+        }
+        int32 rc = -1
+        UNSAFE {
+            rc = FOREIGN::ev_ndarr_reshape(.store, .store.rank, dims)
+        }
+        RETURN (rc == 1)
+    }
+
+    /// The same extents and every cell equal.
+    METHOD equals(REFERENCE NativeNdArray[T] other) RETURNS boolean {
+        IF NOT sameShape(other) THEN {
+            RETURN (FALSE)
+        }
+        // One loop, the element test chosen per instance inside it (as NativeArray's).
+        UNSAFE {
+            FOR c = 0 UNTIL .store.count {
+                // A cell may be EMPTY (§7): two EMPTYs are equal, an EMPTY and a value
+                // are not, and only two values are borrowed and compared.
+                boolean mineThere = TRUE
+                boolean theirsThere = TRUE
+                WHEN T IMPLEMENTS Cloneable {
+                    mineThere = FOREIGN::ev_ndarr_present(.store, c, SIZE OF T) == 1
+                    theirsThere = FOREIGN::ev_ndarr_present(other.store, c, SIZE OF T) == 1
+                }
+                ELSE {
+                    // a primitive or struct cell has no EMPTY state: both are there
+                }
+                IF mineThere != theirsThere THEN {
+                    RETURN (FALSE)
+                }
+                IF NOT mineThere THEN {
+                    CONTINUE
+                }
+                REFERENCE T mine =@ FOREIGN::ev_ndarr_at[T](.store, c, SIZE OF T, ALIGNMENT OF T)
+                REFERENCE T theirs =@ FOREIGN::ev_ndarr_at[T](other.store, c, SIZE OF T, ALIGNMENT OF T)
+                WHEN T IS OperatorEquatable {
+                    IF mine != theirs THEN {
+                        RETURN (FALSE)
+                    }
+                }
+                ELSE WHEN T IMPLEMENTS Equatable[T] {
+                    IF NOT (mine->equals(theirs)) THEN {
+                        RETURN (FALSE)
+                    }
+                }
+                ELSE WHEN T IS Incomparable {
+                    UNREACHABLE! => "equals on an array of an Incomparable element is refused at compile time (E5026)"
+                }
+                ELSE {
+                    UNREACHABLE! => "every array element is OperatorEquatable, Equatable or Incomparable"
+                }
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// A deep copy: the same extents, and each cell's own copy.
+    METHOD clone() RETURNS NativeNdArray[T] {
+        NativeNdArray[T] copy := emptyLike()
+        UNSAFE {
+            FOR c = 0 UNTIL .store.count {
+                // Every cell starts EMPTY (§7), and an EMPTY one stays EMPTY in the
+                // copy, which `emptyLike` already made: only a cell with a value is
+                // borrowed and copied.
+                boolean present = TRUE
+                WHEN T IMPLEMENTS Cloneable {
+                    present = FOREIGN::ev_ndarr_present(.store, c, SIZE OF T) == 1
+                }
+                ELSE {
+                    // a primitive or struct cell has no EMPTY state: it is always copied
+                }
+                IF present THEN {
+                    REFERENCE T cell =@ FOREIGN::ev_ndarr_at[T](.store, c, SIZE OF T, ALIGNMENT OF T)
+                    FOREIGN::ev_ndarr_put[T](copy.store, c, elementCopy(cell), SIZE OF T, ALIGNMENT OF T)
+                }
+            }
+        }
+        RETURN (copy)
+    }
+
+    /// Copy every cell into `dest`, which has as many: each cell `dest` held is dropped
+    /// and replaced by its own copy of this array's cell, and an EMPTY cell stays EMPTY
+    /// (§7). It is how a whole-array value reaches a fixed `T[M,N]`, which is C's cells
+    /// and has no copy of its own: `float64[2,2] fp := p * q` copies the product into
+    /// a view of `fp` (native-array-primitive-design §19.13; Brian, 2026-11-05).
+    METHOD copyInto(MUTABLE REFERENCE NativeNdArray[T] dest) {
+        IF dest.store.count != .store.count THEN {
+            PANIC IndexOutOfBoundsError(("copyInto of $1 cells into a native N-D array of $2")->format(.store.count, dest.store.count))
+        }
+        UNSAFE {
+            FOR c = 0 UNTIL .store.count {
+                boolean present = TRUE
+                WHEN T IMPLEMENTS Cloneable {
+                    present = FOREIGN::ev_ndarr_present(.store, c, SIZE OF T) == 1
+                }
+                ELSE {
+                    // a primitive or struct cell has no EMPTY state: it is always copied
+                }
+                // the copy first, then the drop: the copy is right even when `dest` is
+                // this array's own cells
+                IF present THEN {
+                    REFERENCE T cell =@ FOREIGN::ev_ndarr_at[T](.store, c, SIZE OF T, ALIGNMENT OF T)
+                    T copy := elementCopy(cell)
+                    $? = FOREIGN::ev_ndarr_take[T](dest.store, c, SIZE OF T, ALIGNMENT OF T)
+                    FOREIGN::ev_ndarr_put[T](dest.store, c, copy, SIZE OF T, ALIGNMENT OF T)
+                }
+                ELSE {
+                    $? = FOREIGN::ev_ndarr_take[T](dest.store, c, SIZE OF T, ALIGNMENT OF T)
+                }
+            }
+        }
+    }
+
+    /// `a + b`, `a - b`, `a * b`: element by element over two arrays of one shape (a
+    /// Hadamard product, not a matrix one — linear algebra is AdvancedMath's). The
+    /// analyzer refuses unequal ranks (E2125) and a non-numeric element (E2132).
+    OPERATOR +(REFERENCE NativeNdArray[T] other) RETURNS NativeNdArray[T] {
+        RETURN (zip(other, 0))
+    }
+    OPERATOR -(REFERENCE NativeNdArray[T] other) RETURNS NativeNdArray[T] {
+        RETURN (zip(other, 1))
+    }
+    OPERATOR *(REFERENCE NativeNdArray[T] other) RETURNS NativeNdArray[T] {
+        RETURN (zip(other, 2))
+    }
+
+    /// One element-wise operation (0 add, 1 subtract, 2 multiply) into a new array.
+    PRIVATE METHOD zip(REFERENCE NativeNdArray[T] other, int32 op) RETURNS NativeNdArray[T] {
+        IF NOT sameShape(other) THEN {
+            PANIC MathError("element-wise arithmetic on native N-D arrays of different shapes")
+        }
+        NativeNdArray[T] out := emptyLike()
+        // The operation is chosen outside the compile-time arm: a literal inside one
+        // is never typed in the generic body.
+        boolean add = op == 0
+        boolean subtract = op == 1
+        UNSAFE {
+            FOR c = 0 UNTIL .store.count {
+                REFERENCE T a =@ FOREIGN::ev_ndarr_at[T](.store, c, SIZE OF T, ALIGNMENT OF T)
+                REFERENCE T b =@ FOREIGN::ev_ndarr_at[T](other.store, c, SIZE OF T, ALIGNMENT OF T)
+                // Only the arithmetic is in the compile-time arm; the floor calls, whose
+                // `SIZE OF T` needs a type, stay outside it (an arm is typed per instance).
+                T r := elementCopy(a)
+                WHEN T IS Numeric {
+                    IF add THEN {
+                        r = a + b
+                    }
+                    ELSE IF subtract THEN {
+                        r = a - b
+                    }
+                    ELSE {
+                        r = a * b
+                    }
+                }
+                ELSE {
+                    // Not a terminator (unlike UNREACHABLE!), so the store below stays
+                    // reachable code in a non-numeric instance, where E2132 refuses every call.
+                    ASSERT!(FALSE) => "element-wise arithmetic on a non-numeric element is refused at compile time (E2132)"
+                }
+                FOREIGN::ev_ndarr_put[T](out.store, c, r, SIZE OF T, ALIGNMENT OF T)
+            }
+        }
+        RETURN (out)
+    }
+
+    /// The same extents as this array, every cell EMPTY / zero.
+    PRIVATE METHOD emptyLike() RETURNS NativeNdArray[T] {
+        int64[] extents := CREATE(.store.rank)
+        FOR k = 0 UNTIL .store.rank {
+            extents[extents.length] = .store.dims[k] INTO int64
+        }
+        NativeNdArray[T] out := CREATE(extents)
+        RETURN (out)
+    }
+
+    /// The same rank and the same extent on every axis.
+    PRIVATE METHOD sameShape(REFERENCE NativeNdArray[T] other) RETURNS boolean {
+        IF .store.rank != other.store.rank THEN {
+            RETURN (FALSE)
+        }
+        FOR k = 0 UNTIL .store.rank {
+            IF .store.dims[k] != other.store.dims[k] THEN {
+                RETURN (FALSE)
+            }
+        }
+        RETURN (TRUE)
+    }
+
+    /// The flat cell of the `rank` coordinates starting at `p[from]`, each inside its extent.
+    PRIVATE METHOD cellOf(REFERENCE int64[] p, int64 from) RETURNS int64 {
+        int64 c = 0
+        FOR k = 0 UNTIL .store.rank {
+            int64 x = p[from + k]
+            IF (x < 0) OR (x >= .store.dims[k]) THEN {
+                PANIC IndexOutOfBoundsError(("coordinate $1 of axis $2 is outside its extent $3")->format(x, k, .store.dims[k]))
+            }
+            c = c + (x * .store.strides[k])
+        }
+        RETURN (c)
+    }
+
+
+    /// One element's copy, as `DUPLICATE` makes it: a value copied, a Cloneable
+    /// object cloned. A class that is not Cloneable has no copy (gh #571): copying
+    /// an array of one is refused where it is asked (E6058), and reaching here
+    /// anyway is a CloneError.
+    PRIVATE METHOD elementCopy(REFERENCE T v) RETURNS T {
+        WHEN T IS VALUE CLASS {
+            RETURN (DUPLICATE v)                     // a value class is copied by value
+        } ELSE {
+            WHEN T IS CLASS {
+                WHEN T IMPLEMENTS Cloneable {
+                    RETURN (DUPLICATE v)
+                } ELSE {
+                    PANIC CloneError("an array element of a class that is not Cloneable cannot be copied")
+                }
+            } ELSE {
+                RETURN (DUPLICATE v)                 // a primitive, struct or enum: a value
+            }
+        }
+    }
+
+    CLEANUP {
+        UNSAFE {
+            FOR c = 0 UNTIL .store.count {
+                $? = FOREIGN::ev_ndarr_take[T](.store, c, SIZE OF T, ALIGNMENT OF T)
+            }
+            FOREIGN::ev_ndarr_free(.store)
+        }
+    }
+}

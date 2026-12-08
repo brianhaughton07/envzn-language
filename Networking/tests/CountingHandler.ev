@@ -1,0 +1,37 @@
+// CountingHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+
+// Counts every request it answers in a RequestTally its clones share (X6),
+// and answers 200 with the new total.
+CLASS CountingHandler IMPLEMENTS RequestHandler {
+    PRIVATE SHARED MUTABLE REFERENCE RequestTally tally
+
+    INIT(MUTABLE REFERENCE RequestTally t) {
+        .tally =@ t
+    }
+
+    // 200 with the shared tally's new total.
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        int64 count = .tally->add()
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        String text := count INTO String
+        ByteBuffer body := text INTO ByteBuffer
+        resp->setBody(body)
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router; the tally stays shared.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE CountingHandler(.tally)
+        RETURN (c)
+    }
+}

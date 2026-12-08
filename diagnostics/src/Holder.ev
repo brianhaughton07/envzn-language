@@ -1,0 +1,30 @@
+// diagnostics / src/Holder.ev — holds one K and describes it.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// WHEN K IMPLEMENTS is resolved AT COMPILE TIME, per instantiation: each
+// Holder[K] is generated with exactly one arm, and the other does not exist in
+// that instantiation at all. So this is not a runtime type test with a cost —
+// it is the compiler picking the body before the program runs.
+
+MODULE diagnostics
+
+TEMPLATE: GIVEN TYPE K IS Cloneable:
+CLASS Holder[K] {
+    K item
+
+    INIT(K value) {
+        .item := value
+    }
+
+    METHOD describe() RETURNS String {
+        WHEN K IMPLEMENTS Labelled {
+            RETURN (.item->label())
+        }
+        ELSE {
+            RETURN ("unlabelled")
+        }
+    }
+}

@@ -1,0 +1,184 @@
+/*
+ Set.ev — Set[V, H], an unordered collection of unique elements, per
+ ENVZN_CONSTITUTION §Set plus the set-algebra operators (`|+|`, `|&|`,
+ `|-|` → unionWith / intersectionWith / differenceWith).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// Set is a thin **pure-Envzn wrapper over a Dictionary**
+///
+/// STORAGE  Set[V, H] holds `Dictionary[V, int64, H] data` (the interface),
+/// backed by a ChainedHashDictionary. The element is the dictionary KEY
+/// (collision-safe: distinct elements that hash equal land in the same
+/// bucket and are told apart by Equatable, never merged); the value is an
+/// unused int64 dummy (0). A boolean value is impossible — the Dictionary
+/// qualifier bans boolean V — so a small int is the minimal placeholder.
+///
+/// TWO TYPE PARAMETERS  Set[V, H]:
+///   - V — element type. Hashable + Equatable (the dict's key contract).
+///   - H — the Hasher OF V. Callers name a concrete hasher
+///     (e.g. `Set[int32, DefaultHasher[int32]]`); the no-arg INIT lets the
+///     backing dictionary CREATE a DefaultHasher[V], a hasher-taking INIT
+///     threads a supplied one through. H is phantom in the body (the dict
+///     stores the hasher as the `Hasher OF V` interface).
+///
+/// ITERATION yields the elements (the dict's keys), forward-only, order
+/// unspecified. `iterator()` returns the backing dictionary's key iterator
+/// directly — there is no separate SetIterator.
+///
+/// `.length` is kept in sync by hand: the Dictionary surface has no count(),
+/// and insert() is replace-or-add (SUCCESS either way), so add/remove gate
+/// on a prior `contains` to keep the count exact.
+
+
+/// Set[V, H] — unordered set of unique elements over a Dictionary.
+TEMPLATE: GIVEN TYPES V, H; 
+                      V IS (Hashable AND Cloneable AND Equatable[V] AND Comparable[V]); 
+                      H IS Hasher[V]:
+FINAL CLASS Set[V, H] IMPLEMENTS Cloneable, Collection OF V {
+
+    INTERNAL Dictionary[V, int64, H] data
+    int64 length
+
+    // ── INIT overloads (mirror ChainedHashDictionary) ──────────────
+
+    /// No hasher — the backing dictionary CREATEs a DefaultHasher[V].
+    INIT() {
+        .data := CREATE ChainedHashDictionary[V, int64, H]()
+        .length = 0
+    }
+
+    /// Caller-supplied hasher, threaded into the backing dictionary.
+    INIT(Hasher OF V h) {
+        .data := CREATE ChainedHashDictionary[V, int64, H](h)
+        .length = 0
+    }
+
+    /// Default hasher + sizing hints (forwarded to the dictionary).
+    INIT(GrowthHint hint, int64 initialCapacity) {
+        .data := CREATE ChainedHashDictionary[V, int64, H](hint, initialCapacity)
+        .length = 0
+    }
+
+    /// Caller hasher + sizing hints.
+    INIT(Hasher OF V h, GrowthHint hint, int64 initialCapacity) {
+        .data := CREATE ChainedHashDictionary[V, int64, H](h, hint, initialCapacity)
+        .length = 0
+    }
+
+    /// Deep copy — the backing dictionary clones every key.
+    METHOD clone() RETURNS Set[V, H] {
+        Set[V, H] result := CREATE Set[V, H]()
+        result.data := .data->clone()
+        result.length = .length
+        RETURN (result)
+    }
+
+    /// ITERATOR — yields the elements (the dictionary's keys).
+    METHOD iterator() RETURNS ReferenceIterator OF V {
+        RETURN (.data->iterator())
+    }
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.length == 0)
+    }
+
+    /// Number of elements currently stored. Read-only, O(1).
+    METHOD size() RETURNS int64 {
+        RETURN (.length)
+    }
+
+    MODIFY METHOD clear() {
+        .data->clear()
+        .length = 0
+    }
+
+    /// ADD / REMOVE / CONTAINS
+
+    /// Add `value` (consumed). If already present, the element stays and
+    /// the moved-in value is dropped; .length is unchanged.
+    MODIFY METHOD add(V value) RETURNS STATUS {
+        IF contains(value) THEN {
+            RETURN (FAILURE("already present"))
+        }
+        STATUS s = .data->insert(value, 0)
+        .length = .length + 1
+        RETURN (s)
+    }
+
+    /// Deep-copy form of add. `value` stays valid for the caller.
+    MODIFY METHOD addCopy(REFERENCE V value) RETURNS STATUS {
+        IF contains(value) THEN {
+            RETURN (FAILURE("already present"))
+        }
+        STATUS s = .data->insertCopy(value, 0)
+        .length = .length + 1
+        RETURN (s)
+    }
+
+    METHOD contains(REFERENCE V value) RETURNS boolean {
+        RETURN (.data->contains(value))
+    }
+
+    /// Remove `value`. SUCCESS if it was a member, FAILURE otherwise.
+    MODIFY METHOD remove(REFERENCE V value) RETURNS STATUS {
+        STATUS result = FAILURE("not present")
+        // IF-pipe, not multi-assign (E6078). Only the outcome matters here, so the
+        // removed key/value slots are never read — and on a MISS they would be
+        // slots the callee never populated.
+        IF .data->remove(value) THEN {
+            .length = .length - 1
+            result = SUCCESS
+        }
+        RETURN (result)
+    }
+
+    /// SET ALGEBRA — `|+|` / `|&|` / `|-|` bind to these.
+
+    /// Union — every element from either input (deduped).
+    METHOD unionWith(REFERENCE Set[V, H] other) RETURNS Set[V, H] {
+        Set[V, H] result := CREATE Set[V, H]()
+        ReferenceIterator OF V it := iterator()
+        WHILE it->next() DO {
+            REFERENCE V t =@ $RETURNED
+            $? := result->addCopy(t)
+        }
+        it := other->iterator()
+        WHILE it->next() DO {
+            REFERENCE V t =@ $RETURNED
+            $? := result->addCopy(t)
+        }
+        RETURN (result)
+    }
+
+    /// Intersection — elements present in BOTH inputs.
+    METHOD intersectionWith(REFERENCE Set[V, H] other) RETURNS Set[V, H] {
+        Set[V, H] result := CREATE Set[V, H]()
+        ReferenceIterator OF V it := iterator()
+        WHILE it->next() DO {
+            REFERENCE V t =@ $RETURNED
+            IF other->contains(t) THEN {
+                $? := result->addCopy(t)
+            }
+        }
+        RETURN (result)
+    }
+
+    /// Difference — elements in SELF but NOT in `other` (asymmetric).
+    METHOD differenceWith(REFERENCE Set[V, H] other) RETURNS Set[V, H] {
+        Set[V, H] result := CREATE Set[V, H]()
+        ReferenceIterator OF V it := iterator()
+        WHILE it->next() DO {
+            REFERENCE V t =@ $RETURNED
+            IF NOT other->contains(t) THEN {
+                $? := result->addCopy(t)
+            }
+        }
+        RETURN (result)
+    }
+}

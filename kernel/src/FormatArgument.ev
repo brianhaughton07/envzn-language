@@ -1,0 +1,216 @@
+/*
+ FormatArgument.ev — one argument of a format call, read in place.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+MODULE ENVZN
+
+/// A format call (`("$1 of $2")->format(a, b)`, `Stdio->formatPrint`, …) takes
+/// its arguments as `FormatArgument...`. A developer never names this type: the
+/// compiler builds one per argument at the call site, inside the call's own
+/// expression, so each borrow it holds outlives the call (format-argument-
+/// design.md). It copies a scalar or a 16-byte value and BORROWS anything wider —
+/// a String, a byte buffer, a Formattable object — so a format call copies no
+/// argument and allocates nothing per argument.
+///
+/// It is confined: a FormatArgument may be the element of a `FormatArgument...`
+/// parameter or a `REFERENCE FormatArgument[]` renderer parameter, and nothing
+/// else, because a borrow in one would dangle the moment it outlived its call.
+///
+/// Integers and floats are WIDENED to one kind each (FormatKind), and `width`
+/// keeps the source width in bits so the renderer prints the value as written.
+
+
+// FormatValue — the storage of one argument. Scalars and the 16-byte value
+// classes are copied; the text types and Formattable are borrowed. No arm owns,
+// so the union is copied by its bytes (I.D(h)).
+UNION FormatValue {
+    int64 i
+    uint64 u
+    int128 i128
+    uint128 u128
+    float64 f
+    float32 g
+    boolean b
+    char c
+    binary o
+    number n
+    complex z
+    decimal128 d
+    REFERENCE String s
+    REFERENCE DynamicString ds
+    REFERENCE ByteBuffer bb
+    REFERENCE DynamicByteBuffer dbb
+    REFERENCE Formattable fm
+}
+
+
+VALUE CLASS FormatArgument {
+    PRIVATE FormatKind kind
+    PRIVATE int32 width
+    PRIVATE FormatValue value
+
+    INIT() {
+        .kind = FormatKind.UNKNOWN
+    }
+
+    /// ABSENT (an EMPTY handle) or UNKNOWN (nothing a format call can print).
+    INIT(FormatKind k) {
+        .kind = k
+    }
+
+    INIT(int8 v) {
+        .kind = FormatKind.INT
+        .width = 8
+        .value.i = v
+    }
+
+    INIT(int16 v) {
+        .kind = FormatKind.INT
+        .width = 16
+        .value.i = v
+    }
+
+    INIT(int32 v) {
+        .kind = FormatKind.INT
+        .width = 32
+        .value.i = v
+    }
+
+    INIT(int64 v) {
+        .kind = FormatKind.INT
+        .width = 64
+        .value.i = v
+    }
+
+    INIT(uint8 v) {
+        .kind = FormatKind.UINT
+        .width = 8
+        .value.u = v
+    }
+
+    INIT(uint16 v) {
+        .kind = FormatKind.UINT
+        .width = 16
+        .value.u = v
+    }
+
+    INIT(uint32 v) {
+        .kind = FormatKind.UINT
+        .width = 32
+        .value.u = v
+    }
+
+    INIT(uint64 v) {
+        .kind = FormatKind.UINT
+        .width = 64
+        .value.u = v
+    }
+
+    INIT(int128 v) {
+        .kind = FormatKind.INT128
+        .width = 128
+        .value.i128 = v
+    }
+
+    INIT(uint128 v) {
+        .kind = FormatKind.UINT128
+        .width = 128
+        .value.u128 = v
+    }
+
+    /// A float32 keeps its own arm: it renders by its own shortest round-trip
+    /// (`3.1415927`), which the same value read as a float64 does not.
+    INIT(float32 v) {
+        .kind = FormatKind.FLOAT
+        .width = 32
+        .value.g = v
+    }
+
+    INIT(float64 v) {
+        .kind = FormatKind.FLOAT
+        .width = 64
+        .value.f = v
+    }
+
+    INIT(boolean v) {
+        .kind = FormatKind.BOOLEAN
+        .value.b = v
+    }
+
+    INIT(char v) {
+        .kind = FormatKind.CHAR
+        .value.c = v
+    }
+
+    INIT(binary v) {
+        .kind = FormatKind.BINARY
+        .value.o = v
+    }
+
+    INIT(number v) {
+        .kind = FormatKind.NUMBER
+        .value.n = v
+    }
+
+    INIT(complex v) {
+        .kind = FormatKind.COMPLEX
+        .value.z = v
+    }
+
+    INIT(decimal128 v) {
+        .kind = FormatKind.DECIMAL128
+        .value.d = v
+    }
+
+    INIT(REFERENCE String v) {
+        .kind = FormatKind.STRING
+        .value.s =@ v
+    }
+
+    INIT(REFERENCE DynamicString v) {
+        .kind = FormatKind.DYNAMIC_STRING
+        .value.ds =@ v
+    }
+
+    INIT(REFERENCE ByteBuffer v) {
+        .kind = FormatKind.BYTE_BUFFER
+        .value.bb =@ v
+    }
+
+    INIT(REFERENCE DynamicByteBuffer v) {
+        .kind = FormatKind.DYNAMIC_BYTE_BUFFER
+        .value.dbb =@ v
+    }
+
+    INIT(REFERENCE Formattable v) {
+        .kind = FormatKind.FORMATTABLE
+        .value.fm =@ v
+    }
+
+    METHOD kindOf() RETURNS FormatKind { RETURN (.kind) }
+
+    /// The source width in bits of an INT, UINT or FLOAT (8, 16, 32, 64; 128 for
+    /// the 128-bit kinds); 0 for every other kind.
+    METHOD widthOf() RETURNS int32 { RETURN (.width) }
+
+    METHOD asInt() RETURNS int64 { RETURN (.value.i) }
+    METHOD asUint() RETURNS uint64 { RETURN (.value.u) }
+    METHOD asInt128() RETURNS int128 { RETURN (.value.i128) }
+    METHOD asUint128() RETURNS uint128 { RETURN (.value.u128) }
+    METHOD asFloat() RETURNS float64 { RETURN (.value.f) }
+    METHOD asFloat32() RETURNS float32 { RETURN (.value.g) }
+    METHOD asBoolean() RETURNS boolean { RETURN (.value.b) }
+    METHOD asChar() RETURNS char { RETURN (.value.c) }
+    METHOD asBinary() RETURNS binary { RETURN (.value.o) }
+    METHOD asNumber() RETURNS number { RETURN (.value.n) }
+    METHOD asComplex() RETURNS complex { RETURN (.value.z) }
+    METHOD asDecimal128() RETURNS decimal128 { RETURN (.value.d) }
+    METHOD asString() RETURNS REFERENCE String { RETURN (.value.s) }
+    METHOD asDynamicString() RETURNS REFERENCE DynamicString { RETURN (.value.ds) }
+    METHOD asByteBuffer() RETURNS REFERENCE ByteBuffer { RETURN (.value.bb) }
+    METHOD asDynamicByteBuffer() RETURNS REFERENCE DynamicByteBuffer { RETURN (.value.dbb) }
+    METHOD asFormattable() RETURNS REFERENCE Formattable { RETURN (.value.fm) }
+}

@@ -1,0 +1,237 @@
+// HttpClientLocalTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::HttpClient
+ALIAS Networking::HttpResponse
+ALIAS Networking::RetryPolicy
+ALIAS Networking::ServerControl
+ALIAS Networking::ListenSocket
+
+// HttpClient against the local SecureHttpServer (HttpServerJob over TLS),
+// trusting only the test CA (trustOnly), so its pool, redirects, deadline and
+// idle-drop recovery are checked with no network (design §13, phase 3). The
+// test leaf names both localhost and 127.0.0.1, so one server is two hosts.
+// Each client tries once (no retry waits); the server helpers are
+// HttpServerTest's.
+CLASS HttpClientLocalTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("HttpClient: trust")
+        testTrustOnlyRefusesAMissingFile(r)
+        testWithoutTheTestCaTheServerIsRefused(r)
+        r->beginSection("HttpClient: the pool, on SecureHttpClient")
+        testTwoGetsShareOneConnection(r)
+        testTwoHostsOpenTwoAndCloseIdleEmptiesThePool(r)
+        testFiveHostsLeaveFourIdle(r)
+        testADroppedIdleConnectionRecovers(r)
+        r->beginSection("HttpClient: deadline, redirects, failures")
+        testTheTotalDeadlineCutsASlowResponse(r)
+        testARedirectToAnotherHostIsFollowed(r)
+        testARefusedConnectIsStatusZero(r)
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    // A client trusting the test CA, 1 s / 2 s timeouts, one attempt.
+    METHOD client() RETURNS HttpClient {
+        HttpClient c := CREATE HttpClient()
+        $? := c->trustOnly(TestCerts.caPem())
+        c->setTimeouts(1000, 2000)
+        c->setRetryPolicy(CREATE RetryPolicy(1, 0, 0, 0))
+        RETURN (c)
+    }
+
+    METHOD url(REFERENCE String host, int32 port, REFERENCE String path) RETURNS String {
+        RETURN (("https://$1$:$2$3")->format(host, port, path))
+    }
+
+    METHOD statusOf(REFERENCE HttpResponse resp) RETURNS int64 {
+        RETURN (resp->getStatusCode() INTO int64)
+    }
+
+    // ── trust ────────────────────────────────────────────────────────────
+
+    METHOD testTrustOnlyRefusesAMissingFile(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpClient c := CREATE HttpClient()
+        r->expectStatusFailure("trustOnly refuses a CA file that is not there", c->trustOnly("certs/nosuch.pem"))
+    }
+
+    // With the system's trust the test CA is unknown, so the server is refused.
+    METHOD testWithoutTheTestCaTheServerIsRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "system trust refuses the test server", port) THEN {
+            HttpClient c := CREATE HttpClient()
+            c->setTimeouts(1000, 2000)
+            c->setRetryPolicy(CREATE RetryPolicy(1, 0, 0, 0))
+            HttpResponse resp := c->get(url("localhost", port, "/hello"))
+            String text := resp->getStatusText()
+            r->expectInt("without the test CA it is status 0", statusOf(resp), 0)
+            r->expectBool(("and a TLS refusal ($1)")->format(text), text->startsWith("Connection Failed: TLS"), TRUE)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    // ── the pool ─────────────────────────────────────────────────────────
+
+    METHOD testTwoGetsShareOneConnection(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "two GETs share one connection", port) THEN {
+            HttpClient c := client()
+            HttpResponse first := c->get(url("localhost", port, "/hello"))
+            HttpResponse second := c->get(url("localhost", port, "/hello"))
+            r->expectInt(("the first GET is 200 ($1)")->format(first->getStatusText()), statusOf(first), 200)
+            r->expectString("and says hello", TestBytes.textOf(second->getBody()), "hello")
+            r->expectInt("two GETs to one host open one connection", c->getConnectionsOpened(), 1)
+            r->expectInt("which stays idle", c->getIdleCount(), 1)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    METHOD testTwoHostsOpenTwoAndCloseIdleEmptiesThePool(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "two hosts, two connections", port) THEN {
+            HttpClient c := client()
+            $? := c->get(url("localhost", port, "/hello"))
+            $? := c->get(url("127.0.0.1", port, "/hello"))
+            $? := c->get(url("localhost", port, "/hello"))
+            r->expectInt("two hosts, alternating, open two connections", c->getConnectionsOpened(), 2)
+            r->expectInt("both stay idle", c->getIdleCount(), 2)
+            c->closeIdle()
+            r->expectInt("closeIdle empties the pool", c->getIdleCount(), 0)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    // Three servers are six hosts; five of them overfill the four slots.
+    METHOD testFiveHostsLeaveFourIdle(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl c1 := CREATE ServerControl()
+        ServerControl c2 := CREATE ServerControl()
+        ServerControl c3 := CREATE ServerControl()
+        HookLog l1 := CREATE HookLog()
+        HookLog l2 := CREATE HookLog()
+        HookLog l3 := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool p1 := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        WorkerPool p2 := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        WorkerPool p3 := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := p1->submit(CREATE HttpServerJob(TRUE, 1048576, c1, l1, tally))
+        $? := p2->submit(CREATE HttpServerJob(TRUE, 1048576, c2, l2, tally))
+        $? := p3->submit(CREATE HttpServerJob(TRUE, 1048576, c3, l3, tally))
+        int32 a = h->boundPort(c1)
+        int32 b = h->boundPort(c2)
+        int32 d = h->boundPort(c3)
+        IF (a > 0) AND (b > 0) AND (d > 0) THEN {
+            HttpClient c := client()
+            $? := c->get(url("localhost", a, "/hello"))
+            $? := c->get(url("127.0.0.1", a, "/hello"))
+            $? := c->get(url("localhost", b, "/hello"))
+            $? := c->get(url("127.0.0.1", b, "/hello"))
+            $? := c->get(url("localhost", d, "/hello"))
+            r->expectInt("five hosts open five connections", c->getConnectionsOpened(), 5)
+            r->expectInt("four stay idle", c->getIdleCount(), 4)
+        }
+        ELSE { r->fail("five hosts leave four idle", "a server never bound a port (2 s)") }
+        h->finish(r, p1, c1, l1)
+        h->finish(r, p2, c2, l2)
+        h->finish(r, p3, c3, l3)
+    }
+
+    METHOD testADroppedIdleConnectionRecovers(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "a dropped idle connection recovers", port) THEN {
+            HttpClient c := client()
+            $? := c->get(url("localhost", port, "/hello"))
+            c->simulateIdleDrop()
+            HttpResponse again := c->get(url("localhost", port, "/hello"))
+            r->expectInt("after simulateIdleDrop the GET is still 200", statusOf(again), 200)
+            r->expectInt("on a fresh connection", c->getConnectionsOpened(), 2)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    // ── deadline, redirects, failures ────────────────────────────────────
+
+    METHOD testTheTotalDeadlineCutsASlowResponse(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "the total deadline cuts /slow", port) THEN {
+            HttpClient c := client()
+            // The handshake is part of the attempt, so the deadline leaves it room.
+            c->setTotalTimeout(200)
+            HttpResponse resp := c->get(url("localhost", port, "/slow"))
+            r->expectInt("/slow under a 200 ms deadline is status 0", statusOf(resp), 0)
+            r->expectString("and names the deadline", resp->getStatusText(), "Receive Failed: total deadline exceeded")
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    // localhost's /hop sends the client to 127.0.0.1: another host, so
+    // another connection, and the redirect's target answers.
+    METHOD testARedirectToAnotherHostIsFollowed(MUTABLE REFERENCE evTest::TestRunner r) {
+        HttpServerTest h := CREATE HttpServerTest()
+        ServerControl control := CREATE ServerControl()
+        HookLog log := CREATE HookLog()
+        RequestTally tally := CREATE RequestTally()
+        WorkerPool pool := CREATE WorkerPool(1, 2, BackpressurePolicy.BLOCK)
+        $? := pool->submit(CREATE HttpServerJob(TRUE, 1048576, control, log, tally))
+        int32 port = h->boundPort(control)
+        IF h->bound(r, "a redirect to another host", port) THEN {
+            HttpClient c := client()
+            HttpResponse resp := c->get(url("localhost", port, "/hop"))
+            r->expectInt(("a followed redirect ends 200 ($1)")->format(resp->getStatusText()), statusOf(resp), 200)
+            r->expectString("at the target, which says hello", TestBytes.textOf(resp->getBody()), "hello")
+            r->expectInt("over a second connection, to the second host", c->getConnectionsOpened(), 2)
+        }
+        h->finish(r, pool, control, log)
+    }
+
+    METHOD testARefusedConnectIsStatusZero(MUTABLE REFERENCE evTest::TestRunner r) {
+        ListenSocket listener := CREATE ListenSocket("127.0.0.1", 0, 1)
+        int32 port = 0
+        IF listener->open() THEN { port = listener->port() }
+        listener->close()
+        HttpClient c := client()
+        HttpResponse resp := c->get(url("127.0.0.1", port, "/"))
+        String text := resp->getStatusText()
+        r->expectInt("a refused connect is status 0", statusOf(resp), 0)
+        r->expectBool(("reading 'Connection Failed: …' ($1)")->format(text), text->startsWith("Connection Failed: "), TRUE)
+        r->expectInt("and counts no connection", c->getConnectionsOpened(), 0)
+        r->expectInt("and leaves nothing idle", c->getIdleCount(), 0)
+    }
+}

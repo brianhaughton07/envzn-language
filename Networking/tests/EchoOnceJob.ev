@@ -1,0 +1,70 @@
+// EchoOnceJob.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+ALIAS Networking::ListenSocket
+ALIAS Networking::Socket
+ALIAS Networking::Transport
+ALIAS Networking::Connection
+
+// TransportTest's server, run on a one-worker pool: accept ONE connection,
+// prepare it through the transport under test, open it (the server-side
+// handshake for TLS), then either echo every piece back until end of stream,
+// or — the `burst` case — write one 12,000-byte record and drain until the
+// client leaves. Every wait is bounded (accept 2 s, each read and write 2 s),
+// so a failing client cannot hang the suite.
+//
+// start() is non-MODIFY (TaskStarter), so nothing here writes a field (F15):
+// the listener's accept and the transport's prepare are both read-only.
+CLASS EchoOnceJob IMPLEMENTS TaskStarter {
+    PRIVATE ListenSocket listener
+    PRIVATE Transport transport
+    PRIVATE boolean burst
+
+    INIT(ListenSocket l, Transport t, boolean sendBurst) {
+        .listener := l
+        .transport := t
+        .burst = sendBurst
+    }
+
+    // Accept, prepare, open, echo (or burst), shut down; always SUCCESS — the
+    // test judges by what its client saw.
+    METHOD start() RETURNS STATUS {
+        IF .listener->accept(2000) THEN {
+            Socket accepted := $RETURNED
+            $? := Posix.setTimeouts(accepted->getFd(), 2000, 2000)
+            Connection c := .transport->prepare(accepted)
+            IF c->open("") THEN {
+                IF .burst THEN {
+                    binary[] record := TestBytes.filled(12000, 0x2A)
+                    $? := c->send(record)
+                }
+                echoUntilEnd(c)
+            }
+            c->shutdown()
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Echo each piece until end of stream, a timeout or an error. In the
+    // burst case the client sends nothing, so this only waits for it to go.
+    METHOD echoUntilEnd(REFERENCE Connection c) {
+        boolean open = TRUE
+        WHILE open DO {
+            IF c->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                IF piece->size() == 0 THEN { open = FALSE }
+                ELSE {
+                    binary[] bytes := piece->view(0, piece->size())->copy()
+                    IF c->send(bytes) IS FAILURE THEN { open = FALSE }
+                }
+            }
+            ELSE { open = FALSE }
+        }
+    }
+}

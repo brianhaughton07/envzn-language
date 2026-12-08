@@ -1,0 +1,370 @@
+/*
+ Fields.ev — the serde rules a hand-written or generated codec calls, written once.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// The kernel helpers that hold the serde rules (serde-explicit-codecs design §4.2-§4.4),
+/// so a type's `serialize` / `reconstruct` is one line per field per direction and the
+/// rules live here, not in every codec.
+///
+/// THE SLOT. Every method numbers a type's fields the way `Reconstructor.nextField(type)`
+/// does: the field's position in `type.dataFields`, every field counted. Which fields
+/// travel is the WRITER's decision, settled where the codec is written: a DERIVED or
+/// CONSTANT field is never written (I.P.d), and a reader only matches the keys the
+/// stream holds, so neither side asks per key. A key naming a field that never travels
+/// reaches the codec's unknown arm. `IDENTITY(T)` is read in place, which costs nothing.
+///
+/// THE SEEN-SET. A `reconstruct` marks each slot it read; `complete` then fails in
+/// STRICT for the first travelling field never marked (I.P k.i). Up to 64 slots the set
+/// is one `int64` (`mark` / `complete`); past that it is an `int64[]` (`markWide` /
+/// `completeWide`). A negative index (`UNKNOWN_FIELD`) marks nothing, so a codec can
+/// mark after every arm.
+///
+/// THE CELLS. A type with no native document shape travels encoded (I.P.i): a
+/// `ByteBuffer` as a base64 string (`Base64Codec`), a `DateTime` as text in
+/// `DATE_TIME_PATTERN`. An enum travels as the pair `{"name", "value"}` (I.P.j) and
+/// reads back name first, then value, through `EnumReflection`. Each encode is total;
+/// each decode is fallible.
+NAMESPACE Fields {
+    /// `nextField` after the object's last member: the object is closed.
+    CONSTANT int32 END_OF_OBJECT = -1
+
+    /// `nextField` on a key the type has no reconstructable field for.
+    CONSTANT int32 UNKNOWN_FIELD = -2
+
+    /// The wire form of a `DateTime` cell.
+    CONSTANT String DATE_TIME_PATTERN = "YYYY-MM-DDTHH:mm:ss.SSS"
+
+    /// The modifier prefix of a CONSTANT field, which never travels.
+    CONSTANT String CONSTANT_MODIFIER = "CONSTANT"
+
+    // ── the ruled helpers (design §4.2/§4.4) ──
+
+    /// Does `field` travel on the wire? Neither DERIVED nor CONSTANT. Asked only by the
+    /// STRICT completeness check: a reader matches the keys the stream holds and never asks.
+    METHOD travels(REFERENCE IdentityField field) RETURNS boolean {
+        IF field.derived THEN { RETURN (FALSE) }
+        RETURN (NOT field.modifier->startsWith(CONSTANT_MODIFIER))
+    }
+
+    /// Send the key of the field in `type.dataFields[slot]`. Which fields travel is the
+    /// writer's decision, made where the codec is written: the helper only names the key.
+    METHOD putKey(MUTABLE REFERENCE Serializer s, REFERENCE Identity type, int32 slot) RETURNS STATUS {
+        IF (slot < 0) OR ((slot INTO int64) >= type.dataFields.length) THEN {
+            RETURN (FAILURE(labelled(type.name, ("no field in slot $1")->format(slot))))
+        }
+        RETURN (s->putKey(type.dataFields[slot].name))
+    }
+
+    /// A key the type does not have: skipped in LENIENT, refused in STRICT.
+    METHOD unknown(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS {
+        IF mode == ParseMode.STRICT THEN { RETURN (FAILURE("unknown key")) }
+        RETURN (source->skipValue())
+    }
+
+    /// `seen` with wire field `wire` marked; a negative index marks nothing.
+    METHOD mark(int64 seen, int32 wire) RETURNS int64 {
+        IF wire < 0 THEN { RETURN (seen) }
+        int64 one = 1
+        RETURN (seen BOR (one LSHIFT wire))
+    }
+
+    /// STRICT: FAILURE naming the first travelling field whose slot `seen` never marked.
+    /// LENIENT: SUCCESS.
+    METHOD complete(int64 seen, REFERENCE Identity type, ParseMode mode) RETURNS STATUS {
+        IF mode == ParseMode.LENIENT THEN { RETURN (SUCCESS) }
+        int64 one = 1
+        FOR f = 0 UNTIL type.dataFields.length {
+            REFERENCE IdentityField field =@ type.dataFields[f]
+            IF (f < 64) AND travels(field) THEN {
+                IF (seen BAND (one LSHIFT f)) == 0 THEN {
+                    RETURN (FAILURE(missingText(type.name, field.name)))
+                }
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// The text of a value of the wrong shape for its field (a FAILURE in every mode).
+    METHOD mismatch(REFERENCE String typeName, REFERENCE String fieldName) RETURNS STATUS {
+        DynamicString m := CREATE DynamicString()
+        $? = m->append(typeName)
+        $? = m->append(".")
+        $? = m->append(fieldName)
+        $? = m->append(": value has the wrong shape")
+        RETURN (FAILURE(m->toString()))
+    }
+
+    /// "<type>: missing field <field>". Error texts here are built by appends, not
+    /// `format`: in a template `$1:` reads as a format spec and eats the colon (gh #289).
+    METHOD missingText(REFERENCE String typeName, REFERENCE String fieldName) RETURNS String {
+        DynamicString m := CREATE DynamicString()
+        $? = m->append("missing field ")
+        $? = m->append(fieldName)
+        String rest := m->toString()
+        RETURN (labelled(typeName, rest))
+    }
+
+    /// "<head>: <message>" — the same append-built form, for every Fields error.
+    METHOD labelled(REFERENCE String head, REFERENCE String message) RETURNS String {
+        DynamicString m := CREATE DynamicString()
+        $? = m->append(head)
+        $? = m->append(": ")
+        $? = m->append(message)
+        RETURN (m->toString())
+    }
+
+    // ── past 64 wire fields the seen-set is an int64[] (design §4.2) ──
+
+    /// Mark wire field `wire` in `seen[wire / 64]`, growing `seen` to fit.
+    METHOD markWide(MUTABLE REFERENCE int64[] seen, int32 wire) {
+        IF wire < 0 THEN { RETURN }
+        int64 word = wire / 64
+        WHILE seen.length <= word DO { seen[seen.length] = 0 }
+        int64 one = 1
+        seen[word] = seen[word] BOR (one LSHIFT (wire % 64))
+    }
+
+    /// `complete` over a wide seen-set: a word past the end of `seen` marks nothing.
+    METHOD completeWide(REFERENCE int64[] seen, REFERENCE Identity type, ParseMode mode) RETURNS STATUS {
+        IF mode == ParseMode.LENIENT THEN { RETURN (SUCCESS) }
+        int64 one = 1
+        FOR f = 0 UNTIL type.dataFields.length {
+            REFERENCE IdentityField field =@ type.dataFields[f]
+            IF travels(field) THEN {
+                int64 word = f / 64
+                boolean marked = FALSE
+                IF word < seen.length THEN { marked = (seen[word] BAND (one LSHIFT (f % 64))) != 0 }
+                IF NOT marked THEN {
+                    RETURN (FAILURE(missingText(type.name, field.name)))
+                }
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    // ── the encoded cells and the enum: one call per field per direction ──
+
+    /// An enum case as the pair `{"name": <case name>, "value": <backing integer>}`.
+    METHOD putEnum(MUTABLE REFERENCE Serializer s, REFERENCE Identity enumType, int32 value) RETURNS STATUS {
+        String caseName := EnumReflection.name(enumType.cases, value)
+        // A sink's failure is returned, never discarded (`$?` would discard it).
+        STATUS st = s->beginObject()
+        IF st IS SUCCESS THEN { st = s->putKey("name") }
+        IF st IS SUCCESS THEN { st = s->putString(caseName) }
+        IF st IS SUCCESS THEN { st = s->putKey("value") }
+        IF st IS SUCCESS THEN { st = s->putInt64(value) }
+        IF st IS FAILURE THEN { RETURN (st) }
+        RETURN (s->endObject())
+    }
+
+    /// The pair back, keys in any order: the name resolves first, else the value;
+    /// neither matching, a half of the wrong shape, or any other key is a FAILURE.
+    /// The pair is pulled against `IDENTITY(EnumKind)`, whose two fields are exactly
+    /// `name` (wire 0) and `value` (wire 1).
+    METHOD readEnum(MUTABLE REFERENCE Reconstructor source, REFERENCE Identity enumType) RETURNS (int32 value | STATUS status) {
+        IF source->beginObject() IS FAILURE THEN {
+            status = mismatch(enumType.name, "enum")
+            RETURN (status)
+        }
+        String caseName = ""
+        boolean hasName = FALSE
+        int64 ordinal = 0
+        boolean hasValue = FALSE
+        REPEAT {
+            int32 wire = 0
+            IF source->nextField(IDENTITY(EnumKind)) THEN { wire = $RETURNED } ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+            IF wire == END_OF_OBJECT THEN { BREAK }
+            IF wire == 0 THEN {
+                IF source->readString() THEN { caseName := $RETURNED } ELSE {
+                    status = mismatch(enumType.name, "name")
+                    RETURN (status)
+                }
+                hasName = TRUE
+            }
+            ELSE IF wire == 1 THEN {
+                IF source->readInt64() THEN { ordinal = $RETURNED } ELSE {
+                    status = mismatch(enumType.name, "value")
+                    RETURN (status)
+                }
+                hasValue = TRUE
+            }
+            ELSE {
+                status = FAILURE(labelled(enumType.name, "unknown key in an enum pair"))
+                RETURN (status)
+            }
+        }
+        IF hasName THEN {
+            IF EnumReflection.valueForName(enumType.cases, caseName) THEN {
+                value = $RETURNED
+                RETURN (value)
+            }
+        }
+        IF hasValue THEN {
+            IF ordinal AS int32 THEN {
+                int32 candidate = $RETURNED
+                IF EnumReflection.checkValue(enumType.cases, candidate) THEN {
+                    value = $RETURNED
+                    RETURN (value)
+                }
+            }
+        }
+        status = FAILURE(labelled(enumType.name, "no case matches the name or the value"))
+        RETURN (status)
+    }
+
+    /// An enum case by NAME, as the pair `putEnum` writes. Generated AUTO code names
+    /// the case it holds; the value comes from `IDENTITY(E).cases`.
+    METHOD putEnumName(MUTABLE REFERENCE Serializer s, REFERENCE Identity enumType, REFERENCE String caseName) RETURNS STATUS {
+        IF EnumReflection.valueForName(enumType.cases, caseName) THEN {
+            int32 v = $RETURNED
+            RETURN (putEnum(s, enumType, v))
+        }
+        ELSE { RETURN (FAILURE(labelled(enumType.name, "no such case"))) }
+    }
+
+    /// `readEnum`, answering the resolved case's NAME.
+    METHOD readEnumName(MUTABLE REFERENCE Reconstructor source, REFERENCE Identity enumType) RETURNS (String name | STATUS status) {
+        IF readEnum(source, enumType) THEN {
+            int32 v = $RETURNED
+            name := EnumReflection.name(enumType.cases, v)
+            RETURN (name)
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// A `TimeDuration` as its ISO-8601 text (`PT1H30M`).
+    METHOD putDuration(MUTABLE REFERENCE Serializer s, REFERENCE TimeDuration d) RETURNS STATUS {
+        String text := d->format()
+        RETURN (s->putString(text))
+    }
+
+    /// ISO-8601 duration text back to a `TimeDuration`; text that does not parse is a FAILURE.
+    METHOD readDuration(MUTABLE REFERENCE Reconstructor source) RETURNS (TimeDuration value | STATUS status) {
+        IF source->readString() THEN {
+            String text := $RETURNED
+            IF DurationText.parse(text) THEN {
+                value := $RETURNED
+                RETURN (value)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// A `complex` as the pair `{"re": <number>, "imag": <number>}` — the keys are its
+    /// backing class's own fields (`Complex.re` / `Complex.imag`; `im` is reserved), so
+    /// the pair is pulled like any object (Brian, 2026-10-21).
+    METHOD putComplex(MUTABLE REFERENCE Serializer s, complex z) RETURNS STATUS {
+        STATUS st = s->beginObject()
+        IF st IS SUCCESS THEN { st = s->putKey("re") }
+        IF st IS SUCCESS THEN { st = s->putNumber(z->real()) }
+        IF st IS SUCCESS THEN { st = s->putKey("imag") }
+        IF st IS SUCCESS THEN { st = s->putNumber(z->imaginary()) }
+        IF st IS FAILURE THEN { RETURN (st) }
+        RETURN (s->endObject())
+    }
+
+    /// The pair back, keys in any order; a missing half is 0, any other key a FAILURE.
+    METHOD readComplex(MUTABLE REFERENCE Reconstructor source) RETURNS (complex value | STATUS status) {
+        IF source->beginObject() IS FAILURE THEN {
+            status = mismatch("complex", "pair")
+            RETURN (status)
+        }
+        number re = 0
+        number ip = 0
+        REPEAT {
+            int32 wire = 0
+            IF source->nextField(IDENTITY(complex)) THEN { wire = $RETURNED } ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+            IF wire == END_OF_OBJECT THEN { BREAK }
+            IF wire == 0 THEN {
+                IF source->readNumber() THEN { re = $RETURNED } ELSE {
+                    status = mismatch("complex", "re")
+                    RETURN (status)
+                }
+            }
+            ELSE IF wire == 1 THEN {
+                IF source->readNumber() THEN { ip = $RETURNED } ELSE {
+                    status = mismatch("complex", "imag")
+                    RETURN (status)
+                }
+            }
+            ELSE {
+                status = FAILURE(labelled("complex", "unknown key in a complex pair"))
+                RETURN (status)
+            }
+        }
+        value = re + (ip * 1im)
+        RETURN (value)
+    }
+
+    /// A `ByteBuffer` as a base64 string.
+    METHOD putBytes(MUTABLE REFERENCE Serializer s, REFERENCE ByteBuffer b) RETURNS STATUS {
+        String text := Base64Codec.toBase64(b)
+        RETURN (s->putString(text))
+    }
+
+    /// A base64 string back to a `ByteBuffer`; malformed base64 is a FAILURE.
+    METHOD readBytes(MUTABLE REFERENCE Reconstructor source) RETURNS (ByteBuffer value | STATUS status) {
+        IF source->readString() THEN {
+            String text := $RETURNED
+            IF Base64Codec.fromBase64(text) THEN {
+                value := $RETURNED
+                RETURN (value)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+
+    /// A `DateTime` as text in `DATE_TIME_PATTERN`.
+    METHOD putDateTime(MUTABLE REFERENCE Serializer s, REFERENCE DateTime d) RETURNS STATUS {
+        String text := d->format(DATE_TIME_PATTERN)
+        RETURN (s->putString(text))
+    }
+
+    /// Text in `DATE_TIME_PATTERN` back to a `DateTime`; text that does not parse is a FAILURE.
+    METHOD readDateTime(MUTABLE REFERENCE Reconstructor source) RETURNS (DateTime value | STATUS status) {
+        IF source->readString() THEN {
+            String text := $RETURNED
+            IF DateTimeFactory->parseDateTime(text, DATE_TIME_PATTERN) THEN {
+                value := $RETURNED
+                RETURN (value)
+            }
+            ELSE {
+                status = FAILURE($ERR_MESSAGE)
+                RETURN (status)
+            }
+        }
+        ELSE {
+            status = FAILURE($ERR_MESSAGE)
+            RETURN (status)
+        }
+    }
+}

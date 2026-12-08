@@ -1,0 +1,24 @@
+/*
+ EncodingError.ev — raised when text cannot take the form it is asked to take.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Raised when text cannot be represented in the form it is asked to take.
+///
+/// One place raises it today: a String passed to C (a `FOREIGN` call) that
+/// holds U+0000. U+0000 is valid text, but a C string ends at its first zero
+/// byte, so the C side would silently read a shorter string than the one
+/// passed; the call is refused instead. Raised before C runs, from the
+/// substrate's `ev_utf32_to_cstr` path; caught like any kernel Error, with
+/// `TRY { ... } RECOVER (EncodingError e) { ... }`.
+CLASS EncodingError EXTENDS Error {
+    INIT(REFERENCE String message) {
+        SUPER(message)
+    }
+}

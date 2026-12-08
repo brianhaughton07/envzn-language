@@ -1,0 +1,38 @@
+// diagnostics / src/Tally.ev — the L1 harness: record a verdict, report a total.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Zero dependencies, by design. See src/Main.ev for why L1 stands alone.
+
+MODULE diagnostics
+
+// The whole harness. It is a class of its own because TaskStarter declares
+// `start()` NON-MUTATING, so Main cannot carry a running count in its own
+// fields. A local Tally sidesteps that without weakening anything: the tally
+// is owned by the call, not by the program.
+CLASS Tally {
+    INTERNAL int32 passed
+    INTERNAL int32 failed
+
+    INIT() {
+        .passed = 0
+        .failed = 0
+    }
+
+    MODIFY METHOD record(REFERENCE String name, boolean ok) {
+        IF ok THEN {
+            .passed = .passed + 1
+        }
+        ELSE {
+            .failed = .failed + 1
+            printline(("  FAIL  $1")->format(name))
+        }
+    }
+
+    METHOD report() RETURNS boolean {
+        printline(("  $1 passed, $2 failed")->format(.passed, .failed))
+        RETURN (.failed == 0)
+    }
+}

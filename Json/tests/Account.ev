@@ -1,0 +1,31 @@
+// Account.ev — a type the serde tests use, from smokes_archived/serdeStrictSmoke
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE JsonTest
+
+// A flat reconstruct target — two scalar fields, a total RESTORE. Used to gate
+// `parseStrict` extra-key and missing-key rejection (serde deny_unknown_fields +
+// required fields, 3F).
+CLASS Account IMPLEMENTS Serializable, Reconstructable {
+
+    INTERNAL String owner
+    INTERNAL number balance
+
+    INIT() {
+        .owner = ""             // Bug #293: assign String fields explicitly
+    }
+
+    MODIFY METHOD RESTORE() RETURNS STATUS {
+        RETURN (SUCCESS)
+    }
+
+    METHOD getOwner() RETURNS String {
+        RETURN (.owner)
+    }
+
+    AUTO METHOD serialize(MUTABLE REFERENCE Serializer s) RETURNS STATUS { }
+    AUTO MODIFY METHOD reconstruct(MUTABLE REFERENCE Reconstructor source, ParseMode mode) RETURNS STATUS { }
+}

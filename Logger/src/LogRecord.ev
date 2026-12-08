@@ -1,0 +1,59 @@
+// LogRecord.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Logger
+
+// A fully-built log event. Timestamp is stored as int64 epoch ms (a DateTime
+// field would force every INIT path to set it; the Logger stamps it from
+// CREATE DateTime()->getEpochMs()). Cloneable so it can cross a Channel (Phase 3).
+FINAL CLASS LogRecord IMPLEMENTS Cloneable {
+    LogLevel     level
+    String       message
+    String       label
+    int64        epochMs
+    Array[Field] fields
+
+    INIT(LogLevel recLevel, String recMessage, String recLabel,
+         int64 recEpochMs, Array[Field] recFields) {
+        .level   = recLevel
+        .message := recMessage
+        .label   := recLabel
+        .epochMs = recEpochMs
+        .fields  := recFields
+    }
+
+    METHOD getLevel() RETURNS LogLevel {
+        RETURN (.level)
+    }
+
+    METHOD getEpochMs() RETURNS int64 {
+        RETURN (.epochMs)
+    }
+
+    METHOD getMessage() RETURNS String {
+        RETURN (.message->clone())
+    }
+
+    METHOD getLabel() RETURNS String {
+        RETURN (.label->clone())
+    }
+
+    // Hands out a read-only reference to the field array. The walk + Field
+    // method calls live in the encoder (TextEncoder), which is emitted after
+    // Field is complete — calling Field methods here would hit "incomplete type
+    // Field", since the emitter orders LogRecord before Field.
+    METHOD fieldsRef() RETURNS REFERENCE Array[Field] {
+        RETURN (.fields)
+    }
+
+    METHOD clone() RETURNS LogRecord {
+        String       mc := .message->clone()
+        String       lc := .label->clone()
+        Array[Field] fc := .fields->clone()
+        LogRecord    fresh := CREATE LogRecord(.level, mc, lc, .epochMs, fc)
+        RETURN (fresh)
+    }
+}

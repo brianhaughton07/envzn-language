@@ -1,0 +1,121 @@
+/*
+ StringKeyedDictionaryIterator.ev — the ReferenceIterator OF BinaryWord returned by
+ StringKeyedDictionary.iterator().
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Walks the open-addressed slot table, yielding one `BinaryWord` per OCCUPIED
+/// slot — a borrowed window onto that key's bytes in the shared pool.
+///
+/// NO ALLOCATION PER KEY, and that is the whole reason this class exists rather
+/// than materialising keys. The window is a VALUE class held in one field,
+/// `.cur`, re-assigned at each step; `next()` hands back a reference to that
+/// field. So a walk of a million keys performs one assignment per key and no
+/// heap traffic at all — which is what keeps the dictionary's measured
+/// advantage intact while it satisfies the `Dictionary` contract.
+///
+/// Slot states match the dictionary's own encoding: 0 empty, 1 occupied,
+/// 2 tombstone. Only 1 is yielded.
+TEMPLATE: GIVEN TYPES V, H;
+            V IS Cloneable, PRIMITIVE (EXCEPT boolean);
+            H IS Hasher[BinaryWord]:
+FINAL CLASS StringKeyedDictionaryIterator[V, H] IMPLEMENTS ReferenceIterator OF BinaryWord {
+
+    PRIVATE CONSTANT int8 SLOT_OCCUPIED = 1
+
+    PRIVATE REFERENCE binary[] keyBytes
+    PRIVATE REFERENCE int64[] slotOff
+    PRIVATE REFERENCE int64[] slotLen
+    PRIVATE REFERENCE int8[] slotState
+    PRIVATE int64 cap
+    PRIVATE int64 pos
+    /// The window handed out by the most recent `next()`/`peek()`. Re-pointed
+    /// in place; never a fresh allocation.
+    PRIVATE BinaryWord cur
+
+    INIT(REFERENCE binary[] pool, REFERENCE int64[] offs, REFERENCE int64[] lens,
+         REFERENCE int8[] states, int64 capacity) {
+        .keyBytes =@ pool
+        .slotOff =@ offs
+        .slotLen =@ lens
+        .slotState =@ states
+        .cap = capacity
+        .pos = 0
+        .cur := CREATE BinaryWord(pool, 0, 0)
+        advanceToOccupied()
+    }
+
+    /// Move `.pos` to the next occupied slot, or to `.cap` when none remains.
+    PRIVATE MODIFY METHOD advanceToOccupied() {
+        boolean settled = FALSE
+        WHILE NOT settled DO {
+            IF .pos >= .cap THEN {
+                settled = TRUE
+            }
+            ELSE {
+                IF .slotState[.pos] == SLOT_OCCUPIED THEN {
+                    settled = TRUE
+                }
+                ELSE {
+                    .pos = .pos + 1
+                }
+            }
+        }
+    }
+
+    /// Re-point `.cur` at the key in slot `.pos`.
+    PRIVATE MODIFY METHOD openWindow() {
+        .cur := CREATE BinaryWord(.keyBytes, .slotOff[.pos], .slotLen[.pos])
+    }
+
+    METHOD hasNext() RETURNS boolean {
+        RETURN (.pos < .cap)
+    }
+
+    MODIFY METHOD next() RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        IF .pos >= .cap THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        openWindow()
+        value =@ .cur
+        .pos = .pos + 1
+        advanceToOccupied()
+        RETURN (value)
+    }
+
+    METHOD peek() RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        IF .pos >= .cap THEN {
+            s = FAILURE("end of iteration")
+            RETURN (s)
+        }
+        value =@ .cur
+        RETURN (value)
+    }
+
+    MODIFY METHOD skip(uint64 n) RETURNS (REFERENCE BinaryWord value | STATUS s) {
+        uint64 stepsTaken = 0
+        WHILE stepsTaken < n DO {
+            IF .pos >= .cap THEN {
+                s = FAILURE("skip past end")
+                RETURN (s)
+            }
+            .pos = .pos + 1
+            advanceToOccupied()
+            stepsTaken = stepsTaken + 1
+        }
+        IF .pos >= .cap THEN {
+            s = FAILURE("skip landed past end")
+            RETURN (s)
+        }
+        openWindow()
+        value =@ .cur
+        RETURN (value)
+    }
+}

@@ -1,0 +1,100 @@
+// Signer.ev — every Mach-O in a staged package, signed ad hoc.
+//
+// Design §8, ruling R12, step 1b.7. arm64 macOS refuses to run unsigned code,
+// and the package's relink and strip leave images whose signature is gone or
+// void, so signing is the LAST change to bin/ and lib/ before they are archived.
+// Ad hoc (`codesign -s - -f`) always; a configured Developer ID is P7.
+//
+// An image is found by its first four bytes (Mach-O 32/64-bit, either byte
+// order, or a universal "fat" file), never by its name: bin/ may hold a shell
+// script, and lib/ a non-library file, which are left as they are. The order is
+// sorted, so two runs do the same thing in the same order. `codesign` is the one
+// `xcrun -f` found (Toolchain.codesignPath), never PATH's (E20).
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+NAMESPACE Signer {
+
+    /// Sign every Mach-O directly in `<root>/bin` and `<root>/lib` with
+    /// `codesign` (an absolute path). Returns what it signed, as "bin/<file>" and
+    /// "lib/<file>", sorted; or the first failure, naming the file.
+    METHOD signTree(REFERENCE String root, REFERENCE String codesign) RETURNS (String[] signed | STATUS s) {
+        String[] subs
+        subs[subs.length] := "bin"
+        subs[subs.length] := "lib"
+        FOR sub IN subs {
+            Path dir := CREATE Path(("$1/$2")->format(root, sub))
+            IF dir->isDirectory() THEN {
+                STATUS done = signDir(dir, sub, codesign, signed)
+                IF done IS FAILURE THEN {
+                    s = done
+                    RETURN (s)
+                }
+            }
+        }
+        RETURN (signed)
+    }
+
+    /// The Mach-O files of one directory, signed in name order, each recorded
+    /// as "<sub>/<file>" in `signed`.
+    METHOD signDir(REFERENCE Path dir, REFERENCE String sub, REFERENCE String codesign,
+                   MUTABLE REFERENCE String[] signed) RETURNS STATUS {
+        OrderedArray[String] names := CREATE()
+        IF dir->listFiles() THEN {
+            Array[Path] children := $RETURNED
+            FOR child IN children {
+                IF child->isFile() THEN { names->append(child->basename()) }
+            }
+        }
+        ELSE { RETURN (FAILURE($ERR_MESSAGE)) }
+        names->sort()
+        FOR name IN names {
+            Path file := dir->join(name)
+            IF isMachO(file->toString()) THEN {
+                String shown := ("$1/$2")->format(sub, name)
+                STATUS done = sign(codesign, file->toString(), shown)
+                IF done IS FAILURE THEN { RETURN (done) }
+                signed[signed.length] := shown
+            }
+        }
+        RETURN (SUCCESS)
+    }
+
+    /// TRUE when the file starts with a Mach-O or universal-binary magic number.
+    METHOD isMachO(REFERENCE String path) RETURNS boolean {
+        File f := CREATE(path)
+        IF f->openRead() IS FAILURE THEN { RETURN (FALSE) }
+        boolean found = FALSE
+        IF f->readAt(0, 4) THEN {
+            binary[] m := $RETURNED
+            IF m.length == 4 THEN {
+                // On disk: CF FA ED FE / CE FA ED FE (64/32-bit, little-endian), their
+                // big-endian twins FE ED FA CF / FE ED FA CE, and fat CA FE BA BE / BF.
+                boolean little = (m[1] == 0xFA) AND (m[2] == 0xED) AND (m[3] == 0xFE) AND ((m[0] == 0xCF) OR (m[0] == 0xCE))
+                boolean big = (m[0] == 0xFE) AND (m[1] == 0xED) AND (m[2] == 0xFA) AND ((m[3] == 0xCF) OR (m[3] == 0xCE))
+                boolean fat = (m[0] == 0xCA) AND (m[1] == 0xFE) AND (m[2] == 0xBA) AND ((m[3] == 0xBE) OR (m[3] == 0xBF))
+                found = little OR big OR fat
+            }
+        }
+        $? := f->close()
+        RETURN (found)
+    }
+
+    /// `codesign -s - -f <path>`: ad hoc, replacing whatever signature it had.
+    METHOD sign(REFERENCE String codesign, REFERENCE String path, REFERENCE String shown) RETURNS STATUS {
+        String[] args
+        args[args.length] := "-s"
+        args[args.length] := "-"
+        args[args.length] := "-f"
+        args[args.length] := path->clone()
+        ProcessResult r = Process->run(codesign, args)
+        IF r.exitCode != 0 THEN {
+            RETURN (FAILURE(("Signer: codesign failed: '$1' ($2)")->format(shown, r.err->trim())))
+        }
+        RETURN (SUCCESS)
+    }
+}

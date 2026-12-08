@@ -1,0 +1,1 @@
+{ "name": "modA", "version": "1.0.0", "target": "shared_library", "dependencies": [ { "name": "modB", "version": "^1.0.0" } ] }

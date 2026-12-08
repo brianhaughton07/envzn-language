@@ -1,0 +1,99 @@
+// MultiplexSinkTest.ev — the multiplexSinkSmoke smoke, as a test class
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// multiplexSinkSmoke / Main.ev — MultiplexSink fan-out + NullSink.
+//
+//   1) MultiplexSink(fileA, fileB): one ERROR record reaches BOTH files
+//      (fsync'd on ERROR), and emit aggregates to SUCCESS.
+//   2) MultiplexSink(good, bad): a sink whose path can't be opened fails, the
+//      other still writes, and emit aggregates to PARTIAL_SUCCESS — one broken
+//      destination never silences the others.
+//   3) NullSink: isEnabled is FALSE and emit discards with SUCCESS.
+//
+// Expected output: `multiplexSinkSmoke ok`
+//
+// Merged into Logger/tests from smokes_archived/multiplexSinkSmoke as MultiplexSinkTest.
+
+MODULE LoggerTest
+
+CLASS MultiplexSinkTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        String pathA := "muxA.out"
+        String pathB := "muxB.out"
+        String pathC := "muxC.out"
+        File preA := CREATE File(pathA)
+        $? := preA->deleteFile()
+        File preB := CREATE File(pathB)
+        $? := preB->deleteFile()
+        File preC := CREATE File(pathC)
+        $? := preC->deleteFile()
+
+        // ── 1) fan-out to two files ──
+        r->beginSection("MultiplexSink delivers one record to two file sinks")
+        Logger::TextEncoder teA := CREATE Logger::TextEncoder()
+        Logger::FileSink fa := CREATE Logger::FileSink(pathA, teA)
+        Logger::TextEncoder teB := CREATE Logger::TextEncoder()
+        Logger::FileSink fb := CREATE Logger::FileSink(pathB, teB)
+        Logger::MultiplexSink mux := CREATE Logger::MultiplexSink(fa, fb)
+        Logger::Logger lg := CREATE Logger::Logger("mux", Logger::LogLevel.INFO, mux)
+
+        Array[Logger::Field] f1 := CREATE Array[Logger::Field]()
+        STATUS r1 = lg->error("fanout", f1)
+        r->expectStatusSuccess("both sinks wrote → SUCCESS", r1)
+
+        boolean aHas = FALSE
+        File rdA := CREATE File(pathA)
+        IF rdA->readText() THEN {
+            String ca2 := $RETURNED
+            aHas = ca2->contains("fanout")
+        }
+        boolean bHas = FALSE
+        File rdB := CREATE File(pathB)
+        IF rdB->readText() THEN {
+            String cb2 := $RETURNED
+            bHas = cb2->contains("fanout")
+        }
+        r->expectBool("file A received the record", aHas, TRUE)
+        r->expectBool("file B received the record", bHas, TRUE)
+
+        // ── 2) one destination fails → PARTIAL_SUCCESS ──
+        r->beginSection("a broken sink degrades to PARTIAL_SUCCESS, not silence")
+        Logger::TextEncoder teC := CREATE Logger::TextEncoder()
+        Logger::FileSink good := CREATE Logger::FileSink(pathC, teC)
+        Logger::TextEncoder teD := CREATE Logger::TextEncoder()
+        Logger::FileSink bad := CREATE Logger::FileSink("/no_such_dir_evolve_xyz/bad.out", teD)
+        Logger::MultiplexSink mux2 := CREATE Logger::MultiplexSink(good, bad)
+        Logger::Logger lg2 := CREATE Logger::Logger("mux2", Logger::LogLevel.INFO, mux2)
+
+        Array[Logger::Field] f2 := CREATE Array[Logger::Field]()
+        STATUS r2 = lg2->error("half", f2)
+        r->expectStatusPartial("one sink fails → PARTIAL_SUCCESS", r2)
+
+        boolean cHas = FALSE
+        File rdC := CREATE File(pathC)
+        IF rdC->readText() THEN {
+            String cc2 := $RETURNED
+            cHas = cc2->contains("half")
+        }
+        r->expectBool("the working sink still wrote", cHas, TRUE)
+
+        // ── 3) NullSink ──
+        r->beginSection("NullSink discards and is never enabled")
+        Logger::NullSink ns := CREATE Logger::NullSink()
+        r->expectBool("isEnabled is FALSE", ns->isEnabled(Logger::LogLevel.ERROR), FALSE)
+        Array[Logger::Field] f3 := CREATE Array[Logger::Field]()
+        Logger::LogRecord rec := CREATE Logger::LogRecord(Logger::LogLevel.INFO, "x", "n", 1, f3)
+        STATUS r3 = ns->emit(rec)
+        r->expectStatusSuccess("emit discards with SUCCESS", r3)
+
+        // cleanup
+        $? := rdA->deleteFile()
+        $? := rdB->deleteFile()
+        $? := rdC->deleteFile()
+    }
+}

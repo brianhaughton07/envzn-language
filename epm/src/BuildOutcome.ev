@@ -1,0 +1,62 @@
+// BuildOutcome.ev — one module's result, carried back from a worker task.
+//
+// A worker cannot print. Two tasks writing stdout interleave mid-line, and the
+// ORDER would then depend on which clang finished first — so `epm build envzn`
+// would emit a different transcript every run, and a build log would stop being
+// something you can diff. So every worker captures instead, and the scheduler
+// prints the wave in MEMBER order once the wave has joined. The output of a
+// parallel build is therefore byte-identical to the serial one.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+CLASS BuildOutcome IMPLEMENTS Cloneable {
+    INTERNAL int64 index          // position in the wave's member list — the print order
+    INTERNAL String name
+    INTERNAL int32 code
+    INTERNAL String out           // compiler stdout, shown only under --verbose
+    INTERNAL String err           // compiler stderr — never hidden
+    INTERNAL String message       // the one-line epm message, if any
+    INTERNAL String[] steps       // the build's progress lines, already StepLine-formatted
+
+    INIT() {
+        .index = 0
+        .name = ""
+        .code = 0
+        .out = ""
+        .err = ""
+        .message = ""
+    }
+
+    INIT(int64 index, REFERENCE String name, int32 code, REFERENCE String out, REFERENCE String err, REFERENCE String message,
+         REFERENCE String[] steps) {
+        .index = index
+        .name := DUPLICATE name
+        .code = code
+        .out := DUPLICATE out
+        .err := DUPLICATE err
+        .message := DUPLICATE message
+        FOR i = 0 UNTIL steps.length { .steps[.steps.length] := steps[i]->clone() }
+    }
+
+    METHOD clone() RETURNS Cloneable {
+        BuildOutcome c := CREATE(.index, .name, .code, .out, .err, .message, .steps)
+        RETURN (c)
+    }
+
+    METHOD at()       RETURNS int64  { RETURN (.index) }
+    METHOD moduleName() RETURNS String { RETURN (DUPLICATE .name) }
+    METHOD exitCode() RETURNS int32  { RETURN (.code) }
+    METHOD stdoutText() RETURNS String { RETURN (DUPLICATE .out) }
+    METHOD stderrText() RETURNS String { RETURN (DUPLICATE .err) }
+    METHOD note()     RETURNS String  { RETURN (DUPLICATE .message) }
+    /// A copy of the progress lines, for Main to print in member order.
+    METHOD stepLines() RETURNS String[] {
+        String[] lines
+        FOR i = 0 UNTIL .steps.length { lines[lines.length] := .steps[i]->clone() }
+        RETURN (lines)
+    }
+}

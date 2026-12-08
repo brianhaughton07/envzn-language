@@ -1,0 +1,6 @@
+{
+  "name": "evTest",
+  "version": "0.1.6+12",
+  "target": "shared_library",
+  "dependencies": []
+}

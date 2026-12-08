@@ -1,0 +1,37 @@
+// diagnostics / src/Counter.ev — a monitor the guards can write to as they fall.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// A SHARED CLASS is the one referent a class field may hold by
+// SHARED MUTABLE REFERENCE (I.I.(c)) — it waives exclusive write access, and
+// that is sound only because the monitor serializes its own mutation. It is
+// what makes CLEANUP ORDER observable in-process: a plain REFERENCE field is
+// deliberately EMPTY inside CLEANUP (E2076), so it cannot be the sink.
+
+MODULE diagnostics
+
+SHARED CLASS Counter IMPLEMENTS Shareable {
+    PRIVATE int32 log
+
+    INIT() {
+        .log = 0
+    }
+
+    // Positional encoding: each note shifts the log up a decimal place and
+    // adds its id, so the value records BOTH how many ran and in what order.
+    MODIFY METHOD note(int32 id) {
+        .log = .log * 10 + id
+    }
+
+    /// Shareable marker — Envzn forbids empty interfaces (E6001), so the
+    /// marker carries one descriptive method.
+    METHOD shareableKind() RETURNS String {
+        RETURN ("Counter")
+    }
+
+    METHOD value() RETURNS int32 {
+        RETURN (.log)
+    }
+}

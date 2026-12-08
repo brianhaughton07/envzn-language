@@ -1,0 +1,49 @@
+// EchoProtocol.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Protocol
+ALIAS Networking::Connection
+ALIAS Networking::ServerControl
+ALIAS Networking::Posix
+
+// ServerTest's protocol: echo every piece until end of stream. Two messages
+// steer it — "slow" waits 300 ms before its echo (a request still in flight
+// when the stop arrives), and "hold" stops replying and only reads until the
+// client leaves (a connection that keeps its worker busy).
+//
+// serve is a plain METHOD (§2.1): `holding` is per-connection state, so it is
+// a local.
+CLASS EchoProtocol IMPLEMENTS Protocol {
+    INIT() { }
+
+    // Echoes until end of stream or a failed read, honouring "slow" and "hold".
+    METHOD serve(REFERENCE Connection c, REFERENCE ServerControl control) RETURNS STATUS {
+        boolean holding = FALSE
+        boolean open = TRUE
+        WHILE open DO {
+            IF c->receiveSome() THEN {
+                ByteBuffer piece := $RETURNED
+                IF piece->size() == 0 THEN { open = FALSE }
+                ELSE {
+                    String text := TestBytes.textOf(piece)
+                    IF text->equals("hold") THEN { holding = TRUE }
+                    IF text->equals("slow") THEN { Posix.sleepMillis(300) }
+                    IF NOT holding THEN { open = echo(c, piece) }
+                }
+            }
+            ELSE { open = FALSE }
+        }
+        RETURN (SUCCESS)
+    }
+
+    // Writes piece back; FALSE when the write failed.
+    METHOD echo(REFERENCE Connection c, REFERENCE ByteBuffer piece) RETURNS boolean {
+        binary[] bytes := piece->view(0, piece->size())->copy()
+        RETURN (c->send(bytes) IS SUCCESS)
+    }
+}

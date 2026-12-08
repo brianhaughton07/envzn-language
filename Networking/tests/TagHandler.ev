@@ -1,0 +1,34 @@
+// TagHandler.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::RequestHandler
+ALIAS Networking::HttpRequest
+ALIAS Networking::HttpResponse
+
+// Answers 200 with a fixed body — the tag says which route answered.
+CLASS TagHandler IMPLEMENTS RequestHandler {
+    PRIVATE String tag
+
+    INIT(REFERENCE String t) {
+        .tag := DUPLICATE t
+    }
+
+    // 200 with the tag as the body.
+    METHOD handle(REFERENCE HttpRequest r) RETURNS HttpResponse {
+        HttpResponse resp := CREATE HttpResponse(200, "OK")
+        ByteBuffer body := .tag INTO ByteBuffer
+        resp->setBody(body)
+        RETURN (resp)
+    }
+
+    // A copy for another connection's router.
+    METHOD clone() RETURNS RequestHandler {
+        RequestHandler c := CREATE TagHandler(.tag)
+        RETURN (c)
+    }
+}

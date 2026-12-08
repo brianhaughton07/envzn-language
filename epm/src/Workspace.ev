@@ -1,0 +1,111 @@
+// Workspace.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE epm
+
+/// A WORKSPACE is a named set of module folders that `epm build <name>` builds
+/// together, resolving their union graph and walking it in dependency order.
+///
+/// It exists to answer one question the toolchain Makefile no longer can:
+/// **"rebuild everything after a git pull or an accidental `rm -rf`."** The
+/// per-module make targets used to do that, and the workspace model deletes them:
+/// a module is built because it is a MEMBER here, never because someone added a
+/// target for it.
+///
+/// ── Why the members are WRITTEN DOWN and not discovered ──────────────────────
+/// Discovery-by-glob was considered and rejected on evidence. The Envzn repo root
+/// holds ~45 directories of which ~15 are modules, and `Manifest.findManifestPath`
+/// accepts ANY `.json` carrying a "name" field — so `probes/`, `datatest_spike/`,
+/// `compiler-battery/`, `detector-wiring/` and `golden-compiler/` all look like
+/// modules to it. A workspace that discovered its members would build the
+/// graveyard. Cargo writes `[workspace] members` down for the same reason.
+///
+/// The list is a SET, deliberately unordered: epm resolves each member's graph
+/// and computes the build order. Encoding order in the file would reintroduce the
+/// accumulation problem the per-module make targets had.
+///
+/// ── The file ─────────────────────────────────────────────────────────────────
+///     <name>-workspace.json   →   { "members": ["Json", "evTest", "mda", …] }
+///
+/// The name is a PREFIX, not a constant: one repo may carry several workspaces
+/// (`envzn-workspace.json` for the language repo's own modules,
+/// `data-science-workspace.json` for the AdvancedMath→stats→mlearn chain that
+/// ships as a separate bundle). The name is the build word: `epm build envzn`,
+/// `epm build data-science` (design §20; `BuildWord` classifies the word).
+///
+/// Member paths are relative to the file's own directory, so a workspace is
+/// relocatable — the same file works in the repo and in an extracted bundle.
+CLASS Workspace {
+    INTERNAL String[] members
+    INTERNAL String rootDir      // directory holding the workspace file; "" if none found
+    INTERNAL String filePath     // the file that was read; "" if none found
+
+    INIT() {
+        .rootDir = ""
+        .filePath = ""
+    }
+
+    /// Locate `<name>-workspace.json` by walking UP from `startFolder`, so the
+    /// command works from anywhere inside the tree rather than only at its root.
+    ///
+    /// Bounded at 24 levels rather than "until the parent stops changing": a fixed
+    /// ceiling cannot spin on a filesystem that reports an odd root. (Same shape
+    /// as Builder.findCompilerScript, and for the same reason.)
+    MODIFY METHOD find(REFERENCE String startFolder, REFERENCE String name) RETURNS (boolean found) {
+        found = FALSE
+        String fileName := ("$1-workspace.json")->format(name)
+        Path walk := CREATE(startFolder)
+        // Resolve FIRST. `Path.parent()` of a bare relative name returns "", so a
+        // walk that starts at "." terminates immediately and finds nothing.
+        IF (walk->resolve()) THEN { walk := $= }
+        FOR i = 0 UNTIL 24 {
+            Path cand := walk->join(fileName)
+            IF cand->exists() THEN {
+                .filePath := cand->toString()
+                .rootDir := walk->toString()
+                found = TRUE
+                RETURN (found)
+            }
+            Path up := walk->parent()
+            IF up->toString()->equals(walk->toString()) THEN { BREAK }
+            walk := up
+        }
+        RETURN (found)
+    }
+
+    /// Read the members array from the workspace file at `path`. A missing file,
+    /// a missing "members" key, or a non-string entry each yield no members —
+    /// the caller reports "no members", which is the honest message either way.
+    MODIFY METHOD read(REFERENCE String path) {
+        Path p := CREATE(path)
+        IF NOT p->exists() THEN { RETURN }
+        String src := p->readText()
+        JsonParser j := CREATE()
+        JsonValue parsed := j->parse(src)
+        FOR i = 0 UNTIL parsed.fieldNames.length {
+            IF parsed.fieldNames[i]->equals("members") THEN {
+                REFERENCE JsonValue arr =@ parsed.fieldValues[i]
+                int64 itemsLen = arr.items->size()
+                FOR k = 0 UNTIL itemsLen {
+                    REFERENCE JsonValue item =@ arr.items[k]
+                    IF item->isString() THEN {
+                        .members[.members.length] := item.strVal->clone()
+                    }
+                }
+            }
+        }
+    }
+
+    /// A member's folder as an absolute path — `<rootDir>/<member>`. Members are
+    /// written relative to the workspace file so the set relocates with it.
+    METHOD memberPath(int64 index) RETURNS (String result) {
+        result = ""
+        IF index < 0 THEN { RETURN (result) }
+        IF index >= .members.length THEN { RETURN (result) }
+        result := ("$1/$2")->format(.rootDir, .members[index])
+        RETURN (result)
+    }
+}

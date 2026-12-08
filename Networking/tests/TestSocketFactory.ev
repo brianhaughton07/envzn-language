@@ -1,0 +1,47 @@
+// TestSocketFactory.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::WebSocketHandlerFactory
+ALIAS Networking::WebSocketHandler
+ALIAS Networking::WebSocketHub
+
+// One handler per session, of the kind the test asks for: "count"
+// (CountingSocketHandler), "push" (PushSocketHandler) or anything else
+// (EchoSocketHandler). Clones share the SocketLog and the hub (X6); a push
+// handler gets the hub, the app-owned one of design §7.2.
+CLASS TestSocketFactory IMPLEMENTS WebSocketHandlerFactory {
+    PRIVATE String mode
+    PRIVATE SHARED MUTABLE REFERENCE SocketLog log
+    PRIVATE SHARED MUTABLE REFERENCE WebSocketHub hub
+
+    INIT(REFERENCE String kind, MUTABLE REFERENCE SocketLog l, MUTABLE REFERENCE WebSocketHub h) {
+        .mode := DUPLICATE kind
+        .log =@ l
+        .hub =@ h
+    }
+
+    // A copy for another connection; the log and the hub stay shared.
+    METHOD clone() RETURNS WebSocketHandlerFactory {
+        WebSocketHandlerFactory c := CREATE TestSocketFactory(.mode, .log, .hub)
+        RETURN (c)
+    }
+
+    // A fresh handler of the configured kind for the session.
+    METHOD newHandler() RETURNS WebSocketHandler {
+        IF .mode->equals("count") THEN {
+            WebSocketHandler counting := CREATE CountingSocketHandler()
+            RETURN (counting)
+        }
+        IF .mode->equals("push") THEN {
+            WebSocketHandler pushing := CREATE PushSocketHandler(.log, .hub)
+            RETURN (pushing)
+        }
+        WebSocketHandler echoing := CREATE EchoSocketHandler(.log)
+        RETURN (echoing)
+    }
+}

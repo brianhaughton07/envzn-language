@@ -1,0 +1,42 @@
+// Main.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE LoggerTest
+
+// LoggerTest — the Logger module's own behavioral test suite, on the shared
+// evTest framework (working-rule 6). Lives inside the module (Logger/test/) so
+// it travels with the module; the top-level `smokes/` suite is for language /
+// compiler regression, not module behavior. Folder is invisible to the
+// libLogger.dylib build (the module driver globs *.ev at the module root only).
+//
+// Currently covers Phase 3: the cross-task ChannelWriterSink path. Prints
+// `LoggerTest ok` only when every assertion passed.
+CLASS Main IMPLEMENTS TaskStarter {
+
+    METHOD start() RETURNS STATUS {
+        evTest::TestRunner r := CREATE()
+
+        ChannelWriterSinkTest cwt := CREATE ChannelWriterSinkTest()
+        cwt->runAll(r)
+
+        // The Logger smokes, moved here from smokes/ (smoke-migration.tsv).
+        FileSinkTest fileSinkTest := CREATE FileSinkTest()
+        fileSinkTest->runAll(r)
+        JsonEncoderTest jsonEncoderTest := CREATE JsonEncoderTest()
+        jsonEncoderTest->runAll(r)
+        ConsoleLoggerTest consoleLoggerTest := CREATE ConsoleLoggerTest()
+        consoleLoggerTest->runAll(r)
+        MultiplexSinkTest multiplexSinkTest := CREATE MultiplexSinkTest()
+        multiplexSinkTest->runAll(r)
+
+        r->summary()
+        IF r->anyFailures() THEN {
+            RETURN (FAILURE("LoggerTest had failures"))
+        }
+        printline("LoggerTest ok")
+        RETURN (SUCCESS)
+    }
+}

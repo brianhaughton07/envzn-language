@@ -1,0 +1,25 @@
+// enums.ev — the suite's merged enums (one per module, E9007)
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+//
+// Json/tests / enums.ev — merged from the group's smokes.
+
+MODULE JsonTest
+
+// ── from smokes_archived/serdeEnumSmoke ──
+// A plain ENUM. It travels as a {"name","value"} PAIR (I.P.i): serialize writes
+// both the case name and its ordinal; reconstruct resolves NAME-FIRST-THEN-VALUE
+// through the kernel EnumReflection, so a document survives a case RENAME (recover
+// by value) or a REORDER (recover by name).
+//
+// EXPLICIT, NON-SEQUENTIAL ordinals on purpose — enum values are dev-assignable
+// and optional, so the codec must carry each case's ACTUAL value, never a
+// synthesized declaration index. HIGH is 40 here, not 3.
+ENUM Priority {
+    LOW = 5,
+    MEDIUM = 15,
+    HIGH = 40,
+    CRITICAL = 100
+}

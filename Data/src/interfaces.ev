@@ -1,0 +1,68 @@
+// interfaces.ev — Data's reserved INTERFACE declarations.
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+MODULE Data
+
+/// IColumn — the type-erased face of a column. Each concrete column
+/// (`TextColumn`, `NumberColumn`, `BoolColumn`) is homogeneous by element type,
+/// but a `DataFrame` holds an *ordered set* of columns of differing types that
+/// reads as heterogeneous; it holds them as an `Array[IColumn]`. This is the
+/// name-shape-and-null contract every column kind shares, independent of the
+/// cell type.
+///
+/// Distinct from `mda::IColumn` (the substrate's own face): this one adds
+/// `name()`, because a column's name is a Data concern, not a storage concern.
+/// Widths are int64 throughout — the kernel's container width, and Arrow's LargeUtf8
+/// offsets layout at the substrate (DESIGN.md §3).
+INTERFACE IColumn {
+    /// The number of cells (rows) in the column.
+    METHOD length() RETURNS int64
+    /// The column's name.
+    METHOD name() RETURNS String
+    /// Whether the cell at `i` is null (reads the validity mask, never the cell).
+    METHOD isNull(int64 i) RETURNS boolean
+    /// The number of null cells.
+    METHOD nullCount() RETURNS int64
+
+    // ── the structural-transform contract (§7.6) ──────────────────────────
+    //
+    // A `DataFrame` transform builds a NEW frame from an existing one. Because a
+    // frame owns its columns behind a value-array `IColumn[]` (no `Cloneable`
+    // bound — Phase 5), two frames cannot hold one column handle, so a retained
+    // column is re-MATERIALISED into the derived frame. `withName`/`filterRows`
+    // are that materialisation seam: today they COPY (data verbatim, nulls and
+    // any round-trip source text preserved); when a ref-counted column handle
+    // exists they become the zero-copy share the design reserves (§5). The copy
+    // is correct and, at Step-1 frame sizes, cheap.
+
+    /// Whether cell `i` is null OR present-but-whitespace-only — the frame's
+    /// "no usable value" two-state that `requireValues`/`dropEmptyColumns` drop
+    /// on. For a numeric column this is exactly `isNull` (a number is never
+    /// blank); a text column adds the whitespace-only reading of its bytes.
+    METHOD isNullOrBlank(int64 i) RETURNS boolean
+
+    /// A fresh, independently-owned copy of this column under `newName`, cells
+    /// and validity verbatim (a CSV-loaded numeric column keeps its source text,
+    /// so it still round-trips byte-exact). The seam the name/set transforms
+    /// (`normalizeHeaders`/`select`/`dropDuplicateColumns`/`dropEmptyColumns`)
+    /// build a derived frame from.
+    METHOD withName(REFERENCE String newName) RETURNS IColumn
+
+    /// A fresh copy keeping only the rows where `keep[i]` is TRUE — `keep.length`
+    /// must equal this column's length. Cells, validity and any source text are
+    /// carried across position-aligned, so a surviving row still round-trips
+    /// byte-exact. The row-drop seam `requireValues` builds on.
+    METHOD filterRows(REFERENCE boolean[] keep) RETURNS IColumn
+
+    /// A fresh owned copy whose cell `j` is source cell `rows[j]`; `-1` yields a
+    /// null cell. Repeats and reorders allowed — the gather seam for join / sort /
+    /// group-first / concat.
+    METHOD gatherRows(REFERENCE int64[] rows) RETURNS IColumn
+
+    /// Order cell `a` against cell `b`: -1 before, 0 equal, 1 after. Contract:
+    /// BOTH cells are present — `DataFrame.sortBy` owns the null policy, so a
+    /// kind only has to order real values.
+    METHOD compareRows(int64 a, int64 b) RETURNS int32
+}

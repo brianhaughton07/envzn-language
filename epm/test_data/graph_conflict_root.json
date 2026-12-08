@@ -1,0 +1,2 @@
+{ "_comment": "Phase 3 conflict fixture root. baseDir=graph_conflict.",
+  "dependencies": [ { "name": "libA", "version": "^1.0.0" }, { "name": "libB", "version": "^1.0.0" } ] }

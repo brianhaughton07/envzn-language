@@ -1,0 +1,262 @@
+// PosixTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::Posix
+
+// Unit tests for Networking's Posix namespace, the one file that binds the
+// socket, poll and signal calls. Every test runs over loopback (127.0.0.1)
+// on a port the kernel picks, so nothing here needs the network or a fixed
+// port, and every descriptor a test opens it closes again.
+//
+// The broken-pipe test runs last on purpose: if SIGPIPE were not blocked, a
+// write to a closed peer would kill the whole binary, and the suites after
+// it would never report.
+CLASS PosixTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("Posix: listen")
+        testPortZeroReportsTheBoundPort(r)
+        testConnectToALocalListenerSucceeds(r)
+        r->beginSection("Posix: timeouts")
+        testReceiveTimeoutFiresNearItsDeadline(r)
+        testWaitReadableTimesOutOnASilentPeer(r)
+        testWaitReadableSeesSentBytes(r)
+        r->beginSection("Posix: refusal")
+        testConnectToAClosedPortSaysRefused(r)
+        testEndOfStreamReadsAsZero(r)
+        r->beginSection("Posix: broken pipe")
+        testWriteToAClosedPeerFailsWithoutKillingTheProcess(r)
+    }
+
+    // A listener on a kernel-chosen loopback port, a client connected to it,
+    // and the server side accepted from it. On any failure the descriptors
+    // opened so far are closed and the step that failed is named.
+    METHOD openPair() RETURNS (int32 listenFd, int32 clientFd, int32 serverFd | STATUS s) {
+        int32 lfd = -1
+        int32 port = 0
+        IF openLoopbackListener() THEN {
+            lfd := $RETURNED[0]
+            port := $RETURNED[1]
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+        IF connectAndAccept(lfd, port) THEN {
+            listenFd = lfd
+            clientFd := $RETURNED[0]
+            serverFd := $RETURNED[1]
+            RETURN (listenFd, clientFd, serverFd)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            Posix.closeFd(lfd)
+            RETURN (s)
+        }
+    }
+
+    // A listener on 127.0.0.1, port 0, and the port the kernel chose.
+    METHOD openLoopbackListener() RETURNS (int32 fd, int32 port | STATUS s) {
+        int32 lfd = -1
+        IF Posix.openListener("127.0.0.1", 0, 4) THEN { lfd := $RETURNED }
+        ELSE {
+            s = FAILURE(("listen failed ($1)")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        IF Posix.boundPort(lfd) THEN {
+            fd = lfd
+            port := $RETURNED
+            RETURN (fd, port)
+        }
+        ELSE {
+            s = FAILURE(("boundPort failed ($1)")->format($ERR_MESSAGE))
+            Posix.closeFd(lfd)
+            RETURN (s)
+        }
+    }
+
+    // Connect to port, then accept on lfd: the client and server descriptors.
+    // On failure the client descriptor (if any) is closed; lfd is the caller's.
+    METHOD connectAndAccept(int32 lfd, int32 port) RETURNS (int32 clientFd, int32 serverFd | STATUS s) {
+        int32 cfd = -1
+        IF Posix.connectTo("127.0.0.1", port, 1000) THEN { cfd := $RETURNED }
+        ELSE {
+            s = FAILURE(("connect failed ($1)")->format($ERR_MESSAGE))
+            RETURN (s)
+        }
+        IF Posix.acceptOne(lfd) THEN {
+            clientFd = cfd
+            serverFd := $RETURNED
+            RETURN (clientFd, serverFd)
+        }
+        ELSE {
+            s = FAILURE(("accept failed ($1)")->format($ERR_MESSAGE))
+            Posix.closeFd(cfd)
+            RETURN (s)
+        }
+    }
+
+    // Closes a listener and both ends of the pair it accepted.
+    METHOD closeAll(int32 lfd, int32 cfd, int32 sfd) {
+        Posix.closeFd(sfd)
+        Posix.closeFd(cfd)
+        Posix.closeFd(lfd)
+    }
+
+    METHOD testPortZeroReportsTheBoundPort(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF Posix.openListener("127.0.0.1", 0, 4) THEN {
+            int32 fd := $RETURNED
+            IF Posix.boundPort(fd) THEN {
+                int32 port := $RETURNED
+                r->expectBool("a port-0 listener reports the port it was given", port > 0, TRUE)
+            }
+            ELSE { r->fail("a port-0 listener reports the port it was given", $ERR_MESSAGE) }
+            Posix.closeFd(fd)
+        }
+        ELSE { r->fail("a listener opens on port 0", $ERR_MESSAGE) }
+    }
+
+    METHOD testConnectToALocalListenerSucceeds(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            r->pass("a client connects to a local listener and is accepted")
+            closeAll(lfd, cfd, sfd)
+        }
+        ELSE { r->fail("a client connects to a local listener and is accepted", $ERR_MESSAGE) }
+    }
+
+    // Nothing is ever sent, so the only way recvInto returns is the
+    // SO_RCVTIMEO deadline — and it must say so, near 300 ms.
+    METHOD testReceiveTimeoutFiresNearItsDeadline(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            r->expectStatusSuccess("timeouts are accepted", Posix.setTimeouts(cfd, 300, 300))
+            binary[] scratch := CREATE(64)
+            String why = ""
+            MeasuringTimer clock := CREATE()
+            clock->silence()
+            IF Posix.recvInto(cfd, scratch) THEN { why = "returned without a timeout" }
+            ELSE { why := $ERR_MESSAGE }
+            int64 elapsedMillis = clock->elapsedNanos() / 1000000
+            r->expectBool("the receive says it timed out", why->contains("timed out"), TRUE)
+            r->expectBool("it waited the deadline (>= 280 ms)", elapsedMillis >= 280, TRUE)
+            r->expectBool("and not much longer (< 500 ms)", elapsedMillis < 500, TRUE)
+            closeAll(lfd, cfd, sfd)
+        }
+        ELSE { r->fail("a receive timeout fires near its deadline", $ERR_MESSAGE) }
+    }
+
+    METHOD testWaitReadableTimesOutOnASilentPeer(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            MeasuringTimer clock := CREATE()
+            clock->silence()
+            boolean ready = Posix.waitReadable(cfd, 100)
+            int64 elapsedMillis = clock->elapsedNanos() / 1000000
+            r->expectBool("a silent peer is not readable", ready, FALSE)
+            r->expectBool("the wait took its 100 ms (>= 90)", elapsedMillis >= 90, TRUE)
+            closeAll(lfd, cfd, sfd)
+        }
+        ELSE { r->fail("waitReadable times out on a silent peer", $ERR_MESSAGE) }
+    }
+
+    METHOD testWaitReadableSeesSentBytes(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            binary[] hello
+            FOR i = 0 UNTIL 5 { hello[hello.length] = 0x61 }
+            r->expectStatusSuccess("the server side sends 5 bytes", Posix.send(sfd, hello, 5))
+            r->expectBool("the client sees them as readable", Posix.waitReadable(cfd, 1000), TRUE)
+            binary[] scratch := CREATE(64)
+            IF Posix.recvInto(cfd, scratch) THEN {
+                int32 got := $RETURNED
+                r->expectInt("recvInto returns all 5", got INTO int64, 5)
+            }
+            ELSE { r->fail("recvInto returns all 5", $ERR_MESSAGE) }
+            closeAll(lfd, cfd, sfd)
+        }
+        ELSE { r->fail("waitReadable sees sent bytes", $ERR_MESSAGE) }
+    }
+
+    // A port that was bound a moment ago and is now closed has no listener,
+    // so the connect is refused at once rather than timing out.
+    METHOD testConnectToAClosedPortSaysRefused(MUTABLE REFERENCE evTest::TestRunner r) {
+        int32 port = 0
+        IF Posix.openListener("127.0.0.1", 0, 4) THEN {
+            int32 fd := $RETURNED
+            IF Posix.boundPort(fd) THEN { port := $RETURNED }
+            ELSE { r->fail("boundPort of the doomed listener", $ERR_MESSAGE) }
+            Posix.closeFd(fd)
+        }
+        ELSE { r->fail("a listener opens to be closed", $ERR_MESSAGE) }
+        String why = ""
+        IF Posix.connectTo("127.0.0.1", port, 1000) THEN {
+            int32 cfd := $RETURNED
+            Posix.closeFd(cfd)
+            why = "connected"
+        }
+        ELSE { why := $ERR_MESSAGE }
+        r->expectBool("a closed port says refused", why->contains("efused"), TRUE)
+    }
+
+    METHOD testEndOfStreamReadsAsZero(MUTABLE REFERENCE evTest::TestRunner r) {
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            Posix.closeFd(sfd)
+            binary[] scratch := CREATE(64)
+            IF Posix.recvInto(cfd, scratch) THEN {
+                int32 got := $RETURNED
+                r->expectInt("a closed peer reads as 0 bytes", got INTO int64, 0)
+            }
+            ELSE { r->fail("a closed peer reads as 0 bytes", $ERR_MESSAGE) }
+            Posix.closeFd(cfd)
+            Posix.closeFd(lfd)
+        }
+        ELSE { r->fail("end of stream reads as zero", $ERR_MESSAGE) }
+    }
+
+    // A write into a socket whose peer has gone raises SIGPIPE unless it is
+    // blocked; the default action kills the process. Reaching the last
+    // expect at all is the proof the signal did not.
+    METHOD testWriteToAClosedPeerFailsWithoutKillingTheProcess(MUTABLE REFERENCE evTest::TestRunner r) {
+        Posix.blockBrokenPipe()
+        IF openPair() THEN {
+            int32 lfd := $RETURNED[0]
+            int32 cfd := $RETURNED[1]
+            int32 sfd := $RETURNED[2]
+            Posix.closeFd(sfd)
+            Posix.sleepMillis(50)
+            binary[] big := CREATE(65536)
+            FOR i = 0 UNTIL 65536 { big[big.length] = 0x2A }
+            // The first write is accepted into the send buffer; the peer's
+            // RST comes back asynchronously, so each later write waits a
+            // moment for it rather than racing it.
+            int32 failures = 0
+            REPEAT 3 {
+                IF Posix.send(cfd, big, 65536) IS FAILURE THEN { failures++ }
+                Posix.sleepMillis(20)
+            }
+            r->expectBool("a write to a closed peer fails", failures > 0, TRUE)
+            r->pass("the process survived the broken pipe")
+            Posix.closeFd(cfd)
+            Posix.closeFd(lfd)
+        }
+        ELSE { r->fail("a write to a closed peer fails", $ERR_MESSAGE) }
+    }
+}

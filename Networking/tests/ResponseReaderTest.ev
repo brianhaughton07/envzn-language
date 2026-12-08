@@ -1,0 +1,166 @@
+// ResponseReaderTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+// Unit tests for ResponseReader — HTTP/1.1 message framing fed one piece at
+// a time, with no socket. These pin the drain-or-discard contract that
+// connection reuse depends on: a connection may be reused only when the
+// reader says the message ended where the framing said it would.
+CLASS ResponseReaderTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ResponseReader: Content-Length framing")
+        testContentLengthOnePiece(r)
+        testContentLengthSplit(r)
+        testContentLengthBoundsTheBody(r)
+        r->beginSection("ResponseReader: chunked framing")
+        testChunkedOnePiece(r)
+        testChunkedSplit(r)
+        testChunkedTrailer(r)
+        r->beginSection("ResponseReader: bodiless messages")
+        testNoContent(r)
+        testNotModified(r)
+        testHeadRequest(r)
+        r->beginSection("ResponseReader: when the connection cannot be reused")
+        testConnectionClose(r)
+        testNoFramingReadsToEof(r)
+        testTruncatedIsNotReusable(r)
+        testNothingReceived(r)
+    }
+
+    METHOD feedText(MUTABLE REFERENCE Networking::ResponseReader rd, REFERENCE String text) {
+        ByteBuffer piece := text INTO ByteBuffer
+        rd->feed(piece)
+    }
+
+    METHOD bodyText(REFERENCE Networking::HttpResponse resp) RETURNS (String result) {
+        ByteBuffer body := resp->getBody()
+        result := ""
+        IF body INTO String THEN { result := $= }
+        RETURN (result)
+    }
+
+    METHOD testContentLengthOnePiece(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-Thing: a b \r\n\r\nhello")
+        r->expectBool("complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        Networking::HttpResponse resp := rd->toResponse()
+        r->expectInt("status", resp->getStatusCode() INTO int64, 200)
+        r->expectString("status text", resp->getStatusText(), "OK")
+        r->expectString("header value is trimmed and case-insensitive", resp->getHeaderValue("x-thing"), "a b")
+        r->expectString("body", bodyText(resp), "hello")
+    }
+
+    METHOD testContentLengthSplit(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nContent-Len")
+        r->expectBool("head split: not complete", rd->isComplete(), FALSE)
+        feedText(rd, "gth: 5\r\n\r\nhel")
+        r->expectBool("body partial: not complete", rd->isComplete(), FALSE)
+        feedText(rd, "lo")
+        r->expectBool("body full: complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("body", bodyText(rd->toResponse()), "hello")
+    }
+
+    METHOD testContentLengthBoundsTheBody(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA")
+        r->expectBool("complete", rd->isComplete(), TRUE)
+        r->expectString("body stops at Content-Length", bodyText(rd->toResponse()), "hello")
+    }
+
+    METHOD testChunkedOnePiece(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n3\r\nabc\r\n0\r\n\r\n")
+        r->expectBool("complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("body is dechunked", bodyText(rd->toResponse()), "helloabc")
+    }
+
+    METHOD testChunkedSplit(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel")
+        r->expectBool("mid-chunk: not complete", rd->isComplete(), FALSE)
+        feedText(rd, "lo\r\n3\r\nabc\r\n")
+        r->expectBool("before the terminator: not complete", rd->isComplete(), FALSE)
+        feedText(rd, "0\r\n")
+        r->expectBool("terminator without its blank line: not complete", rd->isComplete(), FALSE)
+        feedText(rd, "\r\n")
+        r->expectBool("terminator complete", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("body", bodyText(rd->toResponse()), "helloabc")
+    }
+
+    METHOD testChunkedTrailer(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-Trailer: v\r\n\r\n")
+        r->expectBool("complete after the trailer", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("body", bodyText(rd->toResponse()), "hi")
+    }
+
+    METHOD testNoContent(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 204 No Content\r\nX-A: 1\r\n\r\n")
+        r->expectBool("complete at the head", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+        r->expectString("empty body", bodyText(rd->toResponse()), "")
+    }
+
+    METHOD testNotModified(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n")
+        r->expectBool("304 ignores Content-Length", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+    }
+
+    METHOD testHeadRequest(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(TRUE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+        r->expectBool("HEAD completes at the head", rd->isComplete(), TRUE)
+        r->expectBool("reusable", rd->isReusable(), TRUE)
+    }
+
+    METHOD testConnectionClose(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+        r->expectBool("complete", rd->isComplete(), TRUE)
+        r->expectBool("not reusable: server said close", rd->isReusable(), FALSE)
+    }
+
+    METHOD testNoFramingReadsToEof(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\n\r\nsome ")
+        r->expectBool("no framing: not complete yet", rd->isComplete(), FALSE)
+        feedText(rd, "text")
+        r->expectBool("still not complete", rd->isComplete(), FALSE)
+        rd->finish()
+        r->expectBool("complete at EOF", rd->isComplete(), TRUE)
+        r->expectBool("not reusable: only EOF ended it", rd->isReusable(), FALSE)
+        r->expectString("body is everything received", bodyText(rd->toResponse()), "some text")
+    }
+
+    METHOD testTruncatedIsNotReusable(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        feedText(rd, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhal")
+        rd->finish()
+        r->expectBool("complete after EOF", rd->isComplete(), TRUE)
+        r->expectBool("not reusable: body was short", rd->isReusable(), FALSE)
+        r->expectString("body is what arrived", bodyText(rd->toResponse()), "hal")
+    }
+
+    METHOD testNothingReceived(MUTABLE REFERENCE evTest::TestRunner r) {
+        Networking::ResponseReader rd := CREATE(FALSE)
+        r->expectBool("nothing received yet", rd->hasReceivedAnything(), FALSE)
+        feedText(rd, "H")
+        r->expectBool("one byte counts", rd->hasReceivedAnything(), TRUE)
+        r->expectBool("a lone byte is not complete", rd->isComplete(), FALSE)
+    }
+}

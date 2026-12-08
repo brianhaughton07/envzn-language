@@ -1,0 +1,37 @@
+/*
+ FloatConverter.ev — CONVERSIONS host for float→String (V1 Part F piece 4).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+FOREIGN BIND ev_convert_f32_to_bits(float32 v) RETURNS uint32
+FOREIGN BIND ev_convert_f64_to_bits(float64 v) RETURNS uint64
+
+/// CONVERSIONS host for float→String (V1 Part F piece 4).
+///
+/// Split out of NumberConverter so that NumberConverter (integer/boolean→String +
+/// all String→number parsing) depends only on String/DynamicString and can be
+/// ordered EARLY — before foundational classes like Array — letting them use
+/// `x INTO String`. The float→decimal path is the one piece that needs the Ryu
+/// engine (FloatFormat), so it lives here and orders after FloatFormat; its users
+/// (Formatter, Math, MeasuringTimer) are all later classes.
+///
+///   float32 INTO String — lossless, total
+///   float64 INTO String — lossless, total
+///
+/// The float→bits reinterpret crosses the FOREIGN boundary (no pure-Envzn
+/// expression); everything past that is integer-only arithmetic in FloatFormat.
+CONVERSIONS FloatConverter {
+    OPERATOR INTO (FROM float32 v) RETURNS String {
+        uint32 bits := FOREIGN::ev_convert_f32_to_bits(v)
+        RETURN (FloatFormat.formatF32(bits))
+    }
+    OPERATOR INTO (FROM float64 v) RETURNS String {
+        uint64 bits := FOREIGN::ev_convert_f64_to_bits(v)
+        RETURN (FloatFormat.formatF64(bits))
+    }
+}

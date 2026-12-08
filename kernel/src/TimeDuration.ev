@@ -1,0 +1,277 @@
+/*
+ TimeDuration.ev — signed wall-clock duration with millisecond precision.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+// ms-per-unit constants — kept as named int64 locals inside the bodies
+// below; declaring them as class fields would inflate every instance.
+
+
+/// Signed wall-clock duration with millisecond precision.
+///
+/// Storage: canonical `int64 totalMs` (signed) — single source of truth.
+/// The five broken-down accessor fields (days/hours/minutes/seconds/millis)
+/// are public read-only and decomposed once at construction; for negative
+/// totalMs each carries the same sign as totalMs (mirrors java.time.Duration's
+/// sign convention).
+///
+/// Construction:
+///   - CREATE TimeDuration()                  — zero duration
+///   - CREATE TimeDuration(d, h, m, s, ms)    — explicit components; the
+///                                                INIT composes totalMs and
+///                                                re-decomposes the fields,
+///                                                so callers reading .days /
+///                                                .hours / ... always see
+///                                                the normalised values
+///                                                (1 day 25 hours → 2 days
+///                                                1 hour).
+///   - CREATE TimeDuration(int64 totalMs)     — direct totalMs (used by
+///                                                arithmetic operator
+///                                                results — e.g., DateTime
+///                                                operator -(DateTime)).
+///
+/// Arithmetic / comparison: TimeDuration implements Comparable (and the
+/// parent Equatable), Hashable, Cloneable, plus `operator +` / `operator -`
+/// over TimeDuration → TimeDuration and a named `negate()` (V1 leaves
+/// unary `-` on classes out of scope per Phase 0 #6 LOCKED).
+FINAL CLASS TimeDuration IMPLEMENTS Cloneable, Hashable, Equatable OF TimeDuration, Comparable OF TimeDuration {
+
+    /// Smallest three-digit value — `pad3` left-pads anything below it so a
+    /// millisecond field always prints three digits.
+    PRIVATE CONSTANT int64 THREE_DIGIT_MIN = 100
+
+    // Canonical state — signed milliseconds.
+    INTERNAL int64 totalMs
+
+    // Public read-only broken-down fields. All set in INIT; each
+    // carries the same sign as totalMs (negative duration → negative
+    // components throughout).
+    int64 days
+    int64 hours
+    int64 minutes
+    int64 seconds
+    int64 millis
+
+
+    /// Zero duration.
+    INIT() {
+        .totalMs = 0
+        .days = 0
+        .hours = 0
+        .minutes = 0
+        .seconds = 0
+        .millis = 0
+    }
+
+
+    /// Explicit-component constructor. Each parameter contributes
+    /// linearly to totalMs (1 day = 86_400_000 ms; 1 hour = 3_600_000 ms;
+    /// 1 minute = 60_000 ms; 1 second = 1_000 ms; 1 ms = 1 ms). The
+    /// broken-down fields below are then derived from totalMs, so
+    /// `(1 day, 25 hours, 0, 0, 0)` yields `.days = 2, .hours = 1`.
+    INIT(int32 days, int32 hours, int32 minutes, int32 seconds, int32 millis) {
+        int64 d64 = days
+        int64 h64 = hours
+        int64 m64 = minutes
+        int64 s64 = seconds
+        int64 ms64 = millis
+        .totalMs = d64 * TimeConstants.MS_PER_DAY + h64 * TimeConstants.MS_PER_HOUR + m64 * TimeConstants.MS_PER_MINUTE + s64 * TimeConstants.MS_PER_SECOND + ms64
+        .days = 0
+        .hours = 0
+        .minutes = 0
+        .seconds = 0
+        .millis = 0
+        decompose()
+    }
+
+
+    /// Direct totalMs constructor. Used by arithmetic-operator results
+    /// (DateTime->operator-(DateTime), TimeDuration±TimeDuration) where
+    /// the int64 difference is already known and re-running the
+    /// component composition would just round-trip.
+    INIT(int64 totalMs) {
+        .totalMs = totalMs
+        .days = 0
+        .hours = 0
+        .minutes = 0
+        .seconds = 0
+        .millis = 0
+        decompose()
+    }
+
+
+    /// Internal — populate the five public fields from .totalMs.
+    /// Sign-uniform decomposition: each component carries the same
+    /// sign as totalMs (negative duration → negative everywhere).
+    /// INT64_MIN is not handled specially; ±292M-year durations are
+    /// well past anything callers should produce.
+    PRIVATE MODIFY METHOD decompose() {
+        int64 mag = .totalMs
+        int32 sign = 1
+        IF .totalMs < 0 THEN {
+            mag = 0 - .totalMs
+            sign = -1
+        }
+        int64 d = mag / TimeConstants.MS_PER_DAY
+        int64 r1 = mag %TimeConstants.MS_PER_DAY
+        int64 h = r1 / TimeConstants.MS_PER_HOUR
+        int64 r2 = r1 %TimeConstants.MS_PER_HOUR
+        int64 mn = r2 / TimeConstants.MS_PER_MINUTE
+        int64 r3 = r2 %TimeConstants.MS_PER_MINUTE
+        int64 s = r3 / TimeConstants.MS_PER_SECOND
+        int64 ms = r3 %TimeConstants.MS_PER_SECOND
+        // The *32 intermediates are gone (2026-08-24): they existed only to narrow
+        // the int64 split into int32 fields, and the fields are int64 now.
+        .days = d * sign
+        .hours = h * sign
+        .minutes = mn * sign
+        .seconds = s * sign
+        .millis = ms * sign
+    }
+
+
+    /// Signed milliseconds — the canonical underlying value.
+    METHOD getTotalMs() RETURNS int64 {
+        RETURN (.totalMs)
+    }
+
+
+    // ── Arithmetic ───────────────────────────────────────────────────
+
+    /// `td1 + td2` lowering. Returns a new TimeDuration whose totalMs
+    /// is the int64 sum; no overflow check (int64 ms range is ~±292M
+    /// years, well past anything practical).
+    OPERATOR +(REFERENCE TimeDuration other) RETURNS TimeDuration {
+        RETURN (CREATE TimeDuration(.totalMs + other.totalMs))
+    }
+
+
+    /// `td1 - td2` lowering.
+    OPERATOR -(REFERENCE TimeDuration other) RETURNS TimeDuration {
+        RETURN (CREATE TimeDuration(.totalMs - other.totalMs))
+    }
+
+
+    /// Named unary negation. Unary `-` on classes is out of V1 scope
+    /// (Phase 0 #6 LOCKED); callers compose `td->negate()` instead.
+    METHOD negate() RETURNS TimeDuration {
+        RETURN (CREATE TimeDuration(0 - .totalMs))
+    }
+
+
+    // ── Comparable[TimeDuration] / Equatable[TimeDuration] ───────────
+
+    /// Strict less-than on totalMs. Drives derived `<`/`<=`/`>`/`>=`.
+    METHOD isLessThan(REFERENCE TimeDuration other) RETURNS boolean {
+        RETURN (.totalMs < other.totalMs)
+    }
+
+
+    /// Two TimeDurations are equal iff their totalMs match.
+    METHOD equals(REFERENCE TimeDuration other) RETURNS boolean {
+        RETURN (.totalMs == other.totalMs)
+    }
+
+
+    // ── Hashable ─────────────────────────────────────────────────────
+
+    /// FNV-1a 64-bit hash of totalMs, mixed as 8 little-endian bytes.
+    /// Mirrors the per-byte mixing String.hash() uses; equal totalMs
+    /// → equal hash, the Equatable contract.
+    METHOD hash() RETURNS uint64 {
+        uint64 acc = HashConstants.FNV_OFFSET_BASIS_64
+        uint64 prime = HashConstants.FNV_PRIME_64
+        // Hashed as BITS — see DateTime.hash().
+        uint64 t = NumericUtilities.toUint64(.totalMs)
+        FOR i = 0 UNTIL 8 {
+            uint64 b = (t RSHIFT (i * 8)) BAND 0xFF
+            acc = acc BXOR b
+            acc = acc &* prime
+        }
+        RETURN (acc)
+    }
+
+
+    // ── Cloneable ────────────────────────────────────────────────────
+
+    /// Field copy. Routes through INIT(int64) so the decomposition
+    /// runs once on the clone; totalMs is the source of truth, the
+    /// public fields are derived.
+    METHOD clone() RETURNS TimeDuration {
+        RETURN (CREATE TimeDuration(.totalMs))
+    }
+
+
+    // ── ISO-8601 duration text ───────────────────────────────────────
+
+    /// ISO-8601 duration text — `[-]P[nD]T[nH][nM][nS[.mmm]]`, millisecond
+    /// precision: `PT0S` for zero, a leading `-` for a negative duration, and
+    /// fractional seconds (`PT1.500S`) only when there are sub-second millis.
+    /// TOTAL — every duration has a text form. The inverse is
+    /// `DurationText.parse` (DurationText.ev); serde carries a TimeDuration
+    /// field through this pair (I.P.i).
+    METHOD format() RETURNS String {
+        IF .totalMs == 0 THEN {
+            RETURN ("PT0S")
+        }
+        DynamicString r := CREATE DynamicString()
+        int64 mag = .totalMs
+        IF .totalMs < 0 THEN {
+            $? := r->append('-')
+            mag = 0 - .totalMs
+        }
+        $? := r->append('P')
+        int64 dV = mag / TimeConstants.MS_PER_DAY
+        int64 rem = mag % TimeConstants.MS_PER_DAY
+        IF dV > 0 THEN {
+            $? := r->append(dV INTO String)
+            $? := r->append('D')
+        }
+        int64 hV = rem / TimeConstants.MS_PER_HOUR
+        rem = rem % TimeConstants.MS_PER_HOUR
+        int64 mV = rem / TimeConstants.MS_PER_MINUTE
+        rem = rem % TimeConstants.MS_PER_MINUTE
+        int64 sV = rem / TimeConstants.MS_PER_SECOND
+        int64 msV = rem % TimeConstants.MS_PER_SECOND
+        boolean hasTime = (hV > 0) OR (mV > 0) OR (sV > 0) OR (msV > 0)
+        IF hasTime THEN {
+            $? := r->append('T')
+            IF hV > 0 THEN {
+                $? := r->append(hV INTO String)
+                $? := r->append('H')
+            }
+            IF mV > 0 THEN {
+                $? := r->append(mV INTO String)
+                $? := r->append('M')
+            }
+            IF (sV > 0) OR (msV > 0) THEN {
+                $? := r->append(sV INTO String)
+                IF msV > 0 THEN {
+                    $? := r->append('.')
+                    $? := r->append(pad3(msV))
+                }
+                $? := r->append('S')
+            }
+        }
+        RETURN (r->toString())
+    }
+
+    /// Three-digit zero-padded millis (`5` → "005", `50` → "050").
+    PRIVATE METHOD pad3(int64 v) RETURNS String {
+        DynamicString r := CREATE DynamicString()
+        IF v < THREE_DIGIT_MIN THEN {
+            $? := r->append('0')
+        }
+        IF v < 10 THEN {
+            $? := r->append('0')
+        }
+        $? := r->append(v INTO String)
+        RETURN (r->toString())
+    }
+}

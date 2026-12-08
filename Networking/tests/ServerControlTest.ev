@@ -1,0 +1,72 @@
+// ServerControlTest.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE networktest
+
+ALIAS Networking::ServerControl
+
+// ServerControl on one thread: each setter is seen by its reader, and the
+// connection counters keep active and served apart.
+CLASS ServerControlTest {
+    INIT() { }
+
+    METHOD runAll(MUTABLE REFERENCE evTest::TestRunner r) {
+        r->beginSection("ServerControl")
+        testANewControlIsIdle(r)
+        testRequestStopIsSeen(r)
+        testBeginDrainIsSeen(r)
+        testSetPortIsRead(r)
+        testOpenedAndClosedTrackActiveAndServed(r)
+        testConnectionRejectedCounts(r)
+    }
+
+    METHOD testANewControlIsIdle(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        r->expectBool("a new control has no stop request", control->stopRequested(), FALSE)
+        r->expectBool("a new control is not draining", control->isDraining(), FALSE)
+        r->expectInt("a new control has no port", control->port(), 0)
+        r->expectInt("a new control has no active connections", control->activeCount(), 0)
+        r->expectInt("a new control has served none", control->servedCount(), 0)
+        r->expectInt("a new control has rejected none", control->rejectedCount(), 0)
+    }
+
+    METHOD testRequestStopIsSeen(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        control->requestStop()
+        r->expectBool("a stop request is seen", control->stopRequested(), TRUE)
+    }
+
+    METHOD testBeginDrainIsSeen(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        control->beginDrain()
+        r->expectBool("a drain is seen", control->isDraining(), TRUE)
+    }
+
+    METHOD testSetPortIsRead(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        control->setPort(8443)
+        r->expectInt("the port set is the port read", control->port(), 8443)
+    }
+
+    METHOD testOpenedAndClosedTrackActiveAndServed(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        control->connectionOpened()
+        control->connectionOpened()
+        control->connectionOpened()
+        control->connectionClosed()
+        control->connectionClosed()
+        r->expectInt("three opened, two closed: one active", control->activeCount(), 1)
+        r->expectInt("three opened, two closed: two served", control->servedCount(), 2)
+    }
+
+    METHOD testConnectionRejectedCounts(MUTABLE REFERENCE evTest::TestRunner r) {
+        ServerControl control := CREATE ServerControl()
+        control->connectionRejected()
+        control->connectionRejected()
+        r->expectInt("two rejections count two", control->rejectedCount(), 2)
+        r->expectInt("and a rejection is never active", control->activeCount(), 0)
+    }
+}

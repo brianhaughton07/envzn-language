@@ -1,0 +1,49 @@
+// MatchSequence.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+MODULE Regex
+
+FOREIGN_TYPE BIND (pcre2_code_8 *) Pcre2Code
+
+FOREIGN BIND pcre2_code_copy_8(Pcre2Code code) RETURNS Pcre2Code
+FOREIGN BIND pcre2_code_free_8(Pcre2Code code)
+
+/// The matches of a pattern over an input, found lazily: what
+/// `Regex->matches(input)` returns, so that `FOR m IN re->matches(s) { … }`
+/// works. Each `iterator()` is a fresh, independent walk from the start.
+///
+/// Like `MatchIterator`, it holds its own copy of the pattern and the input,
+/// so it outlives the `Regex` that made it.
+CLASS MatchSequence {
+    PRIVATE opaque code
+    PRIVATE String input
+    PRIVATE String[] names
+    PRIVATE int32 groups
+
+    INIT(REFERENCE opaque pattern, REFERENCE String subject, REFERENCE String[] groupNames, int32 groupCount) {
+        .input := subject->clone()
+        FOR name IN groupNames {
+            .names[.names.length] := name->clone()
+        }
+        .groups = groupCount
+        UNSAFE {
+            .code = FOREIGN::pcre2_code_copy_8(pattern)
+        }
+    }
+
+    METHOD iterator() RETURNS (MatchIterator it) {
+        UNSAFE {
+            it := CREATE MatchIterator(.code, .input, 0, .names, .groups)
+        }
+        RETURN (it)
+    }
+
+    CLEANUP {
+        UNSAFE {
+            FOREIGN::pcre2_code_free_8(.code)
+        }
+    }
+}

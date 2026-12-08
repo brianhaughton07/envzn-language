@@ -1,0 +1,163 @@
+/*
+ WorkerPool.ev — V1 Part H.4.1: a pool of worker threads that run
+ submitted jobs.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// V1 Part H.4.1: a pool of worker threads that run submitted jobs.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// USER-FACING API
+/// ──────────────────────────────────────────────────────────────────
+///
+/// A `WorkerPool` owns a fixed set of worker threads that drain a shared,
+/// bounded job queue. A job is any `TaskStarter` — a self-contained unit of
+/// work whose `start()` runs on a worker thread. Jobs are moved in (the pool
+/// takes ownership), so a job carries its inputs as value fields and reports
+/// results by writing to an output destination it holds — typically a
+/// `SHARED MUTABLE REFERENCE Channel[R]` the caller owns and drains. The
+/// pool is non-parametric: it is polymorphic over `TaskStarter`, not
+/// `WorkerPool[T]`.
+///
+///     WorkerPool pool := CREATE WorkerPool(4, 64, BackpressurePolicy.BLOCK)
+///     pool->submit(CREATE RenderJob(tile, resultChannel))
+///     pool->submit(CREATE RenderJob(tile2, resultChannel))
+///     pool->awaitIdle()      // block until both jobs have finished
+///     pool->shutdown()       // stop the workers (also runs at scope exit)
+///
+///   - submit(TaskStarter job) — enqueue a job; pipe-XOR STATUS. At
+///                      queue capacity, behaviour follows the
+///                      BackpressurePolicy. Fire-and-forget: the job's own
+///                      STATUS is not surfaced here (a job reports results
+///                      through its held output channel).
+///   - awaitIdle()    — block until the queue is empty AND no job is running.
+///                      Does not stop the pool.
+///   - shutdown()     — sticky stop: drains queued jobs, then joins every
+///                      worker. Idempotent; also runs from CLEANUP.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// STRUCTURE
+/// ──────────────────────────────────────────────────────────────────
+///
+/// The pool owns a `WorkerPoolCore` (the thread-safe engine + job queue) and
+/// one shared `WorkerBody` (the drain loop), and spawns N OS threads via
+/// `RawThread`. Each thread owns its own body, which loops on the shared core.
+/// The threads are OS-detached at spawn; clean shutdown is driven by the
+/// core's live-worker count and `exitCond`, not by joining `std::thread`
+/// handles — so the pool keeps no RawThread handles after spawning.
+///
+/// The body holds a SHARED MUTABLE REFERENCE to the core (not to the pool),
+/// which is why the engine is a separate owned sub-object: the pool hands
+/// out a reference to something it owns, never to itself.
+///
+/// ──────────────────────────────────────────────────────────────────
+/// V1 SCOPE (DETACHED + LONG_LIVED)
+/// ──────────────────────────────────────────────────────────────────
+///
+///   - Attachment is fixed to DETACHED and lifetime to LONG_LIVED — these
+///     are reserved concurrency keywords (siblings of DETACHED), not options,
+///     so V1 takes no attachment/lifetime argument. ATTACHED / TEMPORARY are
+///     reserved for the eventual modifier grammar.
+///   - Worker count is an explicit constructor argument (a cores-default
+///     awaits a CPU-count primitive).
+///   - submit() is thread-safe (it forwards into the SHARED CLASS core);
+///     pool management — construction and shutdown() — is owner-thread work.
+///   - Tail-append in the core's queue is O(queue-depth); fine for a bounded
+///     pool. A constant-time tail or a chunked ring is a perf backlog item.
+///
+/// STATUS: V1 Part H.4.1 (2026-05-29). First real client of RawThread.
+CLASS WorkerPool {
+
+    // The thread-safe engine: job queue + synchronisation + counters.
+    // Shared-eligible (§9.1): the pool holds the primary strong share and
+    // each worker body holds another via its SHARED MUTABLE REFERENCE, so
+    // the core is freed only once the pool and every worker have dropped it.
+    PRIVATE WorkerPoolCore core
+
+    // Number of worker threads spawned at construction.
+    PRIVATE int32 workerCount
+
+    // Sticky: TRUE once shutdown() (or CLEANUP) has stopped the workers.
+    PRIVATE boolean stopped
+
+
+    INIT(int32 workerCount, int32 capacity, BackpressurePolicy policy) {
+        .workerCount = workerCount
+        .stopped = FALSE
+
+        .core := CREATE WorkerPoolCore(capacity, policy)
+        // Spawn the workers. registerWorker() runs synchronously here, once
+        // per worker, so the core's liveWorkers count reaches workerCount
+        // before any shutdown can race. Each RawThread is OS-detached and
+        // then dropped — teardown awaits worker exit via the core, not via
+        // a thread join. A thread the OS refuses to start is a resource
+        // exhausted, as it was when the C++ thread threw on it.
+        int32 i = 0
+        WHILE i < .workerCount DO {
+            .core->registerWorker()
+            // Each worker owns its own drain-loop body (a raw thread owns
+            // its work, §12.3), and every body binds the one core as a
+            // SHARED MUTABLE REFERENCE — the same idiom as Channel handing
+            // its bufferLock to a ThreadCondition.
+            RawThread t := CREATE RawThread()
+            IF t->spawn(CREATE WorkerBody(.core)) IS FAILURE THEN {
+                PANIC ResourceExhaustedError("WorkerPool: the OS refused to start a worker thread")
+            }
+            t->detach()
+            i = i + 1
+        }
+    }
+
+
+    CLEANUP {
+        // Stop the workers before the core field drops. beginShutdown
+        // wakes them; awaitWorkersExit blocks until the last one leaves its
+        // loop, so nothing touches the core after this returns.
+        IF NOT .stopped THEN {
+            .stopped = TRUE
+            .core->beginShutdown()
+            .core->awaitWorkersExit()
+        }
+    }
+
+
+    /// Enqueue a job for a worker to run. Pipe-XOR STATUS. The bare-named
+    /// (owning) form consumes the source — the pool takes ownership of the job.
+    /// At queue capacity, behaviour follows the BackpressurePolicy fixed at
+    /// construction. Returns FAILURE if the pool has been shut down.
+    MODIFY METHOD submit(TaskStarter job) RETURNS STATUS {
+        RETURN (.core->submit(job))
+    }
+
+
+    /// Block until the pool is idle — the queue is empty and no job is
+    /// running. Does not stop the pool; the workers stay alive for more
+    /// work. Useful as a batch barrier between submit waves.
+    MODIFY METHOD awaitIdle() {
+        .core->awaitIdle()
+    }
+
+
+    /// Sticky shutdown. Queued-but-unstarted jobs still drain; once the
+    /// queue empties, every worker leaves its loop and this returns.
+    /// Idempotent — a second call is a no-op.
+    MODIFY METHOD shutdown() {
+        IF NOT .stopped THEN {
+            .stopped = TRUE
+            .core->beginShutdown()
+            .core->awaitWorkersExit()
+        }
+    }
+
+
+    /// Number of worker threads in this pool.
+    METHOD size() RETURNS int64 {
+        RETURN (.workerCount)
+    }
+}

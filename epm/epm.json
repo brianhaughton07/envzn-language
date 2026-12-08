@@ -1,0 +1,252 @@
+{
+  "name": "epm",
+  "version": "4.0.1+82",
+  "target": "executable",
+  "entrypoint": {
+    "start": "epm::Main::start",
+    "commands": {
+      "build": {
+        "help": "build module folders, .ev files or workspaces (default: .); `test` builds ./tests",
+        "options": [
+          "verbose",
+          "force",
+          "noInline",
+          "quiet",
+          "jobs",
+          "dev",
+          "prod",
+          "optimized",
+          "explain",
+          "debug",
+          "profiler",
+          "emit",
+          "entry",
+          "targets"
+        ]
+      },
+      "plan": {
+        "help": "show the compile and link steps a build would run",
+        "options": [
+          "folder",
+          "execute",
+          "profile",
+          "emit"
+        ]
+      },
+      "clean": {
+        "help": "remove the build outputs of a module, of every member of a workspace, or the cache",
+        "options": [
+          "subject",
+          "cache"
+        ]
+      },
+      "install": {
+        "help": "install the dependencies the module manifest names",
+        "options": [
+          "folder"
+        ]
+      },
+      "add": {
+        "help": "add a remote package at a version, or a local one with --path",
+        "options": [
+          "package",
+          "path"
+        ]
+      },
+      "update": {
+        "help": "check for newer tags and update the dependencies",
+        "options": [
+          "folder"
+        ]
+      },
+      "new": {
+        "help": "create a new module folder that builds as it stands",
+        "options": [
+          "name",
+          "library"
+        ]
+      },
+      "init": {
+        "help": "the same scaffold in an existing folder; never overwrites a file",
+        "options": [
+          "folder",
+          "library"
+        ]
+      },
+      "remove": {
+        "help": "remove a dependency from the manifest",
+        "options": [
+          "name",
+          "folder"
+        ]
+      },
+      "list": {
+        "help": "list the resolved dependency graph, flat",
+        "options": [
+          "folder"
+        ]
+      },
+      "tree": {
+        "help": "print the resolved dependency graph as a tree",
+        "options": [
+          "folder"
+        ]
+      },
+      "externals": {
+        "help": "where each external C/C++ library resolved, and at what version",
+        "options": [
+          "folder",
+          "verify"
+        ]
+      },
+      "package": {
+        "help": "build this module for the host target and package it under dist/: a tarball, its receipt and SBOM",
+        "options": [
+          "folder",
+          "format",
+          "json",
+          "emit",
+          "quiet",
+          "verbose"
+        ]
+      },
+      "version": {
+        "help": "print epm's version"
+      },
+      "selftest": {
+        "help": "run one of epm's internal checks; `epm selftest` alone lists every check and the words it takes",
+        "options": [
+          "words"
+        ]
+      }
+    },
+    "options": {
+      "command": {
+        "type": "EpmCommand",
+        "command": true
+      },
+      "format": {
+        "type": "PackageFormat",
+        "help": "what to make: tarball (default); oci and source are not built yet"
+      },
+      "json": {
+        "type": "boolean",
+        "help": "print the receipt as JSON when done"
+      },
+      "verbose": {
+        "type": "boolean",
+        "help": "show the compiler's [clang] command lines"
+      },
+      "force": {
+        "type": "boolean",
+        "help": "rebuild everything; trust no timestamp"
+      },
+      "noInline": {
+        "type": "boolean",
+        "help": "emit without FINAL-method inlining"
+      },
+      "quiet": {
+        "type": "boolean",
+        "alias": "q",
+        "help": "suppress the compiler's info and warning output"
+      },
+      "jobs": {
+        "type": "int64",
+        "help": "build independent workspace members concurrently"
+      },
+      "dev": {
+        "type": "boolean",
+        "help": "profile: -g (the default)"
+      },
+      "prod": {
+        "type": "boolean",
+        "help": "profile: -O3 -march=native, RELEASE emit"
+      },
+      "optimized": {
+        "type": "boolean",
+        "help": "profile: -O3 with DEBUG semantics (assertions kept)"
+      },
+      "explain": {
+        "type": "boolean",
+        "help": "reserved for future use (DESIGN_QUEUE #106)"
+      },
+      "debug": {
+        "type": "boolean",
+        "help": "reserved for the debugger (DESIGN_QUEUE #61)"
+      },
+      "profiler": {
+        "type": "boolean",
+        "help": "reserved for the profiler (DESIGN_QUEUE #62)"
+      },
+      "emit": {
+        "type": "EmitTarget",
+        "help": "the emitter: cxx (default) or llvm; must match the one that built lib/"
+      },
+      "entry": {
+        "type": "String",
+        "help": "a single .ev file's entry class: the file builds as an executable starting there (a module's entry is its manifest's)"
+      },
+      "targets": {
+        "type": "String[]",
+        "positional": true,
+        "help": "module folders, .ev files, or a workspace by name (`envzn` = envzn-workspace.json); `test` or `tests` means ./tests"
+      },
+      "execute": {
+        "type": "boolean",
+        "help": "run the plan's compile and link steps"
+      },
+      "profile": {
+        "type": "String",
+        "help": "toolchain profile: dev or prod (default: the toolchain's)"
+      },
+      "subject": {
+        "type": "String",
+        "positional": true,
+        "help": "a module folder, or a workspace by name for every member"
+      },
+      "cache": {
+        "type": "boolean",
+        "help": "remove the downloaded-package cache"
+      },
+      "package": {
+        "type": "String",
+        "positional": true,
+        "required": true,
+        "help": "<gitUrl>@<version>, or a package name with --path"
+      },
+      "path": {
+        "type": "String",
+        "help": "add a LOCAL package from this directory"
+      },
+      "name": {
+        "type": "String",
+        "positional": true,
+        "required": true,
+        "help": "the new module's name, or the dependency to remove"
+      },
+      "library": {
+        "type": "boolean",
+        "help": "a shared-library module instead of an executable"
+      },
+      "folder": {
+        "type": "String",
+        "positional": true,
+        "help": "the module folder (default: .)"
+      },
+      "verify": {
+        "type": "boolean",
+        "help": "also check the built artifact's recorded library paths still exist"
+      },
+      "words": {
+        "type": "String[]",
+        "positional": true,
+        "help": "the check's name, then its words"
+      }
+    }
+  },
+  "dependencies": [
+    {
+      "name": "Networking"
+    }
+  ]
+}

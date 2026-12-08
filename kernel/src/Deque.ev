@@ -1,0 +1,174 @@
+/*
+ Deque.ev — defines the Deque[T] class per ENVZN_CONSTITUTION
+ §Deque (L659–680).
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+
+/// Defines the Deque[T] class per ENVZN_CONSTITUTION §Deque (L659–680).
+///
+/// Deque[T] is a double-ended queue: O(1) push and pop at either
+/// end, no random-access indexing, no mid-list operations. The
+/// contract is intentionally narrower than LinkedList[T] — Deque
+/// *is* a LinkedList with a constrained API surface that names the
+/// ends as "front" and "back" rather than "first" and "last."
+///
+/// Composes on `LinkedList[T]`, which provides exactly Deque's contract:
+///   - O(1) at both ends (LinkedList.prepend / append / popFirst /
+///     popLast / peekFirst / peekLast).
+///   - BidirectionalIterator OF T.
+///   - Cascading clone() via Cloneable.
+/// So Deque is pure delegation — no new storage, no new iterator,
+/// just a renamed-and-narrowed view over LinkedList.
+TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean, number, complex):
+FINAL CLASS Deque[T] IMPLEMENTS Cloneable, Collection OF T {
+
+    // Backing storage. The Deque's "front" is LinkedList's "first";
+    // its "back" is LinkedList's "last."
+    PRIVATE LinkedList[T] data
+
+    // Mirrors `_data.length`. Updated on every mutation (delegated
+    // through the backing LinkedList).
+    PRIVATE int32 length
+
+
+    /// Hand-written clone() — AUTO refused for the same cascade
+    /// reason as Queue / Stack / LinkedList: the synthesis walker
+    /// can't see T's Cloneable status from this instantiation site
+    /// through the LinkedList[T] composition. Walk the underlying
+    /// LinkedList's iterator and pushBack a deep clone of each
+    /// element — ordering preserved (front-to-back).
+    METHOD clone() RETURNS Deque[T] {
+        Deque[T] result := CREATE Deque[T]()
+        ReferenceIterator OF T iter := .data->iterator()
+        // 2.0 pipe-XOR: each successful iter->next() populates $RETURNED.
+        WHILE iter->next() DO {
+            REFERENCE T value =@ $RETURNED
+            result->pushBack(DUPLICATE value)
+        }
+        RETURN (result)
+    }
+
+
+    INIT() {
+        .data := CREATE LinkedList[T]()
+        .length = 0
+    }
+
+
+    CLEANUP {
+        // No-op. _data owns its LinkedList; cascade-frees through
+        // LinkedList's CLEANUP chain when Deque drops.
+    }
+
+
+    METHOD iterator() RETURNS LinkedListIterator[T] {
+        LinkedListIterator[T] result := .data->iterator()
+        RETURN (result)
+    }
+
+
+    METHOD isEmpty() RETURNS boolean {
+        RETURN (.length == 0)
+    }
+
+    /// Number of elements currently stored. Read-only, O(1).
+    METHOD size() RETURNS int64 {
+        RETURN (.length)
+    }
+
+
+    MODIFY METHOD clear() {
+        .data := CREATE LinkedList[T]()
+        .length = 0
+    }
+
+
+    /// FRONT-SIDE OPERATIONS — pushFront / popFront / peekFront
+
+    MODIFY METHOD pushFront(T value) RETURNS STATUS {
+        WHEN T IMPLEMENTS Cloneable {
+            IF value IS NOT VALID THEN {
+                RETURN (FAILURE("Deque.pushFront: cannot store EMPTY value"))
+            }
+        }
+        ELSE { }
+        .data->prepend(value)
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD pushFrontCopy(REFERENCE T value) RETURNS STATUS {
+        .data->prependCopy(value)
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD popFront() RETURNS (T value | STATUS s) {
+        IF .data->popFirst() THEN {
+            value := $RETURNED
+            .length = .length - 1
+            RETURN (value)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    METHOD peekFront() RETURNS (REFERENCE T value | STATUS s) {
+        IF .data->peekFirst() THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        s = FAILURE("deque is empty")
+        RETURN (s)
+    }
+
+
+    /// BACK-SIDE OPERATIONS — pushBack / popBack / peekBack
+
+    MODIFY METHOD pushBack(T value) RETURNS STATUS {
+        WHEN T IMPLEMENTS Cloneable {
+            IF value IS NOT VALID THEN {
+                RETURN (FAILURE("Deque.pushBack: cannot store EMPTY value"))
+            }
+        }
+        ELSE { }
+        .data->append(value)
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD pushBackCopy(REFERENCE T value) RETURNS STATUS {
+        .data->appendCopy(value)
+        .length = .length + 1
+        RETURN (SUCCESS)
+    }
+
+    MODIFY METHOD popBack() RETURNS (T value | STATUS s) {
+        IF .data->popLast() THEN {
+            value := $RETURNED
+            .length = .length - 1
+            RETURN (value)
+        }
+        ELSE {
+            s = FAILURE($ERR_MESSAGE)
+            RETURN (s)
+        }
+    }
+
+    METHOD peekBack() RETURNS (REFERENCE T value | STATUS s) {
+        IF .data->peekLast() THEN {
+            value =@ $RETURNED
+            RETURN (value)
+        }
+        s = FAILURE("deque is empty")
+        RETURN (s)
+    }
+}

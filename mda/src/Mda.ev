@@ -1,0 +1,72 @@
+// Mda.ev
+//
+// The Data Science Group, LLC (c) 2026
+// Designed and Authored by Brian Haughton
+// SPDX-License-Identifier: MIT
+
+// Mda.ev — the SECONDARY, rank-2+ face of the module: free functions over the
+// bare native N-D primitive (`T[,]`), the object counterpart of AdvancedMath's
+// `Nd`. This face has NO present primary consumer — Data's hot path is entirely
+// rank-1 `Column[T]` (Arrow columns) — so it stays deliberately small: the
+// structural extractors that turn a grid into columns, plus an eager transpose.
+// It does NOT re-wrap the primitive's own surface (`.rank` / `->dim(k)` /
+// `->clone()` / `a[i,j]` stay as-is) — the one AdvancedMath anti-pattern (a
+// `Matrix` hand-retyping `Nd.sum`) not to copy.
+//
+// Generic namespace methods carry a per-method type parameter AND a TEMPLATE
+// qualifier on the line above (`TEMPLATE: ... : METHOD transpose[T](...)`).
+// Because the N-D type lowers through an alias template, C++ cannot DEDUCE `T`
+// from a `T[,]` argument, so every call must name it: `Mda.transpose[int64](a)`.
+//
+// Deferred (no consumer yet): `fillEmpty` / `countEmpty` over object grids —
+// they need in-place N-D mutation and the object-cell EMPTY model; they return
+// when a grid-of-objects consumer appears.
+MODULE mda
+
+NAMESPACE Mda {
+    /// Eager transpose of a rank-2 array — `out[j,i] = a[i,j]`. A copy (views are
+    /// the module's reserved V2 tier, so there is no descriptor-only transpose).
+    TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+    METHOD transpose[T](REFERENCE T[,] a) RETURNS T[,] {
+        int64 rows = a->dim(0)
+        int64 cols = a->dim(1)
+        T[cols, rows] out
+        int64 j = 0
+        WHILE j < cols DO {
+            int64 i = 0
+            WHILE i < rows DO {
+                out[j, i] = a[i, j]
+                i = i + 1
+            }
+            j = j + 1
+        }
+        RETURN (out)
+    }
+
+    /// Row `r` of a rank-2 array as a rank-1 all-present `Column[T]` (a copy).
+    TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+    METHOD row[T](REFERENCE T[,] a, int64 r) RETURNS Column[T] {
+        int64 cols = a->dim(1)
+        T[] out
+        int64 j = 0
+        WHILE j < cols DO {
+            out[out.length] := DUPLICATE a[r, j]
+            j = j + 1
+        }
+        RETURN (CREATE Column[T](out))
+    }
+
+    /// Column `c` of a rank-2 array as a rank-1 all-present `Column[T]` (a copy).
+    /// The natural bridge from a grid to the module's Data-facing column type.
+    TEMPLATE: GIVEN TYPE T IS Cloneable, PRIMITIVE (EXCEPT opaque, boolean):
+    METHOD column[T](REFERENCE T[,] a, int64 c) RETURNS Column[T] {
+        int64 rows = a->dim(0)
+        T[] out
+        int64 i = 0
+        WHILE i < rows DO {
+            out[out.length] := DUPLICATE a[i, c]
+            i = i + 1
+        }
+        RETURN (CREATE Column[T](out))
+    }
+}

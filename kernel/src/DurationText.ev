@@ -1,0 +1,153 @@
+/*
+ DurationText.ev — ISO-8601 duration PARSE, the inverse of TimeDuration.format.
+
+ The Data Science Group, LLC (c) 2026
+ Designed and Authored by Brian Haughton
+ SPDX-License-Identifier: MIT
+*/
+
+MODULE ENVZN
+
+/// ISO-8601 duration PARSE, the inverse of TimeDuration.format.
+///
+/// Reads `[-]P[nD]T[nH][nM][nS[.mmm]]` (millisecond precision) back into a
+/// TimeDuration. Fallible: a malformed string is a FAILURE, never a silent zero —
+/// which is exactly what serde's reconstruct needs at the untrusted document
+/// boundary (I.P.i). A NAMESPACE (not a method on TimeDuration) because it is a
+/// fallible construction with no receiver, mirroring DateTimeFactory.parseDateTime.
+///
+/// Bounds are checked explicitly before every index (the scan advances by a
+/// variable amount), so the walk never indexes past the end regardless of `AND`
+/// evaluation order.
+NAMESPACE DurationText {
+
+    /// Parse an ISO-8601 duration string into a TimeDuration, or FAILURE.
+    METHOD parse(REFERENCE String text) RETURNS (TimeDuration result | STATUS status) {
+        int64 n = text->length()
+        int32 i = 0
+        boolean neg = FALSE
+        IF n > 0 THEN {
+            IF text[0] == '-' THEN {
+                neg = TRUE
+                i = 1
+            }
+        }
+        IF i >= n THEN {
+            status = FAILURE("DurationText.parse: empty input")
+            RETURN (status)
+        }
+        IF text[i] != 'P' THEN {
+            status = FAILURE("DurationText.parse: expected a leading 'P'")
+            RETURN (status)
+        }
+        i = i + 1
+
+        int64 totalMs = 0
+        boolean inTime = FALSE
+        boolean sawField = FALSE
+
+        WHILE i < n DO {
+            IF text[i] == 'T' THEN {
+                inTime = TRUE
+                i = i + 1
+            }
+            ELSE {
+                // Integer part of the field.
+                int64 num = 0
+                boolean sawDigit = FALSE
+                boolean scanning = TRUE
+                WHILE scanning DO {
+                    IF i >= n THEN {
+                        scanning = FALSE
+                    }
+                    ELSE {
+                        char32 c = text[i]
+                        IF (c >= 0x30) AND (c <= 0x39) THEN {
+                            num = num * 10 + (c - '0')
+                            sawDigit = TRUE
+                            i = i + 1
+                        }
+                        ELSE {
+                            scanning = FALSE
+                        }
+                    }
+                }
+                IF NOT sawDigit THEN {
+                    status = FAILURE("DurationText.parse: expected a number")
+                    RETURN (status)
+                }
+
+                // Optional fractional part (milliseconds, up to 3 digits).
+                int64 frac = 0
+                IF i < n THEN {
+                    IF text[i] == '.' THEN {
+                        i = i + 1
+                        int32 fdig = 0
+                        boolean fscan = TRUE
+                        WHILE fscan DO {
+                            IF i >= n THEN {
+                                fscan = FALSE
+                            }
+                            ELSE {
+                                char32 c = text[i]
+                                boolean isDigit = (c >= 0x30) AND (c <= 0x39)
+                                IF isDigit AND (fdig < 3) THEN {
+                                    frac = frac * 10 + (c - '0')
+                                    fdig = fdig + 1
+                                    i = i + 1
+                                }
+                                ELSE {
+                                    fscan = FALSE
+                                }
+                            }
+                        }
+                        WHILE fdig < 3 DO {
+                            frac = frac * 10
+                            fdig = fdig + 1
+                        }
+                    }
+                }
+
+                // Unit character.
+                IF i >= n THEN {
+                    status = FAILURE("DurationText.parse: a number with no unit")
+                    RETURN (status)
+                }
+                char32 unit = text[i]
+                i = i + 1
+                boolean ok = FALSE
+                IF (unit == 'D') AND (NOT inTime) THEN {
+                    totalMs = totalMs + num * TimeConstants.MS_PER_DAY
+                    ok = TRUE
+                }
+                IF (unit == 'H') AND inTime THEN {
+                    totalMs = totalMs + num * TimeConstants.MS_PER_HOUR
+                    ok = TRUE
+                }
+                IF (unit == 'M') AND inTime THEN {
+                    totalMs = totalMs + num * TimeConstants.MS_PER_MINUTE
+                    ok = TRUE
+                }
+                IF (unit == 'S') AND inTime THEN {
+                    totalMs = totalMs + num * TimeConstants.MS_PER_SECOND + frac
+                    ok = TRUE
+                }
+                IF NOT ok THEN {
+                    status = FAILURE("DurationText.parse: bad or misplaced unit")
+                    RETURN (status)
+                }
+                sawField = TRUE
+            }
+        }
+
+        IF NOT sawField THEN {
+            status = FAILURE("DurationText.parse: no duration fields")
+            RETURN (status)
+        }
+        IF neg THEN {
+            totalMs = 0 - totalMs
+        }
+        result := CREATE TimeDuration(totalMs)
+        RETURN (result)
+    }
+}
